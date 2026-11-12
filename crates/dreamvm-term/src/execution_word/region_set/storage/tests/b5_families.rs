@@ -311,7 +311,6 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
         ContainedResourceDescriptor,
         ResidentPidDescriptor,
         ResidentFunDescriptor,
-        ResidentFlatMapDescriptor,
         ResidentBinaryLeaseDescriptor,
         ResidentMatchContextDescriptor,
         ResidentNativeRecordDescriptor,
@@ -476,7 +475,7 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
     }
     assert!(matches!(
         source.core.cold[0].record,
-        physical::ColdRecord::FlatMap(_)
+        physical::ColdRecord::NativeRecord(_)
     ));
     assert!(matches!(
         source.core.cold[1].record,
@@ -568,7 +567,7 @@ fn b5_family_admission_is_exhaustive_and_fresh_input_covers_available_records() 
             DescriptorRecordKind::ResidentPort,
             DescriptorRecordKind::ResidentResource,
             DescriptorRecordKind::ResidentPid,
-            DescriptorRecordKind::ResidentFlatMap,
+            DescriptorRecordKind::ResidentNativeRecord,
             DescriptorRecordKind::ResidentBinaryLease,
             DescriptorRecordKind::ResidentMatchContext,
             DescriptorRecordKind::ResidentNativeRecord,

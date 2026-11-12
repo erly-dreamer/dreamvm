@@ -1044,7 +1044,6 @@ impl ResidentMatchContextDescriptor {
     }
 }
 
-
 /// Physical record edges: the actual definition tuple, then stored values.
 /// Public record projections enumerate values in definition order only.
 #[repr(C)]

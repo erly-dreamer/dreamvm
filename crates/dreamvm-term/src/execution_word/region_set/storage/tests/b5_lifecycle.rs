@@ -1180,9 +1180,9 @@ fn b5_owner_moves_across_threads_with_all_admitted_storage() {
         assert!(retained_fragment_spans.is_empty());
         assert_eq!(
             report.reachable_descriptors,
-            // The shared admitted fixture has no published literal-area
-            // source, so its admitted family list ends at NativeRecord.
-            DescriptorRecordKind::ALL[1..13].len() - 1
+            // All occupied loci are rooted except the standalone binary
+            // lease at slot ten; the visible binary is an inline object.
+            source.descriptor.cold_len - 1
         );
         let collected = owner_projection_state(&owner);
         assert_ne!(collected.base_address, relocated.base_address);
@@ -1437,9 +1437,7 @@ fn b5_miri_root_admission_binds_the_actual_marker_and_exact_loci() {
         );
     }
 
-    owner
-        .corrupt_flat_map_payload_for_test(NonZeroU32::new(1).unwrap())
-        .unwrap();
+    corrupt_cold_compound(&mut owner, NonZeroU32::new(1).unwrap());
     assert_eq!(
         owner.shallow_validate_root_word(&identity, external_word(1)),
         Err(RegionRootValidationRejection::ExternalMalformedObject)
@@ -1636,7 +1634,7 @@ fn b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance() 
         .descriptor_reference(native_record_reference.one_based_slot)
         .unwrap();
     match owner.project_descriptor(flat_map_reference).unwrap() {
-        ResidentDescriptorView::FlatMap(descriptor) => assert_eq!(
+        ResidentDescriptorView::NativeRecord(descriptor) => assert_eq!(
             descriptor.children.slots.as_ref(),
             [young, old, old, native_record]
         ),
@@ -1646,7 +1644,6 @@ fn b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance() 
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
         | ResidentDescriptorView::Pid(_)
-        | ResidentDescriptorView::NativeRecord(_)
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
     }
@@ -1663,7 +1660,6 @@ fn b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance() 
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
         | ResidentDescriptorView::Pid(_)
-        | ResidentDescriptorView::FlatMap(_)
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
     }
@@ -1803,7 +1799,7 @@ fn b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners() {
         native_record.generation,
         DescriptorSlotGeneration::INITIAL.successor().unwrap()
     );
-    assert_eq!(flat_map.kind, DescriptorRecordKind::ResidentFlatMap);
+    assert_eq!(flat_map.kind, DescriptorRecordKind::ResidentNativeRecord);
     assert_eq!(
         native_record.kind,
         DescriptorRecordKind::ResidentNativeRecord
@@ -2084,7 +2080,7 @@ fn b5_collection_walks_selected_direct_and_fresh_record_families() {
             DescriptorRecordKind::ResidentPort,
             DescriptorRecordKind::ResidentResource,
             DescriptorRecordKind::ResidentPid,
-            DescriptorRecordKind::ResidentFlatMap,
+            DescriptorRecordKind::ResidentNativeRecord,
             DescriptorRecordKind::ResidentBinaryLease,
             DescriptorRecordKind::ResidentMatchContext,
             DescriptorRecordKind::ResidentNativeRecord,
@@ -2557,7 +2553,7 @@ fn b5_collection_modes_preserve_minor_slots_and_replace_dead_full_sources() {
             young: direct_input_with_capacity(2, 64, DirectStartShape::Cons),
             old: FreshDirectInput::empty(),
             resident_descriptors: (0..8)
-                .map(|_| Some(flat_map(0)))
+                .map(|_| Some(cold_compound(1)))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             descriptor_capacity: 32,
@@ -3002,7 +2998,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
         | ResidentDescriptorView::Pid(_)
-        | ResidentDescriptorView::FlatMap(_)
         | ResidentDescriptorView::NativeRecord(_)
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
@@ -3017,7 +3012,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
         | ResidentDescriptorView::Pid(_)
-        | ResidentDescriptorView::FlatMap(_)
         | ResidentDescriptorView::NativeRecord(_)
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
@@ -3032,7 +3026,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
         | ResidentDescriptorView::Pid(_)
-        | ResidentDescriptorView::FlatMap(_)
         | ResidentDescriptorView::NativeRecord(_)
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
@@ -3050,7 +3043,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
         | ResidentDescriptorView::Pid(_)
-        | ResidentDescriptorView::FlatMap(_)
         | ResidentDescriptorView::NativeRecord(_)
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
@@ -3068,7 +3060,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Resource(_)
         | ResidentDescriptorView::Pid(_)
-        | ResidentDescriptorView::FlatMap(_)
         | ResidentDescriptorView::NativeRecord(_)
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
@@ -3086,7 +3077,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Pid(_)
-        | ResidentDescriptorView::FlatMap(_)
         | ResidentDescriptorView::NativeRecord(_)
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
@@ -3104,13 +3094,12 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
-        | ResidentDescriptorView::FlatMap(_)
         | ResidentDescriptorView::NativeRecord(_)
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
     }
     match owner.project_descriptor(references[8]).unwrap() {
-        ResidentDescriptorView::FlatMap(descriptor) => assert_eq!(
+        ResidentDescriptorView::NativeRecord(descriptor) => assert_eq!(
             descriptor.children.slots.as_ref(),
             [old, big_int, native_record, legacy_flat_map]
         ),
@@ -3120,7 +3109,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
         | ResidentDescriptorView::Pid(_)
-        | ResidentDescriptorView::NativeRecord(_)
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
     }
@@ -3136,7 +3124,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
         | ResidentDescriptorView::Pid(_)
-        | ResidentDescriptorView::FlatMap(_)
         | ResidentDescriptorView::NativeRecord(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
     }
@@ -3152,7 +3139,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
         | ResidentDescriptorView::Pid(_)
-        | ResidentDescriptorView::FlatMap(_)
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::NativeRecord(_) => panic!("wrong concrete descriptor"),
     }
@@ -3169,7 +3155,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
         | ResidentDescriptorView::Pid(_)
-        | ResidentDescriptorView::FlatMap(_)
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
     }
@@ -4750,7 +4735,7 @@ fn b5_growth_advances_publication_revision_and_rejects_stale_descriptor_referenc
         .unwrap();
     assert!(matches!(
         owner.project_descriptor(reference).unwrap(),
-        ResidentDescriptorView::FlatMap(_)
+        ResidentDescriptorView::NativeRecord(_)
     ));
 
     let foreign_owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
@@ -5455,10 +5440,9 @@ fn b5_descriptor_projection_qualifies_generation_kind_and_exact_start() {
         .descriptor_reference(NonZeroU32::new(1).unwrap())
         .unwrap();
     match owner.project_descriptor(first).unwrap() {
-        ResidentDescriptorView::FlatMap(descriptor) => {
-            assert_eq!(descriptor.pair_count, 2);
+        ResidentDescriptorView::NativeRecord(descriptor) => {
+            assert_eq!(descriptor.field_count(), 3);
             assert_eq!(descriptor.children.len(), 4);
-            assert_eq!(descriptor.order, FlatMapPhysicalOrder::CanonicalAtBuild);
         }
         ResidentDescriptorView::BigInt(_)
         | ResidentDescriptorView::Ref(_)
@@ -5466,7 +5450,6 @@ fn b5_descriptor_projection_qualifies_generation_kind_and_exact_start() {
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
         | ResidentDescriptorView::Pid(_)
-        | ResidentDescriptorView::NativeRecord(_)
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
     }
@@ -5480,7 +5463,7 @@ fn b5_descriptor_projection_qualifies_generation_kind_and_exact_start() {
         Err(B5ProjectionRejection::SlotGenerationMismatch { .. })
     ));
     let wrong_kind = DescriptorReference {
-        kind: DescriptorRecordKind::ResidentNativeRecord,
+        kind: DescriptorRecordKind::ResidentBigInt,
         ..first
     };
     assert!(matches!(
@@ -5520,7 +5503,6 @@ fn b5_descriptor_projection_qualifies_generation_kind_and_exact_start() {
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
         | ResidentDescriptorView::Pid(_)
-        | ResidentDescriptorView::FlatMap(_)
         | ResidentDescriptorView::BinaryLease(_)
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
     }
@@ -5535,13 +5517,11 @@ fn b5_payload_corruption_is_not_control_corruption_and_still_retires() {
     let reference = owner
         .descriptor_reference(NonZeroU32::new(1).unwrap())
         .unwrap();
-    owner
-        .corrupt_flat_map_payload_for_test(NonZeroU32::new(1).unwrap())
-        .unwrap();
+    corrupt_cold_compound(&mut owner, NonZeroU32::new(1).unwrap());
     assert!(matches!(
         owner.project_descriptor(reference),
         Err(B5ProjectionRejection::DescriptorPayload(
-            DescriptorPayloadRejection::ChildCountOverflow
+            DescriptorPayloadRejection::NativeRecordDefinitionMissing
         ))
     ));
     owner.close();
@@ -5673,7 +5653,7 @@ fn b5_miri_live_base_projection_and_drop_use_strict_provenance() {
         .unwrap();
     assert!(matches!(
         owner.project_descriptor(first).unwrap(),
-        ResidentDescriptorView::FlatMap(_)
+        ResidentDescriptorView::NativeRecord(_)
     ));
     assert!(matches!(
         owner.project_descriptor(second).unwrap(),
@@ -5871,13 +5851,13 @@ proptest! {
     fn b5_checked_layout_and_projection_match_safe_inputs(
         young_len in 0_usize..32,
         old_len in 0_usize..32,
-        flat_pairs in prop::collection::vec(0_usize..8, 0..6),
+        child_counts in prop::collection::vec(1_usize..16, 0..6),
     ) {
         let domain = Domain::new();
-        let resident_descriptors = flat_pairs
+        let resident_descriptors = child_counts
             .iter()
             .copied()
-            .map(|pairs| Some(flat_map(pairs)))
+            .map(|children| Some(cold_compound(children)))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let input = FreshB5Input {
@@ -5892,12 +5872,12 @@ proptest! {
                 )
             },
             resident_descriptors,
-            descriptor_capacity: flat_pairs.len(),
+            descriptor_capacity: child_counts.len(),
         };
         let owner = RegionSetOwner::build(&domain.lease, input).unwrap();
         let expected_size = super::b5_families::physical_requested_bytes(&owner);
         prop_assert_eq!(owner.requested_bytes().unwrap(), expected_size);
-        prop_assert_eq!(owner.is_empty().unwrap(), young_len == 0 && old_len == 0 && flat_pairs.is_empty());
+        prop_assert_eq!(owner.is_empty().unwrap(), young_len == 0 && old_len == 0 && child_counts.is_empty());
         if young_len > 0 {
             prop_assert!(owner
                 .project_direct(DirectSpace::Young, 0, DirectStartShape::Boxed)
@@ -5908,14 +5888,14 @@ proptest! {
                 .project_direct(DirectSpace::Old, 0, DirectStartShape::Boxed)
                 .is_ok());
         }
-        for (index, pairs) in flat_pairs.iter().copied().enumerate() {
+        for (index, children) in child_counts.iter().copied().enumerate() {
             let reference = owner
                 .descriptor_reference(NonZeroU32::new((index + 1) as u32).unwrap())
                 .unwrap();
             match owner.project_descriptor(reference).unwrap() {
-                ResidentDescriptorView::FlatMap(descriptor) => {
-                    prop_assert_eq!(descriptor.pair_count, pairs);
-                    prop_assert_eq!(descriptor.children.len(), pairs * 2);
+                ResidentDescriptorView::NativeRecord(descriptor) => {
+                    prop_assert_eq!(descriptor.field_count(), children - 1);
+                    prop_assert_eq!(descriptor.children.len(), children);
                 }
                 ResidentDescriptorView::BigInt(_)
                 | ResidentDescriptorView::Ref(_)
@@ -5923,7 +5903,7 @@ proptest! {
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Resource(_)
                 | ResidentDescriptorView::Pid(_)
-                | ResidentDescriptorView::NativeRecord(_)
+
                 | ResidentDescriptorView::BinaryLease(_)
                 | ResidentDescriptorView::MatchContext(_) => prop_assert!(false),
             }
@@ -5939,18 +5919,18 @@ proptest! {
         old_len in 0_usize..16,
         old_spare in 0_usize..8,
         old_growth in 1_usize..8,
-        flat_pairs in prop::collection::vec(0_usize..6, 0..5),
+        child_counts in prop::collection::vec(1_usize..12, 0..5),
         cold_spare in 0_usize..5,
         cold_growth in 1_usize..5,
     ) {
         let domain = Domain::new();
         let young_capacity = young_len + young_spare;
         let old_capacity = old_len + old_spare.max(young_len);
-        let cold_capacity = flat_pairs.len() + cold_spare;
-        let resident_descriptors = flat_pairs
+        let cold_capacity = child_counts.len() + cold_spare;
+        let resident_descriptors = child_counts
             .iter()
             .copied()
-            .map(|pairs| Some(flat_map(pairs)))
+            .map(|children| Some(cold_compound(children)))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let input = FreshB5Input {
@@ -6007,7 +5987,7 @@ proptest! {
                 young_capacity: growth.young_capacity,
                 old_len,
                 old_capacity: expected_old_capacity,
-                cold_len: flat_pairs.len(),
+                cold_len: child_counts.len(),
                 cold_capacity: growth.cold_capacity,
             }
         );
@@ -6032,15 +6012,15 @@ proptest! {
                 Ok(ObjectStorageControl::Uninitialized)
             ));
         }
-        for (index, pairs) in flat_pairs.iter().copied().enumerate() {
+        for (index, children) in child_counts.iter().copied().enumerate() {
             let reference = success
                 .owner
                 .descriptor_reference(NonZeroU32::new((index + 1) as u32).unwrap())
                 .unwrap();
             match success.owner.project_descriptor(reference).unwrap() {
-                ResidentDescriptorView::FlatMap(descriptor) => {
-                    prop_assert_eq!(descriptor.pair_count, pairs);
-                    prop_assert_eq!(descriptor.children.len(), pairs * 2);
+                ResidentDescriptorView::NativeRecord(descriptor) => {
+                    prop_assert_eq!(descriptor.field_count(), children - 1);
+                    prop_assert_eq!(descriptor.children.len(), children);
                 }
                 ResidentDescriptorView::BigInt(_)
                 | ResidentDescriptorView::Ref(_)
@@ -6048,7 +6028,7 @@ proptest! {
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Resource(_)
                 | ResidentDescriptorView::Pid(_)
-                | ResidentDescriptorView::NativeRecord(_)
+
                 | ResidentDescriptorView::BinaryLease(_)
                 | ResidentDescriptorView::MatchContext(_) => prop_assert!(false),
             }
@@ -6137,7 +6117,6 @@ proptest! {
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
-            | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::NativeRecord(_)
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_) => prop_assert!(false),
@@ -6264,7 +6243,6 @@ proptest! {
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
-            | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::MatchContext(_)
             | ResidentDescriptorView::NativeRecord(_) => prop_assert!(false),
         }
@@ -6383,7 +6361,6 @@ proptest! {
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
-            | ResidentDescriptorView::FlatMap(_)
             | ResidentDescriptorView::MatchContext(_)
             | ResidentDescriptorView::NativeRecord(_) => prop_assert!(false),
         }
@@ -6407,14 +6384,6 @@ fn descriptor_inputs_reject_inexact_child_ownership() {
         Err(DescriptorInputRejection::BigInt(
             BigIntPayloadRejection::LeadingZeroLimb
         ))
-    ));
-    assert!(matches!(
-        ResidentFlatMapDescriptor::new(
-            2,
-            FlatMapPhysicalOrder::RetainedLifecycleOrder,
-            vec![nil_word(); 3].into_boxed_slice(),
-        ),
-        Err(DescriptorInputRejection::FlatMapChildCount { .. })
     ));
     assert!(matches!(
         ResidentNativeRecordDescriptor::new(Box::new([])),

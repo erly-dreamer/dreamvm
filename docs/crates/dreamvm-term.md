@@ -350,8 +350,8 @@ own dispatch or execution.
 
 ## Maps and native records
 
-Resident Flat and HAMT maps, literal Areas and immutable Fragment maps share
-one semantic map contract. Comparisons, exact hashing, portable hashing and
+Resident Flat and HAMT maps use checked direct allocations and share one
+semantic map contract with literal Areas and immutable Fragment maps. Comparisons, exact hashing, portable hashing and
 complete lookups include compound keys and retain each source's actual owner.
 A decoded map path is not a new map authority.
 

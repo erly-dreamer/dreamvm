@@ -329,7 +329,7 @@ fn map_update_rooted_hash_rejects_role_switch_before_resuming_work() {
         )
         .unwrap();
     let capability = qualification.lexical_semantic_capability();
-    let owner = RegionSetOwner::build(
+    let mut owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
             young: FreshDirectInput::empty(),
@@ -343,42 +343,25 @@ fn map_update_rooted_hash_rejects_role_switch_before_resuming_work() {
                     ResidentBigIntSign::Positive,
                     &[0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 9],
                 )),
-                Some(ResidentDescriptorInput::FlatMap(
-                    ResidentFlatMapDescriptor::new(
-                        1,
-                        FlatMapPhysicalOrder::CanonicalAtBuild,
-                        vec![
-                            ExecutionWord::small(1).unwrap(),
-                            ExecutionWord::small(10).unwrap(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
-                )),
-                Some(ResidentDescriptorInput::FlatMap(
-                    ResidentFlatMapDescriptor::new(
-                        1,
-                        FlatMapPhysicalOrder::CanonicalAtBuild,
-                        vec![
-                            ExecutionWord::small(2).unwrap(),
-                            ExecutionWord::small(20).unwrap(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
-                )),
             ]
             .into_boxed_slice(),
-            descriptor_capacity: 4,
+            descriptor_capacity: 2,
         },
     )
     .unwrap();
-    let roots = [
-        external_word(1),
-        external_word(2),
-        external_word(3),
-        external_word(4),
-    ];
+    let mut roots = vec![external_word(1), external_word(2)];
+    for (key, value) in [(1, 10), (2, 20)] {
+        let map = append_canonical_map_fields(
+            &mut owner,
+            &domain,
+            &mut roots,
+            &[
+                ExecutionWord::small(key).unwrap(),
+                ExecutionWord::small(value).unwrap(),
+            ],
+        );
+        roots.push(map);
+    }
     let resident_roots = PreparedMapUpdateResidentRootSet::new(&roots, &[]);
 
     let mut scalar = PreparedMapUpdateCandidateSemanticWorkspace::new();
@@ -560,50 +543,26 @@ fn map_update_flat_key_order_uses_resident_atom_indices_and_nested_flat_schedule
     let z_word = ExecutionWord::atom(z.index()).unwrap();
     let a_word = ExecutionWord::atom(a.index()).unwrap();
 
-    let owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![
-                Some(ResidentDescriptorInput::FlatMap(
-                    ResidentFlatMapDescriptor::new(
-                        2,
-                        FlatMapPhysicalOrder::CanonicalAtBuild,
-                        vec![
-                            z_word,
-                            ExecutionWord::small(9).unwrap(),
-                            a_word,
-                            ExecutionWord::small(1).unwrap(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
-                )),
-                Some(ResidentDescriptorInput::FlatMap(
-                    ResidentFlatMapDescriptor::new(
-                        2,
-                        FlatMapPhysicalOrder::CanonicalAtBuild,
-                        vec![
-                            z_word,
-                            ExecutionWord::small(1).unwrap(),
-                            a_word,
-                            ExecutionWord::small(2).unwrap(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
-                )),
-            ]
-            .into_boxed_slice(),
-            descriptor_capacity: 2,
-        },
-    )
-    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut maps = Vec::new();
+    for values in [[9, 1], [1, 2]] {
+        let map = append_canonical_map_fields(
+            &mut owner,
+            &domain,
+            &mut maps,
+            &[
+                z_word,
+                ExecutionWord::small(values[0]).unwrap(),
+                a_word,
+                ExecutionWord::small(values[1]).unwrap(),
+            ],
+        );
+        maps.push(map);
+    }
 
     assert_eq!(
         owner
-            .map_update_source_kind(&domain.lease, external_word(2))
+            .map_update_source_kind(&domain.lease, maps[1])
             .unwrap(),
         PreparedMapUpdateSourceKind::Flat,
     );
@@ -660,7 +619,7 @@ fn map_update_flat_key_order_uses_resident_atom_indices_and_nested_flat_schedule
     );
     assert!(immediate.is_clear());
 
-    let flat_roots = [external_word(1), external_word(2)];
+    let flat_roots = [maps[0], maps[1]];
     let mut nested = PreparedMapUpdateCandidateSemanticWorkspace::new();
     nested.semantic.try_reserve_pair_capacity(1, 0).unwrap();
     assert_eq!(
@@ -1988,32 +1947,26 @@ fn operand_local_exact_hash_matches_store_stream_and_repeats_capacity_need() {
         FreshB5Input {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
-            resident_descriptors: vec![
-                Some(big_int(
-                    ResidentBigIntSign::Positive,
-                    &[0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 7],
-                )),
-                Some(ResidentDescriptorInput::FlatMap(
-                    ResidentFlatMapDescriptor::new(
-                        2,
-                        FlatMapPhysicalOrder::CanonicalAtBuild,
-                        vec![
-                            ExecutionWord::small(1).unwrap(),
-                            external_word(1),
-                            ExecutionWord::small(10).unwrap(),
-                            ExecutionWord::nil(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
-                )),
-            ]
+            resident_descriptors: vec![Some(big_int(
+                ResidentBigIntSign::Positive,
+                &[0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 7],
+            ))]
             .into_boxed_slice(),
-            descriptor_capacity: 2,
+            descriptor_capacity: 1,
         },
     )
     .unwrap();
-    let map = external_word(2);
+    let map = append_canonical_map_fields(
+        &mut owner,
+        &domain,
+        &mut Vec::new(),
+        &[
+            ExecutionWord::small(1).unwrap(),
+            external_word(1),
+            ExecutionWord::small(10).unwrap(),
+            ExecutionWord::nil(),
+        ],
+    );
     let mut workspace = PreparedLexicalSemanticWorkspace::new();
     let first = owner
         .start_or_resume_lexical_semantic_hash(
@@ -2149,31 +2102,26 @@ fn operand_local_exact_hash_matches_store_stream_and_repeats_capacity_need() {
     );
     owner.close();
 
-    let malformed = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(
-                ResidentFlatMapDescriptor::new(
-                    1,
-                    FlatMapPhysicalOrder::RetainedLifecycleOrder,
-                    vec![ExecutionWord::small(1).unwrap(), ExecutionWord::nil()].into_boxed_slice(),
-                )
-                .unwrap(),
-            ))]
-            .into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
+    let (mut malformed, malformed_root) = canonical_map_owner(
+        &domain,
+        &[ExecutionWord::small(1).unwrap(), ExecutionWord::nil()],
+    );
+    let DecodedExecutionWord::Direct(reference) = malformed_root.decode().unwrap() else {
+        panic!("the canonical small map is direct");
+    };
+    let (space, start, _) = LiveB5Source::open(&malformed)
+        .unwrap()
+        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+        .unwrap();
+    malformed.core.as_mut().unwrap().direct_mut(space).words[start + 1] =
+        ObjectStorageWord::from_raw(u64::MAX);
     let mut malformed_workspace = PreparedLexicalSemanticWorkspace::new();
     malformed_workspace.try_reserve_hash_capacity(1, 1).unwrap();
     loop {
         match malformed.start_or_resume_lexical_semantic_hash(
             &mut malformed_workspace,
             &capability,
-            PreparedLexicalSemanticOperandRef::Resident(external_word(1)),
+            PreparedLexicalSemanticOperandRef::Resident(malformed_root),
             1,
         ) {
             Ok(PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged: 1 }) => {}
@@ -2258,29 +2206,13 @@ fn operand_local_equivalent_equality_coerces_values_but_not_map_keys() {
     ));
     empty.close();
 
-    let resident = ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap();
-    let owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(
-                ResidentFlatMapDescriptor::new(
-                    1,
-                    FlatMapPhysicalOrder::CanonicalAtBuild,
-                    vec![
-                        ExecutionWord::small(1).unwrap(),
-                        ExecutionWord::small(1).unwrap(),
-                    ]
-                    .into_boxed_slice(),
-                )
-                .unwrap(),
-            ))]
-            .into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
+    let (owner, resident) = canonical_map_owner(
+        &domain,
+        &[
+            ExecutionWord::small(1).unwrap(),
+            ExecutionWord::small(1).unwrap(),
+        ],
+    );
     let equal_value = EtfTerm::Map(vec![(EtfTerm::SmallInteger(1), float.clone())]);
     let unlike_key = EtfTerm::Map(vec![(float, EtfTerm::SmallInteger(1))]);
     let equal_value = activate(&domain, &equal_value, 2);
@@ -2395,31 +2327,15 @@ fn operand_local_map_membership_is_bounded_exact_and_storage_independent() {
     }
 
     let domain = Domain::new();
-    let flat_owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(
-                ResidentFlatMapDescriptor::new(
-                    2,
-                    FlatMapPhysicalOrder::CanonicalAtBuild,
-                    vec![
-                        ExecutionWord::small(1).unwrap(),
-                        ExecutionWord::small(10).unwrap(),
-                        ExecutionWord::small(2).unwrap(),
-                        ExecutionWord::small(20).unwrap(),
-                    ]
-                    .into_boxed_slice(),
-                )
-                .unwrap(),
-            ))]
-            .into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
-    let flat = external_word(1);
+    let (flat_owner, flat) = canonical_map_owner(
+        &domain,
+        &[
+            ExecutionWord::small(1).unwrap(),
+            ExecutionWord::small(10).unwrap(),
+            ExecutionWord::small(2).unwrap(),
+            ExecutionWord::small(20).unwrap(),
+        ],
+    );
     let activated_two = activate(&domain, &EtfTerm::SmallInteger(2), 1);
     let activated_float_two = activate(
         &domain,
@@ -3131,31 +3047,15 @@ fn get_map_elements_selection_keeps_pins_private_and_installs_one_cohort() {
             |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
         )
         .unwrap();
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(
-                ResidentFlatMapDescriptor::new(
-                    2,
-                    FlatMapPhysicalOrder::CanonicalAtBuild,
-                    vec![
-                        ExecutionWord::small(1).unwrap(),
-                        ExecutionWord::small(10).unwrap(),
-                        ExecutionWord::small(2).unwrap(),
-                        ExecutionWord::small(20).unwrap(),
-                    ]
-                    .into_boxed_slice(),
-                )
-                .unwrap(),
-            ))]
-            .into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
-    let map = external_word(1);
+    let (mut owner, map) = canonical_map_owner(
+        &domain,
+        &[
+            ExecutionWord::small(1).unwrap(),
+            ExecutionWord::small(10).unwrap(),
+            ExecutionWord::small(2).unwrap(),
+            ExecutionWord::small(20).unwrap(),
+        ],
+    );
     let dropped = select_resident(&owner, map, &key);
     drop(dropped);
     assert_eq!(
@@ -3492,29 +3392,13 @@ fn operand_local_arithmetic_order_is_bounded_and_keeps_map_keys_exact() {
     );
     resident_float.close();
 
-    let resident_map = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(
-                ResidentFlatMapDescriptor::new(
-                    1,
-                    FlatMapPhysicalOrder::CanonicalAtBuild,
-                    vec![
-                        ExecutionWord::small(1).unwrap(),
-                        ExecutionWord::small(1).unwrap(),
-                    ]
-                    .into_boxed_slice(),
-                )
-                .unwrap(),
-            ))]
-            .into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
-    let resident_map_word = ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap();
+    let (resident_map, resident_map_word) = canonical_map_owner(
+        &domain,
+        &[
+            ExecutionWord::small(1).unwrap(),
+            ExecutionWord::small(1).unwrap(),
+        ],
+    );
     let equal_value = activate(
         &domain,
         &EtfTerm::Map(vec![(
@@ -3557,50 +3441,23 @@ fn resident_flat_map_comparison_respects_canonical_atom_name_order_over_registry
 
     // Resident flat maps F1 = #{b => 10, a => 20} and F2 = #{b => 5, a => 30}
     // In physical order (LoaderMapKeyOrder), b comes before a because b.index() < a.index().
-    let f1_desc = ResidentFlatMapDescriptor::new(
-        2,
-        FlatMapPhysicalOrder::CanonicalAtBuild,
-        vec![
-            b_word,
-            ExecutionWord::small(10).unwrap(),
-            a_word,
-            ExecutionWord::small(20).unwrap(),
-        ]
-        .into_boxed_slice(),
-    )
-    .unwrap();
-
-    let f2_desc = ResidentFlatMapDescriptor::new(
-        2,
-        FlatMapPhysicalOrder::CanonicalAtBuild,
-        vec![
-            b_word,
-            ExecutionWord::small(5).unwrap(),
-            a_word,
-            ExecutionWord::small(30).unwrap(),
-        ]
-        .into_boxed_slice(),
-    )
-    .unwrap();
-
-    let owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![
-                Some(ResidentDescriptorInput::FlatMap(f1_desc)),
-                Some(ResidentDescriptorInput::FlatMap(f2_desc)),
-            ]
-            .into_boxed_slice(),
-            descriptor_capacity: 2,
-        },
-    )
-    .unwrap();
-
-    let f1_word = ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap();
-    let f2_word = ExecutionWord::external(ExternalKind::Boxed, 2, 0).unwrap();
-
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut maps = Vec::new();
+    for values in [[10, 20], [5, 30]] {
+        let map = append_canonical_map_fields(
+            &mut owner,
+            &domain,
+            &mut maps,
+            &[
+                b_word,
+                ExecutionWord::small(values[0]).unwrap(),
+                a_word,
+                ExecutionWord::small(values[1]).unwrap(),
+            ],
+        );
+        maps.push(map);
+    }
+    let (f1_word, f2_word) = (maps[0], maps[1]);
     // Activated cohort for empty semantic capability
     let cohort = domain
         .lease
@@ -3681,49 +3538,23 @@ fn resident_flat_map_comparison_respects_canonical_atom_name_order_over_registry
     // Physical pairs: F3 has [b, d], F4 has [c, a].
     // Canonical keys: F3 has [b, d], F4 has [a, c].
     // Smallest key is 'a' which is unique to F4 -> F4 < F3 (F3 > F4).
-    let f3_desc = ResidentFlatMapDescriptor::new(
-        2,
-        FlatMapPhysicalOrder::CanonicalAtBuild,
-        vec![
-            b_word,
-            ExecutionWord::small(1).unwrap(),
-            d_word,
-            ExecutionWord::small(1).unwrap(),
-        ]
-        .into_boxed_slice(),
-    )
-    .unwrap();
-
-    let f4_desc = ResidentFlatMapDescriptor::new(
-        2,
-        FlatMapPhysicalOrder::CanonicalAtBuild,
-        vec![
-            c_word,
-            ExecutionWord::small(1).unwrap(),
-            a_word,
-            ExecutionWord::small(1).unwrap(),
-        ]
-        .into_boxed_slice(),
-    )
-    .unwrap();
-
-    let owner2 = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![
-                Some(ResidentDescriptorInput::FlatMap(f3_desc)),
-                Some(ResidentDescriptorInput::FlatMap(f4_desc)),
-            ]
-            .into_boxed_slice(),
-            descriptor_capacity: 2,
-        },
-    )
-    .unwrap();
-    let f3_word = ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap();
-    let f4_word = ExecutionWord::external(ExternalKind::Boxed, 2, 0).unwrap();
-
+    let mut owner2 = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let mut maps = Vec::new();
+    for keys in [[b_word, d_word], [c_word, a_word]] {
+        let map = append_canonical_map_fields(
+            &mut owner2,
+            &domain,
+            &mut maps,
+            &[
+                keys[0],
+                ExecutionWord::small(1).unwrap(),
+                keys[1],
+                ExecutionWord::small(1).unwrap(),
+            ],
+        );
+        maps.push(map);
+    }
+    let (f3_word, f4_word) = (maps[0], maps[1]);
     let compare_owner2 =
         |left: ExecutionWord, right: ExecutionWord, purpose: PreparedLexicalSemanticPurpose| {
             let mut workspace = PreparedLexicalSemanticWorkspace::new();
@@ -3858,37 +3689,22 @@ fn flat_map_point_update_and_remove_materializes_canonical_direct_flat() {
 
     // Map: physical slots: [b, 10, a, 20]
     // Canonical order: canonical pair 0 is 'a', canonical pair 1 is 'b'.
-    let descriptor = ResidentFlatMapDescriptor::new(
-        2,
-        FlatMapPhysicalOrder::CanonicalAtBuild,
-        vec![
+    let (mut owner, original_source) = canonical_map_owner(
+        &domain,
+        &[
             b_word,
             ExecutionWord::small(10).unwrap(),
             a_word,
             ExecutionWord::small(20).unwrap(),
-        ]
-        .into_boxed_slice(),
-    )
-    .unwrap();
-
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(descriptor))]
-                .into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
-
+        ],
+    );
+    let capacity = owner.core.as_ref().unwrap().descriptor.young_capacity;
     let grown = owner
         .grow_stopped_inner(
             Some(&domain.lease),
-            Box::new([external_word(1)]),
+            Box::new([original_source]),
             B5Growth {
-                young_capacity: 0,
+                young_capacity: capacity,
                 old_capacity: 0,
                 cold_capacity: 8,
             },
@@ -5433,41 +5249,23 @@ fn retained_binary_pair_has_equal_full_hash_and_distinct_exact_order() {
 fn selected_union_projection_keeps_large_physical_flat_maps_on_fallback() {
     let domain = Domain::new();
     let sizes = [0, 32, 33, 96];
-    let descriptors = sizes
+    let fields = sizes
         .into_iter()
         .map(|pairs| {
-            Some(ResidentDescriptorInput::FlatMap(
-                ResidentFlatMapDescriptor::new(
-                    pairs,
-                    FlatMapPhysicalOrder::CanonicalAtBuild,
-                    (0..pairs)
-                        .flat_map(|key| {
-                            [
-                                ExecutionWord::small(key as i64).unwrap(),
-                                ExecutionWord::small((key + 1) as i64).unwrap(),
-                            ]
-                        })
-                        .collect::<Vec<_>>()
-                        .into_boxed_slice(),
-                )
-                .unwrap(),
-            ))
+            (0..pairs)
+                .flat_map(|key| {
+                    [
+                        ExecutionWord::small(key as i64).unwrap(),
+                        ExecutionWord::small((key + 1) as i64).unwrap(),
+                    ]
+                })
+                .collect::<Vec<_>>()
         })
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
-    let owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: descriptors,
-            descriptor_capacity: sizes.len(),
-        },
-    )
-    .unwrap();
+        .collect::<Vec<_>>();
+    let (owner, roots, _version) = physically_flat_literal_maps(&domain, &fields);
     for (index, pairs) in sizes.into_iter().enumerate() {
         owner
-            .with_owner_term_ref(external_word(index as u32 + 1), |term| {
+            .with_owner_term_ref(roots[index], |term| {
                 assert_eq!(term.class().unwrap(), LexicalTermClass::Map { pairs });
                 for reverse in [false, true] {
                     assert!(matches!(
@@ -6245,176 +6043,7 @@ fn check_flat_map_head_detach(
 }
 
 #[test]
-fn flat_binary_probe_bounds_work_and_keeps_canonical_ordinals() {
-    let domain = Domain::new();
-    let later = atom_registry::intern_atom(&Atom::known("zz_flat_probe"));
-    let earlier = atom_registry::intern_atom(&Atom::known("aa_flat_probe"));
-    assert!(later.index() < earlier.index());
-    let mut children = Vec::new();
-    for key in 0..4096 {
-        children.push(ExecutionWord::small(key).unwrap());
-        children.push(ExecutionWord::small(key + 10_000).unwrap());
-    }
-    for key in [
-        ExecutionWord::atom(later.index()).unwrap(),
-        ExecutionWord::atom(earlier.index()).unwrap(),
-        ExecutionWord::nil(),
-    ] {
-        children.push(key);
-        children.push(ExecutionWord::small(99).unwrap());
-    }
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: {
-                let mut young = FreshDirectInput::empty();
-                append_direct_object(&mut young, direct_float_words(1.0));
-                young
-            },
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![
-                Some(ResidentDescriptorInput::FlatMap(
-                    ResidentFlatMapDescriptor::new(
-                        4099,
-                        FlatMapPhysicalOrder::CanonicalAtBuild,
-                        children.into_boxed_slice(),
-                    )
-                    .unwrap(),
-                )),
-                Some(ResidentDescriptorInput::FlatMap(
-                    ResidentFlatMapDescriptor::new(
-                        3,
-                        FlatMapPhysicalOrder::CanonicalAtBuild,
-                        vec![
-                            ExecutionWord::small(0).unwrap(),
-                            ExecutionWord::nil(),
-                            nil_word(),
-                            ExecutionWord::nil(),
-                            ExecutionWord::nil(),
-                            ExecutionWord::nil(),
-                        ]
-                        .into_boxed_slice(),
-                    )
-                    .unwrap(),
-                )),
-            ]
-            .into_boxed_slice(),
-            descriptor_capacity: 2,
-        },
-    )
-    .unwrap();
-    let float_root = owner
-        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
-        .unwrap();
-    owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(2).unwrap(), 2, float_root)
-        .unwrap();
-    {
-        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
-        let qualified = LiveRegionSemanticSource::qualified_descriptor(
-            &owner,
-            &source,
-            match external_word(1).decode().unwrap() {
-                DecodedExecutionWord::External(reference) => reference,
-                _ => unreachable!(),
-            },
-        )
-        .unwrap();
-        let ResidentDescriptorView::FlatMap(map) = owner
-            .project_descriptor_in_source(qualified, Some(&source))
-            .unwrap()
-        else {
-            panic!("Flat source");
-        };
-        for (ordinal, expected) in [
-            (4095, ExecutionWord::small(4095).unwrap()),
-            (4096, ExecutionWord::atom(earlier.index()).unwrap()),
-            (4097, ExecutionWord::atom(later.index()).unwrap()),
-            (4098, ExecutionWord::nil()),
-        ] {
-            assert_eq!(
-                LiveRegionSemanticSource::flat_map_field_word(map, ordinal).unwrap(),
-                expected
-            );
-        }
-        assert_eq!(
-            LiveRegionSemanticSource::flat_map_field_word(map, 4099 + 4095).unwrap(),
-            ExecutionWord::small(14_095).unwrap()
-        );
-        for (query, expected) in [
-            (ExecutionWord::small(4095).unwrap(), Some(4095)),
-            (ExecutionWord::nil(), Some(4098)),
-            (ExecutionWord::atom(later.index()).unwrap(), None),
-            (ExecutionWord::atom(earlier.index()).unwrap(), None),
-            (ExecutionWord::small(5000).unwrap(), None),
-        ] {
-            let mut work = 0;
-            assert_eq!(
-                find_flat_lookup_immediate_key(
-                    &owner,
-                    &source,
-                    external_word(1),
-                    query,
-                    64,
-                    &mut work
-                )
-                .unwrap(),
-                expected
-            );
-            assert!(work <= 13, "bounded binary probes: {work}");
-        }
-        for budget in [0, 1, 3] {
-            let mut work = 0;
-            assert_eq!(
-                find_flat_lookup_immediate_key(
-                    &owner,
-                    &source,
-                    external_word(1),
-                    ExecutionWord::small(4095).unwrap(),
-                    budget,
-                    &mut work
-                )
-                .unwrap(),
-                None
-            );
-            assert_eq!(work, budget);
-        }
-        let mut work = 0;
-        assert_eq!(
-            find_flat_lookup_immediate_key(
-                &owner,
-                &source,
-                external_word(2),
-                ExecutionWord::small(0).unwrap(),
-                64,
-                &mut work
-            )
-            .unwrap(),
-            None,
-            "a boxed numeric midpoint retains the original exact query"
-        );
-        assert_eq!(work, 1);
-        let mut work = 0;
-        assert_eq!(
-            find_flat_lookup_immediate_key(
-                &owner,
-                &source,
-                float_root,
-                ExecutionWord::small(0).unwrap(),
-                64,
-                &mut work
-            )
-            .unwrap(),
-            None,
-            "a non-map leaf cannot enter the Flat probe"
-        );
-        assert_eq!(work, 0);
-    }
-    owner.close();
-}
-
-#[test]
-fn flat_snapshot_reads_direct_area_and_cold_roots_across_collection() {
+fn flat_snapshot_reads_direct_and_area_roots_across_collection() {
     let domain = Domain::new();
     let map = EtfTerm::Map(vec![
         (EtfTerm::SmallInteger(1), EtfTerm::SmallInteger(10)),
@@ -6435,35 +6064,8 @@ fn flat_snapshot_reads_direct_area_and_cold_roots_across_collection() {
         .enable_admission()
         .unwrap();
 
-    for source in ["direct", "area", "cold"] {
-        let mut owner = if source == "cold" {
-            RegionSetOwner::build(
-                &domain.lease,
-                FreshB5Input {
-                    young: FreshDirectInput::empty(),
-                    old: FreshDirectInput::empty(),
-                    resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(
-                        ResidentFlatMapDescriptor::new(
-                            2,
-                            FlatMapPhysicalOrder::CanonicalAtBuild,
-                            vec![
-                                ExecutionWord::small(1).unwrap(),
-                                ExecutionWord::small(10).unwrap(),
-                                ExecutionWord::small(2).unwrap(),
-                                ExecutionWord::small(20).unwrap(),
-                            ]
-                            .into_boxed_slice(),
-                        )
-                        .unwrap(),
-                    ))]
-                    .into_boxed_slice(),
-                    descriptor_capacity: 1,
-                },
-            )
-            .unwrap()
-        } else {
-            RegionSetOwner::build_empty(&domain.lease).unwrap()
-        };
+    for source in ["direct", "area"] {
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let mut root = match source {
             "direct" => {
                 let mut roots = Vec::new();
@@ -6486,7 +6088,6 @@ fn flat_snapshot_reads_direct_area_and_cold_roots_across_collection() {
                     .unwrap()
                     .exported_roots[0]
             }
-            "cold" => external_word(1),
             _ => unreachable!(),
         };
         for order in [

@@ -84,30 +84,15 @@ fn stopped_flat_map_remove_point_deletes_exact_pair() {
     assert!(later.atom().as_str() > earlier.atom().as_str());
     let later_word = ExecutionWord::atom(later.index()).unwrap();
     let earlier_word = ExecutionWord::atom(earlier.index()).unwrap();
-    let descriptor = ResidentFlatMapDescriptor::new(
-        2,
-        FlatMapPhysicalOrder::CanonicalAtBuild,
-        vec![
+    let (mut owner, source) = canonical_map_owner(
+        &domain,
+        &[
             later_word,
             ExecutionWord::small(30).unwrap(),
             earlier_word,
             ExecutionWord::small(10).unwrap(),
-        ]
-        .into_boxed_slice(),
-    )
-    .unwrap();
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(descriptor))]
-                .into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
-    let source = external_word(1);
+        ],
+    );
     let key = earlier_word;
     let receipt = owner
         .prepare_map_remove_point_receipt(
@@ -1060,20 +1045,28 @@ fn stopped_flat_map_update_publishes_exact_binary_vheap_totals() {
                     BinaryLeaseGeneration::Old,
                     Arc::clone(&old_payload),
                 )),
-                Some(flat_map(0)),
             ]
             .into_boxed_slice(),
             descriptor_capacity: 4,
         },
     )
     .unwrap();
+    let mut retained = vec![
+        owner
+            .direct_execution_word_for_test(DirectSpace::Young, young_index, DirectKind::Boxed)
+            .unwrap(),
+        owner
+            .direct_execution_word_for_test(DirectSpace::Old, old_index, DirectKind::Boxed)
+            .unwrap(),
+    ];
+    let empty_map = append_canonical_map_fields(&mut owner, &domain, &mut retained, &[]);
     let capacities = LiveB5Source::open_region_set_detach(&owner)
         .unwrap()
         .descriptor;
     let grown = owner
         .grow_stopped_inner(
             Some(&domain.lease),
-            Box::new([external_word(3)]),
+            Box::new([empty_map]),
             B5Growth {
                 young_capacity: capacities.young_capacity,
                 old_capacity: capacities.old_capacity,
@@ -1094,7 +1087,7 @@ fn stopped_flat_map_update_publishes_exact_binary_vheap_totals() {
         young_binary_words: scan.young_words,
         old_binary_words: scan.old_words,
     };
-    let mut map = external_word(3);
+    let mut map = grown.roots[0];
     for pair_count in 0..2 {
         let key = ExecutionWord::small((pair_count + 1) as i64).unwrap();
         let receipt = owner

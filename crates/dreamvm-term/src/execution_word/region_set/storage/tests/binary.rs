@@ -483,7 +483,10 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
         )
         .unwrap_or_else(|failure| panic!("single resident import: {:?}", failure.rejection));
     owner = single.owner;
-    assert_eq!(owner.requested_bytes().unwrap(), resident_bytes);
+    assert_eq!(
+        owner.requested_bytes().unwrap(),
+        resident_bytes + size_of::<ContainedResourceDescriptor>()
+    );
     let after_single_reserve = super::b5_families::remaining_cold_slots(&owner);
     assert_eq!(before_import_reserve - after_single_reserve, 1);
     assert_eq!(
@@ -516,7 +519,10 @@ fn fitting_binary_context_build_preserves_roots_reserve_and_refusal() {
         )
         .unwrap_or_else(|failure| panic!("batch resident import: {:?}", failure.rejection));
     owner = batch.owner;
-    assert_eq!(owner.requested_bytes().unwrap(), resident_bytes);
+    assert_eq!(
+        owner.requested_bytes().unwrap(),
+        resident_bytes + 3 * size_of::<ContainedResourceDescriptor>()
+    );
     assert_eq!(
         after_single_reserve - super::b5_families::remaining_cold_slots(&owner),
         2

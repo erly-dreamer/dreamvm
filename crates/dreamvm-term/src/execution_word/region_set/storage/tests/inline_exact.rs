@@ -1035,30 +1035,12 @@ fn wide_flat_equality_prepares_each_atom_permutation_once() {
             ]
         })
         .collect::<Vec<_>>();
-    let descriptor = || {
-        ResidentDescriptorInput::FlatMap(
-            ResidentFlatMapDescriptor::new(
-                keys.len(),
-                FlatMapPhysicalOrder::CanonicalAtBuild,
-                children.clone().into_boxed_slice(),
-            )
-            .unwrap(),
-        )
-    };
-    let owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(descriptor()), Some(descriptor())].into_boxed_slice(),
-            descriptor_capacity: 2,
-        },
-    )
-    .unwrap();
+    let (owner, roots, _version) =
+        physically_flat_literal_maps(&domain, &[children.clone(), children]);
     owner
-        .with_owner_term_ref(external_word(1), |left| {
+        .with_owner_term_ref(roots[0], |left| {
             owner
-                .with_owner_term_ref(external_word(2), |right| {
+                .with_owner_term_ref(roots[1], |right| {
                     let before = super::super::exact_equality::wide_flat_preparations();
                     assert!(left.equivalent_equal(&right).unwrap());
                     assert_eq!(

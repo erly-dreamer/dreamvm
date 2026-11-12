@@ -4257,16 +4257,222 @@ fn native_resource_binary_descriptor(
     binary_storage_lease(generation, BinaryStorage::native_resource(lease))
 }
 
-fn flat_map(pair_count: usize) -> ResidentDescriptorInput {
-    let children = vec![nil_word(); pair_count * 2].into_boxed_slice();
-    ResidentDescriptorInput::FlatMap(
-        ResidentFlatMapDescriptor::new(
-            pair_count,
-            FlatMapPhysicalOrder::CanonicalAtBuild,
-            children,
+// Build fixtures through the production map writer while retaining every
+// source field and caller root across a possible stopped replacement.
+fn append_canonical_map_fields(
+    owner: &mut RegionSetOwner,
+    domain: &Domain,
+    roots: &mut Vec<ExecutionWord>,
+    fields: &[ExecutionWord],
+) -> ExecutionWord {
+    assert_eq!(fields.len() % 2, 0);
+    let mut pairs = fields
+        .chunks_exact(2)
+        .map(|pair| [pair[0], pair[1]])
+        .collect::<Vec<_>>();
+    pairs.sort_by(|left, right| {
+        owner
+            .with_owner_term_ref_pair(left[0], right[0], |left, right| {
+                left.total_cmp(&right).unwrap()
+            })
+            .unwrap()
+    });
+    assert!(
+        pairs.windows(2).all(|pair| owner
+            .with_owner_term_ref_pair(pair[0][0], pair[1][0], |left, right| left
+                .total_cmp(&right)
+                .unwrap())
+            .unwrap()
+            .is_lt()),
+        "fixture map keys must be unique"
+    );
+    let retained = roots.len();
+    let mut inventory = roots.clone();
+    inventory.extend(pairs.into_iter().flatten());
+    let count = inventory.len();
+    let plan = PreparedTermBuildPlan::build(count, |builder, input| {
+        let mut pairs = Vec::new();
+        for index in (retained..count).step_by(2) {
+            pairs.push((
+                builder.existing(input.get(index).unwrap())?,
+                builder.existing(input.get(index + 1).unwrap())?,
+            ));
+        }
+        let map = builder.canonical_map_from_destination_ordered_roots(&pairs)?;
+        builder.select_result(map)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(
+            count,
+            (0..count).collect::<Vec<_>>().into_boxed_slice(),
         )
         .unwrap(),
     )
+    .unwrap();
+    let commit = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            inventory.into_boxed_slice(),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    if let Some(rewritten) = commit.rewritten_existing_roots {
+        roots.copy_from_slice(&rewritten[..retained]);
+    }
+    commit.exported_root
+}
+
+fn canonical_map_owner(
+    domain: &Domain,
+    fields: &[ExecutionWord],
+) -> (RegionSetOwner, ExecutionWord) {
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let map = append_canonical_map_fields(&mut owner, domain, &mut Vec::new(), fields);
+    (owner, map)
+}
+
+// Retain the historical physically Flat shape through a real literal Area.
+// Ordinary canonical map construction promotes these wide inputs to HAMTs.
+fn physically_flat_literal_maps(
+    domain: &Domain,
+    maps: &[Vec<ExecutionWord>],
+) -> (
+    RegionSetOwner,
+    Vec<ExecutionWord>,
+    crate::ResidentPersistentTermStoreVersion,
+) {
+    let fixture = HamtFragmentDomain::new(&domain.vm);
+    let proof = execution_word_proof();
+    let segment = SegmentId::new(1).unwrap();
+    let scalar = |word: ExecutionWord| match word.decode().unwrap() {
+        DecodedExecutionWord::Small(value) => proof.fragment_small(value).unwrap(),
+        DecodedExecutionWord::Atom(index) => proof.fragment_atom(index).unwrap(),
+        DecodedExecutionWord::Nil => proof.fragment_nil(),
+        DecodedExecutionWord::EmptyTuple => proof.fragment_empty_tuple(),
+        _ => panic!("the physical Flat fixture accepts scalar fields"),
+    };
+    let mut version =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain());
+    for (index, fields) in maps.iter().enumerate() {
+        // A persistent value owns one complete Fragment graph. Sibling roots
+        // in one backing cannot be published as independent values.
+        let mut words = Vec::new();
+        let mut starts = Vec::new();
+        let mut roots = Vec::new();
+        assert_eq!(fields.len() % 2, 0);
+        let pairs = fields.len() / 2;
+        let keys_start = words.len();
+        if pairs != 0 {
+            starts.push(proof.fragment_object_start(
+                WordOffset::new(keys_start as u64).unwrap(),
+                FragmentObjectShape::Tuple,
+            ));
+            words.push(
+                proof
+                    .fragment_header(ObjectKind::Tuple, pairs as u64)
+                    .unwrap(),
+            );
+            words.extend(fields.chunks_exact(2).map(|pair| scalar(pair[0])));
+        }
+        let start = words.len();
+        starts.push(proof.fragment_object_start(
+            WordOffset::new(start as u64).unwrap(),
+            FragmentObjectShape::FlatMap,
+        ));
+        words.push(
+            proof
+                .fragment_header(ObjectKind::FlatMap, (pairs + 2) as u64)
+                .unwrap(),
+        );
+        words.push(FragmentStorageWord::from_region_set_scalar(pairs as u64));
+        words.push(if pairs == 0 {
+            proof.fragment_empty_tuple()
+        } else {
+            proof.fragment_local(
+                FragmentReferenceKind::Boxed,
+                segment,
+                WordOffset::new(keys_start as u64).unwrap(),
+            )
+        });
+        words.extend(fields.chunks_exact(2).map(|pair| scalar(pair[1])));
+        roots.push(proof.fragment_root_location(
+            FragmentRootShape::Boxed,
+            segment,
+            WordOffset::new(start as u64).unwrap(),
+        ));
+        let structural = proof.structural_fragment_segment(
+            segment,
+            WordCount::new(words.len() as u64).unwrap(),
+            words,
+            starts,
+        );
+        let (storage, _) = proof
+            .fragment_storage_seal_candidate(vec![structural], roots)
+            .seal()
+            .unwrap()
+            .into_parts();
+        let fragment = fixture
+            .fragment_domain
+            .begin_local(
+                storage,
+                fixture.fragment_domain.empty_local_manifest().unwrap(),
+            )
+            .unwrap()
+            .seal()
+            .unwrap();
+        let value = fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        version = publish_persistent_term_mutation(
+            version
+                .put(OwnedTerm::portable_small(index as i64).unwrap(), value)
+                .unwrap(),
+        );
+    }
+    let values = (0..maps.len())
+        .map(|index| {
+            version
+                .lookup(OwnedTerm::portable_small(index as i64).unwrap())
+                .unwrap()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(values, |atom| {
+        Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+    })
+    .unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let commit = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let roots = commit.exported_roots.into_vec();
+    drop(commit.literal_area_admissions);
+    (owner, roots, version)
+}
+
+// Raw child-carrier fixtures exercise tracing and failure atomicity, not
+// native-record semantics. Every requested edge is a real cold child slot.
+fn cold_compound(children: usize) -> ResidentDescriptorInput {
+    assert!(children > 0);
+    native_record(children - 1)
+}
+
+fn corrupt_cold_compound(owner: &mut RegionSetOwner, slot: NonZeroU32) {
+    let record = owner.core.as_mut().unwrap().cold[slot.get() as usize - 1]
+        .record
+        .native_record_mut();
+    record.children.slots = Box::new([]);
 }
 
 // Raw cold-record custody only. Semantic record tests construct real
@@ -4312,7 +4518,8 @@ fn inhabited_input() -> FreshB5Input {
     FreshB5Input {
         young: direct_input(2, DirectStartShape::Boxed),
         old: direct_input_with_capacity(2, 4, DirectStartShape::Cons),
-        resident_descriptors: vec![Some(flat_map(2)), Some(native_record(2))].into_boxed_slice(),
+        resident_descriptors: vec![Some(cold_compound(4)), Some(native_record(2))]
+            .into_boxed_slice(),
         descriptor_capacity: 2,
     }
 }
@@ -4332,7 +4539,7 @@ fn all_admitted_input(domain: &Domain) -> FreshB5Input {
             Some(port(domain, 13)),
             Some(ordinary_resource()),
             Some(external_pid(domain, 17, 19)),
-            Some(flat_map(2)),
+            Some(cold_compound(4)),
             Some(binary_lease(
                 BinaryLeaseGeneration::Young,
                 Arc::from(vec![0x5a; 1024]),
@@ -4367,7 +4574,8 @@ fn relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[ExecutionWord]>)
     let input = FreshB5Input {
         young: direct_input_with_capacity(4, 6, DirectStartShape::Boxed),
         old: direct_input_with_capacity(2, 6, DirectStartShape::Cons),
-        resident_descriptors: vec![Some(flat_map(2)), Some(native_record(2))].into_boxed_slice(),
+        resident_descriptors: vec![Some(cold_compound(4)), Some(native_record(2))]
+            .into_boxed_slice(),
         descriptor_capacity: 3,
     };
     let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
@@ -4436,7 +4644,7 @@ fn collection_fixture(domain: &Domain) -> CollectionFixture {
         old: FreshDirectInput::empty(),
         resident_descriptors: vec![
             Some(big_int(ResidentBigIntSign::Positive, &[u64::MAX])),
-            Some(flat_map(2)),
+            Some(cold_compound(4)),
             Some(resource(unreachable_resource)),
             Some(native_record(2)),
         ]
@@ -4739,7 +4947,7 @@ fn binary_graph_fixture_with_cold_capacity(
             Some(ResidentDescriptorInput::MatchContext(
                 ResidentMatchContextDescriptor::new(nil_word(), 17, 701).unwrap(),
             )),
-            Some(flat_map(2)),
+            Some(cold_compound(4)),
         ]
         .into_boxed_slice(),
         descriptor_capacity: cold_capacity,
@@ -4929,12 +5137,6 @@ enum DescriptorProjectionState {
         reference: DescriptorReference,
         identity: Pid,
     },
-    FlatMap {
-        reference: DescriptorReference,
-        pair_count: usize,
-        order: FlatMapPhysicalOrder,
-        children: Box<[ExecutionWord]>,
-    },
     LiteralArea {
         reference: DescriptorReference,
         fragment: crate::execution_word::UniqueFragmentIdentity,
@@ -5070,12 +5272,6 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
                 reference,
                 identity: descriptor.identity.clone(),
             },
-            ResidentDescriptorView::FlatMap(descriptor) => DescriptorProjectionState::FlatMap {
-                reference,
-                pair_count: descriptor.pair_count,
-                order: descriptor.order,
-                children: descriptor.children.slots.clone(),
-            },
             ResidentDescriptorView::BinaryLease(descriptor) => {
                 DescriptorProjectionState::BinaryLease {
                     reference,
@@ -5174,35 +5370,28 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
         RegionSetOwner::term_build_cold_capacity(boundary_descriptor, usize::MAX),
         Err(RegionSetTermBuildRejection::Capacity)
     ));
-    // Exhausted Flat replacement must back the next geometric spare slot.
+    // Exhaust a real direct tail so the first replacement grows and the
+    // following replacement uses its geometric reserve.
     let exhausted_domain = Domain::new();
-    let flat = || {
-        ResidentFlatMapDescriptor::new(
-            1,
-            FlatMapPhysicalOrder::CanonicalAtBuild,
-            vec![
-                ExecutionWord::small(1).unwrap(),
-                ExecutionWord::small(10).unwrap(),
-            ]
-            .into_boxed_slice(),
+    let mut exhausted = RegionSetOwner::build_empty(&exhausted_domain.lease).unwrap();
+    let fields = [
+        ExecutionWord::small(1).unwrap(),
+        ExecutionWord::small(10).unwrap(),
+    ];
+    let mut aliases = Vec::new();
+    for _ in 0..2 {
+        let map =
+            append_canonical_map_fields(&mut exhausted, &exhausted_domain, &mut aliases, &fields);
+        aliases.push(map);
+    }
+    exhausted
+        .compact_stopped_roots(
+            &exhausted_domain.lease,
+            RegionSetCollectionKind::Hibernate,
+            &mut aliases,
         )
-        .unwrap()
-    };
-    let mut exhausted = RegionSetOwner::build(
-        &exhausted_domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![
-                Some(ResidentDescriptorInput::FlatMap(flat())),
-                Some(ResidentDescriptorInput::FlatMap(flat())),
-            ]
-            .into_boxed_slice(),
-            descriptor_capacity: 2,
-        },
-    )
-    .unwrap();
-    let mut aliases = [external_word(1), external_word(2)];
+        .unwrap();
+    let mut aliases = [aliases[0], aliases[1]];
     let mut current = aliases[0];
     let key = ExecutionWord::small(1).unwrap();
     let zero_baseline = RegionSetFragmentInstallVHeapBase {
@@ -5279,13 +5468,8 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
         current = roots[2];
         for alias in aliases {
             assert_eq!(
-                exhausted
-                    .map_update_flat_descriptor(alias)
-                    .unwrap()
-                    .1
-                    .children
-                    .slots[1],
-                ExecutionWord::small(10).unwrap()
+                resident_map_pairs(&exhausted, alias),
+                vec![(key, ExecutionWord::small(10).unwrap())]
             );
         }
         assert_eq!(resident_map_pairs(&exhausted, current), vec![(key, value)]);
@@ -5296,35 +5480,21 @@ fn stopped_flat_map_update_point_replaces_inserts_and_preserves_no_op() {
         assert!(!retirement_incident);
     }
     let domain = Domain::new();
-    let descriptor = ResidentFlatMapDescriptor::new(
-        2,
-        FlatMapPhysicalOrder::CanonicalAtBuild,
-        vec![
+    let (mut owner, original_source) = canonical_map_owner(
+        &domain,
+        &[
             ExecutionWord::small(1).unwrap(),
             ExecutionWord::small(10).unwrap(),
             ExecutionWord::small(3).unwrap(),
             ExecutionWord::small(30).unwrap(),
-        ]
-        .into_boxed_slice(),
-    )
-    .unwrap();
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(descriptor))]
-                .into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
+        ],
+    );
     // A stopped growth backs both the direct map tail and spare cold slots.
     // Fitting Flat replacements preserve both already admitted reserves.
     let grown = owner
         .grow_stopped_inner(
             Some(&domain.lease),
-            Box::new([external_word(1)]),
+            Box::new([original_source]),
             B5Growth {
                 young_capacity: 64,
                 old_capacity: 0,
