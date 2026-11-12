@@ -2079,3 +2079,71 @@ fn export_links_follow_current_without_unrelated_load_invalidation() {
     );
     assert!(link.admit().is_none());
 }
+
+#[test]
+fn call_import_routes_keep_distinct_explicit_provider_hints() {
+    use dreamvm_ir::{ExtFunc, Instruction, LabelOffsets, PortableModuleAtomImage};
+    let mut harness = ActivationHarness::new();
+    let atoms =
+        PortableModuleAtomImage::new(vec![atom("hint_caller"), atom("hint_target"), atom("run")])
+            .unwrap();
+    let name = atoms.locus_of(&atom("hint_caller")).unwrap();
+    let target = atoms.locus_of(&atom("hint_target")).unwrap();
+    let function = atoms.locus_of(&atom("run")).unwrap();
+    let unhinted = ExtFunc::new(target, function, 0);
+    let mut hinted = unhinted.clone();
+    hinted.set_bif_ref(BifRef::new(7));
+    let mut process = unhinted.clone();
+    process.set_process_bif(3);
+    let module = Arc::new(DreamModule::with_defaults(
+        atoms,
+        name,
+        vec![],
+        [unhinted.clone(), hinted, process, unhinted]
+            .into_iter()
+            .map(|dest| Instruction::CallExt { arity: 0, dest })
+            .collect(),
+        LabelOffsets::new(),
+    ));
+    let info = module.loaded_info();
+    activate_portable_and_commit(&mut harness, module, info);
+    let lease = harness
+        .server
+        .admit_current_module(&atom("hint_caller"))
+        .unwrap();
+    let module = lease.module();
+    let target = |offset: usize| match &module.module().instructions[offset] {
+        Instruction::CallExt { dest, .. } => dest,
+        _ => unreachable!(),
+    };
+    let first = module.call_import(target(0)).unwrap();
+    first.record_route(1);
+    assert_eq!(
+        module.call_import(target(3)).unwrap().route(),
+        1,
+        "identical provider authority shares its fact"
+    );
+    assert_eq!(
+        module.call_import(target(1)).unwrap().route(),
+        0,
+        "static hint cannot inherit unhinted PureUser"
+    );
+    assert_eq!(
+        module.call_import(target(2)).unwrap().route(),
+        0,
+        "process hint cannot inherit unhinted PureUser"
+    );
+    assert!(
+        std::ptr::eq(
+            first.export(),
+            module.call_import(target(1)).unwrap().export()
+        ),
+        "MFA export authority remains shared"
+    );
+    let mut stale = target(1).clone();
+    stale.import_index = target(0).import_index;
+    assert!(
+        module.call_import(&stale).is_none(),
+        "lookup rejects an explicit hint paired with another route slot"
+    );
+}

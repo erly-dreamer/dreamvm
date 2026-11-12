@@ -2671,7 +2671,7 @@ impl NativeLocalCallLoan<'_, '_> {
             || Dispatcher::module_may_intercept(target_module.atom().as_str())
             || module
                 .call_import(dest)
-                .is_none_or(|import| import.route() != ImportRoute::PureUser as u64)
+                .is_none_or(|import| ImportRoute::decode(import.route()) != ImportRoute::PureUser)
             || module
                 .call_import(dest)
                 .and_then(|import| import.export().cached_admit())

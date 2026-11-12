@@ -461,9 +461,8 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
     // may trust, with no per-consumer version check, and an untrusted module is
     // byte-identical to one with no `Type` chunk (guards do their job).
 
-    let call_imports = crate::module::bind_call_imports(&mut instructions);
+    crate::module::bind_call_imports(&mut instructions);
     Ok(DreamModule {
-        call_imports,
         atom_image,
         name,
         imports,

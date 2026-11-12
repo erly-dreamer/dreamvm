@@ -242,7 +242,10 @@ and module links. Each module cell publishes a preallocated weak observer on the
 current-record writes and clears on removal. A per-MFA export link lazily
 resolves only its current generation; admission rechecks current publication
 after acquiring the lease. Unrelated module loads do not invalidate that link.
-Neither idle links nor their cached targets retain callable generations.
+Activated imports qualify the exact portable MFA and explicit provider hint.
+Their interpreter-owned facts assume the VM's frozen provider tables and never
+cache wrapper-loaded state. Neither idle links nor their cached targets retain
+callable generations.
 Entry retirement clears publication even when active code keeps the directory
 alive. Local funs that do not match current still use the canonical old/purge
 admission transaction. Native entry guards continue to use the callable epoch.

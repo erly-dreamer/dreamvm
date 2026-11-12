@@ -466,7 +466,7 @@ defined by the JIT and AOT architecture.
 
 - the module name and functions in code order;
 - a flat instruction vector and dense `LabelOffsets` table;
-- a deduplicated lowered call-import table, separate from declared imports;
+- compact lowered external-call indices, separate from declared imports;
 - one complete `PortableModuleTermImage` containing the exact source `LitT`
   prefix followed by deterministic appended roots;
 - reflection metadata from `ExpT`, `Attr`, `CInf`, and the module digest;
@@ -482,7 +482,8 @@ information for stacktraces without putting source metadata on every
 instruction.
 
 Lowering, relocatable decoding and synthetic construction bind each static
-external call to a compact import slot. These derived slots carry no VM or
+external call to a compact import slot. Activation constructs its descriptors
+without adding a portable module header or table. These derived slots carry no VM or
 code authority and are reconstructed rather than serialized. Runtime activation
 checks the exact module/function loci and arity before using a slot; unused
 declared imports retain their original loader table and ordering.

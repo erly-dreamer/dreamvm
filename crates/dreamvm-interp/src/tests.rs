@@ -7212,7 +7212,14 @@ fn make_code_module(
 #[test]
 fn call_resolution_survives_a_poisoned_code_server() {
     let atoms = Arc::new(make_atom_table());
-    let activation = TestCodeActivation::new(Arc::clone(&atoms));
+    let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+    let caller = Arc::new(portable_empty_module(
+        erly_symbols::Atom::known("poison_caller"),
+        vec![],
+        dreamvm_ir::LabelOffsets::new(),
+    ));
+    let info = caller.loaded_info();
+    let caller = ExecutionModuleOwner::activated(activation.publish(caller, info, None));
     let server = Arc::clone(&activation.server);
     let poisoned = std::thread::spawn(move || {
         let _guard = server.lock().expect("fresh lock");
@@ -7223,7 +7230,7 @@ fn call_resolution_survives_a_poisoned_code_server() {
     assert!(activation.server.is_poisoned());
 
     let module = atoms.intern("never_loaded").expect("atom");
-    assert!(acquire_external_fun_generation(&module, Some(&activation.server)).is_none());
+    assert!(acquire_external_fun_generation(&module, Some(&activation.server), &caller).is_none());
 }
 
 #[test]

@@ -158,7 +158,9 @@ use dreamvm_term::{AtomIndex, BifRef, Pid};
 use erly_symbols::Atom;
 use thiserror::Error;
 mod error;
+mod import_route;
 mod intercept;
+use import_route::ImportRoute;
 mod resident;
 pub use dispatch::bit_syntax::ResidentBinaryMatchRequest;
 use dispatch::bit_syntax::{
@@ -829,7 +831,7 @@ impl<'a> From<&'a ProcessServices> for ProcessServicesCtx<'a> {
 /// chain rather than in one of the BIF dispatch tables.
 ///
 /// This descriptor list is both the admission authority used by
-/// [`Dispatcher::run_intercept_chain`] and the enumerable inventory used to
+/// [`Dispatcher::dispatch_intercept_id`] and the enumerable inventory used to
 /// construct a VM's hidden native-entry catalog. Keeping those two consumers
 /// on the same rows prevents direct process entry from drifting away from the
 /// ordinary `CallExt` intercept surface.
@@ -9359,14 +9361,6 @@ impl DispatchSite {
     }
 }
 
-// Immutable per-import classification, separate from current code publication.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ImportRoute {
-    Unclassified = 0,
-    PureUser = 1,
-    Complex = 2,
-}
-
 /// Lowered registry hints carried together through one MFA dispatch preflight.
 struct MfaDispatchHints {
     static_bif: Option<BifRef>,
@@ -17374,11 +17368,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let Some(import) = module.call_import(dest) else {
             return ImportRoute::Complex;
         };
-        match import.route() {
-            1 => return ImportRoute::PureUser,
-            2 => return ImportRoute::Complex,
-            _ => {}
+        let cached = ImportRoute::decode(import.route());
+        if cached != ImportRoute::Unclassified {
+            return cached;
         }
+        let Some(ctx) = self.proc_ctx.as_ref() else {
+            return ImportRoute::Complex;
+        };
         let name = module
             .atom(dest.module)
             .expect("bound target module")
@@ -17389,21 +17385,67 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .expect("bound target function")
             .atom()
             .as_str();
-        let pure = !Self::module_may_intercept(name)
-            && dest.bif_ref().is_none()
-            && dest.process_bif_index().is_none()
-            && self.bif_table.lookup(name, function, dest.arity).is_none()
-            && self.proc_ctx.as_ref().is_some_and(|ctx| {
-                ctx.process_bif_table
-                    .lookup(name, function, dest.arity)
-                    .is_none()
+        // These wrappers make argument-dependent decisions before the ordinary
+        // intercept/provider point. Keep their complete canonical ingress.
+        let wrapper = matches!(
+            name,
+            "gen_tcp"
+                | "gen_udp"
+                | "gen_sctp"
+                | "inet_tcp"
+                | "inet6_tcp"
+                | "local_tcp"
+                | "inet_udp"
+                | "inet6_udp"
+                | "local_udp"
+                | "inet"
+                | "prim_inet"
+                | "erl_debugger"
+                | "erts_debug"
+        ) || (name == "maps" && function == "iterator" && dest.arity == 2);
+        let intercept = Self::resolve_intercept_id(name, function, dest.arity);
+        let static_bif = if dest.process_bif_index().is_some() {
+            None
+        } else {
+            dest.bif_ref()
+                .or_else(|| self.bif_table.lookup(name, function, dest.arity))
+        };
+        let process_index = if static_bif.is_some() {
+            None
+        } else {
+            dest.process_bif_index()
+                .map(|i| i as usize)
+                .or_else(|| ctx.process_bif_table.lookup(name, function, dest.arity))
+        };
+        let requires_wrapper = static_bif.is_some_and(|bif| self.bif_table.requires_wrapper(bif))
+            || process_index.is_some_and(|index| {
+                process_bif_target_requires_wrapper(ctx.process_bif_table, index, name)
+                    || ctx.process_bif_table.rustler_call(index).is_some()
             });
-        let route = if pure {
+        let route = if wrapper || requires_wrapper {
+            ImportRoute::Complex
+        } else if let Some(id) = intercept {
+            ImportRoute::Intercept(id)
+        } else if let Some(bif) = static_bif {
+            ImportRoute::Static(bif)
+        } else if let Some(index) = process_index {
+            u32::try_from(index).map_or(ImportRoute::Complex, |index| {
+                ImportRoute::Process(
+                    index,
+                    original_mfa_entry_dispatch(
+                        self.bif_table,
+                        module.atom(dest.module).expect("bound module").atom(),
+                        module.atom(dest.function).expect("bound function").atom(),
+                        dest.arity,
+                    ),
+                )
+            })
+        } else if name != "ets" && !Self::module_may_intercept(name) {
             ImportRoute::PureUser
         } else {
             ImportRoute::Complex
         };
-        import.record_route(route as u64);
+        import.record_route(route.encode());
         route
     }
 
@@ -17430,16 +17472,23 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
     }
 
-    fn try_linked_user_call(
+    fn try_direct_import_call(
         &mut self,
         dest: &ExtFunc,
         module: &ExecutionModuleDispatchBorrow,
         tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        if self.call_import_route(module.activated_module(), dest) != ImportRoute::PureUser
-            || self.call_prebody_stop_due()
+        let route = self.call_import_route(module.activated_module(), dest);
+        if !matches!(
+            route,
+            ImportRoute::PureUser
+                | ImportRoute::Static(_)
+                | ImportRoute::Process(..)
+                | ImportRoute::Intercept(_)
+        ) || self.call_prebody_stop_due()
             || self.process.has_retained_native_callers()
             || self.process.save_calls_depth.is_some()
+            || self.process.gates.saved_call_refresh_pending()
             || !self.selected_call_trace_is_idle()
             || dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
             || dreamvm_bif_erlang::debugger::attached()
@@ -17451,6 +17500,61 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         {
             return None;
         }
+        let site = if tail {
+            DispatchSite::CallExtOnly
+        } else {
+            DispatchSite::CallExt
+        };
+        if route != ImportRoute::PureUser {
+            let _caught = dreamvm_resources::CaughtDispatch::new();
+            let target_module = module.atom(dest.module);
+            let target_function = module.atom(dest.function);
+            let handled = if let ImportRoute::Intercept(id) = route {
+                self.dispatch_intercept_id(
+                    id,
+                    target_module.atom().as_str(),
+                    target_function.atom().as_str(),
+                    dest.arity,
+                    site,
+                )
+            } else {
+                None
+            };
+            let outcome = match handled {
+                Some(outcome) => outcome,
+                None => self.dispatch_provider_after_intercept(
+                    target_module.atom(),
+                    target_function.atom(),
+                    dest.arity,
+                    site,
+                    MfaDispatchHints {
+                        static_bif: match route {
+                            ImportRoute::Static(bif) => Some(bif),
+                            _ => dest.bif_ref(),
+                        },
+                        process_bif: match route {
+                            ImportRoute::Process(index, _) => Some(index),
+                            _ => dest.process_bif_index(),
+                        },
+                    },
+                    tail.then_some(module),
+                ),
+            };
+            return Some(match outcome {
+                MfaDispatchOutcome::Handled(step) => step,
+                MfaDispatchOutcome::FallThrough => {
+                    if tail {
+                        self.op_call_ext_only_user_module_fallback(
+                            dest,
+                            target_module,
+                            target_function,
+                        )
+                    } else {
+                        self.op_call_ext_user_module_fallback(dest, target_module, target_function)
+                    }
+                }
+            });
+        }
         let export = module.activated_module().call_import(dest)?.export();
         let (owner, entry_ip) = if let Some(lease) = self.cur_module.owner().callable_lease()
             && let Some(ip) = export.entry_for_current(lease)
@@ -17460,6 +17564,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let (lease, ip) = export.admit()?;
             (ExecutionModuleOwner::callable(lease), ip)
         };
+        trace_dispatch(
+            site.trace_label(),
+            module.atom(dest.module).atom().as_str(),
+            module.atom(dest.function).atom().as_str(),
+            dest.arity,
+            DispatchOutcome::UserModule,
+        );
         if tail {
             self.enter_tail_module(owner);
             self.process.x_regs[dest.arity as usize..].fill(self.process.nil_word);
@@ -17515,10 +17626,21 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
         if let Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } =
             instruction
-            && self.process.save_calls_depth.is_none()
-            && self.call_import_route(owner.activated_module(), dest) == ImportRoute::PureUser
         {
-            return ordinary;
+            let dispatch = match self.call_import_route(owner.activated_module(), dest) {
+                ImportRoute::PureUser => Some(None),
+                ImportRoute::Process(_, entry) => Some(entry),
+                ImportRoute::Static(bif) => Some(self.bif_table.saved_call_dispatch(bif)),
+                _ => None,
+            };
+            if let Some(dispatch) = dispatch {
+                return select_original_entry_debit(
+                    ordinary,
+                    true,
+                    self.process.save_calls_depth.is_some(),
+                    dispatch,
+                );
+            }
         }
         // OTP lowers these original exports to apply instructions. Keep a
         // custom provider's descriptor authoritative, and inspect the target
@@ -18526,7 +18648,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// [`dreamvm_ir::ExtFunc::process_bif_index`]. It is consumed only after
     /// all intercepts that precede process-BIF dispatch have had a chance to
     /// fire.
-    /// Whether any arm of [`Self::run_intercept_chain`] can claim a call into
+    /// Whether any arm of [`Self::dispatch_intercept_id`] can claim a call into
     /// `module_name`.
     ///
     /// Each arm of that chain begins by rejecting every module but its own, so
@@ -18584,210 +18706,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 | "error_logger"
                 | "records"
         )
-    }
-
-    /// The ordered intercept chain: the arms `dispatch_resolved_mfa` runs
-    /// before the BIF tables, in the order their doc comments require.
-    ///
-    /// Every arm keys on a specific module, which is why the funnel skips this
-    /// whole chain for a module no arm can claim -- see
-    /// [`Self::module_may_intercept`]. Returns `None` when no arm claimed the
-    /// call, in which case the funnel continues to the static BIF table.
-    ///
-    /// Selected call preflight completes matching and tracer publication
-    /// before this chain can invoke an intercept body.
-    fn run_intercept_chain(
-        &mut self,
-        module_name: &str,
-        func_name: &str,
-        dest_arity: u32,
-        arity: u32,
-        site: DispatchSite,
-    ) -> Option<MfaDispatchOutcome> {
-        use MfaDispatchOutcome::Handled;
-        let is_tail = site.is_tail();
-
-        // This shared funnel has already qualified wrapper readiness and the
-        // original MFA's selected trace preflight.
-        if let Some(result) =
-            self.try_intercept_direct_classic_birth(module_name, func_name, arity, is_tail)
-        {
-            return Some(Handled(result));
-        }
-        if let Some(result) = self.try_intercept_init_stop(module_name, func_name, arity, site) {
-            return Some(Handled(result));
-        }
-        // --- Ordered intercept chain (shared with the direct CallExt path) ---
-        // erlang:hibernate/{0,3}: /0 parks + resumes, /3 discards the stack and
-        // re-enters via apply(M,F,A). Shared between tail/non-tail (the stack
-        // discard makes them behaviourally identical).
-        if let Some(res) = self.try_intercept_hibernate(module_name, func_name, arity) {
-            return Some(Handled(res));
-        }
-        // Pdict intercept: erlang:{get,put,erase,get_keys}. The BIF table holds
-        // misroute stubs for these (is_builtin/3 + IR-lowering bookkeeping), so
-        // the intercept must fire before the BIF lookup below.
-        if module_name == "erlang" && Self::is_pdict_intercept(func_name, arity) {
-            return Some(Handled(
-                self.dispatch_selected_pdict_intercept(func_name, arity, is_tail),
-            ));
-        }
-        if let Some(intercept) = native_entry_intercept_kind(module_name, func_name, arity)
-            && intercept != NativeEntryInterceptKind::Send
-        {
-            // Static apply exports are instructions. OTP also flattens a
-            // nested MFA apply/3 in beam_common.c::apply/fixed_apply. Other
-            // dynamic exports enter the real erlang wrapper, whose function
-            // ingress, code generation and error frames remain authoritative.
-            let instruction = site.is_direct()
-                || (intercept == NativeEntryInterceptKind::Apply3
-                    && matches!(
-                        site,
-                        DispatchSite::Apply | DispatchSite::ApplyLast | DispatchSite::Apply3 { .. }
-                    ));
-            if !instruction {
-                return Some(MfaDispatchOutcome::FallThrough);
-            }
-            let result = match intercept {
-                NativeEntryInterceptKind::Apply2 => {
-                    self.try_intercept_apply2(module_name, func_name, arity, is_tail)
-                }
-                NativeEntryInterceptKind::Apply3 => {
-                    self.try_intercept_apply3(module_name, func_name, arity, is_tail)
-                }
-                NativeEntryInterceptKind::Send => {
-                    unreachable!("send retains its ordered intercept position")
-                }
-            };
-            return Some(Handled(result.expect(
-                "the native-entry intercept authority selects a claiming body",
-            )));
-        }
-
-        if let Some(res) = self.try_intercept_code(module_name, func_name, dest_arity, arity, site)
-        {
-            return Some(Handled(res));
-        }
-        if let Some(res) =
-            self.try_intercept_init(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Some(Handled(res));
-        }
-        if let Some(res) =
-            self.try_intercept_net_kernel_child(module_name, func_name, arity, is_tail)
-        {
-            return Some(Handled(res));
-        }
-        if let Some(res) =
-            self.try_intercept_net_kernel(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Some(Handled(res));
-        }
-        if let Some(res) =
-            self.try_intercept_erl_prim_loader(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Some(Handled(res));
-        }
-        if let Some(res) = self.try_intercept_inet_gethost_native(
-            module_name,
-            func_name,
-            dest_arity,
-            arity,
-            is_tail,
-        ) {
-            return Some(Handled(res));
-        }
-        // Embedded-OTP read paths (`file`/`prim_file` read_file/open over the
-        // virtual root) must be checked before the on-disk `file` intercept and
-        // the `prim_file` BIF, which would `open` a nonexistent OS path.
-        if let Some(res) =
-            self.try_intercept_embedded_file(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Some(Handled(res));
-        }
-        if let Some(res) =
-            self.try_intercept_file(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Some(Handled(res));
-        }
-
-        if let Some(res) =
-            self.try_intercept_os_mon(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Some(Handled(res));
-        }
-        if let Some(res) = self.try_intercept_application_controller(
-            module_name,
-            func_name,
-            dest_arity,
-            arity,
-            is_tail,
-        ) {
-            return Some(Handled(res));
-        }
-        // Must run before `release_handler.beam`'s `do_install_release` ever
-        // gets a chance to reach `heart:set_cmd/1` -- see the doc comment.
-        if let Some(res) =
-            self.try_intercept_release_handler_install(module_name, func_name, arity, is_tail)
-        {
-            return Some(Handled(res));
-        }
-        if let Some(res) = self.try_intercept_heart(module_name, func_name, arity, is_tail) {
-            return Some(Handled(res));
-        }
-        if let Some(res) =
-            self.try_intercept_standard_error(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Some(Handled(res));
-        }
-        if let Some(res) =
-            self.try_intercept_runtime_bif(module_name, func_name, dest_arity, arity, site)
-        {
-            return Some(Handled(res));
-        }
-        if let Some(res) =
-            self.try_intercept_port(module_name, func_name, dest_arity, arity, is_tail, site)
-        {
-            return Some(Handled(res));
-        }
-        if native_entry_intercept_kind(module_name, func_name, arity)
-            == Some(NativeEntryInterceptKind::Send)
-            && let Some(res) =
-                self.try_intercept_send(module_name, func_name, dest_arity, arity, is_tail, site)
-        {
-            return Some(Handled(res));
-        }
-        if let Some(res) = self.try_intercept_monitor_port(module_name, func_name, arity, is_tail) {
-            return Some(Handled(res));
-        }
-        if let Some(res) = self.try_intercept_port_signal(module_name, func_name, arity, is_tail) {
-            return Some(Handled(res));
-        }
-        if let Some(res) = self.try_intercept_demonitor_port(module_name, func_name, arity, is_tail)
-        {
-            return Some(Handled(res));
-        }
-        if let Some(res) =
-            self.try_intercept_inet_controlling_process(module_name, func_name, arity, is_tail)
-        {
-            return Some(Handled(res));
-        }
-        if let Some(res) =
-            self.try_intercept_persistent_term(module_name, func_name, dest_arity, arity, is_tail)
-        {
-            return Some(Handled(res));
-        }
-        // unicode:characters_to_{binary,list}/2 with a UTF-16 / UTF-32 encoding:
-        // redirect to the pure-Erlang `*_int/2` (the C BIF's `BIF_TRAP2` target).
-        // Must fire BEFORE the static BIF table so the native `/2` BIF (which
-        // handles only utf8/latin1) does not shadow the conversion.
-        if let Some(res) =
-            self.try_intercept_unicode_encoding_trap(module_name, func_name, arity, is_tail)
-        {
-            return Some(Handled(res));
-        }
-
-        None
     }
 
     fn dispatch_resolved_mfa(
@@ -19198,16 +19116,46 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // a module no arm can claim skips all of it rather than paying every
         // arm's compare. That is the common case: every ordinary library and
         // user module reaches its BIF or its bytecode through this funnel.
-        let intercepts_admitted = Self::module_may_intercept(module_name);
-        if intercepts_admitted {
-            // Selected call trace preflight already ran before this intercept
-            // chain and captured the entry snapshot and return trace mark.
-            let outcome = self.run_intercept_chain(module_name, func_name, dest_arity, arity, site);
-            if let Some(outcome) = outcome {
-                return outcome;
-            }
+        if let Some(id) = self.intercept_id_for_site(module_name, func_name, arity, site)
+            && let Some(outcome) =
+                self.dispatch_intercept_id(id, module_name, func_name, arity, site)
+        {
+            return outcome;
         }
 
+        self.dispatch_provider_after_intercept(
+            module,
+            function,
+            arity,
+            site,
+            MfaDispatchHints {
+                static_bif: static_bif_hint,
+                process_bif: process_bif_hint,
+            },
+            original_lender,
+        )
+    }
+
+    fn dispatch_provider_after_intercept(
+        &mut self,
+        module: &Atom,
+        function: &Atom,
+        arity: u32,
+        site: DispatchSite,
+        hints: MfaDispatchHints,
+        original_lender: Option<&ExecutionModuleDispatchBorrow>,
+    ) -> MfaDispatchOutcome {
+        use MfaDispatchOutcome::{FallThrough, Handled};
+        let module_name = module.as_str();
+        let func_name = function.as_str();
+        let dest_arity = arity;
+        let arg_count = arity as usize;
+        let trace_label = site.trace_label();
+        let is_tail = site.is_tail();
+        let MfaDispatchHints {
+            static_bif: static_bif_hint,
+            process_bif: process_bif_hint,
+        } = hints;
         // --- Static BIF table ---
         // maps:iterator/2 with a fun Order is the higher-order form: skip the
         // regular BIF (atom Order only). The default runtime serves it through
@@ -21062,7 +21010,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // The opcode `arity` operand and `dest.arity` are the same value for a
         // well-formed CallExt; `dispatch_resolved_mfa` keys on `dest.arity`.
         debug_assert_eq!(*arity, dest.arity);
-        if let Some(step) = self.try_linked_user_call(dest, module, false) {
+        if let Some(step) = self.try_direct_import_call(dest, module, false) {
             return step;
         }
         // Borrow the MFA name views directly from `dest`. `dest` is rooted in
@@ -21469,7 +21417,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // The opcode `arity` operand and `dest.arity` are the same value for a
         // well-formed CallExtOnly; `dispatch_resolved_mfa` keys on `dest.arity`.
         debug_assert_eq!(*arity, dest.arity);
-        if let Some(step) = self.try_linked_user_call(dest, module, true) {
+        if let Some(step) = self.try_direct_import_call(dest, module, true) {
             return step;
         }
         let target_module = module.atom(dest.module);

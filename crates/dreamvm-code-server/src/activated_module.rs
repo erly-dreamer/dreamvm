@@ -76,7 +76,7 @@ impl ActivatedNifDescriptor {
 pub struct ActivatedExecutionModule {
     module: Arc<DreamModule>,
     links: Arc<crate::CodeServerLinkDirectory>,
-    imports: Box<[ActivatedImport]>,
+    imports: Box<[Option<ActivatedImport>]>,
     atoms: Box<[AtomIndex]>,
     vm: VmIdentityDomain,
     literals: ActivatedModuleLiteralCohort,
@@ -100,6 +100,7 @@ pub struct ActivatedExecutionModule {
 /// One import's permanent export link and interpreter-owned route fact.
 #[doc(hidden)]
 pub struct ActivatedImport {
+    target: dreamvm_ir::ExtFunc,
     export: Arc<crate::ExportLinkCell>,
     route: AtomicU64,
 }
@@ -113,7 +114,8 @@ impl ActivatedImport {
     pub fn route(&self) -> u64 {
         self.route.load(Ordering::Relaxed)
     }
-    /// Record only VM-lifetime provider facts, never module-loaded state.
+    /// Record only facts from this VM's fixed providers and exact lowered hint.
+    /// Module-loaded state is never a route fact.
     pub fn record_route(&self, route: u64) {
         self.route.store(route, Ordering::Relaxed);
     }
@@ -318,11 +320,39 @@ impl ActivatedExecutionModule {
                     .into_boxed_slice(),
             );
         }
+        let call_targets = || {
+            module
+                .instructions
+                .iter()
+                .filter_map(|instruction| match instruction {
+                    dreamvm_ir::Instruction::CallExt { dest, .. }
+                    | dreamvm_ir::Instruction::CallExtOnly { dest, .. } => Some(dest),
+                    _ => None,
+                })
+        };
+        // Bound constructor indices are dense. An unbound or stale synthetic
+        // target can still use canonical resolution, without oversized tables.
+        let import_count = call_targets()
+            .filter_map(|target| target.import_index)
+            .map(|index| index as usize)
+            .filter(|index| *index < module.instructions.len())
+            .max()
+            .map_or(0, |index| index + 1);
         let mut imports = Vec::new();
         imports
-            .try_reserve_exact(module.call_imports().len())
+            .try_reserve_exact(import_count)
             .map_err(|_| ActivatedExecutionModuleBuildRejection::Allocation)?;
-        for target in module.call_imports() {
+        imports.resize_with(import_count, || None);
+        for target in call_targets() {
+            let Some(slot) = target
+                .import_index
+                .and_then(|index| imports.get_mut(index as usize))
+            else {
+                continue;
+            };
+            if slot.is_some() {
+                continue;
+            }
             let module_name = module
                 .atom_image
                 .get(target.module)
@@ -331,7 +361,8 @@ impl ActivatedExecutionModule {
                 .atom_image
                 .get(target.function)
                 .ok_or(ActivatedExecutionModuleBuildRejection::AtomIdentity)?;
-            imports.push(ActivatedImport {
+            *slot = Some(ActivatedImport {
+                target: target.clone(),
                 export: links.intern_export(module_name, function, target.arity),
                 route: AtomicU64::new(0),
             });
@@ -686,13 +717,22 @@ impl ActivatedExecutionModule {
     #[doc(hidden)]
     pub fn call_import(&self, target: &dreamvm_ir::ExtFunc) -> Option<&ActivatedImport> {
         let index = target.import_index? as usize;
-        let original = self.module.call_imports().get(index)?;
-        if (original.module, original.function, original.arity)
-            != (target.module, target.function, target.arity)
-        {
+        let import = self.imports.get(index)?.as_ref()?;
+        let original = &import.target;
+        if (
+            original.module,
+            original.function,
+            original.arity,
+            original.bif_slot,
+        ) != (
+            target.module,
+            target.function,
+            target.arity,
+            target.bif_slot,
+        ) {
             return None;
         }
-        self.imports.get(index)
+        Some(import)
     }
 
     /// Borrow the exact code server's permanent link directory.

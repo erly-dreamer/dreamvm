@@ -124,8 +124,11 @@ identities before semantic work continues.
 ## Calls, BIFs, and effects
 
 External call dispatch consults registered BIF and process-BIF providers before
-executing loaded OTP native stubs. Context-dependent intercepts delegate to the
-subsystem that owns the behavior. Atom admission uses the VM atom table through
+executing loaded OTP native stubs. Compact per-import routes retain the VM's fixed provider classification and
+explicit lowered hint identity. Ordinary ready imports skip the generic MFA
+preflight only while stop, tracing, saved-call, debugger and retained-native
+controls are idle. Context-dependent intercepts select one indexed family and
+delegate argument decisions to the subsystem that owns the behavior. Atom admission uses the VM atom table through
 canonical process providers. Local calls to registered public native entries
 use ordinary tracing, exact generation, arguments and return frames; private
 NIF registrations bind actual `nif_start` instructions.
