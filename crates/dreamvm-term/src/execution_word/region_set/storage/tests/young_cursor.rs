@@ -9,11 +9,21 @@ fn owner(domain: &Domain) -> RegionSetOwner {
         FreshB5Input {
             young,
             old: FreshDirectInput::empty(),
-            resident_descriptors: Box::new([Some(float(1.0)), Some(float(2.0))]),
+            resident_descriptors: Box::new([Some(cold_integer(1)), Some(cold_integer(2))]),
             descriptor_capacity: 3,
         },
     )
     .unwrap()
+}
+
+fn alloc_cold_integer(
+    cursor: &mut YoungCursor<'_>,
+    seed: u64,
+) -> Result<ExecutionWord, YoungAllocError> {
+    let ResidentDescriptorInput::BigInt(record) = cold_integer(seed) else {
+        unreachable!()
+    };
+    cursor.alloc_cold_record(ColdRecord::BigInt(record))
 }
 
 #[test]
@@ -47,8 +57,18 @@ fn young_cursor_restores_odd_nibble_reused_and_appended_cold_slots() {
     };
     {
         let mut cursor = segment.open_young_cursor().unwrap().unwrap();
-        let reused = cursor.alloc_float(3.0).unwrap();
-        let appended = cursor.alloc_float(4.0).unwrap();
+        let reused = alloc_cold_integer(&mut cursor, 3).unwrap();
+        let appended = alloc_cold_integer(&mut cursor, 4).unwrap();
+        assert!(
+            matches!(reused.decode().unwrap(), DecodedExecutionWord::External(reference) if reference.owner_slot() == 2)
+        );
+        assert!(
+            matches!(appended.decode().unwrap(), DecodedExecutionWord::External(reference) if reference.owner_slot() == 3)
+        );
+        assert!(matches!(
+            cursor.next_cold_slot(),
+            Err(YoungAllocError::OutOfSpace { .. })
+        ));
         cursor.alloc_cons(reused, appended).unwrap();
         assert!(matches!(
             cursor.alloc_tuple_from_slice(&[tuple; 32]),
@@ -832,7 +852,7 @@ fn young_cursor_persistent_copy_failure_keeps_fresh_chain_unpublished() {
             cursor.copy_persistent_root(&source),
             Err(YoungAllocError::OutOfSpace { .. })
         ));
-        cursor.alloc_float(1.0).unwrap();
+        alloc_cold_integer(&mut cursor, 1).unwrap();
         assert!(cursor.commit().is_err());
         assert_eq!(owner_projection_state(segment.owner()), before);
     }
@@ -867,7 +887,7 @@ fn young_cursor_measured_cold_admission_grows_empty_and_full_directories() {
     let mut state = RegionSetSegmentState::default();
     let mut segment = owner.open_segment(&mut state);
     assert!(segment.reserve_cold_slots(1).unwrap());
-    let first = build_young(&mut segment, |cursor| cursor.alloc_float(1.25))
+    let first = build_young(&mut segment, |cursor| alloc_cold_integer(cursor, 1))
         .unwrap()
         .unwrap();
     let generation = segment.owner().core.as_ref().unwrap().cold[0].generation;
@@ -878,7 +898,7 @@ fn young_cursor_measured_cold_admission_grows_empty_and_full_directories() {
         segment.owner().core.as_ref().unwrap().cold[0].generation,
         generation
     );
-    let second = build_young(&mut segment, |cursor| cursor.alloc_float(2.5))
+    let second = build_young(&mut segment, |cursor| alloc_cold_integer(cursor, 2))
         .unwrap()
         .unwrap();
     assert_eq!(segment.owner().core.as_ref().unwrap().cold.len(), 2);
@@ -910,15 +930,15 @@ fn young_cursor_measured_cold_admission_grows_empty_and_full_directories() {
             .cold_capacity,
         directory_capacity
     );
-    let third = build_young(&mut segment, |cursor| cursor.alloc_float(3.75))
+    let third = build_young(&mut segment, |cursor| alloc_cold_integer(cursor, 3))
         .unwrap()
         .unwrap();
-    segment.with_term_ref(roots[0], |term| assert!(matches!(term.as_number().unwrap(), Some(RegionSetNumber::Float(value)) if value == 1.25))).unwrap();
-    segment.with_term_ref(third, |term| assert!(matches!(term.as_number().unwrap(), Some(RegionSetNumber::Float(value)) if value == 3.75))).unwrap();
+    segment.with_term_ref(roots[0], |term| assert!(matches!(term.as_number().unwrap(), Some(RegionSetNumber::BigInt(value)) if value == NumBigInt::from((1_u64 << 60) | 1)))).unwrap();
+    segment.with_term_ref(third, |term| assert!(matches!(term.as_number().unwrap(), Some(RegionSetNumber::BigInt(value)) if value == NumBigInt::from((1_u64 << 60) | 3)))).unwrap();
     let (DecodedExecutionWord::External(old), DecodedExecutionWord::External(new)) =
         (second.decode().unwrap(), third.decode().unwrap())
     else {
-        panic!("float shells use cold seats");
+        panic!("boxed integers use cold seats");
     };
     assert_eq!(old.owner_slot(), new.owner_slot());
     assert_ne!(

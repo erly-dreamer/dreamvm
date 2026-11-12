@@ -1131,18 +1131,6 @@ impl RegionSetOwner {
                                         work_charged
                                     );
                                 }
-                                DescriptorRecordKind::ResidentFloat => {
-                                    let ResidentDescriptorView::Float(value) = self
-                                        .project_descriptor_in_source(descriptor, Some(&live))
-                                        .map_err(portable_hash_projection)?
-                                    else {
-                                        return Err(RegionSetPortableHashRejection::Projection);
-                                    };
-                                    emit!(
-                                        PortableHashEvent::Float(f64::from_bits(value.bits)),
-                                        work_charged
-                                    );
-                                }
                                 DescriptorRecordKind::ResidentRef
                                 | DescriptorRecordKind::ResidentMagicRef => {
                                     let identity = match self

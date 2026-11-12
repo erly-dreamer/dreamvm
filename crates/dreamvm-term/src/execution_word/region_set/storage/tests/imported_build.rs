@@ -2200,8 +2200,12 @@ fn fitting_cold_literal_cohort_uses_vacancies_and_preserves_compound_aliases() {
         FreshB5Input {
             young: direct_input_with_capacity(2, 128, DirectStartShape::Cons),
             old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(float(2.0)), Some(float(3.0)), Some(float(4.0))]
-                .into_boxed_slice(),
+            resident_descriptors: vec![
+                Some(cold_integer(2)),
+                Some(cold_integer(3)),
+                Some(cold_integer(4)),
+            ]
+            .into_boxed_slice(),
             descriptor_capacity: 3,
         },
     )
@@ -2294,25 +2298,25 @@ fn fitting_cold_literal_cohort_uses_vacancies_and_preserves_compound_aliases() {
     ));
     let header = owner.live_header().unwrap();
     assert_eq!(header.descriptor.cold_len, 3);
-    assert_eq!(header.free_cold_slots.len(), 0);
+    assert_eq!(header.free_cold_slots.len(), 2);
     results.push(commit.exported_root);
     assert_heap_stock_matches_census(&owner);
     // The two separately detached float roots each contribute two
     // semantic words, and the 16-byte magnitude occupies two limbs plus
-    // its header. The import receipt includes these cold shells alongside
+    // its header. The import receipt includes these numeric leaves alongside
     // the four-word parent tuple and six-word single-entry map.
-    let imported_cold_semantic_words =
+    let imported_numeric_semantic_words =
         2 * super::FLOAT_HEAP_WORDS + super::normalized_bigint_heap_words(2).unwrap();
-    assert_eq!(imported_cold_semantic_words, 7);
+    assert_eq!(imported_numeric_semantic_words, 7);
     assert_eq!(
         commit.report.imported_allocation_words,
-        4 + 6 + imported_cold_semantic_words,
-        "the import receipt includes each cold shell exactly once"
+        4 + 6 + imported_numeric_semantic_words,
+        "the import receipt includes each numeric leaf exactly once"
     );
     assert_eq!(
         owner.heap_word_observation().young_words,
         young_words_before + commit.report.imported_allocation_words + commit.constructed_words,
-        "the owner census includes imported cold semantic words"
+        "the owner census includes imported numeric semantic words"
     );
     let collected = owner
         .collect_stopped(results.into_boxed_slice())
@@ -2362,14 +2366,24 @@ fn fitting_ets_row_build_reuses_vacant_imported_and_generated_cold_slots() {
         .next()
         .unwrap();
 
-    for generated_float in [false, true] {
+    let generated_pid = Pid::external(erly_symbols::Pid::new(
+        Atom::known("generated-cold@copy.test"),
+        71,
+        3,
+        31,
+    ));
+    for generated_pid_present in [false, true] {
         let owner = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
                 young: direct_input_with_capacity(2, 128, DirectStartShape::Cons),
                 old: FreshDirectInput::empty(),
-                resident_descriptors: vec![Some(float(1.0)), Some(float(2.0)), Some(float(3.0))]
-                    .into_boxed_slice(),
+                resident_descriptors: vec![
+                    Some(cold_integer(1)),
+                    Some(cold_integer(2)),
+                    Some(cold_integer(3)),
+                ]
+                .into_boxed_slice(),
                 descriptor_capacity: 4,
             },
         )
@@ -2429,8 +2443,8 @@ fn fitting_ets_row_build_reuses_vacant_imported_and_generated_cold_slots() {
         );
         let prepared = PreparedTermBuildPlan::build(1, |builder, roots| {
             let row = builder.existing(roots.get(0).unwrap())?;
-            let item = if generated_float {
-                let value = builder.float(7.5)?;
+            let item = if generated_pid_present {
+                let value = builder.pid(generated_pid.clone())?;
                 builder.tuple(&[row, value])?
             } else {
                 row
@@ -2458,14 +2472,15 @@ fn fitting_ets_row_build_reuses_vacant_imported_and_generated_cold_slots() {
         assert_eq!(commit.rewritten_existing_roots.as_ref(), &[retained]);
         assert_eq!(commit.report.replacement_young_binary_words, 11);
         assert_eq!(commit.report.replacement_old_binary_words, 13);
-        assert!(
+        assert_eq!(
             LiveB5Source::open(&owner)
                 .unwrap()
                 .core
                 .free_cold_slots
-                .is_empty()
+                .len(),
+            2 - usize::from(generated_pid_present)
         );
-        assert_eq!(after.descriptor.cold_len, 3 + usize::from(generated_float));
+        assert_eq!(after.descriptor.cold_len, 3);
         assert!(matches!(
             owner.project_descriptor(stale),
             Err(B5ProjectionRejection::SlotGenerationMismatch { .. }
@@ -2480,14 +2495,17 @@ fn fitting_ets_row_build_reuses_vacant_imported_and_generated_cold_slots() {
             RegionSetResidentListCell::Cons
         );
         assert_eq!(cursor, ExecutionWord::nil());
-        if generated_float {
+        if generated_pid_present {
             let mut value = ExecutionWord::nil();
             owner
                 .project_owner_tuple_element_into(item, 1, &mut value)
                 .unwrap();
             owner
                 .with_owner_term_ref(value, |term| {
-                    assert_eq!(term.exact_f64().unwrap(), Some(7.5))
+                    assert_eq!(
+                        term.with_pid(Clone::clone).unwrap(),
+                        Some(generated_pid.clone())
+                    )
                 })
                 .unwrap();
             let mut row = ExecutionWord::nil();
@@ -2531,7 +2549,7 @@ fn fused_flat_map_remaps_generated_key_and_value_into_reused_cold_slots() {
     let domain = Domain::new();
     let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let imported_plan = PreparedTermBuildPlan::build(0, |builder, _| {
-        let imported = builder.float(-1.25)?;
+        let imported = builder.integer_from_magnitude(false, &[(1_u64 << 60) | 1])?;
         builder.select_result(imported)
     })
     .unwrap()
@@ -2565,8 +2583,12 @@ fn fused_flat_map_remaps_generated_key_and_value_into_reused_cold_slots() {
         FreshB5Input {
             young: direct_input_with_capacity(2, 128, DirectStartShape::Cons),
             old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(float(1.0)), Some(float(2.0)), Some(float(3.0))]
-                .into_boxed_slice(),
+            resident_descriptors: vec![
+                Some(cold_integer(1)),
+                Some(cold_integer(2)),
+                Some(cold_integer(3)),
+            ]
+            .into_boxed_slice(),
             descriptor_capacity: 4,
         },
     )
@@ -2588,10 +2610,22 @@ fn fused_flat_map_remaps_generated_key_and_value_into_reused_cold_slots() {
     assert_eq!(owner.live_header().unwrap().free_cold_slots.len(), 3);
     let before_identity = owner.owner_identity().unwrap();
 
+    let key_pid = Pid::external(erly_symbols::Pid::new(
+        Atom::known("generated-cold@copy.test"),
+        7,
+        0,
+        31,
+    ));
+    let value_pid = Pid::external(erly_symbols::Pid::new(
+        Atom::known("generated-cold@copy.test"),
+        8,
+        0,
+        31,
+    ));
     let plan = PreparedTermBuildPlan::build(1, |builder, roots| {
         let imported = builder.existing(roots.get(0).unwrap())?;
-        let key = builder.float(7.5)?;
-        let value = builder.float(8.5)?;
+        let key = builder.pid(key_pid.clone())?;
+        let value = builder.pid(value_pid.clone())?;
         let map = builder.singleton_map(key, value)?;
         let result = builder.tuple(&[imported, map])?;
         builder.select_result(result)
@@ -2624,8 +2658,11 @@ fn fused_flat_map_remaps_generated_key_and_value_into_reused_cold_slots() {
         .with_owner_term_ref(map, |term| {
             assert_eq!(
                 term.visit_map_entries(|key, value| {
-                    assert_eq!(key.exact_f64().unwrap(), Some(7.5));
-                    assert_eq!(value.exact_f64().unwrap(), Some(8.5));
+                    assert_eq!(key.with_pid(Clone::clone).unwrap(), Some(key_pid.clone()));
+                    assert_eq!(
+                        value.with_pid(Clone::clone).unwrap(),
+                        Some(value_pid.clone())
+                    );
                     true
                 })
                 .unwrap(),
@@ -9591,7 +9628,7 @@ fn incoming_float_message_copies_numeric_edges_and_strict_fit() {
             );
             assert_eq!(
                 receiver.generation_word_lens().0,
-                3,
+                if message { 7 } else { 5 },
                 "no physical filler words"
             );
             let (first, second) = receiver

@@ -1240,7 +1240,7 @@ pub(super) fn fragment_float_bits(
     }
 }
 
-fn prepare_fragment_numeric_descriptor(
+fn prepare_fragment_bigint_descriptor(
     source: &FragmentHeapCopySource,
     root: ResolvedFragmentRoot,
 ) -> Result<PreparedFragmentDescriptor, FragmentHeapCopyRejection> {
@@ -1250,12 +1250,8 @@ fn prepare_fragment_numeric_descriptor(
             .numeric_projection(root)
             .map_err(FragmentHeapCopyRejection::Projection)?
         {
-            FragmentNumericProjection::FloatBits(bits) => {
-                let value = f64::from_bits(bits);
-                PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::Float(
-                    ResidentFloatDescriptor::new(value)
-                        .map_err(|_| FragmentHeapCopyRejection::InvalidNumeric)?,
-                ))
+            FragmentNumericProjection::FloatBits(_) => {
+                return Err(FragmentHeapCopyRejection::InvalidNumeric);
             }
             FragmentNumericProjection::BigInt { sign, limbs } => {
                 let mut copied = Vec::new();
@@ -2640,7 +2636,7 @@ impl FragmentCopyPlan {
                         .ok_or(FragmentHeapCopyRejection::Capacity)?;
                     let input = match root.shape() {
                         FragmentObjectShape::BigInt => {
-                            prepare_fragment_numeric_descriptor(source, root)?
+                            prepare_fragment_bigint_descriptor(source, root)?
                         }
                         FragmentObjectShape::Float => {
                             unreachable!("finite floats use direct placement")
@@ -2929,9 +2925,6 @@ impl FragmentCopyPlan {
                                 ResidentDescriptorInput::BigInt(integer),
                             ) => normalized_bigint_heap_words(integer.limbs.len())
                                 .ok_or(FragmentHeapCopyRejection::Capacity)?,
-                            PreparedFragmentDescriptor::Resident(
-                                ResidentDescriptorInput::Float(_),
-                            ) => FLOAT_HEAP_WORDS,
                             PreparedFragmentDescriptor::Resident(
                                 ResidentDescriptorInput::MagicRef(_)
                                 | ResidentDescriptorInput::Resource(_),
@@ -5283,7 +5276,7 @@ impl FragmentCopyPlan {
                         .checked_add(descriptors.len())
                         .ok_or(FragmentHeapCopyRejection::Capacity)?,
                 };
-                descriptors.push(Some(prepare_fragment_numeric_descriptor(
+                descriptors.push(Some(prepare_fragment_bigint_descriptor(
                     source,
                     object.root,
                 )?));

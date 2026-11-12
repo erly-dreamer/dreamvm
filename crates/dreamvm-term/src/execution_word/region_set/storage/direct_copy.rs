@@ -1248,7 +1248,6 @@ fn expand_message_graph(
                         DescriptorRecordKind::ResidentPid
                             | DescriptorRecordKind::ResidentRef
                             | DescriptorRecordKind::ResidentPort
-                            | DescriptorRecordKind::ResidentFloat
                     )
                 {
                     return Ok(MessageExpansion::Unsupported);
@@ -1309,15 +1308,6 @@ fn expand_message_graph(
                             )),
                         }
                     }
-                    DescriptorRecordKind::ResidentFloat => TermBuildNode::Float {
-                        bits: reader
-                            .with_term_ref(word, |term| match term.external_descriptor() {
-                                Ok(Some(ResidentDescriptorView::Float(value))) => Some(value.bits),
-                                _ => None,
-                            })
-                            .map_err(|_| invalid())?
-                            .ok_or_else(invalid)?,
-                    },
                     DescriptorRecordKind::ResidentBigInt => {
                         let (sign, limbs) = reader
                             .with_term_ref(word, |term| match term.external_descriptor() {

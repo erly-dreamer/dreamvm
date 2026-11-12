@@ -3476,17 +3476,8 @@ fn operand_local_arithmetic_order_is_bounded_and_keeps_map_keys_exact() {
     );
     resident_big.close();
 
-    let resident_float = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(float(18_446_744_073_709_551_616.0))]
-                .into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
+    let (resident_float, float_roots) =
+        direct_float_owner(&domain, &[18_446_744_073_709_551_616.0]);
     let bigger_integer = activate(
         &domain,
         &EtfTerm::BigInt(erly_etf::BigInt {
@@ -3496,7 +3487,7 @@ fn operand_local_arithmetic_order_is_bounded_and_keeps_map_keys_exact() {
         4,
     );
     assert_eq!(
-        finish(&resident_float, resident_big_word, &bigger_integer),
+        finish(&resident_float, float_roots[0], &bigger_integer),
         std::cmp::Ordering::Less
     );
     resident_float.close();
@@ -6272,10 +6263,14 @@ fn flat_binary_probe_bounds_work_and_keeps_canonical_ordinals() {
         children.push(key);
         children.push(ExecutionWord::small(99).unwrap());
     }
-    let owner = RegionSetOwner::build(
+    let mut owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
-            young: FreshDirectInput::empty(),
+            young: {
+                let mut young = FreshDirectInput::empty();
+                append_direct_object(&mut young, direct_float_words(1.0));
+                young
+            },
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![
                 Some(ResidentDescriptorInput::FlatMap(
@@ -6286,7 +6281,6 @@ fn flat_binary_probe_bounds_work_and_keeps_canonical_ordinals() {
                     )
                     .unwrap(),
                 )),
-                Some(float(1.0)),
                 Some(ResidentDescriptorInput::FlatMap(
                     ResidentFlatMapDescriptor::new(
                         3,
@@ -6294,7 +6288,7 @@ fn flat_binary_probe_bounds_work_and_keeps_canonical_ordinals() {
                         vec![
                             ExecutionWord::small(0).unwrap(),
                             ExecutionWord::nil(),
-                            external_word(2),
+                            nil_word(),
                             ExecutionWord::nil(),
                             ExecutionWord::nil(),
                             ExecutionWord::nil(),
@@ -6305,10 +6299,16 @@ fn flat_binary_probe_bounds_work_and_keeps_canonical_ordinals() {
                 )),
             ]
             .into_boxed_slice(),
-            descriptor_capacity: 3,
+            descriptor_capacity: 2,
         },
     )
     .unwrap();
+    let float_root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    owner
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(2).unwrap(), 2, float_root)
+        .unwrap();
     {
         let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
         let qualified = LiveRegionSemanticSource::qualified_descriptor(
@@ -6384,7 +6384,7 @@ fn flat_binary_probe_bounds_work_and_keeps_canonical_ordinals() {
             find_flat_lookup_immediate_key(
                 &owner,
                 &source,
-                external_word(3),
+                external_word(2),
                 ExecutionWord::small(0).unwrap(),
                 64,
                 &mut work
@@ -6399,14 +6399,14 @@ fn flat_binary_probe_bounds_work_and_keeps_canonical_ordinals() {
             find_flat_lookup_immediate_key(
                 &owner,
                 &source,
-                external_word(2),
+                float_root,
                 ExecutionWord::small(0).unwrap(),
                 64,
                 &mut work
             )
             .unwrap(),
             None,
-            "a non-map descriptor cannot enter the Flat probe"
+            "a non-map leaf cannot enter the Flat probe"
         );
         assert_eq!(work, 0);
     }

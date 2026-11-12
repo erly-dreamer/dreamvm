@@ -266,10 +266,8 @@ fn b5_minor_keeps_old_cold_objects_but_collects_a_fresh_import_after_growth() {
         .install_fragment_copy(&domain.lease, grown.roots, transit)
         .unwrap_or_else(|_| panic!("a later fresh boxed integer is imported"));
     let imported_source = LiveB5Source::open(&imported.owner).unwrap();
-    let imported_generations = [
-        imported_source.core.cold[1].generation,
-        imported_source.core.cold[2].generation,
-    ];
+    let imported_generation = imported_source.core.cold[1].generation;
+    assert_eq!(imported_source.core.cold.len(), 2);
     let second = imported
         .owner
         .collect_stopped_for(
@@ -283,27 +281,22 @@ fn b5_minor_keeps_old_cold_objects_but_collects_a_fresh_import_after_growth() {
         )
         .ok()
         .expect("the original integer matures while the fresh import stays young");
-    assert_eq!(second.report.replacement.cold_len, 3);
+    assert_eq!(second.report.replacement.cold_len, 2);
     let unrooted = second
         .owner
         .collect_stopped_for(&domain.lease, Box::new([]), B5CollectionMode::Minor, None)
         .ok()
         .expect("a minor retains old cold storage without a caller root");
     assert_eq!(
-        unrooted.report.replacement.cold_len, 3,
+        unrooted.report.replacement.cold_len, 2,
         "Minor keeps the old integer's ordinal and vacates newer import slots"
     );
     let source = LiveB5Source::open(&unrooted.owner).unwrap();
     assert_eq!(source.core.cold_occupied, 1);
     assert!(source.core.cold[1].record.is_vacant());
-    assert!(source.core.cold[2].record.is_vacant());
     assert_eq!(
         source.core.cold[1].generation,
-        imported_generations[0].successor().unwrap()
-    );
-    assert_eq!(
-        source.core.cold[2].generation,
-        imported_generations[1].successor().unwrap()
+        imported_generation.successor().unwrap()
     );
     let reference = unrooted
         .owner
@@ -1648,7 +1641,6 @@ fn b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance() 
             [young, old, old, native_record]
         ),
         ResidentDescriptorView::BigInt(_)
-        | ResidentDescriptorView::Float(_)
         | ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
@@ -1666,7 +1658,6 @@ fn b5_miri_stopped_growth_rewrites_aliases_and_shared_dag_from_new_provenance() 
             );
         }
         ResidentDescriptorView::BigInt(_)
-        | ResidentDescriptorView::Float(_)
         | ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
@@ -2086,7 +2077,7 @@ fn b5_collection_walks_selected_direct_and_fresh_record_families() {
         expected_kinds.as_slice(),
         &[
             DescriptorRecordKind::ResidentBigInt,
-            DescriptorRecordKind::ResidentFloat,
+            DescriptorRecordKind::ResidentBigInt,
             DescriptorRecordKind::ResidentRef,
             DescriptorRecordKind::ResidentMagicRef,
             DescriptorRecordKind::ResidentFun,
@@ -2707,32 +2698,10 @@ fn collection_exclusion_counts_boxed_integer_words_once_per_original_object() {
 #[test]
 fn collection_exclusion_counts_float_words_once_per_original_object() {
     let domain = Domain::new();
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![
-                Some(ResidentDescriptorInput::Float(
-                    ResidentFloatDescriptor::new(13.25).unwrap(),
-                )),
-                Some(ResidentDescriptorInput::Float(
-                    ResidentFloatDescriptor::new(-0.0).unwrap(),
-                )),
-            ]
-            .into_boxed_slice(),
-            descriptor_capacity: 2,
-        },
-    )
-    .unwrap();
+    let (mut owner, floats) = direct_float_owner(&domain, &[13.25, -0.0]);
     assert_eq!(owner.heap_word_observation().young_words, 4);
     // Only the second float belongs exclusively to the mailbox root range.
-    let mut roots = [
-        external_word(1),
-        external_word(1),
-        external_word(2),
-        external_word(2),
-    ];
+    let mut roots = [floats[0], floats[0], floats[1], floats[1]];
     let commit = owner
         .compact_stopped_roots_with_excluded_range(
             &domain.lease,
@@ -2743,7 +2712,7 @@ fn collection_exclusion_counts_float_words_once_per_original_object() {
         .unwrap();
     assert_eq!(commit.report.excluded.young_heap_words_before, 2);
     assert_eq!(commit.report.excluded.young_heap_words_after, 2);
-    assert_eq!(commit.report.excluded.young_direct_words_before, 0);
+    assert_eq!(commit.report.excluded.young_direct_words_before, 2);
     assert_eq!(owner.heap_word_observation().young_survivor_words, 4);
     owner.close();
 }
@@ -3028,8 +2997,7 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
             assert_eq!(descriptor.sign, ResidentBigIntSign::Negative);
             assert_eq!(descriptor.limbs.as_ref(), [0x1234, 0x5678]);
         }
-        ResidentDescriptorView::Float(_)
-        | ResidentDescriptorView::Ref(_)
+        ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
@@ -3040,11 +3008,11 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
         | ResidentDescriptorView::MatchContext(_) => panic!("wrong concrete descriptor"),
     }
     match owner.project_descriptor(references[1]).unwrap() {
-        ResidentDescriptorView::Float(descriptor) => {
-            assert_eq!(f64::from_bits(descriptor.bits), 42.25);
+        ResidentDescriptorView::BigInt(descriptor) => {
+            assert_eq!(descriptor.sign, ResidentBigIntSign::Positive);
+            assert_eq!(descriptor.limbs.as_ref(), &[(1_u64 << 60) | 42]);
         }
-        ResidentDescriptorView::BigInt(_)
-        | ResidentDescriptorView::Ref(_)
+        ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
@@ -3062,7 +3030,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
             );
         }
         ResidentDescriptorView::BigInt(_)
-        | ResidentDescriptorView::Float(_)
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
@@ -3081,7 +3048,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
             assert_eq!(descriptor.payload.downcast_ref::<u64>(), Some(&0x84));
         }
         ResidentDescriptorView::BigInt(_)
-        | ResidentDescriptorView::Float(_)
         | ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::Port(_)
         | ResidentDescriptorView::Resource(_)
@@ -3100,7 +3066,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
             assert_eq!(descriptor.identity.local_parts(&domain.vm), Some(13));
         }
         ResidentDescriptorView::BigInt(_)
-        | ResidentDescriptorView::Float(_)
         | ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Resource(_)
@@ -3119,7 +3084,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
             assert!(!descriptor.resource.is_closed());
         }
         ResidentDescriptorView::BigInt(_)
-        | ResidentDescriptorView::Float(_)
         | ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
@@ -3131,10 +3095,13 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
     }
     match owner.project_descriptor(references[7]).unwrap() {
         ResidentDescriptorView::Pid(descriptor) => {
-            assert_eq!(descriptor.identity.local_parts(&domain.vm), Some((17, 19)));
+            assert!(!descriptor.identity.is_internal());
+            assert_eq!(
+                descriptor.identity.to_erly(),
+                erly_symbols::Pid::new(Atom::known("cold-pid-fixture@identity.test"), 17, 19, 31)
+            );
         }
         ResidentDescriptorView::BigInt(_)
-        | ResidentDescriptorView::Float(_)
         | ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
@@ -3150,7 +3117,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
             [old, big_int, native_record, legacy_flat_map]
         ),
         ResidentDescriptorView::BigInt(_)
-        | ResidentDescriptorView::Float(_)
         | ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
@@ -3167,7 +3133,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
             assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
         }
         ResidentDescriptorView::BigInt(_)
-        | ResidentDescriptorView::Float(_)
         | ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
@@ -3184,7 +3149,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
             assert_eq!(descriptor.bit_end, 0);
         }
         ResidentDescriptorView::BigInt(_)
-        | ResidentDescriptorView::Float(_)
         | ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
@@ -3202,7 +3166,6 @@ fn b5_miri_expanded_typed_families_relocate_mixed_cycles_and_aliases() {
             );
         }
         ResidentDescriptorView::BigInt(_)
-        | ResidentDescriptorView::Float(_)
         | ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
@@ -5154,7 +5117,7 @@ fn b5_growth_rejects_unqualified_roots_children_tails_and_unscanned_families() {
         young: FreshDirectInput {
             words: vec![
                 ObjectStorageWord::header(ObjectKind::Float, 1).unwrap(),
-                ObjectStorageWord::execution(nil_word()),
+                ObjectStorageWord::from_raw(f64::INFINITY.to_bits()),
             ]
             .into_boxed_slice(),
             starts: vec![DirectStartShape::Boxed, DirectStartShape::Interior].into_boxed_slice(),
@@ -5164,7 +5127,13 @@ fn b5_growth_rejects_unqualified_roots_children_tails_and_unscanned_families() {
         resident_descriptors: Box::new([]),
         descriptor_capacity: 0,
     };
-    let unsupported_owner = RegionSetOwner::build(&domain.lease, unsupported_input).unwrap();
+    assert!(matches!(
+        RegionSetOwner::build(&domain.lease, unsupported_input),
+        Err(B5BuildRejection::InvalidAllocationLayout)
+    ));
+    let (mut unsupported_owner, _) = direct_float_owner(&domain, &[1.5]);
+    unsupported_owner.core.as_mut().unwrap().young.words[1] =
+        ObjectStorageWord::from_raw(f64::INFINITY.to_bits());
     let unsupported_before = owner_projection_state(&unsupported_owner);
     let unsupported_failure = unsupported_owner
         .grow_stopped(
@@ -5176,14 +5145,12 @@ fn b5_growth_rejects_unqualified_roots_children_tails_and_unscanned_families() {
             },
         )
         .err()
-        .expect("a family without an exact scanner cannot relocate");
+        .expect("a nonfinite direct float cannot relocate");
     assert!(matches!(
         unsupported_failure.rejection,
-        B5RelocationRejection::DirectFamilyRequiresDescriptor {
+        B5RelocationRejection::InvalidDirectFloat {
             space: DirectSpace::Young,
             index: 0,
-            family: TermFamily::Float,
-            descriptor: DescriptorRecordKind::ResidentFloat,
         }
     ));
     assert_eq!(
@@ -5223,11 +5190,6 @@ fn b5_direct_scanner_rejects_descriptor_only_families_typed() {
             ObjectKind::BigInt,
             TermFamily::BigInt,
             DescriptorRecordKind::ResidentBigInt,
-        ),
-        (
-            ObjectKind::Float,
-            TermFamily::Float,
-            DescriptorRecordKind::ResidentFloat,
         ),
         (
             ObjectKind::Ref,
@@ -5506,7 +5468,6 @@ fn b5_descriptor_projection_qualifies_generation_kind_and_exact_start() {
             assert_eq!(descriptor.order, FlatMapPhysicalOrder::CanonicalAtBuild);
         }
         ResidentDescriptorView::BigInt(_)
-        | ResidentDescriptorView::Float(_)
         | ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
@@ -5561,7 +5522,6 @@ fn b5_descriptor_projection_qualifies_generation_kind_and_exact_start() {
             assert_eq!(descriptor.children.len(), 3);
         }
         ResidentDescriptorView::BigInt(_)
-        | ResidentDescriptorView::Float(_)
         | ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::MagicRef(_)
         | ResidentDescriptorView::Port(_)
@@ -5965,8 +5925,7 @@ proptest! {
                     prop_assert_eq!(descriptor.children.len(), pairs * 2);
                 }
                 ResidentDescriptorView::BigInt(_)
-                | ResidentDescriptorView::Float(_)
-        | ResidentDescriptorView::Ref(_)
+                | ResidentDescriptorView::Ref(_)
         | ResidentDescriptorView::MagicRef(_)
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Resource(_)
@@ -6091,7 +6050,6 @@ proptest! {
                     prop_assert_eq!(descriptor.children.len(), pairs * 2);
                 }
                 ResidentDescriptorView::BigInt(_)
-                | ResidentDescriptorView::Float(_)
                 | ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::MagicRef(_)
                 | ResidentDescriptorView::Port(_)
@@ -6123,7 +6081,7 @@ proptest! {
         };
         let mut input = all_admitted_input(&domain);
         input.resident_descriptors[0] = Some(big_int(sign, &limbs));
-        input.resident_descriptors[1] = Some(float(f64::from_bits(float_bits)));
+        let float_index = append_direct_object(&mut input.young, direct_float_words(f64::from_bits(float_bits)));
         let mut owner = RegionSetOwner::build(&domain.lease, input).unwrap();
         let young = owner
             .direct_execution_word_for_test(
@@ -6146,7 +6104,9 @@ proptest! {
                 binary,
             )
             .unwrap();
+        let float_root = owner.direct_execution_word_for_test(DirectSpace::Young, float_index, DirectKind::Boxed).unwrap();
         let roots = vec![
+            float_root,
             young,
             external_word(1),
             external_word(2),
@@ -6179,8 +6139,7 @@ proptest! {
                 prop_assert_eq!(descriptor.sign, sign);
                 prop_assert_eq!(descriptor.limbs.as_ref(), limbs.as_slice());
             }
-            ResidentDescriptorView::Float(_)
-            | ResidentDescriptorView::Ref(_)
+            ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::MagicRef(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Resource(_)
@@ -6190,25 +6149,10 @@ proptest! {
             | ResidentDescriptorView::BinaryLease(_)
             | ResidentDescriptorView::MatchContext(_) => prop_assert!(false),
         }
-        let float_reference = success
-            .owner
-            .descriptor_reference(NonZeroU32::new(2).unwrap())
-            .unwrap();
-        match success.owner.project_descriptor(float_reference).unwrap() {
-            ResidentDescriptorView::Float(descriptor) => {
-                prop_assert_eq!(descriptor.bits, float_bits);
-            }
-            ResidentDescriptorView::BigInt(_)
-            | ResidentDescriptorView::Ref(_)
-            | ResidentDescriptorView::MagicRef(_)
-            | ResidentDescriptorView::Port(_)
-            | ResidentDescriptorView::Resource(_)
-            | ResidentDescriptorView::Pid(_)
-            | ResidentDescriptorView::FlatMap(_)
-            | ResidentDescriptorView::NativeRecord(_)
-            | ResidentDescriptorView::BinaryLease(_)
-            | ResidentDescriptorView::MatchContext(_) => prop_assert!(false),
-        }
+        success.owner.with_owner_term_ref(success.roots[0], |term| {
+            prop_assert_eq!(term.exact_f64().unwrap().unwrap().to_bits(), float_bits);
+            Ok(())
+        }).unwrap()?;
         success.owner.close();
     }
 
@@ -6322,7 +6266,6 @@ proptest! {
                 prop_assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
             }
             ResidentDescriptorView::BigInt(_)
-            | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::MagicRef(_)
             | ResidentDescriptorView::Port(_)
@@ -6442,7 +6385,6 @@ proptest! {
                 prop_assert_eq!(descriptor.generation, BinaryLeaseGeneration::Young);
             }
             ResidentDescriptorView::BigInt(_)
-            | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::MagicRef(_)
             | ResidentDescriptorView::Port(_)
@@ -6471,12 +6413,6 @@ fn descriptor_inputs_reject_inexact_child_ownership() {
         ResidentBigIntDescriptor::new(ResidentBigIntSign::Negative, vec![7, 0].into_boxed_slice(),),
         Err(DescriptorInputRejection::BigInt(
             BigIntPayloadRejection::LeadingZeroLimb
-        ))
-    ));
-    assert!(matches!(
-        ResidentFloatDescriptor::new(f64::INFINITY),
-        Err(DescriptorInputRejection::Float(
-            FloatPayloadRejection::NonFinite
         ))
     ));
     assert!(matches!(

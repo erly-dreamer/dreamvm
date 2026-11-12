@@ -298,7 +298,6 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
     }
     report_size!(
         ResidentBigIntDescriptor,
-        ResidentFloatDescriptor,
         ResidentRefDescriptor,
         ResidentMagicRefDescriptor,
         ContainedMagicRefDescriptor,
@@ -329,7 +328,7 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
     for capacity in [1, 7] {
         let (resource_ref, close_calls, resource_drops) = resource_fixture(None);
         for (name, record) in [
-            ("float", float(1.5)),
+            ("bigint", cold_integer(1)),
             ("ref", reference(&domain, [1, 0, 0])),
             ("resource", resource(resource_ref)),
         ] {
@@ -521,7 +520,7 @@ fn b5_family_admission_is_exhaustive_and_fresh_input_covers_available_records() 
             B5FamilyAdmission::Immediate,
             B5FamilyAdmission::DirectCons,
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentBigInt,),
-            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFloat),
+            B5FamilyAdmission::DirectFloat,
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentRef),
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMagicRef,),
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFun),
@@ -548,7 +547,7 @@ fn b5_family_admission_is_exhaustive_and_fresh_input_covers_available_records() 
             .collect::<Vec<_>>(),
         [
             DescriptorRecordKind::ResidentBigInt,
-            DescriptorRecordKind::ResidentFloat,
+            DescriptorRecordKind::ResidentBigInt,
             DescriptorRecordKind::ResidentRef,
             DescriptorRecordKind::ResidentMagicRef,
             DescriptorRecordKind::ResidentFun,

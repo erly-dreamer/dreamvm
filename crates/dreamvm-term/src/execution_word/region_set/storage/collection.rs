@@ -2367,12 +2367,6 @@ impl RegionSetOwner {
                         .validate()
                         .map_err(DescriptorPayloadRejection::BigInt)?;
                 }
-                DescriptorRecordKind::ResidentFloat => {
-                    record
-                        .float()
-                        .validate()
-                        .map_err(DescriptorPayloadRejection::Float)?;
-                }
                 DescriptorRecordKind::ResidentRef
                 | DescriptorRecordKind::ResidentPort
                 | DescriptorRecordKind::ResidentResource
@@ -4312,20 +4306,6 @@ pub(super) fn initialize_collected_literal_area_descriptors(
         }
         faults.check(RelocationFaultPoint::BeforeDescriptorAllocation(slot + 1))?;
         let record = match view.shape() {
-            FragmentObjectShape::Float => {
-                let FragmentNumericProjection::FloatBits(bits) =
-                    backing.numeric_projection(root).map_err(|_| {
-                        B5RelocationRejection::PrivateDescriptorEscaped { location }
-                    })?
-                else {
-                    return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
-                };
-                ResidentDescriptorInput::Float(
-                    ResidentFloatDescriptor::new(f64::from_bits(bits)).map_err(|_| {
-                        B5RelocationRejection::PrivateDescriptorEscaped { location }
-                    })?,
-                )
-            }
             FragmentObjectShape::BigInt => {
                 let FragmentNumericProjection::BigInt { sign, limbs } = backing
                     .numeric_projection(root)
@@ -7155,7 +7135,6 @@ pub(super) fn semantic_heap_observation(
                 if !matches!(
                     plan.kind,
                     DescriptorRecordKind::ResidentBigInt
-                        | DescriptorRecordKind::ResidentFloat
                         | DescriptorRecordKind::ResidentRef
                         | DescriptorRecordKind::ResidentPort
                         | DescriptorRecordKind::ResidentPid
@@ -7183,7 +7162,6 @@ pub(super) fn semantic_heap_observation(
                         normalized_bigint_heap_words(integer.limbs.len())
                             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?
                     }
-                    ResidentDescriptorView::Float(_) => FLOAT_HEAP_WORDS,
                     ResidentDescriptorView::Ref(value) => {
                         usize::try_from(value.identity.beam_heap_words()).unwrap()
                     }

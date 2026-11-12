@@ -353,7 +353,7 @@ pub(super) fn fragment_heap_copy_resource_import_has_exact_inhabited_layout_delt
             FreshB5Input {
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 10, DirectStartShape::Cons),
-                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
                 descriptor_capacity: 4,
             },
         )
@@ -510,7 +510,7 @@ pub(super) fn fragment_heap_copy_magic_aliases_and_distinct_loci_have_exact_cold
         FreshB5Input {
             young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
             old: direct_input_with_capacity(2, 10, DirectStartShape::Cons),
-            resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+            resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
             descriptor_capacity: 4,
         },
     )
@@ -649,7 +649,7 @@ pub(super) fn fragment_heap_copy_magic_faults_preserve_inhabited_owner_roots_and
             FreshB5Input {
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
-                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
                 descriptor_capacity: 4,
             },
         )
@@ -739,7 +739,7 @@ pub(super) fn fragment_heap_copy_magic_existing_relocation_and_two_slot_faults_a
             FreshB5Input {
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
-                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
                 descriptor_capacity: 4,
             },
         )
@@ -1112,7 +1112,7 @@ pub(super) fn fragment_heap_copy_resource_faults_preserve_inhabited_owner_and_so
             FreshB5Input {
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
-                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
                 descriptor_capacity: 4,
             },
         )
@@ -1211,7 +1211,7 @@ pub(super) fn fragment_heap_copy_existing_relocation_faults_keep_resource_source
             FreshB5Input {
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
-                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
                 descriptor_capacity: 4,
             },
         )
@@ -1729,7 +1729,7 @@ pub(super) fn fragment_heap_copy_binary_allocation_fault_is_pre_candidate_and_at
         FreshB5Input {
             young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
             old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
-            resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+            resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
             descriptor_capacity: 4,
         },
     )
@@ -1790,7 +1790,7 @@ pub(super) fn fragment_heap_copy_binary_import_has_exact_inhabited_layout_delta(
         FreshB5Input {
             young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
             old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
-            resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+            resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
             descriptor_capacity: 4,
         },
     )
@@ -1859,7 +1859,7 @@ pub(super) fn fragment_heap_copy_binary_faults_preserve_inhabited_owner_and_sour
             FreshB5Input {
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
-                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
                 descriptor_capacity: 4,
             },
         )
@@ -3084,14 +3084,14 @@ pub(super) fn fragment_heap_copy_faults_preserve_destination_and_retire_source()
         FragmentHeapCopyFaultPoint::BeforeFinalMatch,
         FragmentHeapCopyFaultPoint::BeforeSwap,
     ];
-    faults.extend((1..=6).map(FragmentHeapCopyFaultPoint::AfterImportedWord));
-    faults.extend((1..=2).flat_map(|index| {
+    faults.extend((1..=8).map(FragmentHeapCopyFaultPoint::AfterImportedWord));
+    faults.extend((1..=1).flat_map(|index| {
         [
             FragmentHeapCopyFaultPoint::AfterImportedRecord(index),
             FragmentHeapCopyFaultPoint::AfterImportedSlot(index),
         ]
     }));
-    faults.extend((1..=2).map(FragmentHeapCopyFaultPoint::AfterImportedStartByte));
+    faults.extend((1..=4).map(FragmentHeapCopyFaultPoint::AfterImportedStartByte));
     faults.extend((1..=5).map(FragmentHeapCopyFaultPoint::AfterExportedRoot));
     for fault in faults {
         let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -3139,13 +3139,11 @@ pub(super) fn fragment_heap_copy_faults_preserve_destination_and_retire_source()
         let expected_drops = match fault {
             FragmentHeapCopyFaultPoint::AfterImportedRecord(1)
             | FragmentHeapCopyFaultPoint::AfterImportedSlot(1) => 1,
-            FragmentHeapCopyFaultPoint::AfterImportedRecord(2)
-            | FragmentHeapCopyFaultPoint::AfterImportedSlot(2)
-            | FragmentHeapCopyFaultPoint::AfterImportedStartByte(_)
+            FragmentHeapCopyFaultPoint::AfterImportedStartByte(_)
             | FragmentHeapCopyFaultPoint::AfterExportedRoot(_)
             | FragmentHeapCopyFaultPoint::AfterCandidateValidation
             | FragmentHeapCopyFaultPoint::BeforeFinalMatch
-            | FragmentHeapCopyFaultPoint::BeforeSwap => 2,
+            | FragmentHeapCopyFaultPoint::BeforeSwap => 1,
             _ => 0,
         };
         assert_eq!(
@@ -3176,7 +3174,7 @@ pub(super) fn fragment_heap_copy_identity_faults_are_import_relative_on_inhabite
             FreshB5Input {
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
-                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
                 descriptor_capacity: 5,
             },
         )
@@ -3265,7 +3263,7 @@ pub(super) fn fragment_heap_copy_native_record_faults_preserve_inhabited_owner()
             FreshB5Input {
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
-                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
                 descriptor_capacity: 4,
             },
         )
@@ -3341,7 +3339,7 @@ fn native_record_exact_boxes_are_named_failure_atomic_sites() {
             FreshB5Input {
                 young: direct_input_with_capacity(3, 7, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
-                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
                 descriptor_capacity: 4,
             },
         )
@@ -3477,7 +3475,7 @@ fn fragment_heap_copy_faults_cover_existing_b5_replacement() {
                 // rather than the fitting ordinary Fragment append.
                 young: direct_input_with_capacity(3, 3, DirectStartShape::Boxed),
                 old: direct_input_with_capacity(2, 5, DirectStartShape::Cons),
-                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
                 descriptor_capacity: 2,
             },
         )
@@ -4335,24 +4333,19 @@ pub(super) fn fragment_heap_copy_preserves_aliases_and_numeric_payloads() {
         .unwrap();
     assert_eq!(first, second);
     assert_eq!(first, success.exported_roots[2]);
-    match success.exported_roots[3].decode().unwrap() {
-        DecodedExecutionWord::External(reference) => match success
-            .owner
-            .project_descriptor(
-                success
-                    .owner
-                    .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
-                    .unwrap(),
-            )
-            .unwrap()
-        {
-            ResidentDescriptorView::Float(value) => {
-                assert_eq!(value.bits, 0x8000_0000_0000_0000);
-            }
-            _ => panic!("float must retain its typed descriptor"),
-        },
-        _ => panic!("float must be cold"),
-    }
+    assert!(matches!(
+        success.exported_roots[3].decode().unwrap(),
+        DecodedExecutionWord::Direct(_)
+    ));
+    success
+        .owner
+        .with_owner_term_ref(success.exported_roots[3], |term| {
+            assert_eq!(
+                term.exact_f64().unwrap().unwrap().to_bits(),
+                0x8000_0000_0000_0000
+            );
+        })
+        .unwrap();
     match success.exported_roots[4].decode().unwrap() {
         DecodedExecutionWord::External(reference) => match success
             .owner
@@ -5633,7 +5626,7 @@ fn fragment_heap_copy_preserves_inhabited_destination_and_root_cohort() {
         FreshB5Input {
             young: direct_input_with_capacity(3, 5, DirectStartShape::Boxed),
             old: direct_input_with_capacity(2, 7, DirectStartShape::Cons),
-            resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+            resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
             descriptor_capacity: 2,
         },
     )
@@ -5747,7 +5740,9 @@ fn fragment_heap_copy_preserves_inhabited_destination_and_root_cohort() {
         )
         .unwrap()
     {
-        ResidentDescriptorView::Float(value) => assert_eq!(value.bits, 1.25_f64.to_bits()),
+        ResidentDescriptorView::BigInt(value) => {
+            assert_eq!(value.limbs.as_ref(), &[(1_u64 << 60) | 1])
+        }
         _ => panic!("existing cold root must preserve its descriptor"),
     }
     let mut roots = success.existing_roots.to_vec();
@@ -5775,7 +5770,7 @@ fn fragment_heap_copy_catches_unwind_after_drop_bearing_record() {
         &domain.lease,
         roots,
         transit,
-        FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(2),
+        FragmentHeapCopyFaultPoint::PanicAfterImportedRecord(1),
     ) {
         Ok(_) => panic!("injected preparation panic must be contained"),
         Err(failure) => failure,
@@ -5806,7 +5801,7 @@ fn fragment_heap_copy_catches_unwind_after_drop_bearing_record() {
     );
     assert_eq!(
         physical_after.initialized_records_dropped - physical_before.initialized_records_dropped,
-        2
+        1
     );
     drop(failure.owner);
 }

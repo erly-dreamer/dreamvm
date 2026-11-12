@@ -503,7 +503,6 @@ fn visit_internal_refs_in_source(
                         }
                         DescriptorRecordKind::Vacant
                         | DescriptorRecordKind::ResidentBigInt
-                        | DescriptorRecordKind::ResidentFloat
                         | DescriptorRecordKind::ResidentMagicRef
                         | DescriptorRecordKind::ResidentPort
                         | DescriptorRecordKind::ResidentResource
@@ -1920,10 +1919,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                             &value.limbs,
                         )?;
                         LexicalTermClass::Integer
-                    }
-                    ResidentDescriptorView::Float(value) => {
-                        ExactFiniteFloat::from_bits(value.bits)?;
-                        LexicalTermClass::Float
                     }
                     ResidentDescriptorView::Ref(value) => {
                         SemanticLocalIdentity::reference(value.identity.ids())?;
@@ -3894,9 +3889,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                     sign, &digits,
                 ))))
             }
-            ResidentDescriptorView::Float(value) => {
-                Ok(Some(RegionSetNumber::Float(f64::from_bits(value.bits))))
-            }
             ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::MagicRef(_)
             | ResidentDescriptorView::Port(_)
@@ -3993,7 +3985,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                     }
                 }
             }
-            Some(ResidentDescriptorView::Float(_)) => RegionSetIntegerSignMagnitude::Float,
             Some(
                 ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::MagicRef(_)
@@ -4157,7 +4148,6 @@ impl<'owner> RegionSetTermRef<'owner> {
             Some(ResidentDescriptorView::Port(descriptor)) => Some(descriptor.identity.clone()),
             Some(
                 ResidentDescriptorView::BigInt(_)
-                | ResidentDescriptorView::Float(_)
                 | ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::MagicRef(_)
                 | ResidentDescriptorView::Resource(_)
@@ -4211,7 +4201,6 @@ impl<'owner> RegionSetTermRef<'owner> {
             }
             Some(
                 ResidentDescriptorView::BigInt(_)
-                | ResidentDescriptorView::Float(_)
                 | ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Pid(_)
@@ -4286,7 +4275,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .map(|resource| read(resource.type_name(), resource.as_erased_any())),
             Some(
                 ResidentDescriptorView::BigInt(_)
-                | ResidentDescriptorView::Float(_)
                 | ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Pid(_)
@@ -4412,11 +4400,11 @@ impl<'owner> RegionSetTermRef<'owner> {
         if let Some(index) = self.atom_registry_index() {
             return Ok(ResidentSelectValScalar::Atom(index));
         }
+        if let Some(bits) = self.direct_float_bits()? {
+            return Ok(ResidentSelectValScalar::Float(bits));
+        }
         Ok(match self.external_descriptor()? {
             Some(ResidentDescriptorView::BigInt(value)) => ResidentSelectValScalar::BigInt(value),
-            Some(ResidentDescriptorView::Float(value)) => {
-                ResidentSelectValScalar::Float(value.bits)
-            }
             Some(
                 ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::MagicRef(_)
@@ -6192,22 +6180,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                             )
                             .map_err(map_live_semantic_rejection)?;
                             match descriptor.kind {
-                                DescriptorRecordKind::ResidentFloat => {
-                                    let ResidentDescriptorView::Float(value) = self
-                                        .owner
-                                        .project_descriptor_in_source(descriptor, Some(source))
-                                        .map_err(|_| malformed())?
-                                    else {
-                                        return Err(malformed());
-                                    };
-                                    if !push_event(
-                                        &mut stream,
-                                        PortableHashEvent::Float(f64::from_bits(value.bits)),
-                                        &mut work,
-                                    )? {
-                                        return Ok(None);
-                                    }
-                                }
                                 DescriptorRecordKind::ResidentBigInt => {
                                     let ResidentDescriptorView::BigInt(value) = self
                                         .owner
@@ -6739,7 +6711,6 @@ impl<'owner> RegionSetTermRef<'owner> {
             ResidentDescriptorView::Ref(descriptor) => Ok(Some(read(&descriptor.identity))),
             ResidentDescriptorView::MagicRef(_)
             | ResidentDescriptorView::BigInt(_)
-            | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
@@ -6852,7 +6823,6 @@ impl<'owner> RegionSetTermRef<'owner> {
             }
             ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::BigInt(_)
-            | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
@@ -6916,7 +6886,6 @@ impl<'owner> RegionSetTermRef<'owner> {
             ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::MagicRef(_)
             | ResidentDescriptorView::BigInt(_)
-            | ResidentDescriptorView::Float(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::FlatMap(_)

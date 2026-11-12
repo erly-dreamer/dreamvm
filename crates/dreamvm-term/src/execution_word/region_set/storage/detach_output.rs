@@ -834,15 +834,6 @@ fn detached_node_word(
             .map_err(RegionSetFragmentDetachRejection::Word)
         };
         return match (node.shape, plan.kind) {
-            (FragmentObjectShape::Float, DescriptorRecordKind::ResidentFloat) => {
-                let descriptor = record.float();
-                descriptor.validate().map_err(|_| invalid())?;
-                match word {
-                    0 => header(ObjectKind::Float, 1),
-                    1 => Ok(scalar(descriptor.bits)),
-                    _ => Err(invalid()),
-                }
-            }
             (FragmentObjectShape::BigInt, DescriptorRecordKind::ResidentBigInt) => {
                 let descriptor = record.big_int();
                 descriptor.validate().map_err(|_| invalid())?;

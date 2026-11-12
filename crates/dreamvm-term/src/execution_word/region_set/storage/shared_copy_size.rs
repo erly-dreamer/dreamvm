@@ -407,13 +407,6 @@ fn traverse(
                                         .ok_or(RegionSetTermProjectionRejection::Allocation)?;
                                 }
                             }
-                            DescriptorRecordKind::ResidentFloat => {
-                                if count_words {
-                                    *total_words = total_words
-                                        .checked_add(2)
-                                        .ok_or(RegionSetTermProjectionRejection::Allocation)?;
-                                }
-                            }
                             DescriptorRecordKind::ResidentRef => {
                                 if count_words {
                                     let desc = record.reference();

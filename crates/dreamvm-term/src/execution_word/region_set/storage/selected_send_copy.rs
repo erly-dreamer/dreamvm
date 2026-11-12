@@ -343,9 +343,7 @@ pub(super) fn begin_node(
                 DescriptorRecordKind::ResidentNativeRecord => {
                     record.native_record().field_count() + RECORD_INST_HEADER_WORDS
                 }
-                DescriptorRecordKind::ResidentFlatMap | DescriptorRecordKind::ResidentFloat => {
-                    node.fragment_span
-                }
+                DescriptorRecordKind::ResidentFlatMap => node.fragment_span,
                 _ => return Err(invalid()),
             }
         }

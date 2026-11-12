@@ -695,29 +695,24 @@ fn production_b5_inverse_detach_round_trips_every_descriptor_family() {
     assert_eq!(roots[0], roots[1]);
     assert!(matches!(
         roots[3].decode().unwrap(),
-        DecodedExecutionWord::External(_)
+        DecodedExecutionWord::Direct(_)
     ));
     assert!(matches!(
         roots[4].decode().unwrap(),
         DecodedExecutionWord::External(_)
     ));
+    numeric
+        .with_owner_term_ref(roots[3], |term| {
+            assert_eq!(
+                term.exact_f64().unwrap().unwrap().to_bits(),
+                (-0.0_f64).to_bits()
+            );
+        })
+        .unwrap();
     match numeric
         .project_descriptor(
             numeric
                 .descriptor_reference(NonZeroU32::new(1).unwrap())
-                .unwrap(),
-        )
-        .unwrap()
-    {
-        ResidentDescriptorView::Float(value) => {
-            assert_eq!(value.bits, (-0.0_f64).to_bits());
-        }
-        _ => panic!("the round-trip must preserve Float descriptor kind"),
-    }
-    match numeric
-        .project_descriptor(
-            numeric
-                .descriptor_reference(NonZeroU32::new(2).unwrap())
                 .unwrap(),
         )
         .unwrap()

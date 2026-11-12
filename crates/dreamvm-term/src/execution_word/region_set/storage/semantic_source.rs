@@ -973,9 +973,6 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                     &value.limbs,
                 )?),
             )),
-            Ok(ResidentDescriptorView::Float(value)) => Ok(SemanticValue::Scalar(
-                SemanticScalar::Float(ExactFiniteFloat::from_bits(value.bits)?),
-            )),
             Ok(ResidentDescriptorView::Ref(value)) => {
                 Ok(SemanticValue::Scalar(SemanticScalar::CanonicalIdentity({
                     let (node, creation) = self.local_wire_identity()?;

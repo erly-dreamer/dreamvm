@@ -367,7 +367,7 @@ fn b5_trace_worklist_skips_only_canonical_noop_words() {
             | crate::execution_word::ExecutionPrimaryTag::Atom.bits(),
     );
     let invalid_special = ExecutionWord::from_bits(
-        (3 << crate::execution_word::TAG_BITS)
+        (6 << crate::execution_word::TAG_BITS)
             | crate::execution_word::ExecutionPrimaryTag::Special.bits(),
     );
     let direct = ExecutionWord::direct_address(8, DirectKind::Cons).unwrap();

@@ -244,7 +244,7 @@ fn incoming_fragment_receipt_uses_reused_cold_generation_through_collection() {
         FreshB5Input {
             young: direct_input_with_capacity(2, 128, DirectStartShape::Cons),
             old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(float(1.0))].into_boxed_slice(),
+            resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
             descriptor_capacity: 2,
         },
     )
@@ -267,7 +267,7 @@ fn incoming_fragment_receipt_uses_reused_cold_generation_through_collection() {
     assert_eq!(owner.live_header().unwrap().free_cold_slots.len(), 1);
 
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-        let value = builder.float(4.5)?;
+        let value = builder.integer_from_magnitude(false, &[1_u64 << 60])?;
         builder.select_result(value)
     })
     .unwrap()
@@ -285,7 +285,7 @@ fn incoming_fragment_receipt_uses_reused_cold_generation_through_collection() {
         RegionSetFragmentInstallVHeapBase::default(),
     ) {
         Ok(Ok(commit)) => commit,
-        Ok(Err(_)) => panic!("the incoming float must fit the vacant cold slot"),
+        Ok(Err(_)) => panic!("the incoming cold integer must fit the vacant cold slot"),
         Err((_, rejection)) => panic!("incoming Fragment tail refused: {rejection:?}"),
     };
     assert!(commit.rewritten_existing_roots.is_none());
@@ -297,7 +297,7 @@ fn incoming_fragment_receipt_uses_reused_cold_generation_through_collection() {
     let mut spans = vec![
         commit
             .fragment_span
-            .expect("the incoming float has a Fragment receipt"),
+            .expect("the incoming cold integer has a Fragment receipt"),
     ]
     .into_boxed_slice();
     let placements = [
@@ -315,7 +315,7 @@ fn incoming_fragment_receipt_uses_reused_cold_generation_through_collection() {
         let (slot, plan, _) = source.record_pointer(0).unwrap();
         assert_eq!(slot.generation, reused_generation);
         assert_eq!(slot.placement, HeapObjectPlacement::Fragment);
-        assert_eq!(plan.kind, DescriptorRecordKind::ResidentFloat);
+        assert_eq!(plan.kind, DescriptorRecordKind::ResidentBigInt);
         let mut cold_count = 0;
         literal_area_scan::visit_fragment_allocations(
             &source,
@@ -407,7 +407,7 @@ fn moving_message_fragment_reserves_cold_custody_before_commit() {
             FreshB5Input {
                 young,
                 old: FreshDirectInput::empty(),
-                resident_descriptors: vec![Some(float(1.25))].into_boxed_slice(),
+                resident_descriptors: vec![Some(cold_integer(1))].into_boxed_slice(),
                 descriptor_capacity: 1,
             },
         )
@@ -500,7 +500,7 @@ fn moving_message_fragment_reserves_cold_custody_before_commit() {
             let (slot, plan, _) = source.record_pointer(index).unwrap();
             assert_eq!(slot.generation, generation);
             assert_eq!(slot.placement, HeapObjectPlacement::Fragment);
-            assert_eq!(plan.kind, DescriptorRecordKind::ResidentFloat);
+            assert_eq!(plan.kind, DescriptorRecordKind::ResidentBigInt);
         } else {
             assert!(allocation.is_some());
         }
@@ -511,7 +511,7 @@ fn moving_message_fragment_reserves_cold_custody_before_commit() {
             before.base_address
         );
         if let Some(span) = commit.fragment_span {
-            // The imported tuple and its float lease are deliberately absent
+            // The imported tuple and its integer descriptor are deliberately absent
             // from the collection roots. Their original hfrag receipt still
             // retains both allocations through every physical mode.
             let mut live_roots = commit
@@ -4406,20 +4406,14 @@ fn finite_float_plan_installs_exact_bits_and_rejects_nonfinite_inputs() {
             for (index, expected) in expected.into_iter().enumerate() {
                 tuple
                     .with_tuple_element(index, |field| {
-                        let DecodedExecutionWord::External(reference) =
-                            field.word.decode().unwrap()
-                        else {
-                            panic!("a selected float must use its resident descriptor");
-                        };
-                        let descriptor = owner
-                            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
-                            .unwrap();
-                        let ResidentDescriptorView::Float(float) =
-                            owner.project_descriptor(descriptor).unwrap()
-                        else {
-                            panic!("a selected float must retain the float family");
-                        };
-                        assert_eq!(float.bits, expected.to_bits());
+                        assert!(matches!(
+                            field.word.decode().unwrap(),
+                            DecodedExecutionWord::Direct(_)
+                        ));
+                        assert_eq!(
+                            field.exact_f64().unwrap().unwrap().to_bits(),
+                            expected.to_bits()
+                        );
                     })
                     .unwrap()
                     .unwrap();
@@ -4744,7 +4738,7 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
                 commit.allocation_words as u64, flat,
                 "OTP flat size, shape {shape}"
             );
-            let occurrences = [0, 1, 0, 2, 1, 2, 2, 2][usize::try_from(shape).unwrap()];
+            let occurrences = [0, 1, 0, 2, 1, 0, 2, 1][usize::try_from(shape).unwrap()];
             assert_eq!(
                 receiver.occupied_cold_record_words() - cold_before,
                 occurrences * size_of::<physical::ColdRecord>().div_ceil(BEAM_WORD_BYTES),
@@ -4765,9 +4759,9 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
             .1
     };
     assert_eq!((words(0), words(2)), (0, 0));
-    // A float shared by two fields is two descriptors, and a bignum repeated in
-    // a list is one per occurrence.
-    assert!(words(5) > 0 && words(6) > 0 && words(7) > 0);
+    // Floats use direct words; each bignum occurrence retains a cold seat.
+    assert_eq!(words(5), 0);
+    assert!(words(6) > 0 && words(7) > 0);
 }
 
 /// A message holding inline binaries copies them straight into the receiver,
@@ -5719,7 +5713,7 @@ fn flat_birth_normalizes_resolved_atom_run_with_paired_cold_values() {
                     FreshB5Input {
                         young: direct_input_with_capacity(0, 128, DirectStartShape::Cons),
                         old: FreshDirectInput::empty(),
-                        resident_descriptors: vec![Some(float(1.0)), Some(float(2.0))]
+                        resident_descriptors: vec![Some(cold_integer(1)), Some(cold_integer(2))]
                             .into_boxed_slice(),
                         descriptor_capacity: 2,
                     },
@@ -6203,7 +6197,9 @@ fn unused_atom_and_root_roles_survive_refusal_and_transfer() {
         )
         .unwrap();
     assert_resident_pid(&owner, commit.exported_root, &pid);
-    let roots = commit.rewritten_existing_roots.unwrap();
+    let roots = commit
+        .rewritten_existing_roots
+        .unwrap_or_else(|| Box::new([first, second]));
     assert_eq!(roots.len(), 2);
     let identity = owner.root_scan_identity(&domain.lease).unwrap();
     for root in roots.iter().copied() {

@@ -3849,8 +3849,45 @@ fn big_int(sign: ResidentBigIntSign, limbs: &[u64]) -> ResidentDescriptorInput {
     )
 }
 
-fn float(value: f64) -> ResidentDescriptorInput {
-    ResidentDescriptorInput::Float(ResidentFloatDescriptor::new(value).unwrap())
+// A real two-word cold integer for tests of descriptor custody and reuse.
+// Float semantic tests construct direct boxed leaves instead.
+fn cold_integer(seed: u64) -> ResidentDescriptorInput {
+    big_int(ResidentBigIntSign::Positive, &[(1_u64 << 60) | seed])
+}
+
+fn direct_float_words(value: f64) -> [ObjectStorageWord; 2] {
+    assert!(value.is_finite());
+    [
+        ObjectStorageWord::header(ObjectKind::Float, 1).unwrap(),
+        ObjectStorageWord::from_raw(value.to_bits()),
+    ]
+}
+
+fn direct_float_owner(domain: &Domain, values: &[f64]) -> (RegionSetOwner, Vec<ExecutionWord>) {
+    let mut young = FreshDirectInput::empty();
+    let indices = values
+        .iter()
+        .map(|value| append_direct_object(&mut young, direct_float_words(*value)))
+        .collect::<Vec<_>>();
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let roots = indices
+        .into_iter()
+        .map(|index| {
+            owner
+                .direct_execution_word_for_test(DirectSpace::Young, index, DirectKind::Boxed)
+                .unwrap()
+        })
+        .collect();
+    (owner, roots)
 }
 
 fn reference(domain: &Domain, ids: [u32; 3]) -> ResidentDescriptorInput {
@@ -4261,7 +4298,7 @@ fn all_admitted_input(domain: &Domain) -> FreshB5Input {
         old: direct_input_with_capacity(2, 18, DirectStartShape::Cons),
         resident_descriptors: vec![
             Some(big_int(ResidentBigIntSign::Negative, &[0x1234, 0x5678])),
-            Some(float(42.25)),
+            Some(cold_integer(42)),
             Some(reference(domain, [7, 8, 9])),
             Some(magic_reference(domain, [10, 11, 12])),
             Some(fun(domain, vec![nil_word(), nil_word()].into_boxed_slice())),
@@ -4829,10 +4866,6 @@ enum DescriptorProjectionState {
         sign: ResidentBigIntSign,
         limbs: Box<[u64]>,
     },
-    Float {
-        reference: DescriptorReference,
-        bits: u64,
-    },
     Ref {
         reference: DescriptorReference,
         identity: Ref,
@@ -4983,10 +5016,6 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
                 reference,
                 sign: descriptor.sign,
                 limbs: descriptor.limbs.clone(),
-            },
-            ResidentDescriptorView::Float(descriptor) => DescriptorProjectionState::Float {
-                reference,
-                bits: descriptor.bits,
             },
             ResidentDescriptorView::Ref(descriptor) => DescriptorProjectionState::Ref {
                 reference,

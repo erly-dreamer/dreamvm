@@ -25,10 +25,6 @@ fn prepare_cold_leaf_input(
                 identity: identity.clone(),
             }))
         }
-        TermBuildNode::Float { bits } => Ok(ResidentDescriptorInput::Float(
-            ResidentFloatDescriptor::new(f64::from_bits(*bits))
-                .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-        )),
         TermBuildNode::Resource { descriptor } => {
             let resource = descriptor
                 .as_ref()

@@ -13,7 +13,6 @@ use super::*;
 pub(super) enum ColdRecord {
     Vacant,
     BigInt(ResidentBigIntDescriptor),
-    Float(ResidentFloatDescriptor),
     Ref(ResidentRefDescriptor),
     MagicRef(ControlBox<ContainedMagicRefDescriptor, OriginAllocator>),
     Port(ResidentPortDescriptor),
@@ -38,7 +37,6 @@ impl ColdRecord {
     ) -> Result<Self, B5BuildRejection> {
         Ok(match input {
             ResidentDescriptorInput::BigInt(record) => Self::BigInt(record),
-            ResidentDescriptorInput::Float(record) => Self::Float(record),
             ResidentDescriptorInput::Ref(record) => Self::Ref(record),
             ResidentDescriptorInput::MagicRef(record) => Self::MagicRef(
                 ControlBox::try_new_in(record, allocator.clone())
@@ -68,7 +66,6 @@ impl ColdRecord {
         match self {
             Self::Vacant => DescriptorRecordKind::Vacant,
             Self::BigInt(_) => DescriptorRecordKind::ResidentBigInt,
-            Self::Float(_) => DescriptorRecordKind::ResidentFloat,
             Self::Ref(_) => DescriptorRecordKind::ResidentRef,
             Self::MagicRef(_) => DescriptorRecordKind::ResidentMagicRef,
             Self::Port(_) => DescriptorRecordKind::ResidentPort,
@@ -101,7 +98,6 @@ impl ColdRecord {
             Self::Vacant => 0,
             Self::BigInt(record) => normalized_bigint_heap_words(record.limbs.len())
                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
-            Self::Float(_) => FLOAT_HEAP_WORDS,
             Self::Ref(record) => usize::try_from(record.identity.beam_heap_words())
                 .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
             Self::Port(record) => usize::try_from(record.identity.beam_heap_words())
@@ -141,13 +137,6 @@ impl ColdRecord {
         match self {
             Self::BigInt(record) => record,
             _ => panic!("a qualified record retains its BigInt kind"),
-        }
-    }
-
-    pub(super) fn float(&self) -> &ResidentFloatDescriptor {
-        match self {
-            Self::Float(record) => record,
-            _ => panic!("a qualified record retains its Float kind"),
         }
     }
 

@@ -544,33 +544,6 @@ pub(super) const RECORD_INST_HEADER_WORDS: usize = 2;
 // size in words of magic ref / resource (3 words).
 pub(super) const ERTS_MAGIC_REF_WORDS: usize = 3;
 
-/// Exact typed bits for one finite floating-point value.
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-struct ResidentFloatDescriptor {
-    bits: u64,
-}
-
-impl ResidentFloatDescriptor {
-    fn new(value: f64) -> Result<Self, DescriptorInputRejection> {
-        let descriptor = Self {
-            bits: value.to_bits(),
-        };
-        descriptor
-            .validate()
-            .map_err(DescriptorInputRejection::Float)?;
-        Ok(descriptor)
-    }
-
-    fn validate(&self) -> Result<(), FloatPayloadRejection> {
-        if f64::from_bits(self.bits).is_finite() {
-            Ok(())
-        } else {
-            Err(FloatPayloadRejection::NonFinite)
-        }
-    }
-}
-
 /// Temporary exact owner for one ordinary reference identity.
 #[repr(transparent)]
 struct ResidentRefDescriptor {
@@ -1367,7 +1340,6 @@ impl<'source> ResidentNativeRecordDefinition<'source> {
 /// or byte locator duplicates that authority.
 enum ResidentDescriptorInput {
     BigInt(ResidentBigIntDescriptor),
-    Float(ResidentFloatDescriptor),
     Ref(ResidentRefDescriptor),
     MagicRef(ContainedMagicRefDescriptor),
     Port(ResidentPortDescriptor),
@@ -1385,7 +1357,6 @@ impl ResidentDescriptorInput {
     const fn kind(&self) -> DescriptorRecordKind {
         match self {
             Self::BigInt(_) => DescriptorRecordKind::ResidentBigInt,
-            Self::Float(_) => DescriptorRecordKind::ResidentFloat,
             Self::Ref(_) => DescriptorRecordKind::ResidentRef,
             Self::MagicRef(_) => DescriptorRecordKind::ResidentMagicRef,
             Self::Port(_) => DescriptorRecordKind::ResidentPort,
@@ -1410,7 +1381,6 @@ impl ResidentDescriptorInput {
 enum DescriptorRecordKind {
     Vacant = 0x80,
     ResidentBigInt = 0x81,
-    ResidentFloat = 0x82,
     ResidentRef = 0x83,
     ResidentMagicRef = 0x84,
     ResidentFun = 0x85,
@@ -1425,10 +1395,9 @@ enum DescriptorRecordKind {
 }
 
 impl DescriptorRecordKind {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 13] = [
         Self::Vacant,
         Self::ResidentBigInt,
-        Self::ResidentFloat,
         Self::ResidentRef,
         Self::ResidentMagicRef,
         Self::ResidentFun,
@@ -1446,7 +1415,6 @@ impl DescriptorRecordKind {
         match self {
             Self::Vacant => Layout::new::<()>(),
             Self::ResidentBigInt => Layout::new::<ResidentBigIntDescriptor>(),
-            Self::ResidentFloat => Layout::new::<ResidentFloatDescriptor>(),
             Self::ResidentRef => Layout::new::<ResidentRefDescriptor>(),
             Self::ResidentMagicRef => Layout::new::<ResidentMagicRefDescriptor>(),
             Self::ResidentFun => Layout::new::<ResidentFunDescriptor>(),
@@ -1596,7 +1564,6 @@ const _: () = {
     assert!(size_of::<DescriptorSlotGeneration>() == 8);
     assert!(size_of::<ResidentChildren>() == 16);
     assert!(size_of::<ResidentBigIntDescriptor>() == 24);
-    assert!(size_of::<ResidentFloatDescriptor>() == 8);
     assert!(size_of::<ResidentRefDescriptor>() == 40);
     assert!(size_of::<MagicPayload>() == 32);
     assert!(size_of::<ResidentMagicRefDescriptor>() == 80);
@@ -1731,7 +1698,6 @@ const fn assert_published_storage_is_send(kind: DescriptorRecordKind) {
     match kind {
         DescriptorRecordKind::Vacant => assert_send::<()>(),
         DescriptorRecordKind::ResidentBigInt => assert_send::<ResidentBigIntDescriptor>(),
-        DescriptorRecordKind::ResidentFloat => assert_send::<ResidentFloatDescriptor>(),
         DescriptorRecordKind::ResidentRef => assert_send::<ResidentRefDescriptor>(),
         DescriptorRecordKind::ResidentMagicRef => assert_send::<ResidentMagicRefDescriptor>(),
         DescriptorRecordKind::ResidentFun => assert_send::<ResidentFunDescriptor>(),
@@ -7868,17 +7834,6 @@ impl<'owner> LiveB5Source<'owner> {
                         .map_err(DescriptorPayloadRejection::BigInt)?;
                 }
             }
-            DescriptorRecordKind::ResidentFloat => {
-                // SAFETY: same trusted concrete-record premise.
-                let payload = record.float();
-                if self.domain_pinned {
-                    debug_assert!(payload.validate().is_ok());
-                } else {
-                    payload
-                        .validate()
-                        .map_err(DescriptorPayloadRejection::Float)?;
-                }
-            }
             DescriptorRecordKind::ResidentRef => {
                 // SAFETY: same trusted concrete-record premise. Borrowing the
                 // typed identity proves that its retained lease remains live.
@@ -8789,7 +8744,6 @@ enum DescriptorInputRejection {
     #[cfg(test)]
     ChildCountOverflow,
     BigInt(BigIntPayloadRejection),
-    Float(FloatPayloadRejection),
     #[cfg(test)]
     FlatMapChildCount {
         pair_count: usize,
@@ -8803,7 +8757,6 @@ enum DescriptorInputRejection {
 enum DescriptorPayloadRejection {
     ChildCountOverflow,
     BigInt(BigIntPayloadRejection),
-    Float(FloatPayloadRejection),
     MagicRef(MagicRefDescriptorRejection),
     InvalidFun,
     FlatMapChildCount { pair_count: usize, children: usize },
@@ -8847,11 +8800,6 @@ enum MatchContextPayloadRejection {
 enum BigIntPayloadRejection {
     EmptyMagnitude,
     LeadingZeroLimb,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FloatPayloadRejection {
-    NonFinite,
 }
 
 #[derive(Debug)]
@@ -14243,14 +14191,6 @@ impl RegionSetOwner {
                     .map_err(DescriptorPayloadRejection::BigInt)?;
                 Ok(ResidentDescriptorView::BigInt(descriptor))
             }
-            DescriptorRecordKind::ResidentFloat => {
-                // SAFETY: same qualified concrete-record premise.
-                let descriptor = record.float();
-                descriptor
-                    .validate()
-                    .map_err(DescriptorPayloadRejection::Float)?;
-                Ok(ResidentDescriptorView::Float(descriptor))
-            }
             DescriptorRecordKind::ResidentRef => {
                 // SAFETY: same qualified concrete-record premise.
                 Ok(ResidentDescriptorView::Ref(record.reference()))
@@ -14777,7 +14717,6 @@ struct ValidatedBinaryWindow {
 
 enum ResidentDescriptorView<'owner> {
     BigInt(&'owner ResidentBigIntDescriptor),
-    Float(&'owner ResidentFloatDescriptor),
     Ref(&'owner ResidentRefDescriptor),
     MagicRef(&'owner ResidentMagicRefDescriptor),
     Port(&'owner ResidentPortDescriptor),
@@ -16139,14 +16078,6 @@ fn initialize_relocated_descriptors(
                     )?,
                     sign: source_descriptor.sign,
                 })
-            }
-            DescriptorRecordKind::ResidentFloat => {
-                // SAFETY: same validated concrete-record premise.
-                let source_descriptor = source_record.float();
-                source_descriptor
-                    .validate()
-                    .map_err(DescriptorPayloadRejection::Float)?;
-                ResidentDescriptorInput::Float(*source_descriptor)
             }
             DescriptorRecordKind::ResidentRef => {
                 // SAFETY: same validated concrete-record premise. Cloning the
@@ -20522,20 +20453,6 @@ fn detach_descriptor_plan(
                 field_count: 0,
             })
         }
-        DescriptorRecordKind::ResidentFloat => {
-            // SAFETY: the qualified slot and exact record kind select one
-            // initialized Float descriptor for the lifetime of `source`.
-            let descriptor = record.float();
-            descriptor
-                .validate()
-                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            Ok(RegionSetDetachDescriptorPlan {
-                shape: FragmentObjectShape::Float,
-                fragment_span: 2,
-                manifest: None,
-                field_count: 0,
-            })
-        }
         DescriptorRecordKind::ResidentRef => {
             // SAFETY: the qualified slot and exact record kind select one
             // initialized ordinary Ref descriptor for the lifetime of `source`.
@@ -22000,13 +21917,6 @@ fn extend_b5_reachability(
                             .validate()
                             .map_err(DescriptorPayloadRejection::BigInt)?;
                     }
-                    DescriptorRecordKind::ResidentFloat => {
-                        // SAFETY: same checked concrete-record premise.
-                        record
-                            .float()
-                            .validate()
-                            .map_err(DescriptorPayloadRejection::Float)?;
-                    }
                     DescriptorRecordKind::ResidentRef
                     | DescriptorRecordKind::ResidentPort
                     | DescriptorRecordKind::ResidentPid
@@ -22308,13 +22218,6 @@ fn reachable_cold_heap_words(
                             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
                     )
                 }
-                DescriptorRecordKind::ResidentFloat => {
-                    record
-                        .float()
-                        .validate()
-                        .map_err(DescriptorPayloadRejection::Float)?;
-                    Some(FLOAT_HEAP_WORDS)
-                }
                 DescriptorRecordKind::ResidentRef => {
                     let descriptor = record.reference();
                     Some(
@@ -22440,14 +22343,6 @@ fn b5_trace_traversal_bound(
                     .big_int()
                     .validate()
                     .map_err(DescriptorPayloadRejection::BigInt)?;
-                0
-            }
-            DescriptorRecordKind::ResidentFloat => {
-                // SAFETY: checked concrete-record premise.
-                record
-                    .float()
-                    .validate()
-                    .map_err(DescriptorPayloadRejection::Float)?;
                 0
             }
             DescriptorRecordKind::ResidentRef

@@ -2965,7 +2965,6 @@ impl RegionSetOwner {
                 Some(PreparedFragmentDescriptor::Resident(
                     ResidentDescriptorInput::Pid(_)
                         | ResidentDescriptorInput::Ref(_)
-                        | ResidentDescriptorInput::Float(_)
                         | ResidentDescriptorInput::BigInt(_)
                 ))
             )

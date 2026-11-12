@@ -10,7 +10,7 @@ fn bounded_map_fixture(
     unrelated_cold_slots: usize,
 ) -> (RegionSetOwner, ExecutionWord) {
     let resident_descriptors = (0..unrelated_cold_slots)
-        .map(|index| Some(float(index as f64)))
+        .map(|index| Some(cold_integer(index as u64)))
         .collect::<Vec<_>>();
     let mut owner = RegionSetOwner::build(
         &domain.lease,
@@ -97,7 +97,7 @@ fn active_writers_fixture(
         roots.push(direct_index);
         descriptors.push(Some(ResidentDescriptorInput::BinaryLease(descriptor)));
     }
-    descriptors.extend((0..unrelated_cold_slots).map(|index| Some(float(index as f64))));
+    descriptors.extend((0..unrelated_cold_slots).map(|index| Some(cold_integer(index as u64))));
 
     let owner = RegionSetOwner::build(
         &domain.lease,

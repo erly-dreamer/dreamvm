@@ -651,10 +651,6 @@ impl<'a> MessageSource<'a> {
                         return Err(invalid(()));
                     }
                     Ok(match kind {
-                        DescriptorRecordKind::ResidentFloat => ColdRecord::Float(
-                            ResidentFloatDescriptor::new(f64::from_bits(record.float().bits))
-                                .map_err(invalid)?,
-                        ),
                         DescriptorRecordKind::ResidentBigInt => {
                             let integer = record.big_int();
                             let mut limbs = Vec::new();

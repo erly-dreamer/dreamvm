@@ -212,10 +212,13 @@ fn lexical_numeric_and_callable_projections_are_scalar_and_otp_compatible() {
     let owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
-            young: FreshDirectInput::empty(),
+            young: {
+                let mut young = FreshDirectInput::empty();
+                append_direct_object(&mut young, direct_float_words(-0.0));
+                young
+            },
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![
-                Some(float(-0.0)),
                 Some(big_int(
                     ResidentBigIntSign::Positive,
                     &[0x8000_0000_0000_0001, 0x0010_0000_0000_0000],
@@ -226,13 +229,16 @@ fn lexical_numeric_and_callable_projections_are_scalar_and_otp_compatible() {
                 Some(external_fun(9)),
             ]
             .into_boxed_slice(),
-            descriptor_capacity: 6,
+            descriptor_capacity: 5,
         },
     )
     .unwrap();
 
+    let float_root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
     owner
-        .with_term_ref(&domain.lease, external_word(1), |term| {
+        .with_term_ref(&domain.lease, float_root, |term| {
             assert_eq!(
                 term.exact_f64().unwrap().map(f64::to_bits),
                 Some((-0.0_f64).to_bits())
@@ -241,7 +247,7 @@ fn lexical_numeric_and_callable_projections_are_scalar_and_otp_compatible() {
         })
         .unwrap();
     owner
-        .with_term_ref(&domain.lease, external_word(2), |term| {
+        .with_term_ref(&domain.lease, external_word(1), |term| {
             let LexicalFconvF64::Value(value) = term.fconv_f64().unwrap() else {
                 panic!("the canonical bignum must remain finite")
             };
@@ -253,12 +259,12 @@ fn lexical_numeric_and_callable_projections_are_scalar_and_otp_compatible() {
         })
         .unwrap();
     owner
-        .with_term_ref(&domain.lease, external_word(3), |term| {
+        .with_term_ref(&domain.lease, external_word(2), |term| {
             assert_eq!(term.fconv_f64().unwrap(), LexicalFconvF64::Badarith);
         })
         .unwrap();
     owner
-        .with_term_ref(&domain.lease, external_word(4), |term| {
+        .with_term_ref(&domain.lease, external_word(3), |term| {
             assert_eq!(
                 term.function_arity_argument().unwrap(),
                 LexicalFunctionArityArgument::Invalid
@@ -266,13 +272,13 @@ fn lexical_numeric_and_callable_projections_are_scalar_and_otp_compatible() {
         })
         .unwrap();
     owner
-        .with_term_ref(&domain.lease, external_word(5), |term| {
+        .with_term_ref(&domain.lease, external_word(4), |term| {
             assert_eq!(term.callable_arity().unwrap(), Some(2));
             assert_eq!(term.exact_f64().unwrap(), None);
         })
         .unwrap();
     owner
-        .with_term_ref(&domain.lease, external_word(6), |term| {
+        .with_term_ref(&domain.lease, external_word(5), |term| {
             assert_eq!(term.callable_arity().unwrap(), Some(9));
         })
         .unwrap();
@@ -386,41 +392,49 @@ fn live_equivalent_equality_keeps_map_keys_exact_across_shared_roles() {
         ))
     };
     let mut young = FreshDirectInput::empty();
+    append_direct_object(&mut young, direct_float_words(1.0));
     let left_tuple = append_direct_object(
         &mut young,
         [
             ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
-            ObjectStorageWord::execution(external_word(2)),
-            ObjectStorageWord::execution(external_word(5)),
+            ObjectStorageWord::execution(external_word(1)),
+            ObjectStorageWord::execution(external_word(4)),
         ],
     );
     let right_tuple = append_direct_object(
         &mut young,
         [
             ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
-            ObjectStorageWord::execution(external_word(4)),
-            ObjectStorageWord::execution(external_word(6)),
+            ObjectStorageWord::execution(external_word(3)),
+            ObjectStorageWord::execution(external_word(5)),
         ],
     );
-    let owner = RegionSetOwner::build(
+    let mut owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
             young,
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![
-                Some(float(1.0)),
                 flat(small, small),
-                flat(external_word(1), external_word(1)),
-                flat(small, external_word(1)),
-                flat(external_word(2), small),
-                flat(external_word(4), small),
+                flat(nil_word(), nil_word()),
+                flat(small, nil_word()),
+                flat(external_word(1), small),
+                flat(external_word(3), small),
             ]
             .into_boxed_slice(),
-            descriptor_capacity: 6,
+            descriptor_capacity: 5,
         },
     )
     .unwrap();
-    for (left, right, expected) in [(2, 3, false), (2, 4, true), (5, 6, false)] {
+    let float_root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    for (slot, child) in [(2, 0), (2, 1), (3, 1)] {
+        owner
+            .overwrite_descriptor_child_for_test(NonZeroU32::new(slot).unwrap(), child, float_root)
+            .unwrap();
+    }
+    for (left, right, expected) in [(1, 2, false), (1, 3, true), (4, 5, false)] {
         owner
             .with_owner_term_ref_pair(external_word(left), external_word(right), |left, right| {
                 assert_eq!(left.equivalent_equal(&right).unwrap(), expected);
@@ -445,16 +459,7 @@ fn live_equivalent_equality_keeps_map_keys_exact_across_shared_roles() {
 #[test]
 fn live_equivalent_equality_does_not_round_small_integers_to_float() {
     let domain = Domain::new();
-    let owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(float(9_007_199_254_740_992.0))].into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
+    let (owner, floats) = direct_float_owner(&domain, &[9_007_199_254_740_992.0]);
     for (integer, expected) in [
         (9_007_199_254_740_992, true),
         (9_007_199_254_740_993, false),
@@ -462,7 +467,7 @@ fn live_equivalent_equality_does_not_round_small_integers_to_float() {
         owner
             .with_owner_term_ref_pair(
                 ExecutionWord::small(integer).unwrap(),
-                external_word(1),
+                floats[0],
                 |left, right| {
                     assert_eq!(left.equivalent_equal(&right).unwrap(), expected);
                     assert_eq!(right.equivalent_equal(&left).unwrap(), expected);
@@ -477,21 +482,11 @@ fn live_equivalent_equality_does_not_round_small_integers_to_float() {
 #[test]
 fn live_semantic_source_preserves_numeric_relations_and_hamt_hash_parity() {
     let domain = Domain::new();
-    let build_owner = RegionSetOwner::build;
-    let numeric_owner = build_owner(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(float(1.0))].into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
+    let (numeric_owner, floats) = direct_float_owner(&domain, &[1.0]);
     numeric_owner
         .with_owner_term_ref_pair(
             ExecutionWord::small(1).unwrap(),
-            external_word(1),
+            floats[0],
             |integer, float| {
                 assert!(!integer.exact_equal(&float).unwrap());
                 assert!(integer.equivalent_equal(&float).unwrap());
@@ -555,22 +550,30 @@ fn select_val_scalar_exact_comparison_is_allocation_free_and_otp_exact() {
     let owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
-            young: FreshDirectInput::empty(),
+            young: {
+                let mut young = FreshDirectInput::empty();
+                for value in [0.0, -0.0, 1.5] {
+                    append_direct_object(&mut young, direct_float_words(value));
+                }
+                young
+            },
             old: FreshDirectInput::empty(),
             resident_descriptors: vec![
                 Some(big_int(ResidentBigIntSign::Positive, &[u64::MAX, 1])),
                 Some(big_int(ResidentBigIntSign::Positive, &[u64::MAX, 1])),
                 Some(big_int(ResidentBigIntSign::Negative, &[u64::MAX, 1])),
-                Some(float(0.0)),
-                Some(float(-0.0)),
-                Some(float(1.5)),
             ]
             .into_boxed_slice(),
-            descriptor_capacity: 6,
+            descriptor_capacity: 3,
         },
     )
     .unwrap();
 
+    let floats = [0, 2, 4].map(|index| {
+        owner
+            .direct_execution_word_for_test(DirectSpace::Young, index, DirectKind::Boxed)
+            .unwrap()
+    });
     owner
         .with_owner_term_ref_pair(external_word(1), external_word(2), |source, case| {
             arm_semantic_reserve_fault(0);
@@ -593,7 +596,7 @@ fn select_val_scalar_exact_comparison_is_allocation_free_and_otp_exact() {
         })
         .unwrap();
     owner
-        .with_owner_term_ref_pair(external_word(4), external_word(4), |source, case| {
+        .with_owner_term_ref_pair(floats[0], floats[0], |source, case| {
             assert_eq!(
                 source.select_val_exact_scalar_equal(&case).unwrap(),
                 Some(true)
@@ -601,7 +604,7 @@ fn select_val_scalar_exact_comparison_is_allocation_free_and_otp_exact() {
         })
         .unwrap();
     owner
-        .with_owner_term_ref_pair(external_word(4), external_word(5), |source, case| {
+        .with_owner_term_ref_pair(floats[0], floats[1], |source, case| {
             assert_eq!(
                 source.select_val_exact_scalar_equal(&case).unwrap(),
                 Some(false),
@@ -610,7 +613,7 @@ fn select_val_scalar_exact_comparison_is_allocation_free_and_otp_exact() {
         })
         .unwrap();
     owner
-        .with_owner_term_ref_pair(external_word(6), external_word(6), |source, case| {
+        .with_owner_term_ref_pair(floats[2], floats[2], |source, case| {
             assert_eq!(
                 source.select_val_exact_scalar_equal(&case).unwrap(),
                 Some(true)
@@ -694,7 +697,7 @@ fn live_semantic_source_rejects_test_only_retained_flat_map_order() {
             Ok(ResidentDescriptorView::FlatMap(_))
         ));
         let wrong_kind = DescriptorReference {
-            kind: DescriptorRecordKind::ResidentFloat,
+            kind: DescriptorRecordKind::ResidentBigInt,
             ..reference
         };
         assert!(matches!(
@@ -735,8 +738,6 @@ fn live_semantic_operation_budget_covers_admitted_resident_families_and_retry() 
     let descriptors = vec![
         Some(big_int(ResidentBigIntSign::Negative, &[0x1234, 0x5678])),
         Some(big_int(ResidentBigIntSign::Negative, &[0x1234, 0x5678])),
-        Some(float(42.25)),
-        Some(float(42.25)),
         Some(reference(&domain, [7, 8, 9])),
         Some(reference(&domain, [7, 8, 9])),
         Some(magic_reference(&domain, [10, 11, 12])),
@@ -762,7 +763,13 @@ fn live_semantic_operation_budget_covers_admitted_resident_families_and_retry() 
     let mut owner = RegionSetOwner::build(
         &domain.lease,
         FreshB5Input {
-            young: FreshDirectInput::empty(),
+            young: {
+                let mut young = FreshDirectInput::empty();
+                for value in [42.25, 42.25] {
+                    append_direct_object(&mut young, direct_float_words(value));
+                }
+                young
+            },
             old: FreshDirectInput::empty(),
             resident_descriptors: descriptors.into_boxed_slice(),
             descriptor_capacity: resident_count,
@@ -772,6 +779,12 @@ fn live_semantic_operation_budget_covers_admitted_resident_families_and_retry() 
     let mut roots = (1..=resident_count)
         .map(|slot| external_word(u32::try_from(slot).unwrap()))
         .collect::<Vec<_>>();
+    roots.extend([0, 2].map(|index| {
+        owner
+            .direct_execution_word_for_test(DirectSpace::Young, index, DirectKind::Boxed)
+            .unwrap()
+    }));
+    let resident_count = roots.len();
     let pairs = (0..40).map(|key| (key, key * 10)).collect::<Vec<_>>();
     super::map_semantic::append_canonical_direct_map(&mut owner, &domain, &mut roots, &pairs);
     super::map_semantic::append_canonical_direct_map(&mut owner, &domain, &mut roots, &pairs);
