@@ -1166,6 +1166,15 @@ fn expand_message_graph(
                         plan.shape == FragmentObjectShape::Cons
                     );
                     match plan.shape {
+                        FragmentObjectShape::Float => {
+                            let header =
+                                LiveRegionSemanticSource::direct_header(source, space, index)
+                                    .map_err(|_| invalid())?;
+                            let bits = source
+                                .direct_float_bits(space, index, header)
+                                .map_err(|_| invalid())?;
+                            TermBuildNode::Float { bits }
+                        }
                         FragmentObjectShape::Cons => {
                             let child = |offset: usize,
                                          values: &mut MessageValuesScratch,

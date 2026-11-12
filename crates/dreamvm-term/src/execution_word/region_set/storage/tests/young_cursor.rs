@@ -1328,3 +1328,77 @@ fn young_cursor_flat_promotion_retains_the_cohort_comparison_debit() {
     };
     assert_eq!(cursor_map_small_value(segment.owner(), word, small(32)), 99);
 }
+
+#[test]
+fn young_cursor_direct_float_payload_is_a_raw_leaf_through_copy_and_gc() {
+    fn empty(domain: &Domain) -> RegionSetOwner {
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 4;
+        RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap()
+    }
+    let domain = Domain::new();
+    // These finite bits would be a dangling Direct pointer as an execution word.
+    for bits in [0x1000, 0, (-0.0_f64).to_bits(), f64::MAX.to_bits()] {
+        let mut sender = empty(&domain);
+        let word = {
+            let mut state = RegionSetSegmentState::default();
+            let mut segment = sender.open_segment(&mut state);
+            let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+            let word = cursor.alloc_float(f64::from_bits(bits)).unwrap();
+            let report = cursor.commit().unwrap();
+            assert_eq!(report.allocation_words, 2);
+            assert_eq!(report.physical_words, 2);
+            word
+        };
+        let observe = |owner: &RegionSetOwner, word| {
+            owner.with_owner_term_ref(word, |term| {
+                assert!(matches!(term.as_number().unwrap(), Some(RegionSetNumber::Float(value)) if value.to_bits() == bits));
+                assert_eq!(term.flat_copy_words(), Ok(2));
+            }).unwrap();
+            assert_eq!(owner.core.as_ref().unwrap().descriptor.cold_len, 0);
+        };
+        observe(&sender, word);
+        sender
+            .visit_prepared_payload_refs(word, false, &mut |_| {
+                panic!("raw float payloads do not contain reference events")
+            })
+            .unwrap();
+
+        let mut receiver = empty(&domain);
+        let copied = receiver
+            .with_prepared_resident_message_copy(
+                &sender,
+                &domain.lease,
+                &[word],
+                RegionSetFragmentInstallVHeapBase::default(),
+                None,
+                |loan| {
+                    loan.expect("a direct float fits without a cold seat")
+                        .commit()
+                        .unwrap()
+                },
+            )
+            .unwrap();
+        assert_eq!(copied.constructed_words, 2);
+        assert_eq!(copied.allocation_words, 2);
+        let mut roots = [copied.exported_root];
+        for kind in [
+            RegionSetCollectionKind::Minor,
+            RegionSetCollectionKind::Full,
+        ] {
+            receiver
+                .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                .unwrap();
+            observe(&receiver, roots[0]);
+        }
+    }
+}

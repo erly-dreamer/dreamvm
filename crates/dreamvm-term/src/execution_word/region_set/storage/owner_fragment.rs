@@ -4235,9 +4235,7 @@ impl RegionSetOwner {
                         TermBuildNode::BigInt { .. } => {
                             record_kinds.push(DescriptorRecordKind::ResidentBigInt);
                         }
-                        TermBuildNode::Float { .. } => {
-                            record_kinds.push(DescriptorRecordKind::ResidentFloat);
-                        }
+                        TermBuildNode::Float { .. } => {}
                         TermBuildNode::NativeRecord { .. }
                         | TermBuildNode::NativeRecordUpdate { .. } => {
                             record_kinds.push(DescriptorRecordKind::ResidentNativeRecord);

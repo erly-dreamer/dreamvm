@@ -345,6 +345,11 @@ fn visit_internal_refs_in_source(
                         _ => return Err(malformed()),
                     };
                     match header.kind() {
+                        ObjectKind::Float => {
+                            source
+                                .direct_float_bits(space, start, header)
+                                .map_err(|_| malformed())?;
+                        }
                         ObjectKind::Tuple => {
                             let arity =
                                 usize::try_from(header.payload_words()).map_err(|_| malformed())?;
@@ -1844,6 +1849,12 @@ impl<'owner> RegionSetTermRef<'owner> {
                 } else {
                     let header = LiveRegionSemanticSource::direct_header(source, space, start)?;
                     match header.kind() {
+                        ObjectKind::Float => {
+                            source
+                                .direct_float_bits(space, start, header)
+                                .map_err(|_| invalid())?;
+                            LexicalTermClass::Float
+                        }
                         ObjectKind::Tuple => LexicalTermClass::Tuple {
                             arity: usize::try_from(header.payload_words())
                                 .map_err(|_| PersistentMapRejection::CounterOverflow)?,
@@ -3772,6 +3783,32 @@ impl<'owner> RegionSetTermRef<'owner> {
             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
     }
 
+    fn direct_float_bits(&self) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+        let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+        let DecodedExecutionWord::Direct(reference) =
+            self.word.decode().map_err(|_| malformed())?
+        else {
+            return Ok(None);
+        };
+        if reference.kind() != DirectKind::Boxed {
+            return Ok(None);
+        }
+        self.with_published_source(|source| {
+            let (space, start, _) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| malformed())?;
+            let header = LiveRegionSemanticSource::direct_header(source, space, start)
+                .map_err(|_| malformed())?;
+            if header.kind() != ObjectKind::Float {
+                return Ok(None);
+            }
+            source
+                .direct_float_bits(space, start, header)
+                .map(Some)
+                .map_err(|_| malformed())
+        })
+    }
+
     /// Project one finite number into host-owned scalar vocabulary.
     ///
     /// # Errors
@@ -3779,6 +3816,9 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// Returns a projection rejection when a resident numeric descriptor is
     /// malformed or its owned projection cannot be allocated.
     pub fn as_number(&self) -> Result<Option<RegionSetNumber>, RegionSetTermProjectionRejection> {
+        if let Some(bits) = self.direct_float_bits()? {
+            return Ok(Some(RegionSetNumber::Float(f64::from_bits(bits))));
+        }
         if let Some(value) = self.as_small() {
             return Ok(Some(RegionSetNumber::Small(value)));
         }
@@ -3877,6 +3917,9 @@ impl<'owner> RegionSetTermRef<'owner> {
     pub fn integer_sign_magnitude(
         &self,
     ) -> Result<RegionSetIntegerSignMagnitude, RegionSetTermProjectionRejection> {
+        if self.direct_float_bits()?.is_some() {
+            return Ok(RegionSetIntegerSignMagnitude::Float);
+        }
         if let Some(value) = self.as_small() {
             return Ok(if value.is_negative() {
                 RegionSetIntegerSignMagnitude::Negative(value.unsigned_abs())
@@ -6050,6 +6093,18 @@ impl<'owner> RegionSetTermRef<'owner> {
                                     )
                                     .map_err(|_| malformed())?;
                                     match header.kind() {
+                                        ObjectKind::Float => {
+                                            let bits = source
+                                                .direct_float_bits(space, start, header)
+                                                .map_err(|_| malformed())?;
+                                            if !push_event(
+                                                &mut stream,
+                                                PortableHashEvent::Float(f64::from_bits(bits)),
+                                                &mut work,
+                                            )? {
+                                                return Ok(None);
+                                            }
+                                        }
                                         ObjectKind::Tuple => {
                                             let arity = usize::try_from(header.payload_words())
                                                 .map_err(|_| malformed())?;

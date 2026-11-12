@@ -448,14 +448,22 @@ impl<'seg> YoungCursor<'seg> {
         Ok(word)
     }
 
-    /// Append a finite float using the current typed cold representation.
+    /// Append a finite float as a header and one raw payload word.
     ///
     /// # Errors
-    /// Rejects non-finite values or insufficient cold capacity.
+    /// Rejects non-finite values or insufficient direct capacity.
     pub fn alloc_float(&mut self, value: f64) -> Result<ExecutionWord, YoungAllocError> {
-        let value = ResidentFloatDescriptor::new(value)
+        if !value.is_finite() {
+            return Err(RegionSetTermBuildRejection::Capacity.into());
+        }
+        let header = ObjectStorageWord::header(ObjectKind::Float, 1)
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        self.alloc_cold_record(ColdRecord::Float(value))
+        let (start, word) = self.reserve(2, DirectStartShape::Boxed)?;
+        self.core_mut().young.words[start] = header;
+        self.core_mut().young.words[start + 1] = ObjectStorageWord::from_raw(value.to_bits());
+        self.account(FLOAT_HEAP_WORDS)?;
+        self.incomplete -= 1;
+        Ok(word)
     }
 
     pub(super) fn alloc_cold_record(

@@ -117,7 +117,7 @@ impl YoungBuildEvent<'_> {
                 YoungBuildIdentity::Port(value) => (0, 1, value.beam_heap_words() as usize, 0),
                 YoungBuildIdentity::Reference(value) => (0, 1, value.beam_heap_words() as usize, 0),
             },
-            Self::Float(_) => (0, 1, FLOAT_HEAP_WORDS, 0),
+            Self::Float(_) => (FLOAT_HEAP_WORDS, 0, 0, 0),
             Self::Integer { negative, digits } => {
                 let layout = integer_layout(*negative, digits);
                 if layout.small.is_some() {

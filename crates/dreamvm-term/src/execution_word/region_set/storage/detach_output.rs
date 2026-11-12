@@ -1011,6 +1011,20 @@ fn detached_node_word(
             _ => Err(invalid()),
         };
     }
+    if node.shape == FragmentObjectShape::Float {
+        let (space, start) = node.direct_coordinate()?;
+        let header = LiveRegionSemanticSource::direct_header(resident, space, start)
+            .map_err(|_| invalid())?;
+        let bits = resident
+            .direct_float_bits(space, start, header)
+            .map_err(|_| invalid())?;
+        return match word {
+            0 => FragmentStorageWord::from_region_set_header(ObjectKind::Float, 1)
+                .map_err(RegionSetFragmentDetachRejection::Word),
+            1 => Ok(FragmentStorageWord::from_region_set_scalar(bits)),
+            _ => Err(invalid()),
+        };
+    }
     if node.shape == FragmentObjectShape::Tuple {
         return FragmentStorageWord::from_region_set_header(
             ObjectKind::Tuple,

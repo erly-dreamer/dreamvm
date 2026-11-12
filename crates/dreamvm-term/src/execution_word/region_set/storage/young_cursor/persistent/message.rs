@@ -584,6 +584,21 @@ impl<'a> MessageSource<'a> {
                     cursor.alloc_cons(ExecutionWord::nil(), ExecutionWord::nil())?
                 } else if fields.shape == FragmentObjectShape::Tuple {
                     cursor.alloc_tuple_with(fields.field_count, |_, _| Ok(ExecutionWord::nil()))?
+                } else if fields.shape == FragmentObjectShape::Float {
+                    let bits = self.reader.read(cursor, |source| {
+                        let RegionSetDetachCoordinate::Direct { space, index } = fields.coordinate
+                        else {
+                            return Err(invalid(()));
+                        };
+                        let header = LiveRegionSemanticSource::direct_header(source, space, index)
+                            .map_err(invalid)?;
+                        source
+                            .direct_float_bits(space, index, header)
+                            .map_err(invalid)
+                    })?;
+                    return cursor
+                        .alloc_float(f64::from_bits(bits))
+                        .map(CopyStep::Value);
                 } else {
                     return Err(invalid(()));
                 };

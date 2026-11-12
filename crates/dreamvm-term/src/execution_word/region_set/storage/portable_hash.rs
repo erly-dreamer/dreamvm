@@ -911,6 +911,15 @@ impl RegionSetOwner {
                                     )
                                     .map_err(portable_hash_projection)?;
                                     match header.kind() {
+                                        ObjectKind::Float => {
+                                            let bits = live
+                                                .direct_float_bits(space, start, header)
+                                                .map_err(portable_hash_projection)?;
+                                            emit!(
+                                                PortableHashEvent::Float(f64::from_bits(bits)),
+                                                work_charged
+                                            );
+                                        }
                                         ObjectKind::Tuple => {
                                             let arity = usize::try_from(header.payload_words())
                                                 .map_err(|_| {

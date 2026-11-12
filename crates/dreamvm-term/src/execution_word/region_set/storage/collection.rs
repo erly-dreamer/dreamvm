@@ -2156,6 +2156,10 @@ impl RegionSetOwner {
                     };
                     let family = object_family(header.kind());
                     let binary = match b5_family_admission(family) {
+                        B5FamilyAdmission::DirectFloat => {
+                            source.direct_float_bits(space, source_index, header)?;
+                            None
+                        }
                         B5FamilyAdmission::DirectTuple
                         | B5FamilyAdmission::DirectFlatMap
                         | B5FamilyAdmission::DirectHamt => None,
@@ -2214,7 +2218,9 @@ impl RegionSetOwner {
                                     )?
                                 }
                             }
-                        } else if family == TermFamily::FlatMap && field_index == source_index + 1 {
+                        } else if family == TermFamily::Float
+                            || (family == TermFamily::FlatMap && field_index == source_index + 1)
+                        {
                             source.word(space, field_index)?
                         } else {
                             let location = RelocationWordLocation::Direct {
@@ -4626,6 +4632,14 @@ fn direct_object_heap_words_with_purpose(
             _ => return Err(B5RelocationRejection::CandidateReachabilityMismatch),
         };
         let kind = header.kind();
+        if kind == ObjectKind::Float {
+            source.direct_float_bits(space, index, header)?;
+            if end != index + 2 {
+                return Err(B5RelocationRejection::InvalidDirectFloat { space, index });
+            }
+            return Ok(FLOAT_HEAP_WORDS);
+        }
+
         if (metadata.private_map_allocation
             || matches!(kind, ObjectKind::FlatMap | ObjectKind::HamtMap))
             && let Some(map) = DirectMapAllocationView::at(source, space, index)?
@@ -6952,6 +6966,34 @@ pub(super) fn direct_live_len(source: &LiveB5Source<'_>, space: DirectSpace) -> 
     match space {
         DirectSpace::Young => source.descriptor.young_len,
         DirectSpace::Old => source.descriptor.old_len,
+    }
+}
+
+impl LiveB5Source<'_> {
+    pub(super) fn direct_float_bits(
+        &self,
+        space: DirectSpace,
+        index: usize,
+        header: crate::execution_word::ObjectHeader,
+    ) -> Result<u64, B5RelocationRejection> {
+        if self.start(space, index)? != DirectStartShape::Boxed
+            || header.kind() != ObjectKind::Float
+            || header.payload_words() != 1
+        {
+            return Err(B5RelocationRejection::InvalidDirectFloat { space, index });
+        }
+        let end = index
+            .checked_add(2)
+            .filter(|end| *end <= direct_live_len(self, space))
+            .ok_or(B5RelocationRejection::DirectObjectOutsideLiveExtent { space, index })?;
+        self.core
+            .direct(space)
+            .validate_interior_range(space, index + 1, end)?;
+        let bits = self.word(space, index + 1)?.raw();
+        if !f64::from_bits(bits).is_finite() {
+            return Err(B5RelocationRejection::InvalidDirectFloat { space, index });
+        }
+        Ok(bits)
     }
 }
 

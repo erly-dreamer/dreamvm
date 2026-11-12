@@ -108,6 +108,34 @@ impl RegionSetOwner {
                 retirement_incident: false,
             }));
         }
+        if let TermBuildNode::Float { bits } = node {
+            let exported_root = match cursor.alloc_float(f64::from_bits(*bits)) {
+                Ok(word) => word,
+                Err(YoungAllocError::OutOfSpace { .. }) => return Ok(None),
+                Err(YoungAllocError::Rejected(error)) => return Err(error),
+            };
+            let fragment_span = cursor.prepare_fragment_span()?;
+            cursor
+                .commit()
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            return Ok(Some(RegionSetTermBuildCommit {
+                cohort_outputs: None,
+                rewritten_existing_roots: None,
+                exported_root,
+                constructed_objects: 1,
+                constructed_words: FLOAT_HEAP_WORDS,
+                allocation_words: FLOAT_HEAP_WORDS,
+                fragment_words: if placement == HeapObjectPlacement::Fragment {
+                    FLOAT_HEAP_WORDS
+                } else {
+                    0
+                },
+                fragment_span,
+                replacement_young_binary_words,
+                replacement_old_binary_words: binary_base.old_binary_words,
+                retirement_incident: false,
+            }));
+        }
         let (index, generation) = match cursor.next_cold_slot() {
             Ok(slot) => slot,
             Err(YoungAllocError::OutOfSpace { .. }) => return Ok(None),
@@ -550,6 +578,43 @@ impl RegionSetOwner {
         first_tuple_child: bool,
         flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
     ) -> Result<(RegionSetTermBuildCommit, Box<[ExecutionWord]>), RegionSetTermBuildRejection> {
+        if let TermBuildNode::Float { bits } = node {
+            let mut builder = GraphTermBuilder::new(0);
+            let value = builder.float(f64::from_bits(bits))?;
+            builder.select_result(value)?;
+            let built = builder
+                .prepare()?
+                .prepare_same_vm_process_term_build(
+                    |_| -> Result<AtomIndex, core::convert::Infallible> {
+                        unreachable!("a float has no atoms")
+                    },
+                    TermBuildRootMap::from_complete_inventory_ordinals(
+                        existing_roots.len(),
+                        Box::new([]),
+                    )
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let PreparedTermBuildRecipe::Graph(mut graph) = built.recipe else {
+                unreachable!("the explicit graph builder retains its recipe")
+            };
+            graph.message_purpose = purpose;
+            let mut commit = self.install_prepared_graph_term_build_inner(
+                lease,
+                existing_roots,
+                base,
+                graph,
+                reserve_fragment_slot,
+                ref_events,
+                first_tuple_child,
+                flat_merge,
+            )?;
+            let roots = commit
+                .rewritten_existing_roots
+                .take()
+                .expect("a float fallback follows a capacity miss or a moving message build");
+            return Ok((commit, roots));
+        }
         let magic_credit = match &node {
             TermBuildNode::MagicRef {
                 descriptor: Some(magic),
@@ -1642,7 +1707,7 @@ impl RegionSetOwner {
                 TermBuildNode::Resource { .. } => Some(DescriptorRecordKind::ResidentResource),
                 TermBuildNode::MagicRef { .. } => Some(DescriptorRecordKind::ResidentMagicRef),
                 TermBuildNode::BigInt { .. } => Some(DescriptorRecordKind::ResidentBigInt),
-                TermBuildNode::Float { .. } => Some(DescriptorRecordKind::ResidentFloat),
+                TermBuildNode::Float { .. } => None,
                 TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
                 | TermBuildNode::FlatMap { .. }
@@ -1742,13 +1807,18 @@ impl RegionSetOwner {
                 .get(node_index)
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let record = match node {
-                TermBuildNode::Float { .. } => {
-                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
-                        if ordinal == records.len())
+                TermBuildNode::Float { bits } => {
+                    if !matches!(*placement, TermBuildNodePlacement::Direct { offset, kind: DirectKind::Boxed } if offset == words.len())
+                        || !f64::from_bits(*bits).is_finite()
                     {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
-                    Some(prepare_cold_leaf_input(node)?)
+                    words.push(
+                        ObjectStorageWord::header(ObjectKind::Float, 1)
+                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                    );
+                    words.push(ObjectStorageWord::from_raw(*bits));
+                    None
                 }
                 TermBuildNode::BigInt { limbs, .. } => {
                     if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }

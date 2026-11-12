@@ -429,6 +429,18 @@ pub(super) fn detach_direct_plan(
                 .and_then(|payload| payload.checked_add(1))
                 .ok_or(RegionSetFragmentDetachRejection::Capacity)?;
             match header.kind() {
+                ObjectKind::Float => {
+                    source
+                        .direct_float_bits(space, index, header)
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                    Ok(RegionSetDetachDirectPlan {
+                        shape: FragmentObjectShape::Float,
+                        source_span: 2,
+                        fragment_span: 2,
+                        field_count: 0,
+                        binary_window: None,
+                    })
+                }
                 ObjectKind::Tuple => Ok(RegionSetDetachDirectPlan {
                     shape: FragmentObjectShape::Tuple,
                     source_span: span,

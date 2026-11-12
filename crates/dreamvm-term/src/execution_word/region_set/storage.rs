@@ -1468,6 +1468,7 @@ enum B5FamilyAdmission {
     Immediate,
     DirectCons,
     DirectTuple,
+    DirectFloat,
     DirectFlatMap,
     DirectHamt,
     DirectBinaryWindow,
@@ -1481,9 +1482,7 @@ const fn b5_family_admission(family: TermFamily) -> B5FamilyAdmission {
         TermFamily::BigInt => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentBigInt)
         }
-        TermFamily::Float => {
-            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentFloat)
-        }
+        TermFamily::Float => B5FamilyAdmission::DirectFloat,
         TermFamily::Ref => B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentRef),
         TermFamily::MagicRef => {
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMagicRef)
@@ -8962,6 +8961,10 @@ enum RelocationWordLocation {
     reason = "payload is shown through Debug diagnostics and never read by code"
 )]
 enum B5RelocationRejection {
+    InvalidDirectFloat {
+        space: DirectSpace,
+        index: usize,
+    },
     Source(B5ProjectionRejection),
     Build(B5BuildRejection),
     CapacityShrink {
@@ -9100,6 +9103,7 @@ fn map_root_storage_rejection(rejection: B5RelocationRejection) -> RegionRootVal
         | B5RelocationRejection::Build(_)
         | B5RelocationRejection::CapacityShrink { .. }
         | B5RelocationRejection::NoCapacityGrowth
+        | B5RelocationRejection::InvalidDirectFloat { .. }
         | B5RelocationRejection::TraversalAllocationFailure
         | B5RelocationRejection::TraversalBoundExceeded
         | B5RelocationRejection::BinaryVHeapAccountingOverflow { .. }
@@ -13153,9 +13157,7 @@ impl RegionSetOwner {
                 TermBuildNode::BigInt { .. } => {
                     record_kinds.push(DescriptorRecordKind::ResidentBigInt);
                 }
-                TermBuildNode::Float { .. } => {
-                    record_kinds.push(DescriptorRecordKind::ResidentFloat);
-                }
+                TermBuildNode::Float { .. } => {}
                 TermBuildNode::NativeRecord { .. } | TermBuildNode::NativeRecordUpdate { .. } => {
                     record_kinds.push(DescriptorRecordKind::ResidentNativeRecord);
                 }
@@ -13615,17 +13617,11 @@ impl RegionSetOwner {
                     )?;
                 }
                 TermBuildNode::Float { bits } => {
-                    let destination_index =
-                        cold_descriptor_destination(placement, source.descriptor.cold_len)?;
-                    let value = f64::from_bits(*bits);
-                    let record = ResidentDescriptorInput::Float(
-                        ResidentFloatDescriptor::new(value)
-                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-                    );
-                    install_initial_term_build_descriptor(
+                    initialize_term_build_float(
                         &mut draft,
-                        destination_index,
-                        record,
+                        source.descriptor.young_len,
+                        placement,
+                        *bits,
                         &faults,
                     )?;
                 }
@@ -15400,6 +15396,10 @@ fn initialize_relocated_direct_space(
                 };
                 let family = object_family(header.kind());
                 let binary_window = match b5_family_admission(family) {
+                    B5FamilyAdmission::DirectFloat => {
+                        source.direct_float_bits(space, index, header)?;
+                        None
+                    }
                     B5FamilyAdmission::DirectTuple | B5FamilyAdmission::DirectFlatMap => None,
                     B5FamilyAdmission::DirectHamt => {
                         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
@@ -15440,6 +15440,7 @@ fn initialize_relocated_direct_space(
                         });
                     }
                     if binary_window.is_some()
+                        || family == TermFamily::Float
                         || (family == TermFamily::FlatMap && field_index == index + 1)
                     {
                         // Binary metadata and inline payload are typed raw
@@ -15707,6 +15708,10 @@ fn initialize_collected_direct_space(
                 };
                 let family = object_family(header.kind());
                 let binary = match b5_family_admission(family) {
+                    B5FamilyAdmission::DirectFloat => {
+                        source.direct_float_bits(space, source_index, header)?;
+                        None
+                    }
                     B5FamilyAdmission::DirectTuple | B5FamilyAdmission::DirectFlatMap => None,
                     B5FamilyAdmission::DirectHamt => {
                         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
@@ -15756,7 +15761,9 @@ fn initialize_collected_direct_space(
                                 )?
                             }
                         }
-                    } else if family == TermFamily::FlatMap && field_index == source_index + 1 {
+                    } else if family == TermFamily::Float
+                        || (family == TermFamily::FlatMap && field_index == source_index + 1)
+                    {
                         source.word(space, field_index)?
                     } else {
                         let location = RelocationWordLocation::Direct {
@@ -17640,6 +17647,38 @@ fn cold_descriptor_destination(
         .ok_or(RegionSetTermBuildRejection::Capacity)
 }
 
+fn initialize_term_build_float(
+    draft: &mut B5Draft,
+    first_direct_index: usize,
+    placement: TermBuildNodePlacement,
+    bits: u64,
+    faults: &RelocationFaultSelector,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let TermBuildNodePlacement::Direct {
+        offset,
+        kind: DirectKind::Boxed,
+    } = placement
+    else {
+        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+    };
+    if !f64::from_bits(bits).is_finite() {
+        return Err(RegionSetTermBuildRejection::Capacity);
+    }
+    let start = first_direct_index
+        .checked_add(offset)
+        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+    let header = ObjectStorageWord::header(ObjectKind::Float, 1)
+        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+    for (offset, value) in [header, ObjectStorageWord::from_raw(bits)]
+        .into_iter()
+        .enumerate()
+    {
+        write_relocated_direct_word(draft, DirectSpace::Young, start + offset, value, faults)
+            .map_err(map_term_build_relocation_rejection)?;
+    }
+    Ok(())
+}
+
 /// Write one descriptor record and publish its initial-generation cold slot.
 #[inline]
 fn install_initial_term_build_descriptor(
@@ -18558,13 +18597,7 @@ fn initialize_term_build_nodes(
                 install_initial_term_build_descriptor(draft, destination_index, record, faults)?;
             }
             TermBuildNode::Float { bits } => {
-                let destination_index =
-                    cold_descriptor_destination(placement, first_descriptor_index)?;
-                let record = ResidentDescriptorInput::Float(
-                    ResidentFloatDescriptor::new(f64::from_bits(*bits))
-                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-                );
-                install_initial_term_build_descriptor(draft, destination_index, record, faults)?;
+                initialize_term_build_float(draft, first_direct_index, placement, *bits, faults)?;
             }
             TermBuildNode::HamtMap { children, route } => {
                 let TermBuildNodePlacement::Direct {
@@ -21718,6 +21751,9 @@ fn extend_b5_reachability(
                         };
                         let family = object_family(header.kind());
                         match b5_family_admission(family) {
+                            B5FamilyAdmission::DirectFloat => {
+                                source.direct_float_bits(space, index, header)?;
+                            }
                             B5FamilyAdmission::DirectTuple => {
                                 let end = usize::try_from(
                                     header

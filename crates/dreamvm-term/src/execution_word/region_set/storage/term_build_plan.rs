@@ -1464,6 +1464,19 @@ impl TermBuildNode {
                     serial: identity.serial(),
                 })
             }
+            Self::Float { bits } => {
+                if !f64::from_bits(*bits).is_finite() {
+                    return Err(RegionSetTermBuildRejection::Capacity);
+                }
+                let placement = TermBuildNodePlacement::Direct {
+                    offset: *direct_words,
+                    kind: DirectKind::Boxed,
+                };
+                *direct_words = direct_words
+                    .checked_add(FLOAT_HEAP_WORDS)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                Ok(placement)
+            }
             Self::Cons { .. } => {
                 let placement = TermBuildNodePlacement::Direct {
                     offset: *direct_words,
@@ -1619,6 +1632,7 @@ impl TermBuildNode {
         match self {
             Self::Tuple { fields } if fields.is_empty() => Ok([empty; 2]),
             Self::TupleUpdate { fields, .. } if fields.is_empty() => Ok([empty; 2]),
+            Self::Float { .. } => Ok([(DirectStartShape::Boxed, FLOAT_HEAP_WORDS), empty]),
             Self::Cons { .. } => Ok([(DirectStartShape::Cons, 2), empty]),
             Self::Tuple { .. } | Self::TupleUpdate { .. } => Ok([
                 (

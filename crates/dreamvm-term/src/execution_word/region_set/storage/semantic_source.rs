@@ -849,6 +849,17 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                     DirectKind::Boxed => {
                         let header = Self::direct_header(&self.source, space, start)?;
                         match header.kind() {
+                            ObjectKind::Float => {
+                                let bits = self
+                                    .source
+                                    .direct_float_bits(space, start, header)
+                                    .map_err(|_| {
+                                        PersistentMapRejection::InvalidFragmentProjection
+                                    })?;
+                                Ok(SemanticValue::Scalar(SemanticScalar::Float(
+                                    ExactFiniteFloat::from_bits(bits)?,
+                                )))
+                            }
                             ObjectKind::Tuple | ObjectKind::FlatMap => {
                                 Ok(SemanticValue::Object(LiveSemanticObject::Resident(
                                     LiveResidentSemanticObject::Direct { space, start },

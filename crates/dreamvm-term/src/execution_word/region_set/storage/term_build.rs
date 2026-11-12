@@ -3191,14 +3191,11 @@ impl<'build> GraphTermBuilder<'build> {
                         .checked_add(1)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 }
-                TermBuildNode::Float { .. } => {
-                    placements.push(TermBuildNodePlacement::Cold {
-                        ordinal: cold_descriptors,
-                    });
-                    cold_descriptors = cold_descriptors
-                        .checked_add(1)
-                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                }
+                TermBuildNode::Float { .. } => placements.push(node.selected_seal_placement(
+                    &mut direct_words,
+                    &mut cold_descriptors,
+                    &mut young_binary_words,
+                )?),
                 TermBuildNode::HamtMap { .. } => placements.push(node.selected_seal_placement(
                     &mut direct_words,
                     &mut cold_descriptors,
@@ -3331,7 +3328,7 @@ impl<'build> GraphTermBuilder<'build> {
                 | TermBuildNode::Pid { .. }
                 | TermBuildNode::Fun { .. } => continue,
                 TermBuildNode::BigInt { .. } => continue,
-                TermBuildNode::Float { .. } => continue,
+                TermBuildNode::Float { .. } => (DirectStartShape::Boxed, FLOAT_HEAP_WORDS),
                 TermBuildNode::HamtMap { route, .. } => {
                     let base = starts.len();
                     starts.resize(
