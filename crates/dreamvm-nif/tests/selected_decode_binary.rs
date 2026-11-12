@@ -179,8 +179,7 @@ fn string_decode_keeps_utf8_validation_across_copy_blocks() {
     assert_eq!(decoded, expected);
     let invalid = vec![0xf0, 0x28, 0x8c, 0xbc];
     let (source, error) = OwnedDecodeSession::<String>::drive(owned_binary(invalid.clone()), 1)
-        .err()
-        .expect("invalid UTF-8 must reject");
+        .expect_err("invalid UTF-8 must reject");
     let dreamvm_nif::OwnedDecodeRejection::Typed(error) = error else {
         panic!("invalid UTF-8 preserves the original typed error");
     };
@@ -230,8 +229,7 @@ fn partial_bitstring_rejection_preserves_original_source() {
     })
     .unwrap();
     let (source, error) = OwnedDecodeSession::<Bytes>::drive(owned_plan(plan), 4)
-        .err()
-        .expect("partial byte must reject");
+        .expect_err("partial byte must reject");
     let dreamvm_nif::OwnedDecodeRejection::Typed(error) = error else {
         panic!("partial byte preserves the original typed error");
     };
