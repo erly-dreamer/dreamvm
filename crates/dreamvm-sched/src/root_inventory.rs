@@ -2636,80 +2636,6 @@ pub(crate) enum RustHostResidentSendDetachOutcome {
     },
 }
 
-/// Result of one Rust-host-owned destination-plan build.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "precommit refusal returns the original owned sources and plan without another fallible allocation"
-)]
-pub(crate) enum RustHostOwnedBuildOutcome {
-    Ready {
-        source: dreamvm_term::OwnedTerm,
-        retirement_incident: bool,
-    },
-    Precommit {
-        owned: Vec<dreamvm_term::OwnedTerm>,
-        plan: dreamvm_term::PreparedTermBuildPlan,
-        failure: RustHostOwnedBuildPrecommitFailure,
-    },
-    Postcommit {
-        failure: RustHostOwnedBuildPostcommitFailure,
-        retirement_incident: bool,
-    },
-}
-
-/// Exact precommit refusal which still owns the original native recipe.
-pub(crate) enum RustHostOwnedBuildPrecommitFailure {
-    TermDomain,
-    Build(dreamvm_term::OwnedTermTermBuildPreparationRejection<dreamvm_atom_table::AtomTableError>),
-    Inventory,
-    RootScratchAllocation,
-    Install(dreamvm_term::RegionSetFragmentInstallFailure),
-}
-
-/// Terminal classification of an unpublished host recipe failure.
-pub(crate) struct RustHostOwnedBuildPrecommitDisposition {
-    pub(crate) hard_atom_cap: bool,
-    pub(crate) retirement_incident: bool,
-}
-
-impl RustHostOwnedBuildPrecommitFailure {
-    /// Consume the lower refusal before restoring the recipe for retry.
-    /// Atom caps cannot recover; a retired Fragment's incident must survive
-    /// even though the original recipe and plan remain independently owned.
-    pub(crate) fn into_disposition(self) -> RustHostOwnedBuildPrecommitDisposition {
-        use dreamvm_term::{
-            OwnedTermImportBatchPreparationRejection as ImportFailure,
-            OwnedTermTermBuildPreparationRejection as BuildFailure,
-            TermBuildPlanPreparationRejection as PlanFailure,
-        };
-        let (hard_atom_cap, retirement_incident) = match self {
-            Self::Build(BuildFailure::OwnedTerm(ImportFailure::AtomResolution(error)))
-            | Self::Build(BuildFailure::Plan(PlanFailure::AtomResolution(error))) => (
-                matches!(
-                    error,
-                    dreamvm_atom_table::AtomTableError::CapExceeded { .. }
-                        | dreamvm_atom_table::AtomTableError::ProcessCapacityExceeded { .. }
-                ),
-                false,
-            ),
-            Self::Install(failure) => (false, failure.retirement_incident),
-            Self::TermDomain | Self::Build(_) | Self::Inventory | Self::RootScratchAllocation => {
-                (false, false)
-            }
-        };
-        RustHostOwnedBuildPrecommitDisposition {
-            hard_atom_cap,
-            retirement_incident,
-        }
-    }
-}
-
-/// Exact committed failure after the destination heap already changed.
-pub(crate) enum RustHostOwnedBuildPostcommitFailure {
-    Detach,
-    Publication,
-}
-
 fn build_deferred_message_slice<'roots>(
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &dreamvm_term::SchedulerTermLease,
@@ -3650,101 +3576,6 @@ impl<'roots> RustHostRootInventory<'roots> {
         )
     }
 
-    /// Build and detach one native recipe without exposing a resident word.
-    pub(crate) fn build_owned_plan(
-        self,
-        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        term_lease: &dreamvm_term::SchedulerTermLease,
-        atom_table: &dreamvm_atom_table::AtomTable,
-        owned: Vec<dreamvm_term::OwnedTerm>,
-        plan: dreamvm_term::PreparedTermBuildPlan,
-        retirement: &mut Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
-    ) -> RustHostOwnedBuildOutcome {
-        use dreamvm_gc::{
-            ProcessRecoverableOwnedTermBuildFailure,
-            ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure,
-        };
-
-        let mut owned = Some(owned);
-        let mut plan = Some(plan);
-        let mut retained_zero_roots = None;
-        let installer = heap_scope.prepare_guarded_owned_term_term_build(
-            term_lease,
-            &mut owned,
-            &mut plan,
-            |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
-            |admission| {
-                let inventory = self.admit(admission)?;
-                let (roots, zero_roots) = inventory.into_process_region_install_parts();
-                retained_zero_roots = Some(zero_roots);
-                Ok::<_, RootInventoryAdmissionError>(roots)
-            },
-        );
-        let installer = match installer {
-            Ok(installer) => installer,
-            Err(failure) => {
-                let failure = match failure {
-                    PreparationFailure::TermDomain(_) => {
-                        RustHostOwnedBuildPrecommitFailure::TermDomain
-                    }
-                    PreparationFailure::Build(failure) => {
-                        RustHostOwnedBuildPrecommitFailure::Build(failure)
-                    }
-                    PreparationFailure::Inventory(_) => {
-                        RustHostOwnedBuildPrecommitFailure::Inventory
-                    }
-                    PreparationFailure::RootScratchAllocationFailure
-                    | PreparationFailure::EncodeFenced => {
-                        RustHostOwnedBuildPrecommitFailure::RootScratchAllocation
-                    }
-                };
-                return RustHostOwnedBuildOutcome::Precommit {
-                    owned: owned
-                        .take()
-                        .expect("a rejected RustHost build retains its owned roles"),
-                    plan: plan
-                        .take()
-                        .expect("a rejected RustHost build retains its semantic plan"),
-                    failure,
-                };
-            }
-        };
-        let retained_zero_roots =
-            retained_zero_roots.expect("a prepared RustHost encoding admitted every process root");
-        let outcome = match installer.build_owned(retirement) {
-            Ok((source, _objects, _words, retirement_incident)) => {
-                RustHostOwnedBuildOutcome::Ready {
-                    source,
-                    retirement_incident,
-                }
-            }
-            Err(ProcessRecoverableOwnedTermBuildFailure::Install {
-                owned,
-                plan,
-                failure,
-            }) => RustHostOwnedBuildOutcome::Precommit {
-                owned,
-                plan,
-                failure: RustHostOwnedBuildPrecommitFailure::Install(failure),
-            },
-            Err(ProcessRecoverableOwnedTermBuildFailure::Detach {
-                failure: _,
-                retirement_incident,
-            }) => RustHostOwnedBuildOutcome::Postcommit {
-                failure: RustHostOwnedBuildPostcommitFailure::Detach,
-                retirement_incident,
-            },
-            Err(ProcessRecoverableOwnedTermBuildFailure::Publication {
-                failure: _,
-                retirement_incident,
-            }) => RustHostOwnedBuildOutcome::Postcommit {
-                failure: RustHostOwnedBuildPostcommitFailure::Publication,
-                retirement_incident,
-            },
-        };
-        drop(retained_zero_roots);
-        outcome
-    }
 
 }
 
@@ -6901,19 +6732,6 @@ fn visit_process<'roots>(
 
 #[cfg(test)]
 mod selected_tests {
-    #[test]
-    fn host_build_precommit_preserves_fragment_retirement_incident() {
-        let disposition = super::RustHostOwnedBuildPrecommitFailure::Install(
-            dreamvm_term::RegionSetFragmentInstallFailure {
-                rejection: dreamvm_term::RegionSetFragmentInstallRejection::InvalidSource,
-                retirement_incident: true,
-            },
-        )
-        .into_disposition();
-        assert!(!disposition.hard_atom_cap);
-        assert!(disposition.retirement_incident);
-    }
-
     use dreamvm_gc::{ProcessHeap, ProcessRegionCollectionFailure};
     use dreamvm_term::{
         AtomIndex, ExternalKind, PreparedTermBuildPlan, RegionRootValidationRejection,

@@ -604,6 +604,14 @@ later exception/result allocation refuses. Caught handler registers publish as
 one transaction. Off-heap message accounting passes its policy to collection
 completion so fragment credit survives the sweep.
 
+Source-free native outbound recipes build in the kernel's private bounded
+scratch heap. They neither enumerate nor mutate the sender's resident roots.
+Selected off-VM calls, sends and eval arguments reuse that same empty cache.
+The original source and plan remain available on precommit storage refusal.
+Resident trace labels and paid send sources retain their existing bounded
+root-qualified detach path. Scratch storage retires before the kernel's
+original term lease during shutdown.
+
 RustHost dispatch requests collection from committed young occupancy,
 received fragments, cold allocation, binary credit or max-heap pressure.
 Unpressured inline messages need no collection. Existing Minor escalation and

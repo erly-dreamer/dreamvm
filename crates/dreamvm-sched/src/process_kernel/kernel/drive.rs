@@ -293,6 +293,7 @@ impl ProcessKernel {
             pending_quiescence_acks: _,
 
             pending_selected_timer_delivery,
+            scratch_build_heap: _,
             #[cfg(feature = "beam")]
             pending_selected_off_vm_call,
             #[cfg(feature = "beam")]
@@ -680,6 +681,7 @@ impl ProcessKernel {
             pending_quiescence_acks: _pending_quiescence_acks,
 
             pending_selected_timer_delivery: _pending_selected_timer_delivery,
+            scratch_build_heap: _,
             #[cfg(feature = "beam")]
                 pending_selected_off_vm_call: _pending_selected_off_vm_call,
             #[cfg(feature = "beam")]

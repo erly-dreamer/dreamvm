@@ -14779,3 +14779,154 @@ fn rust_host_received_off_heap_binary_triggers_collection_after_consumption() {
     });
     lease.restore_origin().unwrap();
 }
+
+#[cfg(feature = "beam")]
+#[test]
+fn rust_host_outbound_build_preserves_resident_heap_and_reuses_empty_scratch() {
+    struct OpaqueHost;
+    impl dreamvm_rust_process::RustProcess for OpaqueHost {
+        fn handle_message_owned(&mut self, _: OwnedTerm) {}
+    }
+
+    let spawn_defaults = Arc::new(SpawnDefaultsStore::new());
+    let atom_table = Arc::new(AtomTable::default());
+    let state = ProcessState::new_with_runtime_limits(
+        Arc::clone(&atom_table),
+        Arc::clone(&spawn_defaults),
+        Arc::new(PendingWorkDefaultsStore::with_limits(
+            PendingWorkLimits::new(),
+        )),
+        ProcessLimit::default(),
+    );
+    let mut kernel = ProcessKernel::from_state(atom_table, state, 0);
+    kernel
+        .claim_resident_home()
+        .expect("the test owns its final Home");
+    let vm = Arc::new(
+        dreamvm_bif_erlang::VmRegistries::with_spawn_defaults_environment_and_identity(
+            spawn_defaults,
+            Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+            kernel.state.identity_domain().clone(),
+        )
+        .expect("qualified original test VM clock"),
+    );
+    kernel.set_vm_registries(Arc::clone(&vm));
+    let pid = kernel
+        .admit_root_rust_host(
+            OpaqueHost,
+            RootRustHostConfig::new(SpawnOpts::default(), "detach-accounting"),
+        )
+        .expect("test host admission");
+    let (directory, key) = kernel.host_attachments.active_identity(&pid).unwrap();
+
+    let heap_state = |obs: &dreamvm_process::ProcessHeapObservation| {
+        (
+            obs.allocated_backing_bytes,
+            obs.heap_size,
+            obs.total_heap_size,
+            obs.live_words,
+            obs.heap_bytes,
+            obs.minor_gcs,
+            obs.fullsweep_after,
+            obs.min_bin_vheap_size,
+        )
+    };
+    let before = kernel
+        .residents
+        .process_heap_observation(&pid)
+        .unwrap()
+        .unwrap();
+    for value in 0..3 {
+        let preflight = match kernel.prepare_rust_host_selected_send_preflight_for(
+            &pid,
+            crate::task::PendingResidentSendTarget::Pid(pid.clone()),
+            crate::host_attachment::RustHostEffectPurpose::Live,
+        ) {
+            RustHostResidentSendPreflightOutcome::Ready(preflight) => preflight,
+            _ => panic!("the admitted host retains its route"),
+        };
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(value)?;
+            let bytes = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![7; 2048]))?;
+            let result = builder.tuple(&[value, bytes])?;
+            builder.select_result(result)
+        })
+        .unwrap();
+        let pending = crate::host_attachment::PendingSelectedRustHostSend::from_state_for(
+            crate::host_attachment::RustHostEffectPurpose::Live,
+            crate::host_attachment::PendingSelectedRustHostSendState::Build {
+                preflight,
+                owned: Vec::new(),
+                plan,
+                retirement_incident: false,
+            },
+        );
+        let mut pending =
+            match kernel.prepare_rust_host_selected_send_source(&pid, directory, key, pending) {
+                RustHostSendSourceSettlement::PhaseAdvanced(pending) => pending,
+                _ => panic!("the source-free build produces one owned phase"),
+            };
+        let mut ready = false;
+        for _ in 0..128 {
+            match kernel.prepare_rust_host_selected_send_source(&pid, directory, key, pending) {
+                RustHostSendSourceSettlement::Ready(prepared) => {
+                    // This control prepares without publishing. Cancel both
+                    // the prepared source and its retained local-copy session
+                    // before starting the next independent send.
+                    let pending =
+                        crate::host_attachment::PendingSelectedRustHostSend::from_state_for(
+                            crate::host_attachment::RustHostEffectPurpose::Live,
+                            crate::host_attachment::PendingSelectedRustHostSendState::Prepared(
+                                prepared,
+                            ),
+                        );
+                    let request = pending.detach_request();
+                    assert!(pending.retire_with_incident().is_none());
+                    if let Some(request) = request {
+                        let session = kernel
+                            .with_resident_mut(&pid, |process| {
+                                process
+                                    .take_resident_send_source_detach(request)
+                                    .expect("the prepared local copy retains its exact session")
+                            })
+                            .unwrap();
+                        assert!(retire_selected_send_values(session).is_none());
+                    }
+                    ready = true;
+                    break;
+                }
+                RustHostSendSourceSettlement::PhaseAdvanced(restored)
+                | RustHostSendSourceSettlement::Retry(restored) => pending = restored,
+                _ => panic!("the admitted owned source finishes final send preparation"),
+            }
+        }
+        assert!(
+            ready,
+            "outbound build iteration {value} does not finish source preparation"
+        );
+        assert_eq!(
+            heap_state(
+                &kernel
+                    .residents
+                    .process_heap_observation(&pid)
+                    .unwrap()
+                    .unwrap()
+            ),
+            heap_state(&before)
+        );
+        let scratch = kernel
+            .scratch_build_heap
+            .as_ref()
+            .expect("bounded scratch remains cached")
+            .observation();
+        assert_eq!(
+            (
+                scratch.young_len,
+                scratch.old_len,
+                scratch.cold_allocation_words,
+                scratch.bin_vheap
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+}

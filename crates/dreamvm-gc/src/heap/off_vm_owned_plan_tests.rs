@@ -313,3 +313,193 @@ fn detached_reply_keeps_source_publication_counters_and_pinned_aliases() {
     assert!(matches!(failure, ProcessDetachedReplyBuildFailure::Pins(_)));
     assert_eq!(source.region_set.heap_word_observation(), before_words);
 }
+
+#[test]
+fn scratch_build_reuse_preserves_old_results_and_releases_large_backing() {
+    let (_runtime, _owner, lease) = lease();
+    let mut scratch = None;
+    let mut outputs = Vec::new();
+    for value in 0..8 {
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let number = builder.small(value)?;
+            let bytes = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![
+                value
+                    as u8;
+                1024
+            ]))?;
+            let tuple = builder.tuple(&[number, bytes])?;
+            builder.select_result(tuple)
+        })
+        .unwrap();
+        let (output, incident) = ProcessHeap::build_off_vm_owned_plan_with_scratch(
+            &mut scratch,
+            &lease,
+            Vec::new(),
+            plan,
+            |_| -> Result<AtomIndex, Infallible> { unreachable!("no atoms") },
+        )
+        .unwrap_or_else(|failure| match failure.outcome {
+            OffVmRecoverableOwnedTermBuildFailure::Retry { .. } => {
+                panic!("bounded build {value} retries: {:?}", failure.preparation)
+            }
+            OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                retirement_incident,
+            } => panic!(
+                "bounded build {value} is fatal, incident={retirement_incident}, preparation={:?}",
+                failure.preparation
+            ),
+        });
+        assert!(!incident);
+        let heap = scratch.as_ref().expect("the bounded empty heap is cached");
+        let obs = heap.observation();
+        assert_eq!(
+            (
+                obs.young_len,
+                obs.old_len,
+                obs.cold_allocation_words,
+                obs.bin_vheap
+            ),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(heap.committed_allocation_words(), 0);
+        outputs.push(output);
+    }
+    // Import earlier immutable results only after later builds overwrite scratch.
+    for (value, output) in outputs.into_iter().enumerate() {
+        let mut verifier = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let mut owners = Some(vec![output]);
+        let mut plan = Some(
+            PreparedTermBuildPlan::build(1, |builder, roots| {
+                let value = builder.existing(roots.first().unwrap())?;
+                builder.select_result(value)
+            })
+            .unwrap(),
+        );
+        verifier.with_term_scope(|mut scope| {
+            let commit = scope
+                .prepare_guarded_owned_term_term_build(
+                    &lease,
+                    &mut owners,
+                    &mut plan,
+                    |_| -> Result<AtomIndex, Infallible> { unreachable!("no atoms") },
+                    |_| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .install()
+                .unwrap();
+            let mut root = scope.nil();
+            commit.into_parts().0.publish_into(&mut root);
+            scope
+                .with_term_ref(root, |term| {
+                    assert_eq!(
+                        term.with_tuple_element(0, |field| field.as_small())
+                            .unwrap(),
+                        Some(Some(value as i64))
+                    );
+                    assert_eq!(
+                        term.with_tuple_element(1, |field| field.as_binary_bytes().unwrap())
+                            .unwrap(),
+                        Some(Some(vec![value as u8; 1024]))
+                    );
+                })
+                .unwrap();
+        });
+    }
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let nil = builder.nil()?;
+        let tuple = builder.tuple(&vec![nil; 20_000])?;
+        builder.select_result(tuple)
+    })
+    .unwrap();
+    let (output, incident) = ProcessHeap::build_off_vm_owned_plan_with_scratch(
+        &mut scratch,
+        &lease,
+        Vec::new(),
+        plan,
+        |_| -> Result<AtomIndex, Infallible> { unreachable!("no atoms") },
+    )
+    .unwrap_or_else(|_| panic!("the large build succeeds without retaining oversized scratch"));
+    assert!(!incident);
+    assert!(scratch.is_none());
+    drop(output);
+}
+
+#[test]
+fn scratch_install_retry_preserves_candidate_retirement_incident() {
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let nil = builder.nil()?;
+        builder.select_result(nil)
+    })
+    .unwrap();
+    let failure = ProcessHeap::off_vm_install_failure::<Infallible>(
+        Vec::new(),
+        plan,
+        RegionSetFragmentInstallFailure {
+            rejection: dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure,
+            retirement_incident: true,
+        },
+    );
+    assert!(failure.retirement_incident);
+    assert!(matches!(
+        failure.outcome,
+        OffVmRecoverableOwnedTermBuildFailure::Retry { .. }
+    ));
+}
+
+#[test]
+fn scratch_build_drops_oversized_cold_capacity_and_recovers_after_refusal() {
+    let (_runtime, _owner, lease) = lease();
+    let mut scratch = None;
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut fields = Vec::new();
+        for n in 0..4096 {
+            fields.push(builder.integer_from_magnitude(false, &[n, 1])?);
+        }
+        let result = builder.tuple(&fields)?;
+        builder.select_result(result)
+    })
+    .unwrap();
+    let (large, incident) = ProcessHeap::build_off_vm_owned_plan_with_scratch(
+        &mut scratch,
+        &lease,
+        Vec::new(),
+        plan,
+        |_| -> Result<AtomIndex, Infallible> { unreachable!("no atoms") },
+    )
+    .unwrap_or_else(|_| panic!("the cold-heavy build is valid"));
+    assert!(!incident);
+    assert!(
+        scratch.is_none(),
+        "a small direct graph must not pin a large cold directory"
+    );
+    drop(large);
+    let expected = dreamvm_term::atom_registry::intern("scratch_retry_ok")
+        .atom()
+        .clone();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let atom = builder.atom(expected.clone())?;
+        builder.select_result(atom)
+    })
+    .unwrap();
+    let failure = ProcessHeap::build_off_vm_owned_plan_with_scratch(
+        &mut scratch,
+        &lease,
+        Vec::new(),
+        plan,
+        |_| Err::<AtomIndex, _>(()),
+    )
+    .expect_err("resolver refusal preserves the recipe");
+    let OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan } = failure.outcome else {
+        panic!("resolver refusal precedes publication");
+    };
+    let (result, incident) = ProcessHeap::build_off_vm_owned_plan_with_scratch(
+        &mut scratch,
+        &lease,
+        owned,
+        plan,
+        |atom| Ok::<_, Infallible>(dreamvm_term::atom_registry::intern_atom(&atom)),
+    )
+    .unwrap_or_else(|_| panic!("the exact refused recipe succeeds after resolver recovery"));
+    assert_eq!(result.as_portable_atom(), Some(&expected));
+    assert!(!incident);
+}

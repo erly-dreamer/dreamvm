@@ -111,6 +111,11 @@ A partially filled tuple cannot commit. An original tuple-field slice is
 qualified as one cohort after reservation; callbacks retain per-field checks
 before invoking the next fill. Packed starts use bulk interior and vacant
 bytes, preserving boundary nibbles, private heads and Fragment placement.
+Private zero-root construction owners may discard their complete contents for
+scratch reuse. Reset advances the publication identity, retires typed owners
+with panic containment, and clears the previous live words and packed starts.
+Spare direct capacity remains canonical and initialized. No root, pin, detach
+session or semantic workspace may survive that reset.
 Fresh moving drafts initialize only their live start prefix in ordinary work;
 armed fault selectors retain the original full-capacity checkpoints.
 Sequential decoded events use the same

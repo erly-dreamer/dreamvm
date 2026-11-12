@@ -509,8 +509,6 @@ impl EitherRustHostSource {
 
 #[cfg(feature = "beam")]
 pub(crate) enum RustHostSourceBuildPass {
-    SystemLimit,
-
     Ready(crate::task::PendingResidentSend),
     Retry(crate::host_attachment::PendingSelectedRustHostSendState),
     Fatal {

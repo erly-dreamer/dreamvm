@@ -12706,6 +12706,68 @@ impl RegionSetOwner {
         Ok(Self { core: Some(core) })
     }
 
+    /// Discard every value in a private, root-free construction owner.
+    ///
+    /// No root, pin, detached session or semantic workspace may survive this
+    /// call. Direct buffers retain their capacity. Their previous live prefixes
+    /// are cleared to preserve canonical vacant tails for later fitting writes
+    /// and replacement drafts. Cold payloads retire individually before their
+    /// directory is reused. The returned pair is (reusable, retirement incident).
+    /// Clock exhaustion retires the core instead of recycling its identity.
+    ///
+    /// # Errors
+    /// Returns a foreign-lease refusal without changing the owner.
+    ///
+    /// # Panics
+    /// Panics if the owner has already closed or its published geometry
+    /// violates the initialized-buffer invariant.
+    #[doc(hidden)]
+    pub fn reset_for_scratch_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+    ) -> Result<(bool, bool), TermDomainClockRejection> {
+        self.root_scan_identity(lease)?;
+        let core = self
+            .core
+            .as_deref_mut()
+            .expect("a qualified scratch owner is live");
+        let marker = core.marker.next_for_stopped_relocation(lease);
+        let layout_generation = core.layout_generation.checked_add(1);
+        let (Ok(marker), Some(layout_generation)) = (marker, layout_generation) else {
+            let mut core = self.core.take().expect("the scratch core retires once");
+            let incident = core.retire_records().is_some();
+            drop(core);
+            return Ok((false, incident));
+        };
+        for (buffer, live_len) in [
+            (&mut core.young, core.descriptor.young_len),
+            (&mut core.old, core.descriptor.old_len),
+        ] {
+            buffer.words[..live_len].fill(ObjectStorageWord::uninitialized());
+            buffer
+                .fill_starts(
+                    0,
+                    live_len,
+                    DirectStartMetadata::heap(DirectStartShape::Vacant),
+                )
+                .expect("the former live prefix fits its retained buffer");
+        }
+        let incident = core.retire_records().is_some();
+        core.marker = marker;
+        core.layout_generation = layout_generation;
+        core.young_cold_order_revision = 0;
+        core.descriptor = CanonicalDescriptor {
+            young_capacity: core.descriptor.young_capacity,
+            old_capacity: core.descriptor.old_capacity,
+            cold_capacity: core.descriptor.cold_capacity,
+            ..CanonicalDescriptor::default()
+        };
+        core.heap_word_stock = RegionSetHeapWordObservation::default();
+        core.physical_binary_stock = B5BinaryVHeapScan::default();
+        core.old_direct_object_count = 0;
+        Ok((true, incident))
+    }
+
     /// Capture the exact non-authoritative identity for one lexical root scan.
     ///
     /// This reads the marker in the live owner core and does not advance the

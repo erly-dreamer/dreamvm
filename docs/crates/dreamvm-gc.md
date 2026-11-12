@@ -250,6 +250,16 @@ Off-VM recoverable construction retires foreign owned sources and invalid
 semantic plans at a permanent failure terminal. Allocation and capacity
 refusals retain the unchanged source and plan for retry.
 
+Scheduler-owned construction reuses a private zero-root scratch heap for
+selected off-VM calls, sends and eval arguments, and source-free native send
+and exit recipes. Its immutable output owns its backing independently before
+reset. Reset retires typed cold records under containment, clears only the
+previous live direct prefixes, invalidates publication stamps, and restores
+fresh policy counters. Canonical vacant-tail checks remain active. The cache
+retains at most 128 KiB of total published backing, including cold directory
+capacity; larger builds drop their scratch owner. It retains no values between
+calls, and an unwinding build withdraws its heap from the cache.
+
 The lower transaction boundary is current for these typed inputs:
 
 - sealed Fragment root batches and detached mailbox cohorts;

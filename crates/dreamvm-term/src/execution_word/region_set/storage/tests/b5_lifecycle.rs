@@ -7654,3 +7654,101 @@ fn b5_compact_binary_flags_and_full_fallback_preserve_exact_stock() {
         assert_eq!(Arc::strong_count(&bytes), 1);
     }
 }
+
+#[test]
+fn scratch_reset_retires_cold_payloads_and_retains_initialized_buffers() {
+    let domain = Domain::new();
+    let manifest_drops = Arc::new(AtomicUsize::new(0));
+    let lease = panicking_native_binary_lease(Arc::clone(&manifest_drops));
+    let young = FreshDirectInput {
+        words: vec![
+            ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+            ObjectStorageWord::execution(nil_word()),
+            ObjectStorageWord::execution(nil_word()),
+        ]
+        .into_boxed_slice(),
+        starts: vec![
+            DirectStartShape::Boxed,
+            DirectStartShape::Interior,
+            DirectStartShape::Interior,
+        ]
+        .into_boxed_slice(),
+        capacity: 32,
+    };
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput {
+                words: vec![
+                    ObjectStorageWord::header(ObjectKind::Tuple, 1).unwrap(),
+                    ObjectStorageWord::execution(nil_word()),
+                ]
+                .into_boxed_slice(),
+                starts: vec![DirectStartShape::Boxed, DirectStartShape::Interior]
+                    .into_boxed_slice(),
+                capacity: 17,
+            },
+            resident_descriptors: vec![
+                Some(native_resource_binary_descriptor(
+                    BinaryLeaseGeneration::Young,
+                    lease,
+                )),
+                Some(big_int(ResidentBigIntSign::Positive, &[5, 1])),
+            ]
+            .into_boxed_slice(),
+            descriptor_capacity: 4,
+        },
+    )
+    .unwrap();
+    let core = owner.core.as_ref().unwrap();
+    let words = core.young.words.as_ptr();
+    let bytes = core.requested_bytes();
+    let stamp = owner.root_scan_identity(&domain.lease).unwrap();
+    assert_eq!(
+        owner.reset_for_scratch_build(&domain.lease).unwrap(),
+        (true, true)
+    );
+    assert_eq!(manifest_drops.load(Ordering::SeqCst), 1);
+    let core = owner.core.as_ref().unwrap();
+    core.validate_geometry().unwrap();
+    for buffer in [&core.young, &core.old] {
+        for index in 0..buffer.words.len() {
+            assert_eq!(buffer.start(index).unwrap().shape, DirectStartShape::Vacant);
+            assert!(matches!(
+                buffer.word(index).unwrap().decode_control(),
+                Ok(ObjectStorageControl::Uninitialized)
+            ));
+        }
+    }
+    assert_eq!(core.young.words.as_ptr(), words);
+    assert!(core.requested_bytes() <= bytes);
+    assert_eq!(core.descriptor.young_len, 0);
+    assert_eq!(core.descriptor.cold_len, 0);
+    assert_eq!(core.cold_occupied, 0);
+    assert_eq!(
+        core.heap_word_stock,
+        RegionSetHeapWordObservation::default()
+    );
+    assert_eq!(core.physical_binary_stock, B5BinaryVHeapScan::default());
+    assert!(!stamp.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+    // A second reset neither drops the same payload again nor sees an incident.
+    assert_eq!(
+        owner.reset_for_scratch_build(&domain.lease).unwrap(),
+        (true, false)
+    );
+    assert_eq!(manifest_drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn scratch_reset_rejects_foreign_lease_without_withdrawing_values() {
+    let domain = Domain::new();
+    let foreign = Domain::new();
+    let mut owner = RegionSetOwner::new_empty(&domain.lease).unwrap();
+    let before = owner_projection_state(&owner);
+    assert_eq!(
+        owner.reset_for_scratch_build(&foreign.lease),
+        Err(TermDomainClockRejection::DomainMismatch)
+    );
+    assert_eq!(owner_projection_state(&owner), before);
+}

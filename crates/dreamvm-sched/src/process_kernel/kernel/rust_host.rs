@@ -97,6 +97,33 @@ impl ProcessKernel {
         ),
         RustHostGcBlock,
     > {
+        self.split_rust_host_gc_owner_with_scratch_for_source(
+            pid,
+            directory,
+            purpose,
+            retained_send,
+            owner_exit_prefix,
+        )
+        .map(|(state, residents, native, _scratch)| (state, residents, native))
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn split_rust_host_gc_owner_with_scratch_for_source<'scope>(
+        &'scope mut self,
+        pid: &'scope DreamPid,
+        directory: DirectoryGeneration,
+        purpose: crate::host_attachment::RustHostEffectPurpose,
+        retained_send: Option<HostAttachmentKey>,
+        owner_exit_prefix: Option<HostAttachmentKey>,
+    ) -> Result<
+        (
+            &'scope mut ProcessState,
+            &'scope mut ResidentStore,
+            RustHostNativeOwnerAuthority<'scope>,
+            &'scope mut Option<dreamvm_gc::ProcessHeap>,
+        ),
+        RustHostGcBlock,
+    > {
         let Self {
             state,
             residents,
@@ -113,6 +140,7 @@ impl ProcessKernel {
             quiescence_wake: _,
             pending_quiescence_acks: _,
             pending_selected_timer_delivery: _,
+            scratch_build_heap,
             pending_selected_off_vm_call: _,
             pending_selected_off_vm_send: _,
             pending_selected_host_relationship: _,
@@ -195,6 +223,7 @@ impl ProcessKernel {
                 fibers,
                 pid,
             },
+            scratch_build_heap,
         ))
     }
 
@@ -202,8 +231,9 @@ impl ProcessKernel {
     ///
     /// Destination preflight has already frozen liveness, alias reservation,
     /// and trace-provider generation. This pass is the sole place the native
-    /// recipe may enter the sender heap. It either returns the common owned
-    /// send transaction, or preserves the exact plan/source for retry.
+    /// recipe builds in a private scratch heap, without changing sender roots.
+    /// It either returns the common owned send transaction, or preserves the
+    /// exact plan/source for retry.
     #[cfg(feature = "beam")]
     pub(crate) fn prepare_rust_host_selected_send_source(
         &mut self,
@@ -216,9 +246,7 @@ impl ProcessKernel {
             PendingSelectedRustHostSend, PendingSelectedRustHostSendState,
         };
         use crate::root_inventory::{
-            RootCountPlan, RootScope, RustHostOwnedBuildOutcome,
-            RustHostOwnedBuildPostcommitFailure, RustHostResidentSendDetachOutcome,
-            RustHostRootInventory,
+            RootCountPlan, RootScope, RustHostResidentSendDetachOutcome, RustHostRootInventory,
         };
         use dreamvm_interp::SelectedSendFailure as Failure;
 
@@ -319,13 +347,14 @@ impl ProcessKernel {
         };
         let installed_detach = source_state.detach_request();
         let ordinary_trace_count = preflight.ordinary_trace_count();
-        let (state_owner, residents, native_owner) = match self.split_rust_host_gc_owner_for_source(
-            pid,
-            directory,
-            purpose,
-            Some(key),
-            None,
-        ) {
+        let (state_owner, residents, native_owner, scratch) = match self
+            .split_rust_host_gc_owner_with_scratch_for_source(
+                pid,
+                directory,
+                purpose,
+                Some(key),
+                None,
+            ) {
             Ok(parts) => parts,
             Err(_) => {
                 if let Some(request) = installed_detach {
@@ -400,7 +429,100 @@ impl ProcessKernel {
             };
         };
         drop(admitted);
-        let atom_table = state_owner.atom_table();
+        if let EitherRustHostSource::Build {
+            owned,
+            plan,
+            retirement_incident: prior,
+        } = source_state
+        {
+            let admitted = lease.with_gc_scope(key, |_, _, _| ()).is_ok();
+            lease.finish();
+            if !admitted {
+                let pending = PendingSelectedRustHostSend::from_state_for(
+                    purpose,
+                    PendingSelectedRustHostSendState::Build {
+                        preflight,
+                        owned,
+                        plan,
+                        retirement_incident: prior,
+                    },
+                );
+                let incident = pending.retire_with_incident();
+                return RustHostSendSourceSettlement::Fatal {
+                    failure: Failure::StaleRequest,
+                    retirement_incident: incident.is_some(),
+                    incident,
+                };
+            }
+            // No resident heap scope or RunLease survives arbitrary source or
+            // scratch-record retirement in the source-free transaction.
+            return match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_with_scratch(
+                scratch,
+                state_owner.term_domain_lease(),
+                owned,
+                plan,
+                |atom: erly_symbols::Atom| state_owner.atom_table().intern(atom.as_str()),
+            ) {
+                Ok((source, incident)) => RustHostSendSourceSettlement::PhaseAdvanced(
+                    PendingSelectedRustHostSend::from_state_for(
+                        purpose,
+                        PendingSelectedRustHostSendState::Owned {
+                            preflight,
+                            source,
+                            retirement_incident: prior || incident,
+                        },
+                    ),
+                ),
+                Err(failure) => {
+                    let incident_bit = prior || failure.retirement_incident;
+                    let hard_atom_cap =
+                        super::super::off_vm::owned_build_hard_atom_cap(&failure.preparation);
+                    match failure.outcome {
+                        dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
+                            owned,
+                            plan,
+                        } => {
+                            if hard_atom_cap {
+                                if let Some(incident) = retire_selected_send_values((owned, plan)) {
+                                    RustHostSendSourceSettlement::Fatal {
+                                        failure: Failure::Publication,
+                                        retirement_incident: true,
+                                        incident: Some(incident),
+                                    }
+                                } else if incident_bit {
+                                    RustHostSendSourceSettlement::Fatal {
+                                        failure: Failure::Publication,
+                                        retirement_incident: true,
+                                        incident: None,
+                                    }
+                                } else {
+                                    RustHostSendSourceSettlement::SystemLimit
+                                }
+                            } else {
+                                RustHostSendSourceSettlement::Retry(
+                                    PendingSelectedRustHostSend::from_state_for(
+                                        purpose,
+                                        PendingSelectedRustHostSendState::Build {
+                                            preflight,
+                                            owned,
+                                            plan,
+                                            retirement_incident: incident_bit,
+                                        },
+                                    ),
+                                )
+                            }
+                        }
+                        dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                            retirement_incident,
+                        } => RustHostSendSourceSettlement::Fatal {
+                            failure: Failure::Publication,
+                            retirement_incident: incident_bit || retirement_incident,
+                            incident: None,
+                        },
+                    }
+                }
+            };
+        }
         let term_lease = state_owner.term_domain_lease();
         let mut phase_advanced = false;
         let mut detach_progressed = false;
@@ -618,84 +740,8 @@ impl ProcessKernel {
                         }
                     }
                 }
-                EitherRustHostSource::Build {
-                    owned,
-                    plan,
-                    retirement_incident: prior_retirement_incident,
-                } => {
-                    let root_plan = RootCountPlan::rust_host(process);
-                    let authorities = RustHostResidentRootAuthorities {
-                        state: state_owner.gc_root_authorities(),
-                        store: store.reborrow(),
-                    };
-                    let scope =
-                        RootScope::split_rust_host(process, authorities, native_owner.reborrow());
-                    let inventory = RustHostRootInventory::new(scope, root_plan);
-                    match inventory.build_owned_plan(
-                        &mut heap_scope,
-                        term_lease,
-                        atom_table,
-                        owned,
-                        plan,
-                        &mut detach_retirement,
-                    ) {
-                        RustHostOwnedBuildOutcome::Ready {
-                            source,
-                            retirement_incident,
-                        } => (source, prior_retirement_incident || retirement_incident),
-                        RustHostOwnedBuildOutcome::Precommit {
-                            owned,
-                            plan,
-                            failure,
-                        } => {
-                            let disposition = failure.into_disposition();
-                            let retirement_incident =
-                                prior_retirement_incident || disposition.retirement_incident;
-                            if disposition.hard_atom_cap {
-                                // A hard atom cap cannot recover on another scheduling pass.
-                                // Retire the unpublished source once before selecting its exit.
-                                if let Some(incident) = retire_selected_send_values((owned, plan)) {
-                                    return RustHostSourceBuildPass::Fatal {
-                                        failure: Failure::Publication,
-                                        retirement_incident: true,
-                                        incident: Some(incident),
-                                    };
-                                }
-                                if retirement_incident {
-                                    return RustHostSourceBuildPass::Fatal {
-                                        failure: Failure::Publication,
-                                        retirement_incident: true,
-                                        incident: None,
-                                    };
-                                }
-                                return RustHostSourceBuildPass::SystemLimit;
-                            }
-                            return RustHostSourceBuildPass::Retry(
-                                PendingSelectedRustHostSendState::Build {
-                                    preflight,
-                                    owned,
-                                    plan,
-                                    retirement_incident,
-                                },
-                            );
-                        }
-                        RustHostOwnedBuildOutcome::Postcommit {
-                            failure,
-                            retirement_incident,
-                        } => {
-                            let failure = match failure {
-                                RustHostOwnedBuildPostcommitFailure::Detach => Failure::Detach,
-                                RustHostOwnedBuildPostcommitFailure::Publication => {
-                                    Failure::Publication
-                                }
-                            };
-                            return RustHostSourceBuildPass::Fatal {
-                                failure,
-                                retirement_incident,
-                                incident: None,
-                            };
-                        }
-                    }
+                EitherRustHostSource::Build { .. } => {
+                    unreachable!("source-free builds finish before the resident heap loan")
                 }
                 EitherRustHostSource::Owned {
                     source,
@@ -872,7 +918,6 @@ impl ProcessKernel {
             };
         }
         match prepared {
-            Ok(RustHostSourceBuildPass::SystemLimit) => RustHostSendSourceSettlement::SystemLimit,
             Ok(RustHostSourceBuildPass::Ready(pending)) => {
                 RustHostSendSourceSettlement::Ready(pending)
             }
@@ -922,8 +967,8 @@ impl ProcessKernel {
         }
     }
 
-    /// Build one semantic hosted-exit reason under the exact RustHost root
-    /// inventory, returning the plan unchanged on recoverable pressure.
+    /// Build a hosted-exit reason in the private scratch heap, preserving
+    /// the exact source on recoverable pressure and leaving resident roots alone.
     #[cfg(feature = "beam")]
     fn prepare_rust_host_selected_exit_source(
         &mut self,
@@ -934,15 +979,14 @@ impl ProcessKernel {
         plan: dreamvm_term::PreparedTermBuildPlan,
         prior_retirement_incident: bool,
     ) -> RustHostExitSourceBuildPass {
-        use crate::root_inventory::{
-            RootCountPlan, RootScope, RustHostOwnedBuildOutcome, RustHostRootInventory,
-        };
-
-        let (state_owner, residents, native_owner) = match self.split_rust_host_gc_owner(
-            pid,
-            directory,
-            crate::host_attachment::RustHostEffectPurpose::Live,
-        ) {
+        let (state_owner, residents, native_owner, scratch) = match self
+            .split_rust_host_gc_owner_with_scratch_for_source(
+                pid,
+                directory,
+                crate::host_attachment::RustHostEffectPurpose::Live,
+                None,
+                None,
+            ) {
             Ok(parts) => parts,
             Err(_) => return RustHostExitSourceBuildPass::Fatal,
         };
@@ -959,61 +1003,36 @@ impl ProcessKernel {
         else {
             return RustHostExitSourceBuildPass::Fatal;
         };
-        let atom_table = state_owner.atom_table();
-        let term_lease = state_owner.term_domain_lease();
-        let mut detach_retirement = None;
-        let prepared = lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store| {
-            let root_plan = RootCountPlan::rust_host(process);
-            let authorities = RustHostResidentRootAuthorities {
-                state: state_owner.gc_root_authorities(),
-                store: store.reborrow(),
-            };
-            let scope = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
-            let inventory = RustHostRootInventory::new(scope, root_plan);
-            match inventory.build_owned_plan(
-                &mut heap_scope,
-                term_lease,
-                atom_table,
-                owned,
-                plan,
-                &mut detach_retirement,
-            ) {
-                RustHostOwnedBuildOutcome::Ready {
-                    source,
-                    retirement_incident,
-                } => {
-                    let had_retirement_incident = retirement_incident;
-                    RustHostExitSourceBuildPass::Ready {
-                        source,
-                        retirement_incident: prior_retirement_incident || had_retirement_incident,
-                    }
-                }
-                RustHostOwnedBuildOutcome::Precommit {
-                    plan,
-                    owned,
-                    failure: _,
-                } => RustHostExitSourceBuildPass::Retry {
-                    owned,
-                    plan,
-                    retirement_incident: prior_retirement_incident,
-                },
-                RustHostOwnedBuildOutcome::Postcommit {
-                    failure: _,
-                    retirement_incident,
-                } => {
-                    let _ = retirement_incident;
-                    RustHostExitSourceBuildPass::Fatal
-                }
-            }
-        });
+        let admitted = lease.with_rust_host_gc_scope(key, |_, _, _| ()).is_ok();
         lease.finish_parked();
-        if let Some(cancellation) = detach_retirement.take()
-            && let Err(incident) = cancellation.retire()
-        {
-            crate::host_attachment::retire_panic_contained(incident);
+        if !admitted {
             return RustHostExitSourceBuildPass::Fatal;
         }
-        prepared.unwrap_or(RustHostExitSourceBuildPass::Fatal)
+        match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_with_scratch(
+            scratch,
+            state_owner.term_domain_lease(),
+            owned,
+            plan,
+            |atom: erly_symbols::Atom| state_owner.atom_table().intern(atom.as_str()),
+        ) {
+            Ok((source, retirement_incident)) => RustHostExitSourceBuildPass::Ready {
+                source,
+                retirement_incident: prior_retirement_incident || retirement_incident,
+            },
+            Err(failure) => match failure.outcome {
+                dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan } => {
+                    RustHostExitSourceBuildPass::Retry {
+                        owned,
+                        plan,
+                        retirement_incident: prior_retirement_incident
+                            || failure.retirement_incident,
+                    }
+                }
+                dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal { .. } => {
+                    RustHostExitSourceBuildPass::Fatal
+                }
+            },
+        }
     }
 
     /// Publish one selected mailbox payload into an active Rust host.
@@ -2070,12 +2089,15 @@ impl ProcessKernel {
                     }
                 }
                 #[cfg(not(feature = "beam"))]
-                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_with_scratch(
+                    &mut self.scratch_build_heap,
                     self.state.term_domain_lease(),
                     owned,
                     plan,
                     |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
-                ) {
+                )
+                .map_err(|failure| failure.outcome)
+                {
                     Ok((source, build_retirement_incident)) => {
                         if retirement_incident || build_retirement_incident {
                             tracing::error!(

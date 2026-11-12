@@ -2960,6 +2960,7 @@ fn prepare_emulator_report_message(
 pub struct ProcessKernel {
     pub(crate) state: ProcessState,
     pub(crate) residents: ResidentStore,
+    scratch_build_heap: Option<dreamvm_gc::ProcessHeap>,
     shutdown_authority: KernelShutdownAuthority,
     /// Narrow VM identity and registered-name authority borrowed by each slot.
     pub(crate) services: ProcessServices,
@@ -3074,6 +3075,9 @@ struct SubstrateQueryRouter {
 // that thread the only mutable reference. It destroys the graph there or can
 // recover the complete kernel only after joining the thread.
 //
+// The private scratch heap is created on that final thread and retains no
+// roots or cold payloads between source builds. It moves only with this owner.
+//
 // This deliberately does not certify `Sync`. Shared ingress and query handles
 // are independently synchronized and carry detached terms; raw terms remain
 // under the kernel's single mutable owner. New fields must preserve that rule.
@@ -3144,6 +3148,8 @@ impl EmbeddedKernelShutdown<'_> {
 impl Drop for ProcessKernel {
     fn drop(&mut self) {
         self.retire_selected_shutdown_ingress();
+        // Scratch retains no values and retires before its original term lease.
+        drop(self.scratch_build_heap.take());
         match self.shutdown_authority {
             #[cfg(feature = "beam")]
             KernelShutdownAuthority::EmbeddedConsumed => {
@@ -3347,6 +3353,7 @@ impl ProcessKernel {
         Self {
             state,
             residents,
+            scratch_build_heap: None,
             shutdown_authority: KernelShutdownAuthority::Standalone,
             services,
             atom_table,

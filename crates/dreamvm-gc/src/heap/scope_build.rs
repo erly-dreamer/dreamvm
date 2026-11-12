@@ -120,6 +120,9 @@ pub enum OffVmRecoverableOwnedTermBuildFailure {
 /// Recoverable off-VM build failure with exact preparation classification.
 #[doc(hidden)]
 pub struct OffVmQualifiedOwnedTermBuildFailure<ResolveError> {
+    /// Contained candidate retirement observed before a retry or fatal result.
+    /// This remains separate from the move-only retry recipe.
+    pub retirement_incident: bool,
     /// Existing source-conserving or postcommit build outcome.
     pub outcome: OffVmRecoverableOwnedTermBuildFailure,
     /// Exact rejection before owner publication, when preparation rejected.

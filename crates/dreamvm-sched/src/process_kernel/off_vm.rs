@@ -2,6 +2,32 @@
 
 use crate::process_kernel::*;
 
+pub(crate) fn owned_build_hard_atom_cap(
+    preparation: &Option<
+        dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure<
+            core::convert::Infallible,
+            dreamvm_atom_table::AtomTableError,
+        >,
+    >,
+) -> bool {
+    use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as Preparation;
+    use dreamvm_term::OwnedTermImportBatchPreparationRejection as Import;
+    use dreamvm_term::OwnedTermTermBuildPreparationRejection as Build;
+    use dreamvm_term::TermBuildPlanPreparationRejection as Plan;
+    matches!(
+        preparation,
+        Some(Preparation::Build(
+            Build::OwnedTerm(Import::AtomResolution(
+                dreamvm_atom_table::AtomTableError::CapExceeded { .. }
+                    | dreamvm_atom_table::AtomTableError::ProcessCapacityExceeded { .. }
+            )) | Build::Plan(Plan::AtomResolution(
+                dreamvm_atom_table::AtomTableError::CapExceeded { .. }
+                    | dreamvm_atom_table::AtomTableError::ProcessCapacityExceeded { .. }
+            ))
+        ))
+    )
+}
+
 /// One selected off-VM call retained at the HostOp FIFO cutoff.
 ///
 /// The semantic source is `Send` and crosses only the ingress channel. Its
@@ -405,12 +431,15 @@ impl ProcessKernel {
             return None;
         }
         if let Some((owned, plan)) = pending.undef_stacktrace.take() {
-            match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+            match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_with_scratch(
+                &mut self.scratch_build_heap,
                 self.state.term_domain_lease(),
                 owned,
                 plan,
                 |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
-            ) {
+            )
+            .map_err(|failure| failure.outcome)
+            {
                 Ok((stacktrace, retirement_incident)) => {
                     if retirement_incident {
                         tracing::error!(
@@ -485,12 +514,15 @@ impl ProcessKernel {
             self.pending_selected_off_vm_eval = Some(pending);
             return None;
         }
-        match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+        match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_with_scratch(
+            &mut self.scratch_build_heap,
             self.state.term_domain_lease(),
             owned,
             plan,
             |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
-        ) {
+        )
+        .map_err(|failure| failure.outcome)
+        {
             Ok((argument, retirement_incident)) => {
                 if retirement_incident {
                     tracing::error!(
@@ -726,12 +758,15 @@ impl ProcessKernel {
                     plan,
                     retirement_incident,
                     wrap_native_timer,
-                } => match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                } => match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_with_scratch(
+                    &mut self.scratch_build_heap,
                     self.state.term_domain_lease(),
                     owned,
                     plan,
                     |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
-                ) {
+                )
+                .map_err(|failure| failure.outcome)
+                {
                     Ok((message, build_retirement_incident)) => {
                         if retirement_incident || build_retirement_incident {
                             tracing::error!(
@@ -1336,7 +1371,8 @@ impl ProcessKernel {
                 }
             }
             PendingSelectedOffVmCallState::Build { owned, plan } => {
-                let built = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_qualified_recoverable(
+                let built = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_with_scratch(
+                    &mut self.scratch_build_heap,
                     self.state.term_domain_lease(),
                     owned,
                     plan,
@@ -1345,23 +1381,7 @@ impl ProcessKernel {
                 let built = match built {
                     Ok(result) => Ok(result),
                     Err(failure) => {
-                        use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as Preparation;
-                        use dreamvm_term::OwnedTermImportBatchPreparationRejection as Import;
-                        use dreamvm_term::OwnedTermTermBuildPreparationRejection as Build;
-                        use dreamvm_term::TermBuildPlanPreparationRejection as Plan;
-                        let permanent = matches!(
-                            failure.preparation,
-                            Some(Preparation::Build(
-                                Build::OwnedTerm(Import::AtomResolution(
-                                    dreamvm_atom_table::AtomTableError::CapExceeded { .. }
-                                    | dreamvm_atom_table::AtomTableError::ProcessCapacityExceeded { .. }
-                                ))
-                                | Build::Plan(Plan::AtomResolution(
-                                    dreamvm_atom_table::AtomTableError::CapExceeded { .. }
-                                    | dreamvm_atom_table::AtomTableError::ProcessCapacityExceeded { .. }
-                                ))
-                            ))
-                        );
+                        let permanent = owned_build_hard_atom_cap(&failure.preparation);
                         if permanent {
                             if let Some(incident) = retire_selected_send_values(failure.outcome) {
                                 crate::host_attachment::retire_panic_contained(incident);

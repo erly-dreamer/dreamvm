@@ -698,6 +698,23 @@ impl ProcessHeapOwnerInstallReceipt {
 }
 
 impl ProcessHeapPolicy {
+    fn new(initial_young: usize, min_bin_vheap_size: usize) -> Self {
+        Self {
+            encode_fence: None,
+            max_heap_limits: MaxHeapSizeLimits {
+                young: initial_young,
+                old: 0,
+            },
+            binary_vheap_policy: ProcessBinaryVHeapPolicy::new(min_bin_vheap_size),
+            minor_gc_count: 0,
+            max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
+            has_collected: false,
+            grow_after_full: false,
+            committed_allocation_words: 0,
+            cold_collection_baseline_words: 0,
+        }
+    }
+
     /// Cumulative committed construction words, excluding collection relocation.
     fn committed_allocation_words(&self) -> u64 {
         self.committed_allocation_words
@@ -1001,23 +1018,64 @@ impl ProcessHeap {
         plan: PreparedTermBuildPlan,
         resolve_atom: impl AtomResolver<Error = ResolveError>,
     ) -> Result<(OwnedTerm, bool), OffVmQualifiedOwnedTermBuildFailure<ResolveError>> {
+        Self::build_off_vm_owned_plan_with_scratch(&mut None, lease, owned, plan, resolve_atom)
+    }
+
+    /// Build an immutable result using a reusable private, root-free heap.
+    ///
+    /// The cache is empty of values between calls. Resource retirement remains
+    /// proportional to the cold records. Clearing the previous direct live
+    /// prefix preserves canonical vacant tails without clearing spare capacity.
+    /// All published scratch backing, including cold directory capacity,
+    /// is bounded, so an unusually large build is not retained indefinitely.
+    ///
+    /// # Errors
+    /// Returns the original retry recipe before commit, or a fatal outcome
+    /// after an irreversible install or publication failure.
+    ///
+    /// # Panics
+    /// Panics if the supplied heap has an active encode fence or a private
+    /// transaction violates its custody invariants.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "retry preserves the exact owned roles and plan without allocating"
+    )]
+    pub fn build_off_vm_owned_plan_with_scratch<ResolveError>(
+        scratch: &mut Option<Self>,
+        lease: &SchedulerTermLease,
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
+    ) -> Result<(OwnedTerm, bool), OffVmQualifiedOwnedTermBuildFailure<ResolveError>> {
         use core::convert::Infallible;
 
+        let mut heap = match scratch.take() {
+            Some(heap) => heap,
+            None => match Self::new_in_term_domain(lease) {
+                Ok(heap) => heap,
+                Err(_) => {
+                    return Err(OffVmQualifiedOwnedTermBuildFailure {
+                        retirement_incident: false,
+                        preparation: None,
+                        outcome: OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan },
+                    });
+                }
+            },
+        };
+        if let Err(rejection) = heap.region_set.validate_term_publication(lease) {
+            *scratch = Some(heap);
+            return Err(OffVmQualifiedOwnedTermBuildFailure {
+                retirement_incident: false,
+                preparation: Some(
+                    ProcessRegionOwnedTermTermBuildPreparationFailure::TermDomain(rejection),
+                ),
+                outcome: OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan },
+            });
+        }
         let mut owned = Some(owned);
         let mut plan = Some(plan);
         let mut detach_retirement = None;
-        let mut heap = match Self::new_in_term_domain(lease) {
-            Ok(heap) => heap,
-            Err(_) => {
-                return Err(OffVmQualifiedOwnedTermBuildFailure {
-                    preparation: None,
-                    outcome: OffVmRecoverableOwnedTermBuildFailure::Retry {
-                        owned: owned.take().expect("the rejected source retains its roles"),
-                        plan: plan.take().expect("the rejected source retains its plan"),
-                    },
-                });
-            }
-        };
         let result = heap.with_term_scope(|mut scope| {
             let installer = match scope.prepare_guarded_owned_term_term_build(
                 lease,
@@ -1029,6 +1087,7 @@ impl ProcessHeap {
                 Ok(installer) => installer,
                 Err(failure) => {
                     return Err(OffVmQualifiedOwnedTermBuildFailure {
+                        retirement_incident: false,
                         preparation: Some(failure),
                         outcome: OffVmRecoverableOwnedTermBuildFailure::Retry {
                             owned: owned
@@ -1049,46 +1108,7 @@ impl ProcessHeap {
                     owned,
                     plan,
                     failure,
-                }) => {
-                    if matches!(
-                        failure.rejection,
-                        dreamvm_term::RegionSetFragmentInstallRejection::SourceVmMismatch
-                            | dreamvm_term::RegionSetFragmentInstallRejection::InvalidSource
-                    ) {
-                        // Retrying an unchanged foreign or invalid source cannot
-                        // repair its provenance or semantic plan. Retire the
-                        // original roles only at this consuming terminal, with
-                        // destructor panic containment.
-                        let mut retirement_incident = failure.retirement_incident;
-                        for owner in owned {
-                            if let Err(incident) =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    drop(owner)
-                                }))
-                            {
-                                core::mem::forget(incident);
-                                retirement_incident = true;
-                            }
-                        }
-                        if let Err(incident) =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan)))
-                        {
-                            core::mem::forget(incident);
-                            retirement_incident = true;
-                        }
-                        Err(OffVmQualifiedOwnedTermBuildFailure {
-                            preparation: None,
-                            outcome: OffVmRecoverableOwnedTermBuildFailure::Fatal {
-                                retirement_incident,
-                            },
-                        })
-                    } else {
-                        Err(OffVmQualifiedOwnedTermBuildFailure {
-                            preparation: None,
-                            outcome: OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan },
-                        })
-                    }
-                }
+                }) => Err(Self::off_vm_install_failure(owned, plan, failure)),
                 Err(
                     ProcessRecoverableOwnedTermBuildFailure::Detach {
                         retirement_incident,
@@ -1099,6 +1119,7 @@ impl ProcessHeap {
                         ..
                     },
                 ) => Err(OffVmQualifiedOwnedTermBuildFailure {
+                    retirement_incident,
                     preparation: None,
                     outcome: OffVmRecoverableOwnedTermBuildFailure::Fatal {
                         retirement_incident,
@@ -1106,12 +1127,111 @@ impl ProcessHeap {
                 }),
             }
         });
+        let (reusable, reset_incident) = heap
+            .reset_for_scratch_build(lease)
+            .expect("the original live lease still qualifies its private scratch heap");
+        const MAX_SCRATCH_BACKING_BYTES: usize = 16_384 * core::mem::size_of::<ExecutionWord>();
+        if reusable
+            && heap.region_set.published_backing_requested_bytes() <= MAX_SCRATCH_BACKING_BYTES
+        {
+            *scratch = Some(heap);
+        }
+        let result = match result {
+            Ok((built, incident)) => Ok((built, incident || reset_incident)),
+            Err(mut failure) => {
+                failure.retirement_incident |= reset_incident;
+                if let OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                    retirement_incident,
+                } = &mut failure.outcome
+                {
+                    *retirement_incident |= reset_incident;
+                } else {
+                    assert!(
+                        !reset_incident,
+                        "a refused scratch build publishes no cold owners"
+                    );
+                }
+                Err(failure)
+            }
+        };
         if let Some(cancellation) = detach_retirement
             && let Err(payload) = cancellation.retire()
         {
-            std::panic::resume_unwind(payload);
+            core::mem::forget(payload);
+            // A cancellation incident is terminal even if the immutable result
+            // was already prepared. Its owners retire under the same boundary.
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result)))
+            {
+                core::mem::forget(payload);
+            }
+            return Err(OffVmQualifiedOwnedTermBuildFailure {
+                retirement_incident: true,
+                preparation: None,
+                outcome: OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                    retirement_incident: true,
+                },
+            });
         }
         result
+    }
+
+    fn off_vm_install_failure<ResolveError>(
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+        failure: RegionSetFragmentInstallFailure,
+    ) -> OffVmQualifiedOwnedTermBuildFailure<ResolveError> {
+        if matches!(
+            failure.rejection,
+            dreamvm_term::RegionSetFragmentInstallRejection::SourceVmMismatch
+                | dreamvm_term::RegionSetFragmentInstallRejection::InvalidSource
+        ) {
+            // Retrying an unchanged foreign or invalid source cannot
+            // repair its provenance or semantic plan. Retire the
+            // original roles only at this consuming terminal, with
+            // destructor panic containment.
+            let mut retirement_incident = failure.retirement_incident;
+            for owner in owned {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(owner)))
+                {
+                    core::mem::forget(incident);
+                    retirement_incident = true;
+                }
+            }
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan)))
+            {
+                core::mem::forget(incident);
+                retirement_incident = true;
+            }
+            OffVmQualifiedOwnedTermBuildFailure {
+                retirement_incident,
+                preparation: None,
+                outcome: OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                    retirement_incident,
+                },
+            }
+        } else {
+            OffVmQualifiedOwnedTermBuildFailure {
+                retirement_incident: failure.retirement_incident,
+                preparation: None,
+                outcome: OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan },
+            }
+        }
+    }
+
+    fn reset_for_scratch_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+    ) -> Result<(bool, bool), TermDomainClockRejection> {
+        assert!(
+            self.policy.encode_fence.is_none(),
+            "scratch construction has no resident encoder"
+        );
+        let reset = self.region_set.reset_for_scratch_build(lease)?;
+        self.policy = ProcessHeapPolicy::new(INITIAL_HEAP_SIZE, BIN_VH_MIN_SIZE);
+        Ok(reset)
     }
 
     /// Build one zero-root semantic plan for an off-VM selected destination.
@@ -1221,20 +1341,7 @@ impl ProcessHeap {
             next_bin_vheap_size_with_floor(requested_min_bin_vheap_size, vm_min_bin_vheap_size);
         Ok(Self {
             region_set: RegionSetOwner::new_empty(lease)?,
-            policy: ProcessHeapPolicy {
-                encode_fence: None,
-                max_heap_limits: MaxHeapSizeLimits {
-                    young: initial_young,
-                    old: 0,
-                },
-                binary_vheap_policy: ProcessBinaryVHeapPolicy::new(min_bin_vheap_size),
-                minor_gc_count: 0,
-                max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
-                has_collected: false,
-                grow_after_full: false,
-                committed_allocation_words: 0,
-                cold_collection_baseline_words: 0,
-            },
+            policy: ProcessHeapPolicy::new(initial_young, min_bin_vheap_size),
         })
     }
 
