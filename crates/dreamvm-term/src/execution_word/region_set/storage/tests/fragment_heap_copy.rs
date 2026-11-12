@@ -5629,7 +5629,8 @@ fn fragment_heap_copy_result_grows_collects_and_closes() {
                     .validate_external(reference, RelocationWordLocation::Root(root_index))
                     .unwrap();
             }
-            DecodedExecutionWord::Small(_)
+            DecodedExecutionWord::LocalPid { .. }
+            | DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => {}

@@ -3459,6 +3459,7 @@ impl RegionSetOwner {
                     .validate_external(reference, RelocationWordLocation::Root(0))
                     .map_err(|_| FragmentHeapCopyRejection::Destination)?,
                 DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::LocalPid { .. }
                 | DecodedExecutionWord::Atom(_)
                 | DecodedExecutionWord::EmptyTuple
                 | DecodedExecutionWord::Nil
@@ -4506,7 +4507,9 @@ impl RegionSetOwner {
                     continue;
                 }
                 let unreferenced = match object.placement {
-                    FragmentCopyPlacement::EmptyTuple => false,
+                    FragmentCopyPlacement::LocalPid { .. } | FragmentCopyPlacement::EmptyTuple => {
+                        false
+                    }
                     FragmentCopyPlacement::Direct { index, .. } => {
                         reachability.object_marks(DirectSpace::Young)[index] == 0
                     }
@@ -4530,7 +4533,8 @@ impl RegionSetOwner {
         if let MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } = output_plan {
             for placement in plan.node_placements.iter().copied() {
                 let reachable = match placement {
-                    TermBuildNodePlacement::EmptyTuple => true,
+                    TermBuildNodePlacement::EmptyTuple
+                    | TermBuildNodePlacement::LocalPid { .. } => true,
                     TermBuildNodePlacement::Direct { offset, .. }
                     | TermBuildNodePlacement::Binary { offset, .. } => {
                         let index = fragment_direct_end

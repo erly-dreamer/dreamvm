@@ -158,7 +158,8 @@ impl RegionSetResidentFields {
                 };
                 Ok((word, location))
             }
-            RegionSetDetachCoordinate::Fragment { .. }
+            RegionSetDetachCoordinate::LocalPid { .. }
+            | RegionSetDetachCoordinate::Fragment { .. }
             | RegionSetDetachCoordinate::OriginalMap(_) => Err(invalid()),
         }
     }
@@ -213,7 +214,8 @@ impl RegionSetDetachNode {
     ) -> Result<(DirectSpace, usize), RegionSetFragmentDetachRejection> {
         match self.coordinate {
             RegionSetDetachCoordinate::Direct { space, index } => Ok((space, index)),
-            RegionSetDetachCoordinate::Descriptor { .. }
+            RegionSetDetachCoordinate::LocalPid { .. }
+            | RegionSetDetachCoordinate::Descriptor { .. }
             | RegionSetDetachCoordinate::Fragment { .. }
             | RegionSetDetachCoordinate::OriginalMap(_) => {
                 Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)

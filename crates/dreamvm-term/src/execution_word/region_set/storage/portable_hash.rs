@@ -853,6 +853,9 @@ impl RegionSetOwner {
                         .word(root)
                         .ok_or(RegionSetPortableHashRejection::Projection)?;
                     match word.decode().map_err(portable_hash_projection)? {
+                        DecodedExecutionWord::LocalPid { id, .. } => {
+                            emit!(PortableHashEvent::Pid(id), work_charged);
+                        }
                         DecodedExecutionWord::Small(value) => {
                             emit!(PortableHashEvent::Integer(value), work_charged);
                         }

@@ -477,6 +477,9 @@ impl<'source, 'owner> RegionSetDetachSource<'source, 'owner> {
                     .decode()
                     .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?
                 {
+                    DecodedExecutionWord::LocalPid { id, serial } => {
+                        Ok(Some(RegionSetDetachCoordinate::LocalPid { id, serial }))
+                    }
                     DecodedExecutionWord::Small(_)
                     | DecodedExecutionWord::Atom(_)
                     | DecodedExecutionWord::EmptyTuple

@@ -1456,6 +1456,14 @@ impl TermBuildNode {
         young_binary_words: &mut usize,
     ) -> Result<TermBuildNodePlacement, RegionSetTermBuildRejection> {
         match self {
+            Self::Pid { identity } if identity.is_internal() => {
+                ExecutionWord::local_pid(identity.id(), identity.serial())
+                    .map_err(|_| RegionSetTermBuildRejection::PidIdentity)?;
+                Ok(TermBuildNodePlacement::LocalPid {
+                    id: identity.id(),
+                    serial: identity.serial(),
+                })
+            }
             Self::Cons { .. } => {
                 let placement = TermBuildNodePlacement::Direct {
                     offset: *direct_words,

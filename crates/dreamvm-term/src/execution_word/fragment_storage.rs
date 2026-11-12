@@ -347,6 +347,9 @@ impl FragmentStorageWord {
             DecodedExecutionWord::Atom(index) => Self::atom(index),
             DecodedExecutionWord::EmptyTuple => Ok(Self::empty_tuple()),
             DecodedExecutionWord::Nil => Ok(Self::nil()),
+            DecodedExecutionWord::LocalPid { .. } => Err(
+                FragmentStorageWordError::DirectReferenceForbidden(FragmentReferenceKind::Boxed),
+            ),
             DecodedExecutionWord::NonValue => {
                 Err(FragmentStorageWordError::InternalNonValueForbidden)
             }
@@ -755,9 +758,9 @@ mod tests {
             ))
         );
         assert_eq!(
-            FragmentStorageWord::decode_raw((3 << TAG_BITS) | ExecutionPrimaryTag::Special.bits()),
+            FragmentStorageWord::decode_raw((6 << TAG_BITS) | ExecutionPrimaryTag::Special.bits()),
             Err(FragmentStorageWordError::Word(
-                ExecutionWordError::UnknownSpecial(3)
+                ExecutionWordError::UnknownSpecial(6)
             ))
         );
 

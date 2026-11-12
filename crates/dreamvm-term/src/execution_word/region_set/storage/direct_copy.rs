@@ -230,6 +230,12 @@ fn graph_value(
 ) -> Result<usize, RegionSetTermBuildRejection> {
     let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
     let value = match word.decode().map_err(|_| invalid())? {
+        DecodedExecutionWord::LocalPid { id, serial } => PreparedTermBuildValue::Node(
+            *traversal
+                .index
+                .get(&RegionSetDetachCoordinate::LocalPid { id, serial })
+                .ok_or_else(invalid)?,
+        ),
         DecodedExecutionWord::Small(_)
         | DecodedExecutionWord::Atom(_)
         | DecodedExecutionWord::EmptyTuple
@@ -1074,6 +1080,9 @@ fn expand_message_graph(
         }
         let mut semantic_shell = None;
         let node = match word.decode().map_err(|_| invalid())? {
+            DecodedExecutionWord::LocalPid { id, serial } => TermBuildNode::Pid {
+                identity: Pid::from_internal(source.core.vm.clone(), id, serial),
+            },
             DecodedExecutionWord::Small(_)
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple

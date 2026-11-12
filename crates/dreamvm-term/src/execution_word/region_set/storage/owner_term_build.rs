@@ -85,6 +85,29 @@ impl RegionSetOwner {
         cursor.with_source(|source| {
             validate_term_build_identities(source, core::slice::from_ref(node))
         })??;
+        if let TermBuildNode::Pid { identity } = node
+            && let Some((id, serial)) =
+                cursor.with_source(|source| identity.internal_parts_in_vm(&source.core.vm))?
+        {
+            let exported_root = ExecutionWord::local_pid(id, serial)
+                .map_err(|_| RegionSetTermBuildRejection::PidIdentity)?;
+            cursor
+                .commit()
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            return Ok(Some(RegionSetTermBuildCommit {
+                cohort_outputs: None,
+                rewritten_existing_roots: None,
+                exported_root,
+                constructed_objects: 0,
+                constructed_words: 0,
+                allocation_words: 0,
+                fragment_words: 0,
+                fragment_span: None,
+                replacement_young_binary_words,
+                replacement_old_binary_words: binary_base.old_binary_words,
+                retirement_incident: false,
+            }));
+        }
         let (index, generation) = match cursor.next_cold_slot() {
             Ok(slot) => slot,
             Err(YoungAllocError::OutOfSpace { .. }) => return Ok(None),
@@ -835,6 +858,14 @@ impl RegionSetOwner {
         if plan.direct_words == 0 && plan.cold_descriptors == 0 {
             for node in &plan.nodes {
                 match node {
+                    TermBuildNode::Pid { identity } => {
+                        let core = self
+                            .live_header()
+                            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                        if identity.internal_parts_in_vm(&core.vm).is_none() {
+                            return Err(RegionSetTermBuildRejection::PidIdentity);
+                        }
+                    }
                     TermBuildNode::Tuple { fields } if fields.is_empty() => {}
                     TermBuildNode::TupleUpdate { source, fields } if fields.is_empty() => {
                         let word =
@@ -1207,6 +1238,7 @@ impl RegionSetOwner {
             match head.decode_public() {
                 Ok(
                     DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::LocalPid { .. }
                     | DecodedExecutionWord::Atom(_)
                     | DecodedExecutionWord::EmptyTuple
                     | DecodedExecutionWord::Nil,
@@ -1598,6 +1630,7 @@ impl RegionSetOwner {
                 TermBuildNode::NativeRecord { .. } => {
                     Some(DescriptorRecordKind::ResidentNativeRecord)
                 }
+                TermBuildNode::Pid { identity } if identity.is_internal() => None,
                 TermBuildNode::Pid { .. } => Some(DescriptorRecordKind::ResidentPid),
                 TermBuildNode::Ref { .. } => Some(DescriptorRecordKind::ResidentRef),
                 TermBuildNode::Resource { .. } => Some(DescriptorRecordKind::ResidentResource),
@@ -1879,6 +1912,14 @@ impl RegionSetOwner {
                         .validate_marker(source.marker())
                         .map_err(|_| RegionSetTermBuildRejection::RefIdentity)?;
                     pending_magic.push((records.len(), node_index));
+                    None
+                }
+                TermBuildNode::Pid { identity } if identity.is_internal() => {
+                    if !matches!(*placement, TermBuildNodePlacement::LocalPid { id, serial }
+                        if identity.internal_parts_in_vm(&source.core.vm) == Some((id, serial)))
+                    {
+                        return Err(RegionSetTermBuildRejection::PidIdentity);
+                    }
                     None
                 }
                 TermBuildNode::Pid { .. }

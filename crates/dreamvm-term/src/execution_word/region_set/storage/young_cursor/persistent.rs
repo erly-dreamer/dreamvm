@@ -940,7 +940,7 @@ impl YoungCursor<'_> {
                         ColdRecord::Ref(ResidentRefDescriptor { identity })
                     }
                     LocalIdentityMaterialization::Pid(identity) => {
-                        ColdRecord::Pid(ResidentPidDescriptor { identity })
+                        return self.alloc_pid(&identity);
                     }
                     LocalIdentityMaterialization::Port(identity) => {
                         ColdRecord::Port(ResidentPortDescriptor { identity })

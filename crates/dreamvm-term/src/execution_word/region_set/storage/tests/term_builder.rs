@@ -3206,7 +3206,52 @@ fn direct_identity_admission_refusal_retries_and_fragment_copy_retains_vm_nodes(
 }
 
 #[test]
-fn rootless_pid_append_preserves_capacity_miss_and_exact_domain() {
+fn rootless_local_pid_uses_no_direct_words_or_cold_slots() {
+    let domain = Domain::new();
+    let pid = domain.vm.mint_pid((1 << 28) - 1, u32::MAX).unwrap();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let before = owner_projection_state(&owner);
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let value = builder.pid(pid.clone())?;
+        builder.select_result(value)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap()
+    .into_owner_transfer()
+    .restore();
+    let commit = match owner.try_install_prepared_term_tail_build(
+        &domain.lease,
+        &[],
+        plan,
+        RegionSetFragmentInstallVHeapBase::default(),
+    ) {
+        Ok(Ok(commit)) => commit,
+        _ => panic!("a local PID needs no vacant physical storage"),
+    };
+    assert_eq!(commit.constructed_words, 0);
+    assert_eq!(commit.allocation_words, 0);
+    assert_eq!(commit.constructed_objects, 0);
+    assert_eq!(owner_projection_state(&owner), before);
+    assert_resident_pid(&owner, commit.exported_root, &pid);
+    let mut roots = [commit.exported_root];
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+        .unwrap();
+    assert_eq!(roots[0], commit.exported_root);
+    assert_resident_pid(&owner, roots[0], &pid);
+    let state = owner_projection_state(&owner);
+    assert_eq!(state.descriptor.young_len, 0);
+    assert_eq!(state.descriptor.old_len, 0);
+    assert_eq!(state.descriptor.cold_len, 0);
+}
+
+#[test]
+fn rootless_external_pid_append_preserves_capacity_miss_and_exact_domain() {
     fn plan(pid: Pid) -> PreparedTermBuild {
         let plan = PreparedTermBuildPlan::build(0, |builder, _| {
             let pid = builder.pid(pid)?;
@@ -3224,7 +3269,12 @@ fn rootless_pid_append_preserves_capacity_miss_and_exact_domain() {
     }
     let domain = Domain::new();
     let foreign = Domain::new();
-    let pid = domain.vm.mint_pid(41, 7).unwrap();
+    let pid = Pid::external(erly_symbols::Pid::new(
+        Atom::known("rootless-external-pid@identity.test"),
+        41,
+        7,
+        13,
+    ));
     let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
     let before = owner_projection_state(&owner);
     let pending = match owner.try_install_prepared_term_tail_build(

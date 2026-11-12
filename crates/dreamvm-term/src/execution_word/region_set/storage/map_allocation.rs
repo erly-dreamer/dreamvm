@@ -2864,6 +2864,7 @@ fn validate_public_map_value(
         .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
     {
         DecodedExecutionWord::Small(_)
+        | DecodedExecutionWord::LocalPid { .. }
         | DecodedExecutionWord::Atom(_)
         | DecodedExecutionWord::EmptyTuple
         | DecodedExecutionWord::Nil => Ok(()),

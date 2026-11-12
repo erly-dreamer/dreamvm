@@ -1246,6 +1246,10 @@ impl RegionSetOwner {
                             )?
                             .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
                         *output = match coordinate {
+                            LiteralResidentCoordinate::LocalPid { id, serial } => {
+                                ExecutionWord::local_pid(id, serial)
+                                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+                            }
                             LiteralResidentCoordinate::EmptyTuple => ExecutionWord::empty_tuple(),
                             LiteralResidentCoordinate::Direct { space, index, kind } => {
                                 let word = source
@@ -1338,6 +1342,9 @@ impl RegionSetOwner {
                                 || !matches!(
                                     (object.root.shape(), object.placement),
                                     (
+                                        FragmentObjectShape::Pid,
+                                        FragmentCopyPlacement::LocalPid { .. }
+                                    ) | (
                                         FragmentObjectShape::Tuple,
                                         FragmentCopyPlacement::Direct {
                                             kind: DirectKind::Boxed,

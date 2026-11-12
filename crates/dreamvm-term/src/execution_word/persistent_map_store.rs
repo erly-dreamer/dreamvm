@@ -1560,7 +1560,9 @@ fn compare_external_to_canonical(
         return rank;
     }
     external.with_parts(|kind, node, creation, numeric| {
-        let node_order = compare_node_creation(node, creation, &canonical.node, canonical.creation);
+        let node_order = canonical.with_node_creation(|canonical_node, canonical_creation| {
+            compare_node_creation(node, creation, canonical_node, canonical_creation)
+        });
         let numeric_order = compare_external_numeric_to_local(kind, numeric, &canonical.value);
         match kind {
             ObjectKind::Ref | ObjectKind::Port => node_order.then(numeric_order),
@@ -1603,7 +1605,7 @@ pub(super) enum SemanticScalar<'source> {
     Atom(&'source str),
     LocalIdentity(SemanticLocalIdentity),
     ExternalIdentity(JoinedFragmentExternalIdentitySemantic<'source>),
-    CanonicalIdentity(SemanticCanonicalIdentity),
+    CanonicalIdentity(SemanticCanonicalIdentity<'source>),
     Resource(SemanticResourceIdentity<'source>),
     Binary(SemanticBinary<'source>),
     EmptyTuple,
@@ -1687,16 +1689,23 @@ pub(super) fn semantic_scalar_flat_copy_words(
 /// One live resident identity plus the current local node incarnation needed
 /// to compare it with a detached Store's compact local identity shell.
 #[derive(Clone)]
-pub(super) struct SemanticCanonicalIdentity {
+enum SemanticIdentityNode<'source> {
+    Retained {
+        node: erly_symbols::Atom,
+        creation: u32,
+        local_node: erly_symbols::Atom,
+        local_creation: u32,
+    },
+    Local(&'source crate::VmIdentityDomain),
+}
+
+pub(super) struct SemanticCanonicalIdentity<'source> {
     pub(super) value: SemanticLocalIdentity,
-    node: erly_symbols::Atom,
-    creation: u32,
-    local_node: erly_symbols::Atom,
-    local_creation: u32,
+    node: SemanticIdentityNode<'source>,
     internal: bool,
 }
 
-impl SemanticCanonicalIdentity {
+impl<'source> SemanticCanonicalIdentity<'source> {
     pub(super) fn reference(
         identity: &crate::Ref,
         local_node: erly_symbols::Atom,
@@ -1704,10 +1713,12 @@ impl SemanticCanonicalIdentity {
     ) -> Result<Self, PersistentMapRejection> {
         Ok(Self {
             value: SemanticLocalIdentity::reference(identity.ids())?,
-            node: identity.node_atom(),
-            creation: identity.creation(),
-            local_node,
-            local_creation,
+            node: SemanticIdentityNode::Retained {
+                node: identity.node_atom(),
+                creation: identity.creation(),
+                local_node,
+                local_creation,
+            },
             internal: identity.is_internal(),
         })
     }
@@ -1719,10 +1730,12 @@ impl SemanticCanonicalIdentity {
     ) -> Self {
         Self {
             value: SemanticLocalIdentity::Port { id: identity.id() },
-            node: identity.node_atom(),
-            creation: identity.creation(),
-            local_node,
-            local_creation,
+            node: SemanticIdentityNode::Retained {
+                node: identity.node_atom(),
+                creation: identity.creation(),
+                local_node,
+                local_creation,
+            },
             internal: identity.is_internal(),
         }
     }
@@ -1737,11 +1750,30 @@ impl SemanticCanonicalIdentity {
                 id: identity.id(),
                 serial: identity.serial(),
             },
-            node: identity.node_atom(),
-            creation: identity.creation(),
-            local_node,
-            local_creation,
+            node: SemanticIdentityNode::Retained {
+                node: identity.node_atom(),
+                creation: identity.creation(),
+                local_node,
+                local_creation,
+            },
             internal: identity.is_internal(),
+        }
+    }
+
+    pub(super) fn local_pid(vm: &'source crate::VmIdentityDomain, id: u32, serial: u32) -> Self {
+        Self {
+            value: SemanticLocalIdentity::Pid { id, serial },
+            node: SemanticIdentityNode::Local(vm),
+            internal: true,
+        }
+    }
+
+    fn with_node_creation<R>(&self, read: impl FnOnce(&erly_symbols::Atom, u32) -> R) -> R {
+        match &self.node {
+            SemanticIdentityNode::Retained { node, creation, .. } => read(node, *creation),
+            SemanticIdentityNode::Local(vm) => {
+                vm.with_wire_identity(|wire| read(wire.node().as_atom(), wire.creation()))
+            }
         }
     }
 
@@ -1761,12 +1793,16 @@ impl SemanticCanonicalIdentity {
         let node = if self.internal {
             Ordering::Equal
         } else {
-            compare_node_creation(
-                &self.node,
-                self.creation,
-                &self.local_node,
-                self.local_creation,
-            )
+            let SemanticIdentityNode::Retained {
+                node,
+                creation,
+                local_node,
+                local_creation,
+            } = &self.node
+            else {
+                unreachable!("VM-bound identities are internal")
+            };
+            compare_node_creation(node, *creation, local_node, *local_creation)
         };
         match self.value {
             SemanticLocalIdentity::Pid { .. } => self.value.compare_same_family(local).then(node),
@@ -1781,7 +1817,18 @@ impl SemanticCanonicalIdentity {
         if rank != Ordering::Equal {
             return rank;
         }
-        let node = compare_node_creation(&self.node, self.creation, &other.node, other.creation);
+        let node = match (&self.node, &other.node) {
+            (SemanticIdentityNode::Local(left), SemanticIdentityNode::Local(right))
+                if left.same_vm(right) =>
+            {
+                Ordering::Equal
+            }
+            _ => self.with_node_creation(|left, left_creation| {
+                other.with_node_creation(|right, right_creation| {
+                    compare_node_creation(left, left_creation, right, right_creation)
+                })
+            }),
+        };
         match self.value {
             SemanticLocalIdentity::Pid { .. } => self.compare_numeric(other).then(node),
             SemanticLocalIdentity::Ref { .. } | SemanticLocalIdentity::Port { .. } => {

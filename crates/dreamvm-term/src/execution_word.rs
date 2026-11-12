@@ -311,7 +311,9 @@ pub(super) const BINARY_WINDOW_TEMP_INLINE: u64 = 0x4249_4e41_5259_0007;
 pub(super) const BINARY_WINDOW_PADDED_INLINE: u64 = 0x4249_4e41_5259_0008;
 
 const SPECIAL_NIL: u64 = 0;
-const SPECIAL_NON_VALUE: u64 = 1;
+const SPECIAL_NON_VALUE: u64 = 4;
+const LOCAL_PID_TAG: u64 = 0b1110;
+const LOCAL_PID_ID_LIMIT: u32 = 1 << 28;
 const SPECIAL_EMPTY_TUPLE: u64 = 2;
 
 const ATOM_INDEX_BITS: u32 = 24;
@@ -515,6 +517,8 @@ pub enum DecodedExecutionWord {
     Atom(u32),
     /// External owner-relative reference. A ticket must validate it.
     External(ExternalReference),
+    /// Same-VM internal PID fields; projection requires the owning VM.
+    LocalPid { id: u32, serial: u32 },
     /// Empty list.
     Nil,
     /// Canonical zero-word tuple.
@@ -574,6 +578,16 @@ impl ExecutionWord {
         }
         Ok(Self::from_bits(
             (u64::from(index) << TAG_BITS) | ExecutionPrimaryTag::Atom.bits(),
+        ))
+    }
+
+    /// Pack internal fields after the caller proves their VM provenance.
+    fn local_pid(id: u32, serial: u32) -> Result<Self, ExecutionWordError> {
+        if id >= LOCAL_PID_ID_LIMIT {
+            return Err(ExecutionWordError::LocalPidIdOutOfRange(id));
+        }
+        Ok(Self::from_bits(
+            (u64::from(serial) << 32) | (u64::from(id) << 4) | LOCAL_PID_TAG,
         ))
     }
 
@@ -704,7 +718,8 @@ impl ExecutionWord {
                 self.raw >> TAG_BITS <= MAX_ATOM_INDEX as u64
             }
             tag if tag == ExecutionPrimaryTag::Special.bits() => {
-                self.raw == SelfWord::NIL
+                self.raw & 0b1111 == LOCAL_PID_TAG
+                    || self.raw == SelfWord::NIL
                     || self.raw == SelfWord::NON_VALUE
                     || self.raw == SelfWord::EMPTY_TUPLE
             }
@@ -993,6 +1008,10 @@ fn decode_execution_word(raw: u64) -> Result<DecodedExecutionWord, ExecutionWord
             }))
         }
         tag if tag == ExecutionPrimaryTag::Special.bits() => match raw {
+            value if value & 0b1111 == LOCAL_PID_TAG => Ok(DecodedExecutionWord::LocalPid {
+                id: ((value >> 4) & u64::from(LOCAL_PID_ID_LIMIT - 1)) as u32,
+                serial: (value >> 32) as u32,
+            }),
             value if value == SelfWord::NIL => Ok(DecodedExecutionWord::Nil),
             value if value == SelfWord::NON_VALUE => Ok(DecodedExecutionWord::NonValue),
             value if value == SelfWord::EMPTY_TUPLE => Ok(DecodedExecutionWord::EmptyTuple),
@@ -1340,6 +1359,8 @@ pub enum ExecutionWordError {
     UnalignedDirectAddress(u64),
     /// Integer requires a bignum object.
     SmallOutOfRange(i64),
+    /// Internal PID id exceeded its 28-bit field.
+    LocalPidIdOutOfRange(u32),
     /// Atom index used reserved upper payload bits.
     AtomIndexOutOfRange(u64),
     /// External owner slot zero is permanently invalid.
@@ -1404,12 +1425,47 @@ mod tests {
             );
         }
         assert_eq!(ExecutionWord::nil().raw(), crate::fixnum::NIL_WORD);
-        assert_eq!(ExecutionWord::non_value().raw(), 14);
+        assert_eq!(ExecutionWord::non_value().raw(), 38);
 
         let index = 17;
         assert_eq!(
             ExecutionWord::atom(index).unwrap().raw(),
             (u64::from(index) << TAG_BITS) | ExecutionPrimaryTag::Atom.bits()
+        );
+    }
+
+    #[test]
+    fn local_pid_encoding_round_trips_full_fields_without_special_collisions() {
+        let mut previous = None;
+        for serial in [0, 1, u32::MAX] {
+            for id in [0, 1, LOCAL_PID_ID_LIMIT - 1] {
+                let word = ExecutionWord::local_pid(id, serial).unwrap();
+                assert_eq!(word.raw() & 0b1111, LOCAL_PID_TAG);
+                assert_eq!(
+                    word.decode_public(),
+                    Ok(DecodedExecutionWord::LocalPid { id, serial })
+                );
+                assert!(word.is_canonical_b5_trace_noop());
+                for sentinel in [
+                    ExecutionWord::nil(),
+                    ExecutionWord::empty_tuple(),
+                    ExecutionWord::non_value(),
+                ] {
+                    assert_ne!(word, sentinel);
+                }
+                if let Some(prior) = previous {
+                    assert!(prior < word.raw());
+                }
+                previous = Some(word.raw());
+            }
+        }
+        assert_eq!(
+            ExecutionWord::local_pid(LOCAL_PID_ID_LIMIT, 0),
+            Err(ExecutionWordError::LocalPidIdOutOfRange(LOCAL_PID_ID_LIMIT))
+        );
+        assert_eq!(
+            ExecutionWord::local_pid(u32::MAX, u32::MAX),
+            Err(ExecutionWordError::LocalPidIdOutOfRange(u32::MAX))
         );
     }
 
@@ -1476,8 +1532,8 @@ mod tests {
             ))
         );
         assert_eq!(
-            ExecutionWord::from_raw((3 << TAG_BITS) | ExecutionPrimaryTag::Special.bits()),
-            Err(ExecutionWordError::UnknownSpecial(3))
+            ExecutionWord::from_raw((6 << TAG_BITS) | ExecutionPrimaryTag::Special.bits()),
+            Err(ExecutionWordError::UnknownSpecial(6))
         );
         assert_eq!(
             ExecutionWord::non_value().decode_public(),
@@ -1787,7 +1843,7 @@ fn canonical_empty_tuple_encoding_reserves_only_exact_special_two() {
     assert_eq!(empty.raw(), 22);
     assert_eq!(empty.decode_public(), Ok(DecodedExecutionWord::EmptyTuple));
     assert!(empty.is_canonical_b5_trace_noop());
-    for raw in [30, 38, 22 | (1_u64 << 63)] {
+    for raw in [54, 70, 22 | (1_u64 << 63)] {
         assert!(matches!(
             ExecutionWord::from_raw(raw),
             Err(ExecutionWordError::UnknownSpecial(_))

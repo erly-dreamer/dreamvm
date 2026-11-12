@@ -508,6 +508,7 @@ fn visit_internal_refs_in_source(
                     }
                 }
                 DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::LocalPid { .. }
                 | DecodedExecutionWord::Atom(_)
                 | DecodedExecutionWord::Nil
                 | DecodedExecutionWord::EmptyTuple => {}
@@ -1644,6 +1645,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         {
             DecodedExecutionWord::EmptyTuple => Ok(0),
             DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::Nil => Ok(1),
             DecodedExecutionWord::NonValue => {
@@ -4546,6 +4548,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
             }
             DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => return Ok(None),
@@ -5479,6 +5482,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
                 {
                     DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::LocalPid { .. }
                     | DecodedExecutionWord::Atom(_)
                     | DecodedExecutionWord::EmptyTuple
                     | DecodedExecutionWord::Nil => {}
@@ -5705,6 +5709,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         let elem_is_unique_immediate = matches!(
             elem_decoded,
             DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::LocalPid { .. }
                 | DecodedExecutionWord::Atom(_)
                 | DecodedExecutionWord::Nil
                 | DecodedExecutionWord::EmptyTuple
@@ -5785,6 +5790,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                     let head_is_unique_immediate = matches!(
                         head_decoded,
                         DecodedExecutionWord::Small(_)
+                            | DecodedExecutionWord::LocalPid { .. }
                             | DecodedExecutionWord::Atom(_)
                             | DecodedExecutionWord::Nil
                             | DecodedExecutionWord::EmptyTuple
@@ -5969,6 +5975,11 @@ impl<'owner> RegionSetTermRef<'owner> {
                         sp += 1;
                     }
                     BoundedTask::Word(word) => match word.decode().map_err(|_| malformed())? {
+                        DecodedExecutionWord::LocalPid { id, .. } => {
+                            if !push_event(&mut stream, PortableHashEvent::Pid(id), &mut work)? {
+                                return Ok(None);
+                            }
+                        }
                         DecodedExecutionWord::Small(value) => {
                             if !push_event(
                                 &mut stream,
@@ -6811,6 +6822,16 @@ impl<'owner> RegionSetTermRef<'owner> {
         &self,
         read: impl for<'identity> FnOnce(&'identity Pid) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        if let DecodedExecutionWord::LocalPid { id, serial } = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            return self.with_published_source(|source| {
+                let identity = Pid::from_internal(source.core.vm.clone(), id, serial);
+                Ok(Some(read(&identity)))
+            });
+        }
         let mut read = Some(read);
         if let Some(result) = self.with_literal_area_object(|view| {
             if view.shape() != FragmentObjectShape::Pid {
@@ -7017,7 +7038,9 @@ impl<'owner> RegionSetTermRef<'owner> {
             DecodedExecutionWord::Nil => Ok(RegionSetDetachedMessageRolePlan::Inline(
                 DetachedInlineTerm::Nil,
             )),
-            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => {
+            DecodedExecutionWord::LocalPid { .. }
+            | DecodedExecutionWord::Direct(_)
+            | DecodedExecutionWord::External(_) => {
                 Ok(RegionSetDetachedMessageRolePlan::Compound(self.word))
             }
             DecodedExecutionWord::NonValue => {

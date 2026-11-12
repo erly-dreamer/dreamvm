@@ -2714,6 +2714,7 @@ impl RegionSetRootAdmissionView<'_> {
         let decoded = word.decode().map_err(RegionRootValidationRejection::Word)?;
         match decoded {
             DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil
@@ -3452,6 +3453,10 @@ enum TermBuildBinaryPayload {
 
 #[derive(Clone, Copy)]
 enum TermBuildNodePlacement {
+    LocalPid {
+        id: u32,
+        serial: u32,
+    },
     EmptyTuple,
     Direct {
         offset: usize,
@@ -7413,6 +7418,9 @@ impl<'owner> LiveB5Source<'owner> {
                 }
                 return Ok(Some(
                     object.reused.unwrap_or(match object.placement {
+                        FragmentCopyPlacement::LocalPid { id, serial } => {
+                            LiteralResidentCoordinate::LocalPid { id, serial }
+                        }
                         FragmentCopyPlacement::EmptyTuple => LiteralResidentCoordinate::EmptyTuple,
                         FragmentCopyPlacement::Direct { index, kind } => {
                             LiteralResidentCoordinate::Direct {
@@ -8536,6 +8544,7 @@ impl<'owner> LiveB5Source<'owner> {
                 word
             }
             DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil
@@ -8621,6 +8630,7 @@ impl<'owner> LiveB5Source<'owner> {
                     })
             }
             DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil
@@ -8879,6 +8889,7 @@ enum B5BuildRejection {
         one_based_slot: usize,
     },
     MissingDescriptorInput,
+    InternalPidDescriptor,
     InvalidAllocationLayout,
     AllocationFailure,
     #[cfg(test)]
@@ -13133,7 +13144,7 @@ impl RegionSetOwner {
                     }
                     record_kinds.push(DescriptorRecordKind::ResidentResource);
                 }
-                TermBuildNode::Pid { .. } => {
+                TermBuildNode::Pid { identity } if !identity.is_internal() => {
                     record_kinds.push(DescriptorRecordKind::ResidentPid);
                 }
                 TermBuildNode::Fun { .. } => {
@@ -13159,7 +13170,8 @@ impl RegionSetOwner {
                         record_kinds.push(DescriptorRecordKind::ResidentBinaryLease);
                     }
                 }
-                TermBuildNode::Cons { .. }
+                TermBuildNode::Pid { .. }
+                | TermBuildNode::Cons { .. }
                 | TermBuildNode::Tuple { .. }
                 | TermBuildNode::TupleUpdate { .. }
                 | TermBuildNode::FlatMap { .. }
@@ -13373,6 +13385,9 @@ impl RegionSetOwner {
                     )?;
                 }
                 TermBuildNode::Pid { identity } => {
+                    if matches!(placement, TermBuildNodePlacement::LocalPid { .. }) {
+                        continue;
+                    }
                     let destination_index =
                         cold_descriptor_destination(placement, source.descriptor.cold_len)?;
                     install_initial_term_build_descriptor(
@@ -14001,7 +14016,9 @@ impl RegionSetOwner {
             .map_err(map_term_build_relocation_rejection)?;
         for placement in plan.node_placements.iter().copied() {
             let reachable = match placement {
-                TermBuildNodePlacement::EmptyTuple => true,
+                TermBuildNodePlacement::EmptyTuple | TermBuildNodePlacement::LocalPid { .. } => {
+                    true
+                }
                 TermBuildNodePlacement::Direct { offset, .. } => {
                     let index = source
                         .descriptor
@@ -14636,6 +14653,7 @@ fn map_empty_build_rejection(rejection: B5BuildRejection) -> RegionSetOwnerBuild
         | B5BuildRejection::ColdSlotLimitExceeded(_)
         | B5BuildRejection::ForeignInternalMagicRef { .. }
         | B5BuildRejection::MissingDescriptorInput
+        | B5BuildRejection::InternalPidDescriptor
         | B5BuildRejection::InvalidAllocationLayout => {
             RegionSetOwnerBuildRejection::EmptyLayoutInvariant
         }
@@ -16883,6 +16901,10 @@ fn resolve_term_build_value(
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             match placement {
                 TermBuildNodePlacement::EmptyTuple => Ok(ExecutionWord::empty_tuple()),
+                TermBuildNodePlacement::LocalPid { id, serial } => {
+                    ExecutionWord::local_pid(id, serial)
+                        .map_err(|_| RegionSetTermBuildRejection::PidIdentity)
+                }
                 TermBuildNodePlacement::Direct { offset, kind } => {
                     let index = first_direct_index
                         .checked_add(offset)
@@ -16944,16 +16966,14 @@ fn resolve_immediate_term_build_value(
             Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
         }
         PreparedTermBuildValue::Inline(word) => Ok(word),
-        PreparedTermBuildValue::Node(node) => {
-            if matches!(
-                plan.node_placements.get(node),
-                Some(TermBuildNodePlacement::EmptyTuple)
-            ) {
-                Ok(ExecutionWord::empty_tuple())
-            } else {
-                Err(RegionSetTermBuildRejection::OwnerStorageInvariant)
+        PreparedTermBuildValue::Node(node) => match plan.node_placements.get(node) {
+            Some(TermBuildNodePlacement::EmptyTuple) => Ok(ExecutionWord::empty_tuple()),
+            Some(TermBuildNodePlacement::LocalPid { id, serial }) => {
+                ExecutionWord::local_pid(*id, *serial)
+                    .map_err(|_| RegionSetTermBuildRejection::PidIdentity)
             }
-        }
+            _ => Err(RegionSetTermBuildRejection::OwnerStorageInvariant),
+        },
     }
 }
 
@@ -18342,6 +18362,9 @@ fn initialize_term_build_nodes(
                 )?;
             }
             TermBuildNode::Pid { identity } => {
+                if matches!(placement, TermBuildNodePlacement::LocalPid { .. }) {
+                    continue;
+                }
                 let destination_index =
                     cold_descriptor_destination(placement, first_descriptor_index)?;
                 install_initial_term_build_descriptor(
@@ -18966,7 +18989,7 @@ fn initialize_fragment_copy_objects(
             continue;
         }
         match object.placement {
-            FragmentCopyPlacement::EmptyTuple => {}
+            FragmentCopyPlacement::LocalPid { .. } | FragmentCopyPlacement::EmptyTuple => {}
             FragmentCopyPlacement::Direct { index, kind } => {
                 if let Some((graph_object, words)) = graph_words.get(next_graph)
                     && *graph_object == object_index
@@ -19602,6 +19625,10 @@ fn fragment_placed_word(
 ) -> Result<ExecutionWord, FragmentHeapCopyRejection> {
     if let Some(coordinate) = reused {
         return match coordinate {
+            LiteralResidentCoordinate::LocalPid { id, serial } => {
+                ExecutionWord::local_pid(id, serial)
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
+            }
             LiteralResidentCoordinate::EmptyTuple => Ok(ExecutionWord::empty_tuple()),
             LiteralResidentCoordinate::Direct { space, index, kind } => {
                 let pointer = destination_direct_pointer(destination_base, space, index)
@@ -19616,6 +19643,8 @@ fn fragment_placed_word(
         };
     }
     match placement {
+        FragmentCopyPlacement::LocalPid { id, serial } => ExecutionWord::local_pid(id, serial)
+            .map_err(|_| FragmentHeapCopyRejection::InvalidReference),
         FragmentCopyPlacement::EmptyTuple => Ok(ExecutionWord::empty_tuple()),
         FragmentCopyPlacement::Direct { index, kind } => {
             let pointer = destination_direct_pointer(destination_base, DirectSpace::Young, index)
@@ -19741,6 +19770,10 @@ fn rewrite_descriptor_children(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RegionSetDetachCoordinate {
+    LocalPid {
+        id: u32,
+        serial: u32,
+    },
     Fragment {
         identity: crate::execution_word::UniqueFragmentIdentity,
         object: ResolvedFragmentRoot,
@@ -19761,6 +19794,11 @@ enum RegionSetDetachCoordinate {
 impl std::hash::Hash for RegionSetDetachCoordinate {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
+            Self::LocalPid { id, serial } => {
+                4_u8.hash(state);
+                id.hash(state);
+                serial.hash(state);
+            }
             Self::Fragment { identity, object } => {
                 2_u8.hash(state);
                 identity.hash(state);
@@ -20845,6 +20883,9 @@ fn advance_region_set_detach_traversal(
                 .decode()
                 .map_err(|error| RegionSetFragmentDetachRejection::Word(error.into()))?
             {
+                DecodedExecutionWord::LocalPid { .. } => {
+                    (FragmentObjectShape::Pid, 0, 3, 0, None, None)
+                }
                 DecodedExecutionWord::External(reference) => {
                     source
                         .validate_external(reference, location)
@@ -21563,6 +21604,7 @@ fn extend_b5_reachability(
             .map_err(|error| B5RelocationRejection::InvalidExecutionWord { location, error })?
         {
             DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil

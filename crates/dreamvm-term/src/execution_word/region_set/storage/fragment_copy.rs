@@ -594,6 +594,10 @@ pub(in crate::execution_word) fn prepare_activated_module_literal_hamt_cohort(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FragmentCopyPlacement {
+    LocalPid {
+        id: u32,
+        serial: u32,
+    },
     EmptyTuple,
     Direct {
         index: usize,
@@ -610,6 +614,10 @@ pub(super) enum FragmentCopyPlacement {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LiteralResidentCoordinate {
+    LocalPid {
+        id: u32,
+        serial: u32,
+    },
     EmptyTuple,
     Direct {
         space: DirectSpace,
@@ -1192,6 +1200,32 @@ impl PreparedFragmentDescriptor {
     }
 }
 
+fn fragment_local_pid(
+    source: &FragmentHeapCopySource,
+    root: ResolvedFragmentRoot,
+) -> Result<Option<(u32, u32)>, FragmentHeapCopyRejection> {
+    if root.shape() != FragmentObjectShape::Pid {
+        return Ok(None);
+    }
+    if let Some(identity) = source
+        .clone_external_identity_for_b5(root)
+        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+    {
+        return match identity {
+            B5ExternalIdentityHandoff::Pid(pid) => Ok(pid.internal_parts_in_vm(source.vm())),
+            _ => Err(FragmentHeapCopyRejection::InvalidReference),
+        };
+    }
+    match source
+        .storage()
+        .identity_projection(root)
+        .map_err(FragmentHeapCopyRejection::Projection)?
+    {
+        ValidatedLocalIdentityPayload::Pid { id, serial } => Ok(Some((id, serial))),
+        _ => Err(FragmentHeapCopyRejection::InvalidReference),
+    }
+}
+
 fn prepare_fragment_numeric_descriptor(
     source: &FragmentHeapCopySource,
     root: ResolvedFragmentRoot,
@@ -1342,6 +1376,9 @@ impl UnsealedFragmentCopyLayout {
                     .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
                 resolved.push(
                     object.reused.unwrap_or(match object.placement {
+                        FragmentCopyPlacement::LocalPid { id, serial } => {
+                            LiteralResidentCoordinate::LocalPid { id, serial }
+                        }
                         FragmentCopyPlacement::EmptyTuple => LiteralResidentCoordinate::EmptyTuple,
                         FragmentCopyPlacement::Direct { index, kind } => {
                             LiteralResidentCoordinate::Direct {
@@ -1408,6 +1445,9 @@ impl UnsealedFragmentCopyLayout {
             .zip(resolved.iter().copied())
         {
             let placement = match coordinate {
+                LiteralResidentCoordinate::LocalPid { id, serial } => {
+                    FragmentCopyPlacement::LocalPid { id, serial }
+                }
                 LiteralResidentCoordinate::EmptyTuple => FragmentCopyPlacement::EmptyTuple,
                 LiteralResidentCoordinate::Direct { index, kind, .. } => {
                     FragmentCopyPlacement::Direct { index, kind }
@@ -1656,7 +1696,9 @@ impl FragmentCopyPlan {
                     | FragmentCopyPlacement::LiteralArea {
                         zero_based_slot, ..
                     } => *zero_based_slot = remap_slot(*zero_based_slot)?,
-                    FragmentCopyPlacement::EmptyTuple | FragmentCopyPlacement::Direct { .. } => {}
+                    FragmentCopyPlacement::LocalPid { .. }
+                    | FragmentCopyPlacement::EmptyTuple
+                    | FragmentCopyPlacement::Direct { .. } => {}
                 }
                 if let Some(slot) = &mut object.binary_lease_slot {
                     *slot = remap_slot(*slot)?;
@@ -1893,11 +1935,11 @@ impl FragmentCopyPlan {
                     .has_joined_persistent_map(*root)
                     .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
             let needs_descriptor = match root.shape() {
+                FragmentObjectShape::Pid => fragment_local_pid(source, *root)?.is_none(),
                 FragmentObjectShape::Float
                 | FragmentObjectShape::BigInt
                 | FragmentObjectShape::Ref
                 | FragmentObjectShape::Port
-                | FragmentObjectShape::Pid
                 | FragmentObjectShape::Fun
                 | FragmentObjectShape::NativeRecord
                 | FragmentObjectShape::Resource
@@ -1950,6 +1992,24 @@ impl FragmentCopyPlan {
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
         let mut pending_origins = PlanVec::new_in(allocator.clone());
         for root in discovered {
+            if let Some((id, serial)) = fragment_local_pid(source, root)? {
+                ExecutionWord::local_pid(id, serial)
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
+                let index = objects.len();
+                if by_locus.insert(FragmentLocus::from(root), index).is_some() {
+                    return Err(FragmentHeapCopyRejection::DuplicateObject);
+                }
+                objects.push(PlannedFragmentObject {
+                    root,
+                    placement: FragmentCopyPlacement::LocalPid { id, serial },
+                    reused: None,
+                    binary_lease_slot: None,
+                    initializes_binary_lease: false,
+                    allocation_binary_carrier: None,
+                });
+                binary_inputs.push(None);
+                continue;
+            }
             if root.shape() == FragmentObjectShape::Tuple
                 && source
                     .storage()
@@ -2033,6 +2093,9 @@ impl FragmentCopyPlan {
             };
             if let Some(coordinate) = reused {
                 let placement = match coordinate {
+                    LiteralResidentCoordinate::LocalPid { id, serial } => {
+                        FragmentCopyPlacement::LocalPid { id, serial }
+                    }
                     LiteralResidentCoordinate::EmptyTuple => FragmentCopyPlacement::EmptyTuple,
                     LiteralResidentCoordinate::Direct { index, kind, .. } => {
                         FragmentCopyPlacement::Direct { index, kind }
@@ -4676,7 +4739,10 @@ impl FragmentCopyPlan {
                         ..Default::default()
                     }
                 } else if object.reused.is_some()
-                    || object.placement == FragmentCopyPlacement::EmptyTuple
+                    || matches!(
+                        object.placement,
+                        FragmentCopyPlacement::EmptyTuple | FragmentCopyPlacement::LocalPid { .. }
+                    )
                 {
                     FragmentMessageExtent {
                         objects: 1,
@@ -4781,6 +4847,13 @@ impl FragmentCopyPlan {
                 }
                 if let Some(binary) = self.binary_inputs.get(index).and_then(Option::as_ref) {
                     extents[index] = Some(binary.message_extent()?);
+                    continue;
+                }
+                if matches!(object.placement, FragmentCopyPlacement::LocalPid { .. }) {
+                    extents[index] = Some(FragmentMessageExtent {
+                        objects: 1,
+                        ..Default::default()
+                    });
                     continue;
                 }
                 if copied_map(object) {
@@ -5164,7 +5237,10 @@ impl FragmentCopyPlan {
                     object.root,
                 )?));
             } else if object.reused.is_none()
-                && object.placement == FragmentCopyPlacement::EmptyTuple
+                && matches!(
+                    object.placement,
+                    FragmentCopyPlacement::EmptyTuple | FragmentCopyPlacement::LocalPid { .. }
+                )
             {
                 // No destination shell or child occurrences.
             } else if object.reused.is_none() {

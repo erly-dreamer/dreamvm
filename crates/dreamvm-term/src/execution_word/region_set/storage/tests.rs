@@ -3401,6 +3401,25 @@ fn owned_term_identity_down_plan(
 }
 
 fn assert_resident_pid(owner: &RegionSetOwner, root: ExecutionWord, expected: &Pid) {
+    if let DecodedExecutionWord::LocalPid { id, serial } = root.decode().unwrap() {
+        assert_eq!(
+            expected.internal_parts_in_vm(&owner.live_header().unwrap().vm),
+            Some((id, serial))
+        );
+        owner
+            .with_owner_term_ref(root, |term| {
+                assert_eq!(
+                    term.with_pid(Clone::clone).unwrap().as_ref(),
+                    Some(expected)
+                );
+            })
+            .unwrap();
+        return;
+    }
+    assert!(
+        !expected.is_internal(),
+        "internal PIDs must use immediate storage"
+    );
     let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
         panic!("a built pid must be one resident descriptor");
     };
@@ -3923,9 +3942,14 @@ fn resource_only_input(resource_ref: ResourceRef, descriptor_capacity: usize) ->
     }
 }
 
-fn pid(domain: &Domain, id: u32, serial: u32) -> ResidentDescriptorInput {
+fn pid(_domain: &Domain, id: u32, serial: u32) -> ResidentDescriptorInput {
     ResidentDescriptorInput::Pid(ResidentPidDescriptor {
-        identity: domain.vm.mint_pid(id, serial).unwrap(),
+        identity: Pid::external(erly_symbols::Pid::new(
+            Atom::known("cold-pid-fixture@identity.test"),
+            id,
+            serial,
+            31,
+        )),
     })
 }
 

@@ -96,6 +96,7 @@ fn traverse(
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
                 {
                     DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::LocalPid { .. }
                     | DecodedExecutionWord::Atom(_)
                     | DecodedExecutionWord::EmptyTuple
                     | DecodedExecutionWord::Nil

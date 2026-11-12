@@ -277,6 +277,12 @@ impl Pid {
         self.origin.local(domain).then_some((self.id, self.serial))
     }
 
+    /// Return storage fields from this VM even after routing has stopped.
+    pub(crate) fn internal_parts_in_vm(&self, domain: &VmIdentityDomain) -> Option<(u32, u32)> {
+        matches!(&self.origin, IdentityOrigin::Internal(origin) if origin.same_vm(domain))
+            .then_some((self.id, self.serial))
+    }
+
     /// Project local fields while borrowing this VM's original runtime owner.
     /// The retained owner excludes identity terminalization for this borrow;
     /// PID directory death and movement still require their ordinary checks.
@@ -897,6 +903,8 @@ mod tests {
         assert_eq!(pid.local_parts(&domain), Some((7, 2)));
         drop(owner);
         assert_eq!(pid.local_parts(&domain), None);
+        assert_eq!(pid.internal_parts_in_vm(&domain), Some((7, 2)));
+        assert_eq!(pid.internal_parts_in_vm(&foreign), None);
         assert_eq!(pid.local_parts_in_runtime(&domain, &foreign_owner), None);
     }
 

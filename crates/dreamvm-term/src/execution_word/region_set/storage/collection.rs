@@ -7,7 +7,7 @@ use crate::execution_word::fragment_lifecycle::{
     B5ExternalIdentityHandoff, JoinedFragmentBinaryProjection,
 };
 use crate::execution_word::structural_fragment::FragmentNumericProjection;
-use crate::vm_identity::LocalIdentityMaterialization;
+use crate::vm_identity::{LocalIdentityMaterialization, ValidatedLocalIdentityPayload};
 
 /// Marks for the actual Young cold index and original retained carrier loci.
 /// Old objects never acquire forwarding or retirement entries in this state.
@@ -3219,6 +3219,7 @@ pub(super) enum LiteralAreaAllocationKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LiteralAreaDestination {
+    LocalPid { id: u32, serial: u32 },
     Direct { space: DirectSpace, start: usize },
     Cold { slot: usize },
 }
@@ -3374,6 +3375,37 @@ impl LiteralAreaForwarding {
         Ok(())
     }
 
+    fn insert_local_pid(
+        &mut self,
+        reference: ExternalReference,
+        generation: DescriptorSlotGeneration,
+        id: u32,
+        serial: u32,
+    ) -> Result<(), B5RelocationRejection> {
+        ExecutionWord::local_pid(id, serial)
+            .map_err(|_| B5RelocationRejection::CandidateReachabilityMismatch)?;
+        if reference.owner_slot() == 0
+            || self
+                .entries
+                .iter()
+                .any(|entry| entry.word_offset == reference.word_offset())
+        {
+            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+        }
+        self.entries
+            .try_reserve(1)
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        self.entries.push(LiteralAreaForwardingEntry {
+            binding_slot: reference.owner_slot(),
+            generation,
+            word_offset: reference.word_offset(),
+            kind: LiteralAreaAllocationKind::Ordinary(FragmentObjectShape::Pid),
+            destination: LiteralAreaDestination::LocalPid { id, serial },
+            physical_words: 0,
+        });
+        Ok(())
+    }
+
     pub(super) fn insert_cold(
         &mut self,
         binding_slot: u32,
@@ -3426,7 +3458,9 @@ impl LiteralAreaForwarding {
             .find(|entry| entry.word_offset == word_offset && entry.kind == kind)
             .and_then(|entry| match entry.destination {
                 LiteralAreaDestination::Direct { space, start } => Some((space, start)),
-                LiteralAreaDestination::Cold { .. } => None,
+                LiteralAreaDestination::LocalPid { .. } | LiteralAreaDestination::Cold { .. } => {
+                    None
+                }
             })
     }
 
@@ -3658,6 +3692,42 @@ fn enqueue_public_literal_area_value(
         } else {
             Err(B5RelocationRejection::CandidateReachabilityMismatch)
         };
+    }
+    if view.shape() == FragmentObjectShape::Pid {
+        let root = area
+            .resolve_external_root(reference)
+            .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+        let owner = area
+            .select_internal_root(root)
+            .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+        let local = match owner
+            .clone_external_identity_for_portable(root)
+            .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
+        {
+            Some(B5ExternalIdentityHandoff::Pid(pid)) => pid.internal_parts_in_vm(&source.core.vm),
+            Some(_) => return Err(B5RelocationRejection::PrivateDescriptorEscaped { location }),
+            None => {
+                if !owner.vm().same_vm(&source.core.vm) {
+                    return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                }
+                let (backing, projected) = owner
+                    .projection()
+                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+                if projected != root {
+                    return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                }
+                match backing
+                    .identity_projection(root)
+                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
+                {
+                    ValidatedLocalIdentityPayload::Pid { id, serial } => Some((id, serial)),
+                    _ => return Err(B5RelocationRejection::PrivateDescriptorEscaped { location }),
+                }
+            }
+        };
+        if let Some((id, serial)) = local {
+            return forwarding.insert_local_pid(reference, slot.generation, id, serial);
+        }
     }
     if cold_kind.is_some() {
         let destination_slot = forwarding.next_cold_slot()?;
@@ -5821,6 +5891,7 @@ impl B5CollectionPlan {
             return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
         };
         let rewritten = match entry.destination() {
+            LiteralAreaDestination::LocalPid { id, serial } => ExecutionWord::local_pid(id, serial),
             LiteralAreaDestination::Direct { space, start } => {
                 let kind = match entry.kind() {
                     LiteralAreaAllocationKind::Map(kind) => direct_kind_for_map_allocation(kind),

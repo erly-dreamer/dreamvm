@@ -43,6 +43,7 @@ impl RegionSetOwner {
         let decoded = word.decode().map_err(RegionRootValidationRejection::Word)?;
         match decoded {
             DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil
@@ -184,6 +185,7 @@ impl RegionSetOwner {
         match decoded {
             DecodedExecutionWord::NonValue => Err(RegionSetTermRefRejection::NonValue),
             DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => {
@@ -227,7 +229,8 @@ impl RegionSetOwner {
         match decoded {
             DecodedExecutionWord::NonValue => Err(RegionSetTermRefRejection::NonValue),
             DecodedExecutionWord::Small(value) => Ok(Some(value)),
-            DecodedExecutionWord::Atom(_)
+            DecodedExecutionWord::LocalPid { .. }
+            | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => Ok(None),
             DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => {
@@ -282,6 +285,9 @@ impl RegionSetOwner {
             DecodedExecutionWord::EmptyTuple => Ok(Ok(RegionSetExactProbe::OtherClass(
                 LexicalTermClass::Tuple { arity: 0 },
             ))),
+            DecodedExecutionWord::LocalPid { .. } => {
+                Ok(Ok(RegionSetExactProbe::OtherClass(LexicalTermClass::Pid)))
+            }
             DecodedExecutionWord::Nil => Ok(Ok(RegionSetExactProbe::Immediate(
                 RegionSetExactImmediate::Nil,
             ))),
@@ -322,6 +328,7 @@ impl RegionSetOwner {
                 self.validate_decoded_owner_term_in_source(decoded, source.as_ref())?;
             }
             DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => {}
@@ -415,6 +422,7 @@ impl RegionSetOwner {
                     self.validate_decoded_owner_term_in_source(decoded, source.as_ref())?;
                 }
                 DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::LocalPid { .. }
                 | DecodedExecutionWord::Atom(_)
                 | DecodedExecutionWord::EmptyTuple
                 | DecodedExecutionWord::Nil => {}
@@ -636,6 +644,7 @@ impl RegionSetOwner {
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
         {
             DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => Ok(()),
@@ -713,6 +722,7 @@ impl RegionSetOwner {
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         match decoded {
             DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => return Ok(false),
@@ -770,6 +780,7 @@ impl RegionSetOwner {
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
         {
             DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => {}
@@ -1154,6 +1165,7 @@ impl RegionSetOwner {
     ) -> Result<(), RegionSetTermRefRejection> {
         match decoded {
             DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => {}

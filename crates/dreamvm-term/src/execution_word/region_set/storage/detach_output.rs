@@ -733,6 +733,17 @@ fn detached_node_word(
     let RegionSetDetachSource::Resident(resident) = source else {
         return Err(invalid());
     };
+    if let RegionSetDetachCoordinate::LocalPid { id, serial } = node.coordinate {
+        return match word {
+            0 => FragmentStorageWord::from_region_set_header(ObjectKind::Pid, 2)
+                .map_err(|error| RegionSetFragmentDetachRejection::Word(error)),
+            1 => Ok(FragmentStorageWord::from_region_set_scalar(u64::from(id))),
+            2 => Ok(FragmentStorageWord::from_region_set_scalar(u64::from(
+                serial,
+            ))),
+            _ => Err(invalid()),
+        };
+    }
     if let Some(kind) = resident_detach_map_kind(resident, node)? {
         return detached_map_prefix_word(kind, node, word);
     }

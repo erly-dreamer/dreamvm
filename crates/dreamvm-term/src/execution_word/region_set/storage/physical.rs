@@ -18,7 +18,7 @@ pub(super) enum ColdRecord {
     MagicRef(ControlBox<ContainedMagicRefDescriptor, OriginAllocator>),
     Port(ResidentPortDescriptor),
     Resource(ContainedResourceDescriptor),
-    Pid(ResidentPidDescriptor),
+    ExternalPid(ResidentPidDescriptor),
     Fun(ControlBox<ResidentFunDescriptor, OriginAllocator>),
     FlatMap(ResidentFlatMapDescriptor),
     LiteralArea(ResidentLiteralArea),
@@ -46,7 +46,12 @@ impl ColdRecord {
             ),
             ResidentDescriptorInput::Port(record) => Self::Port(record),
             ResidentDescriptorInput::Resource(record) => Self::Resource(record),
-            ResidentDescriptorInput::Pid(record) => Self::Pid(record),
+            ResidentDescriptorInput::Pid(record) => {
+                if record.identity.is_internal() {
+                    return Err(B5BuildRejection::InternalPidDescriptor);
+                }
+                Self::ExternalPid(record)
+            }
             ResidentDescriptorInput::Fun(record) => Self::Fun(
                 ControlBox::try_new_in(record, allocator.clone())
                     .map_err(|_| B5BuildRejection::AllocationFailure)?,
@@ -68,7 +73,7 @@ impl ColdRecord {
             Self::MagicRef(_) => DescriptorRecordKind::ResidentMagicRef,
             Self::Port(_) => DescriptorRecordKind::ResidentPort,
             Self::Resource(_) => DescriptorRecordKind::ResidentResource,
-            Self::Pid(_) => DescriptorRecordKind::ResidentPid,
+            Self::ExternalPid(_) => DescriptorRecordKind::ResidentPid,
             Self::Fun(_) => DescriptorRecordKind::ResidentFun,
             Self::FlatMap(_) => DescriptorRecordKind::ResidentFlatMap,
             Self::LiteralArea(_) => DescriptorRecordKind::ResidentLiteralArea,
@@ -101,7 +106,7 @@ impl ColdRecord {
                 .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
             Self::Port(record) => usize::try_from(record.identity.beam_heap_words())
                 .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
-            Self::Pid(record) => usize::try_from(record.identity.beam_heap_words())
+            Self::ExternalPid(record) => usize::try_from(record.identity.beam_heap_words())
                 .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
             Self::Fun(record) => record
                 .carrier
@@ -183,7 +188,7 @@ impl ColdRecord {
 
     pub(super) fn pid(&self) -> &ResidentPidDescriptor {
         match self {
-            Self::Pid(record) => record,
+            Self::ExternalPid(record) => record,
             _ => panic!("a qualified record retains its Pid kind"),
         }
     }
@@ -456,6 +461,7 @@ impl DirectBuffer {
 /// edge back to this core.
 pub(super) struct RegionSetCore {
     pub(super) marker: PublicationTargetMarker,
+    pub(super) vm: crate::VmIdentityDomain,
     /// Changes only when existing allocation coordinates are relocated.
     /// Fitting append publications preserve source-qualified fragment spans.
     pub(super) layout_generation: u64,
@@ -487,6 +493,9 @@ impl RegionSetCore {
         allocator: OriginAllocator,
     ) -> Result<ControlBox<Self, OriginAllocator>, B5BuildRejection> {
         validate_canonical_descriptor_for_build(descriptor)?;
+        let vm = marker
+            .current_encode_identity_domain()
+            .map_err(B5BuildRejection::TermDomain)?;
         // Every admitted record consumes a seat. Bound all possible owned box
         // extents and seats before allocation so fitting publication adds only
         // proven in-range values and cannot introduce a refusal after writes.
@@ -512,6 +521,7 @@ impl RegionSetCore {
         ControlBox::try_new_in(
             Self {
                 marker,
+                vm,
                 layout_generation: 0,
                 descriptor,
                 young,

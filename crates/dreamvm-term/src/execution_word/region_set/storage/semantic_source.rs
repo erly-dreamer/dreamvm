@@ -52,7 +52,8 @@ pub(super) fn qualified_immediate_term_class(
     published: Option<&LiveB5Source<'_>>,
 ) -> Result<Option<LexicalTermClass>, PersistentMapRejection> {
     let Ok(
-        decoded @ (DecodedExecutionWord::Small(_)
+        decoded @ (DecodedExecutionWord::LocalPid { .. }
+        | DecodedExecutionWord::Small(_)
         | DecodedExecutionWord::Atom(_)
         | DecodedExecutionWord::EmptyTuple
         | DecodedExecutionWord::Nil
@@ -77,6 +78,7 @@ pub(super) fn qualified_decoded_immediate_term_class(
     if !matches!(
         decoded,
         DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil
@@ -101,6 +103,7 @@ pub(super) fn qualified_decoded_immediate_term_class(
     // registry indexes. Under a segment that is the whole proof; a source
     // without one keeps the redundant re-check.
     let class = match decoded {
+        DecodedExecutionWord::LocalPid { .. } => LexicalTermClass::Pid,
         DecodedExecutionWord::Small(value) => {
             if source.domain_pinned {
                 debug_assert!(CanonicalSmall::new(value).is_ok());
@@ -816,6 +819,11 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             .decode()
             .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
         {
+            DecodedExecutionWord::LocalPid { id, serial } => {
+                Ok(SemanticValue::Scalar(SemanticScalar::CanonicalIdentity(
+                    SemanticCanonicalIdentity::local_pid(&self.source.core.vm, id, serial),
+                )))
+            }
             DecodedExecutionWord::Small(value) => Ok(SemanticValue::Scalar(SemanticScalar::Small(
                 CanonicalSmall::new(value)?,
             ))),

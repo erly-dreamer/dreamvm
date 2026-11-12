@@ -108,7 +108,12 @@ impl YoungBuildEvent<'_> {
         let (direct_words, cold_slots, cold_words, children) = match self {
             Self::Nil | Self::Small(_) | Self::Atom(_) | Self::Word(_) => (0, 0, 0, 0),
             Self::Identity(identity) => match identity {
-                YoungBuildIdentity::Pid(value) => (0, 1, value.beam_heap_words() as usize, 0),
+                YoungBuildIdentity::Pid(value) => (
+                    0,
+                    usize::from(!value.is_internal()),
+                    value.beam_heap_words() as usize,
+                    0,
+                ),
                 YoungBuildIdentity::Port(value) => (0, 1, value.beam_heap_words() as usize, 0),
                 YoungBuildIdentity::Reference(value) => (0, 1, value.beam_heap_words() as usize, 0),
             },
@@ -287,23 +292,7 @@ impl YoungCursor<'_> {
                 }
                 YoungBuildEvent::Identity(identity) => match identity {
                     YoungBuildIdentity::Pid(identity) => {
-                        if identity
-                            .internal_domain()
-                            .is_some_and(|vm| !self.core().marker.belongs_to_vm(vm))
-                        {
-                            return Err(RegionSetTermBuildRejection::PidIdentity.into());
-                        }
-                        let vm = self
-                            .core()
-                            .marker
-                            .current_encode_identity_domain()
-                            .map_err(RegionSetTermBuildRejection::TermDomain)?;
-                        let identity = identity
-                            .retained_in(&vm)
-                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                        return self
-                            .alloc_cold_record(ColdRecord::Pid(ResidentPidDescriptor { identity }))
-                            .map(CopyStep::Value);
+                        return self.alloc_pid(identity).map(CopyStep::Value);
                     }
                     YoungBuildIdentity::Port(identity) => {
                         if identity

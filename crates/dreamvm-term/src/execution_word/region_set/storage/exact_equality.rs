@@ -263,6 +263,7 @@ fn is_validated_same_source_immediate(word: ExecutionWord) -> Result<bool, Persi
         .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
     {
         DecodedExecutionWord::Small(_)
+        | DecodedExecutionWord::LocalPid { .. }
         | DecodedExecutionWord::Nil
         | DecodedExecutionWord::EmptyTuple => Ok(true),
         DecodedExecutionWord::Atom(index) => {

@@ -28,6 +28,14 @@ Vacancies retain their generation so reused coordinates reject stale words.
 Allocation origins follow buffers through replacement and transfer. Raw and
 coallocated representations grant no current unsafe permission.
 
+Internal PIDs use an immediate execution word with the owning core's retained
+VM domain supplying their implicit node identity. Construction proves exact
+Internal provenance; tracing, collection and same-VM message copying need no
+cold seat or identity clone. Portable projection reconstructs the canonical
+PID under the owner borrow, including after VM terminalization. Detached
+Fragments retain their existing PID object shape and VM provenance. External
+PIDs keep their canonical node leases in typed cold records.
+
 Projection validates the exact live owner, publication, domain and selected
 coordinate. Direct values require a valid range, exact start and object shape;
 cold values require an occupied slot of the right generation, kind and extent.

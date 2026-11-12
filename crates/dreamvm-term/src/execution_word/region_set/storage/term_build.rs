@@ -491,7 +491,7 @@ impl<'build> TermBuilder<'build> {
         self.ensure_graph()?.resource_magic_reference(resource)
     }
 
-    /// Stage one typed process identity in the resident PID descriptor family.
+    /// Stage one typed process identity for destination-qualified storage.
     ///
     /// External identities retain their exact node-incarnation lease. A local
     /// identity is qualified against the destination VM before candidate
@@ -3115,6 +3115,14 @@ impl<'build> GraphTermBuilder<'build> {
                 .checked_add(node.allocation_words()?)
                 .ok_or(RegionSetTermBuildRejection::Capacity)?;
             match node {
+                TermBuildNode::Pid { identity } if identity.is_internal() => {
+                    ExecutionWord::local_pid(identity.id(), identity.serial())
+                        .map_err(|_| RegionSetTermBuildRejection::PidIdentity)?;
+                    placements.push(TermBuildNodePlacement::LocalPid {
+                        id: identity.id(),
+                        serial: identity.serial(),
+                    });
+                }
                 TermBuildNode::Tuple { fields } if fields.is_empty() => {
                     placements.push(TermBuildNodePlacement::EmptyTuple);
                 }

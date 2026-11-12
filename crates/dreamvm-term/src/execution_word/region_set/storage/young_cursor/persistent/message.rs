@@ -161,6 +161,9 @@ fn describe_message_node(
     }
     let word = selection.resident_word().map_err(rejected)?;
     match coordinate {
+        RegionSetDetachCoordinate::LocalPid { .. } => {
+            return Ok(Some(MessageNode::unchanged(word)));
+        }
         RegionSetDetachCoordinate::Direct { space, index } => {
             let plan = match detach_direct_plan(source, space, index) {
                 Ok(plan) => plan,
@@ -659,7 +662,7 @@ impl<'a> MessageSource<'a> {
                             })
                         }
                         DescriptorRecordKind::ResidentPid => {
-                            ColdRecord::Pid(ResidentPidDescriptor {
+                            ColdRecord::ExternalPid(ResidentPidDescriptor {
                                 identity: record.pid().identity.clone(),
                             })
                         }

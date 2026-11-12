@@ -182,12 +182,27 @@ impl<'seg> YoungCursor<'seg> {
         .map(Some)
     }
 
+    fn alloc_pid(&mut self, identity: &Pid) -> Result<ExecutionWord, YoungAllocError> {
+        if let Some((id, serial)) = identity.internal_parts_in_vm(&self.core().vm) {
+            return ExecutionWord::local_pid(id, serial)
+                .map_err(|_| RegionSetTermBuildRejection::PidIdentity.into());
+        }
+        if identity.is_internal() {
+            return Err(RegionSetTermBuildRejection::PidIdentity.into());
+        }
+        let identity = identity
+            .retained_in(&self.core().vm)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.alloc_cold_record(ColdRecord::ExternalPid(ResidentPidDescriptor { identity }))
+    }
+
     #[inline]
     fn qualify(&self, words: &[ExecutionWord]) -> Result<(), YoungAllocError> {
         for (index, word) in words.iter().enumerate() {
             if matches!(
                 word.decode(),
                 Ok(DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::LocalPid { .. }
                     | DecodedExecutionWord::Atom(_)
                     | DecodedExecutionWord::EmptyTuple
                     | DecodedExecutionWord::Nil)
