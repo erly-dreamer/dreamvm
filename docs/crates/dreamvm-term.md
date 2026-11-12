@@ -941,6 +941,12 @@ capacities to live lengths. Fully dead Full leaves the safe core. An exhausted
 typed tail still needs checked growth, even when dead records freed descriptor
 seats.
 
+The [native binary-call comparison](../perf/runs/native-binary-and-sibling-send-2026-11-12.md)
+identifies full-directory vacancy reconstruction, cold-record retirement and
+semantic scans as remaining storage construction and replacement costs.
+Their removal must preserve literal attribution, descriptor generations,
+relocation fault behavior and committed semantic stock.
+
 Removing a logical map branch does not release its retained binary lease.
 Collection releases that lease only when its owning object can be reclaimed;
 Minor cannot reclaim an occupied Old map merely because it is unreachable. Nonmoving imported results add charges only for newly

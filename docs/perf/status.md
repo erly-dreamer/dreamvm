@@ -35,6 +35,17 @@ measured cases. The dated report distinguishes host controls, the allocation
 probe, native estimates and their limits. These local results do not establish
 original benchmark recovery or final release acceptance.
 
+## Native binary and sibling sends
+
+The [native binary and sibling-send comparison](runs/native-binary-and-sibling-send-2026-11-12.md)
+reduces the matched 64 KiB codec estimate from 1.18 ms to 35.96 us and typed
+binary C8 from 15.77 ms to 2.45 ms. C8 covers eight concurrent calls. Both
+forecasts remain unmet. Four/eight-scheduler fixed-work instructions fall
+9.43%/13.52%, but four schedulers still retire 2.20x one scheduler's total
+instructions. No reliable wall-scaling gain is established. Typed RSS rises
+in the bounded screen; long-run retention stability remains unqualified.
+The report owns metric boundaries, profiles, A/A variation and replay.
+
 ## Live pending-work enforcement
 
 The [cached-policy consumer cut](runs/live-pending-policy-2026-10-30.md) reuses
