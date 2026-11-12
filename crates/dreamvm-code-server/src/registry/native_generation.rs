@@ -291,6 +291,14 @@ pub struct PreparedGenerationPublication<'a> {
 
 impl PreparedGenerationPublication<'_> {
     fn commit_inner(&mut self) -> (Vec<LoadResult>, GenerationCommitReceipt) {
+        self.commit_inner_observing(|_| {})
+    }
+
+    fn commit_inner_observing(
+        &mut self,
+        mut after_member: impl FnMut(usize),
+    ) -> (Vec<LoadResult>, GenerationCommitReceipt) {
+        let _publication = self.server.links.suspend_admission();
         let tokens = self
             .tokens
             .take()
@@ -318,6 +326,7 @@ impl PreparedGenerationPublication<'_> {
                 native_record,
                 None,
             ));
+            after_member(index);
         }
         drop(generation_records);
         let receipt = self
@@ -330,6 +339,14 @@ impl PreparedGenerationPublication<'_> {
     /// Commit callable current while returning its exact postcommit receipt.
     pub fn commit(mut self) -> (Vec<LoadResult>, GenerationCommitReceipt) {
         self.commit_inner()
+    }
+
+    #[cfg(test)]
+    pub(super) fn commit_observing(
+        mut self,
+        after_member: impl FnMut(usize),
+    ) -> (Vec<LoadResult>, GenerationCommitReceipt) {
+        self.commit_inner_observing(after_member)
     }
 
     /// Commit callable current and seal its exact native generation records.
@@ -590,6 +607,7 @@ impl CodeServer {
         native_record: Option<&Arc<GenerationRecord>>,
         started: Option<std::time::Instant>,
     ) -> LoadResult {
+        let _publication = self.links.suspend_admission();
         let name = token.module;
         // The candidate ordinal this transaction consumed is also the exact
         // committed generation's ordinal: staging issues it once from a

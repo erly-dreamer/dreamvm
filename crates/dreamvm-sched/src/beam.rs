@@ -4126,6 +4126,7 @@ impl Scheduler {
             return Err(error.into());
         }
 
+        let link_publication = server.suspend_call_link_admission();
         let prepared_callable = server
             .prepare_staged_modules_for_publication(&permission, &mut tokens)
             .map_err(|source| PortableModuleBatchActivationError::CallablePublication { source })?;
@@ -4159,6 +4160,7 @@ impl Scheduler {
             );
         }
         let (snapshot, trace_retirement) = prepared_registration.commit();
+        drop(link_publication);
         drop(server);
         trace_retirement
             .retire()

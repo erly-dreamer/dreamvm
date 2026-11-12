@@ -1,6 +1,7 @@
 //! Permanent VM-local call links. Publications observe generations weakly.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -18,6 +19,7 @@ use super::{CallableGenerationLease, CallableGenerationObserver};
 pub struct CodeServerLinkDirectory {
     modules: ArcSwap<HashMap<Atom, Arc<ModuleLinkCell>>>,
     writer: Mutex<LinkWriter>,
+    publications: Arc<AtomicUsize>,
 }
 
 #[derive(Default)]
@@ -25,7 +27,35 @@ struct LinkWriter {
     exports: HashMap<(Atom, Atom, u32), Arc<ExportLinkCell>>,
 }
 
+/// Defers lock-free entry until a serialized code publication is complete.
+///
+/// This guard grants no code or mutation authority. Nested code-server and
+/// scheduler scopes keep admission closed through their complete joined commit.
+#[doc(hidden)]
+#[must_use = "retain the guard until joined code publication is complete"]
+pub struct CallLinkPublicationGuard {
+    publications: Arc<AtomicUsize>,
+}
+
+impl Drop for CallLinkPublicationGuard {
+    fn drop(&mut self) {
+        let previous = self.publications.fetch_sub(1, Ordering::Release);
+        debug_assert!(previous > 0, "a publication guard releases its own scope");
+    }
+}
+
 impl CodeServerLinkDirectory {
+    pub(super) fn suspend_admission(&self) -> CallLinkPublicationGuard {
+        self.publications
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |depth| {
+                depth.checked_add(1)
+            })
+            .expect("serialized code publication nesting cannot exhaust usize");
+        CallLinkPublicationGuard {
+            publications: Arc::clone(&self.publications),
+        }
+    }
+
     pub(crate) fn intern_module(&self, module: &Atom) -> Arc<ModuleLinkCell> {
         let _writer = self
             .writer
@@ -39,7 +69,10 @@ impl CodeServerLinkDirectory {
         if let Some(cell) = current.get(module) {
             return Arc::clone(cell);
         }
-        let cell = Arc::new(ModuleLinkCell::default());
+        let cell = Arc::new(ModuleLinkCell {
+            current: ArcSwapOption::empty(),
+            publications: Arc::clone(&self.publications),
+        });
         let mut next = HashMap::clone(&current);
         next.insert(module.clone(), Arc::clone(&cell));
         self.modules.store(Arc::new(next));
@@ -81,9 +114,10 @@ impl CodeServerLinkDirectory {
 
 /// Latest callable publication for one module, independent of other modules.
 #[doc(hidden)]
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ModuleLinkCell {
     current: ArcSwapOption<CallableGenerationObserver>,
+    publications: Arc<AtomicUsize>,
 }
 
 impl ModuleLinkCell {
@@ -98,6 +132,9 @@ impl ModuleLinkCell {
     /// A previously loaded weak snapshot alone cannot admit demoted old code.
     #[must_use]
     pub fn admit(&self) -> Option<CallableGenerationLease> {
+        if self.publications.load(Ordering::Acquire) != 0 {
+            return None;
+        }
         let observed = self.current.load();
         let lease = observed.as_ref()?.upgrade()?;
         self.matches(&lease).then_some(lease)
@@ -110,6 +147,10 @@ impl ModuleLinkCell {
             .load()
             .as_ref()
             .is_some_and(|current| current.matches(lease))
+            // Read after the synchronized current observation: seeing a new
+            // member must also see its earlier suspension or the completed
+            // joined publication. A precheck alone permits partial batches.
+            && self.publications.load(Ordering::Acquire) == 0
     }
 }
 

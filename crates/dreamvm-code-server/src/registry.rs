@@ -113,7 +113,9 @@ mod filename;
 pub use filename::LoadedFilename;
 
 mod links;
-pub use links::{CodeServerLinkDirectory, ExportLinkCell, ModuleLinkCell};
+pub use links::{
+    CallLinkPublicationGuard, CodeServerLinkDirectory, ExportLinkCell, ModuleLinkCell,
+};
 
 mod entry;
 pub use entry::{
@@ -1060,6 +1062,7 @@ impl CodeServer {
         name: &Atom,
     ) -> Result<RollbackResult, crate::CodePermissionRejection> {
         self.require_mutation_permission(permission)?;
+        let _publication = self.links.suspend_admission();
         if self.module_activation_is_reserved(name) {
             return Ok(RollbackResult::ActivationReserved);
         }
@@ -1516,3 +1519,15 @@ pub use native_binding::{
     NativeGenerationAdmissionLease, NativeGenerationBindingClaim, NativeGenerationBindingRefusal,
     NativeGenerationBindingRejection,
 };
+
+impl CodeServer {
+    /// Defer lock-free call admission through a joined scheduler publication.
+    ///
+    /// Retain this scope while holding the registry writer, until dispatch and
+    /// trace registration join callable current. Readers fall back to the
+    /// canonical registry lock; existing execution leases remain valid.
+    #[doc(hidden)]
+    pub fn suspend_call_link_admission(&mut self) -> CallLinkPublicationGuard {
+        self.links.suspend_admission()
+    }
+}

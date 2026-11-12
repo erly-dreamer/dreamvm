@@ -2898,6 +2898,7 @@ impl Scheduler {
                 });
             }
         };
+        let link_publication = server.suspend_call_link_admission();
         let (_, generation_receipt) =
             match server.commit_staged_modules_for_publication(permission, &mut tokens) {
                 Ok(committed) => committed,
@@ -2929,6 +2930,7 @@ impl Scheduler {
         // Seal and record the callable generation before displacing any
         // pattern source, so a failure above retains an empty retirement bag.
         let (_, trace_retirement) = prepared_registration.commit();
+        drop(link_publication);
         drop(server);
         trace_retirement
             .retire()
@@ -3763,6 +3765,7 @@ impl Scheduler {
                 return Err(system_limit_code_service_failure());
             }
         };
+        let link_publication = server.suspend_call_link_admission();
         let committed = match token {
             Some(token) => {
                 let mut tokens = vec![token];
@@ -3799,6 +3802,7 @@ impl Scheduler {
                 panic!("committed on-load generation must seal under its lock: {error}")
             });
         let (_, trace_retirement) = prepared_registration.commit();
+        drop(link_publication);
         drop(server);
         trace_retirement
             .retire()

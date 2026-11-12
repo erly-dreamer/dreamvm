@@ -551,7 +551,10 @@ One immutable ModuleRegistry snapshot joins exact activated dispatch owners,
 exports, functions and ETF entry visibility. CodeServer remains the callable
 current/old lifecycle owner. Batch seed and preload admission prepares both
 under the CodeServer writer before either changes, then commits and publishes
-without a fallible gap. A failed batch aborts all staged members. Independent
+without a fallible gap. The registry writer suspends permanent call-link
+admission through the dispatch and trace commit, including native sealing;
+concurrent new entries defer to that writer instead of observing a partial
+cohort. A failed batch aborts all staged members. Independent
 VMs activate their own identities even from identical portable seeds.
 A selected pending MFA spawn seeds its private child with the admitted current
 callable lease only when it matches the resolved activated module. A changed or

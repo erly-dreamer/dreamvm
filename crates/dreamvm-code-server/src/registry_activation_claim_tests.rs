@@ -2154,3 +2154,94 @@ fn call_import_routes_keep_distinct_explicit_provider_hints() {
         "lookup rejects an explicit hint paired with another route slot"
     );
 }
+
+#[test]
+fn call_links_decline_partial_atomic_publication() {
+    for joined in [false, true] {
+        check_partial_atomic_publication(joined);
+    }
+}
+
+fn check_partial_atomic_publication(joined: bool) {
+    let mut harness = ActivationHarness::new();
+    let names = [atom("batch_link_a"), atom("batch_link_b")];
+    let links = Arc::clone(&harness.server.links);
+    let exports = names
+        .each_ref()
+        .map(|name| links.intern_export(name, &atom("run"), 0));
+    for name in &names {
+        activate_and_commit(&mut harness, name.as_str(), "run");
+    }
+    let old = exports.each_ref().map(|link| link.admit().unwrap().0);
+    let mut tokens = Vec::new();
+    for name in &names {
+        let (module, info) = portable_module(name.as_str(), "run");
+        let mut claim = harness
+            .server
+            .reserve_module_activation(module, info, None)
+            .unwrap();
+        claim.prepare_activation(&harness.lease).unwrap();
+        tokens.push(
+            harness
+                .server
+                .stage_activated(claim.into_prepared().unwrap())
+                .unwrap(),
+        );
+    }
+    let crate::CodePermissionAdmission::Acquired(permission) = harness
+        .server
+        .try_code_permission(crate::CodePermissionPurpose::Mutation)
+    else {
+        panic!("isolated batch acquires publication permission")
+    };
+    let joined_publication = joined.then(|| harness.server.suspend_call_link_admission());
+    let mut observed_partial = false;
+    let (_, receipt) = harness
+        .server
+        .prepare_staged_modules_for_publication(&permission, &mut tokens)
+        .unwrap()
+        .commit_observing(|index| {
+            if index != 0 {
+                return;
+            }
+            observed_partial = true;
+            for (offset, link) in exports.iter().enumerate() {
+                // This executes between actual member commits while the writer
+                // retains the registry. A direct link must defer to that lock.
+                assert!(link.admit().is_none(), "partial batch export {offset}");
+                assert!(
+                    link.cached_admit().is_none(),
+                    "partial cached export {offset}"
+                );
+                assert!(link.entry_for_current(&old[offset]).is_none());
+                assert!(!old[offset].module().module_link().matches(&old[offset]));
+                assert!(
+                    links
+                        .with_module_cell(&names[offset], |cell| cell.admit())
+                        .flatten()
+                        .is_none()
+                );
+            }
+        });
+    assert!(
+        observed_partial,
+        "observe the actual member-commit boundary"
+    );
+    harness
+        .server
+        .finish_generation_publication(receipt)
+        .unwrap();
+    if joined {
+        assert!(
+            exports.iter().all(|link| link.admit().is_none()),
+            "the scheduler join remains closed after the nested code-server scope"
+        );
+    }
+    drop(joined_publication);
+    for (offset, link) in exports.iter().enumerate() {
+        let (current, _) = link.admit().expect("the complete cohort admits");
+        assert!(!old[offset].observe().matches(&current));
+        assert!(current.module().module_link().matches(&current));
+    }
+    permission.release().unwrap();
+}

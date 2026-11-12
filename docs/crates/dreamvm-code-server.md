@@ -241,7 +241,12 @@ compile. Interpreter call imports instead use permanent VM-local export
 and module links. Each module cell publishes a preallocated weak observer on the same
 current-record writes and clears on removal. A per-MFA export link lazily
 resolves only its current generation; admission rechecks current publication
-after acquiring the lease. Unrelated module loads do not invalidate that link.
+after acquiring the lease. A nested publication scope suspends link admission
+while a batch moves current and while the scheduler joins dispatch and trace
+registration. Suspended readers use the canonical registry lock. The final
+suspension check follows the synchronized current observation, so no reader
+can enter an early batch member while a later member remains old. Unrelated
+module loads do not invalidate that link.
 Activated imports qualify the exact portable MFA and explicit provider hint.
 Their interpreter-owned facts assume the VM's frozen provider tables and never
 cache wrapper-loaded state. Neither idle links nor their cached targets retain
