@@ -287,6 +287,17 @@ the same transaction. Reply-demonitor teardown retains its ordered signal
 fold; an outstanding arrival, wake or unsupported receiver keeps the staged
 path. Accepted direct publication consumes a one-shot reply alias even if
 postpublication containment reports an incident.
+Untraced sibling PID sends and alias replies may detach one immutable payload
+inside the Dispatcher with a bounded work allowance. A completed exact fee
+without retained literal owners publishes through the original prepared route,
+including a matching pending monitor prefix and the accepted receiver mode.
+A pending detach, retained literal observation or publication refusal leaves the
+source and original selected-send request unchanged for owning settlement.
+The scheduler retains cancellation and unpublished output owners until the
+running and heap loans restore, then retires them before a same-slot native
+continuation. An occupied retirement seat blocks further fitting effects and
+quiet native continuation. Accepted publication cannot return for replay even
+when its wake callback panics; the durable arrival remains receiver-owned.
 An unrelated pending monitor does not disable copying to another target.
 An untraced self-alias send can copy through the running owner's fitting
 message writer while the exact ingress frontier is quiet. It publishes an

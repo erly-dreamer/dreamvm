@@ -316,6 +316,11 @@ projection removes inline roots from lower detach. Inline roles contribute zero;
 compound roles select TERM's completed occurrence subtotals. The observation
 moves out beside the finished owned cohort, so trace preparation and publication
 retry can retain it without retaining a heap loan or an Area admission.
+A completed observation can consume itself into exact paid word counts only
+when it retains neither literal Area owners nor claim storage. Stale or
+incomplete pricing and retained literal custody return the unchanged observation
+for the ordinary final-admission transaction. This narrow extraction needs no
+heap mutation or source rewalk.
 
 Immutable selected-send payload and label preparation uses the same detach
 engine with no resident coordinates. Its paid prefix preserves inline roles,

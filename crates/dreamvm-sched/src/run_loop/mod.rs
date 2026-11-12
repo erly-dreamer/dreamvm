@@ -6773,6 +6773,7 @@ impl Scheduler {
             let selected_system_task_retry = std::cell::RefCell::new(None);
             let selected_nif_init_retry = std::cell::RefCell::new(None);
             let selected_nif_init_retirement = std::cell::RefCell::new(None);
+            let selected_fitting_send_retirement = std::cell::RefCell::new(None);
             let selected_ets_candidate_retirement = std::cell::RefCell::new(None);
             let selected_ets_clear_retirement = std::cell::RefCell::new(None);
             let selected_on_load_trace_retirement = std::cell::RefCell::new(None);
@@ -8816,6 +8817,7 @@ impl Scheduler {
                                             send_vm,
                                             cleanup_spare,
                                             &mut fitting_send_containment,
+                                            &selected_fitting_send_retirement,
                                             pending,
                                         );
                                         assert_eq!(interp.pid, erl_pid, "the interpreter and active resident have one pid");
@@ -13053,12 +13055,17 @@ impl Scheduler {
             // Post-lease scheduler work has the same System attribution on
             // immediate completion and deferred profile-delivery retries.
             drop(process_scope);
+            // Original running and heap loans are restored before any source
+            // finalizer or subsequent native continuation can run.
+            if let Some((pid, retirement)) = selected_fitting_send_retirement.borrow_mut().take()
+                && let Err(incident) = retirement.retire()
+            {
+                same_slot_incident.get_or_insert(crate::PendingSelectedSlotIncident::new(pid, incident));
+            }
             if let Some(mut continuation) = next_same_slot.borrow_mut().take() {
                 if let Err(incident) = kernel.retire_marked_native_callers(&continuation.0) {
-                    assert!(same_slot_incident.is_none());
-                    same_slot_incident = Some(crate::PendingSelectedSlotIncident::new(
-                        continuation.0.clone(),
-                        incident,
+                    same_slot_incident.get_or_insert(crate::PendingSelectedSlotIncident::new(
+                        continuation.0.clone(), incident,
                     ));
                 }
                 if let Some(request) = native_step.borrow_mut().take() {
@@ -13092,10 +13099,8 @@ impl Scheduler {
                     if let Err(incident) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retirement)))
                     {
-                        assert!(same_slot_incident.is_none());
-                        same_slot_incident = Some(crate::PendingSelectedSlotIncident::new(
-                            continuation.0.clone(),
-                            incident,
+                        same_slot_incident.get_or_insert(crate::PendingSelectedSlotIncident::new(
+                            continuation.0.clone(), incident,
                         ));
                     }
                     same_slot_native_settlement = settle_restored_native_outcome(
@@ -13117,13 +13122,8 @@ impl Scheduler {
                 // drive_selected_beam consumed restore_origin. No Store lease,
                 // resident loan, heap projection or code guard remains here.
                 if let Err(incident) = retirement.retire() {
-                    assert!(
-                        same_slot_incident.is_none(),
-                        "one cleanup incident finishes the slot"
-                    );
-                    same_slot_incident = Some(crate::PendingSelectedSlotIncident::new(
-                        continuation.0.clone(),
-                        incident,
+                    same_slot_incident.get_or_insert(crate::PendingSelectedSlotIncident::new(
+                        continuation.0.clone(), incident,
                     ));
                 }
                 #[cfg(feature = "scoped-transaction-jit")]

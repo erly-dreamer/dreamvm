@@ -72,6 +72,105 @@ pub(crate) fn rust_host_selected_send_fatal_exit(
     dreamvm_rust_process::RustHostFatalExit::RustPanic(message)
 }
 
+/// Refused fitting-send owners, retained across the original running lease.
+/// Active detach seats exist only inside the nonyielding fitting callback and
+/// become cancellation custody before that callback returns.
+#[cfg(feature = "beam")]
+#[derive(Default)]
+pub(crate) struct FittingSendRetirement {
+    active: Option<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
+    cancellation: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
+    cohort: Option<dreamvm_term::OwnedTermCohort>,
+    observation: Option<dreamvm_gc::ProcessSelectedSendCopyObservation>,
+    roles: Vec<OwnedTerm>,
+    payload: Option<dreamvm_process::ResidentOwnedSendPayload>,
+    message: Option<dreamvm_process::ResidentStagedMessage>,
+    recipe: Option<dreamvm_process::ResidentSignalPublicationRecipe>,
+    delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+}
+
+#[cfg(feature = "beam")]
+impl FittingSendRetirement {
+    fn is_empty(&self) -> bool {
+        self.active.is_none()
+            && self.cancellation.is_none()
+            && self.cohort.is_none()
+            && self.observation.is_none()
+            && self.roles.is_empty()
+            && self.payload.is_none()
+            && self.message.is_none()
+            && self.recipe.is_none()
+            && self.delivery.is_none()
+    }
+
+    fn cancel_active(&mut self) {
+        if let Some(active) = self.active.take() {
+            assert!(self.cancellation.is_none());
+            self.cancellation = Some(active.into_cancellation());
+        }
+    }
+
+    fn retire_remaining(&mut self) -> std::thread::Result<()> {
+        let mut incident = None;
+        let mut record = |result: std::thread::Result<()>| {
+            if let Err(payload) = result {
+                if incident.is_none() {
+                    incident = Some(payload);
+                } else {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+            }
+        };
+        // Armed drop also covers unwinding before the callback's consuming tail.
+        if let Some(active) = self.active.take() {
+            record(active.into_cancellation().retire());
+        }
+        if let Some(cancellation) = self.cancellation.take() {
+            record(cancellation.retire());
+        }
+        record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(self.cohort.take()),
+        )));
+        record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(self.observation.take()),
+        )));
+        for role in std::mem::take(&mut self.roles) {
+            record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || drop(role),
+            )));
+        }
+        record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(self.payload.take()),
+        )));
+        record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(self.message.take()),
+        )));
+        record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(self.recipe.take()),
+        )));
+        record(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || drop(self.delivery.take()),
+        )));
+        incident.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn retire(mut self) -> std::thread::Result<()> {
+        self.retire_remaining()
+    }
+}
+
+#[cfg(feature = "beam")]
+impl Drop for FittingSendRetirement {
+    fn drop(&mut self) {
+        if let Err(incident) = self.retire_remaining() {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+type FittingSendRetirementSlot = std::cell::RefCell<Option<(DreamPid, FittingSendRetirement)>>;
+
 #[cfg(feature = "beam")]
 pub(crate) struct PreparedSelectedSendDestination {
     pub(crate) destination: crate::task::PendingResidentSendDestination,
@@ -472,6 +571,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     cleanup_spare: &mut Option<PreparedResidentTerminalCleanupOwner>,
     retained: &mut Option<DispatcherEffectContainment>,
+    retirement: &FittingSendRetirementSlot,
 ) -> dreamvm_process::FittingOwnerLocalEffectResult {
     use dreamvm_process::FittingOwnerLocalEffectResult as Outcome;
     if matches!(
@@ -578,9 +678,36 @@ pub(crate) fn try_dispatcher_owner_local_send(
         )
     };
     match outcome {
-        OwnerLocalSendCopyAttempt::Unavailable(_) | OwnerLocalSendCopyAttempt::Declined(_) => {
-            Outcome::Miss
+        OwnerLocalSendCopyAttempt::Unavailable(route) => {
+            let consumed = try_dispatcher_routed_send(
+                context,
+                containment,
+                source,
+                route,
+                sender,
+                alias,
+                priority,
+                message,
+                copy_debit,
+                retirement,
+            );
+            if !consumed {
+                return Outcome::Miss;
+            }
+            if containment.terminal.holder_drop_panic.is_some() {
+                DispatcherEffectContainment::require_terminal(retained);
+                return Outcome::PublishedStop;
+            }
+            #[cfg(feature = "test-observability")]
+            {
+                crate::effect_counters::record_fitting_send_publication();
+                if alias.is_some() {
+                    crate::effect_counters::record_fitting_alias_publication();
+                }
+            }
+            Outcome::Published
         }
+        OwnerLocalSendCopyAttempt::Declined(_) => Outcome::Miss,
         OwnerLocalSendCopyAttempt::Consumed if containment.terminal.holder_drop_panic.is_none() => {
             #[cfg(feature = "test-observability")]
             {
@@ -594,6 +721,189 @@ pub(crate) fn try_dispatcher_owner_local_send(
         OwnerLocalSendCopyAttempt::Consumed => {
             DispatcherEffectContainment::require_terminal(retained);
             Outcome::PublishedStop
+        }
+    }
+}
+
+// A failed attempt owns only immutable cancellation/output custody when it
+// leaves this callback. The source word and its original request stay unchanged.
+#[cfg(feature = "beam")]
+#[allow(clippy::too_many_arguments)]
+fn try_dispatcher_routed_send(
+    context: &mut ResidentCallbackContext<'_, '_>,
+    containment: &mut PreparedRunningProcessBifContainment,
+    source: &mut dreamvm_gc::ProcessTermScope<'_>,
+    route: dreamvm_process::PreparedResidentDeliveryRoute,
+    sender: &DreamPid,
+    alias: Option<&DreamRef>,
+    priority: bool,
+    message: dreamvm_term::ExecutionWord,
+    copy_debit: &mut Option<u32>,
+    retirement: &FittingSendRetirementSlot,
+) -> bool {
+    use dreamvm_term::DecodedExecutionWord;
+    assert!(retirement.borrow().is_none());
+    let mut seat = retirement.borrow_mut();
+    *seat = Some((sender.clone(), FittingSendRetirement::default()));
+    let (_, held) = seat
+        .as_mut()
+        .expect("the fitting attempt owns its retirement seat");
+    let mut accepted = None;
+    let mut words = None;
+    let mut pending_monitor = None;
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let lease = context.state.term_domain_lease();
+        if matches!(
+            dreamvm_term::execution_word_proof().classify_public(message),
+            Ok(DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::Nil
+                | DecodedExecutionWord::EmptyTuple)
+        ) {
+            if held.roles.try_reserve_exact(1).is_err() {
+                return false;
+            }
+            let detached = source.detach_owned_term(lease, message, &mut held.cancellation);
+            let Ok(payload) = detached.result else {
+                return false;
+            };
+            held.payload =
+                Some(dreamvm_process::ResidentOwnedSendPayload::from_owned_message(payload));
+            words = Some(0);
+        } else {
+            let mut roots = Vec::new();
+            let mut purposes = Vec::new();
+            if roots.try_reserve_exact(1).is_err() || purposes.try_reserve_exact(1).is_err() {
+                return false;
+            }
+            roots.push(message);
+            purposes.push(dreamvm_term::SelectedSendCopyRole::PayloadLitopt);
+            held.active = match source.start_selected_send_cohort_detach(lease, roots, purposes) {
+                Ok(active) => Some(active),
+                Err(_) => return false,
+            };
+            let active = held.active.as_mut().expect("one bounded detach is current");
+            let step = source.advance_owned_term_cohort_detach_with_budget(lease, active, 128);
+            if !matches!(
+                step.result,
+                Ok(dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready)
+            ) {
+                return false;
+            }
+            held.cohort = match source.finish_owned_term_cohort_detach(lease, active).result {
+                Ok(cohort) => Some(cohort),
+                Err(_) => return false,
+            };
+            held.observation = active.take_selected_send_copy_observation();
+            // Successful finish moves every owned output out of the session.
+            // Its exhausted iterators and placeholders are ordinary scratch.
+            drop(held.active.take());
+            let Some(observation) = held.observation.take() else {
+                return false;
+            };
+            let price = match observation.try_into_unretained_copy_words() {
+                Ok((price, None)) => price,
+                Ok(_) => unreachable!("one tokenless source has only its payload fee"),
+                Err(observation) => {
+                    held.observation = Some(observation);
+                    return false;
+                }
+            };
+            if price > 128 {
+                return false;
+            }
+            words = Some(price);
+            assert_eq!(held.cohort.as_ref().unwrap().len(), 1);
+            held.roles = held.cohort.take().unwrap().into_exact_terms();
+            held.payload = Some(
+                dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
+                    held.roles.pop().expect("one payload role is complete"),
+                ),
+            );
+        }
+        let from = dreamvm_resources::SelectedMessageFrom::Process(sender.clone());
+        let roles = std::mem::take(&mut held.roles);
+        if let Some(alias) = alias {
+            held.recipe = Some(held.payload.take().unwrap().into_alias_signal_with_storage(
+                alias.clone(),
+                from,
+                priority,
+                roles,
+            ));
+            held.delivery = match route.prepare_signal_recipe_recover(held.recipe.take().unwrap()) {
+                Ok(delivery) => Some(delivery),
+                Err((_route, recipe)) => {
+                    held.recipe = Some(recipe);
+                    return false;
+                }
+            };
+        } else {
+            held.message = Some(
+                held.payload
+                    .take()
+                    .unwrap()
+                    .into_local_message_with_storage(priority, from, roles),
+            );
+            held.delivery = match route.prepare_user_message_recover(held.message.take().unwrap()) {
+                Ok(delivery) => Some(delivery),
+                Err((_route, message)) => {
+                    held.message = Some(message);
+                    return false;
+                }
+            };
+        }
+        pending_monitor =
+            match context.prepare_message_pending_monitor(held.delivery.as_mut().unwrap()) {
+                Ok(reference) => reference,
+                Err(()) => return false,
+            };
+        match context.commit_selected_message_with_pending_monitor(
+            held.delivery.take().unwrap(),
+            None,
+            alias.is_some() || priority,
+            || Some(()),
+            &mut accepted,
+        ) {
+            Ok(Ok(_)) => {
+                assert!(
+                    accepted.is_some(),
+                    "accepted fitting delivery records its captured mode"
+                );
+                true
+            }
+            Ok(Err(delivery)) => {
+                held.delivery = Some(delivery);
+                false
+            }
+            Err(incident) => {
+                containment.terminal.holder_drop_panic = Some(incident);
+                true
+            }
+        }
+    }));
+    held.cancel_active();
+    let empty = held.is_empty();
+    if empty {
+        *seat = None;
+    }
+    drop(seat);
+    if let Some(mode) = accepted {
+        *copy_debit = Some(selected_message_copy_debit(
+            words.expect("publication follows exact source pricing"),
+            alias,
+            priority,
+            mode == dreamvm_process::InboxMessageDataMode::OffHeap,
+            true,
+        ));
+        if let Some(reference) = pending_monitor {
+            context.commit_pending_local_monitor_publication(&reference);
+        }
+    }
+    match outcome {
+        Ok(consumed) => consumed,
+        Err(incident) => {
+            containment.terminal.holder_drop_panic = Some(incident);
+            true
         }
     }
 }
@@ -666,6 +976,7 @@ pub(crate) fn try_dispatcher_owner_local_effect(
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     cleanup_spare: &mut Option<PreparedResidentTerminalCleanupOwner>,
     retained: &mut Option<DispatcherEffectContainment>,
+    retirement: &FittingSendRetirementSlot,
 ) -> dreamvm_process::FittingOwnerLocalEffectResult {
     match effect {
         dreamvm_process::FittingOwnerLocalEffect::Send {
@@ -686,6 +997,7 @@ pub(crate) fn try_dispatcher_owner_local_effect(
             vm,
             cleanup_spare,
             retained,
+            retirement,
         ),
         dreamvm_process::FittingOwnerLocalEffect::Relationship { effect, install } => {
             try_dispatcher_relationship(
@@ -713,6 +1025,7 @@ pub(crate) struct SelectedFittingEffects<'a> {
     vm: Option<&'a dreamvm_bif_erlang::VmRegistries>,
     cleanup_spare: &'a mut Option<PreparedResidentTerminalCleanupOwner>,
     retained: &'a mut Option<DispatcherEffectContainment>,
+    retirement: &'a FittingSendRetirementSlot,
     pending: Option<NativeSelectedPendingWork<'a>>,
 }
 
@@ -756,6 +1069,7 @@ impl<'a> SelectedFittingEffects<'a> {
         vm: Option<&'a dreamvm_bif_erlang::VmRegistries>,
         cleanup_spare: &'a mut Option<PreparedResidentTerminalCleanupOwner>,
         retained: &'a mut Option<DispatcherEffectContainment>,
+        retirement: &'a FittingSendRetirementSlot,
         pending: Option<NativeSelectedPendingWork<'a>>,
     ) -> Self {
         Self {
@@ -764,6 +1078,7 @@ impl<'a> SelectedFittingEffects<'a> {
             vm,
             cleanup_spare,
             retained,
+            retirement,
             pending,
         }
     }
@@ -782,6 +1097,9 @@ impl<'context, 'store>
         sender: &DreamPid,
         effect: dreamvm_process::FittingOwnerLocalEffect<'_>,
     ) -> dreamvm_process::FittingOwnerLocalEffectResult {
+        if self.retirement.borrow().is_some() {
+            return dreamvm_process::FittingOwnerLocalEffectResult::Miss;
+        }
         context.with_explicit_current(Some(current), |context| {
             try_dispatcher_owner_local_effect(
                 context,
@@ -793,12 +1111,14 @@ impl<'context, 'store>
                 self.vm,
                 self.cleanup_spare,
                 self.retained,
+                self.retirement,
             )
         })
     }
 
     fn native_quiet_has_pending(&self) -> bool {
-        self.hosts.selected_operation_pending()
+        self.retirement.borrow().is_some()
+            || self.hosts.selected_operation_pending()
             || self
                 .pending
                 .as_ref()
@@ -1697,3 +2017,7 @@ pub(crate) fn try_commit_owner_local_direct_message(
         Ok(None) | Err(_) => OwnerLocalDirectMessageAttempt::CopyDeclined,
     }
 }
+
+#[cfg(all(test, feature = "beam", feature = "test-observability"))]
+#[path = "send_tests.rs"]
+mod fitting_tests;

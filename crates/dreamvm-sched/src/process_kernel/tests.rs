@@ -3442,12 +3442,14 @@ fn selected_host_reply_fatal_closes_before_callback_and_releases_cutoff() {
     fn quiet_has_retained_work(kernel: &mut ProcessKernel) -> bool {
         let mut retained = None;
         let mut cleanup_spare = None;
+        let retirement = std::cell::RefCell::new(None);
         let effects = SelectedFittingEffects::new(
             &mut kernel.host_attachments,
             &mut kernel.fibers,
             None,
             &mut cleanup_spare,
             &mut retained,
+            &retirement,
             Some(NativeSelectedPendingWork {
                 relationship: Some(&kernel.pending_selected_host_relationship),
                 off_vm_call: &kernel.pending_selected_off_vm_call,
@@ -13945,6 +13947,7 @@ fn tagged_demonitor_declines_before_result_and_retires_resource_after_source_loa
                 None,
                 &mut cleanup_spare,
                 &mut receipt,
+                &std::cell::RefCell::new(None),
             );
             assert_eq!(
                 outcome,

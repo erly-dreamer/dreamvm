@@ -66,6 +66,15 @@ impl SelectedSendCopyObservation {
         self.needs_reprice
     }
 
+    /// Whether this observation still owns original literal Areas or claims.
+    /// Owner-free fee metadata may retire without dropping an Area's payloads.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn retains_literal_area_owners(&self) -> bool {
+        !self.areas.is_empty() || !self.claim_storage.is_empty()
+    }
+
     /// Fee words for an original role, capped only at the maximum send debit.
     #[must_use]
     pub fn role_words(&self, role: usize) -> Option<usize> {

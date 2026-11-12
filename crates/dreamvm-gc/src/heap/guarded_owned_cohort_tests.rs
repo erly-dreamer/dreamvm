@@ -621,6 +621,37 @@ fn selected_send_observation_keeps_original_roles_after_inline_projection() {
     );
     drop(copy.try_admit_literal_areas().unwrap());
     assert!(session.take_selected_send_copy_observation().is_none());
+    let mut single = heap.with_term_scope(|mut scope| {
+        scope
+            .start_selected_send_cohort_detach(&lease, vec![source], vec![PayloadLitopt])
+            .unwrap()
+    });
+    loop {
+        let step = heap.with_term_scope(|mut scope| {
+            scope.advance_owned_term_cohort_detach_with_budget(&lease, &mut single, 128)
+        });
+        if matches!(
+            step.result.unwrap(),
+            ProcessOwnedTermCohortDetachProgress::Ready
+        ) {
+            break;
+        }
+    }
+    let output = heap.with_term_scope(|mut scope| {
+        scope
+            .finish_owned_term_cohort_detach(&lease, &mut single)
+            .result
+            .unwrap()
+    });
+    assert_eq!(output.len(), 1);
+    assert_eq!(
+        single
+            .take_selected_send_copy_observation()
+            .unwrap()
+            .try_into_unretained_copy_words()
+            .unwrap(),
+        (7, None)
+    );
 }
 
 #[test]
@@ -696,7 +727,11 @@ fn selected_send_invalidated_label_refuses_the_complete_paid_observation() {
             .result
             .unwrap()
     });
-    let mut copy = session.take_selected_send_copy_observation().unwrap();
+    let copy = session.take_selected_send_copy_observation().unwrap();
+    assert_eq!(copy.paid_copy_words(), Some((0, Some(2))));
+    let mut copy = copy
+        .try_into_unretained_copy_words()
+        .expect_err("retained literal ownership requires the original final admission transaction");
     assert_eq!(copy.paid_copy_words(), Some((0, Some(2))));
     area.close_admission();
     assert!(matches!(

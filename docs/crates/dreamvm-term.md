@@ -641,6 +641,10 @@ claim storage before publication. A final nonyielding publisher borrows that
 storage to admit all sources, releases partial claims on refusal, and keeps
 successful claims until the carrier enters ordered release inventory. Closed
 admission invalidates the old observation and requires owning preparation.
+The observation reports retained ownership from both its source Area list and
+its reserved claim storage. Upper layers may discard completed fee metadata
+inside a source loan only when both are empty; retained owners keep their
+ordinary final-admission and postloan retirement boundary.
 
 Owned selected-send preparation uses the same detach continuation. It admits
 immutable Fragment and Store source edges one field or map allocation at a

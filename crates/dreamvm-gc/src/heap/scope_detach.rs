@@ -244,6 +244,35 @@ impl ProcessSelectedSendCopyObservation {
         Some((payload, label))
     }
 
+    /// Consume a completed fee without retaining any literal Area ownership.
+    ///
+    /// A fitting publisher can discard this plain metadata under its stable
+    /// source loan. Observations owning Areas still require final claims and
+    /// post-loan retirement through the ordinary selected-send transaction.
+    ///
+    /// # Errors
+    /// Returns the complete unchanged observation when incomplete, stale or
+    /// retaining any original Area or admission owner.
+    #[doc(hidden)]
+    #[inline]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original observation without allocating"
+    )]
+    pub fn try_into_unretained_copy_words(self) -> Result<(usize, Option<usize>), Self> {
+        if self
+            .observation
+            .as_ref()
+            .is_some_and(|copy| copy.retains_literal_area_owners())
+        {
+            return Err(self);
+        }
+        let Some(words) = self.paid_copy_words() else {
+            return Err(self);
+        };
+        Ok(words)
+    }
+
     /// Acquire final, allocation-free claims, or request owning preparation.
     /// The guard must end before yielding or returning a publication refusal.
     ///
