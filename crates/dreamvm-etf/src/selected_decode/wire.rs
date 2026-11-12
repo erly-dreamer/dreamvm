@@ -374,8 +374,8 @@ impl WireIdentityFields<Atom> {
     pub(super) fn classify(
         self,
         domain: &dreamvm_term::VmIdentityDomain,
-    ) -> Result<dreamvm_term::YoungBuildEvent<'static>, SelectedEtfDecodeFailure> {
-        use dreamvm_term::YoungBuildEvent;
+    ) -> Result<dreamvm_term::YoungBuildIdentity, SelectedEtfDecodeFailure> {
+        use dreamvm_term::YoungBuildIdentity;
         use erly_symbols::{Pid, Port, Ref};
         let classified = |error| match error {
             dreamvm_term::IdentityClassificationError::NodeEntryCapacity => {
@@ -389,13 +389,13 @@ impl WireIdentityFields<Atom> {
                 id,
                 serial,
                 creation,
-            } => YoungBuildEvent::Pid(match self.node {
+            } => YoungBuildIdentity::Pid(match self.node {
                 Some(node) => domain
                     .classify_pid(Pid::new(node, id, serial, creation), None)
                     .map_err(classified)?,
                 None => domain.mint_pid(id, serial).map_err(local)?,
             }),
-            WireIdentityKind::Port { id, creation } => YoungBuildEvent::Port(match self.node {
+            WireIdentityKind::Port { id, creation } => YoungBuildIdentity::Port(match self.node {
                 Some(node) => domain
                     .classify_port(Port::new(node, id, creation), None)
                     .map_err(classified)?,
@@ -415,7 +415,7 @@ impl WireIdentityFields<Atom> {
                 };
                 let value = Ref::new(node, creation, &ids[..count])
                     .map_err(|_| malformed(erly_etf::DecodeError::RefTooManyIds))?;
-                YoungBuildEvent::Reference(domain.classify_ref(value, None).map_err(classified)?)
+                YoungBuildIdentity::Reference(domain.classify_ref(value, None).map_err(classified)?)
             }
         })
     }

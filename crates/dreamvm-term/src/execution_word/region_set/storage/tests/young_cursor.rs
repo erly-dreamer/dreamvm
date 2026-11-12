@@ -929,8 +929,8 @@ fn young_cursor_measured_cold_admission_grows_empty_and_full_directories() {
     // seat generation advances when the discarded value is actually reclaimed.
 }
 
-struct CursorBuildEvents(std::vec::IntoIter<YoungBuildEvent<'static>>);
-impl YoungBuildSource for CursorBuildEvents {
+struct CursorBuildEvents<'a>(std::vec::IntoIter<YoungBuildEvent<'a>>);
+impl YoungBuildSource for CursorBuildEvents<'_> {
     fn next(&mut self, _: u32) -> Result<YoungBuildEvent<'_>, YoungAllocError> {
         self.0
             .next()
@@ -942,17 +942,17 @@ impl YoungBuildSource for CursorBuildEvents {
 fn young_cursor_decoded_identities_reject_foreign_internal_carriers_atomically() {
     let domain = Domain::new();
     let foreign = Domain::new();
-    for (event, expected) in [
+    for (identity, expected) in [
         (
-            YoungBuildEvent::Pid(foreign.vm.mint_pid(1, 2).unwrap()),
+            YoungBuildIdentity::Pid(foreign.vm.mint_pid(1, 2).unwrap()),
             RegionSetTermBuildRejection::PidIdentity,
         ),
         (
-            YoungBuildEvent::Port(foreign.vm.mint_port(3).unwrap()),
+            YoungBuildIdentity::Port(foreign.vm.mint_port(3).unwrap()),
             RegionSetTermBuildRejection::PortIdentity,
         ),
         (
-            YoungBuildEvent::Reference(foreign.vm.mint_ref([1, 2, 3]).unwrap()),
+            YoungBuildIdentity::Reference(foreign.vm.mint_ref([1, 2, 3]).unwrap()),
             RegionSetTermBuildRejection::RefIdentity,
         ),
     ] {
@@ -965,7 +965,7 @@ fn young_cursor_decoded_identities_reject_foreign_internal_carriers_atomically()
             vec![
                 YoungBuildEvent::Tuple(2),
                 YoungBuildEvent::Float(3.0),
-                event,
+                YoungBuildEvent::Identity(&identity),
             ]
             .into_iter(),
         );

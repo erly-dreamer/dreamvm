@@ -2,7 +2,8 @@
 
 use super::*;
 use dreamvm_term::{
-    AtomIndex, ExecutionWord, YoungAllocError, YoungBuildEvent, YoungBuildSource, YoungCursor,
+    AtomIndex, ExecutionWord, YoungAllocError, YoungBuildEvent, YoungBuildIdentity,
+    YoungBuildSource, YoungCursor,
 };
 use smallvec::SmallVec;
 
@@ -35,10 +36,11 @@ pub enum B2tBuildFailure {
     Young(YoungAllocError),
 }
 
+#[derive(Clone, Copy)]
 enum ParsedEvent<'a> {
     Build(YoungBuildEvent<'a>),
     Atom(super::wire::WireAtomName<'a>),
-    Identity(super::wire::WireIdentityFields<super::wire::WireAtomName<'a>>),
+    Identity,
 }
 
 struct Source<'a> {
@@ -47,6 +49,7 @@ struct Source<'a> {
     limits: DecodeLimits,
     unsupported: bool,
     work: usize,
+    pending_identity: Option<super::wire::WireIdentityFields<super::wire::WireAtomName<'a>>>,
 }
 
 fn malformed(error: erly_etf::DecodeError) -> SelectedEtfDecodeFailure {
@@ -64,6 +67,7 @@ impl<'a> Source<'a> {
             limits,
             unsupported: false,
             work: 0,
+            pending_identity: None,
         })
     }
 
@@ -209,7 +213,8 @@ impl<'a> Source<'a> {
                     .work
                     .checked_add(1)
                     .ok_or(SelectedEtfDecodeFailure::SystemLimit)?;
-                return Ok(ParsedEvent::Identity(fields));
+                self.pending_identity = Some(fields);
+                return Ok(ParsedEvent::Identity);
             }
             direct_tag::RECORD
             | direct_tag::NEW_FUN
@@ -235,21 +240,29 @@ struct CursorSource<'a, 'input> {
     atom: &'a mut dyn FnMut(&str) -> Result<AtomIndex, SelectedEtfDecodeFailure>,
     identity_domain: &'a VmIdentityDomain,
     failure: Option<SelectedEtfDecodeFailure>,
+    // Each payload stays valid until the reader is asked for its next event.
+    pending_identity: Option<YoungBuildIdentity>,
+    pending_atom: Option<AtomIndex>,
 }
 
 impl YoungBuildSource for CursorSource<'_, '_> {
     fn next(&mut self, depth: u32) -> Result<YoungBuildEvent<'_>, YoungAllocError> {
         let event = match self.source.event(depth) {
             Ok(ParsedEvent::Build(event)) => Ok(event),
-            Ok(ParsedEvent::Identity(fields)) => fields
+            Ok(ParsedEvent::Identity) => self
+                .source
+                .pending_identity
+                .take()
+                .expect("identity event retains its parsed fields")
                 .map_node(|name| {
                     name.with_utf8(|name| (self.atom)(name).map(|atom| atom.atom().clone()))?
                 })
-                .and_then(|fields| fields.classify(self.identity_domain)),
+                .and_then(|fields| fields.classify(self.identity_domain))
+                .map(|identity| YoungBuildEvent::Identity(self.pending_identity.insert(identity))),
             Ok(ParsedEvent::Atom(name)) => name
                 .with_utf8(|name| (self.atom)(name))
                 .and_then(|result| result)
-                .map(YoungBuildEvent::Atom),
+                .map(|atom| YoungBuildEvent::Atom(self.pending_atom.insert(atom))),
             Err(error) => Err(error),
         };
         match event {
@@ -317,7 +330,11 @@ pub fn b2t_measure_uncompressed(
             return Ok(None);
         }
         let layout = match event {
-            ParsedEvent::Identity(fields) => {
+            ParsedEvent::Identity => {
+                let fields = source
+                    .pending_identity
+                    .take()
+                    .expect("identity event retains its parsed fields");
                 if let Some(node) = fields.node {
                     node.with_utf8(&mut *atom)??;
                 }
@@ -383,6 +400,8 @@ pub fn b2t_build_in_young_cursor(
         atom,
         identity_domain,
         failure: None,
+        pending_identity: None,
+        pending_atom: None,
     };
     let root = match cursor.build_from_source(&mut source) {
         Ok(root) => root,
@@ -786,10 +805,10 @@ mod scalar_tests {
         let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
         let remote = erly_symbols::Atom::known("cursor_remote@host");
         let values = [
-            YoungBuildEvent::Pid(identity_domain.mint_pid(19, 2).unwrap()),
-            YoungBuildEvent::Port(identity_domain.mint_port(31).unwrap()),
-            YoungBuildEvent::Reference(identity_domain.mint_ref([1, 2, 3]).unwrap()),
-            YoungBuildEvent::Pid(
+            YoungBuildIdentity::Pid(identity_domain.mint_pid(19, 2).unwrap()),
+            YoungBuildIdentity::Port(identity_domain.mint_port(31).unwrap()),
+            YoungBuildIdentity::Reference(identity_domain.mint_ref([1, 2, 3]).unwrap()),
+            YoungBuildIdentity::Pid(
                 identity_domain
                     .classify_pid(
                         erly_symbols::Pid::new(remote.clone(), u32::MAX, 17, 7),
@@ -797,12 +816,12 @@ mod scalar_tests {
                     )
                     .unwrap(),
             ),
-            YoungBuildEvent::Port(
+            YoungBuildIdentity::Port(
                 identity_domain
                     .classify_port(erly_symbols::Port::new(remote.clone(), u64::MAX, 7), None)
                     .unwrap(),
             ),
-            YoungBuildEvent::Reference(
+            YoungBuildIdentity::Reference(
                 identity_domain
                     .classify_ref(
                         erly_symbols::Ref::new(remote, 7, &[1, 2, 3, 4, 5]).unwrap(),
@@ -813,13 +832,15 @@ mod scalar_tests {
         ];
         for value in values {
             let wire = match &value {
-                YoungBuildEvent::Pid(value) => erly_etf::Term::Pid(value.to_erly()),
-                YoungBuildEvent::Port(value) => erly_etf::Term::Port(value.to_erly()),
-                YoungBuildEvent::Reference(value) => erly_etf::Term::Reference(value.to_erly()),
-                _ => unreachable!(),
+                YoungBuildIdentity::Pid(value) => erly_etf::Term::Pid(value.to_erly()),
+                YoungBuildIdentity::Port(value) => erly_etf::Term::Port(value.to_erly()),
+                YoungBuildIdentity::Reference(value) => erly_etf::Term::Reference(value.to_erly()),
             };
             let bytes = erly_etf::encode_with_prefix(&wire);
-            let actual_words = value.layout().unwrap().physical_words;
+            let actual_words = YoungBuildEvent::Identity(&value)
+                .layout()
+                .unwrap()
+                .physical_words;
             let limits = DecodeLimits::default();
             let measure =
                 b2t_measure_uncompressed(&bytes, false, limits, usize::MAX, &mut |_| Ok(()))
@@ -842,7 +863,7 @@ mod scalar_tests {
                         )
                         .unwrap();
                         cursor.with_term_ref(root, |term| match &value {
-                            YoungBuildEvent::Pid(expected) => {
+                            YoungBuildIdentity::Pid(expected) => {
                                 let actual = term.with_pid(Clone::clone).unwrap().unwrap();
                                 assert_eq!(&actual, expected);
                                 assert_eq!(
@@ -850,7 +871,7 @@ mod scalar_tests {
                                     expected.local_parts(&identity_domain)
                                 );
                             }
-                            YoungBuildEvent::Port(expected) => {
+                            YoungBuildIdentity::Port(expected) => {
                                 let actual = term.as_port().unwrap().unwrap();
                                 assert_eq!(&actual, expected);
                                 assert_eq!(
@@ -858,7 +879,7 @@ mod scalar_tests {
                                     expected.local_parts(&identity_domain)
                                 );
                             }
-                            YoungBuildEvent::Reference(expected) => {
+                            YoungBuildIdentity::Reference(expected) => {
                                 let actual = term.with_ordinary_ref(Clone::clone).unwrap().unwrap();
                                 assert_eq!(&actual, expected);
                                 assert_eq!(
@@ -866,7 +887,6 @@ mod scalar_tests {
                                     expected.local_parts(&identity_domain)
                                 );
                             }
-                            _ => unreachable!(),
                         })?;
                         assert_eq!(cursor.allocation_report().physical_words, actual_words);
                         Ok(root)

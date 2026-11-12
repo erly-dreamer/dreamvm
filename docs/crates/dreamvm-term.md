@@ -89,7 +89,11 @@ bytes, preserving boundary nibbles, private heads and Fragment placement.
 Fresh moving drafts initialize only their live start prefix in ordinary work;
 armed fault selectors retain the original full-capacity checkpoints.
 Sequential decoded events use the same
-iterative field writer. Its reader supplies only the next event; unpublished
+iterative field writer. Event transport borrows canonical atom and identity
+payloads from its reader, keeping owned identity state out of ordinary scalar
+and container events. The reader retains each borrowed payload through its
+construction; destination identity validation and retained ownership stay in
+the writer. Its reader supplies only the next event; unpublished
 reservation handles remain private. Event layout reports known direct extent, cold
 seats and physical pressure from the writer's representation, including
 normalized integer limbs and ordinary binary lease records. Integer events

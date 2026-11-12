@@ -138,7 +138,10 @@ existing fallible semantic workspace; no separate pair or route graph is
 staged. Shared checked identity field parsing covers legacy and modern forms
 without constructing identities during measurement. It reserves a conservative
 cold-shell bound; the build uses the receiving VM's existing canonical
-classifier and charges actual stock. Measurement keeps its original `used`
+classifier and charges actual stock. Parsed identity fields and admitted
+canonical atom/identity payloads stay in source-owned slots while the compact
+event borrows them for construction. Ordinary events own no atom or identity
+payload. Measurement keeps its original `used`
 and depth/size options for construction, so the build cannot select a
 different envelope.
 

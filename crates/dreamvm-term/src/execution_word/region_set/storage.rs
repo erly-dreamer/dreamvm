@@ -123,8 +123,8 @@ pub use process_dictionary::{
 mod segment;
 mod young_cursor;
 pub use young_cursor::{
-    YoungAllocError, YoungBuildEvent, YoungBuildLayout, YoungBuildSource, YoungCursor,
-    YoungCursorCommit,
+    YoungAllocError, YoungBuildEvent, YoungBuildIdentity, YoungBuildLayout, YoungBuildSource,
+    YoungCursor, YoungCursorCommit,
 };
 mod semantic_pair;
 use segment::SegmentGeometry;

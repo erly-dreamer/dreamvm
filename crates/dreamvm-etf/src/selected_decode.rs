@@ -638,7 +638,7 @@ impl DirectRecipeDecoder {
     fn read_identity_for_tag(
         &mut self,
         tag: u8,
-    ) -> Result<dreamvm_term::YoungBuildEvent<'static>, SelectedEtfDecodeFailure> {
+    ) -> Result<dreamvm_term::YoungBuildIdentity, SelectedEtfDecodeFailure> {
         let fields = self
             .input
             .read_identity_fields(&self.bytes, tag, self.local_hash_pending)?;
@@ -667,7 +667,7 @@ impl DirectRecipeDecoder {
 
     fn read_pid_for_tag(&mut self, tag: u8) -> Result<dreamvm_term::Pid, SelectedEtfDecodeFailure> {
         match self.read_identity_for_tag(tag)? {
-            dreamvm_term::YoungBuildEvent::Pid(value) => Ok(value),
+            dreamvm_term::YoungBuildIdentity::Pid(value) => Ok(value),
             _ => unreachable!("pid wire tag selects canonical pid fields"),
         }
     }
@@ -677,14 +677,14 @@ impl DirectRecipeDecoder {
         tag: u8,
     ) -> Result<dreamvm_term::Port, SelectedEtfDecodeFailure> {
         match self.read_identity_for_tag(tag)? {
-            dreamvm_term::YoungBuildEvent::Port(value) => Ok(value),
+            dreamvm_term::YoungBuildIdentity::Port(value) => Ok(value),
             _ => unreachable!("port wire tag selects canonical port fields"),
         }
     }
 
     fn read_ref_for_tag(&mut self, tag: u8) -> Result<dreamvm_term::Ref, SelectedEtfDecodeFailure> {
         match self.read_identity_for_tag(tag)? {
-            dreamvm_term::YoungBuildEvent::Reference(value) => Ok(value),
+            dreamvm_term::YoungBuildIdentity::Reference(value) => Ok(value),
             _ => unreachable!("reference wire tag selects canonical reference fields"),
         }
     }
