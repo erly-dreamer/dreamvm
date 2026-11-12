@@ -793,10 +793,32 @@ mod hamt {
         owner.close();
     }
 
+    fn fitting_hash_shape() -> impl proptest::strategy::Strategy<Value = Shape> {
+        use super::super::inline_exact::properties::leaf;
+        use proptest::collection::vec;
+        use proptest::prelude::*;
+        // At most three conses, or one map and two key tuples, fit both
+        // inline banks. Leaf payloads stay below the separate work limit.
+        prop_oneof![
+            leaf(),
+            vec(leaf(), 0..4).prop_map(Shape::Tuple),
+            vec(leaf(), 0..4).prop_map(Shape::List),
+            vec((leaf(), leaf()), 0..3).prop_map(|pairs| Shape::Map(
+                pairs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (key, value))| {
+                        (Shape::Tuple(vec![Shape::Small(index as i64), key]), value)
+                    })
+                    .collect()
+            )),
+        ]
+    }
+
     #[test]
     fn inline_hash_matches_the_store_and_the_engine() {
         use proptest::prelude::*;
-        proptest!(ProptestConfig::with_cases(300), |(key in shape())| {
+        proptest!(ProptestConfig::with_cases(300), |(key in fitting_hash_shape())| {
             let domain = Domain::new();
             let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
             let words = install(&domain, &mut owner, std::slice::from_ref(&key));
@@ -826,6 +848,95 @@ mod hamt {
                 .unwrap();
             owner.close();
         });
+    }
+
+    #[test]
+    fn growing_hash_matches_the_store_and_the_engine() {
+        use proptest::prelude::*;
+        proptest!(ProptestConfig::with_cases(300), |(key in shape())| {
+            let domain = Domain::new();
+            let mut owner = RegionSetOwner::build(&domain.lease, FreshB5Input::empty()).unwrap();
+            let words = install(&domain, &mut owner, std::slice::from_ref(&key));
+            // Maps are hashed by the engine alone; the Store keys its entries
+            // by the hash of their persistent twin, which maps never reach
+            // through an inline lookup.
+            let stored = (!has_map(&key)).then(|| {
+                persistent_store(&domain)
+                    .map_update_hash_for_test(&persistent_root(&domain, &key))
+                    .unwrap()
+            });
+            owner
+                .with_owner_term_ref(words[0], |term| {
+                    let source = term.semantic_source().unwrap();
+                    let (hash, _) = crate::execution_word::otp_internal_hash::otp_internal_hash_with_workspace(
+                        &source,
+                        source.root_value().unwrap(),
+                        &mut Vec::new(),
+                        &mut std::collections::HashMap::new(),
+                        true,
+                        None,
+                    ).unwrap();
+                    let inline = Some(hash);
+                    assert_eq!(inline, Some(term.exact_hash().unwrap()), "engine: {key:?}");
+                    if let Some(stored) = stored {
+                        assert_eq!(inline, Some(stored), "store: {key:?}");
+                    }
+                })
+                .unwrap();
+            owner.close();
+        });
+    }
+
+    #[test]
+    fn inline_hash_refuses_a_graph_beyond_its_visit_capacity() {
+        use Shape::{List, Map, Small, Tuple};
+        let key = |ordinal, value| Tuple(vec![Small(ordinal), value]);
+        let pair_map = || {
+            Map(vec![
+                (key(0, Small(0)), Small(0)),
+                (key(1, Small(0)), Small(0)),
+            ])
+        };
+        let shape = Map(vec![
+            (key(0, List(vec![Small(0), Small(0), pair_map()])), Small(0)),
+            (
+                key(
+                    1,
+                    Map(vec![
+                        (key(0, List(vec![Small(0), Small(0)])), Small(0)),
+                        (key(1, Small(0)), Small(0)),
+                    ]),
+                ),
+                pair_map(),
+            ),
+        ]);
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let words = install(&domain, &mut owner, &[shape]);
+        owner
+            .with_owner_term_ref(words[0], |term| {
+                let source = term.semantic_source().unwrap();
+                let mut work = InlineWork::new(INLINE_EXACT_WORK);
+                assert_eq!(
+                    semantic_hash_bounded(&source, source.root_value().unwrap(), &mut work)
+                        .unwrap(),
+                    None
+                );
+                let (hash, report) =
+                    crate::execution_word::otp_internal_hash::otp_internal_hash_with_workspace(
+                        &source,
+                        source.root_value().unwrap(),
+                        &mut Vec::new(),
+                        &mut std::collections::HashMap::new(),
+                        true,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(report.unique_objects, 17);
+                assert_eq!(hash, term.exact_hash().unwrap());
+            })
+            .unwrap();
+        owner.close();
     }
 
     /// The ETF form of a map-free, bitstring-free shape, as a module literal.
@@ -878,7 +989,7 @@ mod hamt {
     #[test]
     fn inline_hash_of_a_literal_key_matches_the_store_and_the_engine() {
         use proptest::prelude::*;
-        proptest!(ProptestConfig::with_cases(300), |(key in shape().prop_filter("literal-expressible", |s| !has_bits_or_map(s)))| {
+        proptest!(ProptestConfig::with_cases(300), |(key in fitting_hash_shape().prop_filter("literal-expressible", |s| !has_bits_or_map(s)))| {
             let domain = Domain::new();
             let stored = persistent_store(&domain)
                 .map_update_hash_for_test(&persistent_root(&domain, &key))
@@ -901,6 +1012,45 @@ mod hamt {
                     let mut work = InlineWork::new(INLINE_EXACT_WORK);
                     semantic_hash_bounded(&literal, literal.root_value().unwrap(), &mut work)
                         .unwrap()
+                })
+                .unwrap();
+            assert_eq!(inline, Some(stored), "literal key {key:?}");
+        });
+    }
+
+    /// Literal (Forest) keys must hash exactly as the Store routes them.
+    #[test]
+    fn growing_hash_of_a_literal_key_matches_the_store_and_the_engine() {
+        use proptest::prelude::*;
+        proptest!(ProptestConfig::with_cases(300), |(key in shape().prop_filter("literal-expressible", |s| !has_bits_or_map(s)))| {
+            let domain = Domain::new();
+            let stored = persistent_store(&domain)
+                .map_update_hash_for_test(&persistent_root(&domain, &key))
+                .unwrap();
+            let literal = to_etf(&key);
+            let inputs = [ModuleLiteralInput::etf(&literal)];
+            let cohort = domain
+                .lease
+                .activate_module_literal_image(&inputs, module_literal_activation_identity(), |atom| {
+                    Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+                })
+                .unwrap();
+            let selection = cohort
+                .roles()
+                .first()
+                .and_then(|role| cohort.select_role(role))
+                .unwrap();
+            let inline = selection
+                .with_term_ref(|literal| {
+                    let (hash, _) = crate::execution_word::otp_internal_hash::otp_internal_hash_with_workspace(
+                        &literal,
+                        literal.root_value().unwrap(),
+                        &mut Vec::new(),
+                        &mut std::collections::HashMap::new(),
+                        true,
+                        None,
+                    ).unwrap();
+                    Some(hash)
                 })
                 .unwrap();
             assert_eq!(inline, Some(stored), "literal key {key:?}");
