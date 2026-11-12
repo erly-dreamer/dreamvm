@@ -4,10 +4,12 @@
 %%
 %% `call/2` is gen:call/3 written out: a monitor that doubles as the reply
 %% alias, a request carrying `[alias|Mref]`, the reply sent to the alias, then
-%% a demonitor (without `flush`, which this harness cannot yet run: see the
-%% laws file). `server/0` answers the same way gen:reply/2 does.
+%% a demonitor. The sibling controls cover both ordinary and [flush] forms;
+%% the OTP control also runs the real gen_server and gen call implementations.
+%% `server/0` answers the same way gen:reply/2 does.
 -module(inline_effect_probes).
--export([gen_calls/1, ring_hops/2, self_sends/1, self_sends_hoisted/1,
+-export([gen_calls/1, gen_calls_sibling/1, gen_calls_sibling_flush/1,
+         otp_gen_calls_sibling/1, ring_hops/2, self_sends/1, self_sends_hoisted/1,
          self_heap_identity/0, self_offheap_identity/0,
          self_heap_gc/0, self_offheap_gc/0, alias_replies/1,
          monitor_cycles/1, monitor_alias_cycles/1, demonitor_gc_boundary/1,
@@ -18,6 +20,47 @@
 gen_calls(N) ->
     Server = spawn(?MODULE, server, []),
     gen_calls(Server, N).
+
+%% The test caller runs on scheduler 2; explicit server placement proves the
+%% monitor, request, alias reply and demonitor cross the scheduler boundary.
+%% Collect before the loop to materialize the fitting heap from its spawn floor.
+gen_calls_sibling(N) ->
+    Server = spawn_opt(?MODULE, server, [], [{scheduler, 1}]),
+    erlang:garbage_collect(),
+    gen_calls(Server, N).
+
+gen_calls_sibling_flush(N) ->
+    Server = spawn_opt(?MODULE, server, [], [{scheduler, 1}]),
+    erlang:garbage_collect(),
+    gen_calls_flush(Server, N).
+
+gen_calls_flush(Server, 0) ->
+    Server ! stop,
+    ok;
+gen_calls_flush(Server, N) ->
+    Mref = erlang:monitor(process, Server, [{alias, demonitor}]),
+    Server ! {'$gen_call', {self(), [alias | Mref]}, ping},
+    receive
+        {[alias | Mref], ok} ->
+            true = erlang:demonitor(Mref, [flush]),
+            gen_calls_flush(Server, N - 1)
+    end.
+
+%% Exercise the actual pinned gen_server, gen and proc_lib bytecode as well
+%% as the expanded protocol controls above.
+otp_gen_calls_sibling(N) ->
+    {ok, Server} = gen_server:start(r2_sys_gen_server, [],
+                                  [{spawn_opt, [{scheduler, 1}]}]),
+    erlang:garbage_collect(),
+    otp_gen_calls(Server, N),
+    {N, none} = gen_server:call(Server, get),
+    ok = gen_server:stop(Server),
+    ok.
+
+otp_gen_calls(_Server, 0) -> ok;
+otp_gen_calls(Server, N) ->
+    ok = gen_server:call(Server, increment),
+    otp_gen_calls(Server, N - 1).
 
 gen_calls(Server, 0) ->
     Server ! stop,

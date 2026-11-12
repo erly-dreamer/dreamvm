@@ -274,8 +274,13 @@ stopped owner. A copy or admission miss retains the original monitor and
 message for their queued cohort; it cannot stage an unprefixed copied message.
 An active caller may retire its pending Action only after the existing guarded
 arrival-front probe proves it empty and no earlier signal, trace, or required
-prefix remains. A new local monitor with no older parked monitor publishes its
-origin without probing the target heap; the later target half remains ordered.
+prefix remains. A new same-VM monitor with no older parked monitor publishes
+its origin without probing the target heap, including a sibling-owned target; the later
+target half remains ordered. A sibling demonitor publishes its prepared signal
+through the same route and pending-monitor transaction before removing the
+caller origin. Custom tags keep owning settlement for postloan retirement.
+The canonical BIF masks [flush] for an active single-process monitor; effects
+that still request a flush retain their original OTP-helper continuation.
 Aliases retain the queued cohort for a matching monitor at the shared alias
 copy boundary, including owning settlement after Dispatcher declines.
 PID sends and alias replies on a local shared route can copy directly into a
@@ -288,7 +293,9 @@ fold; an outstanding arrival, wake or unsupported receiver keeps the staged
 path. Accepted direct publication consumes a one-shot reply alias even if
 postpublication containment reports an incident.
 Untraced sibling PID sends and alias replies may detach one immutable payload
-inside the Dispatcher with a bounded work allowance. A completed exact fee
+inside the Dispatcher with a bounded work allowance. Physical detach work
+includes discovery, validation and output passes; its allowance is independent
+of the completed paid copy-word limit. A completed exact fee
 without retained literal owners publishes through the original prepared route,
 including a matching pending monitor prefix and the accepted receiver mode.
 A pending detach, retained literal observation or publication refusal leaves the

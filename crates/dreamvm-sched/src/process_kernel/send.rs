@@ -742,6 +742,10 @@ fn try_dispatcher_routed_send(
     retirement: &FittingSendRetirementSlot,
 ) -> bool {
     use dreamvm_term::DecodedExecutionWord;
+    const COPY_WORD_LIMIT: usize = 128;
+    // Ordinary call requests and alias replies need multiple detach passes.
+    // Keep a finite work allowance separate from their semantic copy charge.
+    const DETACH_WORK_LIMIT: usize = 512;
     assert!(retirement.borrow().is_none());
     let mut seat = retirement.borrow_mut();
     *seat = Some((sender.clone(), FittingSendRetirement::default()));
@@ -783,7 +787,13 @@ fn try_dispatcher_routed_send(
                 Err(_) => return false,
             };
             let active = held.active.as_mut().expect("one bounded detach is current");
-            let step = source.advance_owned_term_cohort_detach_with_budget(lease, active, 128);
+            // Detach work includes discovery, validation and output passes;
+            // it is distinct from the exact semantic copy-word limit below.
+            let step = source.advance_owned_term_cohort_detach_with_budget(
+                lease,
+                active,
+                DETACH_WORK_LIMIT,
+            );
             if !matches!(
                 step.result,
                 Ok(dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready)
@@ -809,7 +819,7 @@ fn try_dispatcher_routed_send(
                     return false;
                 }
             };
-            if price > 128 {
+            if price > COPY_WORD_LIMIT {
                 return false;
             }
             words = Some(price);
@@ -1215,12 +1225,11 @@ fn try_dispatcher_relationship(
             || target
                 .local_parts(context.state.identity_domain())
                 .is_none()
-            || !dreamvm_process::ResidentOwner::home_is_local(context, target)
         {
             return Outcome::Miss;
         }
-        // A new local monitor with no older parked monitor publishes only the
-        // caller's origin. The target half stays ordered with the later send.
+        // A new same-VM monitor with no older parked monitor publishes only
+        // the caller's origin. The target half stays ordered with the later send.
         let origin_only = matches!(effect, Effect::Monitor { .. })
             && context
                 .residents
@@ -1231,7 +1240,15 @@ fn try_dispatcher_relationship(
                         .is_none_or(|rare| rare.pending_local_monitor.is_none())
                 })
                 .unwrap_or(true);
+        let local_home = dreamvm_process::ResidentOwner::home_is_local(context, target);
+        // Sibling withdrawal publishes a preadmitted signal; it never lends
+        // the peer body whose state the local quiet-copy gate protects.
+        let sibling_demonitor = !local_home && matches!(effect, Effect::Demonitor { .. });
+        if !local_home && !origin_only && !sibling_demonitor {
+            return Outcome::Miss;
+        }
         let quiet = origin_only
+            || sibling_demonitor
             || context.write_process(target, |peer| {
                 peer.is_some_and(|peer| {
                     !peer.has_pending_signals()
@@ -1281,7 +1298,6 @@ fn try_dispatcher_relationship(
             match context.prepare_selected_process_demonitor(reference.clone(), false) {
                 Ok(
                     prepared @ PreparedSelectedProcessBifRelationship::Demonitor {
-                        delivery: None,
                         distribution: None,
                         ..
                     },

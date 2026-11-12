@@ -404,7 +404,10 @@ result does not touch that cursor. Other native introspection and liveness
 purposes complete through original caller ingress. System-task request identifiers
 remain rooted opaque values until the scheduler builds their replies.
 `demonitor(..., [flush])` resolves the actual OTP flush helper before publishing
-the monitor effect, leaving selective removal to that helper.
+the monitor effect. The canonical BIF suppresses the flush effect for an
+active single-process monitor, matching OTP's direct return. Effects that
+still require selective removal retain that helper and its original candidate
+and result continuation.
 
 A trap wait is distinct from a mailbox wait; unrelated mail cannot resume an
 async BIF. A parked native mailbox await retains watched references, deadline,

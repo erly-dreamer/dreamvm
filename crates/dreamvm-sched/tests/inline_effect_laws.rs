@@ -77,14 +77,53 @@ fn run_checked_probe_with_fault(
     expected: erly_etf::Term,
     fault: RelationshipFault,
 ) -> Run {
+    run_checked_probe_on_homes(module_name, entry, args, expected, fault, 1, 0)
+}
+
+fn run_checked_probe_on_homes(
+    module_name: &str,
+    entry: &str,
+    args: &[i64],
+    expected: erly_etf::Term,
+    fault: RelationshipFault,
+    scheduler_count: usize,
+    entry_home: usize,
+) -> Run {
+    let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
     let mut table = BifTable::new();
     table.extend_process_bif_resolver();
     let primary = Scheduler::new(AtomTable::default(), table).expect("qualified test VM clock");
-    // One scheduler of a set, as the daemon runs: pid routes and the shared
-    // alias and name registries exist.
-    let mut schedulers = SchedulerSet::build(primary, 1).into_schedulers();
-    let scheduler = &mut schedulers[0];
+    // Use the production scheduler-set routes and shared alias/name registries.
+    let mut schedulers = SchedulerSet::build(primary, scheduler_count).into_schedulers();
+    let scheduler = &mut schedulers[entry_home];
     let table = scheduler.arc_environment().bifs.bif_table.clone();
+    if matches!(
+        entry,
+        "gen_calls_sibling" | "gen_calls_sibling_flush" | "otp_gen_calls_sibling"
+    ) {
+        let names: &[&str] = if entry == "otp_gen_calls_sibling" {
+            &[
+                "otp/erlang",
+                "otp/lists",
+                "otp/maps",
+                "otp/proc_lib",
+                "otp/gen",
+                "otp/gen_server",
+                "otp/sys",
+                "r2_sys_gen_server",
+            ]
+        } else {
+            &["otp/erlang"]
+        };
+        for name in names {
+            let repr =
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+            scheduler
+                .activate_portable_module(Arc::new(lower(&repr, table.as_ref()).unwrap()))
+                .unwrap();
+        }
+    }
     if module_name == "eep76_priority_msg_test"
         || matches!(entry, "self_heap_gc" | "self_offheap_gc")
     {
@@ -119,13 +158,21 @@ fn run_checked_probe_with_fault(
     let pid = scheduler.spawn_activated_module(
         module,
         EntryPoint { function, args },
-        SpawnOpts::default(),
+        SpawnOpts {
+            // The sibling fixture collects before its measured loop to
+            // materialize a fitting tail, as the send-burst control does.
+            min_heap_size: (scheduler_count > 1).then_some(4096),
+            ..SpawnOpts::default()
+        },
     );
     let mut finished = false;
     let mut trail = Vec::new();
     let mut drained = 0_u32;
-    for _ in 0..2_000_000 {
-        let step = scheduler.run_one();
+    let mut sibling_active = false;
+    for turn in 0..2_000_000 {
+        let home = turn % scheduler_count;
+        let step = schedulers[home].run_one();
+        sibling_active |= home != entry_home && !matches!(&step, RunResult::Drained);
         if trail.len() < 12 {
             trail.push(format!("{step:?}").chars().take(160).collect::<String>());
         }
@@ -172,6 +219,10 @@ fn run_checked_probe_with_fault(
     assert!(
         finished,
         "{entry} did not finish; first results: {trail:#?}"
+    );
+    assert!(
+        scheduler_count == 1 || sibling_active,
+        "the real child executes on a sibling"
     );
     Run {
         mallocs: dreamvm_alloc::thread_allocations() - before,
@@ -646,6 +697,122 @@ fn fitting_demonitor_preserves_the_post_bif_gc_boundary() {
                 }
             }
             panic!("the original demonitor call resumes and returns once");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn sibling_gen_call_keeps_relationships_in_the_dispatcher() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            // The caller is on home 1 and the fixture pins its server to home 0.
+            // Drive and assert activity on both actual owners.
+            let run = run_checked_probe_on_homes(
+                "inline_effect_probes",
+                "gen_calls_sibling",
+                &[20],
+                erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+                RelationshipFault::None,
+                2,
+                1,
+            );
+            assert_eq!(run.counts.fitting_monitor_commits, 20, "{:?}", run.counts);
+            assert_eq!(run.counts.fitting_demonitor_commits, 20, "{:?}", run.counts);
+            assert_eq!(
+                run.counts.fitting_alias_sends_published, 20,
+                "{:?}",
+                run.counts
+            );
+            assert_eq!(run.counts.fitting_sends_published, 41, "{:?}", run.counts);
+            assert_eq!(
+                run.counts.stops_of("SelectedSendRequested"),
+                0,
+                "{:?}",
+                run.counts
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn sibling_gen_call_flush_keeps_active_demonitor_in_the_dispatcher() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let run = run_checked_probe_on_homes(
+                "inline_effect_probes",
+                "gen_calls_sibling_flush",
+                &[20],
+                erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+                RelationshipFault::None,
+                2,
+                1,
+            );
+            assert_eq!(run.counts.fitting_monitor_commits, 20, "{:?}", run.counts);
+            assert_eq!(run.counts.fitting_demonitor_commits, 20, "{:?}", run.counts);
+            assert_eq!(
+                run.counts.fitting_alias_sends_published, 20,
+                "{:?}",
+                run.counts
+            );
+            assert_eq!(run.counts.fitting_sends_published, 41, "{:?}", run.counts);
+            assert_eq!(
+                run.counts.stops_of("SelectedSendRequested"),
+                0,
+                "{:?}",
+                run.counts
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn pinned_otp_gen_server_calls_use_fitting_sibling_relationships() {
+    std::thread::Builder::new()
+        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let probe = |rounds| {
+                run_checked_probe_on_homes(
+                    "inline_effect_probes",
+                    "otp_gen_calls_sibling",
+                    &[rounds],
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+                    RelationshipFault::None,
+                    2,
+                    1,
+                )
+            };
+            let short = probe(1);
+            let long = probe(20);
+            assert_eq!(
+                long.counts.fitting_monitor_commits - short.counts.fitting_monitor_commits,
+                19,
+                "short {:?}, long {:?}",
+                short.counts,
+                long.counts
+            );
+            assert_eq!(
+                long.counts.fitting_demonitor_commits - short.counts.fitting_demonitor_commits,
+                19,
+                "short {:?}, long {:?}",
+                short.counts,
+                long.counts
+            );
+            assert_eq!(
+                long.counts.fitting_alias_sends_published
+                    - short.counts.fitting_alias_sends_published,
+                19,
+                "short {:?}, long {:?}",
+                short.counts,
+                long.counts
+            );
         })
         .unwrap()
         .join()
