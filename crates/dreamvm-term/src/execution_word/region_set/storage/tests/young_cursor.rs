@@ -1642,3 +1642,124 @@ fn local_ref_builders_and_peer_copy_use_direct_scalar_leaves() {
         }
     }
 }
+
+#[test]
+fn local_ref_fragment_import_preserves_extent_and_message_occurrences() {
+    let domain = Domain::new();
+    for len in 1..=5 {
+        let mut ids = vec![0; len];
+        ids[0] = 8;
+        if len > 3 {
+            ids[3] = u32::MAX;
+        }
+        let identity = domain.vm.mint_ref_words(&ids).unwrap();
+        let physical = if len > 3 { 4 } else { 3 };
+        let semantic = identity.beam_heap_words() as usize;
+        let mut sender = copy_destination(&domain, 32, 0);
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let reference = builder.reference(identity.clone())?;
+            let tuple = builder.tuple(&[reference, reference])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build_with_transient_pins(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            0,
+            0,
+        )
+        .unwrap();
+        let built = sender
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let detached = sender
+            .detach_fragment_root_batch_for_test(&domain.lease, &[built.exported_root])
+            .result
+            .unwrap()
+            .fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        for capacity in [0, 32] {
+            for message in [false, true] {
+                let mut receiver = copy_destination(&domain, capacity, 0);
+                let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+                    vec![detached.clone()],
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                )
+                .unwrap();
+                let prepared = if message {
+                    prepared.with_incoming_message_allocation(None)
+                } else {
+                    prepared
+                };
+                let commit = receiver
+                    .install_prepared_same_vm_owned_term_import_batch(
+                        &domain.lease,
+                        Box::new([]),
+                        prepared,
+                        RegionSetFragmentInstallVHeapBase::default(),
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("len {len}, capacity {capacity}, message {message}: {error:?}")
+                    });
+                let copies = if message { 2 } else { 1 };
+                assert_eq!(
+                    commit.report.imported_allocation_words,
+                    3 + copies * semantic
+                );
+                assert_eq!(receiver.generation_word_lens().0, 3 + copies * physical);
+                assert_eq!(receiver.core.as_ref().unwrap().cold.len(), 0);
+                let mut roots = [commit.exported_roots[0]];
+                let observe = |owner: &RegionSetOwner, root| {
+                    let fields = owner
+                        .with_owner_term_ref(root, |term| {
+                            [
+                                term.tuple_element_word(0).unwrap().unwrap(),
+                                term.tuple_element_word(1).unwrap().unwrap(),
+                            ]
+                        })
+                        .unwrap();
+                    assert_eq!(fields[0] == fields[1], !message);
+                    for field in fields {
+                        assert!(matches!(
+                            field.decode().unwrap(),
+                            DecodedExecutionWord::Direct(_)
+                        ));
+                        owner
+                            .with_owner_term_ref(field, |term| {
+                                term.with_ordinary_ref(|identity| {
+                                    assert_eq!(identity.ids(), ids.as_slice())
+                                })
+                                .unwrap()
+                                .unwrap();
+                                assert_eq!(term.flat_copy_words().unwrap(), semantic as u64);
+                            })
+                            .unwrap();
+                    }
+                    assert_heap_stock_matches_census(owner);
+                };
+                observe(&receiver, roots[0]);
+                if !message {
+                    for kind in [
+                        RegionSetCollectionKind::Minor,
+                        RegionSetCollectionKind::Full,
+                    ] {
+                        receiver
+                            .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                            .unwrap();
+                        observe(&receiver, roots[0]);
+                    }
+                }
+                receiver.close();
+            }
+        }
+        sender.close();
+    }
+}

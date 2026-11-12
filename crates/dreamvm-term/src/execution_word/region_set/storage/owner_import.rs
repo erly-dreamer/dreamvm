@@ -1345,7 +1345,7 @@ impl RegionSetOwner {
                                         FragmentObjectShape::Pid,
                                         FragmentCopyPlacement::LocalPid { .. }
                                     ) | (
-                                        FragmentObjectShape::Float,
+                                        FragmentObjectShape::Float | FragmentObjectShape::Ref,
                                         FragmentCopyPlacement::Direct {
                                             kind: DirectKind::Boxed,
                                             ..
@@ -1951,7 +1951,7 @@ impl RegionSetOwner {
                                         FragmentObjectShape::Pid,
                                         FragmentCopyPlacement::LocalPid { .. }
                                     ) | (
-                                        FragmentObjectShape::Float,
+                                        FragmentObjectShape::Float | FragmentObjectShape::Ref,
                                         FragmentCopyPlacement::Direct {
                                             kind: DirectKind::Boxed,
                                             ..
@@ -3323,7 +3323,7 @@ impl RegionSetOwner {
                                         FragmentObjectShape::Pid,
                                         FragmentCopyPlacement::LocalPid { .. }
                                     ) | (
-                                        FragmentObjectShape::Float,
+                                        FragmentObjectShape::Float | FragmentObjectShape::Ref,
                                         FragmentCopyPlacement::Direct {
                                             kind: DirectKind::Boxed,
                                             ..

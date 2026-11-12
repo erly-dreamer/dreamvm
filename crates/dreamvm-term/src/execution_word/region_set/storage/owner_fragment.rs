@@ -2866,7 +2866,7 @@ impl RegionSetOwner {
                                 FragmentObjectShape::Pid,
                                 FragmentCopyPlacement::LocalPid { .. }
                             ) | (
-                                FragmentObjectShape::Float,
+                                FragmentObjectShape::Float | FragmentObjectShape::Ref,
                                 FragmentCopyPlacement::Direct {
                                     kind: DirectKind::Boxed,
                                     ..
@@ -2921,7 +2921,7 @@ impl RegionSetOwner {
                                 FragmentObjectShape::Pid,
                                 FragmentCopyPlacement::LocalPid { .. }
                             ) | (
-                                FragmentObjectShape::Float,
+                                FragmentObjectShape::Float | FragmentObjectShape::Ref,
                                 FragmentCopyPlacement::Direct {
                                     kind: DirectKind::Boxed,
                                     ..
@@ -2979,7 +2979,7 @@ impl RegionSetOwner {
                                 FragmentObjectShape::Pid,
                                 FragmentCopyPlacement::LocalPid { .. }
                             ) | (
-                                FragmentObjectShape::Float,
+                                FragmentObjectShape::Float | FragmentObjectShape::Ref,
                                 FragmentCopyPlacement::Direct {
                                     kind: DirectKind::Boxed,
                                     ..
@@ -3189,6 +3189,25 @@ impl RegionSetOwner {
                     for word in metadata
                         .into_iter()
                         .chain(data.iter().copied().map(ObjectStorageWord::from_raw))
+                    {
+                        words.push(word);
+                        copy_faults
+                            .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
+                    }
+                    continue;
+                }
+                if object.root.shape() == FragmentObjectShape::Ref {
+                    let payload = fragment_copy::fragment_local_ref(fragment, object.root)?
+                        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                    if kind != DirectKind::Boxed {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    for word in payload
+                        .object_words()
+                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?
+                        [..payload.physical_words()]
+                        .iter()
+                        .copied()
                     {
                         words.push(word);
                         copy_faults

@@ -4134,7 +4134,7 @@ fn selected_owned_send_reprices_actual_store_maps_with_retired_children() {
     }
 }
 
-fn selected_scalar_copy_prices(
+pub(super) fn selected_scalar_copy_prices(
     owner: &RegionSetOwner,
     domain: &Domain,
     root: ExecutionWord,

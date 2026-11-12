@@ -11309,7 +11309,7 @@ fn imported_mixed_cold_shells_keep_extent_and_refusal_across_copy_purposes() {
 }
 
 #[test]
-fn retired_literal_area_preserves_local_pid_and_direct_float_leaves() {
+fn retired_literal_area_preserves_local_pid_float_and_ref_leaves() {
     use crate::ResidentPersistentTermStoreVersion;
     let domain = Domain::new();
     let local = domain.vm.mint_pid(17, u32::MAX).unwrap();
@@ -11319,13 +11319,28 @@ fn retired_literal_area_preserves_local_pid_and_direct_float_leaves() {
         31,
         37,
     ));
+    let references = (1..=5)
+        .map(|len| {
+            let mut ids = vec![0; len];
+            ids[0] = 8;
+            if len > 3 {
+                ids[3] = u32::MAX;
+            }
+            domain.vm.mint_ref_words(&ids).unwrap()
+        })
+        .collect::<Vec<_>>();
     let mut seed = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let local = builder.pid(local.clone())?;
         let remote = builder.pid(remote.clone())?;
         let positive_zero = builder.float(0.0)?;
         let negative_zero = builder.float(-0.0)?;
-        let tuple = builder.tuple(&[local, local, remote, remote, positive_zero, negative_zero])?;
+        let mut fields = vec![local, local, remote, remote, positive_zero, negative_zero];
+        for identity in &references {
+            let reference = builder.reference(identity.clone())?;
+            fields.extend([reference, reference]);
+        }
+        let tuple = builder.tuple(&fields)?;
         builder.select_result(tuple)
     })
     .unwrap()
@@ -11375,6 +11390,19 @@ fn retired_literal_area_preserves_local_pid_and_direct_float_leaves() {
         )
         .unwrap();
     let mut roots = imported.exported_roots.into_vec();
+    let literal_fields = owner
+        .with_owner_term_ref(roots[0], |term| {
+            (6..16)
+                .map(|index| term.tuple_element_word(index).unwrap().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .unwrap();
+    for (index, identity) in references.iter().enumerate() {
+        assert_eq!(
+            super::detach::selected_scalar_copy_prices(&owner, &domain, literal_fields[index * 2]),
+            [0, identity.beam_heap_words() as usize]
+        );
+    }
     drop(core::mem::take(&mut imported.literal_area_admissions));
     let (_, release) = version.erase(key()).unwrap().into_parts();
     let release = release.unwrap();
@@ -11388,7 +11416,7 @@ fn retired_literal_area_preserves_local_pid_and_direct_float_leaves() {
     assert!(!owner.may_reference_literal_area(release.area().unwrap()));
     let fields = owner
         .with_owner_term_ref(roots[0], |term| {
-            (0..6)
+            (0..16)
                 .map(|index| term.tuple_element_word(index).unwrap().unwrap())
                 .collect::<Vec<_>>()
         })
@@ -11415,6 +11443,23 @@ fn retired_literal_area_preserves_local_pid_and_direct_float_leaves() {
             assert!(left.equivalent_equal(&right).unwrap());
         })
         .unwrap();
+    for (index, identity) in references.iter().enumerate() {
+        let first = fields[6 + index * 2];
+        assert_eq!(first, fields[7 + index * 2]);
+        assert!(matches!(
+            first.decode().unwrap(),
+            DecodedExecutionWord::Direct(_)
+        ));
+        owner
+            .with_owner_term_ref(first, |term| {
+                term.with_ordinary_ref(|reference| assert_eq!(reference.ids(), identity.ids()))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(term.flat_copy_words().unwrap(), identity.beam_heap_words());
+            })
+            .unwrap();
+    }
+    assert_heap_stock_matches_census(&owner);
     let source = LiveB5Source::open(&owner).unwrap();
     assert_eq!(source.descriptor.cold_len, 1);
     assert_eq!(

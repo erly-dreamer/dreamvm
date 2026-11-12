@@ -19031,6 +19031,40 @@ fn initialize_fragment_copy_objects(
                     next_graph += 1;
                     continue;
                 }
+                if object.root.shape() == FragmentObjectShape::Ref {
+                    let payload = fragment_copy::fragment_local_ref(fragment, object.root)?
+                        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                    if kind != DirectKind::Boxed {
+                        return Err(FragmentHeapCopyRejection::InvalidReference);
+                    }
+                    for (offset, word) in payload
+                        .object_words()
+                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?
+                        [..payload.physical_words()]
+                        .iter()
+                        .copied()
+                        .enumerate()
+                    {
+                        let destination = index
+                            .checked_add(offset)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        write_relocated_direct_word(
+                            draft,
+                            DirectSpace::Young,
+                            destination,
+                            word,
+                            &RelocationFaultSelector::default(),
+                        )
+                        .map_err(map_fragment_relocation_rejection)?;
+                        copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
+                            destination
+                                .checked_sub(source.descriptor.young_len)
+                                .and_then(|index| index.checked_add(1))
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                        ))?;
+                    }
+                    continue;
+                }
                 if object.root.shape() == FragmentObjectShape::Float {
                     if kind != DirectKind::Boxed {
                         return Err(FragmentHeapCopyRejection::InvalidNumeric);

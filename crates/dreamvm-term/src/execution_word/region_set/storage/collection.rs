@@ -3674,11 +3674,17 @@ fn enqueue_public_literal_area_value(
             forwarding,
         );
     }
-    let cold_kind = literal_area_cold_record_kind(view.shape());
+    let local_ref = literal_area_local_ref(source, &view, location)?;
+    let cold_kind = if local_ref.is_some() {
+        None
+    } else {
+        literal_area_cold_record_kind(view.shape())
+    };
     if cold_kind.is_none()
         && !matches!(
             view.shape(),
             FragmentObjectShape::Float
+                | FragmentObjectShape::Ref
                 | FragmentObjectShape::Cons
                 | FragmentObjectShape::Tuple
                 | FragmentObjectShape::Binary
@@ -3763,6 +3769,8 @@ fn enqueue_public_literal_area_value(
             FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
         ) {
             literal_area_binary_physical_words(area, reference, location)?
+        } else if let Some(payload) = local_ref {
+            payload.physical_words()
         } else {
             view.physical_words()
         };
@@ -3779,6 +3787,45 @@ fn enqueue_public_literal_area_value(
             destination_start,
         )
     }
+}
+
+fn literal_area_local_ref(
+    source: &LiveB5Source<'_>,
+    view: &literal_area_object::LiteralAreaObjectView<'_>,
+    location: RelocationWordLocation,
+) -> Result<Option<LocalRefPayload>, B5RelocationRejection> {
+    if view.shape() != FragmentObjectShape::Ref {
+        return Ok(None);
+    }
+    let invalid = || B5RelocationRejection::PrivateDescriptorEscaped { location };
+    let owner = view
+        .area()
+        .select_internal_root(view.root())
+        .ok_or_else(invalid)?;
+    if let Some(identity) = owner
+        .clone_external_identity_for_portable(view.root())
+        .map_err(|_| invalid())?
+    {
+        return match identity {
+            B5ExternalIdentityHandoff::Ref(identity) => {
+                LocalRefPayload::for_owner(&identity, &source.core.vm).map_err(|_| invalid())
+            }
+            _ => Err(invalid()),
+        };
+    }
+    if !owner.vm().same_vm(&source.core.vm) {
+        return Err(invalid());
+    }
+    let payload = view
+        .area()
+        .fragment_storage()
+        .identity_projection(view.root())
+        .map_err(|_| invalid())?;
+    let payload = LocalRefPayload::from_validated(payload).map_err(|_| invalid())?;
+    if view.physical_words() != payload.ids().len() + 1 {
+        return Err(invalid());
+    }
+    Ok(Some(payload))
 }
 
 fn literal_area_binary_physical_words(
@@ -4006,6 +4053,36 @@ pub(super) fn initialize_collected_literal_area_allocations(
                 None
             }
         };
+        if let Some(view) = &ordinary
+            && let Some(payload) = literal_area_local_ref(source, view, location)?
+        {
+            if payload.physical_words() != entry.physical_words() {
+                return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+            }
+            for (index, word) in payload
+                .object_words()
+                .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
+                [..payload.physical_words()]
+                .iter()
+                .copied()
+                .enumerate()
+            {
+                write_relocated_direct_word(
+                    draft,
+                    destination_space,
+                    destination_start + index,
+                    word,
+                    faults,
+                )?;
+                if index != 0 {
+                    work.interior_words_rewritten = work
+                        .interior_words_rewritten
+                        .checked_add(1)
+                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                }
+            }
+            continue;
+        }
         let words = map.as_ref().map_or_else(
             || {
                 ordinary
@@ -6185,6 +6262,13 @@ impl B5CollectionPlan {
                             FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
                         ) {
                             literal_area_binary_physical_words(released, reference, location)?
+                        } else if matches!(
+                            entry.destination(),
+                            LiteralAreaDestination::Direct { .. }
+                        ) && let Some(payload) =
+                            literal_area_local_ref(source, &view, location)?
+                        {
+                            payload.physical_words()
                         } else {
                             view.physical_words()
                         }) != entry.physical_words()

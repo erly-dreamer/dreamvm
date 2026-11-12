@@ -41,6 +41,13 @@ The payload contains no execution-word child, even when its bits resemble a
 reference. Copying, collection and projection validate the finite extent and
 preserve signed-zero bits. Detached Fragments keep their existing float shape.
 
+Ordinary internal references store their exact ID length in a checked raw
+boxed leaf under the core's VM domain. Their packed physical extent is
+independent of canonical heap accounting, including four-ID references.
+Fragment import and literal retirement translate the unchanged Fragment shell
+into that leaf; message copies expand ordinary occurrences and retain literal
+identity. External references and actual magic payload leases keep cold custody.
+
 Projection validates the exact live owner, publication, domain and selected
 coordinate. Direct values require a valid range, exact start and object shape;
 cold values require an occupied slot of the right generation, kind and extent.

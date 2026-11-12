@@ -1226,6 +1226,34 @@ fn fragment_local_pid(
     }
 }
 
+pub(super) fn fragment_local_ref(
+    source: &FragmentHeapCopySource,
+    root: ResolvedFragmentRoot,
+) -> Result<Option<LocalRefPayload>, FragmentHeapCopyRejection> {
+    if root.shape() != FragmentObjectShape::Ref {
+        return Ok(None);
+    }
+    if let Some(identity) = source
+        .clone_external_identity_for_b5(root)
+        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?
+    {
+        return match identity {
+            B5ExternalIdentityHandoff::Ref(identity) => {
+                LocalRefPayload::for_owner(&identity, source.vm())
+                    .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
+            }
+            _ => Err(FragmentHeapCopyRejection::InvalidReference),
+        };
+    }
+    let payload = source
+        .storage()
+        .identity_projection(root)
+        .map_err(FragmentHeapCopyRejection::Projection)?;
+    LocalRefPayload::from_validated(payload)
+        .map(Some)
+        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)
+}
+
 pub(super) fn fragment_float_bits(
     source: &FragmentHeapCopySource,
     root: ResolvedFragmentRoot,
@@ -1946,8 +1974,8 @@ impl FragmentCopyPlan {
                     .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
             let needs_descriptor = match root.shape() {
                 FragmentObjectShape::Pid => fragment_local_pid(source, *root)?.is_none(),
+                FragmentObjectShape::Ref => fragment_local_ref(source, *root)?.is_none(),
                 FragmentObjectShape::BigInt
-                | FragmentObjectShape::Ref
                 | FragmentObjectShape::Port
                 | FragmentObjectShape::Fun
                 | FragmentObjectShape::NativeRecord
@@ -2474,6 +2502,25 @@ impl FragmentCopyPlan {
                             .ok_or(FragmentHeapCopyRejection::Capacity)?;
                         imported_allocation_words = imported_allocation_words
                             .checked_add(semantic_words)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    }
+                    FragmentCopyPlacement::Direct {
+                        index,
+                        kind: DirectKind::Boxed,
+                    }
+                }
+                FragmentObjectShape::Ref if fragment_local_ref(source, root)?.is_some() => {
+                    let payload = fragment_local_ref(source, root)?
+                        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                    let index = first_direct_index
+                        .checked_add(direct_words)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    direct_words = direct_words
+                        .checked_add(payload.physical_words())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    if LiveB5Source::literal_origin_for_fragment(source, root).is_none() {
+                        imported_allocation_words = imported_allocation_words
+                            .checked_add(payload.semantic_words())
                             .ok_or(FragmentHeapCopyRejection::Capacity)?;
                     }
                     FragmentCopyPlacement::Direct {
@@ -4774,6 +4821,12 @@ impl FragmentCopyPlan {
                         objects: 1,
                         ..Default::default()
                     }
+                } else if let Some(payload) = fragment_local_ref(source, object.root)? {
+                    FragmentMessageExtent {
+                        objects: 1,
+                        words: payload.physical_words(),
+                        ..Default::default()
+                    }
                 } else if object.root.shape() == FragmentObjectShape::Float {
                     fragment_float_bits(source, object.root)?;
                     FragmentMessageExtent {
@@ -4885,6 +4938,15 @@ impl FragmentCopyPlan {
                 if matches!(object.placement, FragmentCopyPlacement::LocalPid { .. }) {
                     extents[index] = Some(FragmentMessageExtent {
                         objects: 1,
+                        ..Default::default()
+                    });
+                    continue;
+                }
+                if let Some(payload) = fragment_local_ref(source, object.root)? {
+                    extents[index] = Some(FragmentMessageExtent {
+                        objects: 1,
+                        words: payload.physical_words(),
+                        copied_words: payload.semantic_words(),
                         ..Default::default()
                     });
                     continue;
@@ -5259,6 +5321,20 @@ impl FragmentCopyPlan {
                         .ok_or(FragmentHeapCopyRejection::Capacity)?,
                 };
                 descriptors.push(Some(descriptor));
+            } else if object.reused.is_none()
+                && let Some(payload) = fragment_local_ref(source, object.root)?
+            {
+                object.placement = FragmentCopyPlacement::Direct {
+                    index: first_direct
+                        .checked_add(starts.len())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    kind: DirectKind::Boxed,
+                };
+                starts.push(DirectStartShape::Boxed);
+                starts.extend(core::iter::repeat_n(
+                    DirectStartShape::Interior,
+                    payload.physical_words() - 1,
+                ));
             } else if object.reused.is_none() && object.root.shape() == FragmentObjectShape::Float {
                 fragment_float_bits(source, object.root)?;
                 object.placement = FragmentCopyPlacement::Direct {
