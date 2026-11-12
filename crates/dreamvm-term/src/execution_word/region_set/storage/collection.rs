@@ -3680,7 +3680,8 @@ fn enqueue_public_literal_area_value(
     if cold_kind.is_none()
         && !matches!(
             view.shape(),
-            FragmentObjectShape::Cons
+            FragmentObjectShape::Float
+                | FragmentObjectShape::Cons
                 | FragmentObjectShape::Tuple
                 | FragmentObjectShape::Binary
                 | FragmentObjectShape::BitBinary
@@ -3733,6 +3734,19 @@ fn enqueue_public_literal_area_value(
         };
         if let Some((id, serial)) = local {
             return forwarding.insert_local_pid(reference, slot.generation, id, serial);
+        }
+    }
+    if view.shape() == FragmentObjectShape::Float {
+        let FragmentNumericProjection::FloatBits(bits) = view
+            .area()
+            .fragment_storage()
+            .numeric_projection(view.root())
+            .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
+        else {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        };
+        if !f64::from_bits(bits).is_finite() || view.physical_words() != FLOAT_HEAP_WORDS {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
         }
     }
     if cold_kind.is_some() {
@@ -3794,7 +3808,6 @@ fn literal_area_binary_physical_words(
 
 fn literal_area_cold_record_kind(shape: FragmentObjectShape) -> Option<DescriptorRecordKind> {
     Some(match shape {
-        FragmentObjectShape::Float => DescriptorRecordKind::ResidentFloat,
         FragmentObjectShape::BigInt => DescriptorRecordKind::ResidentBigInt,
         FragmentObjectShape::Ref => DescriptorRecordKind::ResidentRef,
         FragmentObjectShape::Port => DescriptorRecordKind::ResidentPort,
@@ -3803,7 +3816,8 @@ fn literal_area_cold_record_kind(shape: FragmentObjectShape) -> Option<Descripto
         FragmentObjectShape::NativeRecord => DescriptorRecordKind::ResidentNativeRecord,
         FragmentObjectShape::Resource => DescriptorRecordKind::ResidentResource,
         FragmentObjectShape::MagicRef => DescriptorRecordKind::ResidentMagicRef,
-        FragmentObjectShape::Cons
+        FragmentObjectShape::Float
+        | FragmentObjectShape::Cons
         | FragmentObjectShape::Tuple
         | FragmentObjectShape::FlatMap
         | FragmentObjectShape::HamtMap

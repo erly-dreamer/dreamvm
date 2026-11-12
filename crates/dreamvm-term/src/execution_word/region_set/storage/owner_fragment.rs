@@ -2866,6 +2866,12 @@ impl RegionSetOwner {
                                 FragmentObjectShape::Pid,
                                 FragmentCopyPlacement::LocalPid { .. }
                             ) | (
+                                FragmentObjectShape::Float,
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Boxed,
+                                    ..
+                                }
+                            ) | (
                                 FragmentObjectShape::Tuple,
                                 FragmentCopyPlacement::Direct {
                                     kind: DirectKind::Boxed,
@@ -2914,6 +2920,12 @@ impl RegionSetOwner {
                             (
                                 FragmentObjectShape::Pid,
                                 FragmentCopyPlacement::LocalPid { .. }
+                            ) | (
+                                FragmentObjectShape::Float,
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Boxed,
+                                    ..
+                                }
                             ) | (
                                 FragmentObjectShape::Tuple,
                                 FragmentCopyPlacement::Direct {
@@ -2967,6 +2979,12 @@ impl RegionSetOwner {
                             (
                                 FragmentObjectShape::Pid,
                                 FragmentCopyPlacement::LocalPid { .. }
+                            ) | (
+                                FragmentObjectShape::Float,
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Boxed,
+                                    ..
+                                }
                             ) | (
                                 FragmentObjectShape::Tuple,
                                 FragmentCopyPlacement::Direct {
@@ -3173,6 +3191,20 @@ impl RegionSetOwner {
                         .into_iter()
                         .chain(data.iter().copied().map(ObjectStorageWord::from_raw))
                     {
+                        words.push(word);
+                        copy_faults
+                            .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
+                    }
+                    continue;
+                }
+                if object.root.shape() == FragmentObjectShape::Float {
+                    if kind != DirectKind::Boxed {
+                        return Err(FragmentHeapCopyRejection::InvalidNumeric);
+                    }
+                    let bits = fragment_copy::fragment_float_bits(fragment, object.root)?;
+                    let header = ObjectStorageWord::header(ObjectKind::Float, 1)
+                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                    for word in [header, ObjectStorageWord::from_raw(bits)] {
                         words.push(word);
                         copy_faults
                             .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;

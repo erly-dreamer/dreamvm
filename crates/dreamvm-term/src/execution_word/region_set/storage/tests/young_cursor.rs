@@ -1373,6 +1373,23 @@ fn young_cursor_direct_float_payload_is_a_raw_leaf_through_copy_and_gc() {
             })
             .unwrap();
 
+        let fragment = sender
+            .detach_fragment_root_batch_for_test(&domain.lease, &[word])
+            .result
+            .unwrap()
+            .fragment;
+        let target = empty(&domain);
+        let transit = target
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let imported = target
+            .install_fragment_copy(&domain.lease, Box::new([]), transit)
+            .unwrap_or_else(|failure| panic!("raw float Fragment import: {:?}", failure.rejection));
+        observe(&imported.owner, imported.exported_roots[0]);
+        assert_eq!(
+            imported.owner.core.as_ref().unwrap().descriptor.young_len,
+            2
+        );
         let mut receiver = empty(&domain);
         let copied = receiver
             .with_prepared_resident_message_copy(

@@ -1226,6 +1226,20 @@ fn fragment_local_pid(
     }
 }
 
+pub(super) fn fragment_float_bits(
+    source: &FragmentHeapCopySource,
+    root: ResolvedFragmentRoot,
+) -> Result<u64, FragmentHeapCopyRejection> {
+    match source
+        .storage()
+        .numeric_projection(root)
+        .map_err(FragmentHeapCopyRejection::Projection)?
+    {
+        FragmentNumericProjection::FloatBits(bits) if f64::from_bits(bits).is_finite() => Ok(bits),
+        _ => Err(FragmentHeapCopyRejection::InvalidNumeric),
+    }
+}
+
 fn prepare_fragment_numeric_descriptor(
     source: &FragmentHeapCopySource,
     root: ResolvedFragmentRoot,
@@ -1936,8 +1950,7 @@ impl FragmentCopyPlan {
                     .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
             let needs_descriptor = match root.shape() {
                 FragmentObjectShape::Pid => fragment_local_pid(source, *root)?.is_none(),
-                FragmentObjectShape::Float
-                | FragmentObjectShape::BigInt
+                FragmentObjectShape::BigInt
                 | FragmentObjectShape::Ref
                 | FragmentObjectShape::Port
                 | FragmentObjectShape::Fun
@@ -2472,6 +2485,24 @@ impl FragmentCopyPlan {
                         kind: DirectKind::Boxed,
                     }
                 }
+                FragmentObjectShape::Float => {
+                    fragment_float_bits(source, root)?;
+                    let index = first_direct_index
+                        .checked_add(direct_words)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    direct_words = direct_words
+                        .checked_add(FLOAT_HEAP_WORDS)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    if LiveB5Source::literal_origin_for_fragment(source, root).is_none() {
+                        imported_allocation_words = imported_allocation_words
+                            .checked_add(FLOAT_HEAP_WORDS)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    }
+                    FragmentCopyPlacement::Direct {
+                        index,
+                        kind: DirectKind::Boxed,
+                    }
+                }
                 FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
                     let fields = source
                         .storage()
@@ -2595,8 +2626,7 @@ impl FragmentCopyPlan {
                         }
                     }
                 }
-                FragmentObjectShape::Float
-                | FragmentObjectShape::BigInt
+                FragmentObjectShape::BigInt
                 | FragmentObjectShape::Ref
                 | FragmentObjectShape::Port
                 | FragmentObjectShape::Pid
@@ -2609,8 +2639,11 @@ impl FragmentCopyPlan {
                         .checked_add(descriptor_inputs.len())
                         .ok_or(FragmentHeapCopyRejection::Capacity)?;
                     let input = match root.shape() {
-                        FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
+                        FragmentObjectShape::BigInt => {
                             prepare_fragment_numeric_descriptor(source, root)?
+                        }
+                        FragmentObjectShape::Float => {
+                            unreachable!("finite floats use direct placement")
                         }
                         FragmentObjectShape::Ref
                         | FragmentObjectShape::Port
@@ -4748,6 +4781,13 @@ impl FragmentCopyPlan {
                         objects: 1,
                         ..Default::default()
                     }
+                } else if object.root.shape() == FragmentObjectShape::Float {
+                    fragment_float_bits(source, object.root)?;
+                    FragmentMessageExtent {
+                        objects: 1,
+                        words: FLOAT_HEAP_WORDS,
+                        ..Default::default()
+                    }
                 } else if let Some(binary) = self.binary_inputs.get(index).and_then(Option::as_ref)
                 {
                     binary.message_extent()?
@@ -4880,20 +4920,25 @@ impl FragmentCopyPlan {
                     object.root.shape(),
                     FragmentObjectShape::BigInt | FragmentObjectShape::Float
                 ) {
-                    let copied_words = match source
+                    let (copied_words, words, descriptors) = match source
                         .storage()
                         .numeric_projection(object.root)
                         .map_err(FragmentHeapCopyRejection::Projection)?
                     {
-                        FragmentNumericProjection::BigInt { limbs, .. } => {
+                        FragmentNumericProjection::BigInt { limbs, .. } => (
                             normalized_bigint_heap_words(limbs.len())
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                            0,
+                            1,
+                        ),
+                        FragmentNumericProjection::FloatBits(_) => {
+                            (FLOAT_HEAP_WORDS, FLOAT_HEAP_WORDS, 0)
                         }
-                        FragmentNumericProjection::FloatBits(_) => FLOAT_HEAP_WORDS,
                     };
                     extents[index] = Some(FragmentMessageExtent {
                         objects: 1,
-                        descriptors: 1,
+                        descriptors,
+                        words,
                         copied_words,
                         ..Default::default()
                     });
@@ -5221,11 +5266,17 @@ impl FragmentCopyPlan {
                         .ok_or(FragmentHeapCopyRejection::Capacity)?,
                 };
                 descriptors.push(Some(descriptor));
+            } else if object.reused.is_none() && object.root.shape() == FragmentObjectShape::Float {
+                fragment_float_bits(source, object.root)?;
+                object.placement = FragmentCopyPlacement::Direct {
+                    index: first_direct
+                        .checked_add(starts.len())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    kind: DirectKind::Boxed,
+                };
+                starts.extend_from_slice(&[DirectStartShape::Boxed, DirectStartShape::Interior]);
             } else if object.reused.is_none()
-                && matches!(
-                    object.root.shape(),
-                    FragmentObjectShape::BigInt | FragmentObjectShape::Float
-                )
+                && matches!(object.root.shape(), FragmentObjectShape::BigInt)
             {
                 object.placement = FragmentCopyPlacement::Cold {
                     zero_based_slot: first_descriptor
@@ -5646,7 +5697,7 @@ impl FragmentCopyPlan {
 
     pub(super) fn direct_message_copy_words(&self) -> Option<usize> {
         // The same expanded plan retains the copied quantity separately from
-        // its physical direct extent. Boxed numbers occupy ordinary cold slots.
+        // its physical direct extent. BigInts occupy ordinary cold slots.
         self.objects
             .iter()
             .all(|object| {

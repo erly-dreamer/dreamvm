@@ -1345,6 +1345,12 @@ impl RegionSetOwner {
                                         FragmentObjectShape::Pid,
                                         FragmentCopyPlacement::LocalPid { .. }
                                     ) | (
+                                        FragmentObjectShape::Float,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Boxed,
+                                            ..
+                                        }
+                                    ) | (
                                         FragmentObjectShape::Tuple,
                                         FragmentCopyPlacement::Direct {
                                             kind: DirectKind::Boxed,
@@ -1944,6 +1950,12 @@ impl RegionSetOwner {
                                     (
                                         FragmentObjectShape::Pid,
                                         FragmentCopyPlacement::LocalPid { .. }
+                                    ) | (
+                                        FragmentObjectShape::Float,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Boxed,
+                                            ..
+                                        }
                                     ) | (
                                         FragmentObjectShape::Tuple,
                                         FragmentCopyPlacement::Direct {
@@ -3310,6 +3322,12 @@ impl RegionSetOwner {
                                     (
                                         FragmentObjectShape::Pid,
                                         FragmentCopyPlacement::LocalPid { .. }
+                                    ) | (
+                                        FragmentObjectShape::Float,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Boxed,
+                                            ..
+                                        }
                                     ) | (
                                         FragmentObjectShape::Tuple,
                                         FragmentCopyPlacement::Direct {

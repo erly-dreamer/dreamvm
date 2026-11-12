@@ -19065,6 +19065,37 @@ fn initialize_fragment_copy_objects(
                     next_graph += 1;
                     continue;
                 }
+                if object.root.shape() == FragmentObjectShape::Float {
+                    if kind != DirectKind::Boxed {
+                        return Err(FragmentHeapCopyRejection::InvalidNumeric);
+                    }
+                    let bits = fragment_copy::fragment_float_bits(fragment, object.root)?;
+                    let header = ObjectStorageWord::header(ObjectKind::Float, 1)
+                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                    for (offset, word) in [header, ObjectStorageWord::from_raw(bits)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let destination = index
+                            .checked_add(offset)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        write_relocated_direct_word(
+                            draft,
+                            DirectSpace::Young,
+                            destination,
+                            word,
+                            &RelocationFaultSelector::default(),
+                        )
+                        .map_err(map_fragment_relocation_rejection)?;
+                        copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
+                            destination
+                                .checked_sub(source.descriptor.young_len)
+                                .and_then(|index| index.checked_add(1))
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                        ))?;
+                    }
+                    continue;
+                }
                 if let Some(binary) = plan.take_binary_input(object_index)? {
                     if kind != DirectKind::Boxed {
                         return Err(FragmentHeapCopyRejection::InvalidBinary);

@@ -36,6 +36,11 @@ PID under the owner borrow, including after VM terminalization. Detached
 Fragments retain their existing PID object shape and VM provenance. External
 PIDs keep their canonical node leases in typed cold records.
 
+Finite float construction stores a boxed header and one raw payload word.
+The payload contains no execution-word child, even when its bits resemble a
+reference. Copying, collection and projection validate the finite extent and
+preserve signed-zero bits. Detached Fragments keep their existing float shape.
+
 Projection validates the exact live owner, publication, domain and selected
 coordinate. Direct values require a valid range, exact start and object shape;
 cold values require an occupied slot of the right generation, kind and extent.

@@ -11272,7 +11272,7 @@ fn imported_mixed_cold_shells_keep_extent_and_refusal_across_copy_purposes() {
 }
 
 #[test]
-fn retired_literal_area_forwards_local_pid_without_a_cold_record() {
+fn retired_literal_area_preserves_local_pid_and_direct_float_leaves() {
     use crate::ResidentPersistentTermStoreVersion;
     let domain = Domain::new();
     let local = domain.vm.mint_pid(17, u32::MAX).unwrap();
@@ -11286,7 +11286,9 @@ fn retired_literal_area_forwards_local_pid_without_a_cold_record() {
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
         let local = builder.pid(local.clone())?;
         let remote = builder.pid(remote.clone())?;
-        let tuple = builder.tuple(&[local, local, remote, remote])?;
+        let positive_zero = builder.float(0.0)?;
+        let negative_zero = builder.float(-0.0)?;
+        let tuple = builder.tuple(&[local, local, remote, remote, positive_zero, negative_zero])?;
         builder.select_result(tuple)
     })
     .unwrap()
@@ -11349,7 +11351,7 @@ fn retired_literal_area_forwards_local_pid_without_a_cold_record() {
     assert!(!owner.may_reference_literal_area(release.area().unwrap()));
     let fields = owner
         .with_owner_term_ref(roots[0], |term| {
-            (0..4)
+            (0..6)
                 .map(|index| term.tuple_element_word(index).unwrap().unwrap())
                 .collect::<Vec<_>>()
         })
@@ -11365,6 +11367,17 @@ fn retired_literal_area_forwards_local_pid_without_a_cold_record() {
             serial: u32::MAX
         }
     ));
+    for (word, expected) in [(fields[4], 0.0_f64), (fields[5], -0.0_f64)] {
+        owner.with_owner_term_ref(word, |term| {
+            assert!(matches!(term.as_number().unwrap(), Some(RegionSetNumber::Float(value)) if value.to_bits() == expected.to_bits()));
+        }).unwrap();
+    }
+    owner
+        .with_owner_term_ref_pair(fields[4], fields[5], |left, right| {
+            assert!(!left.exact_equal(&right).unwrap());
+            assert!(left.equivalent_equal(&right).unwrap());
+        })
+        .unwrap();
     let source = LiveB5Source::open(&owner).unwrap();
     assert_eq!(source.descriptor.cold_len, 1);
     assert_eq!(
