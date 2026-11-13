@@ -7206,6 +7206,7 @@ impl<'owner> LiveB5Source<'owner> {
         }
     }
 
+    #[inline]
     fn from_geometry(
         owner: &'owner RegionSetOwner,
         geometry: &SegmentGeometry,
@@ -7221,6 +7222,7 @@ impl<'owner> LiveB5Source<'owner> {
         })
     }
 
+    #[inline]
     fn open_detach_in(
         owner: &'owner RegionSetOwner,
         geometry: Option<&SegmentGeometry>,

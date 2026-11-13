@@ -8890,7 +8890,8 @@ fn resolve_direct_mfa_target(
         let observed = code_load_epoch.load();
         let caller = caller_module.owner();
         if let Some(import) = caller.activated_module().call_import(dest) {
-            if target_module.atom() == caller.module().module_name()
+            if (dest.module == caller.module().name
+                || target_module.atom() == caller.module().module_name())
                 && let Some(lease) = caller.callable_lease()
                 && let Some(entry_ip) = import.export().entry_for_current(lease)
             {
@@ -17628,7 +17629,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let import = module.activated_module().call_import(dest)?;
         let observed = self.process.code_load_epoch().load();
         let export = import.export();
-        let (owner, entry_ip) = if module.atom(dest.module).atom() == self.cur_module.module_name()
+        let (owner, entry_ip) = if (dest.module == self.cur_module.name
+            || module.atom(dest.module).atom() == self.cur_module.module_name())
             && let Some(lease) = self.cur_module.owner().callable_lease()
             && let Some(ip) = export.entry_for_current(lease)
         {
