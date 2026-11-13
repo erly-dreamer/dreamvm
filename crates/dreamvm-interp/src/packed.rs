@@ -57,13 +57,6 @@ impl Dispatcher<'_, '_, '_> {
         mut terms: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
     ) -> Result<bool, DispatchStop> {
         let small_arithmetic_ready = self.selected_small_arithmetic_ready();
-        let map_update_ready = self.process.resident_operand.is_none()
-            && self.process.resident_lexical_semantic.identity.is_none()
-            && self.proc_ctx.as_ref().is_some_and(|ctx| {
-                ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
-                    semantic.workspace.is_clear() && !semantic.workspace.has_instruction_barrier()
-                })
-            });
         let debugger_entry_pending = self.process.debugger_entry_pending();
         let literal_vm_matches = self.proc_ctx.as_ref().is_some_and(|ctx| {
             module
@@ -328,7 +321,7 @@ impl Dispatcher<'_, '_, '_> {
                     }
                 }
                 PackedOpcode::PutMap => {
-                    if !literal_vm_matches || !map_update_ready {
+                    if !literal_vm_matches {
                         return Ok(executed);
                     }
                     let Some(scope) = terms.as_deref_mut() else {
@@ -666,6 +659,16 @@ impl Dispatcher<'_, '_, '_> {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         resume_ip: usize,
     ) -> Option<crate::resident::stateless_prepare::FittingMapUpdate> {
+        if self.process.resident_operand.is_some()
+            || self.process.resident_lexical_semantic.identity.is_some()
+            || !self.proc_ctx.as_ref().is_some_and(|ctx| {
+                ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
+                    semantic.workspace.is_clear() && !semantic.workspace.has_instruction_barrier()
+                })
+            })
+        {
+            return None;
+        }
         let instruction = module.instructions.get(resume_ip)?;
         let (operation, fail, source, destination, pairs) = match instruction {
             Instruction::PutMapAssoc {
