@@ -1126,3 +1126,46 @@ fn full_young_minor_replaces_then_retains_after_promotion() {
     );
     owner.close();
 }
+
+#[test]
+fn first_minor_promotion_sizes_old_from_young_and_preserves_its_address() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(2, 233, DirectStartShape::Cons),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let mut roots = [owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+        .unwrap()];
+    for _ in 0..2 {
+        owner
+            .compact_stopped_roots_with_admitted_layout(
+                &domain.lease,
+                RegionSetCollectionKind::Minor,
+                &mut roots,
+                None,
+                |_| true,
+                |_| 233,
+            )
+            .unwrap()
+            .unwrap();
+    }
+    let source = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(source.descriptor.old_len, 2);
+    assert_eq!(source.descriptor.old_capacity, 2 + 233 * 2);
+    let old_address = source.core.old.words.as_ptr().addr();
+    let old_root = roots[0];
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+        .unwrap();
+    let source = LiveB5Source::open(&owner).unwrap();
+    assert_eq!(source.core.old.words.as_ptr().addr(), old_address);
+    assert_eq!(roots[0], old_root);
+    owner.close();
+}

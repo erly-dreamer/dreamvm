@@ -13,8 +13,41 @@ use crate::vm_identity::{LocalIdentityMaterialization, ValidatedLocalIdentityPay
 /// Old objects never acquire forwarding or retirement entries in this state.
 #[derive(Clone, Default)]
 pub(super) struct YoungColdMarks {
-    marks: HashMap<usize, u8>,
+    marks: smallvec::SmallVec<[(usize, u8); 4]>,
     retained: HashMap<usize, u8>,
+}
+
+impl YoungColdMarks {
+    fn mark(&self, index: usize) -> Option<&u8> {
+        self.marks
+            .binary_search_by_key(&index, |&(slot, _)| slot)
+            .ok()
+            .map(|ordinal| &self.marks[ordinal].1)
+    }
+
+    fn mark_mut(&mut self, index: usize) -> Option<&mut u8> {
+        self.marks
+            .binary_search_by_key(&index, |&(slot, _)| slot)
+            .ok()
+            .map(|ordinal| &mut self.marks[ordinal].1)
+    }
+}
+
+/// Sorted by original slot, independently of the retained Old directory size.
+/// Ordinary tiny cold cohorts stay inline; larger cohorts retain logarithmic
+/// lookup without allocating a hash table or initializing Old-sized state.
+#[derive(Default)]
+pub(super) struct YoungColdDestinations {
+    entries: smallvec::SmallVec<[(usize, YoungColdDestination); 4]>,
+}
+
+impl YoungColdDestinations {
+    fn get(&self, index: &usize) -> Option<&YoungColdDestination> {
+        self.entries
+            .binary_search_by_key(index, |&(slot, _)| slot)
+            .ok()
+            .map(|ordinal| &self.entries[ordinal].1)
+    }
 }
 
 pub(super) struct YoungColdDestination {
@@ -31,13 +64,13 @@ impl B5Reachability {
     pub(super) fn cold_mark(&self, index: usize) -> u8 {
         self.minor_cold.as_ref().map_or_else(
             || self.descriptors.get(index).copied().unwrap_or(0),
-            |young| young.marks.get(&index).copied().unwrap_or(0),
+            |young| young.mark(index).copied().unwrap_or(0),
         )
     }
 
     pub(super) fn cold_mark_mut(&mut self, index: usize) -> Result<&mut u8, B5RelocationRejection> {
         match self.minor_cold.as_mut() {
-            Some(young) => young.marks.get_mut(&index),
+            Some(young) => young.mark_mut(index),
             None => self.descriptors.get_mut(index),
         }
         .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)
@@ -163,20 +196,25 @@ impl B5CollectionPlan {
             false,
         )?;
         let mut ordinary = Vec::new();
-        ordinary
-            .try_reserve_exact(marks.young_object_starts.len())
-            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-        ordinary.extend_from_slice(&marks.young_object_starts);
-        for (index, mark) in retained_direct.iter().copied().enumerate() {
-            if mark != 0 {
-                ordinary[index] = 0;
+        let ordinary_marks = if retained_direct.is_empty() {
+            marks.young_object_starts.as_slice()
+        } else {
+            ordinary
+                .try_reserve_exact(marks.young_object_starts.len())
+                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+            ordinary.extend_from_slice(&marks.young_object_starts);
+            for (index, mark) in retained_direct.iter().copied().enumerate() {
+                if mark != 0 {
+                    ordinary[index] = 0;
+                }
             }
-        }
+            &ordinary
+        };
         let young_allocations = DirectCollectionPlan::prepare(
             source,
             DirectSpace::Young,
             boundary..source.descriptor.young_len,
-            &ordinary,
+            ordinary_marks,
             DirectSpace::Young,
             0,
             B5CollectionMode::Minor,
@@ -196,15 +234,16 @@ impl B5CollectionPlan {
                 true,
             )?)
         };
-        let mut cold = HashMap::new();
-        cold.try_reserve(
-            source
-                .core
-                .young_cold_slots
-                .len()
-                .saturating_add(young.retained.len()),
-        )
-        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        let mut cold = YoungColdDestinations::default();
+        cold.entries
+            .try_reserve(
+                source
+                    .core
+                    .young_cold_slots
+                    .len()
+                    .saturating_add(young.retained.len()),
+            )
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
         for &raw_index in &source.core.young_cold_slots {
             let index = raw_index as usize;
             let slot = source.slot(index)?;
@@ -219,17 +258,22 @@ impl B5CollectionPlan {
                     }
                 })?
             };
-            cold.insert(
+            cold.entries.push((
                 index,
                 YoungColdDestination {
                     destination: if live { index } else { COLLECTION_UNMAPPED },
                     generation,
                     retained: young.retained.get(&index).copied().unwrap_or(0),
                 },
-            );
+            ));
         }
+        cold.entries.sort_unstable_by_key(|&(index, _)| index);
+        let young_entry_count = cold.entries.len();
         for (&index, &retained) in &young.retained {
-            if let std::collections::hash_map::Entry::Vacant(entry) = cold.entry(index) {
+            if cold.entries[..young_entry_count]
+                .binary_search_by_key(&index, |&(slot, _)| slot)
+                .is_err()
+            {
                 let slot = source.slot(index)?;
                 if retained != RETAINED_LITERAL_AREA_BINDING
                     || slot.age != HeapObjectAge::Old
@@ -237,13 +281,17 @@ impl B5CollectionPlan {
                 {
                     return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                 }
-                entry.insert(YoungColdDestination {
-                    destination: index,
-                    generation: slot.generation,
-                    retained,
-                });
+                cold.entries.push((
+                    index,
+                    YoungColdDestination {
+                        destination: index,
+                        generation: slot.generation,
+                        retained,
+                    },
+                ));
             }
         }
+        cold.entries.sort_unstable_by_key(|&(index, _)| index);
         Ok(Self {
             young_survivors,
             young_allocations,
@@ -1689,18 +1737,24 @@ impl RegionSetOwner {
         };
         let retained_fragment_spans =
             prepare_retained_fragment_remaps(&source, &candidate, &collection, fragments)?;
-        let candidate_source = LiveB5Source::open(&candidate)?;
-        let mut candidate_reachability =
-            trace_b5_collection_reachability(&candidate_source, &rewritten_all_roots, mode)?;
-        let _ = extend_retained_fragment_reachability(
-            &candidate_source,
-            &mut candidate_reachability,
-            &retained_fragment_spans,
-        )?;
-        if !candidate_reachability.is_complete(&candidate_source)?
-            || candidate_reachability.binary_vheap != expected_binary_vheap
+        #[cfg(any(test, debug_assertions))]
         {
-            return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            // The checked forwarding writers and marked stock establish the
+            // production candidate. Independently reconstruct it as a debug
+            // oracle without charging a second graph traversal in release.
+            let candidate_source = LiveB5Source::open(&candidate)?;
+            let mut candidate_reachability =
+                trace_b5_collection_reachability(&candidate_source, &rewritten_all_roots, mode)?;
+            let _ = extend_retained_fragment_reachability(
+                &candidate_source,
+                &mut candidate_reachability,
+                &retained_fragment_spans,
+            )?;
+            if !candidate_reachability.is_complete(&candidate_source)?
+                || candidate_reachability.binary_vheap != expected_binary_vheap
+            {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
         }
         faults.check(RelocationFaultPoint::AfterCandidateValidation)?;
         let rewritten_roots = if rewritten_all_roots.len() == roots.len() {
@@ -2872,12 +2926,10 @@ fn new_young_reachability_trace(
     for &raw_index in &source.core.young_cold_slots {
         let index = raw_index as usize;
         let (slot, _, record) = source.record_pointer(index)?;
-        if slot.age == HeapObjectAge::Old
-            || record.is_vacant()
-            || cold.marks.insert(index, 0).is_some()
-        {
+        if slot.age == HeapObjectAge::Old || record.is_vacant() {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
+        cold.marks.push((index, 0));
         let children = match record {
             ColdRecord::Fun(value) => value.children.len(),
             ColdRecord::NativeRecord(value) => value.children.len(),
@@ -2888,6 +2940,10 @@ fn new_young_reachability_trace(
             .checked_add(children)
             .and_then(|n| n.checked_add(1))
             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
+    }
+    cold.marks.sort_unstable_by_key(|&(index, _)| index);
+    if cold.marks.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
     }
     let allocator = capture_allocator();
     let mut pending = BuildVec::new_in(allocator.clone());
@@ -2932,7 +2988,7 @@ fn enable_minor_cold_marks(
     for &index in &source.core.young_cold_slots {
         young
             .marks
-            .insert(index as usize, marks.descriptors[index as usize]);
+            .push((index as usize, marks.descriptors[index as usize]));
     }
     for ordinal in 0..fragments.retained_fragment_count() {
         let span = fragments
@@ -2953,6 +3009,10 @@ fn enable_minor_cold_marks(
                 .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
             young.retained.insert(index, mark);
         }
+    }
+    young.marks.sort_unstable_by_key(|&(index, _)| index);
+    if young.marks.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
     }
     marks.minor_cold = Some(young);
     Ok(())
@@ -5838,6 +5898,7 @@ pub(super) fn scan_reachable_binary_leases(
 }
 
 impl B5Reachability {
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn is_complete(
         &self,
         source: &LiveB5Source<'_>,
@@ -6775,7 +6836,7 @@ impl B5CollectionPlan {
                         old_len,
                         if source.descriptor.old_capacity == 0 {
                             if young_capacity_floor > 0 {
-                                next_young.saturating_mul(2).max(4096)
+                                next_young.saturating_mul(2)
                             } else {
                                 next_young
                             }

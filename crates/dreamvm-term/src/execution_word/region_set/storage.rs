@@ -6832,7 +6832,7 @@ struct DirectCollectionPlan {
 }
 
 struct ColdCollectionPlan {
-    minor: Option<std::collections::HashMap<usize, collection::YoungColdDestination>>,
+    minor: Option<collection::YoungColdDestinations>,
     destination_by_source_slot: Vec<usize>,
     destination_generations: Vec<DescriptorSlotGeneration>,
     record_kinds: Vec<DescriptorRecordKind>,

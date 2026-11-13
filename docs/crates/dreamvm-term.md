@@ -900,6 +900,20 @@ scopes do not certify complete VM memory-query coverage.
 
 ## Collection and remaining boundaries
 
+Minor cold marking and forwarding use sorted slot cohorts with inline storage
+for tiny Young sets. They do not allocate or initialize an Old-sized table.
+When no attached direct Fragment is retained, the allocation planner borrows
+the original marks without a second Young-sized copy. The first direct Old
+reservation follows the selected Young capacity and promoted extent, without
+a separate large minimum. Later in-place Minor collections keep every existing
+Old address stable.
+
+Moving collection retains checked source traversal, forwarding, candidate
+layout validation and all relocation fault boundaries. An independent second
+trace of the complete candidate checks the writer's reachability and binary
+stock in tests and debug builds. Ordinary release publication uses the checked
+writer's marked facts instead of reconstructing that same graph again.
+
 Minor collection preserves the source core and its existing Old direct and
 cold storage. When the admitted Young capacity is unchanged and its final
 physical live prefix leaves vacant space, it stages the complete Young image
