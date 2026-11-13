@@ -46,6 +46,11 @@ execute in a pinned interior loop. Resident reads use the existing purpose
 helpers and publish only completed successful projections. Failed reads keep
 canonical error distinctions, including empty tuple projection. Scalar
 arithmetic shares the original checked evaluator and exact provider proof.
+One typed loan of the existing process scope spans each interior burst.
+Register and VM-qualified immediate list/tuple construction uses that scope's
+original YoungCursor transaction and accounting. Destinations exist before
+building, and only committed results publish; misses return to canonical
+construction after the loan closes. Heap-capable operations recheck pressure.
 The loop retains canonical IR positions, exact immediate equality and the
 original step limit. Bursts check pressure on entry and after stack-capable
 operations, and settle resident requests after their first operation. Their

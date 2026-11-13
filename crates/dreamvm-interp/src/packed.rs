@@ -1,7 +1,7 @@
 //! Strictly interior operations. Service and error ownership stays canonical.
 
 use crate::*;
-use dreamvm_code_server::PackedOpcode;
+use dreamvm_code_server::{PackedOpcode, PackedValueSource};
 
 impl Dispatcher<'_, '_, '_> {
     /// Run compact interior instructions while all original boundaries are
@@ -22,10 +22,40 @@ impl Dispatcher<'_, '_, '_> {
         // Only successful, nonmoving local work enters this burst. Heap
         // checks peek at the shared capacity predicate before any request can
         // arm pressure. Coverage and call observers remain live checks.
-        if self.process.gates.bits() != 0 || dreamvm_gc::young_alloc_pressure() {
+        if self.process.gates.bits() != 0
+            || dreamvm_gc::young_alloc_pressure()
+            || self.process.debugger_entry_pending()
+        {
             return Ok(false);
         }
-        let terms = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context);
+        if *fcalls <= 1
+            || *steps >= SLOT_STEP_CAP - 1
+            || module
+                .activated_module()
+                .bytecode()
+                .instruction(*ip)
+                .is_none_or(|instruction| instruction.opcode() == PackedOpcode::ColdIr)
+        {
+            return Ok(false);
+        }
+        let context = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context);
+        match context {
+            Some(context) => context.with_current_scope(|scope| {
+                self.run_turn_in_scope(module, ip, fcalls, steps, Some(scope))
+            }),
+            None => self.run_turn_in_scope(module, ip, fcalls, steps, None),
+        }
+    }
+
+    #[inline(never)]
+    fn run_turn_in_scope(
+        &mut self,
+        module: &ExecutionModuleDispatchBorrow,
+        ip: &mut usize,
+        fcalls: &mut i32,
+        steps: &mut u32,
+        mut terms: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
+    ) -> Result<bool, DispatchStop> {
         let small_arithmetic_ready = self.selected_small_arithmetic_ready();
         let debugger_entry_pending = self.process.debugger_entry_pending();
         let literal_vm_matches = self.proc_ctx.as_ref().is_some_and(|ctx| {
@@ -53,6 +83,7 @@ impl Dispatcher<'_, '_, '_> {
             let opcode = instruction.opcode();
             let mut next_ip = *ip + 1;
             let mut check_pressure = false;
+            let mut stop_burst = false;
             match opcode {
                 PackedOpcode::Label | PackedOpcode::Line => {
                     if module.activated_module().is_coverage_instrumented()
@@ -126,7 +157,7 @@ impl Dispatcher<'_, '_, '_> {
                     else {
                         return Ok(executed);
                     };
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
                     let mut head = self.process.nil_word;
@@ -154,7 +185,7 @@ impl Dispatcher<'_, '_, '_> {
                     else {
                         return Ok(executed);
                     };
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
                     let mut output = self.process.nil_word;
@@ -178,7 +209,7 @@ impl Dispatcher<'_, '_, '_> {
                     let Some(word) = self.packed_register_word(instruction.first_register()) else {
                         return Ok(executed);
                     };
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
                     let Some(class) =
@@ -208,7 +239,7 @@ impl Dispatcher<'_, '_, '_> {
                 | PackedOpcode::IsNeExact
                 | PackedOpcode::IsEqExactImm
                 | PackedOpcode::IsNeExactImm => {
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
                     let Some(left) = self.packed_register_word(instruction.first_register()) else {
@@ -252,8 +283,59 @@ impl Dispatcher<'_, '_, '_> {
                         next_ip = instruction.third();
                     }
                 }
+                PackedOpcode::PutList | PackedOpcode::PutTuple => {
+                    if !literal_vm_matches || self.process.resident_operand.is_some() {
+                        return Ok(executed);
+                    }
+                    let destination = if opcode == PackedOpcode::PutList {
+                        instruction.cons_destination()
+                    } else {
+                        instruction.first_register()
+                    };
+                    if !self.packed_destination_exists(destination) {
+                        return Ok(executed);
+                    }
+                    let Some(scope) = terms.as_deref_mut() else {
+                        return Ok(executed);
+                    };
+                    let built = if opcode == PackedOpcode::PutList {
+                        let Some(head) = instruction
+                            .cons_source(false)
+                            .and_then(|source| self.packed_build_word(bytecode, source))
+                        else {
+                            return Ok(executed);
+                        };
+                        let Some(tail) = instruction
+                            .cons_source(true)
+                            .and_then(|source| self.packed_build_word(bytecode, source))
+                        else {
+                            return Ok(executed);
+                        };
+                        scope.with_young_cursor(|cursor| cursor.alloc_cons(head, tail))
+                    } else {
+                        let Some(sources) = bytecode.tuple_operands(instruction.target()) else {
+                            return Ok(executed);
+                        };
+                        let mut words = smallvec::SmallVec::<[ProcessWord; 8]>::new();
+                        if words.try_reserve(sources.len()).is_err() {
+                            return Ok(executed);
+                        }
+                        for &source in sources {
+                            let Some(word) = self.packed_build_word(bytecode, source) else {
+                                return Ok(executed);
+                            };
+                            words.push(word);
+                        }
+                        scope.with_young_cursor(|cursor| cursor.alloc_tuple_from_slice(&words))
+                    };
+                    let Ok(Some(word)) = built else {
+                        return Ok(executed);
+                    };
+                    self.publish_packed_register(destination, word);
+                    check_pressure = true;
+                }
                 PackedOpcode::SelectVal | PackedOpcode::SelectTupleArity => {
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
                     let Some(word) = self.packed_register_word(instruction.first_register()) else {
@@ -290,7 +372,7 @@ impl Dispatcher<'_, '_, '_> {
                     next_ip = target;
                 }
                 PackedOpcode::TestArity => {
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
                     let Some(word) = self.packed_register_word(instruction.first_register()) else {
@@ -307,7 +389,7 @@ impl Dispatcher<'_, '_, '_> {
                     }
                 }
                 PackedOpcode::IsBoolean => {
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
                     let Some(word) = self.packed_register_word(instruction.first_register()) else {
@@ -408,6 +490,9 @@ impl Dispatcher<'_, '_, '_> {
                     self.process.restore_stack_words(frame.caller_stack_words);
                     self.process.scrub_unrestorable_y_tail();
                     *fcalls -= 1;
+                    // Do not carry the burst's marker admission past a newly
+                    // exposed pending debugger continuation.
+                    stop_burst = self.process.debugger_entry_pending();
                     check_pressure = true;
                 }
                 PackedOpcode::Allocate | PackedOpcode::AllocateHeap | PackedOpcode::TestHeap => {
@@ -477,10 +562,10 @@ impl Dispatcher<'_, '_, '_> {
                     else {
                         return Ok(executed);
                     };
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
-                    let Ok(word) = terms.small_word(value) else {
+                    let Ok(word) = terms.small(value) else {
                         return Ok(executed);
                     };
                     if opcode == PackedOpcode::GcArithmetic2 {
@@ -504,7 +589,7 @@ impl Dispatcher<'_, '_, '_> {
                 executed = true;
                 self.finish_successful_instruction_postlude_fast(ip, fcalls)?;
             }
-            if check_pressure && dreamvm_gc::young_alloc_pressure() {
+            if stop_burst || (check_pressure && dreamvm_gc::young_alloc_pressure()) {
                 return Ok(true);
             }
         }
@@ -550,7 +635,7 @@ impl Dispatcher<'_, '_, '_> {
     #[inline]
     fn packed_class(
         word: ProcessWord,
-        terms: &dreamvm_process::ProcessTermContext<'_>,
+        terms: &mut dreamvm_gc::ProcessTermScope<'_>,
         domain_qualified: &mut bool,
     ) -> Option<LexicalTermClass> {
         use dreamvm_term::DecodedExecutionWord as Word;
@@ -584,7 +669,7 @@ impl Dispatcher<'_, '_, '_> {
     fn packed_exact_immediate(
         word: ProcessWord,
         known_atom: bool,
-        terms: &dreamvm_process::ProcessTermContext<'_>,
+        terms: &mut dreamvm_gc::ProcessTermScope<'_>,
         domain_qualified: &mut bool,
     ) -> bool {
         use dreamvm_term::DecodedExecutionWord as Word;
@@ -606,7 +691,7 @@ impl Dispatcher<'_, '_, '_> {
     #[inline]
     fn packed_qualified_immediate(
         word: ProcessWord,
-        terms: &dreamvm_process::ProcessTermContext<'_>,
+        terms: &mut dreamvm_gc::ProcessTermScope<'_>,
         domain_qualified: &mut bool,
     ) -> bool {
         if !Self::packed_exact_immediate(word, false, terms, domain_qualified) {
@@ -615,17 +700,28 @@ impl Dispatcher<'_, '_, '_> {
         if !*domain_qualified {
             // These opcodes originally qualify even Small/Nil through a full
             // lexical read, unlike the scalar exact-comparison shortcut.
-            let mut valid = false;
-            if terms
-                .with_term_ref(word, &mut |term| valid = term.class().is_ok())
-                .is_err()
-                || !valid
+            if !terms
+                .with_term_ref(word, |term| term.class())
+                .is_ok_and(|class| class.is_ok())
             {
                 return false;
             }
             *domain_qualified = true;
         }
         true
+    }
+
+    #[inline]
+    fn packed_build_word(
+        &self,
+        bytecode: &dreamvm_code_server::ActivatedBytecode,
+        source: PackedValueSource,
+    ) -> Option<ProcessWord> {
+        match source {
+            PackedValueSource::X(index) => self.packed_register_word(Register::X(index)),
+            PackedValueSource::Y(index) => self.packed_register_word(Register::Y(index)),
+            PackedValueSource::Immediate(index) => bytecode.immediate(usize::from(index)),
+        }
     }
 
     #[inline]

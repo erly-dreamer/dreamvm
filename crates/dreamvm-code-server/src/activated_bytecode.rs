@@ -95,6 +95,22 @@ pub enum PackedOpcode {
     InitYregs = 39,
     /// Test an immediate Boolean under ordinary lexical read admission.
     IsBoolean = 40,
+    /// Build a fitting cons from register or qualified immediate operands.
+    PutList = 41,
+    /// Build a fitting tuple from a flat compiled operand slice.
+    PutTuple = 42,
+}
+
+/// One process-independent source for a compact construction operand.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum PackedValueSource {
+    /// Read one current X register.
+    X(u16),
+    /// Read one current Y register.
+    Y(u16),
+    /// Read the generation's qualified immediate pool.
+    Immediate(u16),
 }
 
 /// An eight-byte runtime instruction. Construction stays in the compiler.
@@ -228,6 +244,8 @@ impl PackedInsn {
             38 => PackedOpcode::Trim,
             39 => PackedOpcode::InitYregs,
             40 => PackedOpcode::IsBoolean,
+            41 => PackedOpcode::PutList,
+            42 => PackedOpcode::PutTuple,
             _ => PackedOpcode::ColdIr,
         }
     }
@@ -287,6 +305,34 @@ impl PackedInsn {
     #[inline]
     pub fn third_register(self) -> Register {
         if self.0 & (4 << 8) == 0 {
+            Register::X(self.third() as u16)
+        } else {
+            Register::Y(self.third() as u16)
+        }
+    }
+
+    /// Decode one of a cons instruction's compiled value sources.
+    #[must_use]
+    #[inline]
+    pub fn cons_source(self, right: bool) -> Option<PackedValueSource> {
+        let index = if right {
+            self.destination()
+        } else {
+            self.source()
+        } as u16;
+        match (self.0 >> (8 + 2 * u32::from(right))) & 3 {
+            0 => Some(PackedValueSource::X(index)),
+            1 => Some(PackedValueSource::Y(index)),
+            2 => Some(PackedValueSource::Immediate(index)),
+            _ => None,
+        }
+    }
+
+    /// Destination register of a cons construction.
+    #[must_use]
+    #[inline]
+    pub fn cons_destination(self) -> Register {
+        if self.0 & (16 << 8) == 0 {
             Register::X(self.third() as u16)
         } else {
             Register::Y(self.third() as u16)
@@ -369,6 +415,13 @@ pub struct ActivatedBytecode {
     select_ranges: Box<[SelectRange]>,
     select_cases: Box<[(u64, u32)]>,
     init_y_regs: Box<[u16]>,
+    tuple_ranges: Box<[OperandRange]>,
+    tuple_operands: Box<[PackedValueSource]>,
+}
+
+struct OperandRange {
+    start: u32,
+    len: u32,
 }
 
 struct SelectRange {
@@ -410,6 +463,8 @@ impl ActivatedBytecode {
         let mut select_ranges = Vec::new();
         let mut select_cases = Vec::new();
         let mut init_y_regs = Vec::new();
+        let mut tuple_ranges = Vec::new();
+        let mut tuple_operands = Vec::new();
         let mut instructions = Vec::new();
         instructions
             .try_reserve_exact(module.instructions.len())
@@ -600,6 +655,87 @@ impl ActivatedBytecode {
                         })
                     }
                 }
+                Instruction::PutList { head, tail, dst } => {
+                    let left = compile_value_source(
+                        module,
+                        atoms,
+                        literals,
+                        &mut immediates,
+                        &mut immediate_indices,
+                        head,
+                    )?;
+                    let right = compile_value_source(
+                        module,
+                        atoms,
+                        literals,
+                        &mut immediates,
+                        &mut immediate_indices,
+                        tail,
+                    )?;
+                    match (left, right) {
+                        (Some(left), Some(right)) => {
+                            let encode = |source| match source {
+                                PackedValueSource::X(index) => (index, 0_u8),
+                                PackedValueSource::Y(index) => (index, 1_u8),
+                                PackedValueSource::Immediate(index) => (index, 2_u8),
+                            };
+                            let (left, left_kind) = encode(left);
+                            let (right, right_kind) = encode(right);
+                            let (destination, is_y) = match dst {
+                                Register::X(index) => (*index, false),
+                                Register::Y(index) => (*index, true),
+                            };
+                            PackedInsn::fields(
+                                PackedOpcode::PutList,
+                                [left, right, destination],
+                                left_kind | (right_kind << 2) | (u8::from(is_y) << 4),
+                            )
+                        }
+                        _ => PackedInsn(0),
+                    }
+                }
+                Instruction::PutTuple { elements, dst } => {
+                    let mut selected = Vec::new();
+                    selected
+                        .try_reserve_exact(elements.len())
+                        .map_err(|_| allocation())?;
+                    let mut eligible = true;
+                    for value in elements {
+                        match compile_value_source(
+                            module,
+                            atoms,
+                            literals,
+                            &mut immediates,
+                            &mut immediate_indices,
+                            value,
+                        )? {
+                            Some(source) => selected.push(source),
+                            None => {
+                                eligible = false;
+                                break;
+                            }
+                        }
+                    }
+                    match (
+                        eligible,
+                        u32::try_from(tuple_ranges.len()),
+                        u32::try_from(tuple_operands.len()),
+                        u32::try_from(elements.len()),
+                    ) {
+                        (true, Ok(index), Ok(start), Ok(len))
+                            if start.checked_add(len).is_some() =>
+                        {
+                            tuple_ranges.try_reserve(1).map_err(|_| allocation())?;
+                            tuple_operands
+                                .try_reserve(selected.len())
+                                .map_err(|_| allocation())?;
+                            tuple_operands.extend_from_slice(&selected);
+                            tuple_ranges.push(OperandRange { start, len });
+                            PackedInsn::branch(PackedOpcode::PutTuple, *dst, index)
+                        }
+                        _ => PackedInsn(0),
+                    }
+                }
                 Instruction::SelectVal {
                     src: Operand::Register(source),
                     fail,
@@ -760,6 +896,8 @@ impl ActivatedBytecode {
             select_ranges: select_ranges.into_boxed_slice(),
             select_cases: select_cases.into_boxed_slice(),
             init_y_regs: init_y_regs.into_boxed_slice(),
+            tuple_ranges: tuple_ranges.into_boxed_slice(),
+            tuple_operands: tuple_operands.into_boxed_slice(),
         })
     }
 
@@ -792,6 +930,16 @@ impl ActivatedBytecode {
                 .binary_search_by_key(&key, |(key, _)| *key)
                 .map_or(range.fail, |index| cases[index].1) as usize,
         )
+    }
+
+    /// Borrow one tuple instruction's flat, process-independent operand list.
+    #[must_use]
+    #[inline]
+    pub fn tuple_operands(&self, index: usize) -> Option<&[PackedValueSource]> {
+        let range = self.tuple_ranges.get(index)?;
+        let start = range.start as usize;
+        self.tuple_operands
+            .get(start..start.checked_add(range.len as usize)?)
     }
 
     /// Borrow the exact authored Y-register list for one clear operation.
@@ -948,4 +1096,24 @@ fn append_select_range(
     cases.extend_from_slice(&selected);
     ranges.push(SelectRange { start, len, fail });
     Ok(Some(index))
+}
+
+fn compile_value_source(
+    module: &DreamModule,
+    atoms: &[dreamvm_term::AtomIndex],
+    literals: &dreamvm_term::ActivatedModuleLiteralCohort,
+    immediates: &mut Vec<dreamvm_term::ExecutionWord>,
+    indices: &mut HashMap<u64, u16>,
+    operand: &Operand,
+) -> Result<Option<PackedValueSource>, ActivatedExecutionModuleBuildRejection> {
+    Ok(match operand {
+        Operand::Register(Register::X(index)) => Some(PackedValueSource::X(*index)),
+        Operand::Register(Register::Y(index)) => Some(PackedValueSource::Y(*index)),
+        Operand::Literal(value) => match immediate_value(module, atoms, literals, value) {
+            Some(word) => {
+                intern_immediate(immediates, indices, word)?.map(PackedValueSource::Immediate)
+            }
+            None => None,
+        },
+    })
 }

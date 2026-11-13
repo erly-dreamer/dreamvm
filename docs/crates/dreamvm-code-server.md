@@ -205,7 +205,9 @@ selectors use flat sorted case storage with resolved targets; duplicate or
 unsupported authored cases retain canonical dispatch. Image-valued case tables
 keep the original selector transaction, even for an image of the empty tuple.
 Y-register clear lists
-likewise use flat activated side storage.
+likewise use flat activated side storage. Construction operands name current
+registers or qualified immediate-pool entries; compound process-specific
+coordinates remain under ordinary runtime preparation.
 The same generation owns per-function, per-product negative nomination facts.
 Only an exact-head settled source rejection can publish one. Successful native
 ownership, pending builds, missing text and transient errors cannot. These

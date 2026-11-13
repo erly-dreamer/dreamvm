@@ -78,7 +78,7 @@
 
 mod activated_bytecode;
 #[doc(hidden)]
-pub use activated_bytecode::{ActivatedBytecode, PackedInsn, PackedOpcode};
+pub use activated_bytecode::{ActivatedBytecode, PackedInsn, PackedOpcode, PackedValueSource};
 mod activated_module;
 pub mod application_bundle;
 mod archive_entry;

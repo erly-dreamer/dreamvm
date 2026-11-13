@@ -25,10 +25,12 @@ impl<'scope> ProcessTermContext<'scope> {
         self.borrow().is_encode_fenced()
     }
 
-    /// Lend the one current heap scope to a synchronous native operation.
+    /// Lend the one current heap scope to a synchronous runtime operation.
     ///
-    /// The checked scope loan closes before the operation can return a term view
-    /// or let its owner perform slot accounting, collection, or settlement.
+    /// The checked scope loan closes before the operation can return a term
+    /// view or let its owner collect, settle retained work or hand off execution.
+    /// Local register, stack and reduction bookkeeping may accompany scoped
+    /// reads or nonmoving construction without re-entering this lender.
     #[doc(hidden)]
     pub fn with_current_scope<R>(
         &self,

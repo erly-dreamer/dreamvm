@@ -47,7 +47,10 @@ The standalone `ProcessTable` remains
 unleased and resolves explicit target PIDs. `ProcessTermContext` lends the
 same exclusive heap through an unwind-safe `Cell` holding a typed reborrow of the exact
 `ProcessTermScope`; its guard restores the scope during unwinding. The nested
-scope shares the parent's segment and qualification state. Higher-ranked
+scope shares the parent's segment and qualification state. An interior
+interpreter burst borrows that same scope once; its original lender is restored
+before cold dispatch, collection or handoff. Actual domain admission remains
+lazy at the first qualified read. Higher-ranked
 readers prevent term views from escaping, so no read or construction
 capability survives mutation, collection or handoff. The executing resident's
 `ResidentSlotRequests` keeps preemptible GC/system one-shots separate from
