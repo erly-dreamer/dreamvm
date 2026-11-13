@@ -745,7 +745,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let action = match progress {
             Ok(Progress::Action(action)) => action,
-            Ok(Progress::BoundReached) => return RunningMapUpdateSettlement::Continue,
+            Ok(Progress::BoundReached) => {
+                return RunningMapUpdateSettlement::Retry {
+                    allocation_retry: false,
+                };
+            }
             Err(Failure::Allocation) => {
                 return RunningMapUpdateSettlement::Retry {
                     allocation_retry: true,
@@ -1649,8 +1653,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let action = match progress {
             Ok(Progress::Action(action)) => action,
             Ok(Progress::BoundReached) => {
-                // Retain the original opcode and re-enter it in this open slot.
-                return RunningGetMapElementsSettlement::Installed;
+                // The physical slice ends without renewing the logical turn.
+                return RunningGetMapElementsSettlement::Retry;
             }
             Err(Failure::Allocation | Failure::RootInventory) => {
                 return RunningGetMapElementsSettlement::Retry;

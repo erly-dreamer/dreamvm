@@ -328,7 +328,11 @@ Atomic map lookup, update and lexical preparation use their existing bounded
 physical work slices independently of the remaining allowance. Their virtual
 debits still account for scheduling work without adding public reductions.
 Private Service preserves progress until the original call or return checkpoint;
-a spent allowance cannot reduce every retry to one semantic event. Resident
+a spent allowance cannot reduce every retry to one semantic event. Map
+settlement batches retain their fixed advance bound after virtual exhaustion.
+Reaching that bound returns physical Service; successful same-slot root and
+promotion reentries share the existing bounded admission counter. These are
+composed physical bounds, not a new logical reduction checkpoint. Resident
 cohort detachment uses the remaining physical allowance and the same virtual
 debit, with its source retained across yields.
 

@@ -9748,7 +9748,20 @@ impl Scheduler {
                             request,
                         ) {
                             crate::process_kernel::RunningGetMapElementsSettlement::Installed => {
-                                continue;
+                                // Root admission can make progress without a debit.
+                                // Bound those reentries within this physical slice.
+                                if zero_charge_lexical_root_admissions < 128 {
+                                    zero_charge_lexical_root_admissions += 1;
+                                    continue;
+                                }
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
+                                    iteration_elapsed.map(|_| operand_materialization_elapsed),
+                                );
                             }
                             crate::process_kernel::RunningGetMapElementsSettlement::Retry => {
                                 break (
@@ -9783,7 +9796,10 @@ impl Scheduler {
                             &mut heap_scope,
                             request,
                         ) {
-                            crate::process_kernel::RunningMapUpdateSettlement::Continue => {
+                            crate::process_kernel::RunningMapUpdateSettlement::Continue
+                                if zero_charge_lexical_root_admissions < 128 =>
+                            {
+                                zero_charge_lexical_root_admissions += 1;
                                 continue;
                             }
                             crate::process_kernel::RunningMapUpdateSettlement::Completed => {
@@ -9791,9 +9807,12 @@ impl Scheduler {
                                 let _ = active_kernel.complete_lexical_semantic_service();
                                 continue;
                             }
-                            crate::process_kernel::RunningMapUpdateSettlement::Retry {
-                                allocation_retry,
-                            } => {
+                            result @ (crate::process_kernel::RunningMapUpdateSettlement::Continue
+                            | crate::process_kernel::RunningMapUpdateSettlement::Retry { .. }) => {
+                                let allocation_retry = matches!(result,
+                                    crate::process_kernel::RunningMapUpdateSettlement::Retry {
+                                        allocation_retry: true,
+                                    });
                                 let attempt = if allocation_retry {
                                     active_kernel
                                         .lexical_semantic_service_attempt()

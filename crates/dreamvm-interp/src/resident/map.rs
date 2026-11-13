@@ -981,7 +981,7 @@ enum MapUpdateSemanticPairStep {
 pub enum MapUpdateSettlementProgress {
     /// One original action needs publication or canonical service.
     Action(MapUpdateSettlementAction),
-    /// Uncharged stage transitions reach the original bounded drive limit.
+    /// Private semantic transitions reach the bounded physical drive limit.
     BoundReached,
 }
 
@@ -1261,7 +1261,7 @@ impl GetMapElementsSettlementRequest {
 pub enum GetMapElementsSettlementProgress {
     /// One original action needs publication or canonical service.
     Action(GetMapElementsSettlementAction),
-    /// Uncharged stage transitions reach the bounded drive limit.
+    /// Private semantic transitions reach the bounded physical drive limit.
     BoundReached,
 }
 
@@ -1631,7 +1631,8 @@ impl ProcessImpl {
 
     /// Consume successful private stages within the current open slot.
     /// Already-produced opcode progress is consumed exactly once. Allocation
-    /// refusal and exhausted reduction budgets retain their original stop.
+    /// refusal retains its original stop. Physical slices remain bounded even
+    /// after virtual work spends the original logical allowance.
     ///
     /// # Errors
     /// Returns the original driver's allocation or qualification refusal.
@@ -1651,7 +1652,7 @@ impl ProcessImpl {
             match action {
                 GetMapElementsSettlementAction::Service {
                     allocation_retry: false,
-                } if self.fcalls > 0 => {}
+                } => {}
                 action => return Ok(GetMapElementsSettlementProgress::Action(action)),
             }
         }
@@ -1976,6 +1977,7 @@ impl ProcessImpl {
             );
             GetMapElementsSettlementFailure::StaleRequest
         })?;
+
         self.resident_get_map_elements
             .as_deref_mut()
             .ok_or(GetMapElementsSettlementFailure::StaleRequest)?
@@ -7872,7 +7874,7 @@ impl ProcessImpl {
             match action {
                 MapUpdateSettlementAction::Service {
                     allocation_retry: false,
-                } if self.fcalls > 0 => {}
+                } => {}
                 action => return Ok(MapUpdateSettlementProgress::Action(action)),
             }
         }
