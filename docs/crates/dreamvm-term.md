@@ -78,12 +78,6 @@ current-domain and wire-identity checks. Geometry is reusable only while the
 segment retains its actual term-domain pin; structural validity alone cannot
 stand in for domain liveness.
 
-An immutable term-read loan retains one lazily opened published source across
-related class, list and tuple reads. Those facets share the original owner's
-source-qualified bodies: every word and selected child retains its own
-validation, while source setup is reused. The loan ends before any owner
-mutation, collection or handoff; a later loan observes refreshed geometry.
-
 The [term and heap design](../design/term/term-heap-kernel-migration.md) owns
 the cross-crate storage contract. The
 [holder inventory](../design/term/execution-word-holder-inventory.md) owns

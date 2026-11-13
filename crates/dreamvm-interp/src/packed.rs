@@ -56,147 +56,6 @@ impl Dispatcher<'_, '_, '_> {
         steps: &mut u32,
         mut terms: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
     ) -> Result<bool, DispatchStop> {
-        let mut executed = false;
-        loop {
-            // A writer can arm pressure. Stop before opening another reader
-            // or executing the next original source.
-            if self.process.gates.bits() != 0
-                || dreamvm_gc::young_alloc_pressure()
-                || self.process.debugger_entry_pending()
-                || *fcalls <= 1
-                || *steps >= SLOT_STEP_CAP - 1
-            {
-                return Ok(executed);
-            }
-            let building = module
-                .activated_module()
-                .bytecode()
-                .instruction(*ip)
-                .is_some_and(|instruction| {
-                    matches!(
-                        instruction.opcode(),
-                        PackedOpcode::PutList | PackedOpcode::PutTuple
-                    )
-                });
-            let advanced = if building {
-                false
-            } else {
-                match terms.as_deref_mut() {
-                    Some(scope) => scope.with_term_read_loan(|reader| {
-                        self.run_turn_with_read_loan(module, ip, fcalls, steps, Some(reader))
-                    })?,
-                    None => self.run_turn_with_read_loan(module, ip, fcalls, steps, None)?,
-                }
-            };
-            executed |= advanced;
-            // The immutable reader is gone before a possible writer opens.
-            // Recheck entry controls when Return exposes another continuation.
-            if self.process.gates.bits() != 0
-                || dreamvm_gc::young_alloc_pressure()
-                || self.process.debugger_entry_pending()
-                || *fcalls <= 1
-                || *steps >= SLOT_STEP_CAP - 1
-            {
-                return Ok(executed);
-            }
-            if !self.run_turn_build_one(module, ip, fcalls, steps, terms.as_deref_mut())? {
-                return Ok(executed);
-            }
-            executed = true;
-        }
-    }
-
-    #[inline(never)]
-    fn run_turn_build_one(
-        &mut self,
-        module: &ExecutionModuleDispatchBorrow,
-        ip: &mut usize,
-        fcalls: &mut i32,
-        steps: &mut u32,
-        terms: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
-    ) -> Result<bool, DispatchStop> {
-        let bytecode = module.activated_module().bytecode();
-        let Some(instruction) = bytecode.instruction(*ip) else {
-            return Ok(false);
-        };
-        let opcode = instruction.opcode();
-        if !matches!(opcode, PackedOpcode::PutList | PackedOpcode::PutTuple) {
-            return Ok(false);
-        }
-        let literal_vm_matches = self.proc_ctx.as_ref().is_some_and(|ctx| {
-            module
-                .activated_module()
-                .belongs_to_vm(ctx.services.identity_domain())
-        });
-        if !literal_vm_matches || self.process.resident_operand.is_some() {
-            return Ok(false);
-        }
-        let destination = if opcode == PackedOpcode::PutList {
-            instruction.cons_destination()
-        } else {
-            instruction.first_register()
-        };
-        if !self.packed_destination_exists(destination) {
-            return Ok(false);
-        }
-        let Some(scope) = terms else {
-            return Ok(false);
-        };
-        let built = if opcode == PackedOpcode::PutList {
-            let Some(head) = instruction
-                .cons_source(false)
-                .and_then(|source| self.packed_build_word(bytecode, source))
-            else {
-                return Ok(false);
-            };
-            let Some(tail) = instruction
-                .cons_source(true)
-                .and_then(|source| self.packed_build_word(bytecode, source))
-            else {
-                return Ok(false);
-            };
-            scope.with_young_cursor(|cursor| cursor.alloc_cons(head, tail))
-        } else {
-            let Some(sources) = bytecode.tuple_operands(instruction.target()) else {
-                return Ok(false);
-            };
-            let mut words = smallvec::SmallVec::<[ProcessWord; 8]>::new();
-            if words.try_reserve(sources.len()).is_err() {
-                return Ok(false);
-            }
-            for &source in sources {
-                let Some(word) = self.packed_build_word(bytecode, source) else {
-                    return Ok(false);
-                };
-                words.push(word);
-            }
-            scope.with_young_cursor(|cursor| cursor.alloc_tuple_from_slice(&words))
-        };
-        let Ok(Some(word)) = built else {
-            return Ok(false);
-        };
-        self.publish_packed_register(destination, word);
-
-        *ip += 1;
-        *steps += 1;
-        #[cfg(feature = "test-observability")]
-        {
-            dispatch_observation::note_instruction();
-            dispatch_observation::note_packed_instruction();
-        }
-        self.finish_successful_instruction_postlude_fast(ip, fcalls)?;
-        Ok(true)
-    }
-
-    #[inline(never)]
-    fn run_turn_with_read_loan(
-        &mut self,
-        module: &ExecutionModuleDispatchBorrow,
-        ip: &mut usize,
-        fcalls: &mut i32,
-        steps: &mut u32,
-        terms: Option<&dreamvm_term::RegionSetTermReadLoan<'_>>,
-    ) -> Result<bool, DispatchStop> {
         let small_arithmetic_ready = self.selected_small_arithmetic_ready();
         let debugger_entry_pending = self.process.debugger_entry_pending();
         let literal_vm_matches = self.proc_ctx.as_ref().is_some_and(|ctx| {
@@ -298,7 +157,7 @@ impl Dispatcher<'_, '_, '_> {
                     else {
                         return Ok(executed);
                     };
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
                     let mut head = self.process.nil_word;
@@ -326,7 +185,7 @@ impl Dispatcher<'_, '_, '_> {
                     else {
                         return Ok(executed);
                     };
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
                     let mut output = self.process.nil_word;
@@ -350,7 +209,7 @@ impl Dispatcher<'_, '_, '_> {
                     let Some(word) = self.packed_register_word(instruction.first_register()) else {
                         return Ok(executed);
                     };
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
                     let Some(class) =
@@ -380,7 +239,7 @@ impl Dispatcher<'_, '_, '_> {
                 | PackedOpcode::IsNeExact
                 | PackedOpcode::IsEqExactImm
                 | PackedOpcode::IsNeExactImm => {
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
                     let Some(left) = self.packed_register_word(instruction.first_register()) else {
@@ -448,7 +307,7 @@ impl Dispatcher<'_, '_, '_> {
                     let (Some((arity, tag, fail)), Some(word), Some(scope)) = (
                         bytecode.tagged_tuple_guard(instruction.target()),
                         self.packed_register_word(instruction.first_register()),
-                        terms,
+                        terms.as_deref_mut(),
                     ) else {
                         return Ok(executed);
                     };
@@ -461,9 +320,59 @@ impl Dispatcher<'_, '_, '_> {
                         next_ip = fail as usize;
                     }
                 }
-                PackedOpcode::PutList | PackedOpcode::PutTuple => return Ok(executed),
+                PackedOpcode::PutList | PackedOpcode::PutTuple => {
+                    if !literal_vm_matches || self.process.resident_operand.is_some() {
+                        return Ok(executed);
+                    }
+                    let destination = if opcode == PackedOpcode::PutList {
+                        instruction.cons_destination()
+                    } else {
+                        instruction.first_register()
+                    };
+                    if !self.packed_destination_exists(destination) {
+                        return Ok(executed);
+                    }
+                    let Some(scope) = terms.as_deref_mut() else {
+                        return Ok(executed);
+                    };
+                    let built = if opcode == PackedOpcode::PutList {
+                        let Some(head) = instruction
+                            .cons_source(false)
+                            .and_then(|source| self.packed_build_word(bytecode, source))
+                        else {
+                            return Ok(executed);
+                        };
+                        let Some(tail) = instruction
+                            .cons_source(true)
+                            .and_then(|source| self.packed_build_word(bytecode, source))
+                        else {
+                            return Ok(executed);
+                        };
+                        scope.with_young_cursor(|cursor| cursor.alloc_cons(head, tail))
+                    } else {
+                        let Some(sources) = bytecode.tuple_operands(instruction.target()) else {
+                            return Ok(executed);
+                        };
+                        let mut words = smallvec::SmallVec::<[ProcessWord; 8]>::new();
+                        if words.try_reserve(sources.len()).is_err() {
+                            return Ok(executed);
+                        }
+                        for &source in sources {
+                            let Some(word) = self.packed_build_word(bytecode, source) else {
+                                return Ok(executed);
+                            };
+                            words.push(word);
+                        }
+                        scope.with_young_cursor(|cursor| cursor.alloc_tuple_from_slice(&words))
+                    };
+                    let Ok(Some(word)) = built else {
+                        return Ok(executed);
+                    };
+                    self.publish_packed_register(destination, word);
+                    check_pressure = true;
+                }
                 PackedOpcode::SelectVal | PackedOpcode::SelectTupleArity => {
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
                     let Some(word) = self.packed_register_word(instruction.first_register()) else {
@@ -500,7 +409,7 @@ impl Dispatcher<'_, '_, '_> {
                     next_ip = target;
                 }
                 PackedOpcode::TestArity => {
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
                     let Some(word) = self.packed_register_word(instruction.first_register()) else {
@@ -517,7 +426,7 @@ impl Dispatcher<'_, '_, '_> {
                     }
                 }
                 PackedOpcode::IsBoolean => {
-                    let Some(terms) = terms else {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
                     let Some(word) = self.packed_register_word(instruction.first_register()) else {
@@ -690,10 +599,10 @@ impl Dispatcher<'_, '_, '_> {
                     else {
                         return Ok(executed);
                     };
-                    if terms.is_none() {
+                    let Some(terms) = terms.as_deref_mut() else {
                         return Ok(executed);
-                    }
-                    let Ok(word) = dreamvm_term::execution_word_proof().small(value) else {
+                    };
+                    let Ok(word) = terms.small(value) else {
                         return Ok(executed);
                     };
                     if opcode == PackedOpcode::GcArithmetic2 {
@@ -763,7 +672,7 @@ impl Dispatcher<'_, '_, '_> {
     #[inline]
     fn packed_class(
         word: ProcessWord,
-        terms: &dreamvm_term::RegionSetTermReadLoan<'_>,
+        terms: &mut dreamvm_gc::ProcessTermScope<'_>,
         domain_qualified: &mut bool,
     ) -> Option<LexicalTermClass> {
         use dreamvm_term::DecodedExecutionWord as Word;
@@ -797,7 +706,7 @@ impl Dispatcher<'_, '_, '_> {
     fn packed_exact_immediate(
         word: ProcessWord,
         known_atom: bool,
-        terms: &dreamvm_term::RegionSetTermReadLoan<'_>,
+        terms: &mut dreamvm_gc::ProcessTermScope<'_>,
         domain_qualified: &mut bool,
     ) -> bool {
         use dreamvm_term::DecodedExecutionWord as Word;
@@ -819,7 +728,7 @@ impl Dispatcher<'_, '_, '_> {
     #[inline]
     fn packed_qualified_immediate(
         word: ProcessWord,
-        terms: &dreamvm_term::RegionSetTermReadLoan<'_>,
+        terms: &mut dreamvm_gc::ProcessTermScope<'_>,
         domain_qualified: &mut bool,
     ) -> bool {
         if !Self::packed_exact_immediate(word, false, terms, domain_qualified) {

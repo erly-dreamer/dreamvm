@@ -47,10 +47,6 @@ helpers and publish only completed successful projections. Failed reads keep
 canonical error distinctions, including empty tuple projection. Scalar
 arithmetic shares the original checked evaluator and exact provider proof.
 One typed loan of the existing process scope spans each interior burst.
-Read-only portions reuse the scope's original immutable term reader. The
-reader closes before cursor construction, and a later reader opens against
-the committed geometry. Every reader/writer cycle rechecks pressure, gates
-and debugger entry before its next source, including after construction.
 Register and VM-qualified immediate list/tuple construction uses that scope's
 original YoungCursor transaction and accounting. Destinations exist before
 building, and only committed results publish; misses return to canonical

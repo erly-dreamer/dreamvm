@@ -7748,26 +7748,6 @@ proptest! {
                 SegmentStep::Read => {}
             }
             for word in roots.iter().chain(stale.iter()).copied() {
-                let (class, list, tuples) = segment.with_term_read_loan(|reader| {
-                    let class = reader.owner_lexical_class(word);
-                    let (mut tail, mut head) = (word, ExecutionWord::nil());
-                    let list = reader.project_list_cell_into(&mut tail, &mut head);
-                    let tuples: Vec<_> = [0, 1, 32].into_iter().map(|index| {
-                        let mut output = ExecutionWord::nil();
-                        let result = reader.project_tuple_element_into(word, index, &mut output);
-                        (result, output)
-                    }).collect();
-                    (class, (list, tail, head), tuples)
-                });
-                prop_assert_eq!(class, segment.owner_lexical_class(word));
-                let (mut tail, mut head) = (word, ExecutionWord::nil());
-                let expected = segment.owner().project_owner_list_cell_into(&mut tail, &mut head);
-                prop_assert_eq!(list, (expected, tail, head));
-                for (index, actual) in [0, 1, 32].into_iter().zip(tuples) {
-                    let mut output = ExecutionWord::nil();
-                    let result = segment.owner().project_owner_tuple_element_into(word, index, &mut output);
-                    prop_assert_eq!(actual, (result, output));
-                }
                 prop_assert_eq!(
                     segment.owner_lexical_class(word),
                     segment.owner().with_owner_term_ref(word, |term| term.class()),

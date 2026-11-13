@@ -163,11 +163,10 @@ fn lexical_cons_class_keeps_root_and_domain_rejections() {
         assert!(!matches!(expected, Ok(Ok(_))));
         assert_eq!(owner.owner_lexical_class(word), expected);
         let mut state = RegionSetSegmentState::default();
-        let segment = owner.open_segment(&mut state);
-        assert_eq!(segment.owner_lexical_class(word), expected);
-        segment.with_term_read_loan(|reader| {
-            assert_eq!(reader.owner_lexical_class(word), expected);
-        });
+        assert_eq!(
+            owner.open_segment(&mut state).owner_lexical_class(word),
+            expected
+        );
     }
 }
 

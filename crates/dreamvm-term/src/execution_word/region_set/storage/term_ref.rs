@@ -721,7 +721,7 @@ impl<'owner> RegionSetTermReadLoan<'owner> {
         }))
     }
 
-    pub(super) fn source_for<'loan>(
+    fn source_for<'loan>(
         &'loan self,
         decoded: DecodedExecutionWord,
     ) -> Result<Option<&'loan LiveB5Source<'owner>>, RegionSetTermRefRejection> {
@@ -733,22 +733,13 @@ impl<'owner> RegionSetTermReadLoan<'owner> {
         {
             return Ok(None);
         }
-        self.published_source().map(Some)
-    }
-
-    pub(super) fn published_source(
-        &self,
-    ) -> Result<&LiveB5Source<'owner>, RegionSetTermRefRejection> {
         if self.source.get().is_none() {
             let source = LiveB5Source::open_detach_in(self.owner, self.geometry.as_ref())
                 .map_err(map_root_storage_rejection)
                 .map_err(RegionSetTermRefRejection::Root)?;
             let _ = self.source.set(source);
         }
-        Ok(self
-            .source
-            .get()
-            .expect("a successful source opening fills the loan"))
+        Ok(self.source.get())
     }
 
     /// Lend one exact owner-joined word through this shared lexical source.
