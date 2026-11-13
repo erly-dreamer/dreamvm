@@ -12146,6 +12146,8 @@ impl Scheduler {
                                     unreachable!("a terminal collection cannot resume preparation")
                                 }
                             };
+                            #[cfg(feature = "test-observability")]
+                            let allocation_before = dreamvm_alloc::thread_allocations();
                             let root_plan = plan_running_gc_roots(
                                 active_kernel.process(),
                                 task,
@@ -12248,7 +12250,10 @@ impl Scheduler {
                                     #[cfg(feature = "test-observability")]
                                     committed_root_report
                                         .expect("a committed collection retains its verified report")
-                                        .record_committed_running_collection(slot.gc_root_observation);
+                                        .record_committed_running_collection(
+                                            slot.gc_root_observation,
+                                            dreamvm_alloc::thread_allocations() - allocation_before,
+                                        );
                                     if commit.retirement_incident {
                                         panic!("running collection retired a contained destructor panic");
                                     }

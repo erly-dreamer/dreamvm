@@ -677,6 +677,12 @@ Unread mailbox storage, detached message roles and shared backings must retain
 truthful accounting through collection, transfer and final release. Broader
 cold-family and literal-copy parity obligations remain open below.
 
+The test-only running-root counters also count allocation requests from root
+counting through completed collection and root writeback. An installed-provider
+real-bytecode control checks each warmed fitting Minor at this boundary, with
+fresh live Young data and retained Old data. BIF result construction and its
+completion holder precede the collection boundary and remain separate costs.
+
 ## Shutdown
 
 Any sibling can request the VM's shared halt transaction. Immediate halt

@@ -13,7 +13,7 @@
          self_heap_identity/0, self_offheap_identity/0,
          self_heap_gc/0, self_offheap_gc/0, alias_replies/1,
          monitor_cycles/1, monitor_alias_cycles/1, demonitor_gc_boundary/1,
-         server/0, relay/1, idle/0]).
+         server/0, relay/1, idle/0, minor_gc_rounds/1]).
 
 %% --- a gen_server-shaped call -------------------------------------------
 
@@ -240,3 +240,27 @@ monitor_alias_cycles(Target, N) ->
 demonitor_gc_boundary(Reference) ->
     true = erlang:demonitor(Reference),
     reached.
+
+%% Keep fresh data live across each fitting Minor, plus a genuinely Old list.
+%% Call the same internal primitive as the public wrapper, so record-option
+%% construction is outside this collector census. Results verify data and mode.
+minor_gc_rounds(N) ->
+    process_flag(min_heap_size, 8192),
+    process_flag(fullsweep_after, 65535),
+    Old = lists:seq(1, 32),
+    true = erlang:garbage_collect(),
+    true = erts_internal:garbage_collect(minor),
+    ExpectedSum = N * (N + 3) div 2,
+    ExpectedMinors = N + 1,
+    {32, ExpectedSum} = minor_gc_rounds(N, Old, 0),
+    {garbage_collection, Info} = process_info(self(), garbage_collection),
+    {minor_gcs, ExpectedMinors} = lists:keyfind(minor_gcs, 1, Info),
+    ok.
+
+minor_gc_rounds(0, Old, Sum) -> {length(Old), Sum};
+minor_gc_rounds(N, Old, Sum) ->
+    Box = minor_gc_box(N),
+    true = erts_internal:garbage_collect(minor),
+    minor_gc_rounds(N - 1, Old, Sum + element(2, Box)).
+
+minor_gc_box(N) -> {N, N + 1}.

@@ -9,6 +9,7 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunningProcessGcRootSnapshot {
     running_process_collections: u64,
+    collection_allocation_requests: u64,
     x_register_root_slots: u64,
     y_stack_root_slots: u64,
     other_root_slots: u64,
@@ -25,6 +26,15 @@ impl RunningProcessGcRootSnapshot {
     /// Ordinary running-process collections observed at slot boundaries.
     pub const fn running_process_collections(self) -> u64 {
         self.running_process_collections
+    }
+
+    /// Allocation requests across root counting, admission, collection and
+    /// original root writeback for completed running-process collections.
+    ///
+    /// The counter requires the observing global allocator. BIF invocation and
+    /// its retained completion precede this boundary and are excluded.
+    pub const fn collection_allocation_requests(self) -> u64 {
+        self.collection_allocation_requests
     }
 
     /// X-register slots presented across ordinary running-process collections.
@@ -92,6 +102,9 @@ impl RunningProcessGcRootSnapshot {
         self.running_process_collections = self
             .running_process_collections
             .saturating_add(other.running_process_collections);
+        self.collection_allocation_requests = self
+            .collection_allocation_requests
+            .saturating_add(other.collection_allocation_requests);
         self.x_register_root_slots = self
             .x_register_root_slots
             .saturating_add(other.x_register_root_slots);
@@ -125,6 +138,7 @@ pub(crate) struct RunningProcessGcRootCounters {
 
 /// Verified scalar composition of one committed ordinary collection.
 pub(crate) struct RunningProcessGcRootObservation {
+    pub(crate) allocation_requests: u64,
     pub(crate) x_register_slots: usize,
     pub(crate) y_stack_slots: usize,
     pub(crate) other_slots: usize,
@@ -141,6 +155,7 @@ impl RunningProcessGcRootCounters {
     #[inline]
     pub(crate) fn record_collection(&mut self, observation: RunningProcessGcRootObservation) {
         let RunningProcessGcRootObservation {
+            allocation_requests,
             x_register_slots,
             y_stack_slots,
             other_slots,
@@ -166,6 +181,9 @@ impl RunningProcessGcRootCounters {
 
         self.snapshot.running_process_collections =
             self.snapshot.running_process_collections.saturating_add(1);
+        self.snapshot.collection_allocation_requests = self
+            .snapshot.collection_allocation_requests
+            .saturating_add(allocation_requests);
         self.snapshot.x_register_root_slots = self
             .snapshot
             .x_register_root_slots
@@ -217,6 +235,7 @@ mod tests {
     fn stopped_scheduler_snapshots_merge_and_take_with_exact_composition() {
         let mut left = RunningProcessGcRootCounters::default();
         left.record_collection(RunningProcessGcRootObservation {
+            allocation_requests: 2,
             x_register_slots: 3,
             y_stack_slots: 2,
             other_slots: 5,
@@ -229,6 +248,7 @@ mod tests {
             inbox_back_slots: 1,
         });
         left.record_collection(RunningProcessGcRootObservation {
+            allocation_requests: 2,
             x_register_slots: 1,
             y_stack_slots: 4,
             other_slots: 2,
@@ -243,6 +263,7 @@ mod tests {
 
         let mut right = RunningProcessGcRootCounters::default();
         right.record_collection(RunningProcessGcRootObservation {
+            allocation_requests: 2,
             x_register_slots: 8,
             y_stack_slots: 1,
             other_slots: 3,
@@ -259,6 +280,7 @@ mod tests {
         merged.merge_from(right.take());
 
         assert_eq!(merged.running_process_collections(), 3);
+        assert_eq!(merged.collection_allocation_requests(), 6);
         assert_eq!(merged.x_register_root_slots(), 12);
         assert_eq!(merged.y_stack_root_slots(), 7);
         assert_eq!(merged.other_root_slots(), 10);

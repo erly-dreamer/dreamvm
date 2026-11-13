@@ -125,7 +125,10 @@ fn run_checked_probe_on_homes(
         }
     }
     if module_name == "eep76_priority_msg_test"
-        || matches!(entry, "self_heap_gc" | "self_offheap_gc")
+        || matches!(
+            entry,
+            "self_heap_gc" | "self_offheap_gc" | "minor_gc_rounds"
+        )
     {
         {
             let repr =
@@ -144,6 +147,7 @@ fn run_checked_probe_on_homes(
         .activate_portable_module(Arc::new(module))
         .expect("activate the effect probes");
     let function = scheduler.atom_table().intern(entry).expect("probe entry");
+    let args_count_for_gc = args.first().copied().unwrap_or(0).saturating_sub(8);
     let args = args
         .iter()
         .map(|n| OwnedTerm::portable_small(*n).expect("a small integer argument"))
@@ -169,9 +173,26 @@ fn run_checked_probe_on_homes(
     let mut trail = Vec::new();
     let mut drained = 0_u32;
     let mut sibling_active = false;
+    let mut gc_census = scheduler.running_process_gc_root_observation();
+    let mut warmed_gc_checks = 0;
     for turn in 0..2_000_000 {
         let home = turn % scheduler_count;
         let step = schedulers[home].run_one();
+        if entry == "minor_gc_rounds" {
+            let next = schedulers[home].running_process_gc_root_observation();
+            let completed =
+                next.running_process_collections() - gc_census.running_process_collections();
+            if completed != 0 && gc_census.running_process_collections() >= 8 {
+                assert_eq!(
+                    next.collection_allocation_requests()
+                        - gc_census.collection_allocation_requests(),
+                    0,
+                    "warmed complete scheduler collection allocates"
+                );
+                warmed_gc_checks += completed;
+            }
+            gc_census = next;
+        }
         sibling_active |= home != entry_home && !matches!(&step, RunResult::Drained);
         if trail.len() < 12 {
             trail.push(format!("{step:?}").chars().take(160).collect::<String>());
@@ -224,6 +245,9 @@ fn run_checked_probe_on_homes(
         scheduler_count == 1 || sibling_active,
         "the real child executes on a sibling"
     );
+    if entry == "minor_gc_rounds" {
+        assert!(warmed_gc_checks >= u64::try_from(args_count_for_gc).unwrap_or(0));
+    }
     Run {
         mallocs: dreamvm_alloc::thread_allocations() - before,
         counts: effect_counters::take(),
@@ -817,4 +841,32 @@ fn pinned_otp_gen_server_calls_use_fitting_sibling_relationships() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+#[test]
+fn warmed_fitting_minor_collections_do_not_allocate() {
+    let _observation = GLOBAL.observe_global().expect("installed test provider");
+    let before = dreamvm_alloc::thread_allocations();
+    let control = std::hint::black_box(vec![0_u8; 128]);
+    assert!(dreamvm_alloc::thread_allocations() > before);
+    drop(control);
+    let before = dreamvm_alloc::thread_allocations();
+    let allocator = dreamvm_alloc::capture_allocator();
+    let mut control = allocator_api2::vec::Vec::new_in(allocator);
+    control
+        .try_reserve_exact(128)
+        .expect("positive direct allocation");
+    control.push(1_u8);
+    std::hint::black_box(&control);
+    assert!(dreamvm_alloc::thread_allocations() > before);
+    drop(control);
+    let cost = per_round("minor_gc_rounds", |n| vec![n]);
+    cost.report("fitting_minor");
+    // The primitive's BIF invocation still constructs its atom result and
+    // owns a retained completion. Each warmed collection itself is checked
+    // above, from complete root counting through committed root writeback.
+    assert!(
+        cost.mallocs <= 2.0,
+        "unexpected work outside collection: {cost:?}"
+    );
 }

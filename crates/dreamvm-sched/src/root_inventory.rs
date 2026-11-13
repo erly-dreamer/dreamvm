@@ -282,12 +282,14 @@ impl RootReport {
     pub(crate) fn record_committed_running_collection(
         self,
         counters: &mut crate::gc_root_observation::RunningProcessGcRootCounters,
+        allocation_requests: u64,
     ) {
         assert_eq!(self.lifecycle, RootLifecycle::Running);
         let x = self.counts.get(RootCategory::XRegister);
         let y = self.counts.get(RootCategory::YStack);
         counters.record_collection(
             crate::gc_root_observation::RunningProcessGcRootObservation {
+                allocation_requests,
                 x_register_slots: x,
                 y_stack_slots: y,
                 other_slots: self.counts.total() - x - y,
