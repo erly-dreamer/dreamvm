@@ -58,6 +58,27 @@ enum RustHostSendTraceAdvance {
 }
 
 impl ProcessKernel {
+    #[cfg(feature = "beam")]
+    pub(crate) fn split_rust_host_gc_owner_with_collection_scratch<'scope>(
+        &'scope mut self,
+        pid: &'scope DreamPid,
+        directory: DirectoryGeneration,
+        purpose: crate::host_attachment::RustHostEffectPurpose,
+    ) -> Result<
+        (
+            &'scope mut ProcessState,
+            &'scope mut ResidentStore,
+            RustHostNativeOwnerAuthority<'scope>,
+            &'scope mut dreamvm_gc::ProcessGcScratch,
+        ),
+        RustHostGcBlock,
+    > {
+        self.split_rust_host_gc_owner_with_workspaces_for_source(
+            pid, directory, purpose, None, None,
+        )
+        .map(|(state, residents, native, _build, gc)| (state, residents, native, gc))
+    }
+
     /// Split one exact Rust-host resident from its opaque execution owner.
     ///
     /// This is deliberately separate from taskless absence authority. The
@@ -124,6 +145,34 @@ impl ProcessKernel {
         ),
         RustHostGcBlock,
     > {
+        self.split_rust_host_gc_owner_with_workspaces_for_source(
+            pid,
+            directory,
+            purpose,
+            retained_send,
+            owner_exit_prefix,
+        )
+        .map(|(state, residents, native, build, _gc)| (state, residents, native, build))
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn split_rust_host_gc_owner_with_workspaces_for_source<'scope>(
+        &'scope mut self,
+        pid: &'scope DreamPid,
+        directory: DirectoryGeneration,
+        purpose: crate::host_attachment::RustHostEffectPurpose,
+        retained_send: Option<HostAttachmentKey>,
+        owner_exit_prefix: Option<HostAttachmentKey>,
+    ) -> Result<
+        (
+            &'scope mut ProcessState,
+            &'scope mut ResidentStore,
+            RustHostNativeOwnerAuthority<'scope>,
+            &'scope mut Option<dreamvm_gc::ProcessHeap>,
+            &'scope mut dreamvm_gc::ProcessGcScratch,
+        ),
+        RustHostGcBlock,
+    > {
         let Self {
             state,
             residents,
@@ -141,6 +190,7 @@ impl ProcessKernel {
             pending_quiescence_acks: _,
             pending_selected_timer_delivery: _,
             scratch_build_heap,
+            gc_scratch,
             pending_selected_off_vm_call: _,
             pending_selected_off_vm_send: _,
             pending_selected_host_relationship: _,
@@ -224,6 +274,7 @@ impl ProcessKernel {
                 pid,
             },
             scratch_build_heap,
+            gc_scratch,
         ))
     }
 
@@ -4638,6 +4689,7 @@ impl ProcessKernel {
             residents,
             host_attachments,
             fibers,
+            gc_scratch,
             ..
         } = self;
         if native_selected_holder_root_authority(
@@ -4727,11 +4779,13 @@ impl ProcessKernel {
                     .expect("the exact native owner remains held through collection");
                     let process_off_heap = process.message_queue_data_off_heap();
                     let mut zero_roots = None;
-                    let outcome = heap.collect_region_roots_with_admission(
+                    let outcome = heap.collect_region_roots_with_scratch(
                         term_lease,
+                        None,
                         phase
                             .take()
                             .expect("native collection retains its admission"),
+                        gc_scratch,
                         |admission| {
                             let (roots, zero, refresh) = admit_native_selected_process_roots(
                                 process,

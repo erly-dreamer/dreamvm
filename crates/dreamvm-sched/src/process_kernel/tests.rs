@@ -893,7 +893,7 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
                 &limit,
                 None,
                 |scope| {
-                    let (_task, mut source, mut resident) = scope.into_parts();
+                    let (_task, mut source, mut resident, _) = scope.into_parts();
                     assert_eq!(&resident.process().pid, &sender);
                     let route = resident
                         .context
@@ -1073,7 +1073,7 @@ fn bound_receive_hands_pending_unlink_exit_to_service() {
                     &limit,
                     None,
                     |scope| {
-                        let (task, _heap, mut resident) = scope.into_parts();
+                        let (task, _heap, mut resident, _) = scope.into_parts();
                         let module = task.module.module();
                         let entry = module
                             .resolve_function(&erly_symbols::Atom::known("receive_one"), 0)
@@ -1232,7 +1232,7 @@ fn current_stateless_result_refreshes_allocation_occupancy_without_erasing_debt(
                     &limit,
                     None,
                     |scope| {
-                        let (task, mut heap, mut resident) = scope.into_parts();
+                        let (task, mut heap, mut resident, _) = scope.into_parts();
                         let (capacity, occupied) = heap.young_allocation_pressure_base();
                         dreamvm_gc::arm_alloc_pressure_cap(capacity, occupied);
                         dreamvm_gc::set_stack_words(7);
@@ -1413,7 +1413,7 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                 &limit,
                 None,
                 |scope| {
-                    let (task, mut source, mut resident) = scope.into_parts();
+                    let (task, mut source, mut resident, _) = scope.into_parts();
                     let process = resident.process_mut();
                     process
                         .try_reserve_selected_process_monitor_origin()
@@ -1606,7 +1606,7 @@ fn accepted_stopped_send_panic_keeps_one_message_and_wakes_receiver() {
                     &limit,
                     None,
                     |scope| {
-                        let (_, mut source, mut resident) = scope.into_parts();
+                        let (_, mut source, mut resident, _) = scope.into_parts();
                         let message = source.nil();
                         let route = resident
                             .context
@@ -2989,7 +2989,7 @@ fn selected_active_halt_scope_panic_closes_before_resuming_original_incident() {
                     &environment.dist_buf_busy_limit,
                     None,
                     |scope| {
-                        let (_task, _heap, mut active) = scope.into_parts();
+                        let (_task, _heap, mut active, _) = scope.into_parts();
                         active.remove_halted().expect("select transient Halt");
                         std::panic::panic_any("active Halt scope incident");
                     },
@@ -8067,7 +8067,7 @@ fn postpublication_parent_retires_trap_after_lease_and_keeps_first_incident() {
     active.store(true, Ordering::SeqCst);
     kernel
         .drive_next_beam(1, &std::sync::atomic::AtomicU64::new(0), |scope| {
-            let (task, mut heap, mut owner) = scope.into_parts();
+            let (task, mut heap, mut owner, _) = scope.into_parts();
             let mut containment = owner
                 .prepare_running_process_bif_postpublication_containment()
                 .unwrap();

@@ -6824,7 +6824,7 @@ impl Scheduler {
             let run_slice = |scope: crate::process_kernel::ActiveBeamKernelScope<'_>| {
                 let mut slot_guard = slot.borrow_mut();
                 let slot = &mut *slot_guard;
-                let (task, mut heap_scope, mut active_kernel) = scope.into_parts();
+                let (task, mut heap_scope, mut active_kernel, gc_scratch) = scope.into_parts();
 
                 // Timer expiry can publish Store membership directly without
                 // a mailbox wakeup. Consume its continuation under this exact
@@ -12171,10 +12171,11 @@ impl Scheduler {
                                         root_plan,
                                         |term_lease, inventory| {
                                             let mut retained_zero_roots = None;
-                                            let outcome = heap_scope.collect_region_roots_with_admission_lexical(
+                                            let outcome = heap_scope.collect_region_roots_with_scratch(
                                                 term_lease,
-                                                &capability,
+                                                Some(&capability),
                                                 admission,
+                                                gc_scratch,
                                                 |admission| {
                                                     let inventory = inventory.admit(admission)?;
                                                     #[cfg(feature = "test-observability")]

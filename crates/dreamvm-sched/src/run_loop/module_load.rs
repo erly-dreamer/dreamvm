@@ -1084,7 +1084,7 @@ mod tests {
                     .max(1),
                 &query_environment.dist_buf_busy_limit,
                 |scope| {
-                    let (task, _heap_scope, active) = scope.into_parts();
+                    let (task, _heap_scope, active, _) = scope.into_parts();
                     assert_eq!(active.process().pid, target);
                     slot.apply_autoload_completion(&active, task, &target);
                     assert!(task.interp.failed_autoload.is_none());

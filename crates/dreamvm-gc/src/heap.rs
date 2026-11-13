@@ -50,7 +50,7 @@ mod fence;
 mod literal_area_scan;
 mod scope_dictionary;
 pub use collection::{
-    ProcessRegionCollectionAdmission, ProcessRegionCollectionAdmissionStage,
+    ProcessGcScratch, ProcessRegionCollectionAdmission, ProcessRegionCollectionAdmissionStage,
     ProcessRegionCollectionFailure, ProcessRegionCollectionOutcome, ProcessRegionCollectionRequest,
     ProcessRegionDeferredCollection, ProcessRegionLiteralMessageCarrier,
     ProcessRegionLiteralMessageFragmentAccounting, ProcessRegionMaxHeapAdmission,

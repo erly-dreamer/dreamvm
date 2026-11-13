@@ -62,6 +62,7 @@ pub use term_build::{
     SelectedTermBuildStep,
 };
 mod collection;
+pub use collection::RegionSetGcScratch;
 mod detach;
 mod detach_output;
 mod detach_source;
@@ -10644,6 +10645,45 @@ impl RegionSetOwner {
         )
     }
 
+    /// Collect with reusable workspace lent by the actual scheduler worker.
+    ///
+    /// Complete roots, admission, Fragment remaps and flat-merge refresh keep
+    /// their ordinary transaction. The workspace retains only cleared buffers.
+    ///
+    /// # Errors
+    /// Returns the same precommit domain, root, admission and storage refusals
+    /// as ordinary collection, leaving the original owner unchanged.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn compact_stopped_roots_with_scratch(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        roots: &mut [ExecutionWord],
+        excluded: Option<RegionSetCollectionRootSelection<'_>>,
+        fragments: &dyn RegionSetRetainedFragmentSource,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+        select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
+        scratch: &mut RegionSetGcScratch,
+    ) -> Result<
+        Result<RegionSetCollectionCommit, RegionSetDeferredCollection>,
+        RegionSetCollectionRejection,
+    > {
+        self.compact_stopped_roots_with_flat_merge_refresh_inner_in_scratch(
+            lease,
+            kind,
+            roots,
+            excluded,
+            fragments,
+            flat_merge,
+            admit,
+            select_layout,
+            RelocationFaultSelector::default(),
+            scratch,
+        )
+    }
+
     /// Collect and refresh an active Flat merge only from the actual original
     /// and rewritten root buffers. Raw semantic refresh cannot carry its proof.
     ///
@@ -10695,6 +10735,37 @@ impl RegionSetOwner {
         Result<RegionSetCollectionCommit, RegionSetDeferredCollection>,
         RegionSetCollectionRejection,
     > {
+        self.compact_stopped_roots_with_flat_merge_refresh_inner_in_scratch(
+            lease,
+            kind,
+            roots,
+            excluded,
+            fragments,
+            flat_merge,
+            admit,
+            select_layout,
+            faults,
+            &mut RegionSetGcScratch::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compact_stopped_roots_with_flat_merge_refresh_inner_in_scratch(
+        &mut self,
+        lease: &SchedulerTermLease,
+        kind: RegionSetCollectionKind,
+        roots: &mut [ExecutionWord],
+        excluded: Option<RegionSetCollectionRootSelection<'_>>,
+        fragments: &dyn RegionSetRetainedFragmentSource,
+        flat_merge: Option<RegionSetFlatMergeCollectionRefresh<'_>>,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+        select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
+        faults: RelocationFaultSelector,
+        scratch: &mut RegionSetGcScratch,
+    ) -> Result<
+        Result<RegionSetCollectionCommit, RegionSetDeferredCollection>,
+        RegionSetCollectionRejection,
+    > {
         match excluded {
             Some(RegionSetCollectionRootSelection::Range(range))
                 if range.checked_end(roots.len()).is_none() =>
@@ -10740,7 +10811,7 @@ impl RegionSetOwner {
             .map_err(|_| RegionSetCollectionRejection::AllocationFailure)?;
 
         self.with_owned(|owner| {
-            match owner.collect_stopped_inner_with_fragments(
+            match owner.collect_stopped_inner_with_fragments_in_scratch(
                 Some(lease),
                 input,
                 kind.into(),
@@ -10749,6 +10820,7 @@ impl RegionSetOwner {
                 fragments,
                 admit,
                 select_layout,
+                scratch,
             ) {
                 Ok(B5CollectionOutcome::Collected(success)) => {
                     if let Some(refresh) = flat_merge {

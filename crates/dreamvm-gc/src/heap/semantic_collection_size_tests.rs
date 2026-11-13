@@ -867,6 +867,7 @@ fn admitted_collection_refuses_without_changing_original_heap_or_roots() {
             ProcessRegionPostCollection::none(),
             None,
             None,
+            &mut ProcessGcScratch::default(),
         )
         .unwrap();
     drop(roots);
@@ -920,6 +921,7 @@ fn admitted_collection_resumes_once_after_original_policy_and_source_validation(
             ProcessRegionPostCollection::none(),
             None,
             None,
+            &mut ProcessGcScratch::default(),
         )
         .unwrap();
     drop(roots);
@@ -942,6 +944,7 @@ fn admitted_collection_resumes_once_after_original_policy_and_source_validation(
             ProcessRegionPostCollection::none(),
             None,
             None,
+            &mut ProcessGcScratch::default(),
         )
         .unwrap_err();
     drop(roots);
@@ -959,6 +962,7 @@ fn admitted_collection_resumes_once_after_original_policy_and_source_validation(
             ProcessRegionPostCollection::none(),
             None,
             None,
+            &mut ProcessGcScratch::default(),
         )
         .unwrap();
     drop(roots);
@@ -1016,6 +1020,7 @@ fn preliminary_minor_admission_keeps_its_own_blocks_before_full() {
             ProcessRegionPostCollection::none(),
             None,
             None,
+            &mut ProcessGcScratch::default(),
         )
         .unwrap();
     drop(roots);
@@ -1045,6 +1050,7 @@ fn preliminary_minor_admission_keeps_its_own_blocks_before_full() {
             ProcessRegionPostCollection::none(),
             None,
             None,
+            &mut ProcessGcScratch::default(),
         )
         .unwrap();
     drop(roots);
@@ -1173,6 +1179,7 @@ fn off_heap_binary_collection_excludes_semantic_words_through_generations() {
                     ProcessRegionPostCollection::none(),
                     Some(RegionSetCollectionRootRange::new(1, 2)),
                     None,
+                    &mut ProcessGcScratch::default(),
                 )
                 .unwrap();
             drop(roots);
@@ -1409,6 +1416,7 @@ fn empty_admitted_collection_publishes_selected_limits_only_after_resume() {
             ProcessRegionPostCollection::none(),
             None,
             None,
+            &mut ProcessGcScratch::default(),
         )
         .unwrap();
     let ProcessRegionCollectionOutcome::Deferred(deferred) = outcome else {
@@ -1424,6 +1432,7 @@ fn empty_admitted_collection_publishes_selected_limits_only_after_resume() {
             ProcessRegionPostCollection::none(),
             None,
             None,
+            &mut ProcessGcScratch::default(),
         )
         .unwrap();
     assert!(matches!(

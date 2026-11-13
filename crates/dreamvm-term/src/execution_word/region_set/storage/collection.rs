@@ -154,6 +154,75 @@ impl B5Reachability {
     }
 }
 
+/// Reusable collection workspace owned by one scheduler worker.
+///
+/// Cached buffers retain no roots, publication marker or cold payload. Their
+/// allocation origin remains the original workspace producer. Direct buffers
+/// that grow into an actual process heap remain on the process owner's route.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RegionSetGcScratch {
+    young: Option<DirectBuffer>,
+}
+
+impl RegionSetGcScratch {
+    const RETAINED_BYTES_LIMIT: usize = 256 * 1024;
+
+    /// Release all cached backing. This does not collect or mutate a heap.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_young_identity_for_test(&self) -> Option<(usize, usize)> {
+        self.young.as_ref().map(|young| {
+            assert!(young.words.is_empty() && young.starts.is_empty());
+            (young.words.as_ptr().addr(), young.starts.as_ptr().addr())
+        })
+    }
+
+    fn prepare_young(&mut self, words: usize) -> Result<DirectBuffer, B5BuildRejection> {
+        let mut young = match self.young.take() {
+            Some(young) => young,
+            None => {
+                let allocator = dreamvm_alloc::with_current_category(
+                    dreamvm_alloc::AllocationCategory::Other,
+                    capture_allocator,
+                );
+                DirectBuffer::prepare(0, &allocator)?
+            }
+        };
+        debug_assert!(young.words.is_empty() && young.starts.is_empty());
+        let starts = packed_start_bytes(words)?;
+        young
+            .words
+            .try_reserve_exact(words)
+            .map_err(|_| B5BuildRejection::AllocationFailure)?;
+        young
+            .starts
+            .try_reserve_exact(starts)
+            .map_err(|_| B5BuildRejection::AllocationFailure)?;
+        young
+            .words
+            .resize_with(words, ObjectStorageWord::uninitialized);
+        young.starts.resize(starts, 0);
+        Ok(young)
+    }
+
+    fn recycle_young(&mut self, mut young: DirectBuffer) {
+        young.words.clear();
+        young.starts.clear();
+        let bytes = young
+            .words
+            .capacity()
+            .saturating_mul(core::mem::size_of::<ObjectStorageWord>())
+            .saturating_add(young.starts.capacity());
+        if bytes <= Self::RETAINED_BYTES_LIMIT {
+            self.young = Some(young);
+        }
+    }
+}
+
 pub(super) struct RetainedYoungCollectionDraft {
     young: DirectBuffer,
     marker: PublicationTargetMarker,
@@ -716,6 +785,36 @@ impl RegionSetOwner {
         admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
         select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
     ) -> Result<B5CollectionOutcome, B5CollectionFailure> {
+        self.collect_stopped_inner_with_fragments_in_scratch(
+            lease,
+            roots,
+            mode,
+            excluded,
+            faults,
+            fragments,
+            admit,
+            select_layout,
+            &mut RegionSetGcScratch::default(),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_large_err,
+        reason = "collection workspace is lent through the original transaction"
+    )]
+    pub(super) fn collect_stopped_inner_with_fragments_in_scratch(
+        self,
+        lease: Option<&SchedulerTermLease>,
+        roots: Box<[ExecutionWord]>,
+        mode: B5CollectionMode,
+        excluded: Option<RegionSetCollectionRootSelection<'_>>,
+        faults: RelocationFaultSelector,
+        fragments: &dyn RegionSetRetainedFragmentSource,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+        select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
+        scratch: &mut RegionSetGcScratch,
+    ) -> Result<B5CollectionOutcome, B5CollectionFailure> {
         let mut admit = Some(admit);
         let mut select_layout = Some(select_layout);
         let mut empty_floor = None;
@@ -780,7 +879,7 @@ impl RegionSetOwner {
             });
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.relocation_attempts += 1);
-        let prepared = match self.prepare_stopped_collection_with_fragments(
+        let prepared = match self.prepare_stopped_collection_with_fragments_in_scratch(
             lease,
             &roots,
             mode,
@@ -796,6 +895,7 @@ impl RegionSetOwner {
                     select_layout.take().expect("one admitted layout selection")(facts)
                 })
             },
+            scratch,
         ) {
             Ok(PreparedB5CollectionAttempt::Ready(prepared)) => prepared,
             Ok(PreparedB5CollectionAttempt::Deferred(trace)) => {
@@ -815,13 +915,26 @@ impl RegionSetOwner {
         };
 
         Ok(B5CollectionOutcome::Collected(
-            self.commit_prepared_collection(prepared),
+            self.commit_prepared_collection_in_scratch(prepared, scratch),
         ))
     }
 
     pub(super) fn commit_prepared_collection(
+        self,
+        prepared: PreparedB5Collection,
+    ) -> B5CollectionSuccess {
+        self.commit_prepared_collection_in_scratch(prepared, &mut RegionSetGcScratch::default())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_large_err,
+        reason = "collection workspace is lent through the original transaction"
+    )]
+    pub(super) fn commit_prepared_collection_in_scratch(
         mut self,
         prepared: PreparedB5Collection,
+        scratch: &mut RegionSetGcScratch,
     ) -> B5CollectionSuccess {
         let PreparedB5Collection {
             candidate,
@@ -836,12 +949,14 @@ impl RegionSetOwner {
                     PreparedB5MinorDestination::Growing(candidate),
                     minor,
                     retirement,
+                    scratch,
                 ),
             PreparedB5CollectionCandidate::RetainedMinor { destination, minor } => self
                 .commit_in_place_minor(
                     PreparedB5MinorDestination::Retained(destination),
                     minor,
                     retirement,
+                    scratch,
                 ),
             PreparedB5CollectionCandidate::Replacement(mut candidate) => self
                 .commit_stopped_replacement(
@@ -867,6 +982,7 @@ impl RegionSetOwner {
         mut destination: PreparedB5MinorDestination,
         minor: PreparedB5Minor,
         retirement: B5RetirementPlan,
+        scratch: &mut RegionSetGcScratch,
     ) -> Option<B5RetirementIncident> {
         #[cfg(feature = "test-observability")]
         let candidate_bytes = match &destination {
@@ -1058,6 +1174,9 @@ impl RegionSetOwner {
                     candidate_bytes,
                 },
             );
+        }
+        if let PreparedB5MinorDestination::Retained(stage) = destination {
+            scratch.recycle_young(stage.young);
         }
         incident
     }
@@ -1345,6 +1464,36 @@ impl RegionSetOwner {
         admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
         select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
     ) -> Result<PreparedB5CollectionAttempt, B5RelocationRejection> {
+        self.prepare_stopped_collection_with_fragments_in_scratch(
+            lease,
+            roots,
+            mode,
+            excluded_selection,
+            faults,
+            fragments,
+            admit,
+            select_layout,
+            &mut RegionSetGcScratch::default(),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_large_err,
+        reason = "collection workspace is lent through the original transaction"
+    )]
+    pub(super) fn prepare_stopped_collection_with_fragments_in_scratch(
+        &self,
+        lease: Option<&SchedulerTermLease>,
+        roots: &[ExecutionWord],
+        mode: B5CollectionMode,
+        excluded_selection: Option<RegionSetCollectionRootSelection<'_>>,
+        faults: &RelocationFaultSelector,
+        fragments: &dyn RegionSetRetainedFragmentSource,
+        admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
+        select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
+        scratch: &mut RegionSetGcScratch,
+    ) -> Result<PreparedB5CollectionAttempt, B5RelocationRejection> {
         faults.check(RelocationFaultPoint::BeforePlanning)?;
         let excluded_selection = match excluded_selection {
             Some(RegionSetCollectionRootSelection::Range(range)) => {
@@ -1602,8 +1751,8 @@ impl RegionSetOwner {
             )?,
             destination_young_words: geometry.destination_young_words,
         });
-        self.finish_stopped_collection_trace_with_fragments(
-            lease, roots, source, &mut trace, floor, None, fragments, faults,
+        self.finish_stopped_collection_trace_with_fragments_in_scratch(
+            lease, roots, source, &mut trace, floor, None, fragments, faults, scratch,
         )
         .map(PreparedB5CollectionAttempt::Ready)
     }
@@ -1703,6 +1852,36 @@ impl RegionSetOwner {
         fragments: &dyn RegionSetRetainedFragmentSource,
         faults: &RelocationFaultSelector,
     ) -> Result<PreparedB5Collection, B5RelocationRejection> {
+        self.finish_stopped_collection_trace_with_fragments_in_scratch(
+            lease,
+            roots,
+            source,
+            trace,
+            young_capacity_floor,
+            released_area,
+            fragments,
+            faults,
+            &mut RegionSetGcScratch::default(),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_large_err,
+        reason = "collection workspace is lent through the original transaction"
+    )]
+    pub(super) fn finish_stopped_collection_trace_with_fragments_in_scratch(
+        &self,
+        lease: Option<&SchedulerTermLease>,
+        roots: &[ExecutionWord],
+        source: LiveB5Source<'_>,
+        trace: &mut PreparedB5CollectionTrace,
+        young_capacity_floor: usize,
+        released_area: Option<&ResidentLiteralArea>,
+        fragments: &dyn RegionSetRetainedFragmentSource,
+        faults: &RelocationFaultSelector,
+        scratch: &mut RegionSetGcScratch,
+    ) -> Result<PreparedB5Collection, B5RelocationRejection> {
         let generation = trace.generation;
         let descriptor = trace.descriptor;
         let mode = trace.mode;
@@ -1743,6 +1922,7 @@ impl RegionSetOwner {
                 replacement_descriptor,
                 fragments,
                 faults,
+                scratch,
             );
         }
         let expected_binary_vheap = collection.expected_binary_vheap(&source, reachability)?;
@@ -1989,6 +2169,7 @@ impl RegionSetOwner {
         replacement: CanonicalDescriptor,
         fragments: &dyn RegionSetRetainedFragmentSource,
         faults: &RelocationFaultSelector,
+        scratch: &mut RegionSetGcScratch,
     ) -> Result<PreparedB5Collection, B5RelocationRejection> {
         debug_assert!(collection.preserve_old);
         debug_assert_eq!(collection.mode, B5CollectionMode::Minor);
@@ -2038,7 +2219,7 @@ impl RegionSetOwner {
                 None => unreachable!("production collection retains a scheduler lease"),
             }
             .map_err(B5BuildRejection::TermDomain)?;
-            let young = DirectBuffer::prepare(young_len, source.core.young.words.allocator())?;
+            let young = scratch.prepare_young(young_len)?;
             let layout_generation = source
                 .core
                 .layout_generation

@@ -1171,3 +1171,147 @@ fn first_minor_promotion_sizes_old_from_young_and_preserves_its_address() {
     assert_eq!(roots[0], old_root);
     owner.close();
 }
+
+fn workspace_tuple_owner(
+    domain: &Domain,
+    arity: usize,
+    base: i64,
+) -> (RegionSetOwner, ExecutionWord) {
+    let mut young = direct_input_with_capacity(arity + 1, arity + 8, DirectStartShape::Boxed);
+    for (index, field) in young.words[1..].iter_mut().enumerate() {
+        *field = ObjectStorageWord::execution(ExecutionWord::small(base + index as i64).unwrap());
+    }
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    (owner, root)
+}
+
+fn collect_workspace_tuple(
+    owner: &mut RegionSetOwner,
+    domain: &Domain,
+    roots: &mut [ExecutionWord],
+    scratch: &mut RegionSetGcScratch,
+) {
+    owner
+        .compact_stopped_roots_with_scratch(
+            &domain.lease,
+            RegionSetCollectionKind::Minor,
+            roots,
+            None,
+            &literal_area_scan::NoRetainedFragments,
+            None,
+            |_| true,
+            |_| 0,
+            scratch,
+        )
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn minor_workspace_reuses_staging_across_owners_and_rejects_warmed_faults_atomically() {
+    let domain = Domain::new();
+    let mut scratch = RegionSetGcScratch::default();
+    let (mut first, root) = workspace_tuple_owner(&domain, 4, 10);
+    let mut roots = [root];
+    collect_workspace_tuple(&mut first, &domain, &mut roots, &mut scratch);
+    let warmed = scratch.cached_young_identity_for_test().unwrap();
+    assert_eq!(
+        fields(&first, roots[0]),
+        (10..14)
+            .map(|n| ExecutionWord::small(n).unwrap())
+            .collect::<Vec<_>>()
+    );
+    first.close();
+
+    for fault in [
+        RelocationFaultPoint::BeforeAllocation,
+        RelocationFaultPoint::BeforeSwap,
+    ] {
+        let (owner, root) = workspace_tuple_owner(&domain, 2, 30);
+        let before = owner_projection_state(&owner);
+        let roots = Box::new([root]) as Box<[ExecutionWord]>;
+        let roots_address = roots.as_ptr().addr();
+        let failure = owner
+            .collect_stopped_inner_with_fragments_in_scratch(
+                Some(&domain.lease),
+                roots,
+                B5CollectionMode::Minor,
+                None,
+                RelocationFaultSelector::selected(fault),
+                &literal_area_scan::NoRetainedFragments,
+                |_| true,
+                |_| 0,
+                &mut scratch,
+            )
+            .err()
+            .expect("the original warmed precommit fault remains active");
+        assert!(
+            matches!(failure.rejection, B5RelocationRejection::Injected(point) if point == fault)
+        );
+        assert_eq!(owner_projection_state(&failure.owner), before);
+        assert_eq!(failure.roots.as_ref(), &[root]);
+        assert_eq!(failure.roots.as_ptr().addr(), roots_address);
+        if fault == RelocationFaultPoint::BeforeAllocation {
+            assert_eq!(scratch.cached_young_identity_for_test(), Some(warmed));
+        } else {
+            assert_eq!(scratch.cached_young_identity_for_test(), None);
+        }
+        let mut owner = failure.owner;
+        let mut roots = failure.roots;
+        collect_workspace_tuple(&mut owner, &domain, &mut roots, &mut scratch);
+        assert_eq!(
+            fields(&owner, roots[0]),
+            [
+                ExecutionWord::small(30).unwrap(),
+                ExecutionWord::small(31).unwrap()
+            ]
+        );
+        if fault == RelocationFaultPoint::BeforeAllocation {
+            assert_eq!(scratch.cached_young_identity_for_test(), Some(warmed));
+        }
+        owner.close();
+    }
+    scratch.clear();
+    assert_eq!(scratch.cached_young_identity_for_test(), None);
+}
+
+#[test]
+fn minor_workspace_drops_oversized_staging_after_real_collection() {
+    let domain = Domain::new();
+    let mut scratch = RegionSetGcScratch::default();
+    let (mut small, root) = workspace_tuple_owner(&domain, 2, 7);
+    let mut roots = [root];
+    collect_workspace_tuple(&mut small, &domain, &mut roots, &mut scratch);
+    assert!(scratch.cached_young_identity_for_test().is_some());
+    small.close();
+
+    let arity = 33000;
+    let (mut large, root) = workspace_tuple_owner(&domain, arity, 9);
+    let mut roots = [root];
+    collect_workspace_tuple(&mut large, &domain, &mut roots, &mut scratch);
+    assert_eq!(scratch.cached_young_identity_for_test(), None);
+    large
+        .with_owner_term_ref(roots[0], |tuple| {
+            assert_eq!(tuple.tuple_arity().unwrap(), Some(arity));
+            assert_eq!(
+                tuple
+                    .with_tuple_element(arity - 1, |field| field.as_small())
+                    .unwrap(),
+                Some(Some(9 + arity as i64 - 1))
+            );
+        })
+        .unwrap();
+    large.close();
+}

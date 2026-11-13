@@ -4,6 +4,34 @@ use super::*;
 use allocator_api2::vec::Vec as AllocatorVec;
 use dreamvm_alloc::OriginAllocator;
 
+/// Reusable collection workspace owned by one scheduler worker.
+///
+/// Inert root words and unpublished Young staging stay cleared between uses.
+/// No borrowed root slot or process authority survives a collection call.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct ProcessGcScratch {
+    region: dreamvm_term::RegionSetGcScratch,
+    roots: Vec<ExecutionWord>,
+}
+
+impl ProcessGcScratch {
+    const ROOT_BYTES_LIMIT: usize = 32 * 1024;
+
+    /// Release worker backing without collecting or mutating a process.
+    pub fn clear(&mut self) {
+        self.region.clear();
+        self.roots = Vec::new();
+    }
+
+    fn recycle_roots(&mut self, mut roots: Vec<ExecutionWord>) {
+        roots.clear();
+        if roots.capacity() <= Self::ROOT_BYTES_LIMIT / core::mem::size_of::<ExecutionWord>() {
+            self.roots = roots;
+        }
+    }
+}
+
 /// Borrowed custody of one queued incoming Fragment during collection.
 ///
 /// The inventory retains these original carrier seats through preparation and
@@ -1017,7 +1045,13 @@ impl ProcessTermScope<'_> {
             ProcessRegionCollectionFailure<InventoryError>,
         ),
     > {
-        self.collect_region_roots_with_admission_inner(lease, Some(capability), phase, build)
+        self.collect_region_roots_with_admission_inner(
+            lease,
+            Some(capability),
+            phase,
+            &mut ProcessGcScratch::default(),
+            build,
+        )
     }
 
     /// Prepare or resume a collection for a taskless root inventory.
@@ -1047,7 +1081,53 @@ impl ProcessTermScope<'_> {
             ProcessRegionCollectionFailure<InventoryError>,
         ),
     > {
-        self.collect_region_roots_with_admission_inner(lease, None, phase, build)
+        self.collect_region_roots_with_admission_inner(
+            lease,
+            None,
+            phase,
+            &mut ProcessGcScratch::default(),
+            build,
+        )
+    }
+
+    /// Collect through the original complete inventory with worker workspace.
+    ///
+    /// The optional capability remains the actual current dispatch authority.
+    /// The scratch loan ends before the worker may service another process.
+    ///
+    /// # Errors
+    /// Returns the same unchanged phase and inventory or collection rejection
+    /// as the ordinary admitted collector.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        clippy::result_large_err,
+        clippy::too_many_arguments
+    )]
+    pub fn collect_region_roots_with_scratch<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
+        phase: ProcessRegionCollectionAdmission,
+        scratch: &mut ProcessGcScratch,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (
+                Rootset<'roots>,
+                ProcessRegionPostCollection<'roots>,
+                Option<RegionSetCollectionRootRange>,
+            ),
+            InventoryError,
+        >,
+    ) -> Result<
+        ProcessRegionCollectionOutcome,
+        (
+            ProcessRegionCollectionAdmission,
+            ProcessRegionCollectionFailure<InventoryError>,
+        ),
+    > {
+        self.collect_region_roots_with_admission_inner(lease, capability, phase, scratch, build)
     }
 
     #[allow(clippy::type_complexity, clippy::result_large_err)]
@@ -1056,6 +1136,7 @@ impl ProcessTermScope<'_> {
         lease: &SchedulerTermLease,
         capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
         phase: ProcessRegionCollectionAdmission,
+        scratch: &mut ProcessGcScratch,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
         ) -> Result<
@@ -1100,6 +1181,7 @@ impl ProcessTermScope<'_> {
                 post_collection,
                 excluded_roots,
                 capability,
+                scratch,
             )
         })
         .map_err(|(phase, error)| (phase, ProcessRegionCollectionFailure::Collection(error)))
@@ -2453,9 +2535,43 @@ impl HeapParts<'_> {
         lease: &SchedulerTermLease,
         phase: ProcessRegionCollectionAdmission,
         roots: &mut Rootset<'_>,
+        post_collection: ProcessRegionPostCollection<'_>,
+        excluded_roots: Option<RegionSetCollectionRootRange>,
+        capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
+        scratch: &mut ProcessGcScratch,
+    ) -> Result<
+        ProcessRegionCollectionOutcome,
+        (
+            ProcessRegionCollectionAdmission,
+            RegionSetCollectionRejection,
+        ),
+    > {
+        let mut words = core::mem::take(&mut scratch.roots);
+        let result = self.collect_region_set_roots_admitted_with_workspace(
+            lease,
+            phase,
+            roots,
+            post_collection,
+            excluded_roots,
+            capability,
+            &mut words,
+            &mut scratch.region,
+        );
+        scratch.recycle_roots(words);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
+    pub(super) fn collect_region_set_roots_admitted_with_workspace(
+        &mut self,
+        lease: &SchedulerTermLease,
+        phase: ProcessRegionCollectionAdmission,
+        roots: &mut Rootset<'_>,
         mut post_collection: ProcessRegionPostCollection<'_>,
         excluded_roots: Option<RegionSetCollectionRootRange>,
         capability: Option<&dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>>,
+        words: &mut Vec<ExecutionWord>,
+        region_scratch: &mut dreamvm_term::RegionSetGcScratch,
     ) -> Result<
         ProcessRegionCollectionOutcome,
         (
@@ -2500,9 +2616,15 @@ impl HeapParts<'_> {
         {
             return Err((phase, RegionSetCollectionRejection::DeferredSourceChanged));
         }
-        let mut words = Vec::new();
-        if words.try_reserve_exact(roots.len()).is_err() {
-            return Err((phase, RegionSetCollectionRejection::AllocationFailure));
+        words.clear();
+        if words.capacity() < roots.len() {
+            let reserved = dreamvm_alloc::with_current_category(
+                dreamvm_alloc::AllocationCategory::Other,
+                || words.try_reserve_exact(roots.len()),
+            );
+            if reserved.is_err() {
+                return Err((phase, RegionSetCollectionRejection::AllocationFailure));
+            }
         }
         words.extend(roots.iter().copied());
         let request = before.request;
@@ -2513,41 +2635,40 @@ impl HeapParts<'_> {
                 let mut original_excluded = None;
                 let mut selected_limits = None;
                 let mut preliminary = request.max_heap.check_minor_before_full;
-                match self
-                    .region_set
-                    .compact_stopped_roots_with_flat_merge_refresh(
-                        lease,
-                        request.kind,
-                        &mut words,
-                        post_collection.collection_root_selection(excluded_roots),
-                        &post_collection,
-                        flat_merge,
-                        |excluded| {
-                            if request.kind == RegionSetCollectionKind::Minor
-                                && minor_requires_full(before, excluded)
-                            {
-                                preliminary = true;
-                            }
-                            let mut phase_before = before;
-                            if preliminary {
-                                phase_before.request.kind = RegionSetCollectionKind::Minor;
-                            }
-                            let selected = collection_max_heap_admission(phase_before, excluded);
-                            let allow = !preliminary
-                                && request
-                                    .max_heap
-                                    .limit
-                                    .is_none_or(|limit| selected.total_words <= limit);
-                            admission = Some(selected);
-                            original_excluded = Some(excluded);
-                            allow
-                        },
-                        |facts| {
-                            let limits = select_collection_limits(before, facts);
-                            selected_limits = Some(limits);
-                            limits.physical_young_floor(request.kind, facts)
-                        },
-                    ) {
+                match self.region_set.compact_stopped_roots_with_scratch(
+                    lease,
+                    request.kind,
+                    words,
+                    post_collection.collection_root_selection(excluded_roots),
+                    &post_collection,
+                    flat_merge,
+                    |excluded| {
+                        if request.kind == RegionSetCollectionKind::Minor
+                            && minor_requires_full(before, excluded)
+                        {
+                            preliminary = true;
+                        }
+                        let mut phase_before = before;
+                        if preliminary {
+                            phase_before.request.kind = RegionSetCollectionKind::Minor;
+                        }
+                        let selected = collection_max_heap_admission(phase_before, excluded);
+                        let allow = !preliminary
+                            && request
+                                .max_heap
+                                .limit
+                                .is_none_or(|limit| selected.total_words <= limit);
+                        admission = Some(selected);
+                        original_excluded = Some(excluded);
+                        allow
+                    },
+                    |facts| {
+                        let limits = select_collection_limits(before, facts);
+                        selected_limits = Some(limits);
+                        limits.physical_young_floor(request.kind, facts)
+                    },
+                    region_scratch,
+                ) {
                     Ok(Ok(commit)) => (
                         commit,
                         selected_limits
@@ -2611,7 +2732,7 @@ impl HeapParts<'_> {
                 let mut selected_limits = None;
                 match self.region_set.resume_deferred_collection_as(
                     lease,
-                    &mut words,
+                    words,
                     term,
                     request.kind,
                     &post_collection,
@@ -2652,7 +2773,7 @@ impl HeapParts<'_> {
                 roots,
                 post_collection,
                 capability,
-                &words,
+                words,
                 before.started,
                 before.observation.young_len,
                 before.observation.old_len,

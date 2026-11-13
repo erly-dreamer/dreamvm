@@ -921,7 +921,13 @@ and rewrites before committing into the original initialized buffer. When
 Old capacity is also unchanged, this staging owns only the Young word/start
 buffers and next publication metadata, without creating a temporary RegionSet
 core or owner. Growth retains the initialized replacement destination. Both
-forms use the same checked field and private-map rewrite authorities. Obsolete
+forms use the same checked field and private-map rewrite authorities. A worker
+may lend reusable cleared Young staging through `RegionSetGcScratch`. It keeps
+at most 256 KiB of requested backing between collections, charged as workspace
+in the Other category; oversized images drop after commit. A fitting image is
+copied into the original process buffers. Growing buffers remain allocated
+through the process owner's original allocator and become its real heap.
+The scratch retains no publication marker, cold payload or root authority. Obsolete
 used words and starts become vacant; the unused suffix stays initialized. Publication and layout generations advance even when the Young
 address is retained. A full Young prefix or a larger selected floor uses the
 replacement path. Root rewrites, Young survivors and Young cold-slot updates

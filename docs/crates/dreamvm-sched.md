@@ -51,6 +51,14 @@ BEAM-only integration targets require `beam`; observer-enabled BEAM targets
 also require `test-observability`. Native-only library tests and independent
 heap accounting controls remain available with `native-processes` alone.
 
+`ProcessKernel` owns one bounded GC workspace per worker, initially empty.
+Running BEAM scopes lend it separately from resident callback wiring. Parked,
+taskless and Rust-host collection borrow it beside their existing exact owner
+or native-absence proof. The cache holds only cleared inert buffers, so it adds
+no resident roots or per-process heap state. Kernel teardown releases its
+backing before the original term lease. Heap growth retains its process
+allocation origin; reusable staging and copied root words belong to Other.
+
 A complete unclaimed scheduler may move during runtime assembly. Its Store
 home claim then binds boot, process drive, fiber polling, close, shutdown and
 drop to one OS thread. Per-scheduler mutable tables are not shared between

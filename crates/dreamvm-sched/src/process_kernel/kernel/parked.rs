@@ -1966,7 +1966,9 @@ impl ProcessKernel {
                 .vm_registries
                 .as_ref()
                 .map(|vm| Arc::clone(&vm.runtime_metrics));
-            let Ok((state, residents, absence)) = self.split_resident_gc_owner(pid) else {
+            let Ok((state, residents, absence, gc_scratch)) =
+                self.split_resident_gc_owner_with_scratch(pid)
+            else {
                 return Err(SelectedSystemTaskService::Retry);
             };
             let Some(mut lease) = residents.lease_pid(pid).ok().flatten() else {
@@ -2019,9 +2021,11 @@ impl ProcessKernel {
                     );
                     let inventory = RunningRootInventory::new(scope, plan);
                     let mut zero = None;
-                    let outcome = heap.collect_region_roots_with_admission(
+                    let outcome = heap.collect_region_roots_with_scratch(
                         term_lease,
+                        None,
                         admission,
+                        gc_scratch,
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let excluded =
@@ -2334,11 +2338,13 @@ impl ProcessKernel {
                 .vm_registries
                 .as_ref()
                 .map(|vm| Arc::clone(&vm.runtime_metrics));
-            let Ok((state, residents, native_owner)) = self.split_rust_host_gc_owner(
-                pid,
-                directory,
-                crate::host_attachment::RustHostEffectPurpose::Live,
-            ) else {
+            let Ok((state, residents, native_owner, gc_scratch)) = self
+                .split_rust_host_gc_owner_with_collection_scratch(
+                    pid,
+                    directory,
+                    crate::host_attachment::RustHostEffectPurpose::Live,
+                )
+            else {
                 return Err(SelectedSystemTaskService::Retry);
             };
             let Some(mut lease) = residents.lease_pid(pid).ok().flatten() else {
@@ -2394,9 +2400,11 @@ impl ProcessKernel {
                     );
                     let inventory = RustHostRootInventory::new(scope, plan);
                     let mut zero = None;
-                    let outcome = heap.collect_region_roots_with_admission(
+                    let outcome = heap.collect_region_roots_with_scratch(
                         term_lease,
+                        None,
                         admission,
+                        gc_scratch,
                         |admission| {
                             let inventory = inventory.admit(admission)?;
                             let excluded =
@@ -3964,7 +3972,8 @@ impl ProcessKernel {
                 return Ok(Some((reductions, kill, first)));
             }
             let accounting = Arc::clone(&self.gc_accounting);
-            let (state, residents, absence) = self.split_resident_gc_owner(pid)?;
+            let (state, residents, absence, gc_scratch) =
+                self.split_resident_gc_owner_with_scratch(pid)?;
             let Some(mut lease) = residents.lease_pid(pid).expect("coherent parked GC phase")
             else {
                 return Ok(None);
@@ -4055,10 +4064,11 @@ impl ProcessKernel {
                         reason = "refusal returns the same affine GC phase without allocation"
                     )]
                     let outcome = authority.consume(|capability| {
-                        heap.collect_region_roots_with_admission_lexical(
+                        heap.collect_region_roots_with_scratch(
                             term_lease,
-                            &capability,
+                            Some(&capability),
                             admission,
+                            gc_scratch,
                             |admission| {
                                 let inventory = inventory.admit(admission)?;
                                 let excluded =

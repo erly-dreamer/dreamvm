@@ -138,7 +138,13 @@ state.
 ## Ownership and roots
 
 Each process owns one `ProcessHeap`. Only its scheduler owner may mutate or
-collect it. Selected collection receives the scheduler's complete mutable
+collect it. The actual worker can lend `ProcessGcScratch` through the
+same admitted collection. It retains at most 32 KiB of cleared inert input
+root words beside Term's bounded Young staging. Borrowed mutable root slots
+stay in their original complete inventory and never enter the cache. Normal
+refusals return cleared word backing; an unwinding operation drops its private
+backing. Standalone callers use an empty default workspace. These buffers do
+not change process heap limits, reductions or root roles. Selected collection receives the scheduler's complete mutable
 `ExecutionWord` inventory. The inventory includes registers, stack slots,
 dictionary bucket roots, mailbox and signal payloads, exceptions, continuations,
 and pending runtime terms. `ExecutionWord` is a storage word; the heap and its

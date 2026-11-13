@@ -294,6 +294,7 @@ impl ProcessKernel {
 
             pending_selected_timer_delivery,
             scratch_build_heap: _,
+            gc_scratch,
             #[cfg(feature = "beam")]
             pending_selected_off_vm_call,
             #[cfg(feature = "beam")]
@@ -409,6 +410,7 @@ impl ProcessKernel {
                 };
                 run(ActiveBeamKernelScope {
                     task,
+                    gc_scratch,
 
                     heap_scope,
                     resident: ActiveBeamKernelResidentScope {
@@ -664,6 +666,23 @@ impl ProcessKernel {
         ),
         TasklessGcBlock,
     > {
+        self.split_resident_gc_owner_with_scratch(pid)
+            .map(|(state, residents, absence, _scratch)| (state, residents, absence))
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn split_resident_gc_owner_with_scratch(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<
+        (
+            &mut ProcessState,
+            &mut ResidentStore,
+            NativeOwnerAbsence<'_>,
+            &mut dreamvm_gc::ProcessGcScratch,
+        ),
+        TasklessGcBlock,
+    > {
         let Self {
             state,
             residents,
@@ -682,6 +701,7 @@ impl ProcessKernel {
 
             pending_selected_timer_delivery: _pending_selected_timer_delivery,
             scratch_build_heap: _,
+            gc_scratch,
             #[cfg(feature = "beam")]
                 pending_selected_off_vm_call: _pending_selected_off_vm_call,
             #[cfg(feature = "beam")]
@@ -753,6 +773,7 @@ impl ProcessKernel {
                 host_attachments,
                 fibers,
             },
+            gc_scratch,
         ))
     }
 

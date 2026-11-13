@@ -1558,6 +1558,7 @@ pub(crate) struct ActiveBeamKernelScope<'scope> {
 
     heap_scope: dreamvm_gc::ProcessTermScope<'scope>,
     resident: ActiveBeamKernelResidentScope<'scope>,
+    gc_scratch: &'scope mut dreamvm_gc::ProcessGcScratch,
 }
 
 #[cfg(feature = "beam")]
@@ -1594,13 +1595,15 @@ impl<'scope> ActiveBeamKernelScope<'scope> {
         &'scope mut crate::Task,
         dreamvm_gc::ProcessTermScope<'scope>,
         ActiveBeamKernelResidentScope<'scope>,
+        &'scope mut dreamvm_gc::ProcessGcScratch,
     ) {
         let Self {
             task,
             heap_scope,
             resident,
+            gc_scratch,
         } = self;
-        (task, heap_scope, resident)
+        (task, heap_scope, resident, gc_scratch)
     }
 }
 
@@ -2961,6 +2964,7 @@ pub struct ProcessKernel {
     pub(crate) state: ProcessState,
     pub(crate) residents: ResidentStore,
     scratch_build_heap: Option<dreamvm_gc::ProcessHeap>,
+    gc_scratch: dreamvm_gc::ProcessGcScratch,
     shutdown_authority: KernelShutdownAuthority,
     /// Narrow VM identity and registered-name authority borrowed by each slot.
     pub(crate) services: ProcessServices,
@@ -3076,7 +3080,9 @@ struct SubstrateQueryRouter {
 // recover the complete kernel only after joining the thread.
 //
 // The private scratch heap is created on that final thread and retains no
-// roots or cold payloads between source builds. It moves only with this owner.
+// roots or cold payloads between source builds. The GC workspace likewise
+// retains only cleared inert-word buffers, never borrowed slots or payload
+// owners. Both caches move only with this complete owner.
 //
 // This deliberately does not certify `Sync`. Shared ingress and query handles
 // are independently synchronized and carry detached terms; raw terms remain
@@ -3150,6 +3156,7 @@ impl Drop for ProcessKernel {
         self.retire_selected_shutdown_ingress();
         // Scratch retains no values and retires before its original term lease.
         drop(self.scratch_build_heap.take());
+        self.gc_scratch.clear();
         match self.shutdown_authority {
             #[cfg(feature = "beam")]
             KernelShutdownAuthority::EmbeddedConsumed => {
@@ -3354,6 +3361,7 @@ impl ProcessKernel {
             state,
             residents,
             scratch_build_heap: None,
+            gc_scratch: dreamvm_gc::ProcessGcScratch::default(),
             shutdown_authority: KernelShutdownAuthority::Standalone,
             services,
             atom_table,

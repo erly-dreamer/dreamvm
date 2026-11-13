@@ -264,7 +264,7 @@ impl ProcessKernel {
             .unwrap()
             .expect("same original owner");
         let driven = self.drive_selected_beam(None, usize::MAX, Some((caller, address)), false, &Cell::new(false), &limit, None, |scope| {
-            let (task, mut heap, mut resident) = scope.into_parts();
+            let (task, mut heap, mut resident, _) = scope.into_parts();
             assert_eq!(&resident.process().pid, caller);
             let (x, y) = task.interp.suspended_execution_root_extents();
             assert_eq!(task.interp.execution_root_counts(Lifecycle::Running { x_extent: x, y_extent: y }, false).get(Role::ResidentPortSource), 1);
