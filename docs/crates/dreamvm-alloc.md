@@ -141,6 +141,10 @@ ABI, so it covers the Rust side (`placement.rs`, the slim index, the account
 table); the FFI boundary is covered by the oracle. Any change to `provider.rs`
 must pass Miri. Feature `count-allocations` adds a per-thread allocation
 counter (`thread_allocations`) for tests that bound allocations per operation.
+It includes global allocation/reallocation and allocator-aware direct
+allocation/resize requests. Direct zero-sized requests and deallocation do not
+advance it. Installed-provider controls exercise both routes before relying on
+an allocation bound.
 
 ## Performance
 

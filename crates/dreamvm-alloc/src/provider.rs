@@ -85,7 +85,9 @@ fn places_in_arenas<A: 'static>() -> bool {
 thread_local! { static ALLOCATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
 
 /// The allocations (including reallocations) the calling thread has made
-/// through [`Allocator`] since it started. Feature `count-allocations`.
+/// through [`Allocator`] since it started, including allocator-aware direct
+/// requests. Feature `count-allocations`. Zero-sized direct requests and
+/// deallocations do not advance the counter.
 #[cfg(feature = "count-allocations")]
 #[must_use]
 pub fn thread_allocations() -> u64 {
@@ -289,6 +291,7 @@ impl<A: GlobalAlloc + Sync + 'static> DirectProvider for Allocator<A> {
                 .expect("Layout alignment is nonzero");
             return Ok(NonNull::slice_from_raw_parts(dangling, 0));
         }
+        count_allocation();
         #[cfg(feature = "jemalloc")]
         if slot != 0 && places_in_arenas::<A>() {
             // SAFETY: the layout has a nonzero size.
@@ -333,6 +336,7 @@ impl<A: GlobalAlloc + Sync + 'static> DirectProvider for Allocator<A> {
         new: Layout,
         slot: u16,
     ) -> Result<NonNull<[u8]>, AllocError> {
+        count_allocation();
         #[cfg(feature = "jemalloc")]
         if slot != 0 && places_in_arenas::<A>() && arena::origin_of(pointer.as_ptr().addr()) == slot
         {
