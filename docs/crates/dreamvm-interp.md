@@ -77,8 +77,10 @@ its original target and retirement owner. Tuple arity selection, authored Y
 clears and trimming
 retain the same source positions and physical root retirement rules. Any
 gate, boundary, unsupported instruction or register admission returns before
-that source executes to the canonical loop. No paid-call or yield settlement
-state machine is duplicated. Forced full dispatch bypasses compact execution
+that source executes to the canonical loop. Retained call-trace evaluation,
+including a return mark moved off its frame without a gate bit, completes at
+its canonical source before another interior burst. No paid-call or yield
+settlement state machine is duplicated. Forced full dispatch bypasses compact execution
 and retains identical instruction counts and outcomes.
 
 The dispatcher returns control for:

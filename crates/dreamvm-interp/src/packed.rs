@@ -22,7 +22,10 @@ impl Dispatcher<'_, '_, '_> {
         // Only successful, nonmoving local work enters this burst. Heap
         // checks peek at the shared capacity predicate before any request can
         // arm pressure. Coverage and call observers remain live checks.
+        // Pending return emission can move the frame's trace mark into this
+        // holder without arming a gate. Its source and frame stay canonical.
         if self.process.gates.bits() != 0
+            || self.process.selected_call_trace.is_some()
             || dreamvm_gc::young_alloc_pressure()
             || self.process.debugger_entry_pending()
         {
