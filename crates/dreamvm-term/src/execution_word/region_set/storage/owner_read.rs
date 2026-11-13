@@ -34,6 +34,7 @@ impl RegionSetOwner {
         self.shallow_validate_root_word_with_open_source_after_identity(identity, word, open_source)
     }
 
+    #[inline]
     pub(super) fn shallow_validate_root_word_with_open_source_after_identity<'owner>(
         &'owner self,
         _identity: &RegionRootScanIdentity,

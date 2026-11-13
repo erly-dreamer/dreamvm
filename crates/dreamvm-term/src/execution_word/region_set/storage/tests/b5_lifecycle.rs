@@ -1437,11 +1437,70 @@ fn b5_miri_root_admission_binds_the_actual_marker_and_exact_loci() {
         );
     }
 
+    {
+        let mut admission = owner.root_admission_view().bind(identity.clone());
+        assert!(!admission.validated && admission.view.source.is_none());
+        assert_eq!(admission.admit(proof.nil()), Ok(RegionRootLocus::Immediate));
+        assert!(admission.validated && admission.view.source.is_none());
+        for word in [
+            direct,
+            interior,
+            wrong_direct_shape,
+            external_word(1),
+            external_interior,
+            wrong_external_shape,
+            external_word(3),
+            direct,
+        ] {
+            assert_eq!(
+                admission.admit(word),
+                owner.shallow_validate_root_word(&identity, word)
+            );
+        }
+        assert!(admission.view.source.is_some());
+    }
+    let invalid = ExecutionWord::from_bits(
+        (6 << crate::execution_word::TAG_BITS)
+            | crate::execution_word::ExecutionPrimaryTag::Special.bits(),
+    );
+    for rejected_identity in [
+        same_domain_owner.root_scan_identity(&domain.lease).unwrap(),
+        foreign_owner
+            .root_scan_identity(&foreign_domain.lease)
+            .unwrap(),
+    ] {
+        // An empty inventory retains its original lazy identity admission.
+        let empty = owner.root_admission_view().bind(rejected_identity.clone());
+        assert!(!empty.validated && empty.view.source.is_none());
+        drop(empty);
+        let expected = owner.shallow_validate_root_word(&rejected_identity, invalid);
+        assert!(matches!(
+            expected,
+            Err(RegionRootValidationRejection::DomainMismatch
+                | RegionRootValidationRejection::OwnerGenerationMismatch { .. })
+        ));
+        let mut admission = owner.root_admission_view().bind(rejected_identity.clone());
+        assert_eq!(admission.admit(invalid), expected);
+        assert!(!admission.validated && admission.view.source.is_none());
+        assert_eq!(
+            admission.admit(direct),
+            owner.shallow_validate_root_word(&rejected_identity, direct)
+        );
+    }
+
     corrupt_cold_compound(&mut owner, NonZeroU32::new(1).unwrap());
     assert_eq!(
         owner.shallow_validate_root_word(&identity, external_word(1)),
         Err(RegionRootValidationRejection::ExternalMalformedObject)
     );
+    {
+        let mut admission = owner.root_admission_view().bind(identity.clone());
+        assert_eq!(admission.admit(proof.nil()), Ok(RegionRootLocus::Immediate));
+        assert_eq!(
+            admission.admit(external_word(1)),
+            Err(RegionRootValidationRejection::ExternalMalformedObject)
+        );
+    }
     owner.advance_scope_epoch_for_test(&domain.lease).unwrap();
     assert_eq!(
         owner.shallow_validate_root_word(&identity, proof.nil()),
@@ -1450,6 +1509,15 @@ fn b5_miri_root_admission_binds_the_actual_marker_and_exact_loci() {
             admitted: identity.scope_epoch(),
         })
     );
+    let mut admission = owner.root_admission_view().bind(identity.clone());
+    assert_eq!(
+        admission.admit(invalid),
+        Err(RegionRootValidationRejection::ScopeEpochMismatch {
+            owner: owner.owner_identity().unwrap().1,
+            admitted: identity.scope_epoch(),
+        })
+    );
+    assert!(!admission.validated && admission.view.source.is_none());
 }
 
 #[test]

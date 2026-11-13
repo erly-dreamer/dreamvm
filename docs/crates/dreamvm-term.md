@@ -938,6 +938,10 @@ in the bounded workspace before publication. Commit updates the original root
 carrier and clears the output vector for reuse. Only deferred admission needs
 an owned frozen root copy. Direct callers retain a full validation pass, with
 one fresh scan identity and one lazy checked source shared across its words.
+A GC admission view owns its scan identity and checks it at the first word.
+The identity cannot be replaced, and its source owner remains immutably
+borrowed, so later words reuse that identity proof while retaining every
+locus check. Callers supplying a new identity per word use individual admission.
 The scratch retains no publication marker, cold payload or root authority. Obsolete
 used words and starts become vacant; the unused suffix stays initialized. Publication and layout generations advance even when the Young
 address is retained. A full Young prefix or a larger selected floor uses the

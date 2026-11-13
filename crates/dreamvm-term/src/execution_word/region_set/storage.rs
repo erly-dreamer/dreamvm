@@ -2710,7 +2710,7 @@ pub struct RegionSetRootAdmissionView<'owner> {
     source: Option<LiveB5Source<'owner>>,
 }
 
-impl RegionSetRootAdmissionView<'_> {
+impl<'owner> RegionSetRootAdmissionView<'owner> {
     /// Validate one inert word against this admission's exact owner.
     ///
     /// # Errors
@@ -2722,43 +2722,65 @@ impl RegionSetRootAdmissionView<'_> {
         word: ExecutionWord,
     ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
         self.owner.validate_root_scan_identity(identity)?;
-        let decoded = word.decode().map_err(RegionRootValidationRejection::Word)?;
-        match decoded {
-            DecodedExecutionWord::Small(_)
-            | DecodedExecutionWord::LocalPid { .. }
-            | DecodedExecutionWord::Atom(_)
-            | DecodedExecutionWord::EmptyTuple
-            | DecodedExecutionWord::Nil
-            | DecodedExecutionWord::NonValue => Ok(RegionRootLocus::Immediate),
-            DecodedExecutionWord::Direct(reference) => {
-                if self.source.is_none() {
-                    self.source = Some(
-                        LiveB5Source::open_region_set_detach(self.owner)
-                            .map_err(map_root_storage_rejection)?,
-                    );
-                }
-                self.source
-                    .as_ref()
-                    .ok_or(RegionRootValidationRejection::OwnerStorageMalformed)?
-                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                    .map_err(map_root_storage_rejection)?;
-                Ok(RegionRootLocus::Direct)
-            }
-            DecodedExecutionWord::External(reference) => {
-                if self.source.is_none() {
-                    self.source = Some(
-                        LiveB5Source::open_region_set_detach(self.owner)
-                            .map_err(map_root_storage_rejection)?,
-                    );
-                }
-                self.source
-                    .as_ref()
-                    .ok_or(RegionRootValidationRejection::OwnerStorageMalformed)?
-                    .validate_external(reference, RelocationWordLocation::Root(0))
-                    .map_err(map_root_storage_rejection)?;
-                Ok(RegionRootLocus::External)
-            }
+        self.owner
+            .shallow_validate_root_word_with_open_source_after_identity(
+                identity,
+                word,
+                &mut self.source,
+            )
+    }
+
+    /// Bind one immutable scan identity for this unchanged owner loan.
+    ///
+    /// Identity validation stays lazy until the first admitted word, including
+    /// for an empty inventory. The bound view owns the identity, so a caller
+    /// cannot replace it between words after validation succeeds.
+    #[must_use]
+    pub fn bind(self, identity: RegionRootScanIdentity) -> RegionSetBoundRootAdmissionView<'owner> {
+        RegionSetBoundRootAdmissionView {
+            view: self,
+            identity,
+            validated: false,
         }
+    }
+}
+
+/// Root validation under one immutable owner and owned scan identity.
+///
+/// The first word validates the identity before examining its tag. An
+/// unchanged owner loan and inaccessible identity fields keep that proof valid
+/// for later words. Every word retains its direct or external locus checks.
+#[doc(hidden)]
+pub struct RegionSetBoundRootAdmissionView<'owner> {
+    view: RegionSetRootAdmissionView<'owner>,
+    identity: RegionRootScanIdentity,
+    validated: bool,
+}
+
+impl RegionSetBoundRootAdmissionView<'_> {
+    /// Validate one word without reopening an already qualified identity.
+    ///
+    /// # Errors
+    /// Returns the same identity, malformed-word or exact-locus rejection as
+    /// individual admission. A rejected identity remains unvalidated.
+    #[inline]
+    pub fn admit(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
+        if !self.validated {
+            self.view
+                .owner
+                .validate_root_scan_identity(&self.identity)?;
+            self.validated = true;
+        }
+        self.view
+            .owner
+            .shallow_validate_root_word_with_open_source_after_identity(
+                &self.identity,
+                word,
+                &mut self.view.source,
+            )
     }
 }
 

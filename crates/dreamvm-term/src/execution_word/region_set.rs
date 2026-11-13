@@ -51,7 +51,7 @@ pub use storage::{
     PreparedResidentMapSnapshotProgress, PreparedResidentScalarSnapshotBatch, PreparedTermBuild,
     PreparedTermBuildCohortPlan, PreparedTermBuildPlan, PreparedTermBuildPlanTransfer,
     PreparedTermBuildTransfer, RegionSetBinaryInput, RegionSetBinarySizeInteger,
-    RegionSetBoundedMapProjection, RegionSetCollectionCommit,
+    RegionSetBoundRootAdmissionView, RegionSetBoundedMapProjection, RegionSetCollectionCommit,
     RegionSetCollectionExcludedReachability, RegionSetCollectionKind,
     RegionSetCollectionMarkedFacts, RegionSetCollectionRejection, RegionSetCollectionRootRange,
     RegionSetCollectionRootSelection, RegionSetDeferredCollection, RegionSetDetachedMailboxCohort,

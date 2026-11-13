@@ -1334,8 +1334,7 @@ impl ProcessTermScope<'_> {
 /// collection or Fragment-import root inventory.
 #[doc(hidden)]
 pub struct ProcessRegionRootAdmission<'scan> {
-    view: dreamvm_term::RegionSetRootAdmissionView<'scan>,
-    identity: RegionRootScanIdentity,
+    view: dreamvm_term::RegionSetBoundRootAdmissionView<'scan>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -1345,8 +1344,7 @@ impl<'scan> ProcessRegionRootAdmission<'scan> {
         identity: RegionRootScanIdentity,
     ) -> Self {
         Self {
-            view,
-            identity,
+            view: view.bind(identity),
             _thread_bound: core::marker::PhantomData,
         }
     }
@@ -2223,11 +2221,12 @@ impl ProcessRegionRootAdmission<'_> {
     ///
     /// Returns the exact malformed, stale, foreign, or missing-locus
     /// rejection before the root inventory can seal.
+    #[inline]
     pub fn admit(
         &mut self,
         word: ExecutionWord,
     ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
-        self.view.admit(&self.identity, word)
+        self.view.admit(word)
     }
 }
 

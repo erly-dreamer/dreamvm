@@ -154,10 +154,12 @@ dictionary bucket roots, mailbox and signal payloads, exceptions, continuations,
 and pending runtime terms. `ExecutionWord` is a storage word; the heap and its
 lexical scope remain the sole projection and mutation authority.
 
-Root admission lends one unchanged owner to a lazy term validation view.
-Compound slots share that admission's checked direct layout; every slot still
-checks the exact scan identity and locus. The view ends before fulfillment,
-build, relocation or collection mutates the owner. It does not cache an
+Root admission binds one owned scan identity to an unchanged owner loan. Its
+first word validates that identity before examining the word tag. Later words
+reuse the proof under the immutable loan and retain their exact direct or
+external locus checks, sharing one lazy checked layout. A rejected identity
+stays unvalidated; an empty inventory keeps lazy admission. The view ends
+before fulfillment, build, relocation or collection mutates the owner. It does not cache an
 inventory or grant authority to skip any category or root.
 The scope also forwards the term owner's one-shot lexical class, Small-order
 and exact-equality projections. They return typed scalar results only, retain
