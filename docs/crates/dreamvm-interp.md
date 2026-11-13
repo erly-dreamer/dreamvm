@@ -57,7 +57,12 @@ live trace/debugger controls, saved-call work and native obligations permit.
 The selected native probe owns terminal nomination proof; custom probes
 keep canonical qualification unless they explicitly supply that proof. Coverage remains a live check at every marker.
 Immediate class reuse follows an actual domain-qualified class read and
-never a context constructor or storage projection alone. Any
+never a context constructor or storage projection alone. Selectors and
+Boolean guards preserve their original lexical admission even for a first
+Small or nil source. An existing selector cohort always completes through
+its original target and retirement owner. Tuple arity selection, authored Y
+clears and trimming
+retain the same source positions and physical root retirement rules. Any
 gate, boundary, unsupported instruction or register admission returns before
 that source executes to the canonical loop. No paid-call or yield settlement
 state machine is duplicated. Forced full dispatch bypasses compact execution

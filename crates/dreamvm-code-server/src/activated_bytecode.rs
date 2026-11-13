@@ -83,6 +83,18 @@ pub enum PackedOpcode {
     AllocateHeap = 33,
     /// Check a fitting heap reservation without changing pending requests.
     TestHeap = 34,
+    /// Select a prequalified immediate through a sorted flat case table.
+    SelectVal = 35,
+    /// Select a qualified tuple arity through a sorted flat case table.
+    SelectTupleArity = 36,
+    /// Test the qualified tuple arity.
+    TestArity = 37,
+    /// Retire the authored dead Y slots.
+    Trim = 38,
+    /// Clear authored allocated Y slots from a flat side slice.
+    InitYregs = 39,
+    /// Test an immediate Boolean under ordinary lexical read admission.
+    IsBoolean = 40,
 }
 
 /// An eight-byte runtime instruction. Construction stays in the compiler.
@@ -210,6 +222,12 @@ impl PackedInsn {
             32 => PackedOpcode::Allocate,
             33 => PackedOpcode::AllocateHeap,
             34 => PackedOpcode::TestHeap,
+            35 => PackedOpcode::SelectVal,
+            36 => PackedOpcode::SelectTupleArity,
+            37 => PackedOpcode::TestArity,
+            38 => PackedOpcode::Trim,
+            39 => PackedOpcode::InitYregs,
+            40 => PackedOpcode::IsBoolean,
             _ => PackedOpcode::ColdIr,
         }
     }
@@ -348,6 +366,15 @@ pub struct ActivatedBytecode {
     instructions: Box<[PackedInsn]>,
     nomination_refusals: Box<[AtomicU8]>,
     immediates: Box<[dreamvm_term::ExecutionWord]>,
+    select_ranges: Box<[SelectRange]>,
+    select_cases: Box<[(u64, u32)]>,
+    init_y_regs: Box<[u16]>,
+}
+
+struct SelectRange {
+    start: u32,
+    len: u32,
+    fail: u32,
 }
 
 #[inline]
@@ -380,6 +407,9 @@ impl ActivatedBytecode {
         }
         let mut immediates = Vec::new();
         let mut immediate_indices = HashMap::new();
+        let mut select_ranges = Vec::new();
+        let mut select_cases = Vec::new();
+        let mut init_y_regs = Vec::new();
         let mut instructions = Vec::new();
         instructions
             .try_reserve_exact(module.instructions.len())
@@ -570,6 +600,92 @@ impl ActivatedBytecode {
                         })
                     }
                 }
+                Instruction::SelectVal {
+                    src: Operand::Register(source),
+                    fail,
+                    cases,
+                } if *fail != dreamvm_ir::Label::NO_FAIL => match target(fail) {
+                    Some(fail) => append_select_range(
+                        &mut select_ranges,
+                        &mut select_cases,
+                        fail,
+                        cases.iter().map(|(value, label)| {
+                            // Image cases retain canonical materialization,
+                            // including an image of the empty tuple.
+                            if matches!(value, ModuleValue::Image(_)) {
+                                return None;
+                            }
+                            let word = immediate_value(module, atoms, literals, value)?;
+                            Some((
+                                dreamvm_term::execution_word_proof().execution_bits(word),
+                                target(label)?,
+                            ))
+                        }),
+                    )?
+                    .map_or(PackedInsn(0), |index| {
+                        PackedInsn::branch(PackedOpcode::SelectVal, *source, index)
+                    }),
+                    None => PackedInsn(0),
+                },
+                Instruction::SelectTupleArity {
+                    src: Operand::Register(source),
+                    fail,
+                    cases,
+                } if *fail != dreamvm_ir::Label::NO_FAIL => match target(fail) {
+                    Some(fail) => append_select_range(
+                        &mut select_ranges,
+                        &mut select_cases,
+                        fail,
+                        cases
+                            .iter()
+                            .map(|(arity, label)| Some((u64::from(*arity), target(label)?))),
+                    )?
+                    .map_or(PackedInsn(0), |index| {
+                        PackedInsn::branch(PackedOpcode::SelectTupleArity, *source, index)
+                    }),
+                    None => PackedInsn(0),
+                },
+                Instruction::TestArity {
+                    src: Operand::Register(source),
+                    fail,
+                    arity,
+                } if *fail != dreamvm_ir::Label::NO_FAIL && u16::try_from(*arity).is_ok() => {
+                    target(fail).and_then(|ip| u16::try_from(ip).ok()).map_or(
+                        PackedInsn(0),
+                        |fail| {
+                            PackedInsn::register_fields(
+                                PackedOpcode::TestArity,
+                                [*source, Register::X(*arity as u16), Register::X(fail)],
+                            )
+                        },
+                    )
+                }
+                Instruction::IsBoolean {
+                    src: Operand::Register(source),
+                    fail,
+                } if *fail != dreamvm_ir::Label::NO_FAIL => target(fail)
+                    .map_or(PackedInsn(0), |fail| {
+                        PackedInsn::branch(PackedOpcode::IsBoolean, *source, fail)
+                    }),
+                Instruction::Trim { words, .. } => {
+                    PackedInsn::registers(PackedOpcode::Trim, *words, 0)
+                }
+                Instruction::InitYregs { regs } => {
+                    match (u32::try_from(init_y_regs.len()), u16::try_from(regs.len())) {
+                        (Ok(start), Ok(len)) => {
+                            init_y_regs
+                                .try_reserve(regs.len())
+                                .map_err(|_| allocation())?;
+                            init_y_regs.extend_from_slice(regs);
+                            PackedInsn::fields(
+                                PackedOpcode::InitYregs,
+                                [len, start as u16, (start >> 16) as u16],
+                                0,
+                            )
+                        }
+                        _ => PackedInsn(0),
+                    }
+                }
                 Instruction::Call { arity, label } | Instruction::CallOnly { arity, label }
                     if u16::try_from(*arity).is_ok() =>
                 {
@@ -641,6 +757,9 @@ impl ActivatedBytecode {
             instructions: instructions.into_boxed_slice(),
             nomination_refusals: nomination_refusals.into_boxed_slice(),
             immediates: immediates.into_boxed_slice(),
+            select_ranges: select_ranges.into_boxed_slice(),
+            select_cases: select_cases.into_boxed_slice(),
+            init_y_regs: init_y_regs.into_boxed_slice(),
         })
     }
 
@@ -657,6 +776,29 @@ impl ActivatedBytecode {
     #[inline]
     pub fn immediate(&self, index: usize) -> Option<dreamvm_term::ExecutionWord> {
         self.immediates.get(index).copied()
+    }
+
+    /// Resolve a compiled case key, including its authored default target.
+    #[must_use]
+    #[inline]
+    pub fn select_target(&self, index: usize, key: u64) -> Option<usize> {
+        let range = self.select_ranges.get(index)?;
+        let start = range.start as usize;
+        let cases = self
+            .select_cases
+            .get(start..start.checked_add(range.len as usize)?)?;
+        Some(
+            cases
+                .binary_search_by_key(&key, |(key, _)| *key)
+                .map_or(range.fail, |index| cases[index].1) as usize,
+        )
+    }
+
+    /// Borrow the exact authored Y-register list for one clear operation.
+    #[must_use]
+    #[inline]
+    pub fn init_y_regs(&self, start: usize, len: usize) -> Option<&[u16]> {
+        self.init_y_regs.get(start..start.checked_add(len)?)
     }
 
     #[inline]
@@ -764,5 +906,46 @@ fn intern_immediate(
         .map_err(|_| ActivatedExecutionModuleBuildRejection::Allocation)?;
     values.push(value);
     indices.insert(key, index);
+    Ok(Some(index))
+}
+
+fn append_select_range(
+    ranges: &mut Vec<SelectRange>,
+    cases: &mut Vec<(u64, u32)>,
+    fail: u32,
+    values: impl ExactSizeIterator<Item = Option<(u64, u32)>>,
+) -> Result<Option<u32>, ActivatedExecutionModuleBuildRejection> {
+    let allocation = || ActivatedExecutionModuleBuildRejection::Allocation;
+    let (Ok(index), Ok(start), Ok(len)) = (
+        u32::try_from(ranges.len()),
+        u32::try_from(cases.len()),
+        u32::try_from(values.len()),
+    ) else {
+        return Ok(None);
+    };
+    if start.checked_add(len).is_none() {
+        return Ok(None);
+    }
+    let mut selected = Vec::new();
+    selected
+        .try_reserve_exact(values.len())
+        .map_err(|_| allocation())?;
+    for value in values {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        selected.push(value);
+    }
+    selected.sort_unstable_by_key(|(key, _)| *key);
+    // Duplicate authored cases preserve original first-match semantics via IR.
+    if selected.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Ok(None);
+    }
+    ranges.try_reserve(1).map_err(|_| allocation())?;
+    cases
+        .try_reserve(selected.len())
+        .map_err(|_| allocation())?;
+    cases.extend_from_slice(&selected);
+    ranges.push(SelectRange { start, len, fail });
     Ok(Some(index))
 }

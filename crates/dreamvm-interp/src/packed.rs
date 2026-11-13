@@ -252,6 +252,102 @@ impl Dispatcher<'_, '_, '_> {
                         next_ip = instruction.third();
                     }
                 }
+                PackedOpcode::SelectVal | PackedOpcode::SelectTupleArity => {
+                    let Some(terms) = terms else {
+                        return Ok(executed);
+                    };
+                    let Some(word) = self.packed_register_word(instruction.first_register()) else {
+                        return Ok(executed);
+                    };
+                    let key = if opcode == PackedOpcode::SelectVal {
+                        if self.process.resident_select_val.is_some() {
+                            return Ok(executed);
+                        }
+                        if !literal_vm_matches
+                            || !Self::packed_qualified_immediate(
+                                word,
+                                terms,
+                                &mut immediate_domain_qualified,
+                            )
+                        {
+                            return Ok(executed);
+                        }
+                        dreamvm_term::execution_word_proof().execution_bits(word)
+                    } else {
+                        let Some(class) =
+                            Self::packed_class(word, terms, &mut immediate_domain_qualified)
+                        else {
+                            return Ok(executed);
+                        };
+                        match class {
+                            LexicalTermClass::Tuple { arity } => u64::from(arity as u32),
+                            _ => u64::MAX,
+                        }
+                    };
+                    let Some(target) = bytecode.select_target(instruction.target(), key) else {
+                        return Ok(executed);
+                    };
+                    next_ip = target;
+                }
+                PackedOpcode::TestArity => {
+                    let Some(terms) = terms else {
+                        return Ok(executed);
+                    };
+                    let Some(word) = self.packed_register_word(instruction.first_register()) else {
+                        return Ok(executed);
+                    };
+                    let Some(class) =
+                        Self::packed_class(word, terms, &mut immediate_domain_qualified)
+                    else {
+                        return Ok(executed);
+                    };
+                    if !matches!(class, LexicalTermClass::Tuple { arity } if arity == instruction.destination())
+                    {
+                        next_ip = instruction.third();
+                    }
+                }
+                PackedOpcode::IsBoolean => {
+                    let Some(terms) = terms else {
+                        return Ok(executed);
+                    };
+                    let Some(word) = self.packed_register_word(instruction.first_register()) else {
+                        return Ok(executed);
+                    };
+                    if !Self::packed_qualified_immediate(
+                        word,
+                        terms,
+                        &mut immediate_domain_qualified,
+                    ) {
+                        return Ok(executed);
+                    }
+                    let passed = match dreamvm_term::execution_word_proof().classify_public(word) {
+                        Ok(dreamvm_term::DecodedExecutionWord::Atom(index)) => {
+                            let Some(atom) = dreamvm_term::atom_registry::resolve(index) else {
+                                return Ok(executed);
+                            };
+                            matches!(atom.atom_index().atom().as_str(), "true" | "false")
+                        }
+                        _ => false,
+                    };
+                    if !passed {
+                        next_ip = instruction.target();
+                    }
+                }
+                PackedOpcode::Trim => self.process.trim_frame(instruction.source()),
+                PackedOpcode::InitYregs => {
+                    let Some(registers) =
+                        bytecode.init_y_regs(instruction.target(), instruction.source())
+                    else {
+                        return Ok(executed);
+                    };
+                    for &index in registers {
+                        let index = usize::from(index);
+                        if index < self.process.y_top {
+                            self.process.y_stack[self.process.y_top - 1 - index] =
+                                self.process.nil_word;
+                        }
+                    }
+                }
                 PackedOpcode::Call | PackedOpcode::CallOnly => {
                     let arity = instruction.source() as u32;
                     let target = instruction.target();
@@ -505,6 +601,31 @@ impl Dispatcher<'_, '_, '_> {
             }
             _ => false,
         }
+    }
+
+    #[inline]
+    fn packed_qualified_immediate(
+        word: ProcessWord,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        domain_qualified: &mut bool,
+    ) -> bool {
+        if !Self::packed_exact_immediate(word, false, terms, domain_qualified) {
+            return false;
+        }
+        if !*domain_qualified {
+            // These opcodes originally qualify even Small/Nil through a full
+            // lexical read, unlike the scalar exact-comparison shortcut.
+            let mut valid = false;
+            if terms
+                .with_term_ref(word, &mut |term| valid = term.class().is_ok())
+                .is_err()
+                || !valid
+            {
+                return false;
+            }
+            *domain_qualified = true;
+        }
+        true
     }
 
     #[inline]

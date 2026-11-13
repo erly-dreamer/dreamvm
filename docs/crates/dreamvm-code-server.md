@@ -200,7 +200,12 @@ has an eight-byte word. Explicit labels and lines keep exact resume and
 coverage positions; unsupported operations retain canonical IR dispatch.
 Small integers, activated atoms, nil and the empty tuple share a deduplicated
 VM-bound immediate pool. Compound literals retain their original process
-admission and never enter that pool.
+admission and never enter that pool. Immediate selectors and tuple arity
+selectors use flat sorted case storage with resolved targets; duplicate or
+unsupported authored cases retain canonical dispatch. Image-valued case tables
+keep the original selector transaction, even for an image of the empty tuple.
+Y-register clear lists
+likewise use flat activated side storage.
 The same generation owns per-function, per-product negative nomination facts.
 Only an exact-head settled source rejection can publish one. Successful native
 ownership, pending builds, missing text and transient errors cannot. These

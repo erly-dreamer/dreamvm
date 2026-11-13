@@ -757,49 +757,27 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let words = *words as usize;
-        // BEAM `trim N M`: advances E by N, removing Y(0)..Y(N-1) and
-        // renumbering old Y(N)..Y(N+M-1) as the new Y(0)..Y(M-1).
-        //
-        // In DREAM's Vec layout Y(idx) = y_stack[y_top-1-idx]:
-        //   Y(0) = y_stack[y_top-1]   (top-of-stack)
-        //   Y(N-1) = y_stack[y_top-N]
-        //
-        // Decrementing y_top by N makes Y(0)..Y(N-1) inaccessible,
-        // leaving old Y(N..) re-indexed as new Y(0..) as BEAM requires.
-        //
-        // Clear the dropped slots to nil. OTP's `i_trim N` does `E += N`,
-        // physically releasing those words: the heap terms they referenced
-        // become unreachable and collectable. DREAM keeps `y_stack` as a Vec
-        // and (under the default copying collector) roots its ENTIRE live
-        // extent, so a dropped-but-uncleared slot stays a GC root and pins a
-        // dead term for the rest of the frame's execution -- an O(big) space
-        // leak vs C BEAM whenever a trimmed slot held the sole reference to a
-        // large term and the frame then runs long / GCs (e.g. a `trim`
-        // followed by a deep non-tail call). Nil-ing the dropped region is the
-        // shrink-side mirror of `op_allocate`, which already nils every slot it
-        // grows into for exactly this reason. Safe against catch unwind: the
-        // compiler only trims slots its liveness analysis proved dead on every
-        // continuation of this function, the exception edge included, so no
-        // same-function catch handler reads a trimmed slot; outer-frame catch
-        // slots live at lower indices and are untouched. Do NOT truncate
-        // y_stack itself (latent data ABOVE the old y_top -- e.g. a caller's
-        // re-exposed frame on return -- is still preserved).
-        let old_top = self.process.y_top;
-        let new_top = old_top.saturating_sub(words);
-        for slot in &mut self.process.y_stack[new_top..old_top] {
-            {
-                *slot = self.process.nil_word;
-            }
-        }
-        self.process.y_top = new_top;
-        self.process.shrink_stack_words(words);
+        self.process.trim_frame(*words as usize);
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
 }
 
 impl ProcessImpl {
+    /// Clear only the authored dead Y suffix while preserving latent callers.
+    #[inline]
+    pub(crate) fn trim_frame(&mut self, words: usize) {
+        let old_top = self.y_top;
+        let new_top = old_top.saturating_sub(words);
+        for slot in &mut self.y_stack[new_top..old_top] {
+            {
+                *slot = self.nil_word;
+            }
+        }
+        self.y_top = new_top;
+        self.shrink_stack_words(words);
+    }
+
     /// Retire the original frame under its loader-proven source provenance.
     #[inline]
     pub(crate) fn deallocate_frame(&mut self, words: usize, source_atomic: bool) {
