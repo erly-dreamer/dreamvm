@@ -8890,7 +8890,8 @@ fn resolve_direct_mfa_target(
         let observed = code_load_epoch.load();
         let caller = caller_module.owner();
         if let Some(import) = caller.activated_module().call_import(dest) {
-            if let Some(lease) = caller.callable_lease()
+            if target_module.atom() == caller.module().module_name()
+                && let Some(lease) = caller.callable_lease()
                 && let Some(entry_ip) = import.export().entry_for_current(lease)
             {
                 remember_native_import_resolution(import, server, code_load_epoch, observed);
@@ -12046,8 +12047,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             tail,
             self.process.save_calls_depth.is_some(),
         )?;
-        let mark =
-            self.selected_call_trace_preflight(&target_owner.dispatch_borrow(), entry_ip, tail)?;
+        let mark = self.selected_owner_call_trace_preflight(&target_owner, entry_ip, tail)?;
         if tail {
             self.enter_tail_module(target_owner);
             self.push_tail_trace_return_frame(mark);
@@ -14791,6 +14791,23 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         tail_call: bool,
     ) -> Result<Option<ReturnAttachmentBox>, InterpError> {
         self.selected_call_trace_preflight_surface(callee_module, target_ip, tail_call, false)
+    }
+
+    // Do not create a temporary shared owner for an idle trace frontier.
+    fn selected_owner_call_trace_preflight(
+        &mut self,
+        owner: &ExecutionModuleOwner,
+        target_ip: usize,
+        tail_call: bool,
+    ) -> Result<Option<ReturnAttachmentBox>, InterpError> {
+        if self.selected_call_trace_is_idle() {
+            debug_assert!(
+                owner.module().function_at_ip(target_ip).is_some(),
+                "a resolved call target lies inside a function"
+            );
+            return Ok(None);
+        }
+        self.selected_call_trace_preflight(&owner.dispatch_borrow(), target_ip, tail_call)
     }
 
     // Share the canonical inactive-trace admission with named external calls.
@@ -17611,7 +17628,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let import = module.activated_module().call_import(dest)?;
         let observed = self.process.code_load_epoch().load();
         let export = import.export();
-        let (owner, entry_ip) = if let Some(lease) = self.cur_module.owner().callable_lease()
+        let (owner, entry_ip) = if module.atom(dest.module).atom() == self.cur_module.module_name()
+            && let Some(lease) = self.cur_module.owner().callable_lease()
             && let Some(ip) = export.entry_for_current(lease)
         {
             (self.cur_module.owner().shared_execution_handle(), ip)
@@ -21126,11 +21144,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let (return_trace, prepared) = match prepared {
             Some((request, commit, return_trace)) => (return_trace, Some((request, commit))),
             None => {
-                let return_trace = self.selected_call_trace_preflight(
-                    &target_owner.dispatch_borrow(),
-                    entry_ip,
-                    false,
-                )?;
+                let return_trace =
+                    self.selected_owner_call_trace_preflight(&target_owner, entry_ip, false)?;
                 #[cfg(feature = "test-observability")]
                 if return_trace.is_none() {
                     let owner = self.cur_module.owner().dispatch_borrow();
@@ -21577,11 +21592,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 // unconditionally (OTP beam_bp.c model);
                 // call_time/call_memory and emit gated on TRACE_CALLS.
 
-                let return_trace_mark = self.selected_call_trace_preflight(
-                    &target_owner.dispatch_borrow(),
-                    entry_ip,
-                    true,
-                )?;
+                let return_trace_mark =
+                    self.selected_owner_call_trace_preflight(&target_owner, entry_ip, true)?;
                 // Tail call: swap modules without pushing a frame. Repair the
                 // active return boundary before the optional tail-trace frame
                 // is pushed. The existing stack may already end in a trace
@@ -21685,11 +21697,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 // (C16) before the swap so a `None` frame
                 // pushed by a local `call` restores the
                 // right module on the eventual return.
-                let return_trace_mark = self.selected_call_trace_preflight(
-                    &target_owner.dispatch_borrow(),
-                    entry_ip,
-                    true,
-                )?;
+                let return_trace_mark =
+                    self.selected_owner_call_trace_preflight(&target_owner, entry_ip, true)?;
                 self.enter_tail_module(target_owner);
                 self.push_tail_trace_return_frame(return_trace_mark);
                 self.process.ip = entry_ip;
