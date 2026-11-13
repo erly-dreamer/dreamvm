@@ -156,6 +156,12 @@ capacity before accepting the source. Accepted/observed frontiers and the
 move-only drain claim own work; wake callbacks, notices and executor permits
 are prompts. Publication makes data visible before waking the owner.
 
+A quiet shared producer permits a direct Inbox copy while the stopped receiver
+has no older arrival claim. A refused direct copy resumes publication through
+that same shared producer after releasing its lock. Independent owner-local
+claims belong to routes-disabled delivery; a copied fallback cannot install
+one beside a routed ingress.
+
 The requested mailbox mode starts with the private process and moves into its
 publication cell before the PID becomes visible. That cell remains the mode
 authority through resident movement and generation-claim withdrawal. Ingress

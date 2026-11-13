@@ -253,7 +253,12 @@ cache wrapper-loaded state. Neither idle links nor their cached targets retain
 callable generations.
 Entry retirement clears publication even when active code keeps the directory
 alive. Local funs that do not match current still use the canonical old/purge
-admission transaction. Native entry guards continue to use the callable epoch.
+admission transaction. Native entry guards continue to use the callable epoch. Each activated import
+also records the epoch of its own positive ordinary user resolution. Native
+retention requires that receipt and an already resolved current export; another
+caller's shared export warmth does not qualify this import. Filling a new
+receipt checks the original code-server clock under its writer lock. Steady
+warm calls skip that check, and ordinary links stay valid across epoch changes.
 The scheduler hands the server the VM's code-load epoch so generated-code
 policy guards retain their original invalidation authority.
 

@@ -104,6 +104,8 @@ pub struct ActivatedImport {
     target: dreamvm_ir::ExtFunc,
     export: Arc<crate::ExportLinkCell>,
     route: AtomicU64,
+    native_epoch: AtomicU64,
+    native_resolved: AtomicBool,
 }
 
 impl ActivatedImport {
@@ -119,6 +121,21 @@ impl ActivatedImport {
     /// Module-loaded state is never a route fact.
     pub fn record_route(&self, route: u64) {
         self.route.store(route, Ordering::Relaxed);
+    }
+
+    /// Whether this import resolved ordinarily under the observed native epoch.
+    /// A warm shared export alone does not establish this source's eligibility.
+    pub fn native_resolution_is_warm(&self, epoch: u64) -> bool {
+        self.native_resolved.load(Ordering::Acquire)
+            && self.native_epoch.load(Ordering::Acquire) == epoch
+    }
+
+    /// Record a positive ordinary resolution with its pre-resolution epoch.
+    /// The caller first qualifies that its clock is the code server's clock.
+    /// Native entry still requires current export and canonical entry admission.
+    pub fn record_native_resolution(&self, epoch: u64) {
+        self.native_epoch.store(epoch, Ordering::Release);
+        self.native_resolved.store(true, Ordering::Release);
     }
 }
 
@@ -366,6 +383,8 @@ impl ActivatedExecutionModule {
                 target: target.clone(),
                 export: links.intern_export(module_name, function, target.arity),
                 route: AtomicU64::new(0),
+                native_epoch: AtomicU64::new(0),
+                native_resolved: AtomicBool::new(false),
             });
         }
         for (module_locus, function_locus, arity) in &module.imports {

@@ -8822,10 +8822,32 @@ fn resolve_dynamic_mfa_target(
     }
 }
 
+// Native retention keeps its original epoch-qualified positive-source gate.
+// Ordinary export links remain valid across unrelated code publication.
+fn remember_native_import_resolution(
+    import: &dreamvm_code_server::ActivatedImport,
+    code_server: &Mutex<dreamvm_code_server::CodeServer>,
+    clock: &CodeLoadEpoch,
+    observed: u64,
+) {
+    if import.native_resolution_is_warm(observed) {
+        return;
+    }
+    // Only a new native warmth receipt needs this cold clock qualification.
+    // An untied standalone clock cannot create a positive native hint.
+    let server = code_server
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if core::ptr::eq(server.callable_epoch().as_ref(), clock.as_atomic()) {
+        import.record_native_resolution(observed);
+    }
+}
+
 fn resolve_direct_mfa_target(
     caller_module: &ActiveExecutionModule,
     module_table: Option<&Arc<ModuleDispatchTable>>,
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
+    code_load_epoch: &CodeLoadEpoch,
     target: DirectCallTarget<'_>,
 ) -> DirectMfaTargetResolution {
     let DirectCallTarget {
@@ -8834,24 +8856,27 @@ fn resolve_direct_mfa_target(
         function: target_function,
     } = target;
     if let Some(server) = code_server {
+        let observed = code_load_epoch.load();
         let caller = caller_module.owner();
         if let Some(import) = caller.activated_module().call_import(dest) {
             if let Some(lease) = caller.callable_lease()
                 && let Some(entry_ip) = import.export().entry_for_current(lease)
             {
+                remember_native_import_resolution(import, server, code_load_epoch, observed);
                 return DirectMfaTargetResolution::CurrentExport {
                     owner: caller.shared_execution_handle(),
                     entry_ip,
                 };
             }
             if let Some((lease, entry_ip)) = import.export().admit() {
+                remember_native_import_resolution(import, server, code_load_epoch, observed);
                 return DirectMfaTargetResolution::CurrentExport {
                     owner: ExecutionModuleOwner::callable(lease),
                     entry_ip,
                 };
             }
         }
-        return resolve_dynamic_mfa_target(
+        let resolved = resolve_dynamic_mfa_target(
             caller,
             module_table,
             Some(server),
@@ -8859,6 +8884,12 @@ fn resolve_direct_mfa_target(
             target_function,
             dest.arity,
         );
+        if matches!(&resolved, DirectMfaTargetResolution::CurrentExport { .. })
+            && let Some(import) = caller.activated_module().call_import(dest)
+        {
+            remember_native_import_resolution(import, server, code_load_epoch, observed);
+        }
+        return resolved;
     }
 
     let Some(module) = module_table.and_then(|table| table.get(target_module)) else {
@@ -17458,11 +17489,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     }
 
     fn current_call_import_is_linked(&self) -> bool {
+        let epoch = self.process.code_load_epoch().load();
         let module = self.cur_module.owner().activated_module();
         match module.module().instructions.get(self.process.ip) {
             Some(Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }) => {
                 module
                     .call_import(dest)
+                    .filter(|import| import.native_resolution_is_warm(epoch))
                     .and_then(|import| import.export().cached_admit())
                     .is_some()
             }
@@ -17553,7 +17586,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
             });
         }
-        let export = module.activated_module().call_import(dest)?.export();
+        let import = module.activated_module().call_import(dest)?;
+        let observed = self.process.code_load_epoch().load();
+        let export = import.export();
         let (owner, entry_ip) = if let Some(lease) = self.cur_module.owner().callable_lease()
             && let Some(ip) = export.entry_for_current(lease)
         {
@@ -17562,6 +17597,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let (lease, ip) = export.admit()?;
             (ExecutionModuleOwner::callable(lease), ip)
         };
+        if let Some(server) = self.proc_ctx.as_ref().and_then(|ctx| ctx.code_server) {
+            remember_native_import_resolution(
+                import,
+                server.as_ref(),
+                self.process.code_load_epoch(),
+                observed,
+            );
+        }
         trace_dispatch(
             site.trace_label(),
             module.atom(dest.module).atom().as_str(),
@@ -21149,6 +21192,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             &self.cur_module,
             module_table,
             code_server,
+            self.process.code_load_epoch(),
             DirectCallTarget {
                 dest,
                 module: target_module,
@@ -21469,6 +21513,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             &self.cur_module,
             module_table,
             code_server,
+            self.process.code_load_epoch(),
             DirectCallTarget {
                 dest,
                 module: target_module,

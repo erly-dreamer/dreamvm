@@ -2091,6 +2091,7 @@ fn export_links_follow_current_without_unrelated_load_invalidation() {
 fn call_import_routes_keep_distinct_explicit_provider_hints() {
     use dreamvm_ir::{ExtFunc, Instruction, LabelOffsets, PortableModuleAtomImage};
     let mut harness = ActivationHarness::new();
+    activate_and_commit(&mut harness, "hint_target", "run");
     let atoms =
         PortableModuleAtomImage::new(vec![atom("hint_caller"), atom("hint_target"), atom("run")])
             .unwrap();
@@ -2153,6 +2154,34 @@ fn call_import_routes_keep_distinct_explicit_provider_hints() {
         module.call_import(&stale).is_none(),
         "lookup rejects an explicit hint paired with another route slot"
     );
+    assert!(
+        !first.native_resolution_is_warm(0),
+        "zero is not an implicit positive observation"
+    );
+    assert!(first.export().admit().is_some());
+    let epoch = harness.server.callable_epoch().load(Ordering::Acquire);
+    first.record_native_resolution(epoch);
+    assert!(first.native_resolution_is_warm(epoch));
+    assert!(
+        !module
+            .call_import(target(1))
+            .unwrap()
+            .native_resolution_is_warm(epoch),
+        "shared export warmth cannot qualify another import"
+    );
+    activate_and_commit(&mut harness, "native_epoch_unrelated", "run");
+    let next = harness.server.callable_epoch().load(Ordering::Acquire);
+    assert!(next > epoch);
+    assert!(
+        first.export().cached_admit().is_some(),
+        "ordinary resolution stays warm"
+    );
+    assert!(
+        !first.native_resolution_is_warm(next),
+        "native warmth expires independently"
+    );
+    first.record_native_resolution(next);
+    assert!(first.native_resolution_is_warm(next));
 }
 
 #[test]

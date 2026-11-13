@@ -298,3 +298,157 @@ fn exercise_on_home(case: Case) {
         "no duplicate message"
     );
 }
+
+#[test]
+fn same_home_routed_copy_preserves_one_claim_behind_inbox_control() {
+    std::thread::Builder::new()
+        .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            for pending_control in [false, true] {
+                exercise_same_home_pending_control(pending_control);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn exercise_same_home_pending_control(pending_control: bool) {
+    let primary =
+        crate::Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new()).unwrap();
+    let mut schedulers = crate::SchedulerSet::build(primary, 2).into_schedulers();
+    let scheduler = &mut schedulers[0];
+    let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "selected_send_destinations",
+    ))
+    .unwrap();
+    let portable =
+        dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+    let module = scheduler
+        .activate_portable_module(Arc::new(portable))
+        .unwrap();
+    let mut spawn_waiting = || {
+        let pid = scheduler.spawn_activated_module(
+            Arc::clone(&module),
+            crate::EntryPoint {
+                function: scheduler.atom_table().intern("bang_after_receive").unwrap(),
+                args: vec![OwnedTerm::portable_nil(), OwnedTerm::portable_nil()],
+            },
+            SpawnOpts::default(),
+        );
+        assert!(
+            (0..32).any(|_| matches!(
+                scheduler.run_one(), crate::RunResult::Waiting(ref waiting) if waiting == &pid
+            )),
+            "the real fixture parks before publication"
+        );
+        pid
+    };
+    let receiver = spawn_waiting();
+    let sender = spawn_waiting();
+    let kernel = &mut scheduler.kernel;
+    assert_eq!(kernel.state.resolve_home(&receiver), Some(0));
+    kernel
+        .with_resident_mut(&receiver, |process| {
+            assert!(!process.has_staged_arrival());
+            if pending_control {
+                process
+                    .inbox
+                    .push_signal(dreamvm_process::Signal::UnlinkAck {
+                        from: receiver.clone(),
+                        id: 1,
+                    });
+                assert!(process.has_pending_signals());
+            }
+        })
+        .unwrap();
+    let mut lease = kernel.residents.lease_pid(&sender).unwrap().unwrap();
+    let retirement = std::cell::RefCell::new(None);
+    let mut receipt = None;
+    let mut cleanup_spare = Some(PreparedResidentTerminalCleanupOwner::try_new().unwrap());
+    lease
+        .with_active_beam(|scope| {
+            let (_, mut source, _, resident) = scope.into_parts();
+            let mut context = ResidentCallbackContext {
+                state: &mut kernel.state,
+                residents: ResidentAccess::Current(resident),
+                current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
+                pending_selected_timer_delivery: None,
+            };
+            retire_empty_current_action(&mut context);
+            let mut debit = None;
+            let message = source.nil();
+            assert_eq!(
+                try_dispatcher_owner_local_effect(
+                    &mut context,
+                    &mut source,
+                    &sender,
+                    dreamvm_process::FittingOwnerLocalEffect::Send {
+                        target: dreamvm_process::FittingOwnerLocalSendTarget::Pid(&receiver),
+                        message,
+                        priority: false,
+                        copy_debit: &mut debit,
+                    },
+                    &mut kernel.host_attachments,
+                    &mut kernel.fibers,
+                    None,
+                    &mut cleanup_spare,
+                    &mut receipt,
+                    &retirement,
+                ),
+                dreamvm_process::FittingOwnerLocalEffectResult::Published
+            );
+            assert!(debit.is_some());
+            assert!(retirement.borrow().is_none());
+        })
+        .unwrap();
+    lease.finish_parked();
+    drop(receipt);
+    // The original Inbox control is still pending. This ordinary second send
+    // must append to the same routed consumer, before either message is folded.
+    assert!(kernel.test_deliver_owned_message(&receiver, OwnedTerm::portable_small(73).unwrap()));
+    let mut ready = false;
+    for _ in 0..64 {
+        let step = scheduler.run_one();
+        assert!(
+            !matches!(
+                step,
+                crate::RunResult::Exited(..) | crate::RunResult::Exception(..)
+            ),
+            "the selective receiver retains both unmatched messages: {step:?}"
+        );
+        if scheduler.kernel.with_resident(&receiver, |process| {
+            process.inbox.message_len() == 2
+                && !process.has_staged_arrival()
+                && !process.has_pending_signals()
+        }) == Some(true)
+        {
+            ready = true;
+            break;
+        }
+    }
+    assert!(
+        ready,
+        "the original scheduler finishes deferred arrival and signal work"
+    );
+    let kernel = &mut scheduler.kernel;
+    for expected in [erly_etf::Term::Nil, erly_etf::Term::SmallInteger(73)] {
+        let message = kernel
+            .test_take_mailbox_message(&receiver)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(message).unwrap(), expected);
+    }
+    assert!(
+        kernel
+            .test_take_mailbox_message(&receiver)
+            .unwrap()
+            .is_none(),
+        "each accepted source is delivered once"
+    );
+    assert!(
+        !kernel
+            .with_resident(&receiver, |process| process.has_staged_arrival())
+            .unwrap()
+    );
+}

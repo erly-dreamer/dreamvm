@@ -94,9 +94,9 @@ pub mod registry;
 pub mod runtime_bundle;
 
 #[doc(hidden)]
-pub use activated_module::ActivatedExecutionModule;
-#[doc(hidden)]
 pub use activated_module::ActivatedNifDescriptor;
+#[doc(hidden)]
+pub use activated_module::{ActivatedExecutionModule, ActivatedImport};
 #[doc(hidden)]
 pub use activated_module::{ActivatedModuleOperandRef, ActivatedModuleOperandRejection};
 pub use application_bundle::{
@@ -146,7 +146,6 @@ pub use registry::{
     PrepareCallablePurge, PrepareFailedOnLoadPurgeError, RollbackResult, StageModuleError,
     StagedModuleToken,
 };
-#[doc(hidden)]
 #[doc(hidden)]
 pub use registry::{CodeServerLinkDirectory, ExportLinkCell, ModuleLinkCell};
 /// Rustler module-keyed `init!` load-transaction compatibility types.

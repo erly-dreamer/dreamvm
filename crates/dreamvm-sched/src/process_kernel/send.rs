@@ -1665,7 +1665,7 @@ pub(super) fn try_dispatcher_self_send(
 
 #[cfg(feature = "beam")]
 pub(crate) enum OwnerLocalSendCopyAttempt {
-    /// No quiet producer was borrowed; the routed arrival path may still try.
+    /// No publication was committed; the original routed arrival may still try.
     Unavailable(dreamvm_process::PreparedResidentDeliveryRoute),
     /// The guarded receiver declined. Keep the original owning send fallback.
     Declined(dreamvm_process::PreparedResidentDeliveryRoute),
@@ -1695,6 +1695,7 @@ pub(crate) fn commit_owner_local_send_copy(
     let mut published_action = None;
     let mut published = false;
     let mut storage: Option<dreamvm_process::PreparedOwnerLocalArrivalStorage> = None;
+    let routed = route.same_owner_arrival_pid().is_some();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         route.with_quiet_owner_local_message_copy(context, |context, target_pid, action| {
             attempted = true;
@@ -1752,6 +1753,14 @@ pub(crate) fn commit_owner_local_send_copy(
                         // A miss retains both original sources. Only the owning
                         // queued cohort may stage this message with its MONITOR;
                         // an unprefixed copied arrival would reverse their order.
+                        return (false, false);
+                    }
+                    if routed {
+                        // The quiet producer remains the sole arrival authority.
+                        // Release its lock before the existing routed copy or
+                        // detach path publishes this original source. An
+                        // independent local claim could survive this peer loan.
+                        attempted = false;
                         return (false, false);
                     }
                     if storage.is_none() {

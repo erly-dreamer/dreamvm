@@ -1915,7 +1915,8 @@ impl Dispatcher<'_, '_, '_> {
             .cur_module
             .owner()
             .activated_module()
-            .call_import(dest)?
+            .call_import(dest)
+            .filter(|import| import.native_resolution_is_warm(state.observed))?
             .export()
             .cached_admit()?;
         let function_name = owner.atom(dest.function);
@@ -2667,11 +2668,13 @@ impl NativeLocalCallLoan<'_, '_> {
         };
         let arity = *arity as usize;
         let target_module = self.request.owner.atom(dest.module);
-        if frame.observed_epoch != self.process.code_load_epoch().load()
+        let epoch = self.process.code_load_epoch().load();
+        if frame.observed_epoch != epoch
             || Dispatcher::module_may_intercept(target_module.atom().as_str())
-            || module
-                .call_import(dest)
-                .is_none_or(|import| ImportRoute::decode(import.route()) != ImportRoute::PureUser)
+            || module.call_import(dest).is_none_or(|import| {
+                !import.native_resolution_is_warm(epoch)
+                    || ImportRoute::decode(import.route()) != ImportRoute::PureUser
+            })
             || module
                 .call_import(dest)
                 .and_then(|import| import.export().cached_admit())
