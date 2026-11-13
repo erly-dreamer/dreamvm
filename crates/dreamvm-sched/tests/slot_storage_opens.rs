@@ -21,6 +21,7 @@ struct Cost {
     instructions: u64,
     construction_requests: u64,
     gate_checks: u64,
+    packed_instructions: u64,
     outcome: String,
 }
 
@@ -80,6 +81,7 @@ fn measure_with(function: &str, n: i32, all_slow: bool) -> Cost {
                             instructions: dispatched.instructions,
                             construction_requests: dispatched.construction_requests,
                             gate_checks: dispatched.gate_checks,
+                            packed_instructions: dispatched.packed_instructions,
                             outcome: format!("{reason:?} {reductions:?}"),
                         };
                     }
@@ -187,6 +189,14 @@ fn forcing_every_gate_up_changes_no_outcome() {
         assert_eq!(
             fast.instructions, slow.instructions,
             "{function}: instructions"
+        );
+        assert!(
+            fast.packed_instructions > 0,
+            "{function}: compact execution is exercised"
+        );
+        assert_eq!(
+            slow.packed_instructions, 0,
+            "{function}: forced execution stays canonical"
         );
         assert_eq!(
             slow.gate_checks, slow.instructions,

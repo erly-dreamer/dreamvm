@@ -210,6 +210,13 @@ impl NativeLocalCallEntryProbe for Executor {
         arity: u32,
         bifs: &BifTable,
     ) -> bool {
+        if callable.module().native_nomination_is_refused(
+            entry_ip,
+            arity,
+            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30,
+        ) {
+            return false;
+        }
         let Some(service) = self.service.upgrade() else {
             return false;
         };
@@ -302,6 +309,13 @@ impl NativeLocalCallEntryProbe for Executor {
         #[cfg(test)]
         deep_external_observation::record_integer_nomination(callable);
         if !(1..=2).contains(&arity) {
+            return false;
+        }
+        if callable.module().native_nomination_is_refused(
+            entry_ip,
+            arity,
+            crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT,
+        ) {
             return false;
         }
         if needs_word_transport {

@@ -76,6 +76,9 @@
 //! block a scheduler worker. Feature flags are not exposed; runtime selection
 //! is fixed at build time through the embedded archives this crate consumes.
 
+mod activated_bytecode;
+#[doc(hidden)]
+pub use activated_bytecode::{ActivatedBytecode, PackedInsn, PackedOpcode};
 mod activated_module;
 pub mod application_bundle;
 mod archive_entry;

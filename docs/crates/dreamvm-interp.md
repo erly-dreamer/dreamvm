@@ -40,6 +40,14 @@ turn. Process-owned module and epoch caches retain their existing owners and
 clone only when their pointers change. Code deletion publishes through the
 code service before the caller resumes; it does not rewrite the entry snapshot.
 
+Compact activated register moves and inactive markers execute in a pinned
+interior loop. It retains canonical IR positions and observes the original
+per-instruction resident action, step limit and allocation pressure. Any
+gate, boundary, unsupported instruction or register admission returns before
+that source executes to the canonical loop. No paid-call or yield settlement
+state machine is duplicated. Forced full dispatch bypasses compact execution
+and retains identical instruction counts and outcomes.
+
 The dispatcher returns control for:
 
 - normal return or an uncaught exception;

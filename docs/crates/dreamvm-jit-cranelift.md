@@ -30,6 +30,15 @@ small server cost. Exact products, settings and figures belong in that report.
 Broad S4, native lifecycle, general same-pid reconstruction and original-basket
 recovery remain open under their owning contracts.
 
+Built-in nomination caches exact-generation, exact-head source refusals on
+the activated module separately for each product. Explicit NoDefinitions or
+UnsupportedHead results may settle that negative fact after the ordinary cold
+observation policy. InterpreterOnly also records successful ownership and
+does not suffice. Missing/pending text and transient failures remain retryable.
+Integer short-leaf refusal is nomination policy only; ready-entry and
+machine-child eligibility remain independent. Custom entry probes retain their
+own policy and do not consume built-in refusal facts.
+
 Machine-child admission requires one qualified external source, a closed
 integer child, current policy/epoch, an already-loaded target and both bank
 and escape storage admissions. Cold or refused preparation retains ordinary

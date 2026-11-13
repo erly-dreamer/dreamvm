@@ -75,6 +75,7 @@ impl ActivatedNifDescriptor {
 #[doc(hidden)]
 pub struct ActivatedExecutionModule {
     module: Arc<DreamModule>,
+    bytecode: crate::ActivatedBytecode,
     links: Arc<crate::CodeServerLinkDirectory>,
     module_link: Arc<crate::ModuleLinkCell>,
     imports: Box<[Option<ActivatedImport>]>,
@@ -398,9 +399,11 @@ impl ActivatedExecutionModule {
                 .ok_or(ActivatedExecutionModuleBuildRejection::AtomIdentity)?;
             links.intern_export(module_name, function, *arity);
         }
+        let bytecode = crate::ActivatedBytecode::compile(&module)?;
         let module_link = links.intern_module(module.module_name());
         Ok(Arc::new(Self {
             module,
+            bytecode,
             links,
             module_link,
             imports: imports.into_boxed_slice(),
@@ -416,6 +419,43 @@ impl ActivatedExecutionModule {
             function_coverage: OnceLock::new(),
             line_coverage,
         }))
+    }
+
+    /// Borrow the compact runtime fetch stream for this exact generation.
+    #[must_use]
+    #[inline]
+    pub fn bytecode(&self) -> &crate::ActivatedBytecode {
+        &self.bytecode
+    }
+
+    /// Observe an exact head's built-in product nomination refusal.
+    ///
+    /// This does not suppress ready-entry or machine-child admission.
+    #[must_use]
+    #[inline]
+    pub fn native_nomination_is_refused(
+        &self,
+        entry_ip: usize,
+        arity: u32,
+        product: dreamvm_native_code::NativeExecutionProduct,
+    ) -> bool {
+        self.bytecode
+            .nomination_is_refused(&self.module, entry_ip, arity, product)
+    }
+
+    /// Cache a built-in product's explicit settled source rejection.
+    ///
+    /// The producer must prove an exact-generation NoDefinitions or
+    /// UnsupportedHead result. Missing text, pending builds, transient errors,
+    /// and the successful Owned policy do not establish this fact.
+    pub fn record_native_nomination_refusal(
+        &self,
+        entry_ip: usize,
+        arity: u32,
+        product: dreamvm_native_code::NativeExecutionProduct,
+    ) {
+        self.bytecode
+            .record_nomination_refusal(&self.module, entry_ip, arity, product);
     }
 
     /// Report whether this module generation has line breakpoint instrumentation.

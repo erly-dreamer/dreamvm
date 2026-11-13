@@ -160,6 +160,7 @@ use thiserror::Error;
 mod error;
 mod import_route;
 mod intercept;
+mod packed;
 use import_route::ImportRoute;
 mod resident;
 pub use dispatch::bit_syntax::ResidentBinaryMatchRequest;
@@ -10662,6 +10663,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 && let Some(request) = self.selected_native_term_effect_resume(ip, fcalls, steps)
             {
                 return Err(self.record_stop(InterpError::NativeLocalCallEntryRequested(request)));
+            }
+            if !gated && self.run_turn(&module_arc, &mut ip, &mut fcalls, &mut steps)? {
+                // Refresh all original obligations at the first non-interior
+                // source after a compact burst. No source was debited there.
+                continue;
             }
             let instr = match module_arc.instructions.get(ip) {
                 Some(i) => i,

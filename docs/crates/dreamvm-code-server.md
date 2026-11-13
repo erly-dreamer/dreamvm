@@ -192,6 +192,18 @@ partial seal set. The code server does not mint `BindingOpen`; that service
 directory protocol remains blocked on a selected C5 product and an exact
 literal/material-owner schema.
 
+### Compact activated instructions
+
+Activation compiles a compact runtime fetch stream without changing portable
+IR, source coordinates or compiler input. Each supported interior operation
+has an eight-byte word. Explicit labels and lines keep exact resume and
+coverage positions; unsupported operations retain canonical IR dispatch.
+The same generation owns per-function, per-product negative nomination facts.
+Only an exact-head settled source rejection can publish one. Successful native
+ownership, pending builds, missing text and transient errors cannot. These
+facts neither grant invocation nor suppress ready-entry or machine-child
+admission; the built-in producer and nomination consumer own their policy.
+
 ### Callable authority
 
 Every committed generation also carries the authority that admits a fun

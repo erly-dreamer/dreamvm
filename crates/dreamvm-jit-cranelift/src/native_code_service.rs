@@ -2931,14 +2931,25 @@ impl NativeCodeService {
             .iter_mut()
             .flatten()
             .find(|row| row.generation.matches(callable))
-            && !matches!(
+        {
+            if !matches!(
                 row.policy,
                 ColdEntryPolicy::InterpreterOnly
                     | ColdEntryPolicy::NoDefinitions
                     | ColdEntryPolicy::UnsupportedHead
-            )
-        {
-            row.policy = policy;
+            ) {
+                row.policy = policy;
+            }
+            // InterpreterOnly also records successful ownership. Only an
+            // explicit source rejection is a stable negative nomination fact.
+            if matches!(
+                row.policy,
+                ColdEntryPolicy::NoDefinitions | ColdEntryPolicy::UnsupportedHead
+            ) {
+                callable
+                    .module()
+                    .record_native_nomination_refusal(entry_ip, arity, product);
+            }
         }
     }
 
@@ -12537,9 +12548,19 @@ mod tests {
         };
         let product = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30;
 
+        assert!(
+            !callable
+                .module()
+                .native_nomination_is_refused(unsupported, 2, product)
+        );
         for _ in 0..7 {
             assert!(!service.observe_cold_product_entry(&callable, unsupported, 2, product,));
         }
+        assert!(
+            !callable
+                .module()
+                .native_nomination_is_refused(unsupported, 2, product)
+        );
         assert!(service.observe_cold_product_entry(&callable, unsupported, 2, product,));
         let request =
             service.request_term_head(&module, unsupported, 2, &bifs, declaration(plan.limits()));
@@ -12548,6 +12569,26 @@ mod tests {
             NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
         ));
         service.observe_cold_product_result(&callable, unsupported, 2, &request, product);
+        assert!(
+            callable
+                .module()
+                .native_nomination_is_refused(unsupported, 2, product)
+        );
+        assert!(
+            !callable
+                .module()
+                .native_nomination_is_refused(supported, 2, product)
+        );
+        assert!(
+            !callable
+                .module()
+                .native_nomination_is_refused(unsupported, 1, product)
+        );
+        assert!(!callable.module().native_nomination_is_refused(
+            unsupported,
+            2,
+            crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT,
+        ));
 
         for _ in 0..7 {
             assert!(!service.observe_cold_product_entry(&callable, supported, 2, product,));
@@ -12586,8 +12627,26 @@ mod tests {
         let request =
             service.request_term_head(&module, supported, 2, &bifs, declaration(plan.limits()));
         service.observe_cold_product_result(&callable, supported, 2, &request, product);
+        assert!(
+            !callable
+                .module()
+                .native_nomination_is_refused(supported, 2, product)
+        );
         let waiter = pending(request);
         assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        service.observe_cold_product_result(
+            &callable,
+            supported,
+            2,
+            &NativeTextRequest::Owned,
+            product,
+        );
+        assert!(
+            !callable
+                .module()
+                .native_nomination_is_refused(supported, 2, product),
+            "successful Owned settlement cannot become a negative source fact"
+        );
         reset_term_control_head_directory_lookups();
         assert!(!service.selected_term_control_entry_ready(&callable, unsupported, 2));
         assert!(service.selected_term_control_entry_ready(&callable, supported, 2));
@@ -12596,6 +12655,22 @@ mod tests {
             1,
             "the exact refusal skips discovery while the published sibling remains ready"
         );
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let fresh = harness
+            .server
+            .admit_current_module(module.module_name())
+            .expect("replacement has its own runtime stream");
+        assert!(
+            !fresh
+                .module()
+                .native_nomination_is_refused(unsupported, 2, product)
+        );
+        assert!(
+            callable
+                .module()
+                .native_nomination_is_refused(unsupported, 2, product)
+        );
+        drop(fresh);
         drop(callable);
         drop(harness.server);
         service.close();
