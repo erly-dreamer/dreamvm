@@ -10201,7 +10201,7 @@ impl ProcessImpl {
 
     pub(crate) fn park_ets_fold_callback(
         &mut self,
-    ) -> Result<(ResidentEtsFoldSentinel, [ProcessWord; 3]), ResidentEtsFailure> {
+    ) -> Result<(ReturnAttachmentBox, [ProcessWord; 3]), ResidentEtsFailure> {
         let holder = self
             .resident_ets
             .as_ref()
@@ -10212,7 +10212,7 @@ impl ProcessImpl {
         if let Some(frame) = self.call_stack.last()
             && frame.return_ip == APPLY_FUN_RETURN_SENTINEL
         {
-            let Some(parent) = frame.resident_ets_fold else {
+            let Some(parent) = frame.resident_ets_fold() else {
                 return Err(ResidentEtsFailure::StaleRequest);
             };
             if parent.call_depth.checked_add(1) != Some(self.call_stack.len())
@@ -10244,12 +10244,15 @@ impl ProcessImpl {
             .map_err(|_| ResidentEtsFailure::Allocation)?;
         self.try_reserve_return_frames(1)
             .map_err(|_| ResidentEtsFailure::Allocation)?;
+        let mut attachment =
+            ReturnAttachmentBox::try_empty().map_err(|_| ResidentEtsFailure::Allocation)?;
+        attachment.resident_ets_fold = Some(sentinel);
         let holder = self
             .resident_ets
             .take()
             .expect("the checked fold callback retains its holder");
         self.parked_resident_ets_folds.push(holder);
-        Ok((sentinel, roots))
+        Ok((attachment, roots))
     }
 
     pub(crate) fn finish_ets_fold_callback(

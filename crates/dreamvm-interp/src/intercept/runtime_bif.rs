@@ -710,9 +710,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     caller_stack_words: self.process.stack_words,
                     return_attachment: return_trace,
 
-                    resident_ets_fold: None,
                     retained_y_ceiling: 0,
-                    debugger_saved_x: None,
                     native_caller: None,
                     #[cfg(feature = "scoped-transaction-jit")]
                     transaction_caller: false,

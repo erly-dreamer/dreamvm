@@ -2451,19 +2451,10 @@ pub struct ReturnFrame {
     retained_y_ceiling: usize,
     /// Optional cold state belonging to this exact return continuation.
     ///
-    /// Actual trace routes and an accepted native-to-BEAM await may coexist.
-    /// An untraced ordinary call retains `None`; an untraced await retains only
-    /// its successful-return obligation. The pointer stays one machine word,
-    /// so ordinary recursion does not pay for cold trace or query metadata.
+    /// Trace, native await, debugger and ETS continuation roles may coexist.
+    /// An ordinary untraced call retains `None`. The pointer stays one machine
+    /// word, so ordinary recursion does not carry cold continuation metadata.
     return_attachment: Option<ReturnAttachmentBox>,
-    /// Exact selected ETS fold parked behind this apply-fun barrier.
-    ///
-    /// The call-stack position supplies the matching depth. The generation
-    /// prevents a stale or unrelated apply sentinel from consuming a parked
-    /// fold holder after nested callbacks or exception unwinding.
-    resident_ets_fold: Option<ResidentEtsFoldSentinel>,
-    /// Original live X words remain in the canonical Y inventory until resume.
-    debugger_saved_x: Option<DebuggerSavedX>,
     /// Original selected caller control and, when retained, its sole typed bank.
     native_caller: Option<selected_native_entry::NativeExternalCallerAttachmentBox>,
     /// The original caller may offer a fresh transaction entry after return.
@@ -2478,7 +2469,20 @@ struct DebuggerSavedX {
     entry_pending: bool,
 }
 
+#[cfg(not(feature = "scoped-transaction-jit"))]
+const _: () = assert!(core::mem::size_of::<ReturnFrame>() <= 8 * core::mem::size_of::<usize>());
+
 impl ReturnFrame {
+    #[inline]
+    fn resident_ets_fold(&self) -> Option<ResidentEtsFoldSentinel> {
+        self.return_attachment.as_ref()?.resident_ets_fold
+    }
+
+    #[inline]
+    fn debugger_saved_x(&self) -> Option<DebuggerSavedX> {
+        self.return_attachment.as_ref()?.debugger_saved_x
+    }
+
     /// Borrow the module owning this cross-module return, if any.
     #[doc(hidden)]
     pub fn return_module(&self) -> Option<&DreamModule> {
@@ -2502,21 +2506,32 @@ impl ReturnFrame {
 
 /// Cold continuation attached to one exact call-return frame.
 ///
-/// Ordinary untraced calls retain no allocation. Actual trace data and the
-/// completion of a native-to-BEAM await share this original frame attachment;
-/// an await without tracing does not acquire a trace origin or trace routes.
-#[derive(Debug)]
+/// Ordinary untraced calls retain no allocation. Trace data, native await
+/// completion, debugger saved-X coordinates and an ETS callback sentinel share
+/// this original attachment. Independent continuation roles survive trace
+/// emission without acquiring a trace origin or trace routes.
+#[derive(Debug, Default)]
 pub struct ReturnAttachment {
     trace: Option<ReturnTraceMark>,
     await_result: Option<u32>,
+    /// Exact parked fold generation and call depth for an apply-fun barrier.
+    resident_ets_fold: Option<ResidentEtsFoldSentinel>,
+    /// Original live X words remain rooted in canonical Y storage until resume.
+    debugger_saved_x: Option<DebuggerSavedX>,
 }
 
 impl ReturnAttachment {
     fn traced(trace: ReturnTraceMark) -> Self {
         Self {
             trace: Some(trace),
-            await_result: None,
+            ..Self::default()
         }
+    }
+
+    fn retains_continuation(&self) -> bool {
+        self.await_result.is_some()
+            || self.resident_ets_fold.is_some()
+            || self.debugger_saved_x.is_some()
     }
 }
 
@@ -2545,10 +2560,7 @@ impl ReturnAttachmentBox {
         if storage.capacity() != 1 {
             return Err(());
         }
-        storage.push(ReturnAttachment {
-            trace: None,
-            await_result: None,
-        });
+        storage.push(ReturnAttachment::default());
         Ok(Self(storage.into_boxed_slice().try_into().unwrap_or_else(
             |_| unreachable!("one reserved return attachment"),
         )))
@@ -6569,7 +6581,7 @@ impl ProcessImpl {
             .map_or(0, |frame| frame.retained_y_ceiling);
         #[cfg(debug_assertions)]
         if let Some(last) = self.call_stack.last() {
-            let own = last.debugger_saved_x.map_or(last.caller_y_top, |bank| {
+            let own = last.debugger_saved_x().map_or(last.caller_y_top, |bank| {
                 last.caller_y_top.max(bank.start + bank.live)
             });
             let prev_ceiling = if self.call_stack.len() > 1 {
@@ -6615,7 +6627,7 @@ impl ProcessImpl {
             .call_stack
             .last()
             .map_or(0, |frame| frame.retained_y_ceiling);
-        let own = frame.debugger_saved_x.map_or(frame.caller_y_top, |bank| {
+        let own = frame.debugger_saved_x().map_or(frame.caller_y_top, |bank| {
             frame.caller_y_top.max(bank.start + bank.live)
         });
         frame.retained_y_ceiling = previous.max(own);
@@ -9717,7 +9729,7 @@ impl ProcessImpl {
             let (module, cp) = if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
                 // The root termination sentinel is not a BEAM continuation.
                 // ETS callbacks retain their actual caller in the parked fold.
-                let parent = frame.resident_ets_fold.and_then(|sentinel| {
+                let parent = frame.resident_ets_fold().and_then(|sentinel| {
                     self.parked_resident_ets_folds
                         .iter()
                         .rev()
@@ -9753,7 +9765,7 @@ impl ProcessImpl {
     pub(crate) fn debugger_entry_pending(&self) -> bool {
         self.call_stack.last().is_some_and(|frame| {
             frame
-                .debugger_saved_x
+                .debugger_saved_x()
                 .is_some_and(|bank| bank.entry_pending)
         }) || self
             .gates
@@ -9764,7 +9776,7 @@ impl ProcessImpl {
                     depth + 1 == self.call_stack.len()
                         && depth > 0
                         && self.call_stack[depth - 1]
-                            .debugger_saved_x
+                            .debugger_saved_x()
                             .is_some_and(|bank| bank.entry_pending)
                 })
             })
@@ -11976,9 +11988,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 caller_stack_words: self.process.stack_words,
                 return_attachment: return_trace,
 
-                resident_ets_fold: None,
                 retained_y_ceiling: 0,
-                debugger_saved_x: None,
                 native_caller: None,
                 #[cfg(feature = "scoped-transaction-jit")]
                 transaction_caller: false,
@@ -12049,9 +12059,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 caller_y_top: self.process.y_top,
                 caller_stack_words: self.process.stack_words,
                 return_attachment: mark,
-                resident_ets_fold: None,
                 retained_y_ceiling: 0,
-                debugger_saved_x: None,
                 native_caller: None,
                 #[cfg(feature = "scoped-transaction-jit")]
                 transaction_caller: false,
@@ -12279,9 +12287,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     caller_y_top: self.process.y_top,
                     caller_stack_words: self.process.stack_words,
                     return_attachment: return_trace,
-                    resident_ets_fold: None,
                     retained_y_ceiling: 0,
-                    debugger_saved_x: None,
                     native_caller,
                     #[cfg(feature = "scoped-transaction-jit")]
                     transaction_caller: false,
@@ -12422,9 +12428,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     caller_stack_words: self.process.stack_words,
                     return_attachment: None,
 
-                    resident_ets_fold: None,
                     retained_y_ceiling: 0,
-                    debugger_saved_x: None,
                     native_caller: None,
                     #[cfg(feature = "scoped-transaction-jit")]
                     transaction_caller: false,
@@ -12554,9 +12558,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     caller_stack_words: self.process.stack_words,
                     return_attachment: None,
 
-                    resident_ets_fold: None,
                     retained_y_ceiling: 0,
-                    debugger_saved_x: None,
                     native_caller: None,
                     #[cfg(feature = "scoped-transaction-jit")]
                     transaction_caller: false,
@@ -14003,14 +14005,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
             let slot = SelectedCallTraceEvaluationOwner::reserve(self.process.ip)?;
             // The existing trace holder retires actual trace data off-lease.
-            // Keep an independent await terminal on its exact frame while
-            // that holder emits or retries. Reserve before moving either role.
+            // Keep non-trace continuation state on its exact frame while the
+            // trace holder emits or retries. Reserve before moving either role.
             let mut split_trace = if self
                 .process
                 .call_stack
                 .last()
                 .and_then(|frame| frame.return_attachment.as_ref())
-                .is_some_and(|attachment| attachment.await_result.is_some())
+                .is_some_and(|attachment| attachment.retains_continuation())
             {
                 Some(ReturnAttachmentBox::try_empty().map_err(|_| {
                     InterpError::SelectedTraceSemanticService {
@@ -14234,7 +14236,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .process
             .call_stack
             .last()
-            .and_then(|frame| frame.debugger_saved_x)
+            .and_then(|frame| frame.debugger_saved_x())
             && self
                 .process
                 .x_regs
@@ -14293,7 +14295,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     }
                 }
                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
-                    if let Some(sentinel) = frame.resident_ets_fold {
+                    if let Some(sentinel) = frame.resident_ets_fold() {
                         if sentinel.call_depth != self.process.call_stack.len() {
                             return Err(InterpError::EtsSettlementFailed(
                                 ResidentEtsFailure::StaleRequest,
@@ -14356,7 +14358,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         .map(|m| m.module().module_name().as_str()),
                     "return",
                 );
-                if let Some(bank) = frame.debugger_saved_x {
+                if let Some(bank) = frame.debugger_saved_x() {
                     if self.process.x_regs.len() < bank.live {
                         self.process
                             .x_regs
@@ -14737,7 +14739,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let (module, cp) = if frame.return_ip == APPLY_FUN_RETURN_SENTINEL {
                 // An ETS callback's sentinel represents its original caller
                 // continuation. A root termination sentinel has no real CP.
-                let parent = frame.resident_ets_fold.and_then(|sentinel| {
+                let parent = frame.resident_ets_fold().and_then(|sentinel| {
                     self.process
                         .parked_resident_ets_folds
                         .iter()
@@ -15894,9 +15896,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 caller_y_top: self.process.y_top,
                 caller_stack_words: self.process.stack_words,
                 return_attachment: mark,
-                resident_ets_fold: None,
                 retained_y_ceiling: 0,
-                debugger_saved_x: None,
                 native_caller: None,
                 #[cfg(feature = "scoped-transaction-jit")]
                 transaction_caller: false,
@@ -15967,9 +15967,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             caller_stack_words: self.process.stack_words,
             return_attachment: return_trace_mark,
 
-            resident_ets_fold: None,
             retained_y_ceiling: 0,
-            debugger_saved_x: None,
             native_caller: None,
             #[cfg(feature = "scoped-transaction-jit")]
             transaction_caller: false,
@@ -18026,9 +18024,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 caller_y_top: self.process.y_top,
                 caller_stack_words: self.process.stack_words,
                 return_attachment: None,
-                resident_ets_fold: None,
                 retained_y_ceiling: 0,
-                debugger_saved_x: None,
                 native_caller: None,
                 #[cfg(feature = "scoped-transaction-jit")]
                 transaction_caller: false,
@@ -18151,9 +18147,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 caller_stack_words: self.process.stack_words,
                 return_attachment: None,
 
-                resident_ets_fold: None,
                 retained_y_ceiling: 0,
-                debugger_saved_x: None,
                 native_caller: None,
                 #[cfg(feature = "scoped-transaction-jit")]
                 transaction_caller: false,
@@ -21174,9 +21168,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             caller_y_top: self.process.y_top,
             caller_stack_words: self.process.stack_words,
             return_attachment: return_trace,
-            resident_ets_fold: None,
             retained_y_ceiling: 0,
-            debugger_saved_x: None,
             native_caller,
             #[cfg(feature = "scoped-transaction-jit")]
             transaction_caller: false,
@@ -24435,9 +24427,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         caller_stack_words: self.process.stack_words,
                         return_attachment: None,
 
-                        resident_ets_fold: None,
                         retained_y_ceiling: 0,
-                        debugger_saved_x: None,
                         #[cfg(feature = "scoped-term-control-jit")]
                         native_caller,
                         #[cfg(not(feature = "scoped-term-control-jit"))]
@@ -24629,9 +24619,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 caller_stack_words: self.process.stack_words,
                 return_attachment: return_trace_mark,
 
-                resident_ets_fold: None,
                 retained_y_ceiling: 0,
-                debugger_saved_x: None,
                 native_caller: None,
                 #[cfg(feature = "scoped-transaction-jit")]
                 transaction_caller: false,
@@ -24749,9 +24737,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             caller_stack_words: self.process.stack_words,
             return_attachment: Some(attachment),
 
-            resident_ets_fold: None,
             retained_y_ceiling: 0,
-            debugger_saved_x: None,
             native_caller: None,
             #[cfg(feature = "scoped-transaction-jit")]
             transaction_caller: false,
@@ -24855,9 +24841,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             caller_stack_words: self.process.stack_words,
                             return_attachment: return_trace,
 
-                            resident_ets_fold: None,
                             retained_y_ceiling: 0,
-                            debugger_saved_x: None,
                             native_caller: None,
                             #[cfg(feature = "scoped-transaction-jit")]
                             transaction_caller: false,

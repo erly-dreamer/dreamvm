@@ -1154,8 +1154,6 @@ impl ProcessImpl {
                 caller_stack_words: self.stack_words,
                 retained_y_ceiling: 0,
                 return_attachment: Some(prepared.attachment),
-                resident_ets_fold: None,
-                debugger_saved_x: None,
                 native_caller: None,
                 #[cfg(feature = "scoped-transaction-jit")]
                 transaction_caller: false,
@@ -1276,9 +1274,7 @@ impl ProcessImpl {
                 caller_y_top: self.y_top,
                 caller_stack_words: self.stack_words,
                 return_attachment: None,
-                resident_ets_fold: None,
                 retained_y_ceiling: 0,
-                debugger_saved_x: None,
                 native_caller: None,
                 #[cfg(feature = "scoped-transaction-jit")]
                 transaction_caller: false,
@@ -1386,9 +1382,7 @@ impl ProcessImpl {
                 caller_y_top: self.y_top,
                 caller_stack_words: self.stack_words,
                 return_attachment: None,
-                resident_ets_fold: None,
                 retained_y_ceiling: 0,
-                debugger_saved_x: None,
                 native_caller: None,
                 #[cfg(feature = "scoped-transaction-jit")]
                 transaction_caller: false,

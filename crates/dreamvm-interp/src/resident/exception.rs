@@ -2736,7 +2736,7 @@ impl ProcessImpl {
         };
         let crossed_ets_folds = crossed_frames
             .iter()
-            .filter(|frame| frame.resident_ets_fold.is_some())
+            .filter(|frame| frame.resident_ets_fold().is_some())
             .count();
         if crossed_ets_folds > self.parked_resident_ets_folds.len()
             || crossed_frames
@@ -2744,7 +2744,7 @@ impl ProcessImpl {
                 .enumerate()
                 .filter_map(|(offset, frame)| {
                     frame
-                        .resident_ets_fold
+                        .resident_ets_fold()
                         .map(|sentinel| (sentinel, crossed_depth + offset))
                 })
                 .rev()
@@ -2874,7 +2874,7 @@ impl ProcessImpl {
                     .iter()
                     .map(|frame| frame.y_stack_depth as usize)
                     .chain(self.call_stack.iter().map(|frame| {
-                        frame.debugger_saved_x.map_or(frame.caller_y_top, |bank| {
+                        frame.debugger_saved_x().map_or(frame.caller_y_top, |bank| {
                             frame.caller_y_top.max(bank.start + bank.live)
                         })
                     }))

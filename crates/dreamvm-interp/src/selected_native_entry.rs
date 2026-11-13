@@ -1810,9 +1810,7 @@ impl Dispatcher<'_, '_, '_> {
             caller_y_top: self.process.y_top,
             caller_stack_words: self.process.stack_words,
             return_attachment: None,
-            resident_ets_fold: None,
             retained_y_ceiling: 0,
-            debugger_saved_x: None,
             native_caller: Some(attachment),
             #[cfg(feature = "scoped-transaction-jit")]
             transaction_caller: false,
@@ -3922,9 +3920,7 @@ impl NativeLocalCallLoan<'_, '_> {
                 caller_y_top: base_y + index + 1,
                 caller_stack_words: base_words + (index + 1) * 2,
                 return_attachment: None,
-                resident_ets_fold: None,
                 retained_y_ceiling: 0,
-                debugger_saved_x: None,
                 native_caller: None,
                 #[cfg(feature = "scoped-transaction-jit")]
                 transaction_caller: false,
@@ -6202,7 +6198,11 @@ impl ProcessImpl {
             }
         }
         for frame in &mut self.call_stack[base_calls + parents..] {
-            if let Some(sentinel) = frame.resident_ets_fold.as_mut() {
+            if let Some(sentinel) = frame
+                .return_attachment
+                .as_mut()
+                .and_then(|attachment| attachment.resident_ets_fold.as_mut())
+            {
                 sentinel.call_depth += parents;
             }
         }
@@ -6223,9 +6223,11 @@ impl ProcessImpl {
         }
         let mut ceiling = 0;
         for frame in &mut self.call_stack {
-            let own = frame.debugger_saved_x.map_or(frame.caller_y_top, |saved| {
-                frame.caller_y_top.max(saved.start + saved.live)
-            });
+            let own = frame
+                .debugger_saved_x()
+                .map_or(frame.caller_y_top, |saved| {
+                    frame.caller_y_top.max(saved.start + saved.live)
+                });
             ceiling = ceiling.max(own);
             frame.retained_y_ceiling = ceiling;
         }
@@ -6517,9 +6519,7 @@ mod retained_bank_root_tests {
             caller_y_top: 0,
             caller_stack_words: 0,
             return_attachment: None,
-            resident_ets_fold: None,
             retained_y_ceiling: 0,
-            debugger_saved_x: None,
             native_caller: Some(attachment()),
             #[cfg(feature = "scoped-transaction-jit")]
             transaction_caller: false,

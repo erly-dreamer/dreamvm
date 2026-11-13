@@ -108,6 +108,13 @@ second state handshake. A yielded cohort value retains shared custody even if
 its iterator has been dropped. These claims do not add roots or permanent
 interpreter state.
 
+Ordinary return frames keep only hot continuation coordinates and optional
+owner pointers. Debugger saved-X metadata and ETS fold sentinels share the
+existing cold return attachment with trace and await obligations. Their actual
+term roots remain in the original Y storage and ETS holders. Cold storage is
+reserved before a debugger frame or parked callback commits; trace emission
+preserves any independent continuation roles on the frame.
+
 Logical Y depth differs from physical storage extent. Return and catch frames
 retain the ceiling they can restore. Deallocation and unwind clear only the
 initialized tail above all surviving ceilings. Lowered atomic tail

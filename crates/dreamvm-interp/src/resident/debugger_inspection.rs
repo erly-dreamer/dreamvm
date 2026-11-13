@@ -629,7 +629,7 @@ impl ProcessImpl {
             let mut terminal_barrier = false;
             for (depth, frame) in self.call_stack.iter().enumerate().rev() {
                 let base = frame
-                    .debugger_saved_x
+                    .debugger_saved_x()
                     .map_or(frame.caller_y_top, |bank| bank.start + bank.live);
                 frames.push(FrameSource {
                     function: function_at(&owner, ip, returning)?,
@@ -644,7 +644,7 @@ impl ProcessImpl {
                     terminal_barrier = true;
                     break;
                 }
-                if let Some(bank) = frame.debugger_saved_x {
+                if let Some(bank) = frame.debugger_saved_x() {
                     frames.push(FrameSource {
                         function: Function::Internal("<breakpoint>"),
                         code: Dispatcher::op_return as *const () as usize,

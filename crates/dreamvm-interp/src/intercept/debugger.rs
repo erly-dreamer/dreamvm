@@ -15,12 +15,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .call_stack
             .last_mut()
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
-        let bank = frame
+        let attachment = frame
+            .return_attachment
+            .as_mut()
+            .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+        let attachment: &mut ReturnAttachment = attachment;
+        let bank = attachment
             .debugger_saved_x
             .as_mut()
             .filter(|bank| bank.entry_pending)
             .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
-        frame.return_attachment = mark;
+        attachment.trace = mark.and_then(|mut mark| mark.trace.take());
         bank.entry_pending = false;
         Ok(DispatchStep::Continue)
     }
@@ -153,6 +158,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 resume_ip: self.process.ip,
             });
         }
+        let Ok(mut return_attachment) = ReturnAttachmentBox::try_empty() else {
+            return Ok(DispatchStep::Service {
+                resume_ip: self.process.ip,
+            });
+        };
+        return_attachment.debugger_saved_x = Some(DebuggerSavedX {
+            start,
+            live,
+            entry_pending: true,
+        });
         let caller_y_top = self.process.y_top;
         let caller_stack_words = self.process.stack_words;
         let nil = self.process.nil_value();
@@ -170,17 +185,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             return_module: Some(caller),
             caller_y_top,
             caller_stack_words,
-            return_attachment: None,
-            resident_ets_fold: None,
+            return_attachment: Some(return_attachment),
             native_caller: None,
             #[cfg(feature = "scoped-transaction-jit")]
             transaction_caller: false,
             retained_y_ceiling: 0,
-            debugger_saved_x: Some(DebuggerSavedX {
-                start,
-                live,
-                entry_pending: true,
-            }),
         });
         self.process.x_regs[..4].copy_from_slice(&arguments);
         self.process.record_gc_live(4);
@@ -705,9 +714,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 caller_stack_words: self.process.stack_words,
                 return_attachment: None,
 
-                resident_ets_fold: None,
                 retained_y_ceiling: 0,
-                debugger_saved_x: None,
                 native_caller: None,
                 #[cfg(feature = "scoped-transaction-jit")]
                 transaction_caller: false,

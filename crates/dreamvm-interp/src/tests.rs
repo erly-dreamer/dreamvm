@@ -1947,9 +1947,7 @@ fn catch_y_ceiling_tracks_nonmonotonic_push_pop_and_clear() {
         caller_y_top: 5,
         caller_stack_words: 0,
         return_attachment: None,
-        resident_ets_fold: None,
         retained_y_ceiling: 0,
-        debugger_saved_x: None,
         native_caller: None,
         #[cfg(feature = "scoped-transaction-jit")]
         transaction_caller: false,
@@ -4765,9 +4763,7 @@ fn selected_pdict_tail_replay_restores_the_exact_caller_owner() {
         caller_y_top: 0,
         caller_stack_words: 0,
         return_attachment: None,
-        resident_ets_fold: None,
         retained_y_ceiling: 0,
-        debugger_saved_x: None,
         native_caller: None,
         #[cfg(feature = "scoped-transaction-jit")]
         transaction_caller: false,
@@ -11392,9 +11388,7 @@ fn deep_recursion_call_stack_counters_and_scrub_o1() {
             caller_y_top: 0,
             caller_stack_words: 0,
             return_attachment: None,
-            resident_ets_fold: None,
             retained_y_ceiling: 0,
-            debugger_saved_x: None,
             native_caller: None,
             #[cfg(feature = "scoped-transaction-jit")]
             transaction_caller: false,
@@ -11440,9 +11434,7 @@ fn native_caller_and_trace_counters_sync() {
         caller_y_top: 0,
         caller_stack_words: 0,
         return_attachment: None,
-        resident_ets_fold: None,
         retained_y_ceiling: 0,
-        debugger_saved_x: None,
         native_caller: Some(attachment_no_bank),
         #[cfg(feature = "scoped-transaction-jit")]
         transaction_caller: false,
@@ -11471,9 +11463,7 @@ fn native_caller_and_trace_counters_sync() {
         caller_y_top: 0,
         caller_stack_words: 0,
         return_attachment: None,
-        resident_ets_fold: None,
         retained_y_ceiling: 0,
-        debugger_saved_x: None,
         native_caller: Some(attachment_with_bank),
         #[cfg(feature = "scoped-transaction-jit")]
         transaction_caller: false,
@@ -11504,9 +11494,7 @@ fn native_caller_and_trace_counters_sync() {
         caller_y_top: 0,
         caller_stack_words: 0,
         return_attachment: Some(trace_mark),
-        resident_ets_fold: None,
         retained_y_ceiling: 0,
-        debugger_saved_x: None,
         native_caller: None,
         #[cfg(feature = "scoped-transaction-jit")]
         transaction_caller: false,
@@ -11539,8 +11527,6 @@ fn await_return_attachment_pays_only_the_committed_return() {
             caller_stack_words: 0,
             retained_y_ceiling: 0,
             return_attachment: Some(ReturnAttachmentBox::try_await_result(reductions).unwrap()),
-            resident_ets_fold: None,
-            debugger_saved_x: None,
             native_caller: None,
             #[cfg(feature = "scoped-transaction-jit")]
             transaction_caller: false,

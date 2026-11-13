@@ -1599,7 +1599,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             ResidentEtsFailure::StaleRequest,
                         )));
                     }
-                    let (sentinel, roots) = match self.process.park_ets_fold_callback() {
+                    let (attachment, roots) = match self.process.park_ets_fold_callback() {
                         Ok(parked) => parked,
                         Err(failure) => {
                             return Some(Err(InterpError::EtsSettlementFailed(failure)));
@@ -1611,10 +1611,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         return_module: Some(self.cur_module.owner().shared_execution_handle()),
                         caller_y_top: self.process.y_top,
                         caller_stack_words: self.process.stack_words,
-                        return_attachment: None,
-                        resident_ets_fold: Some(sentinel),
+                        return_attachment: Some(attachment),
                         retained_y_ceiling: 0,
-                        debugger_saved_x: None,
                         native_caller: None,
                         #[cfg(feature = "scoped-transaction-jit")]
                         transaction_caller: false,
