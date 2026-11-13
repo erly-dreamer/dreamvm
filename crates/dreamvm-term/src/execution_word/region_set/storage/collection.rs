@@ -51,6 +51,7 @@ impl YoungColdDestinations {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct YoungColdDestination {
     destination: usize,
     generation: DescriptorSlotGeneration,
@@ -162,7 +163,155 @@ impl B5Reachability {
 #[doc(hidden)]
 #[derive(Default)]
 pub struct RegionSetGcScratch {
-    young: Option<DirectBuffer>,
+    retained_bytes: usize,
+    young: CachedGcBuffer<DirectBuffer>,
+    young_marks: CachedGcBuffer<BuildVec<u8>>,
+    pending: CachedGcBuffer<BuildVec<(ExecutionWord, RelocationWordLocation)>>,
+    survivors: CachedGcBuffer<DirectPlanBuffers>,
+    allocations: CachedGcBuffer<DirectPlanBuffers>,
+    promoted_words: CachedGcBuffer<Vec<ObjectStorageWord>>,
+    promoted_starts: CachedGcBuffer<Vec<DirectStartMetadata>>,
+    cold_word_patches: CachedGcBuffer<Vec<PreparedB5MinorColdWordPatch>>,
+    slot_updates: CachedGcBuffer<Vec<PreparedB5MinorSlotUpdate>>,
+    dead_slots: CachedGcBuffer<Vec<(usize, DescriptorSlotGeneration)>>,
+    cold_marks: CachedGcBuffer<smallvec::SmallVec<[(usize, u8); 4]>>,
+    cold_destinations: CachedGcBuffer<smallvec::SmallVec<[(usize, YoungColdDestination); 4]>>,
+    ordinary_marks: CachedGcBuffer<Vec<u8>>,
+    retained_plan: CachedGcBuffer<DirectPlanBuffers>,
+}
+
+/// Only private inert buffers implement this contract. Elements with owners or
+/// borrowed root slots cannot enter the generic vector implementations.
+trait GcBuffer {
+    fn clear(&mut self);
+    fn backing_bytes(&self) -> usize;
+}
+
+impl<T: Copy> GcBuffer for Vec<T> {
+    fn clear(&mut self) {
+        self.clear();
+    }
+    fn backing_bytes(&self) -> usize {
+        self.capacity().saturating_mul(core::mem::size_of::<T>())
+    }
+}
+
+impl<T: Copy> GcBuffer for BuildVec<T> {
+    fn clear(&mut self) {
+        self.clear();
+    }
+    fn backing_bytes(&self) -> usize {
+        self.capacity().saturating_mul(core::mem::size_of::<T>())
+    }
+}
+
+impl<A: smallvec::Array> GcBuffer for smallvec::SmallVec<A>
+where
+    A::Item: Copy,
+{
+    fn clear(&mut self) {
+        self.clear();
+    }
+    fn backing_bytes(&self) -> usize {
+        if self.spilled() {
+            self.capacity()
+                .saturating_mul(core::mem::size_of::<A::Item>())
+        } else {
+            0
+        }
+    }
+}
+
+impl GcBuffer for DirectBuffer {
+    fn clear(&mut self) {
+        self.words.clear();
+        self.starts.clear();
+    }
+    fn backing_bytes(&self) -> usize {
+        self.words
+            .backing_bytes()
+            .saturating_add(self.starts.backing_bytes())
+    }
+}
+
+#[derive(Default)]
+struct DirectPlanBuffers {
+    destinations: Vec<usize>,
+    starts: Vec<DirectStartMetadata>,
+}
+
+impl GcBuffer for DirectPlanBuffers {
+    fn clear(&mut self) {
+        self.destinations.clear();
+        self.starts.clear();
+    }
+    fn backing_bytes(&self) -> usize {
+        self.destinations
+            .backing_bytes()
+            .saturating_add(self.starts.backing_bytes())
+    }
+}
+
+struct CachedGcBuffer<T>(Option<T>);
+
+impl<T> Default for CachedGcBuffer<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T: GcBuffer> CachedGcBuffer<T> {
+    fn take(&mut self, retained: &mut usize, new: impl FnOnce() -> T) -> T {
+        match self.0.take() {
+            Some(buffer) => {
+                *retained -= buffer.backing_bytes();
+                buffer
+            }
+            None => new(),
+        }
+    }
+
+    fn recycle(&mut self, retained: &mut usize, mut buffer: T) {
+        buffer.clear();
+        if let Some(previous) = self.0.take() {
+            *retained -= previous.backing_bytes();
+        }
+        let bytes = buffer.backing_bytes();
+        if bytes <= RegionSetGcScratch::RETAINED_BYTES_LIMIT.saturating_sub(*retained) {
+            *retained += bytes;
+            self.0 = Some(buffer);
+        }
+    }
+}
+
+fn gc_workspace_allocator() -> OriginAllocator {
+    dreamvm_alloc::with_current_category(
+        dreamvm_alloc::AllocationCategory::Other,
+        capture_allocator,
+    )
+}
+
+fn reserve_gc_buffer<T>(
+    buffer: &mut Vec<T>,
+    additional: usize,
+) -> Result<(), B5RelocationRejection> {
+    if additional <= buffer.capacity() - buffer.len() {
+        return Ok(());
+    }
+    dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Other, || {
+        buffer.try_reserve_exact(additional)
+    })
+    .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)
+}
+
+fn grow_gc_buffer<T>(buffer: &mut Vec<T>) -> Result<(), B5RelocationRejection> {
+    if buffer.len() < buffer.capacity() {
+        return Ok(());
+    }
+    dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Other, || {
+        buffer.try_reserve(1)
+    })
+    .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)
 }
 
 impl RegionSetGcScratch {
@@ -175,23 +324,89 @@ impl RegionSetGcScratch {
 
     #[cfg(test)]
     pub(super) fn cached_young_identity_for_test(&self) -> Option<(usize, usize)> {
-        self.young.as_ref().map(|young| {
+        self.young.0.as_ref().map(|young| {
             assert!(young.words.is_empty() && young.starts.is_empty());
             (young.words.as_ptr().addr(), young.starts.as_ptr().addr())
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn cached_work_identity_for_test(&self) -> [usize; 8] {
+        let marks = self.young_marks.0.as_ref().unwrap();
+        let pending = self.pending.0.as_ref().unwrap();
+        let survivors = self.survivors.0.as_ref().unwrap();
+        let allocations = self.allocations.0.as_ref().unwrap();
+        let promoted_words = self.promoted_words.0.as_ref().unwrap();
+        let promoted_starts = self.promoted_starts.0.as_ref().unwrap();
+        assert!(marks.is_empty() && pending.is_empty());
+        assert!(survivors.destinations.is_empty() && survivors.starts.is_empty());
+        assert!(allocations.destinations.is_empty() && allocations.starts.is_empty());
+        assert!(promoted_words.is_empty() && promoted_starts.is_empty());
+        self.assert_cached_budget_for_test();
+        [
+            marks.as_ptr().addr(),
+            pending.as_ptr().addr(),
+            survivors.destinations.as_ptr().addr(),
+            survivors.starts.as_ptr().addr(),
+            allocations.destinations.as_ptr().addr(),
+            allocations.starts.as_ptr().addr(),
+            promoted_words.as_ptr().addr(),
+            promoted_starts.as_ptr().addr(),
+        ]
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_cached_budget_for_test(&self) {
+        let bytes = self.young.0.as_ref().map_or(0, GcBuffer::backing_bytes)
+            + self
+                .young_marks
+                .0
+                .as_ref()
+                .map_or(0, GcBuffer::backing_bytes)
+            + self.pending.0.as_ref().map_or(0, GcBuffer::backing_bytes)
+            + self.survivors.0.as_ref().map_or(0, GcBuffer::backing_bytes)
+            + self
+                .allocations
+                .0
+                .as_ref()
+                .map_or(0, GcBuffer::backing_bytes)
+            + self
+                .promoted_words
+                .0
+                .as_ref()
+                .map_or(0, GcBuffer::backing_bytes)
+            + self
+                .promoted_starts
+                .0
+                .as_ref()
+                .map_or(0, GcBuffer::backing_bytes)
+            + self
+                .cold_word_patches
+                .0
+                .as_ref()
+                .map_or(0, GcBuffer::backing_bytes)
+            + self
+                .slot_updates
+                .0
+                .as_ref()
+                .map_or(0, GcBuffer::backing_bytes)
+            + self
+                .dead_slots
+                .0
+                .as_ref()
+                .map_or(0, GcBuffer::backing_bytes);
+        assert_eq!(self.retained_bytes, bytes);
+        assert!(bytes <= Self::RETAINED_BYTES_LIMIT);
+        assert!(self.cold_word_patches.0.as_ref().is_none_or(Vec::is_empty));
+        assert!(self.slot_updates.0.as_ref().is_none_or(Vec::is_empty));
+        assert!(self.dead_slots.0.as_ref().is_none_or(Vec::is_empty));
+    }
+
     fn prepare_young(&mut self, words: usize) -> Result<DirectBuffer, B5BuildRejection> {
-        let mut young = match self.young.take() {
-            Some(young) => young,
-            None => {
-                let allocator = dreamvm_alloc::with_current_category(
-                    dreamvm_alloc::AllocationCategory::Other,
-                    capture_allocator,
-                );
-                DirectBuffer::prepare(0, &allocator)?
-            }
-        };
+        let mut young = self.young.take(&mut self.retained_bytes, || {
+            DirectBuffer::prepare(0, &gc_workspace_allocator())
+                .expect("empty staging has no fallible backing")
+        });
         debug_assert!(young.words.is_empty() && young.starts.is_empty());
         let starts = packed_start_bytes(words)?;
         young
@@ -209,17 +424,44 @@ impl RegionSetGcScratch {
         Ok(young)
     }
 
-    fn recycle_young(&mut self, mut young: DirectBuffer) {
-        young.words.clear();
-        young.starts.clear();
-        let bytes = young
-            .words
-            .capacity()
-            .saturating_mul(core::mem::size_of::<ObjectStorageWord>())
-            .saturating_add(young.starts.capacity());
-        if bytes <= Self::RETAINED_BYTES_LIMIT {
-            self.young = Some(young);
+    fn recycle_young(&mut self, young: DirectBuffer) {
+        self.young.recycle(&mut self.retained_bytes, young);
+    }
+
+    fn recycle_minor_plan(&mut self, collection: B5CollectionPlan) {
+        let buffers = |plan: DirectCollectionPlan| DirectPlanBuffers {
+            destinations: plan.destination_by_source_start,
+            starts: plan.destination_starts,
+        };
+        self.survivors.recycle(
+            &mut self.retained_bytes,
+            buffers(collection.young_survivors),
+        );
+        self.allocations.recycle(
+            &mut self.retained_bytes,
+            buffers(collection.young_allocations),
+        );
+        if let Some(retained) = collection.retained_fragments {
+            self.retained_plan
+                .recycle(&mut self.retained_bytes, buffers(retained));
         }
+        if let Some(cold) = collection.cold.minor {
+            self.cold_destinations
+                .recycle(&mut self.retained_bytes, cold.entries);
+        }
+    }
+
+    fn recycle_minor(&mut self, minor: PreparedB5Minor) {
+        self.promoted_words
+            .recycle(&mut self.retained_bytes, minor.promoted_words);
+        self.promoted_starts
+            .recycle(&mut self.retained_bytes, minor.promoted_starts);
+        self.cold_word_patches
+            .recycle(&mut self.retained_bytes, minor.cold_word_patches);
+        self.slot_updates
+            .recycle(&mut self.retained_bytes, minor.slot_updates);
+        self.dead_slots
+            .recycle(&mut self.retained_bytes, minor.dead_slots);
     }
 }
 
@@ -289,6 +531,7 @@ impl B5CollectionPlan {
         source: &LiveB5Source<'_>,
         marks: &B5Reachability,
         retained_direct: &[u8],
+        scratch: &mut RegionSetGcScratch,
     ) -> Result<Self, B5RelocationRejection> {
         if source.descriptor.old_capacity != 0
             && source
@@ -325,14 +568,17 @@ impl B5CollectionPlan {
             source.descriptor.old_len,
             B5CollectionMode::Minor,
             false,
+            scratch
+                .survivors
+                .take(&mut scratch.retained_bytes, DirectPlanBuffers::default),
         )?;
-        let mut ordinary = Vec::new();
+        let mut ordinary = scratch
+            .ordinary_marks
+            .take(&mut scratch.retained_bytes, Vec::new);
         let ordinary_marks = if retained_direct.is_empty() {
             marks.young_object_starts.as_slice()
         } else {
-            ordinary
-                .try_reserve_exact(marks.young_object_starts.len())
-                .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+            reserve_gc_buffer(&mut ordinary, marks.young_object_starts.len())?;
             ordinary.extend_from_slice(&marks.young_object_starts);
             for (index, mark) in retained_direct.iter().copied().enumerate() {
                 if mark != 0 {
@@ -350,7 +596,13 @@ impl B5CollectionPlan {
             0,
             B5CollectionMode::Minor,
             false,
+            scratch
+                .allocations
+                .take(&mut scratch.retained_bytes, DirectPlanBuffers::default),
         )?;
+        scratch
+            .ordinary_marks
+            .recycle(&mut scratch.retained_bytes, ordinary);
         let retained_fragments = if retained_direct.is_empty() {
             None
         } else {
@@ -363,18 +615,27 @@ impl B5CollectionPlan {
                 young_allocations.live_words,
                 B5CollectionMode::Minor,
                 true,
+                scratch
+                    .retained_plan
+                    .take(&mut scratch.retained_bytes, DirectPlanBuffers::default),
             )?)
         };
-        let mut cold = YoungColdDestinations::default();
-        cold.entries
-            .try_reserve(
-                source
-                    .core
-                    .young_cold_slots
-                    .len()
-                    .saturating_add(young.retained.len()),
-            )
+        let mut cold = YoungColdDestinations {
+            entries: scratch
+                .cold_destinations
+                .take(&mut scratch.retained_bytes, smallvec::SmallVec::new),
+        };
+        let cold_bound = source
+            .core
+            .young_cold_slots
+            .len()
+            .saturating_add(young.retained.len());
+        if cold_bound > cold.entries.capacity() {
+            dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Other, || {
+                cold.entries.try_reserve(cold_bound)
+            })
             .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        }
         for &raw_index in &source.core.young_cold_slots {
             let index = raw_index as usize;
             let slot = source.slot(index)?;
@@ -1098,7 +1359,7 @@ impl RegionSetOwner {
         }
         core::mem::swap(&mut source.marker, marker);
 
-        for patch in minor.cold_word_patches {
+        for patch in &minor.cold_word_patches {
             let record = &mut source.cold[patch.slot].record;
             match record {
                 ColdRecord::Fun(value) => value.children.slots[patch.child] = patch.word,
@@ -1110,7 +1371,7 @@ impl RegionSetOwner {
                 _ => panic!("prepared child patches retain their typed source field"),
             }
         }
-        for update in minor.slot_updates {
+        for update in &minor.slot_updates {
             let generation = source.cold[update.slot].generation;
             source.set_slot_metadata_without_reindex(
                 update.slot,
@@ -1178,6 +1439,7 @@ impl RegionSetOwner {
         if let PreparedB5MinorDestination::Retained(stage) = destination {
             scratch.recycle_young(stage.young);
         }
+        scratch.recycle_minor(minor);
         incident
     }
 
@@ -1521,7 +1783,12 @@ impl RegionSetOwner {
         let (mut reachability, excluded, retained_fragment_starts, retained_fragment_cold) =
             match excluded_selection {
                 None => (
-                    trace_b5_collection_reachability(&source, traced_roots, mode)?,
+                    trace_b5_collection_reachability_in_scratch(
+                        &source,
+                        traced_roots,
+                        mode,
+                        scratch,
+                    )?,
                     RegionSetCollectionExcludedReachability::default(),
                     Vec::new(),
                     Vec::new(),
@@ -1544,7 +1811,7 @@ impl RegionSetOwner {
                         == B5CollectionMode::Minor
                         && has_young_fragment_envelope(&source, roots, selection, fragments)?
                     {
-                        new_young_reachability_trace(&source, roots.len())?
+                        new_young_reachability_trace(&source, roots.len(), scratch)?
                     } else {
                         new_b5_reachability_trace(&source, roots.len())?
                     };
@@ -1625,6 +1892,9 @@ impl RegionSetOwner {
                             .filter(|(index, _)| selection.contains(*index))
                             .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
                     )?;
+                    scratch
+                        .pending
+                        .recycle(&mut scratch.retained_bytes, pending);
                     // The selected off-heap carrier owns its whole original
                     // hfrag, including unreachable garbage. Attribute those
                     // words before the original max-heap decision, after ordinary
@@ -1697,6 +1967,7 @@ impl RegionSetOwner {
                     (reachability, excluded, retained_direct, retained_cold)
                 }
             };
+        let reused_young_trace = reachability.is_young_only();
         if mode == B5CollectionMode::Minor {
             enable_minor_cold_marks(
                 &source,
@@ -1751,10 +2022,21 @@ impl RegionSetOwner {
             )?,
             destination_young_words: geometry.destination_young_words,
         });
-        self.finish_stopped_collection_trace_with_fragments_in_scratch(
+        let prepared = self.finish_stopped_collection_trace_with_fragments_in_scratch(
             lease, roots, source, &mut trace, floor, None, fragments, faults, scratch,
-        )
-        .map(PreparedB5CollectionAttempt::Ready)
+        );
+        if reused_young_trace {
+            scratch.young_marks.recycle(
+                &mut scratch.retained_bytes,
+                trace.reachability.young_object_starts,
+            );
+        }
+        if reused_young_trace && let Some(cold) = trace.reachability.minor_cold {
+            scratch
+                .cold_marks
+                .recycle(&mut scratch.retained_bytes, cold.marks);
+        }
+        prepared.map(PreparedB5CollectionAttempt::Ready)
     }
 
     #[cfg(test)]
@@ -1906,6 +2188,7 @@ impl RegionSetOwner {
             mode,
             released_area,
             faults,
+            scratch,
         )?;
         let replacement_descriptor =
             collection.replacement_descriptor(&source, young_capacity_floor)?;
@@ -1913,7 +2196,7 @@ impl RegionSetOwner {
             collection.retain_young = replacement_descriptor.young_capacity
                 == source.descriptor.young_capacity
                 && replacement_descriptor.young_len < replacement_descriptor.young_capacity;
-            return Self::prepare_in_place_minor_collection(
+            let prepared = Self::prepare_in_place_minor_collection(
                 lease,
                 &source,
                 roots,
@@ -1924,6 +2207,8 @@ impl RegionSetOwner {
                 faults,
                 scratch,
             );
+            scratch.recycle_minor_plan(collection);
+            return prepared;
         }
         let expected_binary_vheap = collection.expected_binary_vheap(&source, reachability)?;
         let descriptor_for_layout = (replacement_descriptor != CanonicalDescriptor::default())
@@ -2276,10 +2561,10 @@ impl RegionSetOwner {
             }
         }
 
-        let mut promoted_words = Vec::new();
-        promoted_words
-            .try_reserve_exact(promoted_words_len)
-            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        let mut promoted_words = scratch
+            .promoted_words
+            .take(&mut scratch.retained_bytes, Vec::new);
+        reserve_gc_buffer(&mut promoted_words, promoted_words_len)?;
         promoted_words.resize_with(promoted_words_len, ObjectStorageWord::uninitialized);
         Self::rewrite_collected_direct_words(
             source,
@@ -2298,10 +2583,13 @@ impl RegionSetOwner {
                 Ok(())
             },
         )?;
-        let mut promoted_starts = Vec::new();
-        promoted_starts
-            .try_reserve_exact(collection.young_survivors.destination_starts.len())
-            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        let mut promoted_starts = scratch
+            .promoted_starts
+            .take(&mut scratch.retained_bytes, Vec::new);
+        reserve_gc_buffer(
+            &mut promoted_starts,
+            collection.young_survivors.destination_starts.len(),
+        )?;
         promoted_starts.extend_from_slice(&collection.young_survivors.destination_starts);
 
         let PreparedB5MinorColdPatches {
@@ -2314,6 +2602,7 @@ impl RegionSetOwner {
             collection,
             faults,
             &mut work,
+            scratch,
         )?;
         let free_slots_needed = source
             .core
@@ -2740,13 +3029,18 @@ impl RegionSetOwner {
         collection: &B5CollectionPlan,
         faults: &RelocationFaultSelector,
         work: &mut B5RelocationWork,
+        scratch: &mut RegionSetGcScratch,
     ) -> Result<PreparedB5MinorColdPatches, B5RelocationRejection> {
-        let mut cold_word_patches = Vec::new();
-        let mut slot_updates = Vec::new();
-        let mut dead_slots = Vec::new();
-        dead_slots
-            .try_reserve_exact(source.core.young_cold_slots.len())
-            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        let mut cold_word_patches = scratch
+            .cold_word_patches
+            .take(&mut scratch.retained_bytes, Vec::new);
+        let mut slot_updates = scratch
+            .slot_updates
+            .take(&mut scratch.retained_bytes, Vec::new);
+        let mut dead_slots = scratch
+            .dead_slots
+            .take(&mut scratch.retained_bytes, Vec::new);
+        reserve_gc_buffer(&mut dead_slots, source.core.young_cold_slots.len())?;
         let mut prepare_slot = |index: usize| -> Result<(), B5RelocationRejection> {
             let entry = collection
                 .cold
@@ -2784,9 +3078,7 @@ impl RegionSetOwner {
                     work,
                 )?;
                 if rewritten != word {
-                    cold_word_patches
-                        .try_reserve(1)
-                        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+                    grow_gc_buffer(&mut cold_word_patches)?;
                     cold_word_patches.push(PreparedB5MinorColdWordPatch {
                         slot: index,
                         child,
@@ -2878,9 +3170,7 @@ impl RegionSetOwner {
                 || binary_generation_changed
                 || settle_magic
             {
-                slot_updates
-                    .try_reserve(1)
-                    .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+                grow_gc_buffer(&mut slot_updates)?;
                 slot_updates.push(PreparedB5MinorSlotUpdate {
                     slot: index,
                     age,
@@ -2975,8 +3265,23 @@ fn trace_b5_collection_reachability(
     roots: &[ExecutionWord],
     mode: B5CollectionMode,
 ) -> Result<B5Reachability, B5RelocationRejection> {
+    trace_b5_collection_reachability_in_scratch(
+        source,
+        roots,
+        mode,
+        &mut RegionSetGcScratch::default(),
+    )
+}
+
+fn trace_b5_collection_reachability_in_scratch(
+    source: &LiveB5Source<'_>,
+    roots: &[ExecutionWord],
+    mode: B5CollectionMode,
+    scratch: &mut RegionSetGcScratch,
+) -> Result<B5Reachability, B5RelocationRejection> {
     if mode == B5CollectionMode::Minor {
-        let (mut marks, mut pending, bound) = new_young_reachability_trace(source, roots.len())?;
+        let (mut marks, mut pending, bound) =
+            new_young_reachability_trace(source, roots.len(), scratch)?;
         let mut cursor = 0;
         extend_b5_reachability(
             source,
@@ -2990,6 +3295,9 @@ fn trace_b5_collection_reachability(
                 .enumerate()
                 .map(|(index, word)| (word, RelocationWordLocation::Root(index))),
         )?;
+        scratch
+            .pending
+            .recycle(&mut scratch.retained_bytes, pending);
         return Ok(marks);
     }
     trace_b5_reachability_inner(source, roots, 0, None)
@@ -3308,11 +3616,20 @@ fn new_b5_reachability_trace(
 fn new_young_reachability_trace(
     source: &LiveB5Source<'_>,
     root_bound: usize,
+    scratch: &mut RegionSetGcScratch,
 ) -> Result<PreparedB5ReachabilityTrace, B5RelocationRejection> {
-    let mut cold = YoungColdMarks::default();
-    cold.marks
-        .try_reserve(source.core.young_cold_slots.len())
+    let mut cold = YoungColdMarks {
+        marks: scratch
+            .cold_marks
+            .take(&mut scratch.retained_bytes, smallvec::SmallVec::new),
+        retained: HashMap::new(),
+    };
+    if source.core.young_cold_slots.len() > cold.marks.capacity() {
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Other, || {
+            cold.marks.try_reserve(source.core.young_cold_slots.len())
+        })
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+    }
     let mut traversal_bound = root_bound
         .checked_add(source.descriptor.young_len)
         .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
@@ -3338,17 +3655,23 @@ fn new_young_reachability_trace(
     if cold.marks.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
     }
-    let allocator = capture_allocator();
-    let mut pending = BuildVec::new_in(allocator.clone());
+    let allocator = gc_workspace_allocator();
+    let mut pending = scratch.pending.take(&mut scratch.retained_bytes, || {
+        BuildVec::new_in(allocator.clone())
+    });
     pending
         .try_reserve_exact(traversal_bound)
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+    let mut young_marks = scratch.young_marks.take(&mut scratch.retained_bytes, || {
+        BuildVec::new_in(allocator.clone())
+    });
+    young_marks
+        .try_reserve_exact(source.descriptor.young_len)
+        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+    young_marks.resize(source.descriptor.young_len, 0);
     Ok((
         B5Reachability {
-            young_object_starts: zeroed_trace_marks(
-                source.descriptor.young_len,
-                allocator.clone(),
-            )?,
+            young_object_starts: young_marks,
             old_object_starts: BuildVec::new_in(allocator.clone()),
             descriptors: BuildVec::new_in(allocator),
             minor_cold: Some(cold),
@@ -6915,13 +7238,14 @@ impl B5CollectionPlan {
         mode: B5CollectionMode,
         released_area: Option<&ResidentLiteralArea>,
         faults: &RelocationFaultSelector,
+        scratch: &mut RegionSetGcScratch,
     ) -> Result<Self, B5RelocationRejection> {
         faults.check(RelocationFaultPoint::BeforeCollectionPlan)?;
         if mode == B5CollectionMode::Minor {
             if released_area.is_some() {
                 return Err(B5RelocationRejection::CandidateReachabilityMismatch);
             }
-            return Self::prepare_minor(source, reachability, retained_fragment_starts);
+            return Self::prepare_minor(source, reachability, retained_fragment_starts, scratch);
         }
         let release = released_area
             .map(|released| LiteralReleaseSelection::prepare(source, reachability, released))
@@ -6939,6 +7263,7 @@ impl B5CollectionPlan {
             0,
             mode,
             false,
+            DirectPlanBuffers::default(),
         )?;
         let survivor_end = source.descriptor.young_survivor_words;
         if survivor_end < source.descriptor.young_len
@@ -6991,6 +7316,7 @@ impl B5CollectionPlan {
             survivor_offset,
             mode,
             false,
+            DirectPlanBuffers::default(),
         )?;
         let allocation_offset = [&old, &young_survivors]
             .into_iter()
@@ -7037,6 +7363,7 @@ impl B5CollectionPlan {
             allocation_offset,
             mode,
             false,
+            DirectPlanBuffers::default(),
         )?;
         let retained_fragments = if retained_fragment_starts.is_empty() {
             None
@@ -7053,6 +7380,7 @@ impl B5CollectionPlan {
                 offset,
                 mode,
                 true,
+                DirectPlanBuffers::default(),
             )?)
         };
 
@@ -7438,6 +7766,7 @@ impl DirectCollectionPlan {
         destination_offset: usize,
         mode: B5CollectionMode,
         retain_fragment: bool,
+        buffers: DirectPlanBuffers,
     ) -> Result<Self, B5RelocationRejection> {
         let live_len = direct_live_len(source, space);
         if marks.len() != live_len
@@ -7446,15 +7775,13 @@ impl DirectCollectionPlan {
         {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
-        let mut destination_by_source_start = Vec::new();
-        destination_by_source_start
-            .try_reserve_exact(source_range.len())
-            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        let DirectPlanBuffers {
+            destinations: mut destination_by_source_start,
+            starts: mut destination_starts,
+        } = buffers;
+        reserve_gc_buffer(&mut destination_by_source_start, source_range.len())?;
         destination_by_source_start.resize(source_range.len(), COLLECTION_UNMAPPED);
-        let mut destination_starts = Vec::new();
-        destination_starts
-            .try_reserve_exact(source_range.len())
-            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        reserve_gc_buffer(&mut destination_starts, source_range.len())?;
 
         let mut source_index = source_range.start;
         let mut live_objects = 0_usize;

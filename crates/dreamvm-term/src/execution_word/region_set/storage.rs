@@ -6646,12 +6646,14 @@ struct PreparedB5MinorColdPatches {
     dead_slots: Vec<(usize, DescriptorSlotGeneration)>,
 }
 
+#[derive(Clone, Copy)]
 struct PreparedB5MinorColdWordPatch {
     slot: usize,
     child: usize,
     word: ExecutionWord,
 }
 
+#[derive(Clone, Copy)]
 struct PreparedB5MinorSlotUpdate {
     slot: usize,
     age: HeapObjectAge,

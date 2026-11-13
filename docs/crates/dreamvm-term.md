@@ -922,9 +922,12 @@ Old capacity is also unchanged, this staging owns only the Young word/start
 buffers and next publication metadata, without creating a temporary RegionSet
 core or owner. Growth retains the initialized replacement destination. Both
 forms use the same checked field and private-map rewrite authorities. A worker
-may lend reusable cleared Young staging through `RegionSetGcScratch`. It keeps
-at most 256 KiB of requested backing between collections, charged as workspace
-in the Other category; oversized images drop after commit. A fitting image is
+may lend `RegionSetGcScratch` for cleared Young staging, mark and pending-trace
+buffers, direct forwarding plans, promotion images and cold-slot patches. These
+buffers share a 256 KiB requested-backing limit between collections, charged as
+workspace in the Other category. Oversized backing drops instead of entering
+the cache; all cached vectors are empty. Deferred collection retains its own
+original marks through suspension rather than lending worker storage across it. A fitting image is
 copied into the original process buffers. Growing buffers remain allocated
 through the process owner's original allocator and become its real heap.
 The scratch retains no publication marker, cold payload or root authority. Obsolete

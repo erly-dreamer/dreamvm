@@ -1302,6 +1302,7 @@ fn minor_workspace_drops_oversized_staging_after_real_collection() {
     let mut roots = [root];
     collect_workspace_tuple(&mut large, &domain, &mut roots, &mut scratch);
     assert_eq!(scratch.cached_young_identity_for_test(), None);
+    scratch.assert_cached_budget_for_test();
     large
         .with_owner_term_ref(roots[0], |tuple| {
             assert_eq!(tuple.tuple_arity().unwrap(), Some(arity));
@@ -1314,4 +1315,36 @@ fn minor_workspace_drops_oversized_staging_after_real_collection() {
         })
         .unwrap();
     large.close();
+}
+
+#[test]
+fn minor_workspace_reuses_marks_forwarding_and_promotion_without_retaining_source_data() {
+    let domain = Domain::new();
+    let mut scratch = RegionSetGcScratch::default();
+    let mut warmed = None;
+    for base in [10, 30, 50] {
+        let (mut owner, root) = workspace_tuple_owner(&domain, 4, base);
+        let mut roots = [root];
+        // First age the fresh tuple, then promote it to exercise both direct
+        // plans and the separate promotion image through the actual commit.
+        for _ in 0..2 {
+            collect_workspace_tuple(&mut owner, &domain, &mut roots, &mut scratch);
+            assert_eq!(
+                fields(&owner, roots[0]),
+                (base..base + 4)
+                    .map(|n| ExecutionWord::small(n).unwrap())
+                    .collect::<Vec<_>>()
+            );
+            scratch.assert_cached_budget_for_test();
+        }
+        let current = scratch.cached_work_identity_for_test();
+        if let Some(previous) = warmed {
+            assert_eq!(current, previous);
+        } else {
+            warmed = Some(current);
+        }
+        owner.close();
+    }
+    scratch.clear();
+    scratch.assert_cached_budget_for_test();
 }
