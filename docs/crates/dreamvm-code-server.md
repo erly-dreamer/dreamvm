@@ -209,6 +209,10 @@ likewise use flat activated side storage. Tuple tags keep their opaque module
 atom loci and use the original qualified runtime projection. Construction operands name current
 registers or qualified immediate-pool entries; compound process-specific
 coordinates remain under ordinary runtime preparation.
+Fitting map words select the original IR operand payload rather than
+replicating its variable pair storage. Their compact execution changes the
+loop ceremony while keeping map preparation and publication with the existing
+scoped writer.
 The same generation owns per-function, per-product negative nomination facts.
 Only an exact-head settled source rejection can publish one. Successful native
 ownership, pending builds, missing text and transient errors cannot. These

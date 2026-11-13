@@ -103,6 +103,8 @@ pub enum PackedOpcode {
     IsTaggedTuple = 43,
     /// Swap two already allocated registers.
     Swap = 44,
+    /// Attempt the original fitting map writer using its IR operand payload.
+    PutMap = 45,
 }
 
 /// One process-independent source for a compact construction operand.
@@ -252,6 +254,7 @@ impl PackedInsn {
             42 => PackedOpcode::PutTuple,
             43 => PackedOpcode::IsTaggedTuple,
             44 => PackedOpcode::Swap,
+            45 => PackedOpcode::PutMap,
             _ => PackedOpcode::ColdIr,
         }
     }
@@ -862,6 +865,9 @@ impl ActivatedBytecode {
                             target,
                         )
                     })
+                }
+                Instruction::PutMapAssoc { .. } | Instruction::PutMapExact { .. } => {
+                    PackedInsn(PackedOpcode::PutMap as u64)
                 }
                 Instruction::Return => PackedInsn(PackedOpcode::Return as u64),
                 Instruction::Allocate { stack_need, live } => {

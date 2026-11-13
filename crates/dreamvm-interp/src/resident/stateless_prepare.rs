@@ -2,6 +2,12 @@
 
 use crate::*;
 
+/// One fitting map result; capacity admission remains with canonical dispatch.
+pub(crate) enum FittingMapUpdate {
+    Committed { next_ip: usize },
+    NeedCapacity { needed_words: usize },
+}
+
 // Preserve inline scheduler handoffs without allocating on the Err path.
 #[allow(clippy::result_large_err)]
 impl ProcessImpl {
@@ -532,18 +538,30 @@ impl ProcessImpl {
         heap: &dreamvm_process::ProcessTermContext<'_>,
         operand: &Operand,
     ) -> Result<Option<ExecutionWord>, InterpError> {
+        self.construction_word_with(owner, operand, |value| {
+            owner
+                .operand(value)
+                .ok()
+                .and_then(|operand| heap.reused_module_literal_word(&operand.into_selection()))
+        })
+    }
+
+    fn construction_word_with(
+        &self,
+        owner: &ActivatedExecutionModule,
+        operand: &Operand,
+        resolve_image: impl FnOnce(&ModuleValue) -> Option<ExecutionWord>,
+    ) -> Result<Option<ExecutionWord>, InterpError> {
+        let proof = dreamvm_term::execution_word_proof();
         Ok(match operand {
             Operand::Register(register) => Some(self.resident_process_word(*register)?),
             Operand::Literal(value) => match **value {
-                ModuleValue::Small(value) => heap.small_word(value).ok(),
+                ModuleValue::Small(value) => proof.small(value).ok(),
                 ModuleValue::Nil => Some(self.nil_word),
-                ModuleValue::Atom(locus) => {
-                    owner.atom(locus).and_then(|atom| heap.atom_word(atom).ok())
-                }
-                ModuleValue::Image(_) => owner
-                    .operand(value.as_ref())
-                    .ok()
-                    .and_then(|operand| heap.reused_module_literal_word(&operand.into_selection())),
+                ModuleValue::Atom(locus) => owner
+                    .atom(locus)
+                    .and_then(|atom| proof.atom(atom.index()).ok()),
+                ModuleValue::Image(_) => resolve_image(value.as_ref()),
             },
         })
     }
@@ -599,7 +617,38 @@ impl ProcessImpl {
         pairs: &[(Operand, Operand)],
         owner: &ExecutionModuleDispatchBorrow,
         heap: &dreamvm_process::ProcessTermContext<'_>,
-    ) -> Result<Option<usize>, InterpError> {
+    ) -> Result<Option<FittingMapUpdate>, InterpError> {
+        let resume_ip = self.ip;
+        let result = heap.with_current_scope(|scope| {
+            self.put_map_in_scope(
+                operation,
+                fail,
+                source,
+                destination,
+                pairs,
+                owner,
+                scope,
+                resume_ip,
+            )
+        });
+        if let Ok(Some(FittingMapUpdate::Committed { next_ip })) = &result {
+            self.ip = *next_ip;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn put_map_in_scope(
+        &mut self,
+        operation: ResidentMapUpdateOperation,
+        fail: Label,
+        source: &Operand,
+        destination: Register,
+        pairs: &[(Operand, Operand)],
+        owner: &ExecutionModuleDispatchBorrow,
+        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+        resume_ip: usize,
+    ) -> Result<Option<FittingMapUpdate>, InterpError> {
         if self.resident_map_update.is_some()
             || self.pending_resident_exception_materialization.is_some()
             || !matches!(
@@ -612,7 +661,7 @@ impl ProcessImpl {
         let Some(generation) = self.next_map_update_generation else {
             return Ok(None);
         };
-        let Some(next_ip) = self.ip.checked_add(1) else {
+        let Some(next_ip) = resume_ip.checked_add(1) else {
             return Ok(None);
         };
         let fail_ip = if fail == Label::NO_FAIL {
@@ -624,7 +673,15 @@ impl ProcessImpl {
             Some(fail_ip)
         };
         let activated = owner.activated_module();
-        let Some(source_word) = self.construction_word(activated, heap, source)? else {
+        let resolve = |operand| {
+            self.construction_word_with(activated, operand, |value| {
+                activated
+                    .operand(value)
+                    .ok()
+                    .and_then(|operand| heap.reused_module_literal_word(&operand.into_selection()))
+            })
+        };
+        let Some(source_word) = resolve(source)? else {
             return Ok(None);
         };
         let mut resolved = smallvec::SmallVec::<[(ExecutionWord, ExecutionWord); 8]>::new();
@@ -632,10 +689,10 @@ impl ProcessImpl {
             return Ok(None);
         }
         for (key, value) in pairs {
-            let Some(key) = self.construction_word(activated, heap, key)? else {
+            let Some(key) = resolve(key)? else {
                 return Ok(None);
             };
-            let Some(value) = self.construction_word(activated, heap, value)? else {
+            let Some(value) = resolve(value)? else {
                 return Ok(None);
             };
             resolved.push((key, value));
@@ -667,8 +724,7 @@ impl ProcessImpl {
                     .get()
                     .checked_add(1)
                     .and_then(core::num::NonZeroU64::new);
-                self.ip = next_ip;
-                Ok(Some(0))
+                Ok(Some(FittingMapUpdate::Committed { next_ip }))
             }
             Some(dreamvm_term::RegionSetInlineMapUpdate::ExactKeyAbsent) => {
                 let Some(fail_ip) = fail_ip else {
@@ -678,10 +734,11 @@ impl ProcessImpl {
                     .get()
                     .checked_add(1)
                     .and_then(core::num::NonZeroU64::new);
-                self.ip = fail_ip;
-                Ok(Some(0))
+                Ok(Some(FittingMapUpdate::Committed { next_ip: fail_ip }))
             }
-            None if needed_words != 0 => Ok(Some(needed_words.max(1))),
+            None if needed_words != 0 => Ok(Some(FittingMapUpdate::NeedCapacity {
+                needed_words: needed_words.max(1),
+            })),
             None => Ok(None),
         }
     }

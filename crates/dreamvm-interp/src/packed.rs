@@ -57,6 +57,13 @@ impl Dispatcher<'_, '_, '_> {
         mut terms: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
     ) -> Result<bool, DispatchStop> {
         let small_arithmetic_ready = self.selected_small_arithmetic_ready();
+        let map_update_ready = self.process.resident_operand.is_none()
+            && self.process.resident_lexical_semantic.identity.is_none()
+            && self.proc_ctx.as_ref().is_some_and(|ctx| {
+                ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
+                    semantic.workspace.is_clear() && !semantic.workspace.has_instruction_barrier()
+                })
+            });
         let debugger_entry_pending = self.process.debugger_entry_pending();
         let literal_vm_matches = self.proc_ctx.as_ref().is_some_and(|ctx| {
             module
@@ -318,6 +325,23 @@ impl Dispatcher<'_, '_, '_> {
                     };
                     if !passed {
                         next_ip = fail as usize;
+                    }
+                }
+                PackedOpcode::PutMap => {
+                    if !literal_vm_matches || !map_update_ready {
+                        return Ok(executed);
+                    }
+                    let Some(scope) = terms.as_deref_mut() else {
+                        return Ok(executed);
+                    };
+                    match self.try_packed_map_update(module, scope, *ip) {
+                        Some(crate::resident::stateless_prepare::FittingMapUpdate::Committed {
+                            next_ip: target,
+                        }) => {
+                            next_ip = target;
+                            check_pressure = true;
+                        }
+                        _ => return Ok(executed),
                     }
                 }
                 PackedOpcode::PutList | PackedOpcode::PutTuple => {
@@ -634,6 +658,47 @@ impl Dispatcher<'_, '_, '_> {
 }
 
 impl Dispatcher<'_, '_, '_> {
+    // Keep the canonical large error and operand scratch outside the hot loop.
+    #[inline(never)]
+    fn try_packed_map_update(
+        &mut self,
+        module: &ExecutionModuleDispatchBorrow,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        resume_ip: usize,
+    ) -> Option<crate::resident::stateless_prepare::FittingMapUpdate> {
+        let instruction = module.instructions.get(resume_ip)?;
+        let (operation, fail, source, destination, pairs) = match instruction {
+            Instruction::PutMapAssoc {
+                fail,
+                src,
+                dst,
+                pairs,
+                ..
+            } => (ResidentMapUpdateOperation::Assoc, *fail, src, *dst, pairs),
+            Instruction::PutMapExact {
+                fail,
+                src,
+                dst,
+                pairs,
+                ..
+            } => (ResidentMapUpdateOperation::Exact, *fail, src, *dst, pairs),
+            _ => return None,
+        };
+        self.process
+            .put_map_in_scope(
+                operation,
+                fail,
+                source,
+                destination,
+                pairs,
+                module,
+                scope,
+                resume_ip,
+            )
+            .ok()
+            .flatten()
+    }
+
     #[inline]
     fn packed_local_call_is_plain(
         &self,

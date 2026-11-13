@@ -51,6 +51,11 @@ Register and VM-qualified immediate list/tuple construction uses that scope's
 original YoungCursor transaction and accounting. Destinations exist before
 building, and only committed results publish; misses return to canonical
 construction after the loan closes. Heap-capable operations recheck pressure.
+Fitting map opcodes borrow their variable operand payload from the original
+IR and invoke the same scoped writer as canonical and native consumers.
+That writer owns operand and destination admission, cursor accounting and
+map generation changes. A typed successor publishes only after commitment;
+capacity, unsupported inputs and owning badkey handling remain canonical.
 The loop retains canonical IR positions, exact immediate equality and the
 original step limit. Bursts check pressure on entry and after stack-capable
 operations, and settle resident requests after their first operation. Their

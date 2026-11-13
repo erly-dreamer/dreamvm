@@ -1,6 +1,7 @@
 //! Map opcode handlers on the dispatcher.
 
 use crate::resident::lexical::resolve_lexical_semantic_operand;
+use crate::resident::stateless_prepare::FittingMapUpdate;
 use crate::*;
 use dreamvm_term::{
     ActivatedInlineMapQuery, ActivatedInlineMapValue,
@@ -872,7 +873,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             && ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
                 semantic.workspace.is_clear() && !semantic.workspace.has_instruction_barrier()
             })
-            && let Some(needed_words) = self.process.put_map_in_place(
+            && let Some(update) = self.process.put_map_in_place(
                 operation,
                 fail,
                 source,
@@ -882,9 +883,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 terms,
             )?
         {
-            if needed_words == 0 {
-                return Ok(DispatchStep::Continue);
-            }
+            let needed_words = match update {
+                FittingMapUpdate::Committed { .. } => return Ok(DispatchStep::Continue),
+                FittingMapUpdate::NeedCapacity { needed_words } => needed_words,
+            };
             if self.preemptible {
                 self.process.record_gc_live(live);
                 if !dreamvm_gc::request_young_capacity(needed_words) {

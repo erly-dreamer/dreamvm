@@ -1,5 +1,6 @@
 //! Original tuple and map consumers under the selected native heap loan.
 use super::*;
+use crate::resident::stateless_prepare::FittingMapUpdate;
 
 /// Result of one original scoped term operation, without a second term bank.
 #[doc(hidden)]
@@ -312,8 +313,8 @@ impl NativeLocalCallLoan<'_, '_> {
                         match process
                             .put_map_in_place(operation, *fail, src, *dst, pairs, owner, terms)?
                         {
-                            Some(0) => {}
-                            Some(needed_words) => {
+                            Some(FittingMapUpdate::Committed { .. }) => {}
+                            Some(FittingMapUpdate::NeedCapacity { needed_words }) => {
                                 process.record_gc_live(*live);
                                 if !dreamvm_gc::request_young_capacity(needed_words) {
                                     heap_check_pending = true;
