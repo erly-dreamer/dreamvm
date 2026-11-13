@@ -141,7 +141,11 @@ Each process owns one `ProcessHeap`. Only its scheduler owner may mutate or
 collect it. The actual worker can lend `ProcessGcScratch` through the
 same admitted collection. It retains at most 32 KiB of cleared inert input
 root words beside Term's bounded Young staging. Borrowed mutable root slots
-stay in their original complete inventory and never enter the cache. Normal
+stay in their original complete inventory and never enter the cache. The
+scheduler seal and Rootset share one slot buffer with inline seats for up to
+64 roots. Wider sealed cohorts retain their original admitting allocator;
+larger standalone Rootsets keep their global-allocator backing. All seats must be present before
+forming a Rootset, independently of the backing choice. Normal
 refusals return cleared word backing; an unwinding operation drops its private
 backing. Standalone callers use an empty default workspace. These buffers do
 not change process heap limits, reductions or root roles. Selected collection receives the scheduler's complete mutable

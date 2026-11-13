@@ -34,28 +34,96 @@ use allocator_api2::vec::Vec as AllocatorVec;
 use dreamvm_alloc::OriginAllocator;
 use dreamvm_term::ExecutionWord as RootWord;
 
-// These forms retain the supplied control allocation, not separate root authorities.
-enum RootSlotStorage<'a> {
-    Imported(Vec<Option<&'a mut RootWord>>),
-    Allocated(AllocatorVec<Option<&'a mut RootWord>, OriginAllocator>),
+// Heap forms retain their original allocation route and allocator. Inline storage
+// carries the same borrowed slots only until the current rootset is dropped.
+enum RootSlotBackend<'a, Word> {
+    Inline(usize),
+    Global(Vec<Option<&'a mut Word>>),
+    Allocated(AllocatorVec<Option<&'a mut Word>, OriginAllocator>),
 }
 
-impl<'a> std::ops::Deref for RootSlotStorage<'a> {
-    type Target = [Option<&'a mut RootWord>];
+/// Borrowed slot backing shared by the scheduler seal and collector rootset.
+///
+/// Small inventories use inline seats without capturing an allocator. Wider
+/// inventories keep their admitting allocator. Only the active backing holds
+/// references; the inline seats are empty when a heap backing is active.
+/// Slots never survive their original mutable borrow or enter worker scratch.
+#[doc(hidden)]
+pub struct RootSlotBuffer<'a, Word> {
+    inline: [Option<&'a mut Word>; 64],
+    backend: RootSlotBackend<'a, Word>,
+}
 
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Imported(slots) => slots,
-            Self::Allocated(slots) => slots,
+impl<'a, Word> RootSlotBuffer<'a, Word> {
+    /// Reserve exactly `len` empty seats for one complete mutable inventory.
+    /// Returns `None` on a heap allocation refusal. Filling and verifying the
+    /// seats remain the caller's responsibility.
+    #[must_use]
+    pub fn try_with_len(len: usize) -> Option<Self> {
+        let backend = if len <= 64 {
+            RootSlotBackend::Inline(len)
+        } else {
+            let mut slots = AllocatorVec::new_in(dreamvm_alloc::capture_allocator());
+            slots.try_reserve_exact(len).ok()?;
+            slots.resize_with(len, || None);
+            RootSlotBackend::Allocated(slots)
+        };
+        Some(Self {
+            inline: std::array::from_fn(|_| None),
+            backend,
+        })
+    }
+
+    fn push(&mut self, slot: &'a mut Word) {
+        match &mut self.backend {
+            RootSlotBackend::Inline(len) if *len < self.inline.len() => {
+                self.inline[*len] = Some(slot);
+                *len += 1;
+            }
+            RootSlotBackend::Inline(len) => {
+                let mut slots = AllocatorVec::with_capacity_in(
+                    self.inline.len() * 2,
+                    dreamvm_alloc::capture_allocator(),
+                );
+                slots.extend(self.inline[..*len].iter_mut().map(Option::take));
+                slots.push(Some(slot));
+                self.backend = RootSlotBackend::Allocated(slots);
+            }
+            RootSlotBackend::Global(slots) => slots.push(Some(slot)),
+            RootSlotBackend::Allocated(slots) => slots.push(Some(slot)),
+        }
+    }
+
+    fn extend(&mut self, incoming: impl Iterator<Item = &'a mut Word>) {
+        match &mut self.backend {
+            RootSlotBackend::Global(slots) => slots.extend(incoming.map(Some)),
+            RootSlotBackend::Allocated(slots) => slots.extend(incoming.map(Some)),
+            RootSlotBackend::Inline(_) => {
+                for slot in incoming {
+                    self.push(slot);
+                }
+            }
         }
     }
 }
 
-impl std::ops::DerefMut for RootSlotStorage<'_> {
+impl<'a, Word> std::ops::Deref for RootSlotBuffer<'a, Word> {
+    type Target = [Option<&'a mut Word>];
+    fn deref(&self) -> &Self::Target {
+        match &self.backend {
+            RootSlotBackend::Inline(len) => &self.inline[..*len],
+            RootSlotBackend::Global(slots) => slots,
+            RootSlotBackend::Allocated(slots) => slots,
+        }
+    }
+}
+
+impl<Word> std::ops::DerefMut for RootSlotBuffer<'_, Word> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Imported(slots) => slots,
-            Self::Allocated(slots) => slots,
+        match &mut self.backend {
+            RootSlotBackend::Inline(len) => &mut self.inline[..*len],
+            RootSlotBackend::Global(slots) => slots,
+            RootSlotBackend::Allocated(slots) => slots,
         }
     }
 }
@@ -74,8 +142,8 @@ pub struct Rootset<'a> {
     // `Option<&mut RootWord>` has the same pointer-sized representation as
     // `&mut RootWord`. The complete-slot constructor lets the scheduler's typed
     // category seal place one mutable enumeration directly into its final
-    // allocation before handing the view to the selected collector.
-    slots: RootSlotStorage<'a>,
+    // backing before handing the view to the selected collector.
+    slots: RootSlotBuffer<'a, RootWord>,
     post_rewrite: Option<crate::heap::ProcessRegionPostCollection<'a>>,
 }
 
@@ -83,35 +151,24 @@ impl<'a> Rootset<'a> {
     /// Create an empty rootset, pre-sized for `capacity` slots.
     pub fn with_capacity(capacity: usize) -> Self {
         Rootset {
-            slots: RootSlotStorage::Imported(Vec::with_capacity(capacity)),
+            slots: RootSlotBuffer {
+                inline: std::array::from_fn(|_| None),
+                backend: if capacity <= 64 {
+                    RootSlotBackend::Inline(0)
+                } else {
+                    RootSlotBackend::Global(Vec::with_capacity(capacity))
+                },
+            },
             post_rewrite: None,
         }
     }
 
-    /// Consume one already complete exact-slot allocation.
-    ///
-    /// This is a scheduler boundary for the typed
-    /// root-category seal. It returns `None` if any reserved position was not
-    /// filled, so a count mismatch cannot reach the collector as a shortened
-    /// root set. The allocation is retained without copying the slot list.
+    /// Consume the scheduler's complete slot backing without copying its seats.
+    /// Returns `None` if any declared seat is unfilled.
     #[doc(hidden)]
-    pub fn from_complete_slots(slots: Vec<Option<&'a mut RootWord>>) -> Option<Self> {
+    pub fn from_complete_slot_buffer(slots: RootSlotBuffer<'a, RootWord>) -> Option<Self> {
         slots.iter().all(Option::is_some).then_some(Self {
-            slots: RootSlotStorage::Imported(slots),
-            post_rewrite: None,
-        })
-    }
-
-    /// Consume a complete slot allocation while retaining its original allocator.
-    ///
-    /// Returns `None` if any reserved slot is unfilled. The borrowed roots and
-    /// their ordering are unchanged; no slot storage is copied.
-    #[doc(hidden)]
-    pub fn from_complete_allocator_slots(
-        slots: AllocatorVec<Option<&'a mut RootWord>, OriginAllocator>,
-    ) -> Option<Self> {
-        slots.iter().all(Option::is_some).then_some(Self {
-            slots: RootSlotStorage::Allocated(slots),
+            slots,
             post_rewrite: None,
         })
     }
@@ -146,10 +203,7 @@ impl<'a> Rootset<'a> {
 
     /// Append a single root slot.
     pub fn push(&mut self, slot: &'a mut RootWord) {
-        match &mut self.slots {
-            RootSlotStorage::Imported(slots) => slots.push(Some(slot)),
-            RootSlotStorage::Allocated(slots) => slots.push(Some(slot)),
-        }
+        self.slots.push(slot);
     }
 
     /// Append every slot yielded by an iterator of mutable execution words.
@@ -157,11 +211,7 @@ impl<'a> Rootset<'a> {
     where
         I: IntoIterator<Item = &'a mut RootWord>,
     {
-        let incoming = slots.into_iter().map(Some);
-        match &mut self.slots {
-            RootSlotStorage::Imported(slots) => slots.extend(incoming),
-            RootSlotStorage::Allocated(slots) => slots.extend(incoming),
-        }
+        self.slots.extend(slots.into_iter());
     }
 
     /// Number of root slots.
@@ -227,5 +277,71 @@ impl<'a> Rootset<'a> {
             slot.as_mut()
                 .expect("a collector rootset contains only complete slots")
         })
+    }
+}
+
+#[cfg(test)]
+mod inline_slot_tests {
+    use super::*;
+
+    #[test]
+    fn inline_and_heap_seats_preserve_the_original_mutable_locations() {
+        for len in [0, 1, 64, 65] {
+            let mut words = vec![3_u64; len];
+            let mut slots = RootSlotBuffer::try_with_len(len).unwrap();
+            assert_eq!(
+                matches!(slots.backend, RootSlotBackend::Inline(_)),
+                len <= 64
+            );
+            for (seat, word) in slots.iter_mut().zip(&mut words) {
+                *seat = Some(word);
+            }
+            for seat in slots.iter_mut() {
+                **seat.as_mut().unwrap() += 7;
+            }
+            drop(slots);
+            assert_eq!(words, vec![10; len]);
+        }
+    }
+
+    #[test]
+    fn incomplete_inline_and_heap_seats_cannot_form_a_rootset() {
+        for len in [1, 64, 65] {
+            let slots = RootSlotBuffer::<RootWord>::try_with_len(len).unwrap();
+            assert!(Rootset::from_complete_slot_buffer(slots).is_none());
+        }
+    }
+
+    #[test]
+    fn extending_a_full_inline_buffer_moves_each_original_slot_once() {
+        let mut words = vec![1_u64; 65];
+        let mut slots = RootSlotBuffer::try_with_len(0).unwrap();
+        slots.extend(words.iter_mut());
+        assert!(matches!(slots.backend, RootSlotBackend::Allocated(_)));
+        assert!(slots.inline.iter().all(Option::is_none));
+        for seat in slots.iter_mut() {
+            **seat.as_mut().unwrap() += 1;
+        }
+        drop(slots);
+        assert_eq!(words, vec![2; 65]);
+    }
+
+    #[test]
+    fn standalone_rootset_keeps_small_slots_inline_and_spills_without_losing_roots() {
+        let proof = dreamvm_term::execution_word_proof();
+        let mut words = [proof.nil(); 65];
+        let mut roots = Rootset::with_capacity(64);
+        assert!(roots.is_empty());
+        let (prefix, tail) = words.split_at_mut(64);
+        roots.extend(prefix.iter_mut());
+        assert!(matches!(roots.slots.backend, RootSlotBackend::Inline(64)));
+        roots.extend(tail.iter_mut());
+        assert_eq!(roots.len(), 65);
+        assert!(matches!(roots.slots.backend, RootSlotBackend::Allocated(_)));
+        for slot in roots.slots_mut() {
+            **slot = proof.small(55).unwrap();
+        }
+        drop(roots);
+        assert_eq!(words, [proof.small(55).unwrap(); 65]);
     }
 }

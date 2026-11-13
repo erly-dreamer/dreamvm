@@ -930,6 +930,11 @@ the cache; all cached vectors are empty. Deferred collection retains its own
 original marks through suspension rather than lending worker storage across it. A fitting image is
 copied into the original process buffers. Growing buffers remain allocated
 through the process owner's original allocator and become its real heap.
+Collection borrows its complete input root slice and prepares rewritten words
+in the bounded workspace before publication. Commit updates the original root
+carrier and clears the output vector for reuse. Only deferred admission needs
+an owned frozen root copy. Direct callers retain a full validation pass, with
+one fresh scan identity and one lazy checked source shared across its words.
 The scratch retains no publication marker, cold payload or root authority. Obsolete
 used words and starts become vacant; the unused suffix stays initialized. Publication and layout generations advance even when the Young
 address is retained. A full Young prefix or a larger selected floor uses the

@@ -165,6 +165,7 @@ impl B5Reachability {
 pub struct RegionSetGcScratch {
     retained_bytes: usize,
     young: CachedGcBuffer<DirectBuffer>,
+    roots_out: CachedGcBuffer<Vec<ExecutionWord>>,
     young_marks: CachedGcBuffer<BuildVec<u8>>,
     pending: CachedGcBuffer<BuildVec<(ExecutionWord, RelocationWordLocation)>>,
     survivors: CachedGcBuffer<DirectPlanBuffers>,
@@ -357,7 +358,8 @@ impl RegionSetGcScratch {
 
     #[cfg(test)]
     pub(super) fn assert_cached_budget_for_test(&self) {
-        let bytes = self.young.0.as_ref().map_or(0, GcBuffer::backing_bytes)
+        let bytes = self.roots_out.0.as_ref().map_or(0, GcBuffer::backing_bytes)
+            + self.young.0.as_ref().map_or(0, GcBuffer::backing_bytes)
             + self
                 .young_marks
                 .0
@@ -395,6 +397,7 @@ impl RegionSetGcScratch {
                 .0
                 .as_ref()
                 .map_or(0, GcBuffer::backing_bytes);
+        assert!(self.roots_out.0.as_ref().is_none_or(Vec::is_empty));
         assert_eq!(self.retained_bytes, bytes);
         assert!(bytes <= Self::RETAINED_BYTES_LIMIT);
         assert!(self.cold_word_patches.0.as_ref().is_none_or(Vec::is_empty));
@@ -1064,10 +1067,12 @@ impl RegionSetOwner {
         clippy::result_large_err,
         reason = "collection workspace is lent through the original transaction"
     )]
-    pub(super) fn collect_stopped_inner_with_fragments_in_scratch(
+    pub(super) fn collect_stopped_inner_with_fragments_in_scratch<
+        R: AsRef<[ExecutionWord]> + AsMut<[ExecutionWord]>,
+    >(
         self,
         lease: Option<&SchedulerTermLease>,
-        roots: Box<[ExecutionWord]>,
+        mut roots: R,
         mode: B5CollectionMode,
         excluded: Option<RegionSetCollectionRootSelection<'_>>,
         faults: RelocationFaultSelector,
@@ -1075,7 +1080,7 @@ impl RegionSetOwner {
         admit: impl FnOnce(RegionSetCollectionExcludedReachability) -> bool,
         select_layout: impl FnOnce(RegionSetCollectionMarkedFacts) -> usize,
         scratch: &mut RegionSetGcScratch,
-    ) -> Result<B5CollectionOutcome, B5CollectionFailure> {
+    ) -> Result<B5CollectionOutcome<R>, B5CollectionFailure<R>> {
         let mut admit = Some(admit);
         let mut select_layout = Some(select_layout);
         let mut empty_floor = None;
@@ -1142,7 +1147,7 @@ impl RegionSetOwner {
         update_test_lifecycle(|snapshot| snapshot.relocation_attempts += 1);
         let prepared = match self.prepare_stopped_collection_with_fragments_in_scratch(
             lease,
-            &roots,
+            roots.as_ref(),
             mode,
             excluded,
             &faults,
@@ -1175,15 +1180,22 @@ impl RegionSetOwner {
             }
         };
 
-        Ok(B5CollectionOutcome::Collected(
-            self.commit_prepared_collection_in_scratch(prepared, scratch),
-        ))
+        let success = self.commit_prepared_collection_in_scratch(prepared, scratch);
+        Ok(B5CollectionOutcome::Collected(success.map_roots(
+            |rewritten| {
+                roots.as_mut().copy_from_slice(&rewritten);
+                scratch
+                    .roots_out
+                    .recycle(&mut scratch.retained_bytes, rewritten);
+                roots
+            },
+        )))
     }
 
     pub(super) fn commit_prepared_collection(
         self,
         prepared: PreparedB5Collection,
-    ) -> B5CollectionSuccess {
+    ) -> B5CollectionSuccess<Vec<ExecutionWord>> {
         self.commit_prepared_collection_in_scratch(prepared, &mut RegionSetGcScratch::default())
     }
 
@@ -1196,7 +1208,7 @@ impl RegionSetOwner {
         mut self,
         prepared: PreparedB5Collection,
         scratch: &mut RegionSetGcScratch,
-    ) -> B5CollectionSuccess {
+    ) -> B5CollectionSuccess<Vec<ExecutionWord>> {
         let PreparedB5Collection {
             candidate,
             roots,
@@ -2249,13 +2261,14 @@ impl RegionSetOwner {
             &collection,
             faults,
         )?;
-        let rewritten_all_roots = rewrite_roots(
+        let rewritten_all_roots = Self::rewrite_collection_roots(
             traced_roots,
             &source,
             draft.core(),
             Some(&collection),
             faults,
             &mut work,
+            scratch,
         )?;
         initialize_relocated_descriptors(
             &mut draft,
@@ -2354,17 +2367,8 @@ impl RegionSetOwner {
             }
         }
         faults.check(RelocationFaultPoint::AfterCandidateValidation)?;
-        let rewritten_roots = if rewritten_all_roots.len() == roots.len() {
-            rewritten_all_roots
-        } else {
-            let mut rewritten_roots = Vec::new();
-            rewritten_roots
-                .try_reserve_exact(roots.len())
-                .map_err(|_| B5RelocationRejection::RootAllocationFailure)?;
-            rewritten_roots.extend_from_slice(&rewritten_all_roots[..roots.len()]);
-            finish_exact_box(rewritten_roots, roots.len())
-                .map_err(|_| B5RelocationRejection::RootAllocationFailure)?
-        };
+        // The writer receives exactly the complete caller roots.
+        let rewritten_roots = rewritten_all_roots;
         faults.check(RelocationFaultPoint::BeforeSwap)?;
 
         #[cfg(feature = "test-observability")]
@@ -2439,6 +2443,37 @@ impl RegionSetOwner {
             retirement: source.retirement_plan(),
             retained_fragment_spans,
         })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "collection root staging keeps the original checked rewrite authorities"
+    )]
+    fn rewrite_collection_roots(
+        roots: &[ExecutionWord],
+        source: &LiveB5Source<'_>,
+        destination: &RegionSetCore,
+        collection: Option<&B5CollectionPlan>,
+        faults: &RelocationFaultSelector,
+        work: &mut B5RelocationWork,
+        scratch: &mut RegionSetGcScratch,
+    ) -> Result<Vec<ExecutionWord>, B5RelocationRejection> {
+        faults.check(RelocationFaultPoint::BeforeRootAllocation)?;
+        let mut rewritten = scratch
+            .roots_out
+            .take(&mut scratch.retained_bytes, Vec::new);
+        reserve_gc_buffer(&mut rewritten, roots.len())
+            .map_err(|_| B5RelocationRejection::RootAllocationFailure)?;
+        rewrite_root_words(
+            roots,
+            source,
+            destination,
+            collection,
+            faults,
+            work,
+            &mut rewritten,
+        )?;
+        Ok(rewritten)
     }
 
     #[allow(
@@ -2613,13 +2648,14 @@ impl RegionSetOwner {
         if free_slots_needed > source.core.free_cold_slots.capacity() {
             return Err(B5ProjectionRejection::AllocationExtentMismatch.into());
         }
-        let rewritten_roots = rewrite_roots(
+        let rewritten_roots = Self::rewrite_collection_roots(
             roots,
             source,
             draft.destination_core(source),
             Some(collection),
             faults,
             &mut work,
+            scratch,
         )?;
 
         faults.check(RelocationFaultPoint::BeforeCandidateValidation)?;

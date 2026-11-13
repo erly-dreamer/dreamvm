@@ -10,7 +10,7 @@
 
 use allocator_api2::vec::Vec as AllocatorVec;
 use dreamvm_alloc::{OriginAllocator, capture_allocator};
-use dreamvm_gc::Rootset;
+use dreamvm_gc::{RootSlotBuffer, Rootset};
 
 use dreamvm_gc::{ProcessRegionPostCollection, ProcessRegionRootAdmission};
 use dreamvm_interp::{
@@ -315,7 +315,7 @@ trait RootSink<'roots, Word> {
 /// verified. The process inventory instantiates this seal with `ExecutionWord`.
 struct RootCategorySeal<'roots, Word> {
     plan: RootCountPlan,
-    slots: AllocatorVec<Option<&'roots mut Word>, OriginAllocator>,
+    slots: RootSlotBuffer<'roots, Word>,
     starts: [usize; RootCategory::COUNT],
     observed: [usize; RootCategory::COUNT],
     inbox_start: usize,
@@ -324,7 +324,7 @@ struct RootCategorySeal<'roots, Word> {
 }
 
 struct VerifiedRootCategorySeal<'roots, Word> {
-    slots: AllocatorVec<Option<&'roots mut Word>, OriginAllocator>,
+    slots: RootSlotBuffer<'roots, Word>,
     ranges: RootCategoryRanges,
     report: RootReport,
 }
@@ -347,7 +347,7 @@ impl<'roots> CollectorRootsetAdapter<'roots> {
             ranges,
             report,
         } = seal;
-        let roots = match Rootset::from_complete_allocator_slots(slots) {
+        let roots = match Rootset::from_complete_slot_buffer(slots) {
             Some(roots) => roots,
             None => unreachable!("a verified category seal cannot contain an empty slot"),
         };
@@ -526,15 +526,20 @@ struct ProcessZeroRoots<'roots> {
 type LiteralAreaFragmentRoot<'roots> = dreamvm_gc::ProcessRegionQueuedFragment<'roots>;
 
 struct LiteralAreaFragmentRoots<'roots> {
-    mbuf: AllocatorVec<LiteralAreaFragmentRoot<'roots>, OriginAllocator>,
+    mbuf: Option<AllocatorVec<LiteralAreaFragmentRoot<'roots>, OriginAllocator>>,
     on_heap_count: usize,
 }
 
 impl<'roots> LiteralAreaFragmentRoots<'roots> {
     fn new(mbuf_count: usize) -> Result<Self, RootInventoryAdmissionError> {
-        let mut mbuf = AllocatorVec::new_in(capture_allocator());
-        mbuf.try_reserve_exact(mbuf_count)
-            .map_err(|_| RootInventoryAdmissionError::Allocation)?;
+        let mbuf = if mbuf_count == 0 {
+            None
+        } else {
+            let mut mbuf = AllocatorVec::new_in(capture_allocator());
+            mbuf.try_reserve_exact(mbuf_count)
+                .map_err(|_| RootInventoryAdmissionError::Allocation)?;
+            Some(mbuf)
+        };
         Ok(Self {
             mbuf,
             on_heap_count: 0,
@@ -545,15 +550,24 @@ impl<'roots> LiteralAreaFragmentRoots<'roots> {
         self.on_heap_count += usize::from(
             root.kind == dreamvm_gc::ProcessRegionQueuedFragmentKind::Message && !root.off_heap,
         );
+        let mbuf = self.mbuf.as_mut().expect("nonempty fragment cohorts reserve their backing");
         assert!(
-            self.mbuf.len() < self.mbuf.capacity(),
+            mbuf.len() < mbuf.capacity(),
             "fragment seats are preadmitted"
         );
-        self.mbuf.push(root);
+        mbuf.push(root);
+    }
+
+    fn mbuf(&self) -> &[LiteralAreaFragmentRoot<'roots>] {
+        self.mbuf.as_deref().unwrap_or(&[])
+    }
+
+    fn mbuf_mut(&mut self) -> &mut [LiteralAreaFragmentRoot<'roots>] {
+        self.mbuf.as_deref_mut().unwrap_or(&mut [])
     }
 
     fn finish(&mut self) {
-        self.mbuf.sort_unstable_by_key(|root| {
+        self.mbuf_mut().sort_unstable_by_key(|root| {
             (
                 root.kind != dreamvm_gc::ProcessRegionQueuedFragmentKind::Message || root.off_heap,
                 root.kind as u8,
@@ -2132,12 +2146,10 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
             "category ranges must cover the exact root reservation"
         );
 
-        // Retain the admitting owner through verification and collector release.
-        let mut slots = AllocatorVec::new_in(capture_allocator());
-        slots
-            .try_reserve_exact(capacity)
-            .map_err(|_| RootInventoryAdmissionError::Allocation)?;
-        slots.resize_with(capacity, || None);
+        // Keep borrowed seats in this inventory. Ordinary cohorts stay inline;
+        // a wider cohort retains its admitting allocator through release.
+        let slots = RootSlotBuffer::try_with_len(capacity)
+            .ok_or(RootInventoryAdmissionError::Allocation)?;
         Ok(Self {
             plan,
             slots,
@@ -2519,7 +2531,7 @@ impl RegionSetLiteralAreaGcNeedRootSource for RootInventory<'_> {
                 if ordinal >= self.literal_area_fragment_roots.on_heap_count {
                     return None;
                 }
-                self.literal_area_fragment_roots.mbuf.get(ordinal)?
+                self.literal_area_fragment_roots.mbuf().get(ordinal)?
             }
             RegionSetLiteralAreaGcNeedRootSpan::MatchedMessageFragment => {
                 return self
@@ -5786,7 +5798,7 @@ impl<'roots> RootInventory<'roots> {
                 .count()
         });
         assert_eq!(
-            literal_area_fragment_roots.mbuf.len() + captured_message_fragments,
+            literal_area_fragment_roots.mbuf().len() + captured_message_fragments,
             mbuf_fragment_count,
             "the exact queued-fragment census matches its mutable custody walk"
         );
@@ -5800,7 +5812,7 @@ impl<'roots> RootInventory<'roots> {
         let (adapter, ranges, report) = CollectorRootsetAdapter::from_verified(verified);
         let mut heap_root_placements =
             None::<AllocatorVec<dreamvm_term::RegionSetHeapRootPlacement, OriginAllocator>>;
-        for fragment in &mut literal_area_fragment_roots.mbuf {
+        for fragment in literal_area_fragment_roots.mbuf_mut() {
             use dreamvm_gc::ProcessRegionQueuedFragmentKind as Kind;
             let (payload_category, label_category) = match fragment.kind {
                 Kind::Message => (RootCategory::InboxMessage, RootCategory::InboxSeqTraceLabel),
@@ -6152,10 +6164,11 @@ impl<'roots> RootInventory<'roots> {
                 .map(|pair| (receive_range.start, receive_range.len, pair)),
         );
         let payload_range = ranges.ranges[RootCategory::InboxMessage.index()];
-        post_collection = post_collection.with_queued_fragments(
-            literal_area_fragment_roots.mbuf,
-            heap_root_placements,
-        );
+        if let Some(fragments) = literal_area_fragment_roots.mbuf {
+            post_collection = post_collection.with_queued_fragments(fragments, heap_root_placements);
+        } else {
+            assert!(heap_root_placements.is_none(), "placements require an original fragment cohort");
+        }
         if let Some(carriers) = literal_message_carriers
             && !carriers.is_empty()
         {

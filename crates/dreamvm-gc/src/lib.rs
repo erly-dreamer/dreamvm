@@ -240,5 +240,5 @@ pub fn take_young_capacity_request() -> Option<dreamvm_term::YoungCapacityReques
 pub use node_accounting::GcAccounting;
 #[cfg(feature = "test-observability")]
 pub use observability::{GcObservationSnapshot, reset_gc_observation, take_gc_observation};
-pub use rootset::Rootset;
+pub use rootset::{RootSlotBuffer, Rootset};
 pub use stats::{GcStats, gc_cost};

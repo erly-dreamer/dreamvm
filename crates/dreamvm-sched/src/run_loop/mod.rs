@@ -658,12 +658,12 @@ impl ReservedBeamProcess<'_> {
                                 .try_reserve_exact(words.len())
                                 .map_err(|_| DirectSpawnError::SystemLimit)?;
                             outputs.resize(words.len(), scope.nil());
-                            let mut slots = Vec::new();
-                            slots
-                                .try_reserve_exact(words.len())
-                                .map_err(|_| DirectSpawnError::SystemLimit)?;
-                            slots.extend(words.iter_mut().map(Some));
-                            let roots = dreamvm_gc::Rootset::from_complete_slots(slots)
+                            let mut slots = dreamvm_gc::RootSlotBuffer::try_with_len(words.len())
+                                .ok_or(DirectSpawnError::SystemLimit)?;
+                            for (seat, word) in slots.iter_mut().zip(words.iter_mut()) {
+                                *seat = Some(word);
+                            }
+                            let roots = dreamvm_gc::Rootset::from_complete_slot_buffer(slots)
                                 .expect("every original entry argument is rooted");
                             let installer = scope
                                 .prepare_guarded_owned_term_cohort_install(

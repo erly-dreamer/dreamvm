@@ -1815,18 +1815,18 @@ struct FragmentHeapCopyTransitFailure {
     clippy::large_enum_variant,
     reason = "one synchronous return moves the original inline collection report; boxing adds a fallible allocation after publication"
 )]
-enum B5CollectionOutcome {
-    Collected(B5CollectionSuccess),
+enum B5CollectionOutcome<R = Box<[ExecutionWord]>> {
+    Collected(B5CollectionSuccess<R>),
     Refused {
         owner: RegionSetOwner,
-        roots: Box<[ExecutionWord]>,
+        roots: R,
         trace: Option<PreparedB5CollectionTrace>,
     },
 }
 
-struct B5CollectionSuccess {
+struct B5CollectionSuccess<R = Box<[ExecutionWord]>> {
     owner: RegionSetOwner,
-    roots: Box<[ExecutionWord]>,
+    roots: R,
     report: B5CollectionReport,
     retirement_incident: Option<B5RetirementIncident>,
     retained_fragment_spans: Box<[RegionSetLiteralAreaFragmentSpan]>,
@@ -1836,10 +1836,22 @@ struct B5CollectionSuccess {
     not(test),
     expect(dead_code, reason = "exercised only by the dreamvm-term tests")
 )]
-struct B5CollectionFailure {
+struct B5CollectionFailure<R = Box<[ExecutionWord]>> {
     owner: RegionSetOwner,
-    roots: Box<[ExecutionWord]>,
+    roots: R,
     rejection: B5RelocationRejection,
+}
+
+impl<R> B5CollectionSuccess<R> {
+    fn map_roots<S>(self, map: impl FnOnce(R) -> S) -> B5CollectionSuccess<S> {
+        B5CollectionSuccess {
+            owner: self.owner,
+            roots: map(self.roots),
+            report: self.report,
+            retirement_incident: self.retirement_incident,
+            retained_fragment_spans: self.retained_fragment_spans,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -6624,7 +6636,7 @@ enum PreparedB5MinorDestination {
 
 struct PreparedB5Collection {
     candidate: PreparedB5CollectionCandidate,
-    roots: Box<[ExecutionWord]>,
+    roots: Vec<ExecutionWord>,
     report: B5CollectionReport,
     retirement: B5RetirementPlan,
     retained_fragment_spans: Box<[RegionSetLiteralAreaFragmentSpan]>,
@@ -10797,25 +10809,24 @@ impl RegionSetOwner {
                 .validate(self, &identity, roots)
                 .map_err(|_| RegionSetCollectionRejection::DeferredSourceChanged)?;
         }
-        for (index, root) in roots.iter().copied().enumerate() {
-            self.shallow_validate_root_word(&identity, root)
+        {
+            // This identity was minted from the same unchanged owner above.
+            // Keep one lazy checked source for the complete input validation;
+            // end its immutable loan before taking the owning transaction.
+            let mut source = None;
+            for (index, root) in roots.iter().copied().enumerate() {
+                self.shallow_validate_root_word_with_open_source_after_identity(
+                    &identity,
+                    root,
+                    &mut source,
+                )
                 .map_err(|rejection| RegionSetCollectionRejection::Root { index, rejection })?;
+            }
         }
-        let mut input = Vec::new();
-        input
-            .try_reserve_exact(roots.len())
-            .map_err(|_| RegionSetCollectionRejection::AllocationFailure)?;
-        if !has_exact_capacity(&input, roots.len()) {
-            return Err(RegionSetCollectionRejection::AllocationFailure);
-        }
-        input.extend_from_slice(roots);
-        let input = finish_exact_box(input, roots.len())
-            .map_err(|_| RegionSetCollectionRejection::AllocationFailure)?;
-
         self.with_owned(|owner| {
             match owner.collect_stopped_inner_with_fragments_in_scratch(
                 Some(lease),
-                input,
+                &mut *roots,
                 kind.into(),
                 excluded,
                 faults,
@@ -10826,9 +10837,8 @@ impl RegionSetOwner {
             ) {
                 Ok(B5CollectionOutcome::Collected(success)) => {
                     if let Some(refresh) = flat_merge {
-                        refresh.refresh(&success.owner, lease, &success.roots);
+                        refresh.refresh(&success.owner, lease, success.roots);
                     }
-                    roots.copy_from_slice(&success.roots);
                     let report = RegionSetCollectionReport {
                         reachable_young_objects: success.report.reachable_young_objects,
                         reachable_young_words: success.report.reachable_young_words,
@@ -10858,11 +10868,25 @@ impl RegionSetOwner {
                     roots: original_roots,
                     trace,
                 }) => {
-                    debug_assert_eq!(roots, original_roots.as_ref());
+                    // Only a deferred trace needs an owned frozen root copy.
+                    // Failure here still leaves the original source unchanged.
+                    let mut input = Vec::new();
+                    if input.try_reserve_exact(original_roots.len()).is_err()
+                        || !has_exact_capacity(&input, original_roots.len())
+                    {
+                        return (owner, Err(RegionSetCollectionRejection::AllocationFailure));
+                    }
+                    input.extend_from_slice(original_roots);
+                    let input = match finish_exact_box(input, original_roots.len()) {
+                        Ok(input) => input,
+                        Err(_) => {
+                            return (owner, Err(RegionSetCollectionRejection::AllocationFailure));
+                        }
+                    };
                     let result = Ok(Err(RegionSetDeferredCollection {
                         identity,
                         kind,
-                        roots: original_roots,
+                        roots: input,
                         trace,
                     }));
                     (owner, result)
@@ -11133,7 +11157,9 @@ impl RegionSetOwner {
                         |_| 0,
                     )
                     .map(|outcome| match outcome {
-                        B5CollectionOutcome::Collected(success) => success,
+                        B5CollectionOutcome::Collected(success) => {
+                            success.map_roots(|roots| roots.into_vec())
+                        }
                         B5CollectionOutcome::Refused { .. } => {
                             unreachable!("unconditional empty collection admission")
                         }
@@ -16084,6 +16110,32 @@ fn rewrite_roots(
     if !has_exact_capacity(&rewritten, roots.len()) {
         return Err(B5RelocationRejection::RootAllocationFailure);
     }
+    rewrite_root_words(
+        roots,
+        source,
+        destination_base,
+        collection,
+        faults,
+        work,
+        &mut rewritten,
+    )?;
+    finish_exact_box(rewritten, roots.len())
+        .map_err(|_| B5RelocationRejection::RootAllocationFailure)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one root writer preserves original source, destination, fault and work authorities"
+)]
+fn rewrite_root_words(
+    roots: &[ExecutionWord],
+    source: &LiveB5Source<'_>,
+    destination_base: &RegionSetCore,
+    collection: Option<&B5CollectionPlan>,
+    faults: &RelocationFaultSelector,
+    work: &mut B5RelocationWork,
+    rewritten: &mut Vec<ExecutionWord>,
+) -> Result<(), B5RelocationRejection> {
     for (index, word) in roots.iter().copied().enumerate() {
         let location = RelocationWordLocation::Root(index);
         rewritten.push(match collection {
@@ -16102,8 +16154,7 @@ fn rewrite_roots(
             .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
         faults.check(RelocationFaultPoint::AfterRootRewrite(index + 1))?;
     }
-    finish_exact_box(rewritten, roots.len())
-        .map_err(|_| B5RelocationRejection::RootAllocationFailure)
+    Ok(())
 }
 
 fn initialize_relocated_descriptors(

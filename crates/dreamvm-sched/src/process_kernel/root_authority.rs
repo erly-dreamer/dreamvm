@@ -230,21 +230,14 @@ pub(crate) fn admit_native_selected_process_roots<'roots, 'owner>(
     if fragments.capacity() < carrier_count {
         return Err(NativeSelectedRootAdmissionFailure::Inventory);
     }
-    let mut slots = Vec::new();
-    slots
-        .try_reserve_exact(expected)
-        .map_err(|_| NativeSelectedRootAdmissionFailure::Allocation)?;
-    if slots.capacity() < expected {
-        return Err(NativeSelectedRootAdmissionFailure::Inventory);
-    }
+    let mut slots = dreamvm_gc::RootSlotBuffer::try_with_len(expected)
+        .ok_or(NativeSelectedRootAdmissionFailure::Allocation)?;
     let mailbox_roots = counts
         .get(dreamvm_process::ProcessExecutionRootKind::InboxMessage)
         .checked_add(counts.get(dreamvm_process::ProcessExecutionRootKind::InboxSeqTraceLabel))
         .ok_or(NativeSelectedRootAdmissionFailure::Inventory)?;
     let collection_order = order == NativeSelectedRootOrder::MailboxPrefix;
-    if collection_order {
-        slots.resize_with(expected, || None);
-    }
+    let mut next_unordered = 0usize;
     let mut next_mailbox = 0usize;
     let mut next_other = mailbox_roots;
     let mut rejection = None;
@@ -265,7 +258,9 @@ pub(crate) fn admit_native_selected_process_roots<'roots, 'owner>(
                     *cursor += 1;
                     index
                 } else {
-                    slots.len()
+                    let index = next_unordered;
+                    next_unordered += 1;
+                    index
                 };
                 if let Some(positions) = carrier_root_positions.as_mut()
                     && let Some((_, roots)) = positions.iter_mut().find(|(role, _)| *role == kind)
@@ -281,8 +276,8 @@ pub(crate) fn admit_native_selected_process_roots<'roots, 'owner>(
                         "the exact process census preadmits each root once"
                     );
                     slots[index] = Some(slot);
-                } else {
-                    slots.push(Some(slot));
+                } else if let Some(seat) = slots.get_mut(index) {
+                    *seat = Some(slot);
                 }
             },
             |_, _, _, _, _, _, _| {},
@@ -385,8 +380,8 @@ pub(crate) fn admit_native_selected_process_roots<'roots, 'owner>(
     if let Some(rejection) = rejection {
         return Err(NativeSelectedRootAdmissionFailure::Root(rejection));
     }
-    if slots.len() != expected
-        || (collection_order && (next_mailbox != mailbox_roots || next_other != expected))
+    if (collection_order && (next_mailbox != mailbox_roots || next_other != expected))
+        || (!collection_order && next_unordered != expected)
     {
         return Err(NativeSelectedRootAdmissionFailure::Inventory);
     }
@@ -447,7 +442,7 @@ pub(crate) fn admit_native_selected_process_roots<'roots, 'owner>(
     }
     let refresh = dreamvm_gc::ProcessRegionPostCollection::none()
         .with_queued_fragments(fragments, placements);
-    let roots = dreamvm_gc::Rootset::from_complete_slots(slots)
+    let roots = dreamvm_gc::Rootset::from_complete_slot_buffer(slots)
         .ok_or(NativeSelectedRootAdmissionFailure::Inventory)?;
     let (detached, distribution, timers) = state.into_parts();
     let zero = NativeSelectedZeroRoots {

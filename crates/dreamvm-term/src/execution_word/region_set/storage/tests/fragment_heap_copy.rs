@@ -2413,10 +2413,19 @@ fn production_fragment_batch_and_collection_allocation_faults_restore_exact_inpu
         let mut roots = [ExecutionWord::small(43).unwrap(), ExecutionWord::nil()];
         let roots_before = roots;
         let owner_before = owner_projection_state(&owner);
+        // Ordinary collection borrows these roots. Only deferred admission
+        // still needs an exact frozen root box, whose refusal remains atomic.
         arm_exact_box_overcapacity_fault();
         assert_eq!(
             owner
-                .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots,)
+                .compact_stopped_roots_with_admitted_layout(
+                    &domain.lease,
+                    RegionSetCollectionKind::Full,
+                    &mut roots,
+                    None,
+                    |_| false,
+                    |_| unreachable!("deferred admission does not select geometry"),
+                )
                 .unwrap_err(),
             RegionSetCollectionRejection::AllocationFailure
         );

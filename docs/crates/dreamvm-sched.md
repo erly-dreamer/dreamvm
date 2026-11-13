@@ -55,7 +55,11 @@ heap accounting controls remain available with `native-processes` alone.
 Running BEAM scopes lend it separately from resident callback wiring. Parked,
 taskless and Rust-host collection borrow it beside their existing exact owner
 or native-absence proof. The cache holds only cleared inert buffers, so it adds
-no resident roots or per-process heap state. Kernel teardown releases its
+no resident roots or per-process heap state. Complete root inventories keep
+small borrowed slot cohorts inline through the original category seal and GC
+Rootset, while wider cohorts retain their admitting allocator. Empty queued
+Fragment cohorts capture no allocator or backing; present cohorts keep their
+original loans, ordering, placements and postcollection refresh. Kernel teardown releases its
 backing before the original term lease. Heap growth retains its process
 allocation origin; reusable staging and copied root words belong to Other.
 
