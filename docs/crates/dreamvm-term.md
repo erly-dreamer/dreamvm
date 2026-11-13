@@ -923,7 +923,10 @@ buffers and next publication metadata, without creating a temporary RegionSet
 core or owner. Growth retains the initialized replacement destination. Both
 forms use the same checked field and private-map rewrite authorities. A worker
 may lend `RegionSetGcScratch` for cleared Young staging, mark and pending-trace
-buffers, direct forwarding plans, promotion images and cold-slot patches. These
+buffers, direct forwarding plans, promotion images and cold-slot patches. The
+trace queue retains public-word and checked private-map work together, with
+both parts empty between uses. Reuse keeps their original workspace allocator;
+a warmed trace need not capture another allocator. These
 buffers share a 256 KiB requested-backing limit between collections, charged as
 workspace in the Other category. Oversized backing drops instead of entering
 the cache; all cached vectors are empty. Deferred collection retains its own

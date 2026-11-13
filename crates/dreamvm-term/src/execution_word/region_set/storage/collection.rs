@@ -167,7 +167,7 @@ pub struct RegionSetGcScratch {
     young: CachedGcBuffer<DirectBuffer>,
     roots_out: CachedGcBuffer<Vec<ExecutionWord>>,
     young_marks: CachedGcBuffer<BuildVec<u8>>,
-    pending: CachedGcBuffer<BuildVec<(ExecutionWord, RelocationWordLocation)>>,
+    pending: CachedGcBuffer<B5TraceQueue>,
     survivors: CachedGcBuffer<DirectPlanBuffers>,
     allocations: CachedGcBuffer<DirectPlanBuffers>,
     promoted_words: CachedGcBuffer<Vec<ObjectStorageWord>>,
@@ -220,6 +220,18 @@ where
         } else {
             0
         }
+    }
+}
+
+impl GcBuffer for B5TraceQueue {
+    fn clear(&mut self) {
+        self.words.clear();
+        self.maps.clear();
+    }
+    fn backing_bytes(&self) -> usize {
+        self.words
+            .backing_bytes()
+            .saturating_add(self.maps.backing_bytes())
     }
 }
 
@@ -339,7 +351,7 @@ impl RegionSetGcScratch {
         let allocations = self.allocations.0.as_ref().unwrap();
         let promoted_words = self.promoted_words.0.as_ref().unwrap();
         let promoted_starts = self.promoted_starts.0.as_ref().unwrap();
-        assert!(marks.is_empty() && pending.is_empty());
+        assert!(marks.is_empty() && pending.is_empty() && pending.maps.is_empty());
         assert!(survivors.destinations.is_empty() && survivors.starts.is_empty());
         assert!(allocations.destinations.is_empty() && allocations.starts.is_empty());
         assert!(promoted_words.is_empty() && promoted_starts.is_empty());
@@ -3462,7 +3474,7 @@ fn extend_retained_fragment_reachability(
         b5_trace_traversal_bound(source, root_bound)?
     };
     let allocator = capture_allocator();
-    let mut pending = BuildVec::new_in(allocator.clone());
+    let mut pending = B5TraceQueue::new_in(allocator.clone());
     pending
         .try_reserve_exact(traversal_bound)
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
@@ -3592,7 +3604,7 @@ fn trace_b5_reachability_inner(
 fn extend_cold_collection_roots(
     source: &LiveB5Source<'_>,
     reachability: &mut B5Reachability,
-    pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
+    pending: &mut B5TraceQueue,
     cursor: &mut usize,
     traversal_bound: usize,
     roots: impl IntoIterator<Item = usize>,
@@ -3630,7 +3642,7 @@ fn new_b5_reachability_trace(
 ) -> Result<PreparedB5ReachabilityTrace, B5RelocationRejection> {
     let traversal_bound = b5_trace_traversal_bound(source, root_bound)?;
     let allocator = capture_allocator();
-    let mut pending = BuildVec::new_in(allocator.clone());
+    let mut pending = B5TraceQueue::new_in(allocator.clone());
     pending
         .try_reserve_exact(traversal_bound)
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
@@ -3691,10 +3703,10 @@ fn new_young_reachability_trace(
     if cold.marks.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
     }
-    let allocator = gc_workspace_allocator();
     let mut pending = scratch.pending.take(&mut scratch.retained_bytes, || {
-        BuildVec::new_in(allocator.clone())
+        B5TraceQueue::new_in(gc_workspace_allocator())
     });
+    let allocator = pending.allocator().clone();
     pending
         .try_reserve_exact(traversal_bound)
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;

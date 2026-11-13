@@ -21753,11 +21753,36 @@ fn map_persistent_binding_copy_rejection(
     }
 }
 
-type PreparedB5ReachabilityTrace = (
-    B5Reachability,
-    BuildVec<(ExecutionWord, RelocationWordLocation)>,
-    usize,
-);
+/// Transient tracing work, shared by public words and checked private map
+/// links. Neither queue contains borrowed storage or a graph owner.
+struct B5TraceQueue {
+    words: BuildVec<(ExecutionWord, RelocationWordLocation)>,
+    maps: BuildVec<(DirectMapAllocationLink, RelocationWordLocation)>,
+}
+
+impl B5TraceQueue {
+    fn new_in(allocator: OriginAllocator) -> Self {
+        Self {
+            words: BuildVec::new_in(allocator.clone()),
+            maps: BuildVec::new_in(allocator),
+        }
+    }
+}
+
+impl core::ops::Deref for B5TraceQueue {
+    type Target = BuildVec<(ExecutionWord, RelocationWordLocation)>;
+    fn deref(&self) -> &Self::Target {
+        &self.words
+    }
+}
+
+impl core::ops::DerefMut for B5TraceQueue {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.words
+    }
+}
+
+type PreparedB5ReachabilityTrace = (B5Reachability, B5TraceQueue, usize);
 
 #[allow(
     clippy::too_many_arguments,
@@ -21766,12 +21791,15 @@ type PreparedB5ReachabilityTrace = (
 fn extend_b5_reachability(
     source: &LiveB5Source<'_>,
     reachability: &mut B5Reachability,
-    pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
+    queue: &mut B5TraceQueue,
     cursor: &mut usize,
     traversal_bound: usize,
     roots: impl IntoIterator<Item = (ExecutionWord, RelocationWordLocation)>,
 ) -> Result<(), B5RelocationRejection> {
-    let mut private_map_work = BuildVec::new_in(pending.allocator().clone());
+    let B5TraceQueue {
+        words: pending,
+        maps: private_map_work,
+    } = queue;
     for (word, location) in roots {
         push_b5_trace_work(pending, traversal_bound, (word, location))?;
     }
@@ -21807,17 +21835,12 @@ fn extend_b5_reachability(
                     if std::mem::replace(&mut visited[coordinate.index], 1) != 0 {
                         continue;
                     }
-                    trace_direct_map_fields(
-                        &view,
-                        pending,
-                        &mut private_map_work,
-                        traversal_bound,
-                    )?;
+                    trace_direct_map_fields(&view, pending, private_map_work, traversal_bound)?;
                     drain_b5_private_map_work(
                         source,
                         reachability,
                         pending,
-                        &mut private_map_work,
+                        private_map_work,
                         traversal_bound,
                     )?;
                     continue;
@@ -22224,12 +22247,15 @@ fn trace_direct_map_fields(
 fn extend_b5_private_map_roots(
     source: &LiveB5Source<'_>,
     reachability: &mut B5Reachability,
-    pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
+    queue: &mut B5TraceQueue,
     cursor: &mut usize,
     traversal_bound: usize,
     roots: impl IntoIterator<Item = (DirectSpace, usize)>,
 ) -> Result<(), B5RelocationRejection> {
-    let mut private_map_work = BuildVec::new_in(pending.allocator().clone());
+    let B5TraceQueue {
+        words: pending,
+        maps: private_map_work,
+    } = queue;
     for (space, start) in roots {
         let view = DirectMapAllocationView::at(source, space, start)?
             .filter(DirectMapAllocationView::is_private)
@@ -22240,7 +22266,7 @@ fn extend_b5_private_map_roots(
                 },
             })?;
         push_b5_map_link_work(
-            &mut private_map_work,
+            private_map_work,
             traversal_bound,
             (
                 DirectMapAllocationLink::Process {
@@ -22259,13 +22285,13 @@ fn extend_b5_private_map_roots(
         source,
         reachability,
         pending,
-        &mut private_map_work,
+        private_map_work,
         traversal_bound,
     )?;
     extend_b5_reachability(
         source,
         reachability,
-        pending,
+        queue,
         cursor,
         traversal_bound,
         core::iter::empty(),
