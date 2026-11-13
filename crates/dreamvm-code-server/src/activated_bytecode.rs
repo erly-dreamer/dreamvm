@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use dreamvm_ir::{DreamModule, Instruction, Operand, Register};
+use dreamvm_ir::{DreamModule, Instruction, ModuleValue, Operand, Register};
 use dreamvm_native_code::NativeExecutionProduct;
 
 use crate::activated_module::ActivatedExecutionModuleBuildRejection;
@@ -27,6 +27,38 @@ pub enum PackedOpcode {
     MoveYX = 5,
     /// Copy between Y registers.
     MoveYY = 6,
+    /// Project a resident cons into head and tail registers.
+    GetList = 7,
+    /// Project a resident cons head.
+    GetHd = 8,
+    /// Project a resident cons tail.
+    GetTl = 9,
+    /// Project one resident tuple child.
+    GetTupleElement = 10,
+    /// Test the qualified integer class.
+    IsInteger = 11,
+    /// Test canonical nil.
+    IsNil = 12,
+    /// Test the qualified atom class.
+    IsAtom = 13,
+    /// Test the qualified tuple class.
+    IsTuple = 14,
+    /// Test the qualified cons class.
+    IsNonemptyList = 15,
+    /// Test nil or a qualified cons.
+    IsList = 16,
+    /// Test the qualified map class.
+    IsMap = 17,
+    /// Test a qualified byte-aligned binary.
+    IsBinary = 18,
+    /// Jump to a pre-resolved canonical coordinate.
+    Jump = 19,
+    /// Retire a frame under precompiled source-atomic provenance.
+    Deallocate = 20,
+    /// A bounded binary scalar candidate for an ordinary BIF opcode.
+    Arithmetic2 = 21,
+    /// A bounded binary scalar candidate with its original live-root hint.
+    GcArithmetic2 = 22,
 }
 
 /// An eight-byte runtime instruction. Construction stays in the compiler.
@@ -37,6 +69,82 @@ pub struct PackedInsn(u64);
 impl PackedInsn {
     fn registers(opcode: PackedOpcode, source: u16, destination: u16) -> Self {
         Self(opcode as u64 | (u64::from(source) << 16) | (u64::from(destination) << 32))
+    }
+
+    fn fields(opcode: PackedOpcode, fields: [u16; 3], flags: u8) -> Self {
+        Self(
+            opcode as u64
+                | (u64::from(flags) << 8)
+                | (u64::from(fields[0]) << 16)
+                | (u64::from(fields[1]) << 32)
+                | (u64::from(fields[2]) << 48),
+        )
+    }
+
+    fn register_fields(opcode: PackedOpcode, registers: [Register; 3]) -> Self {
+        let mut fields = [0; 3];
+        let mut flags = 0;
+        for (index, register) in registers.into_iter().enumerate() {
+            let (value, is_y) = match register {
+                Register::X(value) => (value, false),
+                Register::Y(value) => (value, true),
+            };
+            fields[index] = value;
+            flags |= u8::from(is_y) << index;
+        }
+        Self::fields(opcode, fields, flags)
+    }
+
+    fn branch(opcode: PackedOpcode, source: Register, target: u32) -> Self {
+        let mut instruction =
+            Self::register_fields(opcode, [source, Register::X(0), Register::X(0)]);
+        instruction.0 |= u64::from(target) << 32;
+        instruction
+    }
+
+    fn arithmetic(
+        opcode: PackedOpcode,
+        bif: dreamvm_term::BifRef,
+        operands: [&Operand; 2],
+        destination: Register,
+        live: u32,
+    ) -> Option<Self> {
+        let bif = u16::try_from(bif.index()).ok()?;
+        let live = u8::try_from(live).ok()?;
+        let mut flags = 0_u8;
+        let mut values = [0_u8; 2];
+        for (index, operand) in operands.into_iter().enumerate() {
+            values[index] = match operand {
+                Operand::Register(Register::X(value)) => u8::try_from(*value).ok()?,
+                Operand::Register(Register::Y(value)) => {
+                    flags |= 1 << index;
+                    u8::try_from(*value).ok()?
+                }
+                Operand::Literal(value) => match value.as_ref() {
+                    ModuleValue::Small(value) => {
+                        flags |= 8 << index;
+                        i8::try_from(*value).ok()? as u8
+                    }
+                    _ => return None,
+                },
+            };
+        }
+        let destination = match destination {
+            Register::X(value) => u8::try_from(value).ok()?,
+            Register::Y(value) => {
+                flags |= 4;
+                u8::try_from(value).ok()?
+            }
+        };
+        Some(Self(
+            opcode as u64
+                | (u64::from(flags) << 8)
+                | (u64::from(values[0]) << 16)
+                | (u64::from(values[1]) << 24)
+                | (u64::from(destination) << 32)
+                | (u64::from(bif) << 40)
+                | (u64::from(live) << 56),
+        ))
     }
 
     /// Decode the operation without accessing the portable instruction enum.
@@ -50,6 +158,22 @@ impl PackedInsn {
             4 => PackedOpcode::MoveXY,
             5 => PackedOpcode::MoveYX,
             6 => PackedOpcode::MoveYY,
+            7 => PackedOpcode::GetList,
+            8 => PackedOpcode::GetHd,
+            9 => PackedOpcode::GetTl,
+            10 => PackedOpcode::GetTupleElement,
+            11 => PackedOpcode::IsInteger,
+            12 => PackedOpcode::IsNil,
+            13 => PackedOpcode::IsAtom,
+            14 => PackedOpcode::IsTuple,
+            15 => PackedOpcode::IsNonemptyList,
+            16 => PackedOpcode::IsList,
+            17 => PackedOpcode::IsMap,
+            18 => PackedOpcode::IsBinary,
+            19 => PackedOpcode::Jump,
+            20 => PackedOpcode::Deallocate,
+            21 => PackedOpcode::Arithmetic2,
+            22 => PackedOpcode::GcArithmetic2,
             _ => PackedOpcode::ColdIr,
         }
     }
@@ -66,6 +190,108 @@ impl PackedInsn {
     #[inline]
     pub fn destination(self) -> usize {
         usize::from((self.0 >> 32) as u16)
+    }
+
+    /// Third narrow operand, used for a register or tuple element index.
+    #[must_use]
+    #[inline]
+    pub fn third(self) -> usize {
+        (self.0 >> 48) as usize
+    }
+
+    /// Pre-resolved branch target in canonical coordinates.
+    #[must_use]
+    #[inline]
+    pub fn target(self) -> usize {
+        (self.0 >> 32) as usize
+    }
+
+    /// First register, qualified by its compiled X/Y flag.
+    #[must_use]
+    #[inline]
+    pub fn first_register(self) -> Register {
+        if self.0 & (1 << 8) == 0 {
+            Register::X(self.source() as u16)
+        } else {
+            Register::Y(self.source() as u16)
+        }
+    }
+
+    /// Second register, qualified by its compiled X/Y flag.
+    #[must_use]
+    #[inline]
+    pub fn second_register(self) -> Register {
+        if self.0 & (2 << 8) == 0 {
+            Register::X(self.destination() as u16)
+        } else {
+            Register::Y(self.destination() as u16)
+        }
+    }
+
+    /// Third register, qualified by its compiled X/Y flag.
+    #[must_use]
+    #[inline]
+    pub fn third_register(self) -> Register {
+        if self.0 & (4 << 8) == 0 {
+            Register::X(self.third() as u16)
+        } else {
+            Register::Y(self.third() as u16)
+        }
+    }
+
+    /// Source-atomic provenance compiled for a deallocation.
+    #[must_use]
+    #[inline]
+    pub fn source_atomic(self) -> bool {
+        self.0 & (1 << 8) != 0
+    }
+
+    /// An encoded small scalar literal; otherwise the operand is a register.
+    #[must_use]
+    #[inline]
+    pub fn arithmetic_literal(self, right: bool) -> Option<i64> {
+        let index = u32::from(right);
+        (self.0 & (8_u64 << (8 + index)) != 0)
+            .then_some(((self.0 >> (16 + index * 8)) as u8 as i8) as i64)
+    }
+
+    /// The register source when the scalar operand is not a literal.
+    #[must_use]
+    #[inline]
+    pub fn arithmetic_register(self, right: bool) -> Register {
+        let index = u32::from(right);
+        let value = u16::from((self.0 >> (16 + index * 8)) as u8);
+        if self.0 & (1_u64 << (8 + index)) == 0 {
+            Register::X(value)
+        } else {
+            Register::Y(value)
+        }
+    }
+
+    /// Original immutable provider handle for a scalar candidate.
+    #[must_use]
+    #[inline]
+    pub fn arithmetic_bif(self) -> dreamvm_term::BifRef {
+        dreamvm_term::BifRef::new(u32::from((self.0 >> 40) as u16))
+    }
+
+    /// Original destination for a scalar candidate.
+    #[must_use]
+    #[inline]
+    pub fn arithmetic_destination(self) -> Register {
+        let value = u16::from((self.0 >> 32) as u8);
+        if self.0 & (4 << 8) == 0 {
+            Register::X(value)
+        } else {
+            Register::Y(value)
+        }
+    }
+
+    /// Original live X prefix for a GC-safe scalar candidate.
+    #[must_use]
+    #[inline]
+    pub fn arithmetic_live(self) -> u32 {
+        (self.0 >> 56) as u32
     }
 
     #[inline]
@@ -117,7 +343,13 @@ impl ActivatedBytecode {
         instructions
             .try_reserve_exact(module.instructions.len())
             .map_err(|_| allocation())?;
-        for instruction in &module.instructions {
+        for (ir_ip, instruction) in module.instructions.iter().enumerate() {
+            let target = |label: &dreamvm_ir::Label| {
+                module
+                    .label_offsets
+                    .get(label)
+                    .and_then(|ip| u32::try_from(*ip).ok())
+            };
             let packed = match instruction {
                 Instruction::Label { n } => PackedInsn(
                     PackedOpcode::Label as u64
@@ -148,6 +380,108 @@ impl ActivatedBytecode {
                         }
                     };
                     PackedInsn::registers(opcode, source, destination)
+                }
+                Instruction::GetList {
+                    src: Operand::Register(source),
+                    hd,
+                    tl,
+                } => PackedInsn::register_fields(PackedOpcode::GetList, [*source, *hd, *tl]),
+                Instruction::GetHd {
+                    src: Operand::Register(source),
+                    dst,
+                } => PackedInsn::register_fields(
+                    PackedOpcode::GetHd,
+                    [*source, *dst, Register::X(0)],
+                ),
+                Instruction::GetTl {
+                    src: Operand::Register(source),
+                    dst,
+                } => PackedInsn::register_fields(
+                    PackedOpcode::GetTl,
+                    [*source, *dst, Register::X(0)],
+                ),
+                Instruction::GetTupleElement {
+                    src: Operand::Register(source),
+                    index,
+                    dst,
+                } if u16::try_from(*index).is_ok() => {
+                    let mut packed = PackedInsn::register_fields(
+                        PackedOpcode::GetTupleElement,
+                        [*source, *dst, Register::X(0)],
+                    );
+                    packed.0 |= u64::from(*index) << 48;
+                    packed
+                }
+                Instruction::IsInteger {
+                    src: Operand::Register(source),
+                    fail,
+                }
+                | Instruction::IsNil {
+                    src: Operand::Register(source),
+                    fail,
+                }
+                | Instruction::IsAtom {
+                    src: Operand::Register(source),
+                    fail,
+                }
+                | Instruction::IsTuple {
+                    src: Operand::Register(source),
+                    fail,
+                }
+                | Instruction::IsNonemptyList {
+                    src: Operand::Register(source),
+                    fail,
+                }
+                | Instruction::IsList {
+                    src: Operand::Register(source),
+                    fail,
+                }
+                | Instruction::IsMap {
+                    src: Operand::Register(source),
+                    fail,
+                }
+                | Instruction::IsBinary {
+                    src: Operand::Register(source),
+                    fail,
+                } => {
+                    let opcode = match instruction {
+                        Instruction::IsInteger { .. } => PackedOpcode::IsInteger,
+                        Instruction::IsNil { .. } => PackedOpcode::IsNil,
+                        Instruction::IsAtom { .. } => PackedOpcode::IsAtom,
+                        Instruction::IsTuple { .. } => PackedOpcode::IsTuple,
+                        Instruction::IsNonemptyList { .. } => PackedOpcode::IsNonemptyList,
+                        Instruction::IsList { .. } => PackedOpcode::IsList,
+                        Instruction::IsMap { .. } => PackedOpcode::IsMap,
+                        _ => PackedOpcode::IsBinary,
+                    };
+                    if *fail == dreamvm_ir::Label::NO_FAIL {
+                        PackedInsn(0)
+                    } else {
+                        target(fail).map_or(PackedInsn(0), |target| {
+                            PackedInsn::branch(opcode, *source, target)
+                        })
+                    }
+                }
+                Instruction::Jump { label } => target(label).map_or(PackedInsn(0), |target| {
+                    PackedInsn::branch(PackedOpcode::Jump, Register::X(0), target)
+                }),
+                Instruction::Deallocate { n } => PackedInsn::fields(
+                    PackedOpcode::Deallocate,
+                    [*n, 0, 0],
+                    u8::from(module.is_source_atomic_tail_call_deallocation(ir_ip)),
+                ),
+                Instruction::GcBif2 {
+                    bif,
+                    a,
+                    b,
+                    dst,
+                    live,
+                    ..
+                } => PackedInsn::arithmetic(PackedOpcode::GcArithmetic2, *bif, [a, b], *dst, *live)
+                    .unwrap_or(PackedInsn(0)),
+                Instruction::Bif2 { bif, a, b, dst, .. } => {
+                    PackedInsn::arithmetic(PackedOpcode::Arithmetic2, *bif, [a, b], *dst, 0)
+                        .unwrap_or(PackedInsn(0))
                 }
                 _ => PackedInsn(PackedOpcode::ColdIr as u64),
             };

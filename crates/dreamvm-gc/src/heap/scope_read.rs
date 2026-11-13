@@ -518,9 +518,7 @@ impl ProcessTermScope<'_> {
         source_slot: &mut ExecutionWord,
         head_slot: &mut ExecutionWord,
     ) -> Result<RegionSetResidentListCell, RegionSetTermProjectionRejection> {
-        self.region
-            .owner()
-            .project_owner_list_cell_into(source_slot, head_slot)
+        self.region.project_list_cell_into(source_slot, head_slot)
     }
 
     /// Copy one resident tuple element into a pre-reserved output slot.
@@ -539,8 +537,7 @@ impl ProcessTermScope<'_> {
         output_slot: &mut ExecutionWord,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
         self.region
-            .owner()
-            .project_owner_tuple_element_into(tuple, index, output_slot)
+            .project_tuple_element_into(tuple, index, output_slot)
     }
 
     /// Copy a Flat map's original key tuple into a pre-reserved root slot.

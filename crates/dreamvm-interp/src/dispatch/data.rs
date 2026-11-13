@@ -121,17 +121,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         ip: &mut usize,
     ) -> Result<DispatchStep, InterpError> {
         let source_atomic = module.is_source_atomic_tail_call_deallocation(*ip);
-        let complete_tail = source_atomic && self.process.y_stack.len() == self.process.y_top;
-        if source_atomic {
-            self.process.retire_atomic_tail_y_slots(*n as usize);
-        }
-        self.process.y_top = self.process.y_top.saturating_sub(*n as usize);
-
-        if !complete_tail {
-            self.process.scrub_unrestorable_y_tail();
-        }
-        self.process
-            .shrink_stack_words((*n as usize).saturating_add(1));
+        self.process.deallocate_frame(*n as usize, source_atomic);
         *ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -243,17 +233,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // that provenance-proven range. A standalone Deallocate keeps its
         // latent storage because an outer catch may restore the old watermark.
         let source_atomic = module.is_source_atomic_tail_call_deallocation(self.process.ip);
-        let complete_tail = source_atomic && self.process.y_stack.len() == self.process.y_top;
-        if source_atomic {
-            self.process.retire_atomic_tail_y_slots(*n as usize);
-        }
-        self.process.y_top = self.process.y_top.saturating_sub(*n as usize);
-
-        if !complete_tail {
-            self.process.scrub_unrestorable_y_tail();
-        }
-        self.process
-            .shrink_stack_words((*n as usize).saturating_add(1));
+        self.process.deallocate_frame(*n as usize, source_atomic);
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
@@ -816,5 +796,21 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         self.process.shrink_stack_words(words);
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
+    }
+}
+
+impl ProcessImpl {
+    /// Retire the original frame under its loader-proven source provenance.
+    #[inline]
+    pub(crate) fn deallocate_frame(&mut self, words: usize, source_atomic: bool) {
+        let complete_tail = source_atomic && self.y_stack.len() == self.y_top;
+        if source_atomic {
+            self.retire_atomic_tail_y_slots(words);
+        }
+        self.y_top = self.y_top.saturating_sub(words);
+        if !complete_tail {
+            self.scrub_unrestorable_y_tail();
+        }
+        self.shrink_stack_words(words.saturating_add(1));
     }
 }

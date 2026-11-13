@@ -215,6 +215,35 @@ impl<'o> RegionSetSegment<'o> {
         self.owner.owner_lexical_class_in(self.geometry(), word)
     }
 
+    /// Project a resident cons through the segment's current geometry.
+    ///
+    /// # Errors
+    /// Rejects malformed source or child loci before either output changes.
+    #[doc(hidden)]
+    pub fn project_list_cell_into(
+        &self,
+        source_slot: &mut ExecutionWord,
+        head_slot: &mut ExecutionWord,
+    ) -> Result<RegionSetResidentListCell, RegionSetTermProjectionRejection> {
+        self.owner
+            .project_owner_list_cell_into_in(self.geometry(), source_slot, head_slot)
+    }
+
+    /// Project one tuple child through the segment's current geometry.
+    ///
+    /// # Errors
+    /// Rejects malformed loci or an out-of-bounds ordinal without publication.
+    #[doc(hidden)]
+    pub fn project_tuple_element_into(
+        &self,
+        tuple: ExecutionWord,
+        index: usize,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.owner
+            .project_owner_tuple_element_into_in(self.geometry(), tuple, index, output_slot)
+    }
+
     /// Project the resident Small ordering guard result.
     ///
     /// # Errors

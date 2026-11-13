@@ -70,7 +70,10 @@ view.
 `RegionSetSegment` and callback-scoped read loans may reuse qualified geometry
 and an immutable source within one exclusive scope. Mutation invalidates that
 geometry. Higher-ranked callbacks prevent projected values and readers from
-escaping. The optimization does not create a cached root authority or weaken
+escaping. Purpose-specific list and tuple projections use that same current
+segment geometry, preserving source and selected-child checks before any
+output changes. Direct owner callers retain ordinary reader admission.
+The optimization does not create a cached root authority or weaken
 current-domain and wire-identity checks.
 
 The [term and heap design](../design/term/term-heap-kernel-migration.md) owns

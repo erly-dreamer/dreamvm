@@ -633,11 +633,20 @@ impl RegionSetOwner {
         source_slot: &mut ExecutionWord,
         head_slot: &mut ExecutionWord,
     ) -> Result<RegionSetResidentListCell, RegionSetTermProjectionRejection> {
+        self.project_owner_list_cell_into_in(None, source_slot, head_slot)
+    }
+
+    pub(super) fn project_owner_list_cell_into_in(
+        &self,
+        geometry: Option<&SegmentGeometry>,
+        source_slot: &mut ExecutionWord,
+        head_slot: &mut ExecutionWord,
+    ) -> Result<RegionSetResidentListCell, RegionSetTermProjectionRejection> {
         // This owner is already published. The complete dense directory was
         // checked at publication; list projection needs only the exact source
         // and child loci. Reopening the complete directory for every cons
         // would make a long-lived list walk depend on unrelated cold records.
-        let source = LiveB5Source::open_region_set_detach(self)
+        let source = LiveB5Source::open_detach_in(self, geometry)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let validate = |word: ExecutionWord| match word
             .decode()
@@ -717,6 +726,16 @@ impl RegionSetOwner {
         index: usize,
         output_slot: &mut ExecutionWord,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.project_owner_tuple_element_into_in(None, tuple, index, output_slot)
+    }
+
+    pub(super) fn project_owner_tuple_element_into_in(
+        &self,
+        geometry: Option<&SegmentGeometry>,
+        tuple: ExecutionWord,
+        index: usize,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
         let decoded = tuple
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
@@ -732,7 +751,7 @@ impl RegionSetOwner {
             _ => {}
         }
         // Reuse one immutable published source for the tuple and its child.
-        let source = LiveB5Source::open_region_set_detach(self)
+        let source = LiveB5Source::open_detach_in(self, geometry)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let reference = match decoded {
             DecodedExecutionWord::Direct(reference) => reference,

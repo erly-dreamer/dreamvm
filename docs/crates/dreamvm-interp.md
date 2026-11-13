@@ -40,8 +40,13 @@ turn. Process-owned module and epoch caches retain their existing owners and
 clone only when their pointers change. Code deletion publishes through the
 code service before the caller resumes; it does not rewrite the entry snapshot.
 
-Compact activated register moves and inactive markers execute in a pinned
-interior loop. It retains canonical IR positions and observes the original
+Compact activated register moves, inactive markers, resident projections,
+class guards, resolved branches, frame retirement and fitting scalar arithmetic
+execute in a pinned interior loop. Resident reads use the existing purpose
+helpers and publish only completed successful projections. Failed reads keep
+canonical error distinctions, including empty tuple projection. Scalar
+arithmetic shares the original checked evaluator and exact provider proof.
+The loop retains canonical IR positions and observes the original
 per-instruction resident action, step limit and allocation pressure. Any
 gate, boundary, unsupported instruction or register admission returns before
 that source executes to the canonical loop. No paid-call or yield settlement
