@@ -114,6 +114,63 @@ fn selected_owned_magnitude_normalizes_small_and_rejects_trailing_zero() {
 }
 
 #[test]
+fn lexical_cons_class_keeps_root_and_domain_rejections() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput {
+                words: vec![
+                    ObjectStorageWord::execution(ExecutionWord::small(7).unwrap()),
+                    ObjectStorageWord::execution(nil_word()),
+                ]
+                .into_boxed_slice(),
+                starts: vec![DirectStartShape::Cons, DirectStartShape::Interior].into_boxed_slice(),
+                capacity: 2,
+            },
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let root = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Cons)
+        .unwrap();
+    let interior = owner
+        .direct_address_word_for_test(DirectSpace::Young, 1, DirectKind::Cons)
+        .unwrap();
+    let mut state = RegionSetSegmentState::default();
+    {
+        let segment = owner.open_segment(&mut state);
+        assert_eq!(
+            segment.owner_lexical_class(root),
+            Ok(Ok(LexicalTermClass::ListCell))
+        );
+        for word in [root, interior] {
+            assert_eq!(
+                segment.owner_lexical_class(word),
+                segment
+                    .owner()
+                    .with_owner_term_ref(word, |term| term.class())
+            );
+        }
+    }
+    drop(state);
+    drop(domain);
+    for word in [root, interior] {
+        let expected = owner.with_owner_term_ref(word, |term| term.class());
+        assert!(!matches!(expected, Ok(Ok(_))));
+        assert_eq!(owner.owner_lexical_class(word), expected);
+        let mut state = RegionSetSegmentState::default();
+        assert_eq!(
+            owner.open_segment(&mut state).owner_lexical_class(word),
+            expected
+        );
+    }
+}
+
+#[test]
 fn segment_rejects_geometry_without_a_domain_pin() {
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build(

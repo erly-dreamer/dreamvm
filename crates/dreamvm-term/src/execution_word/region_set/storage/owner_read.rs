@@ -199,6 +199,27 @@ impl RegionSetOwner {
                     },
                 )
             }
+            DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Cons => {
+                let source = LiveB5Source::open_detach_in(self, geometry)
+                    .map_err(map_root_storage_rejection)
+                    .map_err(RegionSetTermRefRejection::Root)?;
+                // Preserve ordinary root admission before the inner class
+                // projection's domain error. A Cons class has no header or
+                // child read, so the generic view's second coordinate check
+                // adds no qualification under this immutable source.
+                source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(map_root_storage_rejection)
+                    .map_err(RegionSetTermRefRejection::Root)?;
+                Ok(source
+                    .ensure_domain_live()
+                    .map(|()| LexicalTermClass::ListCell)
+                    .map_err(|_| {
+                        map_live_semantic_rejection(
+                            PersistentMapRejection::InvalidFragmentProjection,
+                        )
+                    }))
+            }
             DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => {
                 self.with_owner_decoded_term_ref(geometry, word, decoded, |term| term.class())
             }

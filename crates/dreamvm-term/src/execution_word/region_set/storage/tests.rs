@@ -7748,6 +7748,11 @@ proptest! {
                 SegmentStep::Read => {}
             }
             for word in roots.iter().chain(stale.iter()).copied() {
+                prop_assert_eq!(
+                    segment.owner_lexical_class(word),
+                    segment.owner().with_owner_term_ref(word, |term| term.class()),
+                    "class qualification after movement or mutation for {:?}", word
+                );
                 let fresh = describe_with_owner(segment.owner(), word);
                 prop_assert_eq!(
                     describe_with_segment(&segment, word),
