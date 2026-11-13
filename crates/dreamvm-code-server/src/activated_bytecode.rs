@@ -59,6 +59,18 @@ pub enum PackedOpcode {
     Arithmetic2 = 21,
     /// A bounded binary scalar candidate with its original live-root hint.
     GcArithmetic2 = 22,
+    /// Publish a VM-qualified immediate into an X register.
+    MoveImmX = 23,
+    /// Publish a VM-qualified immediate into a Y register.
+    MoveImmY = 24,
+    /// Compare two resident immediate registers exactly.
+    IsEqExact = 25,
+    /// Compare two resident immediate registers for exact inequality.
+    IsNeExact = 26,
+    /// Compare a resident immediate with one qualified module constant.
+    IsEqExactImm = 27,
+    /// Compare a resident immediate with a module constant for inequality.
+    IsNeExactImm = 28,
 }
 
 /// An eight-byte runtime instruction. Construction stays in the compiler.
@@ -174,6 +186,12 @@ impl PackedInsn {
             20 => PackedOpcode::Deallocate,
             21 => PackedOpcode::Arithmetic2,
             22 => PackedOpcode::GcArithmetic2,
+            23 => PackedOpcode::MoveImmX,
+            24 => PackedOpcode::MoveImmY,
+            25 => PackedOpcode::IsEqExact,
+            26 => PackedOpcode::IsNeExact,
+            27 => PackedOpcode::IsEqExactImm,
+            28 => PackedOpcode::IsNeExactImm,
             _ => PackedOpcode::ColdIr,
         }
     }
@@ -311,6 +329,7 @@ impl PackedInsn {
 pub struct ActivatedBytecode {
     instructions: Box<[PackedInsn]>,
     nomination_refusals: Box<[AtomicU8]>,
+    immediates: Box<[dreamvm_term::ExecutionWord]>,
 }
 
 #[inline]
@@ -326,6 +345,8 @@ fn product_bit(product: NativeExecutionProduct) -> u8 {
 impl ActivatedBytecode {
     pub(super) fn compile(
         module: &DreamModule,
+        atoms: &[dreamvm_term::AtomIndex],
+        literals: &dreamvm_term::ActivatedModuleLiteralCohort,
     ) -> Result<Self, ActivatedExecutionModuleBuildRejection> {
         let allocation = || ActivatedExecutionModuleBuildRejection::Allocation;
         let mut heads = HashMap::new();
@@ -339,6 +360,8 @@ impl ActivatedBytecode {
                 heads.insert(function.entry, index);
             }
         }
+        let mut immediates = Vec::new();
+        let mut immediate_indices = HashMap::new();
         let mut instructions = Vec::new();
         instructions
             .try_reserve_exact(module.instructions.len())
@@ -351,15 +374,14 @@ impl ActivatedBytecode {
                     .and_then(|ip| u32::try_from(*ip).ok())
             };
             let packed = match instruction {
-                Instruction::Label { n } => PackedInsn(
-                    PackedOpcode::Label as u64
-                        | (u64::from(
-                            heads
-                                .get(&dreamvm_ir::Label(*n))
-                                .copied()
-                                .unwrap_or(u32::MAX),
-                        ) << 16),
-                ),
+                Instruction::Label { n } => {
+                    let label = dreamvm_ir::Label(*n);
+                    let index = (module.label_offsets.get(&label) == Some(&ir_ip))
+                        .then(|| heads.get(&label).copied())
+                        .flatten()
+                        .unwrap_or(u32::MAX);
+                    PackedInsn(PackedOpcode::Label as u64 | (u64::from(index) << 16))
+                }
                 Instruction::Line { .. } => PackedInsn(PackedOpcode::Line as u64),
                 Instruction::Move {
                     src: Operand::Register(source),
@@ -380,6 +402,74 @@ impl ActivatedBytecode {
                         }
                     };
                     PackedInsn::registers(opcode, source, destination)
+                }
+                Instruction::Move {
+                    src: Operand::Literal(value),
+                    dst,
+                } => match immediate_value(module, atoms, literals, value.as_ref()) {
+                    Some(word) => {
+                        match intern_immediate(&mut immediates, &mut immediate_indices, word)? {
+                            Some(index) => {
+                                let (opcode, destination) = match *dst {
+                                    Register::X(destination) => {
+                                        (PackedOpcode::MoveImmX, destination)
+                                    }
+                                    Register::Y(destination) => {
+                                        (PackedOpcode::MoveImmY, destination)
+                                    }
+                                };
+                                PackedInsn::registers(opcode, index, destination)
+                            }
+                            None => PackedInsn(0),
+                        }
+                    }
+                    None => PackedInsn(0),
+                },
+                Instruction::IsEqExact { fail, a, b } | Instruction::IsNeExact { fail, a, b } => {
+                    let target = (*fail != dreamvm_ir::Label::NO_FAIL)
+                        .then(|| target(fail))
+                        .flatten()
+                        .and_then(|target| u16::try_from(target).ok());
+                    match target {
+                        None => PackedInsn(0),
+                        Some(target) => {
+                            let equal = matches!(instruction, Instruction::IsEqExact { .. });
+                            match (a, b) {
+                                (Operand::Register(left), Operand::Register(right)) => {
+                                    PackedInsn::register_fields(
+                                        if equal {
+                                            PackedOpcode::IsEqExact
+                                        } else {
+                                            PackedOpcode::IsNeExact
+                                        },
+                                        [*left, *right, Register::X(target)],
+                                    )
+                                }
+                                (Operand::Register(source), Operand::Literal(value))
+                                | (Operand::Literal(value), Operand::Register(source)) => {
+                                    match immediate_value(module, atoms, literals, value.as_ref()) {
+                                        Some(word) => match intern_immediate(
+                                            &mut immediates,
+                                            &mut immediate_indices,
+                                            word,
+                                        )? {
+                                            Some(index) => PackedInsn::register_fields(
+                                                if equal {
+                                                    PackedOpcode::IsEqExactImm
+                                                } else {
+                                                    PackedOpcode::IsNeExactImm
+                                                },
+                                                [*source, Register::X(index), Register::X(target)],
+                                            ),
+                                            None => PackedInsn(0),
+                                        },
+                                        None => PackedInsn(0),
+                                    }
+                                }
+                                _ => PackedInsn(0),
+                            }
+                        }
+                    }
                 }
                 Instruction::GetList {
                     src: Operand::Register(source),
@@ -495,6 +585,7 @@ impl ActivatedBytecode {
         Ok(Self {
             instructions: instructions.into_boxed_slice(),
             nomination_refusals: nomination_refusals.into_boxed_slice(),
+            immediates: immediates.into_boxed_slice(),
         })
     }
 
@@ -503,6 +594,14 @@ impl ActivatedBytecode {
     #[inline]
     pub fn instruction(&self, ir_ip: usize) -> Option<PackedInsn> {
         self.instructions.get(ir_ip).copied()
+    }
+
+    /// Borrow a process-independent value qualified at this VM's activation.
+    /// Compound literal coordinates never enter this pool.
+    #[must_use]
+    #[inline]
+    pub fn immediate(&self, index: usize) -> Option<dreamvm_term::ExecutionWord> {
+        self.immediates.get(index).copied()
     }
 
     #[inline]
@@ -533,9 +632,60 @@ impl ActivatedBytecode {
     fn refusal_slot(&self, module: &DreamModule, entry_ip: usize, arity: u32) -> Option<&AtomicU8> {
         let index = self.instructions.get(entry_ip)?.function_index()?;
         let function = module.functions.get(index)?;
-        if function.arity != arity || module.label_offsets.get(&function.entry) != Some(&entry_ip) {
+        if function.arity != arity {
             return None;
         }
         self.nomination_refusals.get(index)
     }
+}
+
+fn immediate_value(
+    module: &DreamModule,
+    atoms: &[dreamvm_term::AtomIndex],
+    literals: &dreamvm_term::ActivatedModuleLiteralCohort,
+    value: &ModuleValue,
+) -> Option<dreamvm_term::ExecutionWord> {
+    let proof = dreamvm_term::execution_word_proof();
+    match value {
+        ModuleValue::Small(value) => proof.small(*value).ok(),
+        ModuleValue::Nil => Some(proof.nil()),
+        ModuleValue::Atom(locus) => {
+            let atom = module.atom_image.project_dense(*locus, atoms)?;
+            proof.atom(atom.index()).ok()
+        }
+        ModuleValue::Image(index) => {
+            let role = module
+                .literal_image
+                .project_dense(*index, literals.roles())?;
+            let selected = literals.select_role(role)?;
+            matches!(
+                selected.with_term_ref(|term| term.tuple_arity()),
+                Ok(Ok(Some(0)))
+            )
+            .then_some(proof.empty_tuple())
+        }
+    }
+}
+
+fn intern_immediate(
+    values: &mut Vec<dreamvm_term::ExecutionWord>,
+    indices: &mut HashMap<u64, u16>,
+    value: dreamvm_term::ExecutionWord,
+) -> Result<Option<u16>, ActivatedExecutionModuleBuildRejection> {
+    let key = dreamvm_term::execution_word_proof().execution_bits(value);
+    if let Some(index) = indices.get(&key) {
+        return Ok(Some(*index));
+    }
+    let Ok(index) = u16::try_from(values.len()) else {
+        return Ok(None);
+    };
+    values
+        .try_reserve(1)
+        .map_err(|_| ActivatedExecutionModuleBuildRejection::Allocation)?;
+    indices
+        .try_reserve(1)
+        .map_err(|_| ActivatedExecutionModuleBuildRejection::Allocation)?;
+    values.push(value);
+    indices.insert(key, index);
+    Ok(Some(index))
 }

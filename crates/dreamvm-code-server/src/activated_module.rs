@@ -399,7 +399,7 @@ impl ActivatedExecutionModule {
                 .ok_or(ActivatedExecutionModuleBuildRejection::AtomIdentity)?;
             links.intern_export(module_name, function, *arity);
         }
-        let bytecode = crate::ActivatedBytecode::compile(&module)?;
+        let bytecode = crate::ActivatedBytecode::compile(&module, &activated_atoms, &cohort)?;
         let module_link = links.intern_module(module.module_name());
         Ok(Arc::new(Self {
             module,

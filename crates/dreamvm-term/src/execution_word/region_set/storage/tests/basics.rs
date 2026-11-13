@@ -114,6 +114,42 @@ fn selected_owned_magnitude_normalizes_small_and_rejects_trailing_zero() {
 }
 
 #[test]
+fn segment_rejects_geometry_without_a_domain_pin() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput {
+                words: vec![
+                    ObjectStorageWord::header(ObjectKind::Tuple, 1).unwrap(),
+                    ObjectStorageWord::execution(nil_word()),
+                ]
+                .into_boxed_slice(),
+                starts: vec![DirectStartShape::Boxed, DirectStartShape::Interior]
+                    .into_boxed_slice(),
+                capacity: 2,
+            },
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let atom = crate::atom_registry::intern("segment_dead_domain_atom");
+    let word = ExecutionWord::atom(atom.index()).unwrap();
+    drop(domain);
+    let expected = owner.owner_lexical_class(word);
+    assert!(!matches!(expected, Ok(Ok(_))));
+    let mut state = RegionSetSegmentState::default();
+    let segment = owner.open_segment(&mut state);
+    assert!(
+        segment.geometry().is_none(),
+        "geometry requires its actual domain pin"
+    );
+    assert_eq!(segment.owner_lexical_class(word), expected);
+}
+
+#[test]
 fn lexical_class_preserves_tuple_validation_and_expired_domain_refusal() {
     fn old_exact_probe(
         term: RegionSetTermRef<'_>,

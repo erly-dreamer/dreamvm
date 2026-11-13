@@ -74,7 +74,9 @@ escaping. Purpose-specific list and tuple projections use that same current
 segment geometry, preserving source and selected-child checks before any
 output changes. Direct owner callers retain ordinary reader admission.
 The optimization does not create a cached root authority or weaken
-current-domain and wire-identity checks.
+current-domain and wire-identity checks. Geometry is reusable only while the
+segment retains its actual term-domain pin; structural validity alone cannot
+stand in for domain liveness.
 
 The [term and heap design](../design/term/term-heap-kernel-migration.md) owns
 the cross-crate storage contract. The

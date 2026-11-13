@@ -46,8 +46,12 @@ execute in a pinned interior loop. Resident reads use the existing purpose
 helpers and publish only completed successful projections. Failed reads keep
 canonical error distinctions, including empty tuple projection. Scalar
 arithmetic shares the original checked evaluator and exact provider proof.
-The loop retains canonical IR positions and observes the original
-per-instruction resident action, step limit and allocation pressure. Any
+The loop retains canonical IR positions, exact immediate equality and the
+original step limit. Nonallocating bursts check pressure on entry and settle
+resident requests after their first operation; their admitted operations
+cannot arm later requests. Coverage remains a live check at every marker.
+Immediate class reuse follows an actual domain-qualified class read and
+never a context constructor or storage projection alone. Any
 gate, boundary, unsupported instruction or register admission returns before
 that source executes to the canonical loop. No paid-call or yield settlement
 state machine is duplicated. Forced full dispatch bypasses compact execution

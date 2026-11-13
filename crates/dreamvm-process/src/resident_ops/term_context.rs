@@ -295,11 +295,13 @@ impl<'scope> ProcessTermContext<'scope> {
     ///
     /// Rejects a value outside the signed i60 immediate range.
     #[doc(hidden)]
+    #[inline]
     pub fn small_word(
         &self,
         value: i64,
     ) -> Result<ExecutionWord, dreamvm_term::ExecutionWordError> {
-        self.borrow().small(value)
+        let _ = self;
+        dreamvm_term::execution_word_proof().small(value)
     }
 
     /// Encode a borrowed Internal PID under the current owner's VM proof.
@@ -320,11 +322,13 @@ impl<'scope> ProcessTermContext<'scope> {
     ///
     /// Rejects an atom registry index that cannot fit the selected word.
     #[doc(hidden)]
+    #[inline]
     pub fn atom_word(
         &self,
         atom: &AtomIndex,
     ) -> Result<ExecutionWord, dreamvm_term::ExecutionWordError> {
-        self.borrow().atom(atom)
+        let _ = self;
+        dreamvm_term::execution_word_proof().atom(atom.index())
     }
 
     /// Project one resident cons into caller-owned unpublished slots.

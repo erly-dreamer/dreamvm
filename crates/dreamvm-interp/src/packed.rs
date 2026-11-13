@@ -19,14 +19,27 @@ impl Dispatcher<'_, '_, '_> {
         if self.transaction_entry_hint.is_some() {
             return Ok(false);
         }
+        // The supported burst performs no heap mutation, reservation or user
+        // callback. Such operations must restore pressure/action checks when
+        // admitted here. Coverage remains live atomic state at every marker.
+        if self.process.gates.bits() != 0 || dreamvm_gc::young_alloc_pressure() {
+            return Ok(false);
+        }
+        let terms = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context);
+        let small_arithmetic_ready = self.selected_small_arithmetic_ready();
+        let debugger_entry_pending = self.process.debugger_entry_pending();
+        let literal_vm_matches = self.proc_ctx.as_ref().is_some_and(|ctx| {
+            module
+                .activated_module()
+                .belongs_to_vm(ctx.services.identity_domain())
+        });
         let mut executed = false;
+        // Unlike context construction, a successful non-scalar owner read
+        // establishes this burst's actual domain/geometry admission.
+        let mut immediate_domain_qualified = false;
         let bytecode = module.activated_module().bytecode();
         loop {
-            if *fcalls <= 1
-                || *steps >= SLOT_STEP_CAP - 1
-                || self.process.gates.bits() != 0
-                || dreamvm_gc::young_alloc_pressure()
-            {
+            if *fcalls <= 1 || *steps >= SLOT_STEP_CAP - 1 {
                 return Ok(executed);
             }
             let Some(instruction) = bytecode.instruction(*ip) else {
@@ -37,7 +50,7 @@ impl Dispatcher<'_, '_, '_> {
             match opcode {
                 PackedOpcode::Label | PackedOpcode::Line => {
                     if module.activated_module().is_coverage_instrumented()
-                        || self.process.debugger_entry_pending()
+                        || debugger_entry_pending
                     {
                         return Ok(executed);
                     }
@@ -74,6 +87,26 @@ impl Dispatcher<'_, '_, '_> {
                         *slot = word;
                     }
                 }
+                PackedOpcode::MoveImmX | PackedOpcode::MoveImmY => {
+                    if !literal_vm_matches
+                        || terms.is_none()
+                        || self.process.resident_operand.is_some()
+                    {
+                        return Ok(executed);
+                    }
+                    let destination = if opcode == PackedOpcode::MoveImmX {
+                        Register::X(instruction.destination() as u16)
+                    } else {
+                        Register::Y(instruction.destination() as u16)
+                    };
+                    if !self.packed_destination_exists(destination) {
+                        return Ok(executed);
+                    }
+                    let Some(word) = bytecode.immediate(instruction.source()) else {
+                        return Ok(executed);
+                    };
+                    self.publish_packed_register(destination, word);
+                }
                 PackedOpcode::GetList | PackedOpcode::GetHd | PackedOpcode::GetTl => {
                     let first = instruction.second_register();
                     let second = instruction.third_register();
@@ -87,8 +120,7 @@ impl Dispatcher<'_, '_, '_> {
                     else {
                         return Ok(executed);
                     };
-                    let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context)
-                    else {
+                    let Some(terms) = terms else {
                         return Ok(executed);
                     };
                     let mut head = self.process.nil_word;
@@ -116,8 +148,7 @@ impl Dispatcher<'_, '_, '_> {
                     else {
                         return Ok(executed);
                     };
-                    let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context)
-                    else {
+                    let Some(terms) = terms else {
                         return Ok(executed);
                     };
                     let mut output = self.process.nil_word;
@@ -141,11 +172,12 @@ impl Dispatcher<'_, '_, '_> {
                     let Some(word) = self.packed_register_word(instruction.first_register()) else {
                         return Ok(executed);
                     };
-                    let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context)
-                    else {
+                    let Some(terms) = terms else {
                         return Ok(executed);
                     };
-                    let Ok(Ok(class)) = terms.owner_lexical_class(word) else {
+                    let Some(class) =
+                        Self::packed_class(word, terms, &mut immediate_domain_qualified)
+                    else {
                         return Ok(executed);
                     };
                     let passed = match opcode {
@@ -166,6 +198,54 @@ impl Dispatcher<'_, '_, '_> {
                         next_ip = instruction.target();
                     }
                 }
+                PackedOpcode::IsEqExact
+                | PackedOpcode::IsNeExact
+                | PackedOpcode::IsEqExactImm
+                | PackedOpcode::IsNeExactImm => {
+                    let Some(terms) = terms else {
+                        return Ok(executed);
+                    };
+                    let Some(left) = self.packed_register_word(instruction.first_register()) else {
+                        return Ok(executed);
+                    };
+                    let constant = matches!(
+                        opcode,
+                        PackedOpcode::IsEqExactImm | PackedOpcode::IsNeExactImm
+                    );
+                    let right = if constant {
+                        if !literal_vm_matches {
+                            return Ok(executed);
+                        }
+                        bytecode.immediate(instruction.destination())
+                    } else {
+                        self.packed_register_word(instruction.second_register())
+                    };
+                    let Some(right) = right else {
+                        return Ok(executed);
+                    };
+                    if !Self::packed_exact_immediate(
+                        left,
+                        constant && left == right,
+                        terms,
+                        &mut immediate_domain_qualified,
+                    ) || (!constant
+                        && !Self::packed_exact_immediate(
+                            right,
+                            false,
+                            terms,
+                            &mut immediate_domain_qualified,
+                        ))
+                    {
+                        // Compound and malformed operands retain the original
+                        // root qualification and exact-equality continuation.
+                        return Ok(executed);
+                    }
+                    let equal =
+                        matches!(opcode, PackedOpcode::IsEqExact | PackedOpcode::IsEqExactImm);
+                    if (left == right) != equal {
+                        next_ip = instruction.third();
+                    }
+                }
                 PackedOpcode::Jump => next_ip = instruction.target(),
                 PackedOpcode::Deallocate => {
                     self.process
@@ -173,9 +253,7 @@ impl Dispatcher<'_, '_, '_> {
                 }
                 PackedOpcode::Arithmetic2 | PackedOpcode::GcArithmetic2 => {
                     let destination = instruction.arithmetic_destination();
-                    if !self.packed_destination_exists(destination)
-                        || !self.selected_small_arithmetic_ready()
-                    {
+                    if !self.packed_destination_exists(destination) || !small_arithmetic_ready {
                         return Ok(executed);
                     }
                     let Some(operator) = self
@@ -205,8 +283,7 @@ impl Dispatcher<'_, '_, '_> {
                     else {
                         return Ok(executed);
                     };
-                    let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context)
-                    else {
+                    let Some(terms) = terms else {
                         return Ok(executed);
                     };
                     let Ok(word) = terms.small_word(value) else {
@@ -219,7 +296,6 @@ impl Dispatcher<'_, '_, '_> {
                 }
                 PackedOpcode::ColdIr => return Ok(executed),
             }
-            self.process.gates.expire_debugger_x_context();
             *ip = next_ip;
             *steps += 1;
             #[cfg(feature = "test-observability")]
@@ -227,13 +303,73 @@ impl Dispatcher<'_, '_, '_> {
                 dispatch_observation::note_instruction();
                 dispatch_observation::note_packed_instruction();
             }
-            executed = true;
-            self.finish_successful_instruction_postlude_fast(ip, fcalls)?;
+            if !executed {
+                // Slot-entry requests settle after the first actual operation.
+                // The remaining nonallocating operations cannot arm new ones.
+                executed = true;
+                self.finish_successful_instruction_postlude_fast(ip, fcalls)?;
+            }
         }
     }
 }
 
 impl Dispatcher<'_, '_, '_> {
+    #[inline]
+    fn packed_class(
+        word: ProcessWord,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        domain_qualified: &mut bool,
+    ) -> Option<LexicalTermClass> {
+        use dreamvm_term::DecodedExecutionWord as Word;
+        let decoded = dreamvm_term::execution_word_proof()
+            .classify_public(word)
+            .ok()?;
+        match decoded {
+            Word::Small(_) => return Some(LexicalTermClass::Integer),
+            Word::Nil => return Some(LexicalTermClass::Nil),
+            Word::Atom(index) if *domain_qualified => {
+                debug_assert!(dreamvm_term::atom_registry::resolve(index).is_some());
+                return Some(LexicalTermClass::Atom);
+            }
+            Word::EmptyTuple if *domain_qualified => {
+                return Some(LexicalTermClass::Tuple { arity: 0 });
+            }
+            Word::LocalPid { .. } if *domain_qualified => return Some(LexicalTermClass::Pid),
+            _ => {}
+        }
+        let class = terms.owner_lexical_class(word).ok()?.ok()?;
+        if matches!(
+            decoded,
+            Word::Atom(_) | Word::EmptyTuple | Word::LocalPid { .. }
+        ) {
+            *domain_qualified = true;
+        }
+        Some(class)
+    }
+
+    #[inline]
+    fn packed_exact_immediate(
+        word: ProcessWord,
+        known_atom: bool,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        domain_qualified: &mut bool,
+    ) -> bool {
+        use dreamvm_term::DecodedExecutionWord as Word;
+        match dreamvm_term::execution_word_proof().classify_public(word) {
+            Ok(Word::Small(_) | Word::Nil) => true,
+            Ok(Word::Atom(index)) => {
+                // Exact probes reject unknown atom indices even in release.
+                // Resolving the immortal entry does not clone the Atom.
+                (known_atom || dreamvm_term::atom_registry::resolve(index).is_some())
+                    && Self::packed_class(word, terms, domain_qualified).is_some()
+            }
+            Ok(Word::EmptyTuple | Word::LocalPid { .. }) => {
+                Self::packed_class(word, terms, domain_qualified).is_some()
+            }
+            _ => false,
+        }
+    }
+
     #[inline]
     fn packed_register_word(&self, register: Register) -> Option<ProcessWord> {
         match register {

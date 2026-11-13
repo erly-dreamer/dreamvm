@@ -145,12 +145,15 @@ impl<'o> RegionSetSegment<'o> {
     /// The geometry for source construction, qualified at first use after
     /// opening or after a mutation. `None` when the owner did not open.
     pub(super) fn geometry(&self) -> Option<&SegmentGeometry> {
-        self.state.domain.get_or_init(|| {
-            self.owner
-                .publication_marker()
-                .ok()
-                .and_then(|marker| marker.pin_domain().ok())
-        });
+        self.state
+            .domain
+            .get_or_init(|| {
+                self.owner
+                    .publication_marker()
+                    .ok()
+                    .and_then(|marker| marker.pin_domain().ok())
+            })
+            .as_ref()?;
         self.state
             .geometry
             .get_or_init(|| qualify(self.owner))

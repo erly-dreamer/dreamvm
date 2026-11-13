@@ -198,6 +198,9 @@ Activation compiles a compact runtime fetch stream without changing portable
 IR, source coordinates or compiler input. Each supported interior operation
 has an eight-byte word. Explicit labels and lines keep exact resume and
 coverage positions; unsupported operations retain canonical IR dispatch.
+Small integers, activated atoms, nil and the empty tuple share a deduplicated
+VM-bound immediate pool. Compound literals retain their original process
+admission and never enter that pool.
 The same generation owns per-function, per-product negative nomination facts.
 Only an exact-head settled source rejection can publish one. Successful native
 ownership, pending builds, missing text and transient errors cannot. These
