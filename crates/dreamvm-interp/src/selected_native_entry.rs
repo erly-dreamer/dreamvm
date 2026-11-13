@@ -100,6 +100,20 @@ pub trait NativeLocalCallEntryProbe: Send + Sync {
         needs_word_transport: bool,
     ) -> bool;
 
+    /// Prove that ordinary nomination cannot enter this callee for this
+    /// selected consumer. Ready-only entry keeps its independent policy.
+    /// This must be a side-effect-free observation: it cannot change running
+    /// process controls, invoke user code or grant entry. Custom probes retain
+    /// ordinary qualification unless they opt in.
+    fn nomination_is_terminal(
+        &self,
+        _callable: &CallableGenerationLease,
+        _entry_ip: usize,
+        _arity: u32,
+    ) -> bool {
+        false
+    }
+
     /// Inspect an already ready integer entry without cold nomination.
     /// Higher priority products must have an existing final refusal.
     fn ready_integer_entry(
@@ -2415,6 +2429,11 @@ impl Dispatcher<'_, '_, '_> {
         }
         let ctx = self.proc_ctx.as_deref()?;
         let probe = ctx.native_local_entry_probe?;
+        if selection == NativeEntrySelection::Nominate
+            && probe.nomination_is_terminal(callable, target_ip, arity)
+        {
+            return None;
+        }
         #[cfg(feature = "scoped-term-control-jit")]
         let term_ready = {
             let function = owner.function_at_ip(target_ip)?;

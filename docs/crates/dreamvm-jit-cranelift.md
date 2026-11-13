@@ -37,7 +37,10 @@ observation policy. InterpreterOnly also records successful ownership and
 does not suffice. Missing/pending text and transient failures remain retryable.
 Integer short-leaf refusal is nomination policy only; ready-entry and
 machine-child eligibility remain independent. Custom entry probes retain their
-own policy and do not consume built-in refusal facts.
+own policy and do not consume built-in refusal facts. The built-in consumer
+combines exact product source refusals with its generation-local integer
+nomination skip bit before argument or callable searches. This proof applies
+only to nomination; ready-only integer and machine-child entry stay separate.
 
 Machine-child admission requires one qualified external source, a closed
 integer child, current policy/epoch, an already-loaded target and both bank

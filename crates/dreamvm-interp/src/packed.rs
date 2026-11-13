@@ -4,7 +4,7 @@ use crate::*;
 use dreamvm_code_server::PackedOpcode;
 
 impl Dispatcher<'_, '_, '_> {
-    /// Run compact, zero-debit instructions while all original boundaries are
+    /// Run compact interior instructions while all original boundaries are
     /// inactive. Every marker keeps its own canonical IP and step observation.
     /// A miss leaves its instruction untouched for the original loop.
     #[inline(never)]
@@ -19,9 +19,9 @@ impl Dispatcher<'_, '_, '_> {
         if self.transaction_entry_hint.is_some() {
             return Ok(false);
         }
-        // The supported burst performs no heap mutation, reservation or user
-        // callback. Such operations must restore pressure/action checks when
-        // admitted here. Coverage remains live atomic state at every marker.
+        // Only successful, nonmoving local work enters this burst. Heap
+        // checks peek at the shared capacity predicate before any request can
+        // arm pressure. Coverage and call observers remain live checks.
         if self.process.gates.bits() != 0 || dreamvm_gc::young_alloc_pressure() {
             return Ok(false);
         }
@@ -33,6 +33,11 @@ impl Dispatcher<'_, '_, '_> {
                 .activated_module()
                 .belongs_to_vm(ctx.services.identity_domain())
         });
+        let plain_local_entries = !Self::module_may_intercept(module.module_name().as_str())
+            && !matches!(module.module_name().as_str(), "code" | "erts_internal")
+            && !self
+                .bif_table
+                .has_local_native_module(module.module_name().as_str());
         let mut executed = false;
         // Unlike context construction, a successful non-scalar owner read
         // establishes this burst's actual domain/geometry admission.
@@ -47,6 +52,7 @@ impl Dispatcher<'_, '_, '_> {
             };
             let opcode = instruction.opcode();
             let mut next_ip = *ip + 1;
+            let mut check_pressure = false;
             match opcode {
                 PackedOpcode::Label | PackedOpcode::Line => {
                     if module.activated_module().is_coverage_instrumented()
@@ -246,6 +252,98 @@ impl Dispatcher<'_, '_, '_> {
                         next_ip = instruction.third();
                     }
                 }
+                PackedOpcode::Call | PackedOpcode::CallOnly => {
+                    let arity = instruction.source() as u32;
+                    let target = instruction.target();
+                    if !plain_local_entries
+                        || !self.packed_local_call_is_plain(module, target, arity)
+                    {
+                        return Ok(executed);
+                    }
+                    if opcode == PackedOpcode::Call {
+                        self.process.push_return_frame(ReturnFrame {
+                            return_ip: next_ip,
+                            return_module: None,
+                            caller_y_top: self.process.y_top,
+                            caller_stack_words: self.process.stack_words,
+                            retained_y_ceiling: 0,
+                            return_attachment: None,
+                            native_caller: None,
+                            #[cfg(feature = "scoped-transaction-jit")]
+                            transaction_caller: false,
+                        });
+                    } else {
+                        for word in self.process.x_regs.iter_mut().skip(arity as usize) {
+                            *word = self.process.nil_word;
+                        }
+                    }
+                    self.process
+                        .record_saved_otp_argument_register_count(arity as usize);
+                    *fcalls -= 1;
+                    next_ip = target;
+                }
+                PackedOpcode::Return => {
+                    let Some(frame) = self.process.call_stack.last() else {
+                        return Ok(executed);
+                    };
+                    if frame.return_module.is_some()
+                        || frame.return_attachment.is_some()
+                        || frame.native_caller.is_some()
+                        || matches!(
+                            frame.return_ip,
+                            APPLY_FUN_RETURN_SENTINEL | TAIL_TRACE_RETURN_SENTINEL
+                        )
+                        || self.process.native_local_call.pending_external.is_some()
+                        || self.process.native_local_call.active.is_some()
+                        || tracing::enabled!(target: "dreamvm_interp::return", tracing::Level::TRACE)
+                    {
+                        return Ok(executed);
+                    }
+                    #[cfg(feature = "scoped-transaction-jit")]
+                    if frame.transaction_caller {
+                        return Ok(executed);
+                    }
+                    let frame = self
+                        .process
+                        .pop_return_frame()
+                        .expect("qualified ordinary return");
+                    next_ip = frame.return_ip;
+                    self.process.y_top = frame.caller_y_top;
+                    self.process.restore_stack_words(frame.caller_stack_words);
+                    self.process.scrub_unrestorable_y_tail();
+                    *fcalls -= 1;
+                    check_pressure = true;
+                }
+                PackedOpcode::Allocate | PackedOpcode::AllocateHeap | PackedOpcode::TestHeap => {
+                    let (stack, heap, live) = match opcode {
+                        PackedOpcode::Allocate => {
+                            (instruction.source(), 0, instruction.destination())
+                        }
+                        PackedOpcode::AllocateHeap => (
+                            instruction.source(),
+                            instruction.destination(),
+                            instruction.third(),
+                        ),
+                        _ => (0, instruction.source(), instruction.destination()),
+                    };
+                    let need = if opcode == PackedOpcode::TestHeap {
+                        heap
+                    } else {
+                        stack.saturating_add(heap).saturating_add(1)
+                    };
+                    if !dreamvm_gc::snapshot_young_capacity(0)
+                        .is_some_and(|capacity| capacity.request_fits(need))
+                    {
+                        return Ok(executed);
+                    }
+                    // The original request would succeed without changing state.
+                    // A miss above leaves live-root capture and GC service to IR.
+                    self.process.record_gc_live(live as u32);
+                    if opcode != PackedOpcode::TestHeap {
+                        self.process.open_y_frame(stack);
+                    }
+                    check_pressure = true;
+                }
                 PackedOpcode::Jump => next_ip = instruction.target(),
                 PackedOpcode::Deallocate => {
                     self.process
@@ -305,15 +403,54 @@ impl Dispatcher<'_, '_, '_> {
             }
             if !executed {
                 // Slot-entry requests settle after the first actual operation.
-                // The remaining nonallocating operations cannot arm new ones.
+                // Admitted handlers invoke no resident request setter or user
+                // callback; heap/stack pressure is checked separately below.
                 executed = true;
                 self.finish_successful_instruction_postlude_fast(ip, fcalls)?;
+            }
+            if check_pressure && dreamvm_gc::young_alloc_pressure() {
+                return Ok(true);
             }
         }
     }
 }
 
 impl Dispatcher<'_, '_, '_> {
+    #[inline]
+    fn packed_local_call_is_plain(
+        &self,
+        module: &ExecutionModuleDispatchBorrow,
+        target: usize,
+        arity: u32,
+    ) -> bool {
+        #[cfg(feature = "scoped-transaction-jit")]
+        {
+            let _ = (module, target, arity);
+            return false;
+        }
+        #[cfg(not(feature = "scoped-transaction-jit"))]
+        {
+            if self.process.save_calls_depth.is_some()
+                || self.process.gates.saved_call_refresh_pending()
+                || self.process.native_local_call.pending_external.is_some()
+                || self.process.native_local_call.active.is_some()
+                || self.process.has_retained_native_callers()
+                || dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
+                || dreamvm_bif_erlang::debugger::attached()
+                || !self.selected_call_trace_is_idle()
+            {
+                return false;
+            }
+            let ExecutionModuleOwnerKind::Callable(callable) = module.0.kind() else {
+                return true;
+            };
+            self.proc_ctx
+                .as_ref()
+                .and_then(|ctx| ctx.native_local_entry_probe)
+                .is_none_or(|probe| probe.nomination_is_terminal(callable, target, arity))
+        }
+    }
+
     #[inline]
     fn packed_class(
         word: ProcessWord,

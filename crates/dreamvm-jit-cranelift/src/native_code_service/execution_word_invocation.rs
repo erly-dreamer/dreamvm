@@ -180,6 +180,43 @@ fn integer_entry_candidate_is_eligible(
 }
 
 impl NativeLocalCallEntryProbe for Executor {
+    fn nomination_is_terminal(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        #[cfg(feature = "scoped-transaction-jit")]
+        {
+            let _ = (callable, entry_ip, arity);
+            false
+        }
+        #[cfg(not(feature = "scoped-transaction-jit"))]
+        {
+            use dreamvm_native_code::NativeExecutionProduct as Product;
+            let integer_done =
+                !(1..=2).contains(&arity) || callable.module().module().jit_skip_get(entry_ip);
+            #[cfg(feature = "scoped-term-control-jit")]
+            let products = if integer_done {
+                &[Product::ScopedTermControlAbi30][..]
+            } else {
+                &[
+                    Product::ScopedTermControlAbi30,
+                    Product::ExecutionWordIntegerScalarBinaryAbi22,
+                ][..]
+            };
+            #[cfg(not(feature = "scoped-term-control-jit"))]
+            let products = if integer_done {
+                &[][..]
+            } else {
+                &[Product::ExecutionWordIntegerScalarBinaryAbi22][..]
+            };
+            callable
+                .module()
+                .native_nomination_products_are_refused(entry_ip, arity, products)
+        }
+    }
+
     fn ready_integer_entry(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,

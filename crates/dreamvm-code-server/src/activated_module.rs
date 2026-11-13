@@ -443,6 +443,22 @@ impl ActivatedExecutionModule {
             .nomination_is_refused(&self.module, entry_ip, arity, product)
     }
 
+    /// Observe all requested built-in nomination refusals with one atomic read.
+    /// An empty product set has no nomination obligation. This observation
+    /// does not suppress ready-entry or machine-child admission.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn native_nomination_products_are_refused(
+        &self,
+        entry_ip: usize,
+        arity: u32,
+        products: &[dreamvm_native_code::NativeExecutionProduct],
+    ) -> bool {
+        self.bytecode
+            .nomination_products_are_refused(&self.module, entry_ip, arity, products)
+    }
+
     /// Cache a built-in product's explicit settled source rejection.
     ///
     /// The producer must prove an exact-generation NoDefinitions or

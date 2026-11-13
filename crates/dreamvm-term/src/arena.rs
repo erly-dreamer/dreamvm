@@ -125,8 +125,9 @@ impl YoungCapacitySnapshot {
 
     /// Whether an allocation request fits using the canonical saturating
     /// arithmetic, without changing the slot's pending request or pressure.
-    #[cfg(test)]
-    pub(crate) const fn request_fits(self, words: usize) -> bool {
+    #[must_use]
+    #[inline]
+    pub const fn request_fits(self, words: usize) -> bool {
         capacity_request(
             self.cap_words,
             self.occupied_words,

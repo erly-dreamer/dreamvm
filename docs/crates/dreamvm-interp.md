@@ -47,9 +47,15 @@ helpers and publish only completed successful projections. Failed reads keep
 canonical error distinctions, including empty tuple projection. Scalar
 arithmetic shares the original checked evaluator and exact provider proof.
 The loop retains canonical IR positions, exact immediate equality and the
-original step limit. Nonallocating bursts check pressure on entry and settle
-resident requests after their first operation; their admitted operations
-cannot arm later requests. Coverage remains a live check at every marker.
+original step limit. Bursts check pressure on entry and after stack-capable
+operations, and settle resident requests after their first operation. Their
+admitted handlers invoke no resident request setters or user callbacks.
+Fitting frame checks use the shared immutable capacity predicate. Misses
+leave original live-root capture and GC requests to canonical dispatch.
+Ordinary same-module calls and returns execute inside budget only while
+live trace/debugger controls, saved-call work and native obligations permit.
+The selected native probe owns terminal nomination proof; custom probes
+keep canonical qualification unless they explicitly supply that proof. Coverage remains a live check at every marker.
 Immediate class reuse follows an actual domain-qualified class read and
 never a context constructor or storage projection alone. Any
 gate, boundary, unsupported instruction or register admission returns before

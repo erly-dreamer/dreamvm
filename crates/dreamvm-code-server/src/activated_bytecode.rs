@@ -71,6 +71,18 @@ pub enum PackedOpcode {
     IsEqExactImm = 27,
     /// Compare a resident immediate with a module constant for inequality.
     IsNeExactImm = 28,
+    /// Enter an unintercepted local callee with an ordinary return frame.
+    Call = 29,
+    /// Enter an unintercepted local tail callee.
+    CallOnly = 30,
+    /// Restore an ordinary same-module return continuation.
+    Return = 31,
+    /// Open a fitting Y frame under the original capacity predicate.
+    Allocate = 32,
+    /// Check heap and Y capacity before opening a fitting frame.
+    AllocateHeap = 33,
+    /// Check a fitting heap reservation without changing pending requests.
+    TestHeap = 34,
 }
 
 /// An eight-byte runtime instruction. Construction stays in the compiler.
@@ -192,6 +204,12 @@ impl PackedInsn {
             26 => PackedOpcode::IsNeExact,
             27 => PackedOpcode::IsEqExactImm,
             28 => PackedOpcode::IsNeExactImm,
+            29 => PackedOpcode::Call,
+            30 => PackedOpcode::CallOnly,
+            31 => PackedOpcode::Return,
+            32 => PackedOpcode::Allocate,
+            33 => PackedOpcode::AllocateHeap,
+            34 => PackedOpcode::TestHeap,
             _ => PackedOpcode::ColdIr,
         }
     }
@@ -552,6 +570,43 @@ impl ActivatedBytecode {
                         })
                     }
                 }
+                Instruction::Call { arity, label } | Instruction::CallOnly { arity, label }
+                    if u16::try_from(*arity).is_ok() =>
+                {
+                    target(label).map_or(PackedInsn(0), |target| {
+                        PackedInsn::branch(
+                            if matches!(instruction, Instruction::Call { .. }) {
+                                PackedOpcode::Call
+                            } else {
+                                PackedOpcode::CallOnly
+                            },
+                            Register::X(*arity as u16),
+                            target,
+                        )
+                    })
+                }
+                Instruction::Return => PackedInsn(PackedOpcode::Return as u64),
+                Instruction::Allocate { stack_need, live } => {
+                    PackedInsn::fields(PackedOpcode::Allocate, [*stack_need, *live, 0], 0)
+                }
+                Instruction::AllocateHeap {
+                    stack_need,
+                    heap_need,
+                    live,
+                } if u16::try_from(*heap_need).is_ok() => PackedInsn::fields(
+                    PackedOpcode::AllocateHeap,
+                    [*stack_need, *heap_need as u16, *live],
+                    0,
+                ),
+                Instruction::TestHeap { heap_need, live }
+                    if u16::try_from(*heap_need).is_ok() && u16::try_from(*live).is_ok() =>
+                {
+                    PackedInsn::fields(
+                        PackedOpcode::TestHeap,
+                        [*heap_need as u16, *live as u16, 0],
+                        0,
+                    )
+                }
                 Instruction::Jump { label } => target(label).map_or(PackedInsn(0), |target| {
                     PackedInsn::branch(PackedOpcode::Jump, Register::X(0), target)
                 }),
@@ -614,6 +669,28 @@ impl ActivatedBytecode {
     ) -> bool {
         self.refusal_slot(module, entry_ip, arity)
             .is_some_and(|slot| slot.load(Ordering::Relaxed) & product_bit(product) != 0)
+    }
+
+    #[inline]
+    pub(super) fn nomination_products_are_refused(
+        &self,
+        module: &DreamModule,
+        entry_ip: usize,
+        arity: u32,
+        products: &[NativeExecutionProduct],
+    ) -> bool {
+        let mut mask = 0;
+        for product in products {
+            let bit = product_bit(*product);
+            if bit == 0 {
+                return false;
+            }
+            mask |= bit;
+        }
+        mask == 0
+            || self
+                .refusal_slot(module, entry_ip, arity)
+                .is_some_and(|slot| slot.load(Ordering::Relaxed) & mask == mask)
     }
 
     pub(super) fn record_nomination_refusal(
