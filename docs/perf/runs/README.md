@@ -26,6 +26,7 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-11
 
+- [Compact interpreter comparison, 2026-11-13](compact-interpreter-comparison-2026-11-13.md)
 - [Permanent call-link comparison, 2026-11-13](permanent-call-links-comparison-2026-11-13.md)
 
 - [Inline scalar storage comparison, 2026-11-12](inline-scalars-comparison-2026-11-12.md)

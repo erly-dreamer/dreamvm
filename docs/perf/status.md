@@ -8,6 +8,20 @@ per-row minima from incompatible products. The
 [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves its workloads
 and settings. Current pinned OTP separately owns semantic correctness.
 
+## Compact interpreter
+
+The [compact interpreter comparison](runs/compact-interpreter-comparison-2026-11-13.md)
+qualifies an eight-byte activation stream and interior execution under the
+original term scope. Against matched M7, marginal instructions fall 57% for
+traversal, 64% for local calls, 44% for exported self-calls, 34% for map updates
+and 16% for forms compilation. The compiler and interpreter forecasts remain
+unmet. The original parallel control has eight workers; its corrected capture
+uses a shared twelve-core set and does not qualify sixteen-physical-core
+scaling or the proposed latency target. The report preserves uncertainty,
+rejected reader costs and the repaired pending-trace admission boundary.
+Integrated gate and workspace tests pass. These local gains do not establish
+original full-basket recovery or final release acceptance.
+
 ## Permanent call links
 
 The [permanent call-link comparison](runs/permanent-call-links-comparison-2026-11-13.md)
