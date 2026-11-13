@@ -26,6 +26,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-11
 
+- [Permanent call-link comparison, 2026-11-13](permanent-call-links-comparison-2026-11-13.md)
+
 - [Inline scalar storage comparison, 2026-11-12](inline-scalars-comparison-2026-11-12.md)
 - [Young construction comparison, 2026-11-12](young-construction-comparison-2026-11-12.md)
 - [Young-cursor ETF and split screen, 2026-11-11](young-cursor-etf-screen-2026-11-11.md)

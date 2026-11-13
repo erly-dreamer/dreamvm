@@ -8,6 +8,18 @@ per-row minima from incompatible products. The
 [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves its workloads
 and settings. Current pinned OTP separately owns semantic correctness.
 
+## Permanent call links
+
+The [permanent call-link comparison](runs/permanent-call-links-comparison-2026-11-13.md)
+replaces per-instruction remote caches and repeated intercept-family selection
+with weak current-generation links and compact import routes. Against its
+matched predecessor, marginal instructions fall 7.39% for remote calls, 2.63%
+for actual dynamic local funs and 1.07% for dynamic external funs. Compiler
+forecasts remain unmet, and generated call controls are effectively unchanged.
+The original fun probe uses direct calls; its CPU effect remains unresolved
+across repeated captures. Fresh M7 controls qualify cumulative changes
+separately. No original full-basket recovery or release acceptance is claimed.
+
 ## Young construction
 
 The [young construction comparison](runs/young-construction-comparison-2026-11-12.md)

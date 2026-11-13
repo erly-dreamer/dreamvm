@@ -521,8 +521,6 @@ Module-local caches are derived from immutable module data:
 - dense bounded small-integer `select_val` tables receive an index whose
   lookup accepts only the already-projected `i64` scalar, while small or sparse
   tables retain their linear representation;
-- external user-code callsites cache an entry offset under both the VM code
-  epoch and module-table snapshot identity; and
 - the optional JIT can mark interpreter-only callsites in a monotone bitmap.
 
 The entry-offset index answers `function_at_ip`, which names the function
@@ -531,9 +529,8 @@ the JIT's local-call hook resolves every non-skipped `call` / `call_only`
 callee through it, so it is a per-call lookup and searches the ascending index
 rather than scanning the function list.
 
-The external-call cache stores integers rather than a module reference. A hit
-is valid only under the caller's current module-table snapshot, so stale slots
-cannot pin purged code or dispatch into a different generation.
+Activated external imports use the code server's weak current-generation
+links. Portable module data holds no callable lease or runtime call cache.
 
 `DreamModule::with_defaults` exists for focused tests that construct IR by
 hand. Real code loading should use `lower`, which populates reflection,
