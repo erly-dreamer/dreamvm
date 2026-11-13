@@ -247,6 +247,11 @@ snapshot supplies instruction owners, but neither a portable module nor a
 stale snapshot grants callable admission. Static imports qualify permanent per-MFA links against the exact current
 module publication. Current-generation funs use the same weak module links;
 old-generation fun admission remains with the CodeServer purge transaction.
+An admitted exported self-call inherits the active return owner only when
+both handles name the exact same execution owner record. A different record,
+including another generation with the same module name, keeps its explicit
+return owner. Native caller custody and trace marks remain on the real frame;
+native handoff validates the effective inherited or explicit caller owner.
 Native entry guards retain the VM code-load epoch. Writers publish before
 advancing that epoch; breakpoint changes invalidate prepared native entries
 through that same policy authority.

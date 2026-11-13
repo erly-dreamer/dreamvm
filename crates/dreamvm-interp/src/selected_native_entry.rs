@@ -5305,10 +5305,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .is_ok()
             && source.offset.index().checked_add(1) == Some(success_ip)
             && frame.return_ip == success_ip
-            && frame
-                .return_module
-                .as_ref()
-                .is_some_and(|owner| caller_request.owner.same_owner(owner))
+            && caller_request.owner.same_owner(
+                frame
+                    .return_module
+                    .as_ref()
+                    .unwrap_or_else(|| self.cur_module.owner()),
+            )
     }
 
     #[allow(

@@ -16183,6 +16183,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// `None`; an already-`Some` frame is left intact.
     #[inline]
     fn enter_tail_module(&mut self, target: ExecutionModuleOwner) {
+        if self.cur_module.owner().record.ptr_eq(&target.record) {
+            return;
+        }
         let caller = self.cur_module.replace(target);
         let Some(frame) = self
             .process
@@ -21178,10 +21181,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 false,
             )
         });
-        let caller = self.cur_module.replace(target_owner);
+        // Exact owner reuse inherits the caller just like a local call. A
+        // different admitted record, including another generation of the same
+        // module, retains its explicit return owner.
+        let caller = if self.cur_module.owner().record.ptr_eq(&target_owner.record) {
+            None
+        } else {
+            Some(self.cur_module.replace(target_owner))
+        };
         self.process.push_return_frame(ReturnFrame {
             return_ip: self.process.ip + 1,
-            return_module: Some(caller),
+            return_module: caller,
             caller_y_top: self.process.y_top,
             caller_stack_words: self.process.stack_words,
             return_attachment: return_trace,

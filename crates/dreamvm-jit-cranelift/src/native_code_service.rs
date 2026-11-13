@@ -6007,6 +6007,19 @@ mod tests {
     #[cfg(feature = "scoped-term-control-jit")]
     #[test]
     fn real_scheduler_term_call_ext_completes_effect_once_and_hands_off_once() {
+        term_call_ext_completes_effect_once("start", "run");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
+    fn real_scheduler_term_self_call_ext_inherits_owner_and_hands_off_once() {
+        term_call_ext_completes_effect_once("start_self", "run_self");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn term_call_ext_completes_effect_once(start_name: &str, run_name: &str) {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         use erly_etf::Term;
 
@@ -6027,7 +6040,7 @@ mod tests {
                     && caller
                         .atom_image
                         .get(head.name)
-                        .is_some_and(|name| name.as_str() == "run")
+                        .is_some_and(|name| name.as_str() == run_name)
             })
             .expect("real CallExt effect entry");
         let entry_ip = *caller
@@ -6064,7 +6077,10 @@ mod tests {
         let activated_caller = scheduler
             .activate_portable_module(caller)
             .expect("selected caller publication");
-        let run = scheduler.atom_table().intern("start").expect("entry atom");
+        let run = scheduler
+            .atom_table()
+            .intern(start_name)
+            .expect("entry atom");
         let entry = scheduler
             .prepare_selected_direct_entry(run, &[])
             .expect("direct real-BEAM entry");
