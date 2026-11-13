@@ -283,6 +283,43 @@ impl Dispatcher<'_, '_, '_> {
                         next_ip = instruction.third();
                     }
                 }
+                PackedOpcode::Swap => {
+                    let left = instruction.first_register();
+                    let right = instruction.second_register();
+                    if !self.packed_destination_exists(left)
+                        || !self.packed_destination_exists(right)
+                    {
+                        return Ok(executed);
+                    }
+                    let (Some(left_word), Some(right_word)) = (
+                        self.packed_register_word(left),
+                        self.packed_register_word(right),
+                    ) else {
+                        return Ok(executed);
+                    };
+                    self.publish_packed_register(left, right_word);
+                    self.publish_packed_register(right, left_word);
+                }
+                PackedOpcode::IsTaggedTuple => {
+                    if !literal_vm_matches {
+                        return Ok(executed);
+                    }
+                    let (Some((arity, tag, fail)), Some(word), Some(scope)) = (
+                        bytecode.tagged_tuple_guard(instruction.target()),
+                        self.packed_register_word(instruction.first_register()),
+                        terms.as_deref_mut(),
+                    ) else {
+                        return Ok(executed);
+                    };
+                    let Ok(Ok(passed)) = scope.with_term_ref(word, |term| {
+                        term.is_tagged_tuple(arity as usize, module.atom(tag))
+                    }) else {
+                        return Ok(executed);
+                    };
+                    if !passed {
+                        next_ip = fail as usize;
+                    }
+                }
                 PackedOpcode::PutList | PackedOpcode::PutTuple => {
                     if !literal_vm_matches || self.process.resident_operand.is_some() {
                         return Ok(executed);

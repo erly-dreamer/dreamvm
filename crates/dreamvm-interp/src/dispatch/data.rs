@@ -632,19 +632,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         &mut self,
         src: &Operand,
         dst: &Register,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
-
         {
             let terms = self
                 .proc_ctx
                 .as_ref()
                 .and_then(|context| context.term_context)
                 .ok_or(InterpError::MissingLexicalTermLender)?;
-            let owner = self.cur_module.owner().dispatch_borrow();
             self.process
-                .selected_list_deconstruction(terms, owner, src, Some(*dst), None)?;
+                .selected_list_deconstruction(terms, module, src, Some(*dst), None)?;
             Ok(DispatchStep::Continue)
         }
     }
@@ -658,19 +655,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         &mut self,
         src: &Operand,
         dst: &Register,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
-
         {
             let terms = self
                 .proc_ctx
                 .as_ref()
                 .and_then(|context| context.term_context)
                 .ok_or(InterpError::MissingLexicalTermLender)?;
-            let owner = self.cur_module.owner().dispatch_borrow();
             self.process
-                .selected_list_deconstruction(terms, owner, src, None, Some(*dst))?;
+                .selected_list_deconstruction(terms, module, src, None, Some(*dst))?;
             Ok(DispatchStep::Continue)
         }
     }
@@ -685,19 +679,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         src: &Operand,
         hd: &Register,
         tl: &Register,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
-
         {
             let terms = self
                 .proc_ctx
                 .as_ref()
                 .and_then(|context| context.term_context)
                 .ok_or(InterpError::MissingLexicalTermLender)?;
-            let owner = self.cur_module.owner().dispatch_borrow();
             self.process
-                .selected_list_deconstruction(terms, owner, src, Some(*hd), Some(*tl))?;
+                .selected_list_deconstruction(terms, module, src, Some(*hd), Some(*tl))?;
             Ok(DispatchStep::Continue)
         }
     }

@@ -204,8 +204,9 @@ admission and never enter that pool. Immediate selectors and tuple arity
 selectors use flat sorted case storage with resolved targets; duplicate or
 unsupported authored cases retain canonical dispatch. Image-valued case tables
 keep the original selector transaction, even for an image of the empty tuple.
-Y-register clear lists
-likewise use flat activated side storage. Construction operands name current
+Y-register clear lists and tuple-tag guard coordinates
+likewise use flat activated side storage. Tuple tags keep their opaque module
+atom loci and use the original qualified runtime projection. Construction operands name current
 registers or qualified immediate-pool entries; compound process-specific
 coordinates remain under ordinary runtime preparation.
 The same generation owns per-function, per-product negative nomination facts.

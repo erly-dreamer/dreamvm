@@ -16087,7 +16087,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         {
             return None;
         }
-        let module = self.cur_module.owner().dispatch_borrow();
+        let module = &self.cur_module;
         let function = module.function_at_ip(target_ip)?;
         if function.entry != label || function.arity != arity {
             return None;
@@ -16101,7 +16101,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             arity,
         )?;
         if self.uses_socket_backend_wrapper(
-            module.module().module_name().as_str(),
+            module.owner().module().module_name().as_str(),
             module.atom(function.name).atom().as_str(),
             arity as usize,
         ) {
@@ -16111,7 +16111,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // ancillary qualification and the original caller-tagged Home command.
         // A local send/3 -> send/4 call must preserve the same exclusion as an
         // external call. Resource operands still use their native provider.
-        if module.module().module_name().as_str() == "gen_udp"
+        if module.owner().module().module_name().as_str() == "gen_udp"
             && module.atom(function.name).atom().as_str() == "send"
             && matches!(arity, 2..=5)
             && self

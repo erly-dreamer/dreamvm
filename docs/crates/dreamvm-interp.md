@@ -64,7 +64,10 @@ keep canonical qualification unless they explicitly supply that proof. Coverage 
 Immediate class reuse follows an actual domain-qualified class read and
 never a context constructor or storage projection alone. Selectors and
 Boolean guards preserve their original lexical admission even for a first
-Small or nil source. An existing selector cohort always completes through
+Small or nil source. Tuple-tag guards use the same qualified term projection,
+while register swaps read both preadmitted slots before either write.
+Canonical resident list projections borrow the existing dispatch owner;
+only escaping requests and exception preparation acquire shared custody. An existing selector cohort always completes through
 its original target and retirement owner. Tuple arity selection, authored Y
 clears and trimming
 retain the same source positions and physical root retirement rules. Any

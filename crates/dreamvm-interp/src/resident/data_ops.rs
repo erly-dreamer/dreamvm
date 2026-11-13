@@ -593,7 +593,7 @@ impl ProcessImpl {
     pub(crate) fn selected_list_deconstruction(
         &mut self,
         terms: &dreamvm_process::ProcessTermContext<'_>,
-        owner: ExecutionModuleDispatchBorrow,
+        owner: &ExecutionModuleDispatchBorrow,
         source: &Operand,
         head: Option<Register>,
         tail: Option<Register>,
@@ -618,14 +618,18 @@ impl ProcessImpl {
                     .map_err(|_| InterpError::MalformedLexicalOperand)?;
                 if !is_cons {
                     return Err(self
-                        .request_tagged_operand_error_materialization(source, owner, "badmatch")
+                        .request_tagged_operand_error_materialization(
+                            source,
+                            owner.shared_dispatch_borrow(),
+                            "badmatch",
+                        )
                         .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
                 }
                 Err(InterpError::ListDeconstructionRequested {
                     request: ListDeconstructionRequest {
                         resume_ip: self.ip,
                         continuation_ip,
-                        owner,
+                        owner: owner.shared_dispatch_borrow(),
                         value: **value,
                         destination,
                         _thread_bound: core::marker::PhantomData,
@@ -658,7 +662,11 @@ impl ProcessImpl {
                     .map_err(|_| InterpError::MalformedLexicalOperand)?;
                 if projected != dreamvm_term::RegionSetResidentListCell::Cons {
                     return Err(self
-                        .request_tagged_operand_error_materialization(source, owner, "badmatch")
+                        .request_tagged_operand_error_materialization(
+                            source,
+                            owner.shared_dispatch_borrow(),
+                            "badmatch",
+                        )
                         .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
                 }
                 self.commit_list_deconstruction(

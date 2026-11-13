@@ -99,6 +99,10 @@ pub enum PackedOpcode {
     PutList = 41,
     /// Build a fitting tuple from a flat compiled operand slice.
     PutTuple = 42,
+    /// Test a tuple tag with its original qualified projection.
+    IsTaggedTuple = 43,
+    /// Swap two already allocated registers.
+    Swap = 44,
 }
 
 /// One process-independent source for a compact construction operand.
@@ -246,6 +250,8 @@ impl PackedInsn {
             40 => PackedOpcode::IsBoolean,
             41 => PackedOpcode::PutList,
             42 => PackedOpcode::PutTuple,
+            43 => PackedOpcode::IsTaggedTuple,
+            44 => PackedOpcode::Swap,
             _ => PackedOpcode::ColdIr,
         }
     }
@@ -417,6 +423,7 @@ pub struct ActivatedBytecode {
     init_y_regs: Box<[u16]>,
     tuple_ranges: Box<[OperandRange]>,
     tuple_operands: Box<[PackedValueSource]>,
+    tagged_tuples: Box<[(u32, dreamvm_ir::ModuleAtomIndex, u32)]>,
 }
 
 struct OperandRange {
@@ -465,6 +472,7 @@ impl ActivatedBytecode {
         let mut init_y_regs = Vec::new();
         let mut tuple_ranges = Vec::new();
         let mut tuple_operands = Vec::new();
+        let mut tagged_tuples = Vec::new();
         let mut instructions = Vec::new();
         instructions
             .try_reserve_exact(module.instructions.len())
@@ -653,6 +661,24 @@ impl ActivatedBytecode {
                         target(fail).map_or(PackedInsn(0), |target| {
                             PackedInsn::branch(opcode, *source, target)
                         })
+                    }
+                }
+                Instruction::Swap { a, b } => {
+                    PackedInsn::register_fields(PackedOpcode::Swap, [*a, *b, Register::X(0)])
+                }
+                Instruction::IsTaggedTuple {
+                    src: Operand::Register(source),
+                    fail,
+                    arity,
+                    tag,
+                } if *fail != dreamvm_ir::Label::NO_FAIL => {
+                    match (u32::try_from(tagged_tuples.len()), target(fail)) {
+                        (Ok(index), Some(fail)) => {
+                            tagged_tuples.try_reserve(1).map_err(|_| allocation())?;
+                            tagged_tuples.push((*arity, *tag, fail));
+                            PackedInsn::branch(PackedOpcode::IsTaggedTuple, *source, index)
+                        }
+                        _ => PackedInsn(0),
                     }
                 }
                 Instruction::PutList { head, tail, dst } => {
@@ -898,6 +924,7 @@ impl ActivatedBytecode {
             init_y_regs: init_y_regs.into_boxed_slice(),
             tuple_ranges: tuple_ranges.into_boxed_slice(),
             tuple_operands: tuple_operands.into_boxed_slice(),
+            tagged_tuples: tagged_tuples.into_boxed_slice(),
         })
     }
 
@@ -940,6 +967,16 @@ impl ActivatedBytecode {
         let start = range.start as usize;
         self.tuple_operands
             .get(start..start.checked_add(range.len as usize)?)
+    }
+
+    /// Read a compiled tuple guard's arity, opaque atom locus and failure IP.
+    #[must_use]
+    #[inline]
+    pub fn tagged_tuple_guard(
+        &self,
+        index: usize,
+    ) -> Option<(u32, dreamvm_ir::ModuleAtomIndex, u32)> {
+        self.tagged_tuples.get(index).copied()
     }
 
     /// Borrow the exact authored Y-register list for one clear operation.
