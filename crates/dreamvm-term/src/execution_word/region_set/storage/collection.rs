@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::physical::DirectBuffer;
 use super::*;
 use crate::execution_word::fragment_lifecycle::{
     B5ExternalIdentityHandoff, JoinedFragmentBinaryProjection,
@@ -150,6 +151,67 @@ impl B5Reachability {
         self.binary_policy_charge[generation] = charge;
         self.young_binary_policy_survivors = survivor_charge;
         Ok(())
+    }
+}
+
+pub(super) struct RetainedYoungCollectionDraft {
+    young: DirectBuffer,
+    marker: PublicationTargetMarker,
+    layout_generation: u64,
+    heap_word_stock: RegionSetHeapWordObservation,
+    physical_binary_stock: B5BinaryVHeapScan,
+    old_direct_object_count: usize,
+}
+
+enum MinorCollectionDraft {
+    Growing(B5Draft),
+    Retained(RetainedYoungCollectionDraft),
+}
+
+impl MinorCollectionDraft {
+    fn destination_core<'a>(&'a self, source: &'a LiveB5Source<'_>) -> &'a RegionSetCore {
+        match self {
+            Self::Growing(draft) => draft.core(),
+            Self::Retained(_) => source.core,
+        }
+    }
+
+    fn young_mut(&mut self) -> &mut DirectBuffer {
+        match self {
+            Self::Growing(draft) => &mut draft.core_mut().young,
+            Self::Retained(draft) => &mut draft.young,
+        }
+    }
+
+    fn initialize_direct(
+        &mut self,
+        source: &LiveB5Source<'_>,
+        direct: &DirectCollectionPlan,
+        collection: &B5CollectionPlan,
+        faults: &RelocationFaultSelector,
+        work: &mut B5RelocationWork,
+    ) -> Result<(), B5RelocationRejection> {
+        match self {
+            Self::Growing(draft) => {
+                initialize_collected_direct_space(draft, source, direct, collection, faults, work)
+            }
+            Self::Retained(draft) => RegionSetOwner::rewrite_collected_direct_words(
+                source,
+                direct,
+                collection,
+                source.core,
+                faults,
+                work,
+                |index, word| {
+                    *draft
+                        .young
+                        .words
+                        .get_mut(index)
+                        .ok_or(B5ProjectionRejection::IndexOutOfBounds)? = word;
+                    Ok(())
+                },
+            ),
+        }
     }
 }
 
@@ -762,20 +824,31 @@ impl RegionSetOwner {
         prepared: PreparedB5Collection,
     ) -> B5CollectionSuccess {
         let PreparedB5Collection {
-            mut candidate,
+            candidate,
             roots,
             report,
             retirement,
-            in_place_minor,
             retained_fragment_spans,
         } = prepared;
-        let retirement_incident = match in_place_minor {
-            Some(minor) => self.commit_in_place_minor(&mut candidate, minor, retirement),
-            None => self.commit_stopped_replacement(
-                &mut candidate,
-                retirement,
-                "a validated collection candidate publishes one handle",
-            ),
+        let retirement_incident = match candidate {
+            PreparedB5CollectionCandidate::GrowingMinor { candidate, minor } => self
+                .commit_in_place_minor(
+                    PreparedB5MinorDestination::Growing(candidate),
+                    minor,
+                    retirement,
+                ),
+            PreparedB5CollectionCandidate::RetainedMinor { destination, minor } => self
+                .commit_in_place_minor(
+                    PreparedB5MinorDestination::Retained(destination),
+                    minor,
+                    retirement,
+                ),
+            PreparedB5CollectionCandidate::Replacement(mut candidate) => self
+                .commit_stopped_replacement(
+                    &mut candidate,
+                    retirement,
+                    "a validated collection candidate publishes one handle",
+                ),
         };
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.relocation_commits += 1);
@@ -791,22 +864,67 @@ impl RegionSetOwner {
 
     fn commit_in_place_minor(
         &mut self,
-        candidate: &mut RegionSetOwner,
+        mut destination: PreparedB5MinorDestination,
         minor: PreparedB5Minor,
         retirement: B5RetirementPlan,
     ) -> Option<B5RetirementIncident> {
         #[cfg(feature = "test-observability")]
-        let candidate_bytes = candidate
-            .requested_bytes()
-            .expect("a prepared in-place Minor retains its staged backing");
+        let candidate_bytes = match &destination {
+            PreparedB5MinorDestination::Growing(candidate) => candidate
+                .requested_bytes()
+                .expect("a prepared Minor retains its staged backing"),
+            PreparedB5MinorDestination::Retained(stage) => {
+                stage.young.words.capacity() * core::mem::size_of::<ObjectStorageWord>()
+                    + stage.young.starts.capacity()
+            }
+        };
         let source = self
             .core
             .as_deref_mut()
             .expect("an in-place Minor retains its original owner");
-        let replacement = candidate
-            .core
-            .as_deref_mut()
-            .expect("a prepared in-place Minor retains its Young candidate");
+        let (
+            young_len,
+            young_capacity,
+            old_capacity,
+            young,
+            old,
+            marker,
+            stock,
+            binary_stock,
+            old_objects,
+            layout,
+        ) = match &mut destination {
+            PreparedB5MinorDestination::Growing(candidate) => {
+                let core = candidate
+                    .core
+                    .as_deref_mut()
+                    .expect("a growing Minor retains its initialized destination");
+                (
+                    core.descriptor.young_len,
+                    core.descriptor.young_capacity,
+                    core.descriptor.old_capacity,
+                    &mut core.young,
+                    Some(&mut core.old),
+                    &mut core.marker,
+                    core.heap_word_stock,
+                    core.physical_binary_stock,
+                    core.old_direct_object_count,
+                    core.layout_generation,
+                )
+            }
+            PreparedB5MinorDestination::Retained(stage) => (
+                stage.young.words.len(),
+                stage.young.words.len(),
+                0,
+                &mut stage.young,
+                None,
+                &mut stage.marker,
+                stage.heap_word_stock,
+                stage.physical_binary_stock,
+                stage.old_direct_object_count,
+                stage.layout_generation,
+            ),
+        };
         assert!(
             source.marker.same_domain(&retirement.publication)
                 && source.marker.generation() == retirement.publication.generation()
@@ -816,26 +934,26 @@ impl RegionSetOwner {
         let retained_young = minor.retained_young.map(|(capacity, old_len)| {
             assert_eq!(source.descriptor.young_capacity, capacity);
             assert_eq!(source.descriptor.young_len, old_len);
-            let new_len = replacement.descriptor.young_len;
+            let new_len = young_len;
             assert!(new_len <= old_len);
-            assert_eq!(replacement.descriptor.young_capacity, new_len);
+            assert_eq!(young_capacity, new_len);
             let new_bytes = new_len.div_ceil(STARTS_PER_BYTE);
             let old_bytes = old_len.div_ceil(STARTS_PER_BYTE);
-            assert_eq!(replacement.young.starts.len(), new_bytes);
+            assert_eq!(young.starts.len(), new_bytes);
             assert!(old_bytes <= source.young.starts.len());
             if !new_len.is_multiple_of(STARTS_PER_BYTE) {
-                assert_eq!(replacement.young.starts[new_bytes - 1] >> START_BITS, 0);
+                assert_eq!(young.starts[new_bytes - 1] >> START_BITS, 0);
             }
             (old_len, new_len, old_bytes, new_bytes)
         });
         if source.descriptor.old_capacity != minor.descriptor.old_capacity {
             assert_eq!(source.descriptor.old_capacity, 0);
             assert_eq!(source.descriptor.old_len, 0);
-            assert_eq!(
-                replacement.descriptor.old_capacity,
-                minor.descriptor.old_capacity
+            assert_eq!(old_capacity, minor.descriptor.old_capacity);
+            core::mem::swap(
+                &mut source.old,
+                old.expect("first Old allocation has a growing destination"),
             );
-            core::mem::swap(&mut source.old, &mut replacement.old);
         }
         let old_end = source
             .descriptor
@@ -852,17 +970,17 @@ impl RegionSetOwner {
                 .expect("the prepared promotion retains its Old reservation");
         }
         if let Some((old_len, new_len, old_bytes, new_bytes)) = retained_young {
-            source.young.words[..new_len].copy_from_slice(&replacement.young.words[..new_len]);
+            source.young.words[..new_len].copy_from_slice(&young.words[..new_len]);
             source.young.words[new_len..old_len].fill(ObjectStorageWord::uninitialized());
             // The staged final byte's unused nibble is Vacant, including when
             // the new live prefix ends halfway through the old used byte.
-            source.young.starts[..new_bytes].copy_from_slice(&replacement.young.starts);
+            source.young.starts[..new_bytes].copy_from_slice(&young.starts);
             source.young.starts[new_bytes..old_bytes].fill(0);
         } else {
             // Growth publishes the fully initialized candidate buffer.
-            core::mem::swap(&mut source.young, &mut replacement.young);
+            core::mem::swap(&mut source.young, young);
         }
-        core::mem::swap(&mut source.marker, &mut replacement.marker);
+        core::mem::swap(&mut source.marker, marker);
 
         for patch in minor.cold_word_patches {
             let record = &mut source.cold[patch.slot].record;
@@ -926,10 +1044,10 @@ impl RegionSetOwner {
                 .push(u32::try_from(index).expect("cold indices fit their wire slot"));
         }
         source.descriptor = minor.descriptor;
-        source.heap_word_stock = replacement.heap_word_stock;
-        source.physical_binary_stock = replacement.physical_binary_stock;
-        source.old_direct_object_count = replacement.old_direct_object_count;
-        source.layout_generation = replacement.layout_generation;
+        source.heap_word_stock = stock;
+        source.physical_binary_stock = binary_stock;
+        source.old_direct_object_count = old_objects;
+        source.layout_generation = layout;
         #[cfg(feature = "test-observability")]
         if let Some(kind) = crate::collection_allocation_observation::active_kind() {
             crate::collection_allocation_observation::record(
@@ -1735,8 +1853,22 @@ impl RegionSetOwner {
             Some(stock) => draft.publish_with_heap_word_stock(stock),
             None => draft.publish()?,
         };
-        let retained_fragment_spans =
-            prepare_retained_fragment_remaps(&source, &candidate, &collection, fragments)?;
+        let retained_fragment_spans = prepare_retained_fragment_remaps(
+            &source,
+            candidate
+                .core
+                .as_deref()
+                .expect("published candidate")
+                .marker
+                .generation(),
+            candidate
+                .core
+                .as_deref()
+                .expect("published candidate")
+                .layout_generation,
+            &collection,
+            fragments,
+        )?;
         #[cfg(any(test, debug_assertions))]
         {
             // The checked forwarding writers and marked stock establish the
@@ -1780,7 +1912,7 @@ impl RegionSetOwner {
             });
         }
         Ok(PreparedB5Collection {
-            candidate,
+            candidate: PreparedB5CollectionCandidate::Replacement(candidate),
             roots: rewritten_roots,
             report: B5CollectionReport {
                 previous: source.descriptor,
@@ -1840,7 +1972,6 @@ impl RegionSetOwner {
                 excluded,
             },
             retirement: source.retirement_plan(),
-            in_place_minor: None,
             retained_fragment_spans,
         })
     }
@@ -1897,19 +2028,46 @@ impl RegionSetOwner {
             cold_len: 0,
             cold_capacity: 0,
         };
-        let plan = B5LayoutPlan::prepare_descriptor(Some(candidate_descriptor), &[])?;
-        let mut draft = begin_stopped_replacement(
-            lease,
-            source,
-            Some(candidate_descriptor),
-            plan,
-            faults,
-            Some(collection),
-            None,
-        )?;
+        let mut draft = if collection.retain_young && candidate_old_capacity == 0 {
+            faults.check(RelocationFaultPoint::BeforeAllocation)?;
+            let marker = match lease {
+                Some(lease) => source.marker().next_for_stopped_relocation(lease),
+                #[cfg(test)]
+                None => source.marker().next_for_stopped_relocation_for_test(),
+                #[cfg(not(test))]
+                None => unreachable!("production collection retains a scheduler lease"),
+            }
+            .map_err(B5BuildRejection::TermDomain)?;
+            let young = DirectBuffer::prepare(young_len, source.core.young.words.allocator())?;
+            let layout_generation = source
+                .core
+                .layout_generation
+                .checked_add(1)
+                .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+            faults.check(RelocationFaultPoint::AfterHeader)?;
+            faults.check(RelocationFaultPoint::AfterDescriptor)?;
+            MinorCollectionDraft::Retained(RetainedYoungCollectionDraft {
+                young,
+                marker,
+                layout_generation,
+                heap_word_stock: RegionSetHeapWordObservation::default(),
+                physical_binary_stock: B5BinaryVHeapScan::default(),
+                old_direct_object_count: 0,
+            })
+        } else {
+            let plan = B5LayoutPlan::prepare_descriptor(Some(candidate_descriptor), &[])?;
+            MinorCollectionDraft::Growing(begin_stopped_replacement(
+                lease,
+                source,
+                Some(candidate_descriptor),
+                plan,
+                faults,
+                Some(collection),
+                None,
+            )?)
+        };
         let mut work = B5RelocationWork::default();
-        initialize_collected_direct_space(
-            &mut draft,
+        draft.initialize_direct(
             source,
             &collection.young_allocations,
             collection,
@@ -1923,19 +2081,16 @@ impl RegionSetOwner {
             .copied()
             .enumerate()
         {
-            draft.core_mut().young.set_start(
+            draft.young_mut().set_start(
                 collection.young_allocations.destination_offset + index,
                 start,
             )?;
         }
         if let Some(retained) = collection.retained_fragments.as_ref() {
-            initialize_collected_direct_space(
-                &mut draft, source, retained, collection, faults, &mut work,
-            )?;
+            draft.initialize_direct(source, retained, collection, faults, &mut work)?;
             for (index, start) in retained.destination_starts.iter().copied().enumerate() {
                 draft
-                    .core_mut()
-                    .young
+                    .young_mut()
                     .set_start(retained.destination_offset + index, start)?;
             }
         }
@@ -1949,7 +2104,7 @@ impl RegionSetOwner {
             source,
             &collection.young_survivors,
             collection,
-            &mut draft,
+            draft.destination_core(source),
             faults,
             &mut work,
             |destination_index, word| {
@@ -1974,7 +2129,7 @@ impl RegionSetOwner {
             dead_slots,
         } = Self::prepare_in_place_minor_cold_patches(
             source,
-            draft.core(),
+            draft.destination_core(source),
             collection,
             faults,
             &mut work,
@@ -1991,14 +2146,27 @@ impl RegionSetOwner {
         let rewritten_roots = rewrite_roots(
             roots,
             source,
-            draft.core(),
+            draft.destination_core(source),
             Some(collection),
             faults,
             &mut work,
         )?;
 
         faults.check(RelocationFaultPoint::BeforeCandidateValidation)?;
-        draft.validate_before_publication(Some(candidate_descriptor))?;
+        match &draft {
+            MinorCollectionDraft::Growing(draft) => {
+                draft.validate_before_publication(Some(candidate_descriptor))?;
+            }
+            MinorCollectionDraft::Retained(stage) => {
+                validate_canonical_descriptor_for_build(candidate_descriptor)?;
+                if stage.young.words.len() != candidate_descriptor.young_capacity
+                    || stage.young.starts.len()
+                        != packed_start_bytes(candidate_descriptor.young_capacity)?
+                {
+                    return Err(B5BuildRejection::InvalidAllocationLayout.into());
+                }
+            }
+        }
         // The preserved Old prefix and prepared index-preserving map cover
         // its retained Young edges without another whole-owner graph trace.
         faults.check(RelocationFaultPoint::AfterCandidateValidation)?;
@@ -2012,17 +2180,70 @@ impl RegionSetOwner {
             &trace.retained_fragment_cold,
             trace.reachability.minor_cold.as_ref(),
         )?;
-        draft.core_mut().physical_binary_stock = expected_binary_vheap;
-        draft.core_mut().old_direct_object_count = source
+        let old_objects = source
             .core
             .old_direct_object_count
             .checked_add(collection.young_survivors.live_objects)
             .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
-        let candidate = draft.publish_with_heap_word_stock(candidate_stock);
-        let retained_fragment_spans =
-            prepare_retained_fragment_remaps(source, &candidate, collection, fragments)?;
+        let (destination, generation, layout_generation, owner_count) = match draft {
+            MinorCollectionDraft::Growing(mut draft) => {
+                draft.core_mut().physical_binary_stock = expected_binary_vheap;
+                draft.core_mut().old_direct_object_count = old_objects;
+                let generation = draft.core().marker.generation();
+                let layout = draft.core().layout_generation;
+                (
+                    PreparedB5MinorDestination::Growing(
+                        draft.publish_with_heap_word_stock(candidate_stock),
+                    ),
+                    generation,
+                    layout,
+                    2,
+                )
+            }
+            MinorCollectionDraft::Retained(mut stage) => {
+                stage.heap_word_stock = candidate_stock;
+                stage.physical_binary_stock = expected_binary_vheap;
+                stage.old_direct_object_count = old_objects;
+                let generation = stage.marker.generation();
+                let layout = stage.layout_generation;
+                (
+                    PreparedB5MinorDestination::Retained(stage),
+                    generation,
+                    layout,
+                    1,
+                )
+            }
+        };
+        let retained_fragment_spans = prepare_retained_fragment_remaps(
+            source,
+            generation,
+            layout_generation,
+            collection,
+            fragments,
+        )?;
         faults.check(RelocationFaultPoint::BeforeSwap)?;
 
+        let dead_slot_count = dead_slots.len();
+        let minor = PreparedB5Minor {
+            descriptor: replacement,
+            retained_young: collection.retain_young.then_some((
+                source.descriptor.young_capacity,
+                source.descriptor.young_len,
+            )),
+            promoted_words,
+            promoted_starts,
+            cold_word_patches,
+            slot_updates,
+            dead_slots,
+        };
+        let candidate = match destination {
+            PreparedB5MinorDestination::Growing(candidate) => {
+                PreparedB5CollectionCandidate::GrowingMinor { candidate, minor }
+            }
+            PreparedB5MinorDestination::Retained(destination) => {
+                PreparedB5CollectionCandidate::RetainedMinor { destination, minor }
+            }
+        };
         Ok(PreparedB5Collection {
             candidate,
             roots: rewritten_roots,
@@ -2046,13 +2267,13 @@ impl RegionSetOwner {
                 reachable_descriptors: source
                     .core
                     .cold_occupied
-                    .checked_sub(dead_slots.len())
+                    .checked_sub(dead_slot_count)
                     .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?,
                 roots_rewritten: roots.len(),
                 interior_words_rewritten: work.interior_words_rewritten,
                 direct_references_rewritten: work.direct_references_rewritten,
                 cold_references_rewritten: work.cold_references_validated,
-                region_set_allocations_live_before_swap: 2,
+                region_set_allocations_live_before_swap: owner_count,
                 binary_vheap: expected_binary_vheap,
                 young_binary_policy_words: policy_words_after(
                     B5CollectionMode::Minor,
@@ -2071,18 +2292,6 @@ impl RegionSetOwner {
                 excluded: trace.excluded,
             },
             retirement: source.retirement_plan(),
-            in_place_minor: Some(PreparedB5Minor {
-                descriptor: replacement,
-                retained_young: collection.retain_young.then_some((
-                    source.descriptor.young_capacity,
-                    source.descriptor.young_len,
-                )),
-                promoted_words,
-                promoted_starts,
-                cold_word_patches,
-                slot_updates,
-                dead_slots,
-            }),
             retained_fragment_spans,
         })
     }
@@ -2095,7 +2304,7 @@ impl RegionSetOwner {
         source: &LiveB5Source<'_>,
         direct: &DirectCollectionPlan,
         collection: &B5CollectionPlan,
-        draft: &mut B5Draft,
+        destination: &RegionSetCore,
         faults: &RelocationFaultSelector,
         work: &mut B5RelocationWork,
         mut write: impl FnMut(usize, ObjectStorageWord) -> Result<(), B5RelocationRejection>,
@@ -2115,11 +2324,12 @@ impl RegionSetOwner {
             }
             if let Some(view) = DirectMapAllocationView::at(source, space, source_index)? {
                 let map_end = view.end();
+                let mut destination = destination;
                 let next_source_index = rewrite_direct_map_allocation_fields(
                     source,
                     &view,
                     destination_index,
-                    draft,
+                    &mut destination,
                     |field, destination, work| {
                         if direct.destination_space == DirectSpace::Old {
                             validate_minor_promoted_map_field(source, collection, field)?;
@@ -2170,7 +2380,7 @@ impl RegionSetOwner {
                         let rewritten = source.rewrite_collected_execution_word(
                             child,
                             location,
-                            draft.core(),
+                            destination,
                             collection,
                             work,
                         )?;
@@ -2293,7 +2503,7 @@ impl RegionSetOwner {
                             ObjectStorageWord::execution(source.rewrite_collected_execution_word(
                                 child,
                                 location,
-                                draft.core(),
+                                destination,
                                 collection,
                                 work,
                             )?)
@@ -2788,7 +2998,8 @@ fn seed_trace_retained_fragments(
 
 fn prepare_retained_fragment_remaps(
     source: &LiveB5Source<'_>,
-    candidate: &RegionSetOwner,
+    generation: RegionOwnerGeneration,
+    layout_generation: u64,
     collection: &B5CollectionPlan,
     fragments: &dyn RegionSetRetainedFragmentSource,
 ) -> Result<Box<[RegionSetLiteralAreaFragmentSpan]>, B5RelocationRejection> {
@@ -2796,10 +3007,6 @@ fn prepare_retained_fragment_remaps(
     if count == 0 {
         return Ok(Box::new([]));
     }
-    let destination = candidate
-        .core
-        .as_deref()
-        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
     let mut spans = Vec::new();
     spans
         .try_reserve_exact(count)
@@ -2808,7 +3015,12 @@ fn prepare_retained_fragment_remaps(
         let original = fragments
             .retained_fragment_span(index)
             .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
-        spans.push(original.prepare_collection_remap(source, destination, collection)?);
+        spans.push(original.prepare_collection_remap(
+            source,
+            generation,
+            layout_generation,
+            collection,
+        )?);
     }
     finish_exact_box(spans, count).map_err(|_| B5RelocationRejection::TraversalAllocationFailure)
 }
@@ -4806,20 +5018,41 @@ fn direct_object_heap_words_with_purpose(
     Ok(words)
 }
 
+/// Checked address geometry for a moving draft or retained direct buffers.
+pub(super) trait DirectRewriteDestination {
+    fn destination_core(&self) -> &RegionSetCore;
+}
+
+impl DirectRewriteDestination for B5Draft {
+    fn destination_core(&self) -> &RegionSetCore {
+        self.core()
+    }
+}
+
+impl DirectRewriteDestination for &RegionSetCore {
+    fn destination_core(&self) -> &RegionSetCore {
+        self
+    }
+}
+
 /// Copy one typed map allocation, leaving its scalar/control fields untouched
 /// and rewriting only fields the map visitor qualifies as values or links.
 /// The writer owns the destination space and fault boundary for each word.
-pub(super) fn rewrite_direct_map_allocation_fields(
+pub(super) fn rewrite_direct_map_allocation_fields<Destination: DirectRewriteDestination>(
     source: &LiveB5Source<'_>,
     view: &DirectMapAllocationView<'_, '_>,
     destination_start: usize,
-    draft: &mut B5Draft,
+    draft: &mut Destination,
     mut rewrite_field: impl FnMut(
         DirectMapAllocationField,
         &RegionSetCore,
         &mut B5RelocationWork,
     ) -> Result<ObjectStorageWord, B5RelocationRejection>,
-    mut write: impl FnMut(&mut B5Draft, usize, ObjectStorageWord) -> Result<(), B5RelocationRejection>,
+    mut write: impl FnMut(
+        &mut Destination,
+        usize,
+        ObjectStorageWord,
+    ) -> Result<(), B5RelocationRejection>,
     work: &mut B5RelocationWork,
 ) -> Result<usize, B5RelocationRejection> {
     let source_space = view.space();
@@ -4850,7 +5083,7 @@ pub(super) fn rewrite_direct_map_allocation_fields(
             destination_index += 1;
         }
 
-        let word = rewrite_field(field, draft.core(), work)?;
+        let word = rewrite_field(field, draft.destination_core(), work)?;
         write(draft, destination_index, word)?;
         account_direct_map_interior(source_index, source_start, boxed, work)?;
         source_index += 1;

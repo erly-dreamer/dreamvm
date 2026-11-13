@@ -917,7 +917,11 @@ writer's marked facts instead of reconstructing that same graph again.
 Minor collection preserves the source core and its existing Old direct and
 cold storage. When the admitted Young capacity is unchanged and its final
 physical live prefix leaves vacant space, it stages the complete Young image
-and rewrites before committing into the original initialized buffer. Obsolete
+and rewrites before committing into the original initialized buffer. When
+Old capacity is also unchanged, this staging owns only the Young word/start
+buffers and next publication metadata, without creating a temporary RegionSet
+core or owner. Growth retains the initialized replacement destination. Both
+forms use the same checked field and private-map rewrite authorities. Obsolete
 used words and starts become vacant; the unused suffix stays initialized. Publication and layout generations advance even when the Young
 address is retained. A full Young prefix or a larger selected floor uses the
 replacement path. Root rewrites, Young survivors and Young cold-slot updates

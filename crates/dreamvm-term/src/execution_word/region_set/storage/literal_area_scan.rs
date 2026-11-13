@@ -235,7 +235,8 @@ impl RegionSetLiteralAreaFragmentSpan {
     pub(super) fn prepare_collection_remap(
         &self,
         source: &LiveB5Source<'_>,
-        destination: &RegionSetCore,
+        generation: RegionOwnerGeneration,
+        layout_generation: u64,
         collection: &B5CollectionPlan,
     ) -> Result<Self, B5RelocationRejection> {
         if source.marker().generation() != self.owner_generation()
@@ -342,8 +343,8 @@ impl RegionSetLiteralAreaFragmentSpan {
         let cold_loci = finish_exact_build_box(cold_loci, cold_count)
             .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
         let data = RegionSetLiteralAreaFragmentSpanData {
-            owner_generation: destination.marker.generation(),
-            layout_generation: destination.layout_generation,
+            owner_generation: generation,
+            layout_generation,
             direct_start: first.direct_start,
             direct_end: first.direct_end,
             first_cold_end: first.cold_end,

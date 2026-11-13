@@ -299,7 +299,10 @@ pub(super) struct DirectBuffer {
 }
 
 impl DirectBuffer {
-    fn prepare(capacity: usize, allocator: &OriginAllocator) -> Result<Self, B5BuildRejection> {
+    pub(super) fn prepare(
+        capacity: usize,
+        allocator: &OriginAllocator,
+    ) -> Result<Self, B5BuildRejection> {
         let start_bytes = packed_start_bytes(capacity)?;
         let mut words = ControlVec::new_in(allocator.clone());
         words

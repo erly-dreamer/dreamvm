@@ -743,9 +743,11 @@ fn minor_retains_young_backing_clears_odd_tail_and_grows_when_required() {
     assert_eq!(owner_projection_state(&failed.owner), before);
     let mut owner = failed.owner;
     let mut roots = vec![root];
+    let owner_allocations = test_lifecycle().allocation_attempts;
     let commit = owner
         .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
         .unwrap();
+    assert_eq!(test_lifecycle().allocation_attempts, owner_allocations);
     assert_eq!(commit.report.reachable_young_words, 3);
     assert!(!before_identity.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
     let source = LiveB5Source::open(&owner).unwrap();

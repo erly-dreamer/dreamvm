@@ -6604,12 +6604,28 @@ impl core::fmt::Debug for RegionSetDeferredCollection {
     }
 }
 
+enum PreparedB5CollectionCandidate {
+    Replacement(RegionSetOwner),
+    GrowingMinor {
+        candidate: RegionSetOwner,
+        minor: PreparedB5Minor,
+    },
+    RetainedMinor {
+        destination: collection::RetainedYoungCollectionDraft,
+        minor: PreparedB5Minor,
+    },
+}
+
+enum PreparedB5MinorDestination {
+    Growing(RegionSetOwner),
+    Retained(collection::RetainedYoungCollectionDraft),
+}
+
 struct PreparedB5Collection {
-    candidate: RegionSetOwner,
+    candidate: PreparedB5CollectionCandidate,
     roots: Box<[ExecutionWord]>,
     report: B5CollectionReport,
     retirement: B5RetirementPlan,
-    in_place_minor: Option<PreparedB5Minor>,
     retained_fragment_spans: Box<[RegionSetLiteralAreaFragmentSpan]>,
 }
 

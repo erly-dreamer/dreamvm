@@ -1731,8 +1731,18 @@ fn b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners() {
             &RelocationFaultSelector::default(),
         )
         .expect("the complete reachable graph prepares");
+    let PreparedB5Collection {
+        candidate: PreparedB5CollectionCandidate::Replacement(mut candidate),
+        roots,
+        report,
+        retirement,
+        ..
+    } = prepared
+    else {
+        panic!("Preserve collection must prepare a complete replacement");
+    };
     let original_bytes = owner.requested_bytes().unwrap();
-    let replacement_bytes = prepared.candidate.requested_bytes().unwrap();
+    let replacement_bytes = candidate.requested_bytes().unwrap();
     // Both B5 allocations are live at this preparation boundary. Their
     // requested-byte peak excludes collector scratch and shared backing.
     let overlap_bytes = original_bytes.checked_add(replacement_bytes).unwrap();
@@ -1745,14 +1755,6 @@ fn b5_miri_stopped_collection_compacts_cycles_and_retires_unreachable_owners() {
     assert_eq!(overlap.deallocations, 0);
     assert_eq!(overlap.initialized_records_dropped, 0);
 
-    assert!(prepared.in_place_minor.is_none());
-    let PreparedB5Collection {
-        mut candidate,
-        roots,
-        report,
-        retirement,
-        ..
-    } = prepared;
     let retirement_incident = owner.commit_stopped_replacement(
         &mut candidate,
         retirement,
@@ -2590,9 +2592,14 @@ fn b5_collection_modes_preserve_minor_slots_and_replace_dead_full_sources() {
         }
         assert_eq!(success.retirement_incident, None);
         let lifecycle = test_lifecycle();
-        assert_eq!(lifecycle.allocation_attempts, 1);
-        assert_eq!(lifecycle.allocations, 1);
-        assert_eq!(lifecycle.deallocations, 1);
+        let replacement_owners = usize::from(mode != B5CollectionMode::Minor);
+        assert_eq!(lifecycle.allocation_attempts, replacement_owners);
+        assert_eq!(lifecycle.allocations, replacement_owners);
+        assert_eq!(lifecycle.deallocations, replacement_owners);
+        assert_eq!(
+            success.report.region_set_allocations_live_before_swap,
+            1 + replacement_owners
+        );
         assert_eq!(lifecycle.initialized_records_dropped, 8);
         assert_eq!(lifecycle.relocation_commits, 1);
         success.owner.close();
