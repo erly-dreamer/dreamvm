@@ -5481,7 +5481,7 @@ mod tests {
                     .instructions
                     .get(call_offset)
                     .is_some_and(|instruction| {
-                        let Instruction::CallExt { dest, .. } = instruction else {
+                        let dreamvm_ir::Instruction::CallExt { dest, .. } = instruction else {
                             return false;
                         };
                         activated

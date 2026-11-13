@@ -227,15 +227,15 @@ impl ActivatedExecutionModule {
     /// can mint an executable wrapper. All validation and retained allocation
     /// complete before the wrapper can enter a registry slot.
     pub(crate) fn prepare_candidate(
-        _authority: crate::registry::ModuleActivationBindingAuthority,
+        authority: crate::registry::ModuleActivationBindingAuthority,
         vm: &VmIdentityDomain,
         code_server_id: NonZeroU64,
         generation: NonZeroU64,
         module: Arc<DreamModule>,
         activated_atoms: Vec<AtomIndex>,
         cohort: ActivatedModuleLiteralCohort,
-        links: Arc<crate::CodeServerLinkDirectory>,
     ) -> Result<Arc<Self>, ActivatedExecutionModuleBuildRejection> {
+        let links = authority.into_links();
         let atom_image_len = module.atom_image.len();
         if atom_image_len != activated_atoms.len() {
             return Err(ActivatedExecutionModuleBuildRejection::AtomImageArity {

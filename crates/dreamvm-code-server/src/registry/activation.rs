@@ -182,9 +182,15 @@ pub struct ModuleActivationClaim {
     pub(super) links: Arc<super::CodeServerLinkDirectory>,
 }
 
-/// Unforgeable witness that the exact claim invoked wrapper preparation.
+/// Unforgeable witness carrying the exact claim's code-link directory.
 pub(crate) struct ModuleActivationBindingAuthority {
-    _private: (),
+    links: Arc<super::CodeServerLinkDirectory>,
+}
+
+impl ModuleActivationBindingAuthority {
+    pub(crate) fn into_links(self) -> Arc<super::CodeServerLinkDirectory> {
+        self.links
+    }
 }
 
 /// Why an exact claim could not prepare its activated executable owner.
@@ -546,14 +552,15 @@ impl ModuleActivationClaim {
             )
             .map_err(ModuleActivationFailure::Literal)?;
         let activated = crate::activated_module::ActivatedExecutionModule::prepare_candidate(
-            ModuleActivationBindingAuthority { _private: () },
+            ModuleActivationBindingAuthority {
+                links: Arc::clone(&self.links),
+            },
             self.domain.identity(),
             self.code_server_id,
             self.generation,
             Arc::clone(&payload.module),
             activated_atoms,
             literals,
-            Arc::clone(&self.links),
         )
         .map_err(Self::map_build_rejection)?;
         self.ensure_preparation_open()?;
