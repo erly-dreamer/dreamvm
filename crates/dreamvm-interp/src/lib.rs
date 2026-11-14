@@ -20414,6 +20414,19 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         // canonical scheduler settlement.
                         return Ok(InlineStatelessBifSettlement::Pending(invocation));
                     }
+                    invocation @ ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnEtfDecode { .. },
+                        ..
+                    } => {
+                        let outcome = self
+                            .process
+                            .settle_inline_etf_decode(target, invocation, context, ctx.atom_table)
+                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                        return Ok(match outcome {
+                            None => InlineStatelessBifSettlement::Replay,
+                            Some(invocation) => InlineStatelessBifSettlement::Pending(invocation),
+                        });
+                    }
                     invocation => {
                         let atoms = ctx.atom_table;
                         let outcome = ctx
