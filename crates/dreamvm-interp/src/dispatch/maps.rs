@@ -1140,6 +1140,7 @@ impl ProcessImpl {
                             ActivatedInlineMapValue::Atom(name) => atom_table
                                 .and_then(|table| table.existing(name))
                                 .and_then(|idx| terms.atom_word(&idx).ok()),
+                            ActivatedInlineMapValue::Resident(word) => Some(word),
                             ActivatedInlineMapValue::Compound => None,
                         };
                         ResidentInlineMapQuery::Present(word)
@@ -1150,7 +1151,8 @@ impl ProcessImpl {
                         loan.with_term_ref(*key, |key| {
                             map_literal
                                 .with_term_ref(|map| {
-                                    project_value(map.exact_map_query_bounded(
+                                    project_value(loan.exact_activated_map_query_bounded(
+                                        &map,
                                         ResidentInlineMapKey::Resident(&key),
                                     ))
                                 })
@@ -1159,18 +1161,23 @@ impl ProcessImpl {
                         .ok()
                         .flatten()
                     }),
-                    LexicalSemanticOperand::Activated(key_literal) => map_literal
-                        .with_term_ref(|map| {
-                            key_literal
-                                .with_term_ref(|key| {
-                                    project_value(map.exact_map_query_bounded(
-                                        ResidentInlineMapKey::Activated(&key),
-                                    ))
+                    LexicalSemanticOperand::Activated(key_literal) => {
+                        terms.with_term_read_loan(|loan| {
+                            map_literal
+                                .with_term_ref(|map| {
+                                    key_literal
+                                        .with_term_ref(|key| {
+                                            project_value(loan.exact_activated_map_query_bounded(
+                                                &map,
+                                                ResidentInlineMapKey::Activated(&key),
+                                            ))
+                                        })
+                                        .ok()
                                 })
                                 .ok()
+                                .flatten()
                         })
-                        .ok()
-                        .flatten(),
+                    }
                 }
             }
         })

@@ -365,6 +365,20 @@ impl PersistentFragmentSemanticEdge {
         self.owner.fragment_identity()
     }
 
+    pub(super) fn literal_copy_origin_step_borrowed(
+        &self,
+        resolved: ResolvedFragmentRoot,
+        index: usize,
+    ) -> Option<
+        Option<(
+            &super::fragment_lifecycle::ImmutableLiteralSourceOrigin,
+            ResolvedFragmentRoot,
+        )>,
+    > {
+        self.owner
+            .literal_copy_origin_step_borrowed(resolved, index)
+    }
+
     pub(super) fn literal_copy_origin_step(
         &self,
         resolved: ResolvedFragmentRoot,

@@ -90,13 +90,15 @@ impl<'key> ImmediateKey<'key> {
     }
 }
 
-/// Immediate scalar or compound marker returned by a bounded activated-literal map query.
+/// Immediate value, loan-qualified resident word, or compound marker from a literal-map query.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ActivatedInlineMapValue<'map> {
     Small(i64),
     Nil,
     Atom(&'map str),
+    /// Existing value qualified by the destination read loan.
+    Resident(ExecutionWord),
     Compound,
 }
 
@@ -109,6 +111,30 @@ pub enum ActivatedInlineMapQuery<'map> {
     Undecided,
 }
 
+impl RegionSetTermReadLoan<'_> {
+    /// Query an activated map and reuse a compound value already bound here.
+    ///
+    /// Returned resident words belong to this loan's original owner. Missing
+    /// bindings keep the compound marker for the ordinary importing path.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn exact_activated_map_query_bounded<'map>(
+        &self,
+        map: &'map ActivatedModuleLiteralTermRef<'_>,
+        key: RegionSetInlineMapKey<'_, '_>,
+    ) -> ActivatedInlineMapQuery<'map> {
+        if let RegionSetInlineMapKey::Resident(key) = key
+            && !core::ptr::eq(self.owner, key.owner)
+        {
+            return ActivatedInlineMapQuery::Undecided;
+        }
+        let Ok(destination) = self.owner.live_header() else {
+            return ActivatedInlineMapQuery::Undecided;
+        };
+        map.exact_map_query_bounded_in(key, Some(destination))
+    }
+}
+
 impl<'map> ActivatedModuleLiteralTermRef<'map> {
     /// Decide whether this activated literal map holds `key`, and project an
     /// immediate value when present, without allocating or yielding.
@@ -118,11 +144,21 @@ impl<'map> ActivatedModuleLiteralTermRef<'map> {
         &self,
         key: RegionSetInlineMapKey<'_, '_>,
     ) -> ActivatedInlineMapQuery<'_> {
+        self.exact_map_query_bounded_in(key, None)
+    }
+
+    fn exact_map_query_bounded_in(
+        &self,
+        key: RegionSetInlineMapKey<'_, '_>,
+        destination: Option<&RegionSetCore>,
+    ) -> ActivatedInlineMapQuery<'_> {
         match key {
             RegionSetInlineMapKey::Resident(key) => key
                 .semantic_source()
-                .and_then(|key| self.activated_map_query_bounded(&key)),
-            RegionSetInlineMapKey::Activated(key) => self.activated_map_query_bounded(key),
+                .and_then(|key| self.activated_map_query_bounded(&key, destination)),
+            RegionSetInlineMapKey::Activated(key) => {
+                self.activated_map_query_bounded(key, destination)
+            }
         }
         .unwrap_or(ActivatedInlineMapQuery::Undecided)
     }
@@ -142,9 +178,37 @@ impl<'map> ActivatedModuleLiteralTermRef<'map> {
         }
     }
 
+    fn classify_bound_map_value<'a>(
+        value: SemanticValue<'a, PreparedSemanticObject>,
+        destination: Option<&RegionSetCore>,
+        work: &mut InlineWork,
+        origin: impl FnOnce(
+            &mut InlineWork,
+        ) -> Result<
+            Option<(&'a ImmutableLiteralSourceOrigin, ResolvedFragmentRoot)>,
+            PersistentMapRejection,
+        >,
+    ) -> Result<ActivatedInlineMapValue<'a>, PersistentMapRejection> {
+        let value = Self::classify_inline_value(value);
+        if value != ActivatedInlineMapValue::Compound {
+            return Ok(value);
+        }
+        let Some(destination) = destination else {
+            return Ok(value);
+        };
+        let Some((origin, root)) = origin(work)? else {
+            return Ok(value);
+        };
+        Ok(destination
+            .lookup_literal_area_origin(origin, root)
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?
+            .map_or(value, ActivatedInlineMapValue::Resident))
+    }
+
     fn activated_map_query_bounded<'a, Key>(
         &'a self,
         key: &Key,
+        destination: Option<&RegionSetCore>,
     ) -> Result<ActivatedInlineMapQuery<'a>, PersistentMapRejection>
     where
         Key: ExactMapKeySemanticSource,
@@ -197,7 +261,14 @@ impl<'map> ActivatedModuleLiteralTermRef<'map> {
                                 Some(true) => {
                                     let value = self.map_entry_value(entry.value())?;
                                     Ok(ActivatedInlineMapQuery::Present(
-                                        Self::classify_inline_value(value),
+                                        Self::classify_bound_map_value(
+                                            value,
+                                            destination,
+                                            &mut work,
+                                            |work| {
+                                                self.map_entry_literal_origin(entry.value(), work)
+                                            },
+                                        )?,
                                     ))
                                 }
                             };
@@ -229,7 +300,12 @@ impl<'map> ActivatedModuleLiteralTermRef<'map> {
                             Some(true) => {
                                 let value = self.map_entry_value(entry.value())?;
                                 return Ok(ActivatedInlineMapQuery::Present(
-                                    Self::classify_inline_value(value),
+                                    Self::classify_bound_map_value(
+                                        value,
+                                        destination,
+                                        &mut work,
+                                        |work| self.map_entry_literal_origin(entry.value(), work),
+                                    )?,
                                 ));
                             }
                         }
@@ -274,7 +350,9 @@ impl<'map> ActivatedModuleLiteralTermRef<'map> {
                     .ok_or(PersistentMapRejection::CounterOverflow)?;
                 let value = self.object_field_value(map_object, value_index)?;
                 return Ok(ActivatedInlineMapQuery::Present(
-                    Self::classify_inline_value(value),
+                    Self::classify_bound_map_value(value, destination, &mut work, |work| {
+                        self.map_field_literal_origin(map_object, value_index, work)
+                    })?,
                 ));
             }
         }

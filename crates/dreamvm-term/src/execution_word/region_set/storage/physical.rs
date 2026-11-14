@@ -651,6 +651,31 @@ impl RegionSetCore {
             .expect("the replacement lease retains its original stock seat");
     }
 
+    pub(super) fn lookup_literal_area_origin(
+        &self,
+        origin: &ImmutableLiteralSourceOrigin,
+        root: ResolvedFragmentRoot,
+    ) -> Result<Option<ExecutionWord>, FragmentHeapCopyRejection> {
+        if !origin.belongs_to_vm(&self.vm) {
+            return Ok(None);
+        }
+        let Some(area) = origin.resident_area() else {
+            return Ok(None);
+        };
+        if !area.belongs_to_vm(&self.vm)
+            || area.fragment_identity() != origin.fragment_identity()
+            || !area.contains_public_root(root)
+        {
+            return Ok(None);
+        }
+        let Some(slot) = self.lookup_literal_area_slot(&area)? else {
+            return Ok(None);
+        };
+        area.external_word_for_root(slot, root)
+            .map(Some)
+            .ok_or(FragmentHeapCopyRejection::InvalidReference)
+    }
+
     pub(super) fn lookup_borrowed_literal_origin(
         &self,
         qualification: &Arc<ModuleLiteralSourceQualification>,

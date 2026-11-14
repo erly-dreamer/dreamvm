@@ -390,6 +390,14 @@ require import and therefore have no resident word. A complete Flat scan can
 establish absence. Unsupported keys, exhausted work and unreadable storage
 remain `Undecided`, leaving the instruction unchanged for its resumable path.
 An optimization cannot certify a miss from an incomplete scan.
+A destination read loan can also return the original word of an activated
+map's compound value when that exact Area is already bound. Borrowed source
+provenance, VM identity, public object location and the current binding are
+checked before publication. A child-only import supplies the same whole-Area
+binding; closed admission does not revoke it. Nested Store projections require
+an unambiguous original object location within the shared work budget. Missing,
+ambiguous or exhausted value projections keep their importing fallback. The
+ownerless semantic query continues returning a compound marker.
 
 Map iteration preserves canonical route and collision topology. Physical
 Flat order uses registry order for the top-level atom run and exact term

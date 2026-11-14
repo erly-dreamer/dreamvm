@@ -557,8 +557,12 @@ GetMapElements, HasMapFields and key-test BIFs share the resident query holder.
 For Direct and literal-area HAMTs they consume the term owner's routed
 presence result; only value queries project the matched value. Key-only
 terminals clear the selection without importing a value. Flat and activated
-maps keep their existing membership paths. Mutation consumers that require
-physical pair ordinals retain their separate membership contract.
+maps keep their existing membership paths. An activated map can return its
+original compound value directly through the destination term read loan when
+the process already retains the source Area. An unbound or unsupported value
+continues through the importing holder; no read creates an Area admission.
+Mutation consumers that require physical pair ordinals retain their separate
+membership contract.
 
 Native records retain the exact defining activated generation, including
 foreign definitions and defaults. Validation preserves OTP's ordering between

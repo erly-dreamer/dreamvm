@@ -8941,7 +8941,6 @@ impl PersistentSemanticForest {
 
     /// Project original Entry/Fragment roles before the semantic reader can
     /// replace boxed scalars or physical map heads with their semantic values.
-    #[cfg(test)]
     pub(super) fn literal_object_field_projection(
         &self,
         object: PreparedSemanticObject,
@@ -9258,6 +9257,94 @@ impl ExactMapKeySemanticSource for PersistentSemanticForestRoot<'_> {
 }
 
 impl PersistentSemanticForestRoot<'_> {
+    fn literal_origin_for_projection(
+        &self,
+        projection: PersistentLiteralProjection<'_>,
+        work: &mut InlineWork,
+    ) -> Result<
+        Option<(
+            &super::fragment_lifecycle::ImmutableLiteralSourceOrigin,
+            ResolvedFragmentRoot,
+        )>,
+        PersistentMapRejection,
+    > {
+        let (owner, object) = match projection {
+            PersistentLiteralProjection::Fragment { owner, object, .. } => (owner, object),
+            PersistentLiteralProjection::Store { store } => {
+                // A canonical nested Store may replace its original physical
+                // map role. Reuse only an unambiguous original locus, with all
+                // metadata inspection charged to the same bounded query.
+                let mut selected = None;
+                for (&(owner, object), &mapped) in &self.forest.fragment_map_store_overrides {
+                    if !work.charge(1) {
+                        return Ok(None);
+                    }
+                    if mapped == store {
+                        let locus = (owner.0, object);
+                        if selected.is_some_and(|prior| prior != locus) {
+                            return Ok(None);
+                        }
+                        selected = Some(locus);
+                    }
+                }
+                let Some(locus) = selected else {
+                    return Ok(None);
+                };
+                locus
+            }
+            _ => return Ok(None),
+        };
+        let edge = self
+            .forest
+            .fragment_edges
+            .get(owner)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let mut index = 0;
+        while work.charge(1) {
+            match edge.literal_copy_origin_step_borrowed(object, index) {
+                Some(None) => return Ok(None),
+                Some(Some(origin)) => return Ok(Some(origin)),
+                None => index += 1,
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn map_entry_literal_origin<'a>(
+        &'a self,
+        root: &'a PersistentRoot,
+        work: &mut InlineWork,
+    ) -> Result<
+        Option<(
+            &'a super::fragment_lifecycle::ImmutableLiteralSourceOrigin,
+            ResolvedFragmentRoot,
+        )>,
+        PersistentMapRejection,
+    > {
+        self.literal_origin_for_projection(
+            self.forest.literal_persistent_root_projection(root)?,
+            work,
+        )
+    }
+
+    pub(super) fn map_field_literal_origin(
+        &self,
+        object: PreparedSemanticObject,
+        index: usize,
+        work: &mut InlineWork,
+    ) -> Result<
+        Option<(
+            &super::fragment_lifecycle::ImmutableLiteralSourceOrigin,
+            ResolvedFragmentRoot,
+        )>,
+        PersistentMapRejection,
+    > {
+        self.literal_origin_for_projection(
+            self.forest.literal_object_field_projection(object, index)?,
+            work,
+        )
+    }
+
     pub(super) fn map_entry_value<'a>(
         &'a self,
         root: &'a PersistentRoot,

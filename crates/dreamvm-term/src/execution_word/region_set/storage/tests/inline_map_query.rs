@@ -1146,3 +1146,203 @@ proptest::proptest! {
         check_flat(keys.into_iter().filter(|s| !has_map(s)).collect());
     }
 }
+
+#[test]
+fn activated_compound_map_values_reuse_only_the_current_area_binding() {
+    use erly_etf::Term as EtfTerm;
+    fn project(
+        map: &crate::ActivatedModuleLiteralTermRef<'_>,
+        loan: &RegionSetTermReadLoan<'_>,
+        key: RegionSetInlineMapKey<'_, '_>,
+    ) -> Option<ExecutionWord> {
+        // Without the destination loan, the semantic view grants no
+        // resident-word authority even when this process has a binding.
+        assert_eq!(
+            map.exact_map_query_bounded(key),
+            ActivatedInlineMapQuery::Present(ActivatedInlineMapValue::Compound)
+        );
+        match loan.exact_activated_map_query_bounded(map, key) {
+            ActivatedInlineMapQuery::Present(ActivatedInlineMapValue::Resident(word)) => Some(word),
+            ActivatedInlineMapQuery::Present(ActivatedInlineMapValue::Compound) => None,
+            other => panic!("the selected compound key must be present: {other:?}"),
+        }
+    }
+    fn lookup(
+        owner: &RegionSetOwner,
+        map: &crate::ActivatedModuleLiteralSelection<'_>,
+        key: i64,
+        literal_key: Option<&crate::ActivatedModuleLiteralSelection<'_>>,
+    ) -> Option<ExecutionWord> {
+        map.with_term_ref(|map| {
+            owner.with_owner_term_read_loan(|loan| match literal_key {
+                Some(key) => key
+                    .with_term_ref(|key| {
+                        project(&map, loan, RegionSetInlineMapKey::Activated(&key))
+                    })
+                    .unwrap(),
+                None => loan
+                    .with_term_ref(ExecutionWord::small(key).unwrap(), |key| {
+                        project(&map, loan, RegionSetInlineMapKey::Resident(&key))
+                    })
+                    .unwrap(),
+            })
+        })
+        .unwrap()
+    }
+    for large in [false, true] {
+        let domain = Domain::new();
+        let values = [
+            EtfTerm::Tuple(vec![EtfTerm::SmallInteger(7)]),
+            EtfTerm::List {
+                elements: vec![EtfTerm::SmallInteger(8), EtfTerm::SmallInteger(9)],
+                tail: Box::new(EtfTerm::Nil),
+            },
+            EtfTerm::Binary(vec![42; 100]),
+            EtfTerm::Map(
+                (0..35)
+                    .map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key + 1)))
+                    .collect(),
+            ),
+            EtfTerm::Map(
+                (0..35)
+                    .map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key + 1)))
+                    .collect(),
+            ),
+            EtfTerm::Float(erly_etf::EtfFloat::try_from(3.5).unwrap()),
+        ];
+        let mut pairs = values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| (EtfTerm::SmallInteger(index as u8), value.clone()))
+            .collect::<Vec<_>>();
+        if large {
+            pairs.extend(
+                (64..99).map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key))),
+            );
+        }
+        let mut terms = vec![EtfTerm::Map(pairs)];
+        terms.extend((0..values.len()).map(|key| EtfTerm::SmallInteger(key as u8)));
+        // Bind one child role only. The map itself is never imported; that
+        // one live Area seat covers the remaining original public children.
+        let child_role = terms.len();
+        terms.push(values[0].clone());
+        let activate = |lease: &SchedulerTermLease| {
+            let inputs = terms
+                .iter()
+                .map(ModuleLiteralInput::etf)
+                .collect::<Vec<_>>();
+            let cohort = lease
+                .activate_module_literal_image(
+                    &inputs,
+                    module_literal_activation_identity(),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
+                .unwrap();
+            cohort.enable_literal_area_admission_for_test();
+            cohort
+        };
+        let cohort = activate(&domain.lease);
+        let selection = cohort.select_role(&cohort.roles()[0]).unwrap();
+        let unrelated = activate(&domain.lease);
+        let unrelated_selection = unrelated.select_role(&unrelated.roles()[0]).unwrap();
+        let foreign_domain = Domain::new();
+        let foreign = activate(&foreign_domain.lease);
+        let foreign_selection = foreign.select_role(&foreign.roles()[0]).unwrap();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let other_owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let before = owner_projection_state(&owner);
+        for key in 0..values.len() {
+            assert_eq!(lookup(&owner, &selection, key as i64, None), None);
+        }
+        assert_eq!(owner_projection_state(&owner), before);
+        let commit = owner
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                Box::new([]),
+                prepare_module_literal_batch(&cohort, &[child_role], &domain.lease),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let map_word = owner
+            .reused_module_literal_word(&selection)
+            .expect("one child import binds the original Area for all public roots");
+        assert_ne!(map_word, commit.exported_roots[0]);
+        let mut roots = vec![map_word, commit.exported_roots[0]];
+        drop(commit.literal_area_admissions);
+        let area = owner
+            .live_header()
+            .unwrap()
+            .cold
+            .iter()
+            .find_map(|slot| match &slot.record {
+                ColdRecord::LiteralArea(area) => Some(area.clone()),
+                _ => None,
+            })
+            .unwrap();
+        // Closing new admission cannot revoke the binding already owned here.
+        area.close_admission();
+        for kind in [
+            RegionSetCollectionKind::Minor,
+            RegionSetCollectionKind::Full,
+            RegionSetCollectionKind::Hibernate,
+        ] {
+            owner
+                .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                .unwrap();
+            let before = owner_projection_state(&owner);
+            for key in 0..values.len() {
+                let key_word = ExecutionWord::small(key as i64).unwrap();
+                let expected = owner.with_owner_term_read_loan(|loan| {
+                    loan.with_term_ref_pair(roots[0], key_word, |map, key| {
+                        match map.exact_map_query_bounded(RegionSetInlineMapKey::Resident(&key)) {
+                            RegionSetInlineMapQuery::Present(Some(word)) => word,
+                            other => {
+                                panic!("the original Area map must retain its value: {other:?}")
+                            }
+                        }
+                    })
+                    .unwrap()
+                });
+                assert_eq!(
+                    lookup(&owner, &selection, key as i64, None),
+                    Some(expected),
+                    "large={large}, key={key}, collection={kind:?}"
+                );
+                let literal_key = cohort.select_role(&cohort.roles()[key + 1]).unwrap();
+                assert_eq!(
+                    lookup(&owner, &selection, key as i64, Some(&literal_key)),
+                    Some(expected)
+                );
+                assert_eq!(lookup(&other_owner, &selection, key as i64, None), None);
+                assert_eq!(lookup(&owner, &unrelated_selection, key as i64, None), None);
+                assert_eq!(lookup(&owner, &foreign_selection, key as i64, None), None);
+            }
+            assert_eq!(owner_projection_state(&owner), before);
+        }
+        selection
+            .with_term_ref(|map| {
+                owner.with_owner_term_read_loan(|loan| {
+                    other_owner
+                        .with_owner_term_ref(ExecutionWord::small(0).unwrap(), |key| {
+                            assert_eq!(
+                                loan.exact_activated_map_query_bounded(
+                                    &map,
+                                    RegionSetInlineMapKey::Resident(&key)
+                                ),
+                                ActivatedInlineMapQuery::Undecided
+                            );
+                        })
+                        .unwrap();
+                })
+            })
+            .unwrap();
+        roots.clear();
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+            .unwrap();
+        assert!(owner.live_header().unwrap().literal_area_slots.is_empty());
+        assert_eq!(lookup(&owner, &selection, 0, None), None);
+        other_owner.close();
+        owner.close();
+    }
+}

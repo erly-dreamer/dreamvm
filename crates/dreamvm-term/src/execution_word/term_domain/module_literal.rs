@@ -1277,6 +1277,41 @@ impl ActivatedModuleLiteralSelection<'_> {
 }
 
 impl ActivatedModuleLiteralTermRef<'_> {
+    pub(in crate::execution_word) fn map_entry_literal_origin<'a>(
+        &'a self,
+        root: &'a PersistentRoot,
+        work: &mut super::super::persistent_map_store::InlineWork,
+    ) -> Result<
+        Option<(
+            &'a super::super::fragment_lifecycle::ImmutableLiteralSourceOrigin,
+            super::super::structural_fragment::ResolvedFragmentRoot,
+        )>,
+        PersistentMapRejection,
+    > {
+        let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        source.map_entry_literal_origin(root, work)
+    }
+
+    pub(in crate::execution_word) fn map_field_literal_origin(
+        &self,
+        object: PreparedSemanticObject,
+        index: usize,
+        work: &mut super::super::persistent_map_store::InlineWork,
+    ) -> Result<
+        Option<(
+            &super::super::fragment_lifecycle::ImmutableLiteralSourceOrigin,
+            super::super::structural_fragment::ResolvedFragmentRoot,
+        )>,
+        PersistentMapRejection,
+    > {
+        let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        source.map_field_literal_origin(object, index, work)
+    }
+
     // Only a leaf borrowed from this term's checked HAMT enters here.
     pub(in crate::execution_word) fn map_entry_value<'a>(
         &'a self,

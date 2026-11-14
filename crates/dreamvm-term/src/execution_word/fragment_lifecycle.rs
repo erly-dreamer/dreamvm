@@ -4110,6 +4110,10 @@ impl ImmutableLiteralSourceOrigin {
         self.vm.same_vm(vm)
     }
 
+    pub(in crate::execution_word) fn fragment_identity(&self) -> UniqueFragmentIdentity {
+        self.fragment
+    }
+
     pub(in crate::execution_word) fn resident_area(&self) -> Option<ResidentLiteralArea> {
         self.qualification.resident_area()
     }
@@ -6736,13 +6740,13 @@ impl SharedFragmentRoot {
     }
 
     /// Qualify one actual literal origin without admitting its Area.
-    pub(super) fn literal_copy_origin_step(
+    pub(super) fn literal_copy_origin_step_borrowed(
         &self,
         resolved: ResolvedFragmentRoot,
         index: usize,
-    ) -> Option<Option<(ImmutableLiteralSourceOrigin, ResolvedFragmentRoot)>> {
+    ) -> Option<Option<(&ImmutableLiteralSourceOrigin, ResolvedFragmentRoot)>> {
         if let Some(origin) = &self.fragment.backing.activated_module_literal_origin {
-            return Some(Some((origin.clone(), resolved)));
+            return Some(Some((origin, resolved)));
         }
         let Some(origin) = self
             .fragment
@@ -6753,10 +6757,19 @@ impl SharedFragmentRoot {
             return Some(None);
         };
         if origin.detached_root == resolved.root_location() {
-            Some(Some((origin.origin.clone(), origin.source_root)))
+            Some(Some((&origin.origin, origin.source_root)))
         } else {
             None
         }
+    }
+
+    pub(super) fn literal_copy_origin_step(
+        &self,
+        resolved: ResolvedFragmentRoot,
+        index: usize,
+    ) -> Option<Option<(ImmutableLiteralSourceOrigin, ResolvedFragmentRoot)>> {
+        self.literal_copy_origin_step_borrowed(resolved, index)
+            .map(|selected| selected.map(|(origin, root)| (origin.clone(), root)))
     }
 
     /// Check one retained literal origin while preparing a bounded copy.
