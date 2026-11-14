@@ -424,6 +424,10 @@ pub struct SchedulerSeed {
     dream_extensions: bool,
     debugger_enabled: bool,
     debugger_line_breakpoints: bool,
+    /// Cached default BIF inventory built lazily when pre-loading modules on
+    /// [`Vm`] and moved directly into the first production scheduler without
+    /// rebuilding the full registration index.
+    default_bif_table: Accounted<std::sync::Mutex<Option<dreamvm_bif_erlang::BifTable>>>,
     /// Exact pre-scheduler native-text facts and generated expectation.
     /// Absent for generic and low-level VM construction.
     native_code_service: Accounted<
@@ -475,6 +479,7 @@ impl SchedulerSeed {
             dream_extensions: false,
             debugger_enabled: false,
             debugger_line_breakpoints: true,
+            default_bif_table: Accounted::new(std::sync::Mutex::new(None), context.clone()),
             native_code_service: Accounted::new(None, context),
             runtime_limits: dreamvm_sched::SchedulerRuntimeLimits::default(),
             accounting,
@@ -645,7 +650,15 @@ impl SchedulerSeed {
         // so the table is byte-identical to the default there. ADR 0037 adds the
         // `dream_extensions` tag to this same set when enabled.
         let capability_tags = self.capability_tags();
-        let bif_table = build_bif_table_with_capabilities(&capability_tags);
+        let bif_table = if capability_tags.is_empty() {
+            self.default_bif_table
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .unwrap_or_else(build_bif_table)
+        } else {
+            build_bif_table_with_capabilities(&capability_tags)
+        };
         let native_code_service = self
             .native_code_service
             .as_ref()
@@ -726,7 +739,6 @@ impl SchedulerSeed {
 /// handle when calls should share its loaded module set.
 pub struct Vm {
     seed: Accounted<SchedulerSeed>,
-    bif_table: Accounted<dreamvm_bif_erlang::BifTable>,
     /// Current-thread Tokio runtime kept alive for the VM's lifetime.
     ///
     /// The execution methods drive this runtime on a scoped host thread and
@@ -810,7 +822,6 @@ impl Vm {
                 SchedulerSeed::with_atom_limit_and_accounting(atom_limit, accounting),
                 context.clone(),
             ),
-            bif_table: Accounted::new(build_bif_table(), context.clone()),
             runtime: Accounted::new(runtime, context),
         }
     }
@@ -905,6 +916,23 @@ impl Vm {
         self.seed.enable_dream_extensions();
     }
 
+    fn with_default_bif_table<R>(&self, f: impl FnOnce(&dreamvm_bif_erlang::BifTable) -> R) -> R {
+        let mut guard = self
+            .seed
+            .default_bif_table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            let _scope = self
+                .seed
+                .accounting
+                .context(dreamvm_alloc::AllocationCategory::Other)
+                .enter();
+            *guard = Some(build_bif_table());
+        }
+        f(guard.as_ref().expect("default BIF table initialized above"))
+    }
+
     /// Load a `.beam` file into the module registry.
     ///
     /// The file is parsed, validated, lowered for execution, and registered by
@@ -919,7 +947,6 @@ impl Vm {
     /// - [`VmError::LoadError`]: `.beam` I/O or parse failure.
     /// - [`VmError::IrError`]: IR lowering failure (unsupported opcode,
     ///   unknown BIF, malformed operand).
-    ///
     pub fn load(&mut self, path: impl AsRef<Path>) -> Result<(), VmError> {
         let _scope = self
             .seed
@@ -927,7 +954,8 @@ impl Vm {
             .context(dreamvm_alloc::AllocationCategory::Code)
             .enter();
         let module_repr = dreamvm_loader::load_beam(path)?;
-        let dream_module = dreamvm_ir::lower(&module_repr, &*self.bif_table)?;
+        let dream_module =
+            self.with_default_bif_table(|bifs| dreamvm_ir::lower(&module_repr, bifs))?;
         // Intern the module name to get the AtomIndex key. The name comes from
         // a loaded `.beam`; a cap/length failure here is a typed error, never
         // a VM panic (resilience.md `unwrap` discipline).
@@ -957,7 +985,8 @@ impl Vm {
             .context(dreamvm_alloc::AllocationCategory::Code)
             .enter();
         let module_repr = dreamvm_loader::parse_beam(bytes)?;
-        let dream_module = dreamvm_ir::lower(&module_repr, &*self.bif_table)?;
+        let dream_module =
+            self.with_default_bif_table(|bifs| dreamvm_ir::lower(&module_repr, bifs))?;
         let name_idx = self.seed.atom_table.intern(module_repr.name.as_str())?;
         self.seed
             .modules

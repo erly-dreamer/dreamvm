@@ -2554,15 +2554,14 @@ fn cmd_run(
     match run_result {
         Ok(result) => match dreamvm_etf::owned_to_etf(result) {
             Ok(result) => {
-                let fallback = format!("{}", erly_dialect::Dialect::Erlang.term(&result));
                 if let Some(rendered) = result_format::pretty_format_result(
                     &mut vm,
-                    result,
+                    &result,
                     code_sources.bundle.otp_archive(),
                 ) {
                     print!("{rendered}");
                 } else {
-                    println!("{fallback}");
+                    println!("{}", erly_dialect::Dialect::Erlang.term(&result));
                 }
                 ExitCode::from(EXIT_SUCCESS)
             }
