@@ -8,6 +8,19 @@ per-row minima from incompatible products. The
 [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves its workloads
 and settings. Current pinned OTP separately owns semantic correctness.
 
+## Collector workspace
+
+The [collector workspace comparison](runs/gc-workspace-comparison-2026-11-14.md)
+qualifies zero requests across warmed fitting Term and running-scheduler
+collection boundaries, with bounded cleared worker storage. Against the matched
+predecessor, real Minor loops use 6.0%-6.4% fewer instructions and 2.8%-5.2%
+less CPU. Ring CPU instead rises 2.4%; its cause remains unproven. gen_server,
+compiler and ETF CPU ranges overlap. The original 10K parked probe reaches
+16.33 KB per worker, only 0.945% below its predecessor, missing the forecast.
+Process counts reclaim and live bytes plateau above boot; physical post-peak
+reclamation remains unqualified. These local results do not establish original
+benchmark recovery or final release acceptance.
+
 ## Compact interpreter
 
 The [compact interpreter comparison](runs/compact-interpreter-comparison-2026-11-13.md)

@@ -63,6 +63,12 @@ original loans, ordering, placements and postcollection refresh. Kernel teardown
 backing before the original term lease. Heap growth retains its process
 allocation origin; reusable staging and copied root words belong to Other.
 
+Closing removes the resident index and body before marking its stable slot
+vacant for reuse. Slot generations remain qualified; arena and hash-table
+backing can retain capacity above the live population. Returning `process_count`
+to its earlier value therefore does not promise cold-boot allocation bytes or
+OS residency. Compaction must preserve directory and generation qualification.
+
 A complete unclaimed scheduler may move during runtime assembly. Its Store
 home claim then binds boot, process drive, fiber polling, close, shutdown and
 drop to one OS thread. Per-scheduler mutable tables are not shared between

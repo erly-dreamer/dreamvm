@@ -42,7 +42,12 @@ DREAM measures memory this way.
   allocates in the slot's arena through an explicit per-slot tcache, destroyed
   at thread exit. Other threads allocate from the automatic arena and are
   tracked in the slim index; blocks of an arena freed on those threads go
-  through `MALLOCX_TCACHE_NONE`. `flush_thread_caches` returns a thread's
+  through `MALLOCX_TCACHE_NONE`.
+  The live extent table copies the default purge hooks before replacing alloc
+  and disabling dalloc/destroy. Retained mappings alone do not establish an
+  inability to purge pages, and elapsed idle time is not a purge receipt.
+  Category counters measure live requested bytes, independently of retained
+  arenas and OS residency. `flush_thread_caches` returns a thread's
   cached blocks to their arenas.
 - **`OriginAllocator`** handles serve allocator-aware containers. A handle
   captures the current scope's account when created and keeps it for the life

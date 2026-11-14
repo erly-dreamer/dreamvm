@@ -984,9 +984,12 @@ reset ordinary retained ages to young survivor, while attached Fragment
 allocations remain Fresh/Fragment. Age changes publish only with the
 successful replacement. Full preserves admitted young/cold capacity and
 unused record reserve while releasing old-space capacity; Hibernate compacts
-capacities to live lengths. Fully dead Full leaves the safe core. An exhausted
-typed tail still needs checked growth, even when dead records freed descriptor
-seats. Fitting construction reuses those vacant seats. General policy-driven
+capacities to live lengths. Public logical heap limits do not measure those
+physical capacities: a nonempty Full can select a smaller semantic heap while
+retaining larger initialized backing. Exact-live heap shrink does not imply
+shrinking VM-wide process-directory capacity or allocator residency. Fully dead
+Full leaves the safe core. An exhausted typed tail still needs checked growth,
+even when dead records freed descriptor seats. Fitting construction reuses those vacant seats. General policy-driven
 reclamation of a large mostly vacant directory remains part of collection
 sizing; tail reuse alone does not compact a prior peak.
 

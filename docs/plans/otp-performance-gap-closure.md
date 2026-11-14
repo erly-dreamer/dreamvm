@@ -141,6 +141,14 @@ gate and workspace nextest pass; broader qualification remains pending. The
 [dated report](../perf/runs/young-only-collection-2026-10-27.md#retained-young-backing)
 keeps their distinct build classes and limits.
 
+The [collector workspace comparison](../perf/runs/gc-workspace-comparison-2026-11-14.md)
+qualifies bounded worker reuse and zero requests in warmed fitting collection.
+Its real Minor controls improve while ring CPU rises 2.4% against the frozen
+predecessor. Reassess that cost when changing slot, transfer or code layout;
+the existing census does not attribute it to extra root-admission frequency.
+Preserve exact arbitrary Old exclusion attribution and original semantic sizing
+when reducing remaining collection work.
+
 ## Resident footprint
 
 The selected cold map storage admits complete query and update holders
@@ -166,6 +174,16 @@ post-peak populations, alongside allocations and cycles per operation. Peak
 RSS of a short ring command is not parked-process PSS. Choose justified size
 bounds from the implemented composition rather than turning estimates into
 architecture laws. Reuse bounded scratch only where actual consumers benefit.
+
+The retained-list 10K probe in the collector comparison reaches 16.33 KB per
+worker. Its idle workers do not perform Minor collection, so the smaller first
+Old reservation cannot supply the forecasted density gain. Live counts return
+after two spawn/retire cycles while requested bytes plateau above boot.
+Nonempty Full backing, reusable directory capacity and allocator residency need
+separate treatment; hibernation releases only part of that retained allocation.
+Use this measured population and the original density controls when selecting
+further holder or sizing changes. Preserve stable slot generations while
+considering directory compaction; do not infer a live-body leak from PSS alone.
 
 ## Remaining effects and custody work
 
