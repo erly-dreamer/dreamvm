@@ -10,21 +10,23 @@ fn retained_coordinates(frames: &[Frame]) -> usize {
         .map(|frame| match frame {
             Frame::Value(_)
             | Frame::Tuple { .. }
-            | Frame::Fun { .. }
             | Frame::BigInt { .. }
             | Frame::Binary { .. }
-            | Frame::Record { .. }
             | Frame::ListBegin { .. }
             | Frame::ListStream { .. }
             | Frame::ListEmit { .. } => 1,
             Frame::ListScan { .. } => 2,
-            Frame::MapStream { pending, .. } => 1 + 2 * usize::from(pending.is_some()),
-            Frame::MapCollect { pairs, pending, .. } => {
-                1 + 2 * pairs.len() + 2 * usize::from(pending.is_some())
-            }
-            Frame::Map { pairs, .. } => 2 * pairs.len(),
-            // Collection already exposes the complete pair bank before sorting.
-            Frame::MapSort { .. } | Frame::ListEnd { .. } => 0,
+            Frame::ListEnd { .. } => 0,
+            Frame::Cold(cold) => match &cold[0] {
+                ColdFrame::Fun { .. } | ColdFrame::Record { .. } => 1,
+                ColdFrame::MapStream { pending, .. } => 1 + 2 * usize::from(pending.is_some()),
+                ColdFrame::MapCollect { pairs, pending, .. } => {
+                    1 + 2 * pairs.len() + 2 * usize::from(pending.is_some())
+                }
+                ColdFrame::Map { pairs, .. } => 2 * pairs.len(),
+                // Collection already exposes the complete pair bank before sorting.
+                ColdFrame::MapSort { .. } => 0,
+            },
         })
         .sum()
 }
@@ -212,12 +214,15 @@ fn streamed_map_rejects_missing_and_extra_provider_pairs() {
                         usize::MAX,
                     );
                     stream.push(Event::BeginMap { pair_count: 2 }).unwrap();
-                    let mut frames = vec![Frame::MapStream {
-                        source: source.try_clone().unwrap(),
-                        cursor: try_map_cursor().unwrap(),
-                        remaining,
-                        pending: None,
-                    }];
+                    let mut frames = vec![Frame::Cold(
+                        try_cold(ColdFrame::MapStream {
+                            source: source.try_clone().unwrap(),
+                            cursor: try_map_cursor().unwrap(),
+                            remaining,
+                            pending: None,
+                        })
+                        .unwrap(),
+                    )];
                     let mut scattered = Vec::new();
                     let mut units = i64::MAX;
                     loop {
@@ -298,12 +303,12 @@ fn list_scan_keeps_string_limit_and_prefix_debit() {
                     if expected_bytes {
                         assert!(
                             matches!(frames.as_slice(), [Frame::ListScan { count, prefix, .. }]
-                            if *count == length && *prefix == length)
+                            if *count as usize == length && *prefix as usize == length)
                         );
                     } else {
                         assert!(
                             matches!(frames.as_slice(), [Frame::ListBegin { prefix, .. }]
-                            if *prefix == length)
+                            if *prefix as usize == length)
                         );
                     }
                     assert!(matches!(
@@ -372,6 +377,15 @@ fn synchronous_encoder_obeys_allowance_and_reuses_source_after_refusal() {
     use erly_etf::Term;
 
     for value in [
+        Term::List {
+            elements: vec![
+                Term::SmallInteger(42),
+                Term::SmallInteger(42),
+                Term::Integer(256),
+                Term::SmallInteger(99),
+            ],
+            tail: Box::new(Term::Nil),
+        },
         Term::Tuple(vec![Term::SmallInteger(42), Term::SmallInteger(7)]),
         Term::Tuple(vec![
             Term::Binary(vec![17; 8192]),

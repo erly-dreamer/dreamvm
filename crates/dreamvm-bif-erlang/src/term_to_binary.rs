@@ -965,22 +965,28 @@ impl SelectedEtfContinuation {
                                         let counted = stream
                                             .take()
                                             .ok_or(YieldingResumeFailure::BackendInvariant)?;
-                                        match counted.finish_external_size() {
+                                        let sized_body_len = match counted.finish_external_size() {
                                             Ok(size) => {
                                                 simple = size <= 64
                                                     && (!self.iovec
                                                         || self
                                                             .encode
                                                             .compression
-                                                            .is_some_and(|level| level > 0))
+                                                            .is_some_and(|level| level > 0));
+                                                size
                                             }
                                             Err(_) => {
                                                 failure =
                                                     Some(SelectedEtfEncodeAdvance::SystemLimit);
                                                 return Ok(false);
                                             }
-                                        }
+                                        };
                                         stream = output.take();
+                                        if !self.iovec
+                                            && let Some(active) = stream.as_mut()
+                                        {
+                                            active.reserve_single_buffer(sized_body_len);
+                                        }
                                         frames.push(SelectedEtfEncodeFrame::Value(
                                             reader
                                                 .etf_encode_source(word)
@@ -2448,7 +2454,9 @@ fn synchronous_term_to_binary<'call>(
         _ => return None,
     };
     let returned = call.return_binary(args, bytes).ok()?;
-    call.charge_extra_reductions(reductions);
+    // Call/apply entry already charged the base reduction; bill only the
+    // completion/work fee beyond entry, matching the yielding path.
+    call.charge_extra_reductions(reductions.saturating_sub(1));
     Some(returned)
 }
 

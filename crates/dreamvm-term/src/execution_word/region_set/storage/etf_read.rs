@@ -15,6 +15,36 @@ pub struct RegionSetEtfEncodeValue {
     word: ExecutionWord,
 }
 
+/// Combined term classification and immediate/header projection for one fenced
+/// ETF encode step, decoded once per source word.
+#[doc(hidden)]
+pub enum RegionSetEtfEncodeStep {
+    Small(i64),
+    BigInt {
+        sign: FragmentBigIntSign,
+        limb_count: usize,
+    },
+    Float(f64),
+    Atom(Atom),
+    Identity(RegionSetEtfEncodeIdentity),
+    Tuple {
+        arity: usize,
+    },
+    Nil,
+    ListCell,
+    Map {
+        pairs: usize,
+    },
+    Binary {
+        bit_len: u64,
+    },
+    Function,
+    NativeRecord {
+        fields: usize,
+    },
+    Resource,
+}
+
 /// Canonical identity shells copied by the ETF reader, with the existing
 /// deferred MagicRef recovery payload retained until output publication.
 #[doc(hidden)]
@@ -35,7 +65,7 @@ pub enum RegionSetEtfEncodeIdentity {
 }
 
 impl RegionSetEtfEncodeValue {
-    fn resident(word: ExecutionWord) -> Self {
+    pub(super) fn resident(word: ExecutionWord) -> Self {
         Self { word }
     }
 
@@ -162,7 +192,15 @@ impl RegionSetTermReadLoan<'_> {
     pub fn etf_encode_identity_domain(
         &self,
     ) -> Result<VmIdentityDomain, RegionSetTermProjectionRejection> {
-        let source = LiveB5Source::open_region_set_detach(self.owner).map_err(|_| invalid())?;
+        if let Some(source) = self.source.get() {
+            source.ensure_domain_live().map_err(|_| invalid())?;
+            return source
+                .marker()
+                .current_encode_identity_domain()
+                .map_err(|_| invalid());
+        }
+        let source = LiveB5Source::open_detach_in(self.owner, self.geometry.as_ref())
+            .map_err(|_| invalid())?;
         source
             .marker()
             .current_encode_identity_domain()
@@ -525,6 +563,241 @@ impl RegionSetTermReadLoan<'_> {
         self.classify_word(value.word)
     }
 
+    /// Decode and classify one source coordinate in a single pass, returning
+    /// inline scalars, identities, or compound headers without reopening the
+    /// underlying storage view.
+    ///
+    /// # Errors
+    /// Rejects malformed or foreign source coordinates, non-finite floats,
+    /// `NonValue` words, and dangling descriptors.
+    #[doc(hidden)]
+    #[inline]
+    pub fn etf_encode_step(
+        &self,
+        value: &RegionSetEtfEncodeValue,
+    ) -> Result<RegionSetEtfEncodeStep, RegionSetTermProjectionRejection> {
+        let decoded = value.word.decode().map_err(|_| invalid())?;
+        let opened;
+        let source = match self.source_for(decoded).map_err(|_| invalid())? {
+            Some(source) => source,
+            None => {
+                opened = LiveB5Source::open_region_set_detach(self.owner).map_err(|_| invalid())?;
+                &opened
+            }
+        };
+        source.ensure_domain_live().map_err(|_| invalid())?;
+        match decoded {
+            DecodedExecutionWord::Small(small) => {
+                if source.domain_pinned {
+                    debug_assert!(CanonicalSmall::new(small).is_ok());
+                } else {
+                    CanonicalSmall::new(small).map_err(|_| invalid())?;
+                }
+                Ok(RegionSetEtfEncodeStep::Small(small))
+            }
+            DecodedExecutionWord::Atom(index) => {
+                let entry = crate::atom_registry::resolve(index).ok_or_else(invalid)?;
+                Ok(RegionSetEtfEncodeStep::Atom(
+                    entry.atom_index().atom().clone(),
+                ))
+            }
+            DecodedExecutionWord::Nil => Ok(RegionSetEtfEncodeStep::Nil),
+            DecodedExecutionWord::EmptyTuple => Ok(RegionSetEtfEncodeStep::Tuple { arity: 0 }),
+            DecodedExecutionWord::LocalPid { id, serial } => Ok(RegionSetEtfEncodeStep::Identity(
+                RegionSetEtfEncodeIdentity::Pid(Pid::from_internal(
+                    source.core.vm.clone(),
+                    id,
+                    serial,
+                )),
+            )),
+            DecodedExecutionWord::NonValue => Err(invalid()),
+            DecodedExecutionWord::Direct(reference) => {
+                let (space, start, kind) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?;
+                if kind == DirectKind::Cons {
+                    return Ok(RegionSetEtfEncodeStep::ListCell);
+                }
+                let header = LiveRegionSemanticSource::direct_header(source, space, start)
+                    .map_err(|_| invalid())?;
+                match header.kind() {
+                    ObjectKind::Tuple => Ok(RegionSetEtfEncodeStep::Tuple {
+                        arity: usize::try_from(header.payload_words()).map_err(|_| invalid())?,
+                    }),
+                    ObjectKind::Binary | ObjectKind::BitBinary => {
+                        Ok(RegionSetEtfEncodeStep::Binary {
+                            bit_len: source
+                                .validate_binary_window(space, start, header)
+                                .map_err(|_| invalid())?
+                                .bit_len,
+                        })
+                    }
+                    ObjectKind::Float => {
+                        let bits = source
+                            .direct_float_bits(space, start, header)
+                            .map_err(|_| invalid())?;
+                        Ok(RegionSetEtfEncodeStep::Float(f64::from_bits(bits)))
+                    }
+                    ObjectKind::HamtMap => {
+                        let view = DirectMapAllocationView::at(source, space, start)
+                            .map_err(|_| invalid())?
+                            .ok_or_else(invalid)?;
+                        let DirectMapAllocationKind::HamtHead { map_size, .. } = view.kind() else {
+                            return Err(invalid());
+                        };
+                        if view.is_private() {
+                            return Err(invalid());
+                        }
+                        Ok(RegionSetEtfEncodeStep::Map { pairs: map_size })
+                    }
+                    ObjectKind::FlatMap => {
+                        let pair_count = usize::try_from(header.payload_words())
+                            .ok()
+                            .and_then(|payload| payload.checked_sub(2))
+                            .ok_or_else(invalid)?;
+                        let stored_count =
+                            source.word(space, start + 1).map_err(|_| invalid())?.raw();
+                        if u64::try_from(pair_count).ok() != Some(stored_count) {
+                            return Err(invalid());
+                        }
+                        Ok(RegionSetEtfEncodeStep::Map { pairs: pair_count })
+                    }
+                    ObjectKind::Ref => {
+                        let term = RegionSetTermRef {
+                            owner: self.owner,
+                            word: value.word,
+                            source: Some(source),
+                            _thread_bound: PhantomData,
+                        };
+                        let reference =
+                            term.with_ordinary_ref(Clone::clone)?.ok_or_else(invalid)?;
+                        Ok(RegionSetEtfEncodeStep::Identity(
+                            RegionSetEtfEncodeIdentity::Reference(reference),
+                        ))
+                    }
+                    _ => Err(invalid()),
+                }
+            }
+            DecodedExecutionWord::External(reference) => {
+                source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?;
+                let qualified =
+                    LiveRegionSemanticSource::qualified_descriptor(self.owner, source, reference)
+                        .map_err(|_| invalid())?;
+                match qualified.kind {
+                    DescriptorRecordKind::ResidentLiteralArea => {
+                        let term = RegionSetTermRef {
+                            owner: self.owner,
+                            word: value.word,
+                            source: Some(source),
+                            _thread_bound: PhantomData,
+                        };
+                        match term.class_from_decoded(decoded)? {
+                            LexicalTermClass::Integer => {
+                                if let Some(small) = self.etf_encode_small(value)? {
+                                    Ok(RegionSetEtfEncodeStep::Small(small))
+                                } else {
+                                    let (sign, limb_count) = self
+                                        .etf_encode_bigint_header(value)?
+                                        .ok_or_else(invalid)?;
+                                    Ok(RegionSetEtfEncodeStep::BigInt { sign, limb_count })
+                                }
+                            }
+                            LexicalTermClass::Float => Ok(RegionSetEtfEncodeStep::Float(
+                                term.exact_f64()?.ok_or_else(invalid)?,
+                            )),
+                            LexicalTermClass::Atom => Ok(RegionSetEtfEncodeStep::Atom(
+                                self.etf_encode_atom(value)?.ok_or_else(invalid)?,
+                            )),
+                            LexicalTermClass::Reference
+                            | LexicalTermClass::Port
+                            | LexicalTermClass::Pid => Ok(RegionSetEtfEncodeStep::Identity(
+                                self.etf_encode_identity(value)?.ok_or_else(invalid)?,
+                            )),
+                            LexicalTermClass::Tuple { arity } => {
+                                Ok(RegionSetEtfEncodeStep::Tuple { arity })
+                            }
+                            LexicalTermClass::Nil => Ok(RegionSetEtfEncodeStep::Nil),
+                            LexicalTermClass::ListCell => Ok(RegionSetEtfEncodeStep::ListCell),
+                            LexicalTermClass::Map { pairs } => {
+                                Ok(RegionSetEtfEncodeStep::Map { pairs })
+                            }
+                            LexicalTermClass::Binary { bit_len } => {
+                                Ok(RegionSetEtfEncodeStep::Binary { bit_len })
+                            }
+                            LexicalTermClass::Function => Ok(RegionSetEtfEncodeStep::Function),
+                            LexicalTermClass::NativeRecord { fields } => {
+                                Ok(RegionSetEtfEncodeStep::NativeRecord { fields })
+                            }
+                            LexicalTermClass::Resource => Ok(RegionSetEtfEncodeStep::Resource),
+                        }
+                    }
+                    DescriptorRecordKind::ResidentFun => {
+                        self.owner
+                            .project_fun_descriptor_in_source(qualified, Some(source))
+                            .map_err(|_| invalid())?;
+                        Ok(RegionSetEtfEncodeStep::Function)
+                    }
+                    _ => match self
+                        .owner
+                        .project_descriptor_in_source(qualified, Some(source))
+                        .map_err(|_| invalid())?
+                    {
+                        ResidentDescriptorView::BigInt(bigint) => {
+                            let negative = bigint.sign == ResidentBigIntSign::Negative;
+                            CanonicalBigInt::from_borrowed(negative, &bigint.limbs)
+                                .map_err(|_| invalid())?;
+                            Ok(RegionSetEtfEncodeStep::BigInt {
+                                sign: if negative {
+                                    FragmentBigIntSign::Negative
+                                } else {
+                                    FragmentBigIntSign::Positive
+                                },
+                                limb_count: bigint.limbs.len(),
+                            })
+                        }
+                        ResidentDescriptorView::Ref(descriptor) => {
+                            SemanticLocalIdentity::reference(descriptor.identity.ids())
+                                .map_err(|_| invalid())?;
+                            Ok(RegionSetEtfEncodeStep::Identity(
+                                RegionSetEtfEncodeIdentity::Reference(descriptor.identity.clone()),
+                            ))
+                        }
+                        ResidentDescriptorView::MagicRef(descriptor) => {
+                            SemanticLocalIdentity::reference(descriptor.identity.ids())
+                                .map_err(|_| invalid())?;
+                            Ok(RegionSetEtfEncodeStep::Identity(
+                                RegionSetEtfEncodeIdentity::MagicReference {
+                                    reference: descriptor.identity.clone(),
+                                    payload: descriptor.payload.clone(),
+                                },
+                            ))
+                        }
+                        ResidentDescriptorView::Pid(descriptor) => {
+                            Ok(RegionSetEtfEncodeStep::Identity(
+                                RegionSetEtfEncodeIdentity::Pid(descriptor.identity.clone()),
+                            ))
+                        }
+                        ResidentDescriptorView::Port(descriptor) => {
+                            Ok(RegionSetEtfEncodeStep::Identity(
+                                RegionSetEtfEncodeIdentity::Port(descriptor.identity.clone()),
+                            ))
+                        }
+                        ResidentDescriptorView::Resource(_) => Ok(RegionSetEtfEncodeStep::Resource),
+                        ResidentDescriptorView::NativeRecord(record) => {
+                            Ok(RegionSetEtfEncodeStep::NativeRecord {
+                                fields: record.field_count(),
+                            })
+                        }
+                        ResidentDescriptorView::BinaryLease(_)
+                        | ResidentDescriptorView::MatchContext(_) => Err(invalid()),
+                    },
+                }
+            }
+        }
+    }
+
     /// Read both cons children and optionally classify the head as a byte.
     ///
     /// Returns `None` for a non-cons source without classifying that other
@@ -539,6 +812,7 @@ impl RegionSetTermReadLoan<'_> {
         clippy::type_complexity,
         reason = "one checked cons supplies both coordinates and byte eligibility"
     )]
+    #[inline]
     pub fn etf_encode_list_cell(
         &self,
         value: &RegionSetEtfEncodeValue,
@@ -547,27 +821,305 @@ impl RegionSetTermReadLoan<'_> {
         Option<(RegionSetEtfEncodeValue, RegionSetEtfEncodeValue, Option<u8>)>,
         RegionSetTermProjectionRejection,
     > {
-        self.with_encode_read(value, |read| match read {
-            EncodeRead::Resident(term) => term
-                .with_cons(|head, tail| {
-                    let byte = if check_byte {
-                        if let Some(small) = head.as_small() {
-                            u8::try_from(small).ok()
+        let decoded = value.word.decode().map_err(|_| invalid())?;
+        match decoded {
+            DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Cons => {
+                let source = self
+                    .source_for(decoded)
+                    .map_err(|_| invalid())?
+                    .ok_or_else(invalid)?;
+                source.ensure_domain_live().map_err(|_| invalid())?;
+                let (space, start, kind) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?;
+                if kind != DirectKind::Cons {
+                    return Err(invalid());
+                }
+                let head = source
+                    .word(space, start)
+                    .map_err(|_| invalid())?
+                    .decode_execution()
+                    .map_err(|_| invalid())?;
+                let tail = source
+                    .word(space, start + 1)
+                    .map_err(|_| invalid())?
+                    .decode_execution()
+                    .map_err(|_| invalid())?;
+                let byte = if check_byte {
+                    let decoded_head = head.decode().map_err(|_| invalid())?;
+                    if let DecodedExecutionWord::Small(small) = decoded_head {
+                        if source.domain_pinned {
+                            debug_assert!(CanonicalSmall::new(small).is_ok());
                         } else {
-                            let _ = head.class()?;
-                            None
+                            CanonicalSmall::new(small).map_err(|_| invalid())?;
                         }
+                        u8::try_from(small).ok()
                     } else {
+                        let head_term = RegionSetTermRef {
+                            owner: self.owner,
+                            word: head,
+                            source: Some(source),
+                            _thread_bound: PhantomData,
+                        };
+                        let _ = head_term.class_from_decoded(decoded_head)?;
                         None
-                    };
-                    Ok((
-                        RegionSetEtfEncodeValue::resident(head.word),
-                        RegionSetEtfEncodeValue::resident(tail.word),
-                        byte,
-                    ))
-                })?
-                .transpose(),
-        })
+                    }
+                } else {
+                    None
+                };
+                Ok(Some((
+                    RegionSetEtfEncodeValue::resident(head),
+                    RegionSetEtfEncodeValue::resident(tail),
+                    byte,
+                )))
+            }
+            DecodedExecutionWord::External(reference) if reference.kind() == ExternalKind::Cons => {
+                self.with_encode_read(value, |read| match read {
+                    EncodeRead::Resident(term) => term
+                        .with_cons(|head, tail| {
+                            let byte = if check_byte {
+                                if let Some(small) = head.as_small() {
+                                    u8::try_from(small).ok()
+                                } else {
+                                    let _ = head.class()?;
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            Ok((
+                                RegionSetEtfEncodeValue::resident(head.word),
+                                RegionSetEtfEncodeValue::resident(tail.word),
+                                byte,
+                            ))
+                        })?
+                        .transpose(),
+                })
+            }
+            DecodedExecutionWord::NonValue => Err(invalid()),
+            other => {
+                let source = self.source_for(other).map_err(|_| invalid())?;
+                if let Some(source) = source {
+                    source.ensure_domain_live().map_err(|_| invalid())?;
+                }
+                self.owner
+                    .validate_decoded_owner_term_in_source(other, source)
+                    .map_err(|_| invalid())?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Borrow an aligned byte slice for a whole-byte resident binary without
+    /// chunk-loop decoding. Returns `Ok(None)` for bitstrings, unaligned
+    /// sub-binaries, non-binaries, or large literal-area binaries so callers can
+    /// stream through [`Self::etf_encode_binary_chunk`].
+    ///
+    /// # Errors
+    /// Rejects malformed binary coordinates or corrupt payloads.
+    #[doc(hidden)]
+    pub fn with_etf_encode_aligned_binary_bytes<R>(
+        &self,
+        value: &RegionSetEtfEncodeValue,
+        read: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let decoded = value.word.decode().map_err(|_| invalid())?;
+        match decoded {
+            DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Boxed => {
+                let source = self
+                    .source_for(decoded)
+                    .map_err(|_| invalid())?
+                    .ok_or_else(invalid)?;
+                source.ensure_domain_live().map_err(|_| invalid())?;
+                let (space, object_start, kind) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?;
+                if kind != DirectKind::Boxed {
+                    return Ok(None);
+                }
+                let ObjectStorageControl::Header(header) = source
+                    .word(space, object_start)
+                    .map_err(|_| invalid())?
+                    .decode_control()
+                    .map_err(|_| invalid())?
+                else {
+                    return Err(invalid());
+                };
+                if !matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
+                    return Ok(None);
+                }
+                let (window, descriptor) = source
+                    .validate_binary_window_with_lease(space, object_start, header)
+                    .map_err(|_| invalid())?;
+                if header.kind() != ObjectKind::Binary || !window.bit_len.is_multiple_of(8) {
+                    return Ok(None);
+                }
+                let byte_len = usize::try_from(window.bit_len / 8)
+                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                if let (Some(bit_start), Some(descriptor)) = (window.bit_start, descriptor) {
+                    if !bit_start.is_multiple_of(8) {
+                        return Ok(None);
+                    }
+                    let value_start = usize::try_from(bit_start / 8)
+                        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                    let value_end = value_start
+                        .checked_add(byte_len)
+                        .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                    let bytes = descriptor
+                        .owner()
+                        .accessible_bytes()
+                        .get(value_start..value_end)
+                        .ok_or_else(invalid)?;
+                    #[cfg(feature = "test-observability")]
+                    if !bytes.is_empty() {
+                        crate::storage_access_observation::note_etf_binary_chunk_read();
+                    }
+                    return Ok(Some(read(bytes)));
+                }
+                if window.bit_start.is_some() || descriptor.is_some() || byte_len > 64 {
+                    return Err(invalid());
+                }
+                let mut inline = [0_u8; 64];
+                for word_index in 0..byte_len.div_ceil(8) {
+                    let word = source
+                        .word(space, object_start + 3 + word_index)
+                        .map_err(|_| invalid())?
+                        .raw();
+                    let bytes = word.to_be_bytes();
+                    let offset = word_index * 8;
+                    let take = (byte_len - offset).min(8);
+                    inline[offset..offset + take].copy_from_slice(&bytes[..take]);
+                }
+                #[cfg(feature = "test-observability")]
+                if byte_len > 0 {
+                    crate::storage_access_observation::note_etf_binary_chunk_read();
+                }
+                Ok(Some(read(&inline[..byte_len])))
+            }
+            DecodedExecutionWord::External(reference) => {
+                let source = self
+                    .source_for(decoded)
+                    .map_err(|_| invalid())?
+                    .ok_or_else(invalid)?;
+                source.ensure_domain_live().map_err(|_| invalid())?;
+                source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?;
+                let Some(view) = term_ref::literal_area_object_view(
+                    self.owner,
+                    source,
+                    reference,
+                    reference.kind(),
+                )?
+                else {
+                    return Ok(None);
+                };
+                if !matches!(
+                    view.shape(),
+                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+                ) {
+                    return Ok(None);
+                }
+                let binary = view
+                    .area()
+                    .joined_binary_semantic_view(view.root())
+                    .map_err(|_| invalid())?;
+                if binary.kind() != ObjectKind::Binary || !binary.bit_len().is_multiple_of(8) {
+                    return Ok(None);
+                }
+                let byte_len = usize::try_from(binary.bit_len() / 8)
+                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                if byte_len > 64 {
+                    return Ok(None);
+                }
+                let mut inline = [0_u8; 64];
+                let mut offset = 0;
+                while offset < byte_len {
+                    let (chunk, bits) =
+                        binary.chunk_bits((offset as u64) * 8).ok_or_else(invalid)?;
+                    let chunk_bytes = usize::from(bits / 8);
+                    if chunk_bytes == 0 || !bits.is_multiple_of(8) {
+                        return Err(invalid());
+                    }
+                    let take = chunk_bytes.min(byte_len - offset);
+                    inline[offset..offset + take].copy_from_slice(&chunk.to_be_bytes()[..take]);
+                    offset += take;
+                }
+                #[cfg(feature = "test-observability")]
+                if byte_len > 0 {
+                    crate::storage_access_observation::note_etf_binary_chunk_read();
+                }
+                Ok(Some(read(&inline[..byte_len])))
+            }
+            DecodedExecutionWord::NonValue => Err(invalid()),
+            other => {
+                let source = self.source_for(other).map_err(|_| invalid())?;
+                if let Some(source) = source {
+                    source.ensure_domain_live().map_err(|_| invalid())?;
+                }
+                self.owner
+                    .validate_decoded_owner_term_in_source(other, source)
+                    .map_err(|_| invalid())?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Capture one direct or literal-area tuple child directly from this reader.
+    ///
+    /// # Errors
+    /// Rejects malformed tuple coordinates or out-of-range ordinals.
+    #[doc(hidden)]
+    #[inline]
+    pub fn etf_encode_tuple_child_fast(
+        &self,
+        value: &RegionSetEtfEncodeValue,
+        index: usize,
+    ) -> Result<RegionSetEtfEncodeValue, RegionSetTermProjectionRejection> {
+        let decoded = value.word.decode().map_err(|_| invalid())?;
+        if let DecodedExecutionWord::Direct(reference) = decoded
+            && reference.kind() == DirectKind::Boxed
+        {
+            let source = self
+                .source_for(decoded)
+                .map_err(|_| invalid())?
+                .ok_or_else(invalid)?;
+            source.ensure_domain_live().map_err(|_| invalid())?;
+            let (space, start, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| invalid())?;
+            if kind != DirectKind::Boxed {
+                return Err(invalid());
+            }
+            let ObjectStorageControl::Header(header) = source
+                .word(space, start)
+                .map_err(|_| invalid())?
+                .decode_control()
+                .map_err(|_| invalid())?
+            else {
+                return Err(invalid());
+            };
+            if header.kind() != ObjectKind::Tuple {
+                return Err(invalid());
+            }
+            let arity = usize::try_from(header.payload_words()).map_err(|_| invalid())?;
+            if index >= arity {
+                return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                    index,
+                    arity,
+                });
+            }
+            let word = source
+                .word(space, start + 1 + index)
+                .map_err(|_| invalid())?
+                .decode_execution()
+                .map_err(|_| invalid())?;
+            return Ok(RegionSetEtfEncodeValue::resident(word));
+        }
+        let word = self
+            .etf_encode_tuple_child(value.word, index)?
+            .ok_or_else(invalid)?;
+        Ok(RegionSetEtfEncodeValue::resident(word))
     }
 
     /// Capture a tuple, fun or record child as inert encode progress.
@@ -898,9 +1450,24 @@ impl RegionSetTermRef<'_> {
         &self,
         read: impl for<'loan> FnOnce(&RegionSetTermReadLoan<'loan>, RegionSetEtfEncodeValue) -> R,
     ) -> Result<R, RegionSetTermProjectionRejection> {
-        self.owner.with_owner_term_read_loan(|reader| {
-            let source = reader.etf_encode_source(self.word)?;
-            Ok(read(reader, source))
-        })
+        let source_cell = std::cell::OnceCell::new();
+        let geometry = if let Some(existing) = self.source {
+            let _ = source_cell.set(LiveB5Source {
+                core: existing.core,
+                descriptor: existing.descriptor,
+                domain_pinned: existing.domain_pinned,
+            });
+            existing.domain_pinned.then(|| existing.geometry())
+        } else {
+            None
+        };
+        let reader = RegionSetTermReadLoan {
+            owner: self.owner,
+            geometry,
+            source: source_cell,
+            _thread_bound: PhantomData,
+        };
+        let source = reader.etf_encode_source(self.word)?;
+        Ok(read(&reader, source))
     }
 }

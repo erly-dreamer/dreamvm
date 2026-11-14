@@ -721,7 +721,7 @@ impl<'owner> RegionSetTermReadLoan<'owner> {
         }))
     }
 
-    fn source_for<'loan>(
+    pub(super) fn source_for<'loan>(
         &'loan self,
         decoded: DecodedExecutionWord,
     ) -> Result<Option<&'loan LiveB5Source<'owner>>, RegionSetTermRefRejection> {
@@ -1819,7 +1819,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         self.class_from_decoded(decoded)
     }
 
-    fn class_from_decoded(
+    pub(super) fn class_from_decoded(
         &self,
         decoded: DecodedExecutionWord,
     ) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {

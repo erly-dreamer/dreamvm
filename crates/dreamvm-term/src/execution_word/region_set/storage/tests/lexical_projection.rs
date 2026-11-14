@@ -1192,3 +1192,230 @@ fn read_loan_reuses_open_source_for_immediate_children() {
     });
     owner.close();
 }
+
+#[test]
+fn etf_encode_reader_inherits_pinned_source_without_inferring_absent_pin() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let small = builder.small(42)?;
+        let tuple = builder.tuple(&[small])?;
+        builder.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let built = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+
+    // Pinned caller source (`domain_pinned: true`) is inherited directly by
+    // `with_etf_encode_reader` along with its geometry, instead of opening a
+    // fresh unpinned `LiveB5Source`.
+    let core = owner.live_header().unwrap();
+    let geometry = SegmentGeometry {
+        descriptor: core.descriptor,
+    };
+    let pinned_source = LiveB5Source::from_geometry(&owner, &geometry).unwrap();
+    for word in [ExecutionWord::nil(), built.exported_root] {
+        let term = RegionSetTermRef {
+            owner: &owner,
+            word,
+            source: Some(&pinned_source),
+            _thread_bound: PhantomData,
+        };
+        term.with_etf_encode_reader(|reader, encoded| {
+            let borrowed = reader
+                .source
+                .get()
+                .expect("pinned caller source should be inherited");
+            assert!(borrowed.domain_pinned);
+            assert!(core::ptr::eq(borrowed.core, pinned_source.core));
+            assert!(reader.geometry.is_some());
+            assert!(reader.etf_encode_identity_domain().is_ok());
+            assert!(reader.etf_encode_step(&encoded).is_ok());
+        })
+        .unwrap();
+    }
+
+    // Immediate loan with `source: None` keeps admission lazy and never infers
+    // a segment geometry or domain pin.
+    owner.with_owner_term_read_loan(|loan| {
+        loan.with_term_ref(ExecutionWord::nil(), |term| {
+            assert!(term.source.is_none());
+            term.with_etf_encode_reader(|reader, encoded| {
+                assert!(reader.source.get().is_none());
+                assert!(reader.geometry.is_none());
+                assert!(matches!(
+                    reader.etf_encode_step(&encoded).unwrap(),
+                    RegionSetEtfEncodeStep::Nil
+                ));
+            })
+            .unwrap();
+        })
+        .unwrap();
+    });
+    owner.close();
+}
+
+#[test]
+fn etf_encode_step_tuple_list_and_aligned_binary_fast_paths_preserve_laws() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let atom = Atom::from_utf8(b"fast_atom").unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let small = builder.small(65)?;
+        let non_byte = builder.small(300)?;
+        let tail = builder.nil()?;
+        let atom_node = builder.atom(atom)?;
+        let float_node = builder.float(3.5)?;
+        let inline_bin = builder.binary(OwnedBinaryBytes::from_vec(b"hello".to_vec()))?;
+        let leased_bin = builder.binary(OwnedBinaryBytes::from_vec(vec![0xAB; 128]))?;
+        let unaligned_bits =
+            builder.bitstring(OwnedBitstringBytes::try_from_vec(vec![0b1010_1000], 5).unwrap())?;
+        let proper = builder.cons(small, tail)?;
+        let non_byte_list = builder.cons(non_byte, tail)?;
+        let empty = builder.tuple(&[])?;
+        let tuple = builder.tuple(&[
+            small,
+            atom_node,
+            float_node,
+            inline_bin,
+            leased_bin,
+            unaligned_bits,
+            proper,
+            non_byte_list,
+            empty,
+        ])?;
+        builder.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let built = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+
+    owner
+        .with_owner_term_ref(built.exported_root, |term| {
+            term.with_etf_encode_reader(|reader, root| {
+                assert!(matches!(
+                    reader.etf_encode_step(&root).unwrap(),
+                    RegionSetEtfEncodeStep::Tuple { arity: 9 }
+                ));
+                assert!(reader.etf_encode_tuple_child_fast(&root, 9).is_err());
+
+                let small = reader.etf_encode_tuple_child_fast(&root, 0).unwrap();
+                assert!(matches!(
+                    reader.etf_encode_step(&small).unwrap(),
+                    RegionSetEtfEncodeStep::Small(65)
+                ));
+                let atom_val = reader.etf_encode_tuple_child_fast(&root, 1).unwrap();
+                match reader.etf_encode_step(&atom_val).unwrap() {
+                    RegionSetEtfEncodeStep::Atom(a) => assert_eq!(a.as_str(), "fast_atom"),
+                    _ => panic!("expected atom step"),
+                }
+                let float_val = reader.etf_encode_tuple_child_fast(&root, 2).unwrap();
+                match reader.etf_encode_step(&float_val).unwrap() {
+                    RegionSetEtfEncodeStep::Float(f) => assert_eq!(f, 3.5),
+                    _ => panic!("expected float step"),
+                }
+                let inline_val = reader.etf_encode_tuple_child_fast(&root, 3).unwrap();
+                assert!(matches!(
+                    reader.etf_encode_step(&inline_val).unwrap(),
+                    RegionSetEtfEncodeStep::Binary { bit_len: 40 }
+                ));
+                let mut copied = Vec::new();
+                assert!(
+                    reader
+                        .with_etf_encode_aligned_binary_bytes(&inline_val, |bytes| {
+                            copied.extend_from_slice(bytes);
+                        })
+                        .unwrap()
+                        .is_some()
+                );
+                assert_eq!(copied, b"hello");
+
+                let leased_val = reader.etf_encode_tuple_child_fast(&root, 4).unwrap();
+                copied.clear();
+                assert!(
+                    reader
+                        .with_etf_encode_aligned_binary_bytes(&leased_val, |bytes| {
+                            copied.extend_from_slice(bytes);
+                        })
+                        .unwrap()
+                        .is_some()
+                );
+                assert_eq!(copied, vec![0xAB; 128]);
+
+                let bits_val = reader.etf_encode_tuple_child_fast(&root, 5).unwrap();
+                assert!(matches!(
+                    reader.etf_encode_step(&bits_val).unwrap(),
+                    RegionSetEtfEncodeStep::Binary { bit_len: 5 }
+                ));
+                assert!(
+                    reader
+                        .with_etf_encode_aligned_binary_bytes(&bits_val, |_| ())
+                        .unwrap()
+                        .is_none()
+                );
+
+                let proper_list = reader.etf_encode_tuple_child_fast(&root, 6).unwrap();
+                let (h, t, b) = reader
+                    .etf_encode_list_cell(&proper_list, true)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(b, Some(65));
+                assert!(matches!(
+                    reader.etf_encode_step(&h).unwrap(),
+                    RegionSetEtfEncodeStep::Small(65)
+                ));
+                assert!(matches!(
+                    reader.etf_encode_step(&t).unwrap(),
+                    RegionSetEtfEncodeStep::Nil
+                ));
+
+                let non_byte_list = reader.etf_encode_tuple_child_fast(&root, 7).unwrap();
+                let (_, _, b2) = reader
+                    .etf_encode_list_cell(&non_byte_list, true)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(b2, None);
+
+                let empty_tuple = reader.etf_encode_tuple_child_fast(&root, 8).unwrap();
+                assert!(matches!(
+                    reader.etf_encode_step(&empty_tuple).unwrap(),
+                    RegionSetEtfEncodeStep::Tuple { arity: 0 }
+                ));
+                assert!(reader.etf_encode_tuple_child_fast(&empty_tuple, 0).is_err());
+
+                let non_val = RegionSetEtfEncodeValue::resident(ExecutionWord::non_value());
+                assert!(reader.etf_encode_step(&non_val).is_err());
+                assert!(reader.etf_encode_list_cell(&non_val, false).is_err());
+                assert!(
+                    reader
+                        .with_etf_encode_aligned_binary_bytes(&non_val, |_| ())
+                        .is_err()
+                );
+            })
+            .unwrap();
+        })
+        .unwrap();
+    owner.close();
+}
