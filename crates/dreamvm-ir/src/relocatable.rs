@@ -164,6 +164,10 @@ impl PreparedRelocatableModule<'_> {
     /// [`prepare_relocatable_module`], so a failure here is about the target
     /// VM rather than the artifact.
     pub fn bind(self, bifs: &impl BifResolver) -> Result<DreamModule, RelocatableCodecError> {
+        self.bind_dyn(bifs)
+    }
+
+    fn bind_dyn(self, bifs: &dyn BifResolver) -> Result<DreamModule, RelocatableCodecError> {
         let mut dec = Decoder::new_at_with_local_fun_storage(
             self.bytes,
             self.module_offset,
@@ -659,6 +663,16 @@ pub fn prepare_relocatable_module<'a>(
     keep_type_facts: bool,
     limits: RelocatableDecodeLimits,
 ) -> Result<PreparedRelocatableModule<'a>, RelocatableCodecError> {
+    prepare_relocatable_module_dyn(bytes, bifs, source_identity, keep_type_facts, limits)
+}
+
+fn prepare_relocatable_module_dyn<'a>(
+    bytes: &'a [u8],
+    bifs: &dyn BifResolver,
+    source_identity: BeamSourceIdentity,
+    keep_type_facts: bool,
+    limits: RelocatableDecodeLimits,
+) -> Result<PreparedRelocatableModule<'a>, RelocatableCodecError> {
     if bytes.len() > limits.max_payload_bytes {
         return Err(RelocatableCodecError::Limit {
             what: "payload bytes",
@@ -726,7 +740,8 @@ pub fn decode_relocatable_module(
     keep_type_facts: bool,
     limits: RelocatableDecodeLimits,
 ) -> Result<DreamModule, RelocatableCodecError> {
-    prepare_relocatable_module(bytes, bifs, source_identity, keep_type_facts, limits)?.bind(bifs)
+    prepare_relocatable_module_dyn(bytes, bifs, source_identity, keep_type_facts, limits)?
+        .bind_dyn(bifs)
 }
 
 fn function_entry_offsets(
@@ -892,9 +907,9 @@ fn validate_nif_start_layout(module: &DreamModule) -> Result<(), RelocatableCode
     Ok(())
 }
 
-struct ValidationBifResolver<'a, B>(&'a B);
+struct ValidationBifResolver<'a>(&'a dyn BifResolver);
 
-impl<B: BifResolver> BifResolver for ValidationBifResolver<'_, B> {
+impl BifResolver for ValidationBifResolver<'_> {
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.0
             .resolve_bif(module, function, arity)
@@ -908,7 +923,7 @@ impl<B: BifResolver> BifResolver for ValidationBifResolver<'_, B> {
     }
 }
 
-impl<'a, B: BifResolver> Decoder<'a, B> {
+impl<'a> Decoder<'a> {
     fn header_and_atom_image(&mut self) -> Result<PortableModuleAtomImage, RelocatableCodecError> {
         if self.take(MAGIC.len())? != MAGIC {
             return Err(RelocatableCodecError::InvalidMagic);
@@ -2396,10 +2411,10 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
     }
 }
 
-struct Decoder<'a, B> {
+struct Decoder<'a> {
     bytes: &'a [u8],
     pos: usize,
-    bifs: &'a B,
+    bifs: &'a dyn BifResolver,
     limits: RelocatableDecodeLimits,
     atom_image: Option<PortableModuleAtomImage>,
     /// Label count declared by the source `Code` header; read after the atom
@@ -2468,8 +2483,8 @@ impl LocalFunDecodeStorage {
     }
 }
 
-impl<'a, B: BifResolver> Decoder<'a, B> {
-    fn new(bytes: &'a [u8], bifs: &'a B, limits: RelocatableDecodeLimits) -> Self {
+impl<'a> Decoder<'a> {
+    fn new(bytes: &'a [u8], bifs: &'a dyn BifResolver, limits: RelocatableDecodeLimits) -> Self {
         Self {
             bytes,
             pos: 0,
@@ -2486,7 +2501,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
         bytes: &'a [u8],
         pos: usize,
         atom_image: PortableModuleAtomImage,
-        bifs: &'a B,
+        bifs: &'a dyn BifResolver,
         limits: RelocatableDecodeLimits,
         local_fun_storage: LocalFunDecodeStorage,
     ) -> Self {

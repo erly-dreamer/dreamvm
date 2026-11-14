@@ -1230,37 +1230,44 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementOwner
 
 pub(crate) struct ResidentEtsClearRetirementStateOwnerFlight {
     cancellation: crate::resident_owner_transfer::Flight<
-        Option<selected_ets_cold_holder::CancellationSources>,
+        Option<Box<[selected_ets_cold_holder::CancellationSources; 1]>>,
     >,
-    next: crate::resident_owner_transfer::Flight<Option<ResidentEtsClearRetirementOwner>>,
-    pagination: Option<ResidentEtsPagination>,
-    receipt: Option<dreamvm_ets::ResidentEtsPreparedClear>,
-    displaced: Option<dreamvm_ets::ResidentEtsClearRetirement>,
-    point: Option<ResidentEtsPointRetirement>,
-    counter_source:
-        crate::resident_owner_transfer::Flight<Option<ResidentEtsCounterSourceRetirement>>,
-    select_step: Option<selected_ets_delete::RetiredStep>,
-    select_publication: Option<selected_ets_delete::Publication>,
-    owner_transfer: Option<dreamvm_ets::ResidentEtsOwnerTransfer>,
+    next: crate::resident_owner_transfer::Flight<Option<Box<[ResidentEtsClearRetirementOwner; 1]>>>,
+    pagination: Option<Box<[ResidentEtsPagination; 1]>>,
+    receipt: Option<Box<[dreamvm_ets::ResidentEtsPreparedClear; 1]>>,
+    displaced: Option<Box<[dreamvm_ets::ResidentEtsClearRetirement; 1]>>,
+    point: Option<Box<[ResidentEtsPointRetirement; 1]>>,
+    counter_source: crate::resident_owner_transfer::Flight<
+        Option<Box<[ResidentEtsCounterSourceRetirement; 1]>>,
+    >,
+    select_step: Option<Box<[selected_ets_delete::RetiredStep; 1]>>,
+    select_publication: Option<Box<[selected_ets_delete::Publication; 1]>>,
+    owner_transfer: Option<Box<[dreamvm_ets::ResidentEtsOwnerTransfer; 1]>>,
     transfer_publisher: Option<Arc<dyn dreamvm_ets::ResidentEtsOwnerTransferPublisher>>,
 }
 
+const _: () = assert!(core::mem::size_of::<ResidentEtsClearRetirementStateOwnerFlight>() <= 256);
+
 pub(crate) struct ResidentEtsClearRetirementStateOwnerForwardStorage {
     cancellation: crate::resident_owner_transfer::Forward<
-        Option<selected_ets_cold_holder::CancellationSources>,
+        Option<Box<[selected_ets_cold_holder::CancellationSources; 1]>>,
     >,
-    next: crate::resident_owner_transfer::Forward<Option<ResidentEtsClearRetirementOwner>>,
-    counter_source:
-        crate::resident_owner_transfer::Forward<Option<ResidentEtsCounterSourceRetirement>>,
+    next:
+        crate::resident_owner_transfer::Forward<Option<Box<[ResidentEtsClearRetirementOwner; 1]>>>,
+    counter_source: crate::resident_owner_transfer::Forward<
+        Option<Box<[ResidentEtsCounterSourceRetirement; 1]>>,
+    >,
 }
 
 pub(crate) struct ResidentEtsClearRetirementStateOwnerInverseStorage {
     cancellation: crate::resident_owner_transfer::Inverse<
-        Option<selected_ets_cold_holder::CancellationSources>,
+        Option<Box<[selected_ets_cold_holder::CancellationSources; 1]>>,
     >,
-    next: crate::resident_owner_transfer::Inverse<Option<ResidentEtsClearRetirementOwner>>,
-    counter_source:
-        crate::resident_owner_transfer::Inverse<Option<ResidentEtsCounterSourceRetirement>>,
+    next:
+        crate::resident_owner_transfer::Inverse<Option<Box<[ResidentEtsClearRetirementOwner; 1]>>>,
+    counter_source: crate::resident_owner_transfer::Inverse<
+        Option<Box<[ResidentEtsCounterSourceRetirement; 1]>>,
+    >,
 }
 
 impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementState {
@@ -1279,13 +1286,17 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementState
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
         let (cancellation_forward, cancellation_inverse) = <Option<
-            selected_ets_cold_holder::CancellationSources,
+            Box<[selected_ets_cold_holder::CancellationSources; 1]>,
         > as crate::resident_owner_transfer::Custody>::prepare(
             &self.cancellation, scope, lease
         )?;
-        let (next_forward, next_inverse) = <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::prepare(&self.next, scope, lease)?;
+        let (next_forward, next_inverse) = <Option<
+            Box<[ResidentEtsClearRetirementOwner; 1]>,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.next, scope, lease
+        )?;
         let (counter_source_forward, counter_source_inverse) = <Option<
-            ResidentEtsCounterSourceRetirement,
+            Box<[ResidentEtsCounterSourceRetirement; 1]>,
         > as crate::resident_owner_transfer::Custody>::prepare(
             &self.counter_source,
             scope,
@@ -1310,9 +1321,15 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementState
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let cancellation_storage = <Option<selected_ets_cold_holder::CancellationSources> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.cancellation, scope, lease)?;
-        let next_storage = <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.next, scope, lease)?;
-        let counter_source_storage = <Option<ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.counter_source, scope, lease)?;
+        let cancellation_storage = <Option<
+            Box<[selected_ets_cold_holder::CancellationSources; 1]>,
+        > as crate::resident_owner_transfer::Custody>::prepare_restore(
+            &source.cancellation,
+            scope,
+            lease,
+        )?;
+        let next_storage = <Option<Box<[ResidentEtsClearRetirementOwner; 1]>> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.next, scope, lease)?;
+        let counter_source_storage = <Option<Box<[ResidentEtsCounterSourceRetirement; 1]>> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.counter_source, scope, lease)?;
         Ok(ResidentEtsClearRetirementStateOwnerInverseStorage {
             cancellation: cancellation_storage,
             next: next_storage,
@@ -1325,9 +1342,9 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementState
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        <Option<selected_ets_cold_holder::CancellationSources> as crate::resident_owner_transfer::Custody>::validate_restore(&source.cancellation, scope, lease)?;
-        <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::validate_restore(&source.next, scope, lease)?;
-        <Option<ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::validate_restore(&source.counter_source, scope, lease)?;
+        <Option<Box<[selected_ets_cold_holder::CancellationSources; 1]>> as crate::resident_owner_transfer::Custody>::validate_restore(&source.cancellation, scope, lease)?;
+        <Option<Box<[ResidentEtsClearRetirementOwner; 1]>> as crate::resident_owner_transfer::Custody>::validate_restore(&source.next, scope, lease)?;
+        <Option<Box<[ResidentEtsCounterSourceRetirement; 1]>> as crate::resident_owner_transfer::Custody>::validate_restore(&source.counter_source, scope, lease)?;
         Ok(())
     }
 
@@ -1350,7 +1367,19 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementState
             owner_transfer,
             transfer_publisher,
         } = self;
-        ResidentEtsClearRetirementStateOwnerFlight { cancellation: <Option<selected_ets_cold_holder::CancellationSources> as crate::resident_owner_transfer::Custody>::withdraw(cancellation, cancellation_storage), next: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::withdraw(next, next_storage), pagination, receipt, displaced, point, counter_source: <Option<ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::withdraw(counter_source, counter_source_storage), select_step, select_publication, owner_transfer, transfer_publisher }
+        ResidentEtsClearRetirementStateOwnerFlight {
+            cancellation: <Option<Box<[selected_ets_cold_holder::CancellationSources; 1]>> as crate::resident_owner_transfer::Custody>::withdraw(cancellation, cancellation_storage),
+            next: <Option<Box<[ResidentEtsClearRetirementOwner; 1]>> as crate::resident_owner_transfer::Custody>::withdraw(next, next_storage),
+            pagination,
+            receipt,
+            displaced,
+            point,
+            counter_source: <Option<Box<[ResidentEtsCounterSourceRetirement; 1]>> as crate::resident_owner_transfer::Custody>::withdraw(counter_source, counter_source_storage),
+            select_step,
+            select_publication,
+            owner_transfer,
+            transfer_publisher,
+        }
     }
 
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
@@ -1372,7 +1401,19 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsClearRetirementState
             owner_transfer,
             transfer_publisher,
         } = source;
-        ResidentEtsClearRetirementState { cancellation: <Option<selected_ets_cold_holder::CancellationSources> as crate::resident_owner_transfer::Custody>::restore(cancellation, cancellation_storage), next: <Option<ResidentEtsClearRetirementOwner> as crate::resident_owner_transfer::Custody>::restore(next, next_storage), pagination, receipt, displaced, point, counter_source: <Option<ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::restore(counter_source, counter_source_storage), select_step, select_publication, owner_transfer, transfer_publisher }
+        ResidentEtsClearRetirementState {
+            cancellation: <Option<Box<[selected_ets_cold_holder::CancellationSources; 1]>> as crate::resident_owner_transfer::Custody>::restore(cancellation, cancellation_storage),
+            next: <Option<Box<[ResidentEtsClearRetirementOwner; 1]>> as crate::resident_owner_transfer::Custody>::restore(next, next_storage),
+            pagination,
+            receipt,
+            displaced,
+            point,
+            counter_source: <Option<Box<[ResidentEtsCounterSourceRetirement; 1]>> as crate::resident_owner_transfer::Custody>::restore(counter_source, counter_source_storage),
+            select_step,
+            select_publication,
+            owner_transfer,
+            transfer_publisher,
+        }
     }
 }
 

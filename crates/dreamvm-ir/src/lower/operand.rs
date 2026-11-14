@@ -426,7 +426,7 @@ pub(super) fn require_ext_func(
     pos: usize,
     name: &'static str,
     atom_table: &ModuleLoweringContext<'_>,
-    bif_resolver: &impl BifResolver,
+    bif_resolver: &dyn BifResolver,
 ) -> Result<ExtFunc, IrError> {
     match get_arg(op, args, pos, name)? {
         DisasmOperand::ExtFunc {
@@ -468,7 +468,7 @@ pub(super) fn require_bif0_target(
     args: &[DisasmOperand],
     pos: usize,
     atom_table: &ModuleLoweringContext<'_>,
-    bif_resolver: &impl BifResolver,
+    bif_resolver: &dyn BifResolver,
 ) -> Result<ExtFunc, IrError> {
     let valid = matches!(
         get_arg(op, args, pos, "dest")?,
@@ -501,7 +501,7 @@ pub(super) fn require_bif(
     pos: usize,
     name: &'static str,
     atom_table: &ModuleLoweringContext<'_>,
-    bif_resolver: &impl BifResolver,
+    bif_resolver: &dyn BifResolver,
 ) -> Result<BifRef, IrError> {
     match get_arg(op, args, pos, name)? {
         DisasmOperand::ExtFunc {

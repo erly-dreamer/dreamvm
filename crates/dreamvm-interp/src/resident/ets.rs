@@ -96,17 +96,63 @@ pub struct ResidentEtsClearRetirementOwner {
 /// Root-free payload in the one operation-admitted retirement slot.
 #[doc(hidden)]
 pub struct ResidentEtsClearRetirementState {
-    pub(crate) cancellation: Option<selected_ets_cold_holder::CancellationSources>,
-    pub(crate) next: Option<ResidentEtsClearRetirementOwner>,
-    pub(crate) pagination: Option<ResidentEtsPagination>,
-    pub(crate) receipt: Option<dreamvm_ets::ResidentEtsPreparedClear>,
-    pub(crate) displaced: Option<dreamvm_ets::ResidentEtsClearRetirement>,
-    pub(crate) point: Option<ResidentEtsPointRetirement>,
-    pub(crate) counter_source: Option<ResidentEtsCounterSourceRetirement>,
-    pub(crate) select_step: Option<selected_ets_delete::RetiredStep>,
-    pub(crate) select_publication: Option<selected_ets_delete::Publication>,
-    pub(crate) owner_transfer: Option<dreamvm_ets::ResidentEtsOwnerTransfer>,
+    pub(crate) cancellation: Option<Box<[selected_ets_cold_holder::CancellationSources; 1]>>,
+    pub(crate) next: Option<Box<[ResidentEtsClearRetirementOwner; 1]>>,
+    pub(crate) pagination: Option<Box<[ResidentEtsPagination; 1]>>,
+    pub(crate) receipt: Option<Box<[dreamvm_ets::ResidentEtsPreparedClear; 1]>>,
+    pub(crate) displaced: Option<Box<[dreamvm_ets::ResidentEtsClearRetirement; 1]>>,
+    pub(crate) point: Option<Box<[ResidentEtsPointRetirement; 1]>>,
+    pub(crate) counter_source: Option<Box<[ResidentEtsCounterSourceRetirement; 1]>>,
+    pub(crate) select_step: Option<Box<[selected_ets_delete::RetiredStep; 1]>>,
+    pub(crate) select_publication: Option<Box<[selected_ets_delete::Publication; 1]>>,
+    pub(crate) owner_transfer: Option<Box<[dreamvm_ets::ResidentEtsOwnerTransfer; 1]>>,
     pub(crate) transfer_publisher: Option<Arc<dyn dreamvm_ets::ResidentEtsOwnerTransferPublisher>>,
+}
+
+const _: () = assert!(core::mem::size_of::<ResidentEtsClearRetirementState>() <= 256);
+
+pub(crate) struct ReservedRetirementBox<T>(Vec<T>);
+
+impl<T> ReservedRetirementBox<T> {
+    pub(crate) fn try_reserve() -> Result<Self, ResidentEtsFailure> {
+        let mut vec = Vec::new();
+        vec.try_reserve_exact(1)
+            .map_err(|_| ResidentEtsFailure::Allocation)?;
+        if core::mem::size_of::<T>() != 0 && vec.capacity() != 1 {
+            return Err(ResidentEtsFailure::Allocation);
+        }
+        Ok(Self(vec))
+    }
+
+    pub(crate) fn fill(mut self, value: T) -> Box<[T; 1]> {
+        self.0.push(value);
+        self.0
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("exact singleton retirement box"))
+    }
+}
+
+pub(crate) fn box_array<T>(value: T) -> Box<[T; 1]> {
+    Box::new([value])
+}
+
+impl ResidentEtsClearRetirementState {
+    pub(crate) fn empty() -> Self {
+        Self {
+            cancellation: None,
+            next: None,
+            pagination: None,
+            receipt: None,
+            displaced: None,
+            point: None,
+            counter_source: None,
+            select_step: None,
+            select_publication: None,
+            owner_transfer: None,
+            transfer_publisher: None,
+        }
+    }
 }
 
 pub(crate) struct ResidentEtsPointRetirement {
@@ -158,19 +204,7 @@ impl ResidentEtsClearRetirementOwner {
         storage
             .try_reserve_exact(1)
             .map_err(|_| ResidentEtsFailure::Allocation)?;
-        storage.push(ResidentEtsClearRetirementState {
-            cancellation: None,
-            next: None,
-            pagination: None,
-            receipt: None,
-            displaced: None,
-            point: None,
-            counter_source: None,
-            select_step: None,
-            select_publication: None,
-            owner_transfer: None,
-            transfer_publisher: None,
-        });
+        storage.push(ResidentEtsClearRetirementState::empty());
         Ok(Self {
             storage,
             pid,
@@ -225,7 +259,8 @@ impl ResidentEtsClearRetirementOwner {
 
     fn retire_all_payloads(&mut self) -> std::thread::Result<()> {
         let mut incident = self.retire_payload().err();
-        while let Some(mut next) = self.next.take() {
+        while let Some(next_box) = self.next.take() {
+            let [mut next] = *next_box;
             let following = next.next.take();
             if let Err(error) = next.retire_payload() {
                 if incident.is_none() {
@@ -249,6 +284,7 @@ impl ResidentEtsClearRetirementOwner {
         let notification = match (publisher, transfer) {
             (Some(publisher), Some(transfer)) => {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let [transfer] = *transfer;
                     publisher.publish(transfer)
                 })) {
                     Ok(result) => result,
@@ -262,136 +298,144 @@ impl ResidentEtsClearRetirementOwner {
         };
         for result in [
             notification,
-            self.cancellation.take().map_or(
-                Ok(()),
-                selected_ets_cold_holder::CancellationSources::retire,
-            ),
+            self.cancellation.take().map_or(Ok(()), |cancellation| {
+                let [cancellation] = *cancellation;
+                selected_ets_cold_holder::CancellationSources::retire(cancellation)
+            }),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(pagination.as_mut().and_then(|page| page.last_key.take()))
-            })),
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(pagination.as_mut().and_then(|page| page.resume_key.take()))
-            })),
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(pagination.as_mut().and_then(|page| page.overflow.take()))
+                drop(pagination.as_mut().and_then(|page| page[0].last_key.take()))
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     pagination
                         .as_mut()
-                        .and_then(|page| page.end_condition.take()),
+                        .and_then(|page| page[0].resume_key.take()),
+                )
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(pagination.as_mut().and_then(|page| page[0].overflow.take()))
+            })),
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(
+                    pagination
+                        .as_mut()
+                        .and_then(|page| page[0].end_condition.take()),
                 )
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     pagination
                         .as_mut()
-                        .and_then(|page| page.program_reference.take()),
+                        .and_then(|page| page[0].program_reference.take()),
                 )
             })),
             pagination
                 .as_mut()
-                .and_then(|page| page.ordered_bounds.take())
+                .and_then(|page| page[0].ordered_bounds.take())
                 .map_or(Ok(()), selected_ets_page_bounds::OrderedBounds::retire),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(pagination.take()))),
-            self.select_step
-                .take()
-                .map_or(Ok(()), selected_ets_delete::RetiredStep::retire),
+            self.select_step.take().map_or(Ok(()), |step| {
+                let [step] = *step;
+                selected_ets_delete::RetiredStep::retire(step)
+            }),
             self.select_publication
                 .take()
-                .map_or(Ok(()), selected_ets_delete::Publication::retire),
+                .map_or(Ok(()), |publication| {
+                    let [publication] = *publication;
+                    selected_ets_delete::Publication::retire(publication)
+                }),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
                         .as_mut()
-                        .and_then(|source| source.match_retirement.take()),
+                        .and_then(|source| source[0].match_retirement.take()),
                 )
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
                         .as_mut()
-                        .and_then(|source| source.match_candidate.take()),
+                        .and_then(|source| source[0].match_candidate.take()),
                 )
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
                         .as_mut()
-                        .and_then(|source| source.match_compile.take()),
+                        .and_then(|source| source[0].match_compile.take()),
                 )
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
                         .as_mut()
-                        .and_then(|source| source.match_program.take()),
+                        .and_then(|source| source[0].match_program.take()),
                 )
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
                         .as_mut()
-                        .and_then(|source| source.element_plan.take()),
+                        .and_then(|source| source[0].element_plan.take()),
                 )
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
                         .as_mut()
-                        .and_then(|source| source.original_integers.take()),
+                        .and_then(|source| source[0].original_integers.take()),
                 )
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
                         .as_mut()
-                        .and_then(|source| source.decoded_values.take()),
+                        .and_then(|source| source[0].decoded_values.take()),
                 )
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
                         .as_mut()
-                        .and_then(|source| source.prepared_plan.take()),
+                        .and_then(|source| source[0].prepared_plan.take()),
                 )
             })),
             counter_source
                 .as_mut()
-                .and_then(|source| source.stage.take())
+                .and_then(|source| source[0].stage.take())
                 .map_or(Ok(()), retire_resident_ets_source_stage),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
                         .as_mut()
-                        .and_then(|source| source.input.take()),
+                        .and_then(|source| source[0].input.take()),
                 )
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
                         .as_mut()
-                        .and_then(|source| source.recipe.take()),
+                        .and_then(|source| source[0].recipe.take()),
                 )
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(
                     counter_source
                         .as_mut()
-                        .and_then(|source| source.plan.take()),
+                        .and_then(|source| source[0].plan.take()),
                 )
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(point.as_mut().and_then(|point| point.route.take()))
+                drop(point.as_mut().and_then(|point| point[0].route.take()))
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(point.as_mut().and_then(|point| point.key.take()))
+                drop(point.as_mut().and_then(|point| point[0].key.take()))
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(point.as_mut().and_then(|point| point.object.take()))
+                drop(point.as_mut().and_then(|point| point[0].object.take()))
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                drop(point.as_mut().and_then(|point| point.table.take()))
+                drop(point.as_mut().and_then(|point| point[0].table.take()))
             })),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.displaced.take()))),
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.receipt.take()))),
@@ -2098,23 +2142,11 @@ impl ProcessImpl {
             let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
                 ResidentEtsClearRetirementOwner::fill(
                     &mut holder.retirement_token,
-                    ResidentEtsClearRetirementState {
-                        cancellation: None,
-                        next: None,
-                        pagination: None,
-                        receipt: None,
-                        displaced: None,
-                        point: None,
-                        counter_source: None,
-                        select_step: None,
-                        select_publication: None,
-                        owner_transfer: None,
-                        transfer_publisher: None,
-                    },
+                    ResidentEtsClearRetirementState::empty(),
                 )
             });
             let source = retirement.counter_source.get_or_insert_with(|| {
-                ResidentEtsCounterSourceRetirement {
+                box_array(ResidentEtsCounterSourceRetirement {
                     match_compile: None,
                     match_program: None,
                     match_candidate: None,
@@ -2127,20 +2159,20 @@ impl ProcessImpl {
                     prepared_plan: None,
                     decoded_values: None,
                     original_integers: None,
-                }
+                })
             });
-            if source.stage.is_some() {
+            if source[0].stage.is_some() {
                 // A first-key cursor may already await postlease retirement.
                 // Its one-key import can be cancelled before that receipt drains.
                 let ResidentEtsStage::ResultImport { mut owned, plan } = stage else {
                     unreachable!("only a first-key import can follow a retired raw cursor")
                 };
-                assert!(source.match_retirement.is_none() && source.prepared_plan.is_none());
-                source.match_retirement = owned.as_mut().and_then(Vec::pop);
+                assert!(source[0].match_retirement.is_none() && source[0].prepared_plan.is_none());
+                source[0].match_retirement = owned.as_mut().and_then(Vec::pop);
                 assert!(owned.as_ref().is_none_or(Vec::is_empty));
-                source.prepared_plan = plan;
+                source[0].prepared_plan = plan;
             } else {
-                source.stage = Some(stage);
+                source[0].stage = Some(stage);
             }
             return;
         }
@@ -2165,28 +2197,17 @@ impl ProcessImpl {
             let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
                 ResidentEtsClearRetirementOwner::fill(
                     &mut holder.retirement_token,
-                    ResidentEtsClearRetirementState {
-                        cancellation: None,
-                        next: None,
-                        pagination: None,
-                        receipt: None,
-                        displaced: None,
-                        point: None,
-                        counter_source: None,
-                        select_step: None,
-                        select_publication: None,
-                        owner_transfer: None,
-                        transfer_publisher: None,
-                    },
+                    ResidentEtsClearRetirementState::empty(),
                 )
             });
             assert!(retirement.pagination.is_none() && retirement.counter_source.is_none());
-            retirement.select_publication = Some(selected_ets_delete::Publication::for_retirement(
-                Arc::clone(&pagination.table),
-                core::mem::take(&mut holder.match_results),
-            ));
-            retirement.pagination = Some(pagination);
-            retirement.counter_source = Some(source);
+            retirement.select_publication =
+                Some(box_array(selected_ets_delete::Publication::for_retirement(
+                    Arc::clone(&pagination.table),
+                    core::mem::take(&mut holder.match_results),
+                )));
+            retirement.pagination = Some(box_array(pagination));
+            retirement.counter_source = Some(box_array(source));
             return;
         }
         if matches!(
@@ -2224,23 +2245,11 @@ impl ProcessImpl {
             let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
                 ResidentEtsClearRetirementOwner::fill(
                     &mut holder.retirement_token,
-                    ResidentEtsClearRetirementState {
-                        cancellation: None,
-                        next: None,
-                        pagination: None,
-                        receipt: None,
-                        displaced: None,
-                        point: None,
-                        counter_source: None,
-                        select_step: None,
-                        select_publication: None,
-                        owner_transfer: None,
-                        transfer_publisher: None,
-                    },
+                    ResidentEtsClearRetirementState::empty(),
                 )
             });
             assert!(retirement.counter_source.is_none());
-            retirement.counter_source = Some(source);
+            retirement.counter_source = Some(box_array(source));
             return;
         }
         if matches!(
@@ -2280,31 +2289,23 @@ impl ProcessImpl {
             let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
                 ResidentEtsClearRetirementOwner::fill(
                     &mut holder.retirement_token,
-                    ResidentEtsClearRetirementState {
-                        cancellation: None,
-                        next: None,
-                        pagination: None,
-                        receipt: None,
-                        displaced: None,
-                        point: None,
-                        counter_source: None,
-                        select_step: None,
-                        select_publication: None,
-                        owner_transfer: None,
-                        transfer_publisher: None,
-                    },
+                    ResidentEtsClearRetirementState::empty(),
                 )
             });
             assert!(retirement.counter_source.is_none());
-            retirement.counter_source = Some(source);
-            retirement.select_publication = holder.select_delete.take().or_else(|| {
-                holder.select_delete_table.take().map(|table| {
-                    selected_ets_delete::Publication::for_retirement(
-                        table,
-                        core::mem::take(&mut holder.match_results),
-                    )
+            retirement.counter_source = Some(box_array(source));
+            retirement.select_publication = holder
+                .select_delete
+                .take()
+                .or_else(|| {
+                    holder.select_delete_table.take().map(|table| {
+                        selected_ets_delete::Publication::for_retirement(
+                            table,
+                            core::mem::take(&mut holder.match_results),
+                        )
+                    })
                 })
-            });
+                .map(box_array);
             assert!(
                 holder.match_results.is_empty(),
                 "replacement results retain their table cohort"
@@ -2353,23 +2354,11 @@ impl ProcessImpl {
                 let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
                     ResidentEtsClearRetirementOwner::fill(
                         &mut holder.retirement_token,
-                        ResidentEtsClearRetirementState {
-                            cancellation: None,
-                            next: None,
-                            pagination: None,
-                            receipt: None,
-                            displaced: None,
-                            point: None,
-                            counter_source: None,
-                            select_step: None,
-                            select_publication: None,
-                            owner_transfer: None,
-                            transfer_publisher: None,
-                        },
+                        ResidentEtsClearRetirementState::empty(),
                     )
                 });
                 assert!(retirement.counter_source.is_none());
-                retirement.counter_source = Some(source);
+                retirement.counter_source = Some(box_array(source));
             }
             return;
         }
@@ -2380,21 +2369,11 @@ impl ProcessImpl {
         };
         if let Some(receipt) = receipt {
             assert!(self.pending_ets_clear_retirement.is_none());
+            let mut state = ResidentEtsClearRetirementState::empty();
+            state.receipt = Some(box_array(receipt));
             self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner::fill(
                 &mut holder.retirement_token,
-                ResidentEtsClearRetirementState {
-                    cancellation: None,
-                    next: None,
-                    pagination: None,
-                    receipt: Some(receipt),
-                    displaced: None,
-                    point: None,
-                    counter_source: None,
-                    select_step: None,
-                    select_publication: None,
-                    owner_transfer: None,
-                    transfer_publisher: None,
-                },
+                state,
             ));
         }
     }
@@ -3834,6 +3813,8 @@ impl ProcessImpl {
         if self.pending_ets_clear_retirement.is_some() {
             return Err(ResidentEtsFailure::Retry);
         }
+        let receipt_slot = ReservedRetirementBox::try_reserve()?;
+        let displaced_slot = ReservedRetirementBox::try_reserve()?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
         let result = holder.result_root.ok_or(ResidentEtsFailure::StaleRequest)?;
         let ResidentEtsStage::ClearCommit {
@@ -3849,28 +3830,18 @@ impl ProcessImpl {
         let receipt = receipt
             .take()
             .expect("the clear retained its receipt through publication");
+        let mut state = ResidentEtsClearRetirementState::empty();
+        state.receipt = Some(receipt_slot.fill(receipt));
         self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner::fill(
             &mut holder.retirement_token,
-            ResidentEtsClearRetirementState {
-                cancellation: None,
-                next: None,
-                pagination: None,
-                receipt: Some(receipt),
-                displaced: None,
-                point: None,
-                counter_source: None,
-                select_step: None,
-                select_publication: None,
-                owner_transfer: None,
-                transfer_publisher: None,
-            },
+            state,
         ));
         match outcome {
             Ok(displaced) => {
                 self.pending_ets_clear_retirement
                     .as_mut()
                     .expect("retirement seat")
-                    .displaced = Some(displaced);
+                    .displaced = Some(displaced_slot.fill(displaced));
                 self.finish_ets_result_validated(result);
                 Ok(())
             }
@@ -6196,6 +6167,8 @@ impl ProcessImpl {
             return Ok(());
         }
         let plan = Self::ets_existing_plan()?;
+        let point_slot = ReservedRetirementBox::try_reserve()?;
+        let counter_source_slot = ReservedRetirementBox::try_reserve()?;
         let mut owned = Vec::new();
         owned
             .try_reserve_exact(1)
@@ -6244,28 +6217,16 @@ impl ProcessImpl {
                         candidate_live: false,
                     };
                     assert!(self.pending_ets_clear_retirement.is_none());
-                    self.pending_ets_clear_retirement =
-                        Some(ResidentEtsClearRetirementOwner::fill(
-                            &mut holder.retirement_token,
-                            ResidentEtsClearRetirementState {
-                                cancellation: None,
-                                next: None,
-                                pagination: None,
-                                receipt: None,
-                                displaced: None,
-                                point: Some(ResidentEtsPointRetirement {
-                                    table: None,
-                                    route: None,
-                                    key: Some(key),
-                                    object: None,
-                                }),
-                                counter_source: None,
-                                select_step: None,
-                                select_publication: None,
-                                owner_transfer: None,
-                                transfer_publisher: None,
-                            },
-                        ));
+                    let mut state = ResidentEtsClearRetirementState::empty();
+                    state.point = Some(point_slot.fill(ResidentEtsPointRetirement {
+                        table: None,
+                        route: None,
+                        key: Some(key),
+                        object: None,
+                    }));
+                    self.pending_ets_clear_retirement = Some(
+                        ResidentEtsClearRetirementOwner::fill(&mut holder.retirement_token, state),
+                    );
                     return Ok(());
                 }
                 owned.push(key);
@@ -6322,34 +6283,26 @@ impl ProcessImpl {
             // A deleted table can leave this cursor as the final version owner.
             // Retire its immutable graph through the same postlease carrier.
             assert!(self.pending_ets_clear_retirement.is_none());
+            let mut state = ResidentEtsClearRetirementState::empty();
+            state.counter_source = Some(counter_source_slot.fill(
+                ResidentEtsCounterSourceRetirement {
+                    match_compile: None,
+                    match_program: None,
+                    match_candidate: None,
+                    match_retirement: None,
+                    element_plan: None,
+                    stage: Some(stage),
+                    input: None,
+                    recipe: None,
+                    plan: None,
+                    prepared_plan: None,
+                    decoded_values: None,
+                    original_integers: None,
+                },
+            ));
             self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner::fill(
                 &mut holder.retirement_token,
-                ResidentEtsClearRetirementState {
-                    cancellation: None,
-                    next: None,
-                    pagination: None,
-                    receipt: None,
-                    displaced: None,
-                    point: None,
-                    counter_source: Some(ResidentEtsCounterSourceRetirement {
-                        match_compile: None,
-                        match_program: None,
-                        match_candidate: None,
-                        match_retirement: None,
-                        element_plan: None,
-                        stage: Some(stage),
-                        input: None,
-                        recipe: None,
-                        plan: None,
-                        prepared_plan: None,
-                        decoded_values: None,
-                        original_integers: None,
-                    }),
-                    select_step: None,
-                    select_publication: None,
-                    owner_transfer: None,
-                    transfer_publisher: None,
-                },
+                state,
             ));
         }
         Ok(())
@@ -8786,6 +8739,8 @@ impl ProcessImpl {
         {
             return Err(ResidentEtsFailure::StaleRequest);
         }
+        let point_slot = ReservedRetirementBox::try_reserve()?;
+        let displaced_slot = ReservedRetirementBox::try_reserve()?;
         let result = holder.result_root.expect("validated answer");
         let ResidentEtsStage::InsertSources { route, key, object } =
             std::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg)
@@ -8828,28 +8783,18 @@ impl ProcessImpl {
             _ => unreachable!("prepared route was checked"),
         };
         retirement.table = Some(Arc::clone(&table));
+        let mut state = ResidentEtsClearRetirementState::empty();
+        state.point = Some(point_slot.fill(retirement));
         self.pending_ets_clear_retirement = Some(ResidentEtsClearRetirementOwner::fill(
             &mut holder.retirement_token,
-            ResidentEtsClearRetirementState {
-                cancellation: None,
-                next: None,
-                pagination: None,
-                receipt: None,
-                displaced: None,
-                point: Some(retirement),
-                counter_source: None,
-                select_step: None,
-                select_publication: None,
-                owner_transfer: None,
-                transfer_publisher: None,
-            },
+            state,
         ));
         match outcome {
             Ok(displaced) => {
                 self.pending_ets_clear_retirement
                     .as_mut()
                     .expect("cleanup seat")
-                    .displaced = Some(displaced);
+                    .displaced = Some(displaced_slot.fill(displaced));
                 self.finish_ets_result_validated(result);
                 Ok(ResidentEtsCounterCommitProgress::Published)
             }
@@ -8975,6 +8920,7 @@ impl ProcessImpl {
         recipient_is_live: impl FnMut(&Pid) -> bool,
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
+        let transfer_slot = ReservedRetirementBox::try_reserve()?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
         let ResidentEtsStage::GiveAway { receipt, .. } = &mut holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -8995,7 +8941,7 @@ impl ProcessImpl {
         retirement.transfer_publisher = publisher;
         match outcome {
             Ok(transfer) => {
-                retirement.owner_transfer = Some(transfer);
+                retirement.owner_transfer = Some(transfer_slot.fill(transfer));
                 self.finish_ets_result_validated(result);
                 Ok(())
             }
@@ -10334,5 +10280,19 @@ impl ProcessImpl {
         let holder = self.resident_ets.as_mut().expect("validated holder");
         holder.candidate_root = None;
         holder.stage = ResidentEtsStage::Ready;
+    }
+}
+
+#[cfg(test)]
+mod retirement_layout_tests {
+    use super::ResidentEtsClearRetirementState;
+    use crate::resident_owner_transfer::custody::ResidentEtsClearRetirementStateOwnerFlight;
+
+    #[test]
+    fn ets_clear_retirement_state_and_flight_stay_compact() {
+        let state_size = core::mem::size_of::<ResidentEtsClearRetirementState>();
+        let flight_size = core::mem::size_of::<ResidentEtsClearRetirementStateOwnerFlight>();
+        assert!(state_size <= 256);
+        assert!(flight_size <= 256);
     }
 }

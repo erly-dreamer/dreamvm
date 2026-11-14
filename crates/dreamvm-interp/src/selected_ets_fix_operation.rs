@@ -10,39 +10,29 @@ impl ProcessImpl {
         let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
             ResidentEtsClearRetirementOwner::fill(
                 &mut holder.retirement_token,
-                ResidentEtsClearRetirementState {
-                    cancellation: None,
-                    next: None,
-                    pagination: None,
-                    receipt: None,
-                    displaced: None,
-                    point: None,
-                    counter_source: None,
-                    select_step: None,
-                    select_publication: None,
-                    owner_transfer: None,
-                    transfer_publisher: None,
-                },
+                ResidentEtsClearRetirementState::empty(),
             )
         });
         assert!(
             retirement.counter_source.is_none(),
             "previous slice retires before another withdrawal"
         );
-        retirement.counter_source = Some(ResidentEtsCounterSourceRetirement {
-            match_compile: None,
-            match_program: None,
-            match_candidate: None,
-            match_retirement: None,
-            element_plan: None,
-            stage: Some(stage),
-            input: None,
-            recipe: None,
-            plan: None,
-            prepared_plan: None,
-            decoded_values: None,
-            original_integers: None,
-        });
+        retirement.counter_source = Some(crate::resident::ets::box_array(
+            ResidentEtsCounterSourceRetirement {
+                match_compile: None,
+                match_program: None,
+                match_candidate: None,
+                match_retirement: None,
+                element_plan: None,
+                stage: Some(stage),
+                input: None,
+                recipe: None,
+                plan: None,
+                prepared_plan: None,
+                decoded_values: None,
+                original_integers: None,
+            },
+        ));
     }
 
     /// Advance at most one reduction-bounded fixation preparation slice.

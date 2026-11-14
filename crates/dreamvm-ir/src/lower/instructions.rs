@@ -60,7 +60,7 @@ fn record_operand_fact(
 pub(super) fn lower_instruction_into(
     instr: &erly_beam_disasm::Instruction,
     atom_table: &ModuleLoweringContext<'_>,
-    bif_resolver: &impl BifResolver,
+    bif_resolver: &dyn BifResolver,
     local_funs: &LocalFunLoweringContext<'_>,
     out: &mut Vec<Instruction>,
     facts: &mut Option<OperandTypeFacts>,

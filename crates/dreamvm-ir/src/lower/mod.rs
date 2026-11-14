@@ -61,6 +61,13 @@ use operand::portable_inline_etf;
 /// - [`IrError::Disasm`] for a disassembler failure.
 /// - [`IrError::ChunkDecode`] for malformed module-level ETF metadata.
 pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<DreamModule, IrError> {
+    lower_with_dyn_resolver(module, bif_resolver)
+}
+
+fn lower_with_dyn_resolver(
+    module: &ModuleRepr,
+    bif_resolver: &dyn BifResolver,
+) -> Result<DreamModule, IrError> {
     // Validate and allocate the complete declaration projection before the
     // first executable-instruction publication.
     let local_fun_plan = ValidatedLocalFunPlan::validate(module)?;

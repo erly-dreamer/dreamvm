@@ -434,23 +434,14 @@ impl ProcessImpl {
                     .ok_or(ResidentEtsFailure::StaleRequest)?;
                 if bucket.removed == 0 {
                     if publication.replacing {
+                        let step_slot = crate::resident::ets::ReservedRetirementBox::try_reserve()?;
                         let step = publication.take_retired_step(true);
+                        let mut state = ResidentEtsClearRetirementState::empty();
+                        state.select_step = Some(step_slot.fill(step));
                         self.pending_ets_clear_retirement =
                             Some(ResidentEtsClearRetirementOwner::fill(
                                 &mut holder.retirement_token,
-                                ResidentEtsClearRetirementState {
-                                    cancellation: None,
-                                    next: None,
-                                    pagination: None,
-                                    receipt: None,
-                                    displaced: None,
-                                    point: None,
-                                    counter_source: None,
-                                    select_step: Some(step),
-                                    select_publication: None,
-                                    owner_transfer: None,
-                                    transfer_publisher: None,
-                                },
+                                state,
                             ));
                     } else {
                         publication.advance();
@@ -645,6 +636,9 @@ impl Publication {
         ) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
+        let point_slot = crate::resident::ets::ReservedRetirementBox::try_reserve()?;
+        let step_slot = crate::resident::ets::ReservedRetirementBox::try_reserve()?;
+        let displaced_slot = crate::resident::ets::ReservedRetirementBox::try_reserve()?;
         let route = bucket.route.take().expect("qualified replacement route");
         let mut point = ResidentEtsPointRetirement {
             table: None,
@@ -684,25 +678,13 @@ impl Publication {
             self.total = total;
         }
         let step = self.take_retired_step(committed);
-        let mut retirement = ResidentEtsClearRetirementOwner::fill(
-            token,
-            ResidentEtsClearRetirementState {
-                cancellation: None,
-                next: None,
-                pagination: None,
-                receipt: None,
-                displaced: None,
-                point: Some(point),
-                counter_source: None,
-                select_step: Some(step),
-                select_publication: None,
-                owner_transfer: None,
-                transfer_publisher: None,
-            },
-        );
+        let mut state = ResidentEtsClearRetirementState::empty();
+        state.point = Some(point_slot.fill(point));
+        state.select_step = Some(step_slot.fill(step));
+        let mut retirement = ResidentEtsClearRetirementOwner::fill(token, state);
         let result = match outcome {
             Ok(displaced) => {
-                retirement.displaced = Some(displaced);
+                retirement.displaced = Some(displaced_slot.fill(displaced));
                 Ok(true)
             }
             Err(dreamvm_ets::ResidentEtsClearRejection::StalePublication) => Ok(false),

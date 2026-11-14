@@ -241,8 +241,13 @@ impl super::ProcessImpl {
             token
         };
         assert!(token.cancellation.is_none());
-        token.cancellation = Some(CancellationSources::withdraw(holder));
-        token.next = self.pending_ets_clear_retirement.take();
+        token.cancellation = Some(crate::resident::ets::box_array(
+            CancellationSources::withdraw(holder),
+        ));
+        token.next = self
+            .pending_ets_clear_retirement
+            .take()
+            .map(crate::resident::ets::box_array);
         self.pending_ets_clear_retirement = Some(token);
     }
 }
