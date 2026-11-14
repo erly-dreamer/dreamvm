@@ -614,6 +614,13 @@ cold boxed integer result carries a boxed arbitrary-precision payload. Binary
 range coordinates still set the enum's minimum inline extent. This separates
 cold numeric ownership from the common scalar scratch bank.
 
+The young writer can construct a context over an immutable direct binary and
+extract its remaining bits under the same exclusive owner loan. Small tails
+copy through the inline writer; large tails retain the original lease seat and
+generation without another binary owner. Writable, resource and literal backing
+retain their existing admission authority. Collection traces the context source
+edge, while extraction leaves the shared cursor unchanged.
+
 Opaque match-context aliases share one checked cursor, as OTP requires.
 Ordinary binaries report position zero and are not contexts. Evaluation and
 fallible output preparation precede cursor commit; failure leaves position

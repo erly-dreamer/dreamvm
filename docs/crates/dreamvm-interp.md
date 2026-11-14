@@ -520,6 +520,12 @@ only complete success commits the cursor and then infallible ordered writes.
 A missing context, unsupported command or valid non-Small result leaves the
 original holder path in charge. Broader command lists keep that same path.
 
+Fitting register-backed match start and tail extraction use that scope's young
+writer before preparing an escaping match holder. Capacity misses and unsupported
+backing preserve canonical settlement. Match-position updates on existing
+contexts use the original checked setter, so aliases observe one cursor without
+a prepared result cohort. Operand reads precede destination publication.
+
 Binary matching restores its entry cursor and commits no partial destination
 writes on failure. Match-size rejection follows the fail label, while
 construction preserves OTP's `badarg` versus `system_limit` distinction.

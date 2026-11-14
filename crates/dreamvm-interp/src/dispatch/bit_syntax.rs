@@ -690,6 +690,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let _ = module;
 
         {
+            if self.try_inline_binary_match_build(src, *dst, false)? {
+                return Ok(DispatchStep::Continue);
+            }
             self.process.prepare_resident_binary_match(
                 core::slice::from_ref(src),
                 binary_match_destinations![*dst],
@@ -971,6 +974,44 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     });
                 }
             };
+            if self.process.gates.resident_stateless_bif().is_none() {
+                if let (Some(terms), Some(generation)) = (
+                    self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context),
+                    self.process.next_resident_stateless_bif_generation,
+                ) {
+                    let position = with_lexical_operand(
+                        pos,
+                        self.process,
+                        self.cur_module.activated_module(),
+                        terms,
+                        |term| {
+                            term.as_small()
+                                .map_err(|_| ResidentStatelessBifFailure::Dispatch.into())
+                        },
+                    )?;
+                    if let Some(position) =
+                        position.and_then(|position| u64::try_from(position).ok())
+                    {
+                        let word = self.process.resident_process_word(context)?;
+                        let updated = terms
+                            .with_term_read_loan(|loan| {
+                                loan.with_term_ref(word, |term| {
+                                    term.set_binary_match_position(position)
+                                })
+                            })
+                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                        if updated {
+                            self.process.next_resident_stateless_bif_generation = generation
+                                .get()
+                                .checked_add(1)
+                                .and_then(core::num::NonZeroU64::new);
+                            self.process.ip += 1;
+                            return Ok(DispatchStep::Continue);
+                        }
+                    }
+                }
+            }
             self.process.prepare_resident_binary_match(
                 &[ctx.clone(), pos.clone()],
                 binary_match_destinations![context],
@@ -1030,6 +1071,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 return Ok(DispatchStep::Continue);
             }
         }
+        if self.try_inline_binary_match_build(source, destination, true)? {
+            return Ok(DispatchStep::Continue);
+        }
         let fail = match mode {
             BsStartMode::Branch(label) => label,
             BsStartMode::NoFail => Label::NO_FAIL,
@@ -1043,6 +1087,54 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             ResidentBinaryMatchOperation::Start,
         )?;
         self.finish_resident_stateless_bif_replay()
+    }
+
+    // Fitting immutable register sources need neither an escaping module lease
+    // nor a graph recipe. The original holder handles all unsupported sources.
+    fn try_inline_binary_match_build(
+        &mut self,
+        source: &Operand,
+        destination: Register,
+        start: bool,
+    ) -> Result<bool, InterpError> {
+        if self.process.gates.resident_stateless_bif().is_some() {
+            return Ok(false);
+        }
+        let Operand::Register(source) = source else {
+            return Ok(false);
+        };
+        let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context) else {
+            return Ok(false);
+        };
+        let Some(generation) = self.process.next_resident_stateless_bif_generation else {
+            return Ok(false);
+        };
+        let word = self.process.resident_process_word(*source)?;
+        let destination = self.process.reserve_operand_destination(destination)?;
+        let built = terms
+            .with_current_scope(|scope| {
+                if scope.is_encode_fenced() {
+                    return Ok(None);
+                }
+                scope.with_young_cursor(|cursor| {
+                    if start {
+                        cursor.try_alloc_binary_match_context(word)
+                    } else {
+                        cursor.try_alloc_binary_match_tail(word)
+                    }
+                })
+            })
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let Some(Some(word)) = built else {
+            return Ok(false);
+        };
+        *self.process.prepared_operand_destination_slot(destination) = word;
+        self.process.next_resident_stateless_bif_generation = generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        self.process.ip += 1;
+        Ok(true)
     }
 
     fn selected_binary_context_register(

@@ -77,3 +77,86 @@ fn fitting_borrowed_binary_builds_need_no_allocation_or_cold_seat() {
         })
         .unwrap();
 }
+
+#[test]
+fn cursor_match_context_and_tail_keep_bits_and_source_through_collection() {
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    for (bytes, bits, position, width, expected) in [
+        (vec![0xd6, 0xa8], 13, 4, 9, 0xd5),
+        (vec![0xa5; 257], 2056, 3, 8, 0x2d),
+    ] {
+        let mut owner = RegionSetOwner::new_empty(&lease).unwrap();
+        let mut scratch = RegionSetGcScratch::default();
+        let fragments: Box<[RegionSetLiteralAreaFragmentSpan]> = Box::new([]);
+        owner
+            .compact_stopped_roots_with_scratch(
+                &lease,
+                RegionSetCollectionKind::Full,
+                &mut [],
+                None,
+                &fragments,
+                None,
+                |_| true,
+                |_| 4096,
+                &mut scratch,
+            )
+            .unwrap()
+            .unwrap();
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = owner.open_segment(&mut state);
+        assert!(segment.reserve_cold_slots(2).unwrap());
+        let ((context, tail), _) = segment
+            .with_young_cursor(|cursor| {
+                let binary = cursor.alloc_heap_bitstring(&bytes, bits)?;
+                let context = cursor.try_alloc_binary_match_context(binary)?.unwrap();
+                assert!(
+                    cursor
+                        .with_term_ref(context, |term| term.set_binary_match_position(position))
+                        .unwrap()
+                        .unwrap()
+                );
+                let tail = cursor.try_alloc_binary_match_tail(context)?.unwrap();
+                Ok((context, tail))
+            })
+            .unwrap()
+            .unwrap();
+        let mut roots = [context, tail];
+        drop(segment);
+        for kind in [
+            RegionSetCollectionKind::Minor,
+            RegionSetCollectionKind::Full,
+        ] {
+            owner
+                .compact_stopped_roots_with_scratch(
+                    &lease,
+                    kind,
+                    &mut roots,
+                    None,
+                    &fragments,
+                    None,
+                    |_| true,
+                    |_| 4096,
+                    &mut scratch,
+                )
+                .unwrap()
+                .unwrap();
+            let segment = owner.open_segment(&mut state);
+            segment
+                .with_term_ref(roots[0], |term| {
+                    assert_eq!(term.binary_match_position().unwrap(), Some(position));
+                    assert!(!term.set_binary_match_position(bits + 1).unwrap());
+                    assert_eq!(term.binary_match_position().unwrap(), Some(position));
+                })
+                .unwrap();
+            segment
+                .with_term_ref(roots[1], |term| {
+                    assert!(!term.is_binary_match_context().unwrap());
+                    assert_eq!(term.bitstring_bit_len().unwrap(), Some(bits - position));
+                    let mut source = term.prepare_binary_match_source().unwrap().unwrap();
+                    assert_eq!(source.get_unsigned_small_be(width), Some(expected));
+                })
+                .unwrap();
+        }
+    }
+}

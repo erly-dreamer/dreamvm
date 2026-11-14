@@ -66,6 +66,15 @@ pub struct YoungCursor<'seg> {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
+struct CursorBinaryMatchWindow {
+    binary: ExecutionWord,
+    space: DirectSpace,
+    start: usize,
+    window: ValidatedBinaryWindow,
+    position: u64,
+    end: u64,
+}
+
 impl<'seg> YoungCursor<'seg> {
     #[inline]
     pub(super) fn open(
@@ -878,6 +887,205 @@ impl<'seg> YoungCursor<'seg> {
         self.account(ERL_SUB_BITS_WORDS)?;
         self.incomplete -= 1;
         Ok(word)
+    }
+
+    // Coordinates remain inside this exclusive transaction. Writable and literal
+    // backing keep their existing pin/admission path.
+    fn binary_match_window(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<Option<CursorBinaryMatchWindow>, YoungAllocError> {
+        self.qualify(&[word])?;
+        self.with_source(|source| {
+            let malformed =
+                || YoungAllocError::from(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            let (binary, cursor) = match word.decode().map_err(|_| malformed())? {
+                DecodedExecutionWord::Direct(_) => (word, None),
+                DecodedExecutionWord::External(reference) => {
+                    let index = reference.owner_slot() as usize - 1;
+                    let (_, plan, _) = source.record_pointer(index).map_err(|_| malformed())?;
+                    if plan.kind != DescriptorRecordKind::ResidentMatchContext {
+                        return Ok(None);
+                    }
+                    let context = source
+                        .project_match_context(index)
+                        .map_err(|_| malformed())?;
+                    if !matches!(context.source.decode(), Ok(DecodedExecutionWord::Direct(_))) {
+                        return Ok(None);
+                    }
+                    (
+                        context.source,
+                        Some((context.bit_position.get(), context.bit_end)),
+                    )
+                }
+                _ => return Ok(None),
+            };
+            let DecodedExecutionWord::Direct(reference) =
+                binary.decode().map_err(|_| malformed())?
+            else {
+                return Ok(None);
+            };
+            let (space, start, kind) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| malformed())?;
+            if kind != DirectKind::Boxed {
+                return Ok(None);
+            }
+            let ObjectStorageControl::Header(header) = source
+                .word(space, start)
+                .map_err(|_| malformed())?
+                .decode_control()
+                .map_err(|_| malformed())?
+            else {
+                return Err(malformed());
+            };
+            if !matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) {
+                return Ok(None);
+            }
+            let window = source
+                .validate_binary_window(space, start, header)
+                .map_err(|_| malformed())?;
+            if window.active_writable_epoch.is_some()
+                || window.lease.is_some_and(|lease| lease.writable_active)
+            {
+                return Ok(None);
+            }
+            if let Some(lease) = window.lease {
+                let (_, _, record) = source
+                    .record_pointer(lease.slot_index)
+                    .map_err(|_| malformed())?;
+                if record.binary_lease().purpose() != BinaryLeasePurpose::Ordinary {
+                    return Ok(None);
+                }
+            }
+            let (position, end) = cursor.unwrap_or((0, window.bit_len));
+            if end > window.bit_len || position > end {
+                return Err(malformed());
+            }
+            Ok(Some(CursorBinaryMatchWindow {
+                binary,
+                space,
+                start,
+                window,
+                position,
+                end,
+            }))
+        })?
+    }
+
+    /// Construct a fitting context over an immutable direct binary.
+    /// Unsupported backing leaves the original match-start authority in charge.
+    /// # Errors
+    /// Rejects malformed source storage or insufficient cold capacity.
+    pub fn try_alloc_binary_match_context(
+        &mut self,
+        source: ExecutionWord,
+    ) -> Result<Option<ExecutionWord>, YoungAllocError> {
+        let Some(CursorBinaryMatchWindow {
+            binary,
+            position,
+            end,
+            ..
+        }) = self.binary_match_window(source)?
+        else {
+            return Ok(None);
+        };
+        let context = ResidentMatchContextDescriptor::new(binary, position, end)
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        self.alloc_cold_with(ERL_SUB_BITS_WORDS, B5BinaryVHeapScan::default(), || {
+            ColdRecord::MatchContext(context)
+        })
+        .map(Some)
+    }
+
+    /// Extract the remaining bits without changing the original match cursor.
+    /// Small tails copy into the common inline writer; larger tails reuse the
+    /// exact immutable lease and generation under this exclusive transaction.
+    /// # Errors
+    /// Rejects malformed source storage or insufficient direct capacity.
+    pub fn try_alloc_binary_match_tail(
+        &mut self,
+        context: ExecutionWord,
+    ) -> Result<Option<ExecutionWord>, YoungAllocError> {
+        let Some(CursorBinaryMatchWindow {
+            space,
+            start,
+            window,
+            position,
+            end,
+            ..
+        }) = self.binary_match_window(context)?
+        else {
+            return Ok(None);
+        };
+        let bits = end - position;
+        if bits <= BINARY_INLINE_BITS_LIMIT {
+            let mut bytes = [0u8; 64];
+            self.with_source(|source| -> Result<(), YoungAllocError> {
+                if let Some(lease) = window.lease {
+                    let (_, _, record) = source
+                        .record_pointer(lease.slot_index)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    let absolute = window
+                        .bit_start
+                        .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                        .checked_add(position)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    copy_bits(
+                        &mut bytes,
+                        0,
+                        record.binary_lease().owner().accessible_bytes(),
+                        absolute,
+                        bits,
+                    );
+                } else {
+                    let mut original = [0u8; 64];
+                    for index in 0..window.bit_len.div_ceil(64) as usize {
+                        original[index * 8..index * 8 + 8].copy_from_slice(
+                            &source
+                                .word(space, start + 3 + index)
+                                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                                .raw()
+                                .to_be_bytes(),
+                        );
+                    }
+                    copy_bits(&mut bytes, 0, &original, position, bits);
+                }
+                Ok(())
+            })??;
+            let kind = if bits.is_multiple_of(8) {
+                ObjectKind::Binary
+            } else {
+                ObjectKind::BitBinary
+            };
+            return self
+                .alloc_inline_binary_words(kind, bits, ERL_SUB_BITS_WORDS, |index| {
+                    u64::from_be_bytes(
+                        bytes[index * 8..index * 8 + 8]
+                            .try_into()
+                            .expect("fixed inline word"),
+                    )
+                })
+                .map(Some);
+        }
+        let (Some(lease), Some(base)) = (window.lease, window.bit_start) else {
+            return Ok(None);
+        };
+        let lease_word = ExecutionWord::external(
+            ExternalKind::Boxed,
+            u32::try_from(lease.slot_index + 1)
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+            0,
+        )
+        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        self.alloc_leased_binary_window(
+            bits,
+            base.checked_add(position)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?,
+            lease_word,
+            lease.slot_generation.get(),
+        )
+        .map(Some)
     }
 
     /// Build a byte-aligned subbinary under its original qualified backing.
