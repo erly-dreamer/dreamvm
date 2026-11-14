@@ -625,6 +625,12 @@ pub enum ResidentStatelessBifStagedTerminal {
         /// Destination-scoped semantic build plan.
         plan: PreparedTermBuildPlan,
     },
+    /// Source-free aligned ETF bytes awaiting the existing cursor writer.
+    ReturnEtfDecode {
+        input: dreamvm_term::RegionSetBinaryInput,
+        options: dreamvm_error::YieldingEtfDecodeOptions,
+        has_options: bool,
+    },
     /// Original tail miss with its resolved recipe and exact transient roots.
     ReturnPreparedBuild(dreamvm_gc::PreparedProcessRegionTermTailBuild),
     /// Install one named resident exception terminal.
@@ -719,6 +725,23 @@ impl ResidentStatelessBifCallBackend<'_, '_> {
 }
 
 impl NativeCallBackend for ResidentStatelessBifCallBackend<'_, '_> {
+    fn install_return_etf_decode(
+        &mut self,
+        input: dreamvm_term::RegionSetBinaryInput,
+        options: dreamvm_error::YieldingEtfDecodeOptions,
+        has_options: bool,
+    ) -> bool {
+        if self.terminal.is_some() {
+            return false;
+        }
+        self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnEtfDecode {
+            input,
+            options,
+            has_options,
+        });
+        true
+    }
+
     fn socket_registry_sender(
         &mut self,
     ) -> Option<&mut dyn dreamvm_bif_traits::NativeSocketRegistrySender> {
@@ -1324,6 +1347,7 @@ impl ProcessImpl {
             | ResidentStatelessBifStagedTerminal::ReturnNil
             | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
             | ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(_)
+            | ResidentStatelessBifStagedTerminal::ReturnEtfDecode { .. }
             | ResidentStatelessBifStagedTerminal::Exception { value: Some(_), .. }
             | ResidentStatelessBifStagedTerminal::UserRaise { .. } => {
                 return Err(ResidentStatelessBifFailure::Dispatch);
@@ -1374,6 +1398,7 @@ impl ProcessImpl {
             | ResidentStatelessBifStagedTerminal::ReturnAtom(_)
             | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
             | ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(_)
+            | ResidentStatelessBifStagedTerminal::ReturnEtfDecode { .. }
             | ResidentStatelessBifStagedTerminal::Exception { .. }
             | ResidentStatelessBifStagedTerminal::UserRaise { .. } => {
                 return Err(ResidentStatelessBifFailure::Dispatch);
@@ -2217,6 +2242,72 @@ impl ProcessImpl {
         lease: &dreamvm_term::SchedulerTermLease,
         atoms: &dreamvm_atom_table::AtomTable,
     ) -> Result<Option<ResidentStatelessBifInvocation>, ResidentStatelessBifFailure> {
+        let invocation =
+            match invocation {
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal:
+                        ResidentStatelessBifStagedTerminal::ReturnEtfDecode {
+                            input,
+                            options,
+                            has_options,
+                        },
+                    retained_pins,
+                } => {
+                    use dreamvm_bif_erlang::SelectedEtfCursorBuild as Build;
+                    let domain = context
+                        .with_term_read_loan(|loan| loan.etf_encode_identity_domain())
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    let attempt = context
+                        .with_current_scope(|scope| {
+                            dreamvm_bif_erlang::try_build_etf_in_young_cursor(
+                                scope,
+                                atoms,
+                                &domain,
+                                &input,
+                                options,
+                                self.fcalls,
+                                || Ok(()),
+                            )
+                        })
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    match attempt {
+                        Build::Returned {
+                            built,
+                            work_charged,
+                            ..
+                        } => {
+                            // Match the yielding owner's base, completion and raw
+                            // decoder-work receipt exactly, without another entry.
+                            self.charge_reductions(2u32.saturating_add(
+                                u32::try_from(work_charged / 128).unwrap_or(u32::MAX),
+                            ));
+                            self.finish_resident_stateless_bif_return_build(target, built)?;
+                            return Ok(None);
+                        }
+                        Build::Unsupported | Build::Retry => {
+                            return Ok(Some(ResidentStatelessBifInvocation::Yielding(
+                                dreamvm_bif_erlang::start_selected_binary_to_term(has_options),
+                            )));
+                        }
+                        Build::Badarg | Build::SystemLimit => {
+                            let spec = if matches!(attempt, Build::Badarg) {
+                                ExceptionSpec::Badarg
+                            } else {
+                                ExceptionSpec::SystemLimit
+                            };
+                            self.charge_reductions(2);
+                            return Ok(Some(ResidentStatelessBifInvocation::Synchronous {
+                                terminal: ResidentStatelessBifStagedTerminal::Exception {
+                                    spec,
+                                    value: None,
+                                },
+                                retained_pins,
+                            }));
+                        }
+                    }
+                }
+                invocation => invocation,
+            };
         let ResidentStatelessBifInvocation::Synchronous {
             terminal:
                 ResidentStatelessBifStagedTerminal::ReturnBuild {

@@ -3889,6 +3889,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         );
                         terminal
                     }
+                    ResidentStatelessBifStagedTerminal::ReturnEtfDecode { has_options, .. } => {
+                        task.interp.finish_resident_stateless_bif_yielding(
+                            target,
+                            dreamvm_bif_erlang::start_selected_binary_to_term(has_options),
+                        )
+                    }
                     ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(pending) => {
                         let RunningResidentStatelessBuild {
                             built,

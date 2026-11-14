@@ -12091,6 +12091,11 @@ pub(crate) enum ResidentStatelessBifStagedTerminalOwnerFlight {
         pins: Box<[usize]>,
         plan: crate::resident_owner_transfer::Flight<PreparedTermBuildPlan>,
     },
+    ReturnEtfDecode {
+        input: dreamvm_term::RegionSetBinaryInput,
+        options: dreamvm_error::YieldingEtfDecodeOptions,
+        has_options: bool,
+    },
     ReturnPreparedBuild(
         crate::resident_owner_transfer::Flight<dreamvm_gc::PreparedProcessRegionTermTailBuild>,
     ),
@@ -12120,6 +12125,7 @@ pub(crate) enum ResidentStatelessBifStagedTerminalOwnerForwardStorage {
     ReturnBuild {
         plan: crate::resident_owner_transfer::Forward<PreparedTermBuildPlan>,
     },
+    ReturnEtfDecode {},
     ReturnPreparedBuild {
         pending:
             crate::resident_owner_transfer::Forward<dreamvm_gc::PreparedProcessRegionTermTailBuild>,
@@ -12143,6 +12149,7 @@ pub(crate) enum ResidentStatelessBifStagedTerminalOwnerInverseStorage {
     ReturnBuild {
         plan: crate::resident_owner_transfer::Inverse<PreparedTermBuildPlan>,
     },
+    ReturnEtfDecode {},
     ReturnPreparedBuild {
         pending:
             crate::resident_owner_transfer::Inverse<dreamvm_gc::PreparedProcessRegionTermTailBuild>,
@@ -12221,6 +12228,10 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
                     },
                 ))
             }
+            ResidentStatelessBifStagedTerminal::ReturnEtfDecode { .. } => Ok((
+                ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnEtfDecode {},
+                ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnEtfDecode {},
+            )),
             ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(pending) => {
                 let (forward, inverse) = <dreamvm_gc::PreparedProcessRegionTermTailBuild as crate::resident_owner_transfer::Custody>::prepare(pending, scope, lease)?;
                 Ok((
@@ -12286,6 +12297,9 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
                 <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
                 Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnBuild { plan: () })
             }
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnEtfDecode { .. } => {
+                Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnEtfDecode {})
+            }
             ResidentStatelessBifStagedTerminalOwnerFlight::ReturnPreparedBuild(pending) => {
                 <dreamvm_gc::PreparedProcessRegionTermTailBuild as crate::resident_owner_transfer::Custody>::prepare_restore(pending, scope, lease)?;
                 Ok(
@@ -12330,6 +12344,7 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
                 <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::validate_restore(plan, scope, lease)?;
                 Ok(())
             }
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnEtfDecode { .. } => Ok(()),
             ResidentStatelessBifStagedTerminalOwnerFlight::ReturnPreparedBuild(pending) =>
                 <dreamvm_gc::PreparedProcessRegionTermTailBuild as crate::resident_owner_transfer::Custody>::validate_restore(pending, scope, lease),
             ResidentStatelessBifStagedTerminalOwnerFlight::Exception { value, .. } => {
@@ -12365,6 +12380,9 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
             }
             (ResidentStatelessBifStagedTerminal::ReturnBuild { arguments, pins, plan }, ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnBuild { plan: plan_storage }) => {
                 ResidentStatelessBifStagedTerminalOwnerFlight::ReturnBuild { arguments, pins, plan: <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage) }
+            }
+            (ResidentStatelessBifStagedTerminal::ReturnEtfDecode { input, options, has_options }, ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnEtfDecode {}) => {
+                ResidentStatelessBifStagedTerminalOwnerFlight::ReturnEtfDecode { input, options, has_options }
             }
             (ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(pending), ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnPreparedBuild { pending: storage }) => {
                 ResidentStatelessBifStagedTerminalOwnerFlight::ReturnPreparedBuild(<dreamvm_gc::PreparedProcessRegionTermTailBuild as crate::resident_owner_transfer::Custody>::withdraw(pending, storage))
@@ -12404,6 +12422,9 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
             }
             (ResidentStatelessBifStagedTerminalOwnerFlight::ReturnBuild { arguments, pins, plan }, ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnBuild { plan: plan_storage }) => {
                 ResidentStatelessBifStagedTerminal::ReturnBuild { arguments, pins, plan: <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage) }
+            }
+            (ResidentStatelessBifStagedTerminalOwnerFlight::ReturnEtfDecode { input, options, has_options }, ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnEtfDecode {}) => {
+                ResidentStatelessBifStagedTerminal::ReturnEtfDecode { input, options, has_options }
             }
             (ResidentStatelessBifStagedTerminalOwnerFlight::ReturnPreparedBuild(pending), ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnPreparedBuild { pending: storage }) => {
                 ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(<dreamvm_gc::PreparedProcessRegionTermTailBuild as crate::resident_owner_transfer::Custody>::restore(pending, storage))

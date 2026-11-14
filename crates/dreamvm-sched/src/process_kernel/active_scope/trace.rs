@@ -1217,7 +1217,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } => return Err(Failure::Publication),
             // This primitive invokes a fresh callback, never the dispatcher
             // lender that prepares an inline arithmetic tail miss.
-            Terminal::ReturnPreparedBuild(_) => return Err(Failure::Publication),
+            Terminal::ReturnPreparedBuild(_) | Terminal::ReturnEtfDecode { .. } => {
+                return Err(Failure::Publication);
+            }
             Terminal::GuardFailed | Terminal::Exception { .. } | Terminal::UserRaise { .. } => {
                 task.interp
                     .finish_selected_call_trace_primitive_owned(request, Err(()))?;
@@ -1652,7 +1654,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ..
             } => return Err(Failure::SourceProjection),
             // Prepared inline misses belong to the original dispatcher holder.
-            Terminal::ReturnPreparedBuild(_) => return Err(Failure::SourceProjection),
+            Terminal::ReturnPreparedBuild(_) | Terminal::ReturnEtfDecode { .. } => {
+                return Err(Failure::SourceProjection);
+            }
             Terminal::GuardFailed | Terminal::Exception { .. } | Terminal::UserRaise { .. } => {
                 task.interp
                     .finish_selected_match_spec_primitive_owned(request, Err(()))?;

@@ -38,6 +38,8 @@ use std::sync::Arc;
 // BIFs
 // ---------------------------------------------------------------------------
 
+mod cursor_decode;
+pub use cursor_decode::{SelectedEtfCursorBuild, try_build_etf_in_young_cursor};
 mod encode;
 use encode::Frame as SelectedEtfEncodeFrame;
 
@@ -2274,6 +2276,57 @@ fn start_selected_etf(purpose: SelectedEtfPurpose, has_options: bool) -> Yieldin
     })
 }
 
+/// Rejoin the original rooted decoder after a synchronous cursor decline.
+#[doc(hidden)]
+pub fn start_selected_binary_to_term(has_options: bool) -> YieldingBifStart {
+    start_selected_etf(SelectedEtfPurpose::Decode, has_options)
+}
+
+fn synchronous_binary_to_term<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    has_options: bool,
+) -> Option<dreamvm_bif_traits::NativeOutcome<'call>> {
+    let mut options = YieldingEtfDecodeOptions::default();
+    if has_options {
+        let mut valid = true;
+        let visited = args.with_term_ref(1, |list| {
+            list.visit_list(32, |item| {
+                let dreamvm_bif_traits::TermRefListItem::Element(option) = item else {
+                    valid = false;
+                    return false;
+                };
+                match option
+                    .as_atom()
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .map(erly_symbols::Atom::as_str)
+                {
+                    Some("safe") => options.safe = true,
+                    Some("used") => options.used = true,
+                    _ => valid = false,
+                }
+                valid
+            })
+        });
+        if !valid
+            || !matches!(
+                visited,
+                Ok(Ok(dreamvm_term::RegionSetListVisit::Proper { .. }))
+            )
+        {
+            return None;
+        }
+    }
+    let input = match args.with_term_ref(0, |term| term.retain_binary_input(usize::MAX)) {
+        Ok(Ok(Some(input))) => input,
+        _ => return None,
+    };
+    call.try_return_etf_decode(args, input, options, has_options)
+        .expect("decode staging retains its original call brand and terminal")
+}
+
 fn start_selected_iovec(has_options: bool) -> YieldingBifStart {
     YieldingBifStart::new(SelectedEtfSeed {
         purpose: SelectedEtfPurpose::Encode,
@@ -2503,16 +2556,15 @@ pub fn bif_term_to_binary_2_selected<'call>(
     charge_owner = "continuation"
 )]
 pub fn bif_binary_to_term_1_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_etf(
-        SelectedEtfPurpose::Decode,
-        false,
-    ))
+    synchronous_binary_to_term(call, args, false).unwrap_or_else(|| {
+        dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_binary_to_term(false))
+    })
 }
 
-/// Selected `erlang:binary_to_term/2` through the resident yielding owner.
+/// Selected `erlang:binary_to_term/2` under the original process owner.
 
 #[dreamvm_bif_macro::bif(
     module = "erlang",
@@ -2522,13 +2574,12 @@ pub fn bif_binary_to_term_1_selected<'call>(
     charge_owner = "continuation"
 )]
 pub fn bif_binary_to_term_2_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_etf(
-        SelectedEtfPurpose::Decode,
-        true,
-    ))
+    synchronous_binary_to_term(call, args, true).unwrap_or_else(|| {
+        dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_binary_to_term(true))
+    })
 }
 
 // ---------------------------------------------------------------------------

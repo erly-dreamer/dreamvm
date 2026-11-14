@@ -1132,7 +1132,12 @@ options as `term_to_binary/2`, including compression levels, but compression
 does not change the returned size. The pinned OTP differential covers the
 minor-version, local, and bad-option cases.
 Selected `erlang:binary_to_term/{1,2}` are the sole BEAM decode routes.
-Their inverse owning-term callbacks are retired; `/2` parses `safe`, `used`,
+Their inverse owning-term callbacks are retired. Common aligned input and
+bounded `safe`/`used` options can complete after the lexical argument read ends,
+under the same interpreter slot. Both that settlement and the yielding
+destination invoke one measured cursor builder, retaining identical Young
+admission, atom effects, physical refusal and logical work receipts.
+The continuation for `/2` parses `safe`, `used`,
 and capability-gated DREAM limits through its selected lexical continuation.
 Arguments are rooted once, and each bounded continuation retains its encode or
 decode cursor across scheduler yields, allocation retry, and moving

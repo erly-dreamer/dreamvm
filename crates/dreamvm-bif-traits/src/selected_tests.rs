@@ -34,6 +34,8 @@ struct ResidentArgs {
 #[derive(Default)]
 struct RecordingCall {
     immediate_returns: bool,
+    decode_enabled: bool,
+    decoded_input: Option<dreamvm_term::RegionSetBinaryInput>,
     returned_small: Option<i64>,
     returned_nil: bool,
     current_pid: Option<Pid>,
@@ -163,6 +165,20 @@ impl TermScopeBackend for ResidentArgs {
 }
 
 impl NativeCallBackend for RecordingCall {
+    fn install_return_etf_decode(
+        &mut self,
+        input: dreamvm_term::RegionSetBinaryInput,
+        _options: dreamvm_error::YieldingEtfDecodeOptions,
+        _has_options: bool,
+    ) -> bool {
+        if !self.decode_enabled || self.returned {
+            return false;
+        }
+        self.decoded_input = Some(input);
+        self.returned = true;
+        true
+    }
+
     fn retain_pin(
         &mut self,
         value: RegionSetPinnedTerm,
@@ -1564,5 +1580,60 @@ fn borrowed_pid_return_preserves_brand_latch_and_owned_fallback() {
         ));
         assert!(!call.terminal_installed());
         assert!(call.raise(ExceptionSpec::SystemLimit).is_ok());
+    }
+}
+
+#[test]
+fn staged_etf_input_preserves_call_brand_latch_and_source_retirement() {
+    for bytes in [vec![131, 97, 42], vec![0xa5; 257]] {
+        let brand = NativeCallBrand::new();
+        let foreign_brand = NativeCallBrand::new();
+        let arguments = resident_binary(bytes.clone());
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+        let input = || {
+            args.with_term_ref(0, |term| term.retain_binary_input(usize::MAX))
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        };
+        let mut foreign = RecordingCall {
+            decode_enabled: true,
+            ..RecordingCall::default()
+        };
+        let mut call = NativeCall::from_backend(&foreign_brand, &mut foreign);
+        assert!(matches!(
+            call.try_return_etf_decode(args, input(), Default::default(), false),
+            Err(NativeCallInstallRejection::ForeignCall)
+        ));
+        assert!(call.raise(ExceptionSpec::SystemLimit).is_ok());
+        let mut declined = RecordingCall::default();
+        let mut call = NativeCall::from_backend(&brand, &mut declined);
+        assert!(
+            call.try_return_etf_decode(args, input(), Default::default(), false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            call.return_nil(args),
+            Ok(NativeOutcome::Return(_))
+        ));
+        let mut accepted = RecordingCall {
+            decode_enabled: true,
+            ..RecordingCall::default()
+        };
+        {
+            let mut call = NativeCall::from_backend(&brand, &mut accepted);
+            assert!(matches!(
+                call.try_return_etf_decode(args, input(), Default::default(), false),
+                Ok(Some(NativeOutcome::Return(_)))
+            ));
+            assert!(matches!(
+                call.return_nil(args),
+                Err(NativeCallInstallRejection::TerminalAlreadyInstalled)
+            ));
+        }
+        assert!(foreign.decoded_input.is_none());
+        drop(arguments);
+        assert_eq!(accepted.decoded_input.as_ref().unwrap().as_bytes(), bytes);
     }
 }

@@ -176,6 +176,10 @@ pub use term_printer::{
     selected_match_spec_diagnostic_start,
 };
 mod term_to_binary;
+#[doc(hidden)]
+pub use term_to_binary::{
+    SelectedEtfCursorBuild, start_selected_binary_to_term, try_build_etf_in_young_cursor,
+};
 mod termcap_ffi;
 pub(crate) mod time_calendar;
 #[cfg(unix)]

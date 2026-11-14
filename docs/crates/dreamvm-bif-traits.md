@@ -152,6 +152,13 @@ owner; `NativeOutcome` carries the selected installed terminal, trap future,
 yielding start, or mailbox-await start. This crate never schedules or publishes
 one of those effects itself.
 
+A selected decoder can stage retained aligned bytes and scalar options as a
+source-free result recipe. The original argument read ends before the runtime
+attempts the shared measured cursor writer. Successful construction publishes
+through the existing result target; unsupported work or capacity rejoins the
+original yielding decoder. No mutable heap or execution word enters the BIF
+body, and call branding and the single terminal latch remain unchanged.
+
 Selected socket lifecycle callbacks can additionally borrow the scheduler's
 source-free registry sender through that same backend. Preparation admits the
 exact registered destination, canonical Arrival batch and owner-local action

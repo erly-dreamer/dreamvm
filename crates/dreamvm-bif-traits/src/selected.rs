@@ -897,6 +897,19 @@ impl<'view> TermRef<'view> {
         self.joined.bitstring_bit_len()
     }
 
+    /// Retain aligned input bytes without retaining a resident heap view.
+    /// Inline bytes use fixed storage; leased bytes keep the exact owner.
+    /// Unsupported alignment or the byte envelope returns no input.
+    /// # Errors
+    /// Rejects malformed source storage or failed backing admission.
+    #[doc(hidden)]
+    pub fn retain_binary_input(
+        self,
+        maximum_bytes: usize,
+    ) -> Result<Option<dreamvm_term::RegionSetBinaryInput>, RegionSetTermProjectionRejection> {
+        self.joined.retain_binary_input(maximum_bytes)
+    }
+
     /// Observe whether a bitstring uses inline heap storage.
     ///
     /// Qualified inline storage corresponds to OTP heap binaries. Leased
@@ -2098,6 +2111,17 @@ pub trait NativeSocketRegistrySender {
 /// caller can install the mapped exception as the only terminal.
 #[doc(hidden)]
 pub trait NativeCallBackend {
+    /// Stage aligned ETF bytes for the existing post-read cursor installer.
+    /// A declined backend leaves the terminal available for the yielding route.
+    fn install_return_etf_decode(
+        &mut self,
+        _input: dreamvm_term::RegionSetBinaryInput,
+        _options: dreamvm_error::YieldingEtfDecodeOptions,
+        _has_options: bool,
+    ) -> bool {
+        false
+    }
+
     /// The original scheduler's loan-free socket registry producer.
     #[doc(hidden)]
     fn socket_registry_sender(&mut self) -> Option<&mut dyn NativeSocketRegistrySender> {
@@ -2718,6 +2742,35 @@ impl<'call> NativeCall<'call> {
             let value = builder.nil()?;
             builder.select(value)
         })
+    }
+
+    /// Stage a fitting decoder attempt after the original argument read ends.
+    /// The runtime uses the same measured writer as its yielding destination;
+    /// capacity or unsupported input can still select that original route.
+    /// # Errors
+    /// Rejects a foreign call brand or an already installed terminal.
+    #[doc(hidden)]
+    pub fn try_return_etf_decode(
+        &mut self,
+        args: BifArgs<'call>,
+        input: dreamvm_term::RegionSetBinaryInput,
+        options: dreamvm_error::YieldingEtfDecodeOptions,
+        has_options: bool,
+    ) -> Result<Option<NativeOutcome<'call>>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, args.scope.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        if !self
+            .backend
+            .install_return_etf_decode(input, options, has_options)
+        {
+            return Ok(None);
+        }
+        self.terminal_installed = true;
+        Ok(Some(NativeOutcome::Return(InstalledReturn {
+            _brand: PhantomData,
+        })))
     }
 
     /// Build and install one whole-byte binary as the synchronous result.

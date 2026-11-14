@@ -2715,7 +2715,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             self.build_running_prepared_stateless_term(task, heap_scope, pending)?;
                         PreparedDirectTerminal::ReturnBuild(built)
                     }
-                    ResidentStatelessBifStagedTerminal::UserRaise { .. } => {
+                    ResidentStatelessBifStagedTerminal::ReturnEtfDecode { .. }
+                    | ResidentStatelessBifStagedTerminal::UserRaise { .. } => {
                         return Err(ResidentStatelessBifFailure::Dispatch);
                     }
                     ResidentStatelessBifStagedTerminal::Exception { spec, value } => {

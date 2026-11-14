@@ -32,6 +32,13 @@ building a semantic plan. The call keeps its ordinary entry accounting,
 destination validation and tail continuation. ETS system-info setup captures
 only its original registry/VM membership decision before the process borrow.
 
+A fitting selected ETF decode stages only retained bytes and scalar options
+while its argument cohort is read. After that loan closes, settlement invokes
+the same measured cursor builder as the yielding destination and publishes
+through the existing admitted result target. Its original base, completion and
+128-unit traversal receipt is charged once. Unsupported work and capacity
+retain the original rooted yielding route; no decoder state machine is copied.
+
 Read-mostly service handles borrow their existing VM owners for one dispatcher
 entry. Only an escaping trap, code request or retained operation clones its
 required handle. The module snapshot is immutable for that entry, then is
