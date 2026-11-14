@@ -159,22 +159,20 @@ fn integer_entry_candidate_is_eligible(
     entry_ip: usize,
     arity: u32,
     bifs: &BifTable,
-    needs_word_transport: bool,
+    _needs_word_transport: bool,
 ) -> bool {
     if !(1..=2).contains(&arity) {
         return false;
     }
-    if needs_word_transport {
-        let module = callable.module().module();
-        let Some(head) = module.function_at_ip(entry_ip) else {
-            return false;
-        };
-        let Some(range) = module.function_instruction_range(head) else {
-            return false;
-        };
-        if integer_entry_is_declined_before_nomination(&module.instructions[range], bifs) {
-            return false;
-        }
+    let module = callable.module().module();
+    let Some(head) = module.function_at_ip(entry_ip) else {
+        return false;
+    };
+    let Some(range) = module.function_instruction_range(head) else {
+        return false;
+    };
+    if integer_entry_is_declined_before_nomination(&module.instructions[range], bifs) {
+        return false;
     }
     true
 }
@@ -341,7 +339,7 @@ impl NativeLocalCallEntryProbe for Executor {
         entry_ip: usize,
         arity: u32,
         bifs: &BifTable,
-        needs_word_transport: bool,
+        _needs_word_transport: bool,
     ) -> bool {
         #[cfg(test)]
         deep_external_observation::record_integer_nomination(callable);
@@ -355,7 +353,7 @@ impl NativeLocalCallEntryProbe for Executor {
         ) {
             return false;
         }
-        if needs_word_transport {
+        {
             let module = callable.module().module();
             let Some(head) = module.function_at_ip(entry_ip) else {
                 return false;
@@ -365,9 +363,9 @@ impl NativeLocalCallEntryProbe for Executor {
             };
             let instructions = &module.instructions[range];
             if integer_entry_is_declined_before_nomination(instructions, bifs) {
-                // A leading atom move deopts before any computation or projected
-                // call. Other wrappers can do native work in projected callees.
-                // Reuse the original entry skip bitmap for this certain handoff.
+                // A leading atom move or unsupported integer instruction deopts
+                // or refuses regardless of argument word transport. Mark the
+                // entry skip bitmap before locking the cold directory.
                 module.jit_skip_mark(entry_ip);
                 return false;
             }
@@ -837,21 +835,39 @@ impl PreparedMachineChild {
         caller: &NativeLocalCallEntryRequest,
         caller_binding: &CodeBindingLease,
         parent_capacity: usize,
-    ) -> Option<Self> {
+    ) -> (
+        Option<Self>,
+        Option<(dreamvm_ir::RawBeamSha256, usize, u32)>,
+    ) {
         if !caller_binding.matches_activation(caller.callable()) {
-            return None;
+            return (None, None);
         }
-        let packet = caller_binding.binding.artifact.as_ref()?.integer_packet()?;
+        let Some(packet) = caller_binding
+            .binding
+            .artifact
+            .as_ref()
+            .and_then(|artifact| artifact.integer_packet())
+        else {
+            return (None, None);
+        };
         let mut sources = packet
             .sites()
             .iter()
             .filter_map(|site| packet.external_call(site.source()).map(|_| site.source()));
-        let source = sources.next()?;
+        let Some(source) = sources.next() else {
+            return (None, None);
+        };
         if sources.next().is_some() {
-            return None;
+            return (None, None);
         }
-        let (request, mut site) = scope.prepare_native_machine_child(caller, packet, source)?;
-        let owner = service.upgrade()?;
+        let Some((request, mut site)) = scope.prepare_native_machine_child(caller, packet, source)
+        else {
+            return (None, None);
+        };
+        let Some(owner) = service.upgrade() else {
+            return (None, None);
+        };
+        let mut build_in_flight = false;
         let binding = scope.with_native_binding(|server, bifs| {
             // Readiness alone is not permission: this same original service
             // must still be Open when it issues the exact generation binding.
@@ -872,8 +888,27 @@ impl PreparedMachineChild {
                     declaration,
                     IntegerEntryPurpose::MachineChild,
                 );
-                drop(pending);
-                return None;
+                match &pending {
+                    NativeTextRequest::Pending(_) => {
+                        build_in_flight = true;
+                        drop(pending);
+                        return None;
+                    }
+                    NativeTextRequest::Owned => {
+                        drop(pending);
+                        if !owner.machine_child_integer_entry_ready(
+                            request.callable(),
+                            request.entry_ip(),
+                            request.arity(),
+                        ) {
+                            return None;
+                        }
+                    }
+                    NativeTextRequest::Bypass(_) => {
+                        drop(pending);
+                        return None;
+                    }
+                }
             }
             owner
                 .bind_callable_product_head(
@@ -883,13 +918,37 @@ impl PreparedMachineChild {
                     Some(crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT),
                 )
                 .ok()
-        })??;
+        });
         drop(owner);
+        let Some(Some(binding)) = binding else {
+            let pending_probe = if build_in_flight {
+                match request
+                    .callable()
+                    .module()
+                    .module()
+                    .metadata
+                    .source_identity
+                {
+                    dreamvm_ir::BeamSourceIdentity::RawBeam(child_source) => {
+                        Some((child_source, request.entry_ip(), request.arity()))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            return (None, pending_probe);
+        };
         if !binding.matches_activation(request.callable()) {
-            return None;
+            return (None, None);
         }
-        let child_artifact = binding.binding.artifact.as_ref()?;
-        if !child_artifact.scalar_binary_sites()?.is_empty() {
+        let Some(child_artifact) = binding.binding.artifact.as_ref() else {
+            return (None, None);
+        };
+        let Some(scalar_sites) = child_artifact.scalar_binary_sites() else {
+            return (None, None);
+        };
+        if !scalar_sites.is_empty() {
             #[cfg(test)]
             observation::record_scalar_child_refusal(
                 request
@@ -899,43 +958,56 @@ impl PreparedMachineChild {
                     .metadata
                     .source_identity,
             );
-            return None;
+            return (None, None);
         }
-        let child_packet = child_artifact.integer_packet()?;
+        let Some(child_packet) = child_artifact.integer_packet() else {
+            return (None, None);
+        };
         if child_packet.has_external_calls() {
-            return None;
+            return (None, None);
         }
-        let head = request
+        let Some(head) = request
             .callable()
             .module()
             .module()
-            .function_at_ip(request.entry_ip())?;
+            .function_at_ip(request.entry_ip())
+        else {
+            return (None, None);
+        };
         if head.arity != request.arity()
             || !child_packet
                 .execution()
                 .iter()
                 .any(|member| member.source.entry == head.entry)
         {
-            return None;
+            return (None, None);
         }
-        let scratch = Scratch::new(&binding)?;
-        scope
+        let Some(scratch) = Scratch::new(&binding) else {
+            return (None, None);
+        };
+        if scope
             .admit_native_machine_child(&mut site, parent_capacity, scratch.capacity)
-            .ok()?;
-        Some(Self {
-            site,
-            receipt: Default::default(),
-            continuation: Box::new(Continuation {
-                service: service.clone(),
-                request,
-                binding,
-                #[cfg(test)]
-                deep_entered: false,
-                scratch: Some(scratch),
-                external: None,
-                scalar_calls: None,
+            .is_err()
+        {
+            return (None, None);
+        }
+        (
+            Some(Self {
+                site,
+                receipt: Default::default(),
+                continuation: Box::new(Continuation {
+                    service: service.clone(),
+                    request,
+                    binding,
+                    #[cfg(test)]
+                    deep_entered: false,
+                    scratch: Some(scratch),
+                    external: None,
+                    scalar_calls: None,
+                }),
             }),
-        })
+            None,
+        )
     }
 
     fn stopped(&self) -> Result<dreamvm_interp::NativeIntegerBankResume, ()> {
@@ -1407,17 +1479,19 @@ impl SelectedNativeContinuation for Continuation {
             // A refused loan cannot produce a ready edge. A successful loan
             // publishes its existing pre-loan snapshot for post-loan admission.
             let mut retirement_pending = true;
-            let mut machine_child = self.scratch.as_ref().and_then(|scratch| {
-                PreparedMachineChild::prepare(
+            let (mut machine_child, mut pending_machine_child) = match self.scratch.as_ref() {
+                Some(scratch) => PreparedMachineChild::prepare(
                     &mut scope,
                     &self.service,
                     &self.request,
                     &self.binding,
                     scratch.capacity,
-                )
-            });
+                ),
+                None => (None, None),
+            };
             let mut result = {
                 let Continuation {
+                    service,
                     request,
                     binding,
                     scratch,
@@ -1475,9 +1549,31 @@ impl SelectedNativeContinuation for Continuation {
                         };
                         match result {
                             Ok(NativeExit::Quiet(quiet)) => {
-                                if external_calls {
-                                    // Close the original loan without interpreting parents.
-                                    // Exact child owners must end before the quiet poll.
+                                let upgrade_machine_child = if external_calls
+                                    && machine_child.is_none()
+                                    && let Some((child_source, child_ip, child_arity)) =
+                                        pending_machine_child
+                                {
+                                    match service.upgrade().and_then(|owner| {
+                                        owner.pending_integer_head_settled(
+                                            child_source,
+                                            child_ip,
+                                            child_arity,
+                                        )
+                                    }) {
+                                        Some(true) => true,
+                                        Some(false) => {
+                                            pending_machine_child = None;
+                                            false
+                                        }
+                                        None => false,
+                                    }
+                                } else {
+                                    false
+                                };
+                                if upgrade_machine_child {
+                                    // Exit the loan once when a newly compiled
+                                    // machine-child artifact becomes ready.
                                     break freeze_quiet_frame(binding, &mut loan, quiet)
                                         .map(|_| NativeExit::Quiet(quiet))
                                         .or(Ok(NativeExit::PrivateInvariant));
@@ -2284,7 +2380,7 @@ fn execute(
                     let entry_cost = match call.operation {
                         ProjectedCallOperation::Binary { .. } => 0,
                         _ => reader
-                            .external_call_entry_cost(call.source)
+                            .external_call_entry_cost_for_owner(call.source)
                             .map_err(|_| ())?,
                     };
                     let body_budget = reductions.checked_sub(entry_cost).unwrap_or(i32::MIN);
@@ -2357,9 +2453,9 @@ fn execute(
                         }
                         ProjectedCallOperation::Forward { .. } => None,
                         ProjectedCallOperation::FixedCounter { bif, result } => reader
-                            .try_fixed_counter_add(
+                            .try_fixed_counter_add_words(
                                 *bif,
-                                [decode(x[0])?, decode(x[1])?, decode(x[2])?],
+                                [x[0], x[1], x[2]],
                                 *result,
                                 body_budget,
                             )
@@ -2383,8 +2479,8 @@ fn execute(
                             matches!(&call.operation, ProjectedCallOperation::Forward { .. });
                         #[cfg(test)]
                         let forwarding_bound = forwarding_binding.is_some();
-                        x.fill(encode(NativeIntegerSlot::Nil)?);
                         x[0] = value;
+                        x[1..].fill(dreamvm_term::execution_word_proof().nil());
                         metadata[0] = i64::from(reductions.saturating_sub(cost)) as u64;
                         metadata[2] = call.successor as u64 + 1;
                         if let Some(binding) = forwarding_binding {
@@ -3131,10 +3227,39 @@ pub(crate) mod observation {
             WATCH.set(watch);
         }
     }
-    pub(crate) fn record_scalar_binary(site: &dreamvm_interp::NativeScalarBinarySite, status: u32) {
+    pub(crate) fn record_scalar_binary(
+        site: &dreamvm_interp::NativeScalarBinarySite,
+        status: u32,
+        has_context: bool,
+    ) {
         let _ = WATCH.try_with(|watch| {
             let mut current = watch.get();
             if !matches!(site.source().function.module.source(), BeamSourceIdentity::RawBeam(source) if Some(source) == current.source) {
+                return;
+            }
+            if site.is_fused_start_and_match() {
+                match status {
+                    0 => {
+                        current.counts.scalar_start_success =
+                            current.counts.scalar_start_success.saturating_add(1);
+                        current.counts.scalar_match_success =
+                            current.counts.scalar_match_success.saturating_add(1);
+                    }
+                    1 => {
+                        current.counts.scalar_start_success =
+                            current.counts.scalar_start_success.saturating_add(1);
+                        current.counts.scalar_match_mismatch =
+                            current.counts.scalar_match_mismatch.saturating_add(1);
+                    }
+                    2 if has_context => {
+                        current.counts.scalar_start_success =
+                            current.counts.scalar_start_success.saturating_add(1);
+                        current.counts.scalar_match_before =
+                            current.counts.scalar_match_before.saturating_add(1);
+                    }
+                    _ => return,
+                }
+                watch.set(current);
                 return;
             }
             let counter = match (site.failure().is_some(), status) {

@@ -318,7 +318,8 @@ mod tests {
         let prepared =
             PreparedIntegerTextArtifactBuild::prepare(&module, head, &bif_table, runtime)
                 .expect("source-bound scalar body prepares");
-        assert!(!prepared.scalar_binary_sites.is_empty());
+        assert_eq!(prepared.scalar_binary_sites.len(), 1);
+        assert!(prepared.scalar_binary_sites[0].is_fused_start_and_match());
         assert_eq!(
             prepared.key().dimensions().product,
             crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT
@@ -588,5 +589,154 @@ mod tests {
             .expect("selected manifest independently validates");
         drop(module);
         assert!(!emitted.statepoints.execution().is_empty());
+    }
+
+    #[test]
+    fn closed_local_helper_loop_prepares_two_member_body_while_guard_wrapper_refuses() {
+        use dreamvm_ir::{Instruction, Label, ModuleValue, Operand, Register};
+        let bif_table = BifTable::new();
+        let runtime = RuntimeIdentity {
+            otp_release: "test".to_owned(),
+            runtime_profile: "test".to_owned(),
+            runtime_archives: BTreeMap::new(),
+            features: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+                .expect("actual dense BIF catalog"),
+        };
+
+        // 1. Preserve jit_tailchain:run/1 guard-wrapper refusal.
+        let tailchain_beam =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_tailchain"))
+                .expect("committed jit_tailchain parses");
+        let tailchain =
+            dreamvm_ir::lower(&tailchain_beam, &bif_table).expect("jit_tailchain lowers");
+        let wrapper = tailchain
+            .functions
+            .iter()
+            .find(|f| tailchain.atom(f.name).is_some_and(|a| a.as_str() == "run") && f.arity == 1)
+            .expect("jit_tailchain:run/1 exists");
+        assert!(
+            PreparedIntegerTextArtifactBuild::prepare(
+                &tailchain,
+                wrapper,
+                &bif_table,
+                runtime.clone()
+            )
+            .is_err(),
+            "acyclic guard wrapper into tail cycle must remain refused"
+        );
+        // 2. Verify self-tail loop `rm(N, Acc) -> rm(N - 1, id(N))` calling closed local `id/1`
+        //    compiles to a verified 2-member artifact. Lower a fresh DreamModule before any
+        //    entry_ip_index OnceLock initialization so appended functions are indexed cleanly.
+        let mut module =
+            dreamvm_ir::lower(&tailchain_beam, &bif_table).expect("fresh jit_tailchain lowers");
+        let wrapper_name = module.functions[0].name;
+        let sub_bif = bif_table
+            .lookup("erlang", "-", 2)
+            .expect("erlang:-/2 exists");
+        let id_fn_label = Label(9001);
+        let rm_fn_label = Label(9003);
+        let rm_done_label = Label(9004);
+        let id_start = module.instructions.len();
+        module.label_offsets.insert(Label(9000), id_start);
+        module.instructions.push(Instruction::Label { n: 9000 });
+        module.instructions.push(Instruction::FuncInfo {
+            module: module.name,
+            function: wrapper_name,
+            arity: 1,
+        });
+        let id_entry = module.instructions.len();
+        module.label_offsets.insert(id_fn_label, id_entry);
+        module.instructions.push(Instruction::Label { n: 9001 });
+        module.instructions.push(Instruction::Return);
+
+        let rm_start = module.instructions.len();
+        module.label_offsets.insert(Label(9002), rm_start);
+        module.instructions.push(Instruction::Label { n: 9002 });
+        module.instructions.push(Instruction::FuncInfo {
+            module: module.name,
+            function: wrapper_name,
+            arity: 2,
+        });
+        let rm_entry = module.instructions.len();
+        module.label_offsets.insert(rm_fn_label, rm_entry);
+        module.instructions.push(Instruction::Label { n: 9003 });
+        module.instructions.push(Instruction::IsEqExact {
+            fail: rm_done_label,
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Literal(Box::new(ModuleValue::Small(0))),
+        });
+        module.instructions.push(Instruction::Move {
+            src: Operand::Register(Register::X(1)),
+            dst: Register::X(0),
+        });
+        module.instructions.push(Instruction::Return);
+        let rm_cont = module.instructions.len();
+        module.label_offsets.insert(rm_done_label, rm_cont);
+        module.instructions.push(Instruction::Label { n: 9004 });
+        module.instructions.push(Instruction::GcBif2 {
+            fail: Label(0),
+            live: 1,
+            bif: sub_bif,
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Literal(Box::new(ModuleValue::Small(1))),
+            dst: Register::X(1),
+        });
+        module.instructions.push(Instruction::Allocate {
+            stack_need: 1,
+            live: 2,
+        });
+        module.instructions.push(Instruction::Move {
+            src: Operand::Register(Register::X(1)),
+            dst: Register::Y(0),
+        });
+        module.instructions.push(Instruction::Call {
+            arity: 1,
+            label: id_fn_label,
+        });
+        module.instructions.push(Instruction::Move {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(1),
+        });
+        module.instructions.push(Instruction::Move {
+            src: Operand::Register(Register::Y(0)),
+            dst: Register::X(0),
+        });
+        module.instructions.push(Instruction::Deallocate { n: 1 });
+        module.instructions.push(Instruction::CallOnly {
+            arity: 2,
+            label: rm_fn_label,
+        });
+        module.functions.push(dreamvm_ir::FunctionIr {
+            name: wrapper_name,
+            arity: 1,
+            entry: id_fn_label,
+        });
+        module.functions.push(dreamvm_ir::FunctionIr {
+            name: wrapper_name,
+            arity: 2,
+            entry: rm_fn_label,
+        });
+        let rm_head = module.functions.last().expect("rm/2 added");
+        let raw_draft =
+            lower_execution_word_integer_body(&module, rm_head, &bif_table, CallConv::SystemV);
+        assert!(
+            raw_draft.is_ok(),
+            "raw lower_execution_word_integer_body failed: {:?}",
+            raw_draft.err()
+        );
+        let prepared =
+            PreparedIntegerTextArtifactBuild::prepare(&module, rm_head, &bif_table, runtime)
+                .expect("closed local helper loop prepares");
+        assert_eq!(prepared.statepoints().execution().len(), 2);
+        let emitted = prepared.emit(1024 * 1024).expect("closed object emits");
+        emitted
+            .artifact
+            .manifest
+            .validate_object(&emitted.artifact.object)
+            .expect("manifest validates");
+        assert!(emitted.machine_child_proof.matches(&emitted.artifact));
     }
 }

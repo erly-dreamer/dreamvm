@@ -980,6 +980,7 @@ pub(crate) fn lower_integer_body(
     let mut pending_exits = Vec::new();
     let mut forwardings = Vec::new();
     let mut scalar_binary = Vec::new();
+    let mut fused_scalar_match_ips = BTreeSet::new();
     let mut source_x_entries = BTreeMap::new();
     let entry = builder.create_block();
     let fresh = builder.create_block();
@@ -1483,12 +1484,21 @@ pub(crate) fn lower_integer_body(
             Instruction::BsStartMatch3 { .. }
             | Instruction::BsStartMatch4 { .. }
             | Instruction::BsMatch { .. } => {
-                if let Some(row) =
-                    dreamvm_interp::NativeScalarBinarySite::from_module(module, site.source)
+                if !fused_scalar_match_ips.contains(&ip)
+                    && let Some(row) = dreamvm_interp::NativeScalarBinarySite::fused_from_module(
+                        module,
+                        site.source,
+                    )
+                    .or_else(|| {
+                        dreamvm_interp::NativeScalarBinarySite::from_module(module, site.source)
+                    })
                     && let Some(success) = blocks.get(&row.successor()).copied()
                     && (row.failure().is_none()
                         || row.failure().is_some_and(|ip| blocks.contains_key(&ip)))
                 {
+                    if let Some(match_source) = row.fused_match_source() {
+                        fused_scalar_match_ips.insert(match_source.offset.index());
+                    }
                     scalar_binary
                         .try_reserve(1)
                         .map_err(|_| RecursiveCallPublicationError::Storage)?;

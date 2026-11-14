@@ -1561,7 +1561,11 @@ fn scalar_binary_calls(
     for (ordinal, emission) in draft.scalar_binary.iter().enumerate() {
         let row = &emission.row;
         let source = row.source();
-        let original = dreamvm_interp::NativeScalarBinarySite::from_module(module, source)?;
+        let original = if row.is_fused_start_and_match() {
+            dreamvm_interp::NativeScalarBinarySite::fused_from_module(module, source)?
+        } else {
+            dreamvm_interp::NativeScalarBinarySite::from_module(module, source)?
+        };
         let source_block = *draft.source_blocks.get(&source.offset.index())?;
         let source_x = draft.source_x_entries.get(&source.offset.index())?;
         let after_interrupt = scalar_source_poll(
@@ -3435,7 +3439,41 @@ mod tests {
     #[test]
     fn scalar_binary_source_poll_keeps_its_interrupt_and_budget_guards() {
         for mutation in 0..5 {
-            let (module, mut draft) = scalar_binary_draft();
+            let bifs = BifTable::new();
+            let beam = dreamvm_loader::parse_beam(include_bytes!(
+                "../../../dreamvm-test-fixtures/fixtures/subsys_binparse.beam"
+            ))
+            .unwrap();
+            let mut module = dreamvm_ir::lower(&beam, &bifs).unwrap();
+            let head = module
+                .functions
+                .iter()
+                .find(|function| {
+                    module
+                        .atom(function.name)
+                        .is_some_and(|name| name.as_str() == "walk")
+                })
+                .unwrap()
+                .clone();
+            // Exercise the distinct start -> polled-match lowering shape by
+            // recording a label offset at `bs_match` so `bs_start_match3` and
+            // `bs_match` stay adjacent (`external_successors` polled) without
+            // fusing into a single `StartAndMatch` site.
+            let (start_ip, end_ip) = crate::compiler::function_instruction_range(&module, &head);
+            let bs_match_ip = (start_ip..end_ip)
+                .find(|&ip| {
+                    matches!(
+                        module.instructions[ip],
+                        dreamvm_ir::Instruction::BsMatch { .. }
+                    )
+                })
+                .expect("walk/2 has bs_match");
+            module
+                .label_offsets
+                .insert(dreamvm_ir::Label(9999), bs_match_ip);
+            let mut draft =
+                lower_execution_word_integer_body(&module, &head, &bifs, CallConv::SystemV)
+                    .unwrap();
             let identity = scalar_binary_identity(&module);
             assert!(verify_body_with_module(&draft, identity, &module).is_some());
             let emission = draft

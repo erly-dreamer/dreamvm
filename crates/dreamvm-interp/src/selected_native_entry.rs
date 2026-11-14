@@ -3008,9 +3008,11 @@ impl NativeLocalCallLoan<'_, '_> {
                             binary: std::cell::RefCell::new(None),
                             forwarding_shape: std::cell::Cell::new(None),
                             forwarding_observer: self.forwarding_observer,
+                            entry_cost_cache: std::cell::Cell::new(None),
                             fixed_counter_result: std::cell::Cell::new(None),
                             fixed_counter_atom: std::cell::RefCell::new(None),
                             counter: std::cell::RefCell::new((
+                                None,
                                 None,
                                 NativePreparedCountersAddScope {
                                     expected_bif: None,
@@ -3080,9 +3082,11 @@ impl NativeLocalCallLoan<'_, '_> {
                             binary: std::cell::RefCell::new(None),
                             forwarding_shape: std::cell::Cell::new(None),
                             forwarding_observer: self.forwarding_observer,
+                            entry_cost_cache: std::cell::Cell::new(None),
                             fixed_counter_result: std::cell::Cell::new(None),
                             fixed_counter_atom: std::cell::RefCell::new(None),
                             counter: std::cell::RefCell::new((
+                                None,
                                 None,
                                 NativePreparedCountersAddScope {
                                     expected_bif: None,
@@ -4052,14 +4056,23 @@ pub struct NativeLocalCallReader<'reader, 'owner, 'effect> {
     binary: std::cell::RefCell<Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>>,
     forwarding_shape: NativeArgumentForwardingShape,
     forwarding_observer: Option<NativeArgumentForwardingObserver<'reader>>,
+    entry_cost_cache: std::cell::Cell<Option<(usize, u32, bool, i32)>>,
     fixed_counter_result:
         std::cell::Cell<Option<(BifRef, ProcessWord, i32, &'static erly_symbols::Atom)>>,
     fixed_counter_atom: std::cell::RefCell<Option<erly_symbols::Atom>>,
-    counter: std::cell::RefCell<(
-        Option<[ProcessWord; 3]>,
-        NativePreparedCountersAddScope<'effect>,
-    )>,
+    counter: std::cell::RefCell<RetainedCounterState<'effect>>,
 }
+
+type RetainedCounterState<'effect> = (
+    Option<[NativeIntegerSlot; 3]>,
+    Option<[ProcessWord; 3]>,
+    NativePreparedCountersAddScope<'effect>,
+);
+
+type ParsedScalarMatchCommands = (
+    smallvec::SmallVec<[Register; 4]>,
+    smallvec::SmallVec<[crate::dispatch::bit_syntax::ScalarBinaryMatchCommand; 2]>,
+);
 
 /// Prepared rootless register writes and exact successor of a scalar match.
 #[doc(hidden)]
@@ -4088,9 +4101,132 @@ enum NativeScalarBinaryOperation {
         destinations: smallvec::SmallVec<[Register; 4]>,
         commands: smallvec::SmallVec<[crate::dispatch::bit_syntax::ScalarBinaryMatchCommand; 2]>,
     },
+    StartAndMatch {
+        match_source: InstructionSource,
+        destinations: smallvec::SmallVec<[Register; 4]>,
+        commands: smallvec::SmallVec<[crate::dispatch::bit_syntax::ScalarBinaryMatchCommand; 2]>,
+    },
 }
 
 impl NativeScalarBinarySite {
+    fn parse_match_commands(
+        commands: &[BsMatchCommand],
+        ctx: Register,
+    ) -> Option<ParsedScalarMatchCommands> {
+        let mut destinations = smallvec::smallvec![ctx];
+        for command in commands {
+            match command {
+                BsMatchCommand::Integer {
+                    dst,
+                    flags,
+                    size,
+                    unit,
+                    ..
+                } if matches!(dst, Register::X(index) if usize::from(*index) < INTEGER_RUNNING_X_WORDS)
+                    && !flags.signed
+                    && !flags.little
+                    && !flags.native
+                    && size
+                        .checked_mul(u64::from(*unit))
+                        .is_some_and(|bits| bits <= 60) =>
+                {
+                    if destinations.len() == INTEGER_RUNNING_X_WORDS {
+                        return None;
+                    }
+                    destinations.try_reserve(1).ok()?;
+                    destinations.push(*dst);
+                }
+                BsMatchCommand::NeverMatches
+                | BsMatchCommand::EnsureAtLeast { .. }
+                | BsMatchCommand::EnsureExactly { .. }
+                | BsMatchCommand::Eq { .. }
+                | BsMatchCommand::Skip { .. } => {}
+                _ => return None,
+            }
+        }
+        let mut scalar_commands = smallvec::SmallVec::new();
+        scalar_commands.try_reserve_exact(commands.len()).ok()?;
+        for command in commands {
+            scalar_commands
+                .push(crate::dispatch::bit_syntax::ScalarBinaryMatchCommand::from_ir(command)?);
+        }
+        Some((destinations, scalar_commands))
+    }
+
+    /// Admit an adjacent `bs_start_match3`/`4` + `bs_match` pair sharing the
+    /// same in-place `X` context register with no intervening branch target.
+    pub fn fused_from_module(
+        module: &dreamvm_ir::DreamModule,
+        source: InstructionSource,
+    ) -> Option<Self> {
+        let ip = source.offset.index();
+        if source.function.module != module.semantic_identity()
+            || module.function_at_ip(ip)?.entry != source.function.entry
+        {
+            return None;
+        }
+        let (Instruction::BsStartMatch3 {
+            src: Operand::Register(src),
+            dst,
+            ..
+        }
+        | Instruction::BsStartMatch4 {
+            src: Operand::Register(src),
+            dst,
+            ..
+        }) = module.instructions.get(ip)?
+        else {
+            return None;
+        };
+        if src != dst {
+            return None;
+        }
+        let Register::X(source_x) = *src else {
+            return None;
+        };
+        if usize::from(source_x) >= INTEGER_RUNNING_X_WORDS {
+            return None;
+        }
+        let match_ip = ip.checked_add(1)?;
+        let successor = match_ip.checked_add(1)?;
+        if module.function_at_ip(match_ip)?.entry != source.function.entry
+            || module.function_at_ip(successor)?.entry != source.function.entry
+            || module
+                .label_offsets
+                .iter()
+                .any(|(_, target)| target == match_ip)
+            || StandardCost::cost(module.instructions.get(successor)?) != 0
+        {
+            return None;
+        }
+        let Instruction::BsMatch {
+            fail,
+            ctx: Operand::Register(ctx),
+            commands,
+        } = module.instructions.get(match_ip)?
+        else {
+            return None;
+        };
+        if ctx != src {
+            return None;
+        }
+        let (destinations, scalar_commands) = Self::parse_match_commands(commands, *ctx)?;
+        Some(Self {
+            source,
+            source_x,
+            successor,
+            failure: Some(*module.label_offsets.get(fail)?),
+            operation: NativeScalarBinaryOperation::StartAndMatch {
+                match_source: InstructionSource {
+                    function: source.function,
+                    offset: InstructionOffset::new(match_ip),
+                },
+                destinations,
+                commands: scalar_commands,
+            },
+        })
+    }
+
     /// Admit only the scalar forms handled by the original reader.
     pub fn from_module(
         module: &dreamvm_ir::DreamModule,
@@ -4133,44 +4269,7 @@ impl NativeScalarBinarySite {
                 commands,
             } => {
                 let source_x = x(*ctx)?;
-                let mut destinations = smallvec::smallvec![*ctx];
-                for command in commands {
-                    match command {
-                        BsMatchCommand::Integer {
-                            dst,
-                            flags,
-                            size,
-                            unit,
-                            ..
-                        } if x(*dst).is_some()
-                            && !flags.signed
-                            && !flags.little
-                            && !flags.native
-                            && size
-                                .checked_mul(u64::from(*unit))
-                                .is_some_and(|bits| bits <= 60) =>
-                        {
-                            if destinations.len() == INTEGER_RUNNING_X_WORDS {
-                                return None;
-                            }
-                            destinations.try_reserve(1).ok()?;
-                            destinations.push(*dst);
-                        }
-                        BsMatchCommand::NeverMatches
-                        | BsMatchCommand::EnsureAtLeast { .. }
-                        | BsMatchCommand::EnsureExactly { .. }
-                        | BsMatchCommand::Eq { .. }
-                        | BsMatchCommand::Skip { .. } => {}
-                        _ => return None,
-                    }
-                }
-                let mut scalar_commands = smallvec::SmallVec::new();
-                scalar_commands.try_reserve_exact(commands.len()).ok()?;
-                for command in commands {
-                    scalar_commands.push(
-                        crate::dispatch::bit_syntax::ScalarBinaryMatchCommand::from_ir(command)?,
-                    );
-                }
+                let (destinations, scalar_commands) = Self::parse_match_commands(commands, *ctx)?;
                 Some(Self {
                     source,
                     source_x,
@@ -4193,6 +4292,11 @@ impl NativeScalarBinarySite {
             NativeScalarBinaryOperation::Match {
                 destinations,
                 commands,
+            }
+            | NativeScalarBinaryOperation::StartAndMatch {
+                destinations,
+                commands,
+                ..
             } => {
                 let destinations = if destinations.spilled() {
                     destinations
@@ -4215,56 +4319,105 @@ impl NativeScalarBinarySite {
 
     /// Rebind the sealed metadata to the exact immutable module before entry.
     pub fn matches_module(&self, module: &dreamvm_ir::DreamModule) -> bool {
-        Self::from_module(module, self.source).is_some_and(|other| {
-            matches!(
-                (&self.operation, &other.operation),
-                (
-                    NativeScalarBinaryOperation::Start(_),
-                    NativeScalarBinaryOperation::Start(_)
-                ) | (
-                    NativeScalarBinaryOperation::Match { .. },
-                    NativeScalarBinaryOperation::Match { .. }
-                )
-            ) && match (&self.operation, &other.operation) {
+        let rebuilt = if self.is_fused_start_and_match() {
+            Self::fused_from_module(module, self.source)
+        } else {
+            Self::from_module(module, self.source)
+        };
+        rebuilt.is_some_and(|other| {
+            let operations_match = match (&self.operation, &other.operation) {
+                (NativeScalarBinaryOperation::Start(_), NativeScalarBinaryOperation::Start(_)) => {
+                    true
+                }
                 (
                     NativeScalarBinaryOperation::Match { commands: a, .. },
                     NativeScalarBinaryOperation::Match { commands: b, .. },
                 ) => a == b,
-                _ => true,
-            } && self.source_x == other.source_x
+                (
+                    NativeScalarBinaryOperation::StartAndMatch {
+                        match_source: ma,
+                        commands: a,
+                        ..
+                    },
+                    NativeScalarBinaryOperation::StartAndMatch {
+                        match_source: mb,
+                        commands: b,
+                        ..
+                    },
+                ) => ma == mb && a == b,
+                _ => false,
+            };
+            operations_match
+                && self.source_x == other.source_x
                 && self.destinations() == other.destinations()
                 && self.successor == other.successor
                 && self.failure == other.failure
         })
     }
 
+    /// Whether this row fuses `bs_start_match` with its adjacent `bs_match`.
+    #[inline]
+    pub fn is_fused_start_and_match(&self) -> bool {
+        matches!(
+            self.operation,
+            NativeScalarBinaryOperation::StartAndMatch { .. }
+        )
+    }
+
+    /// Whether this row executes a `bs_start_match` step.
+    #[inline]
+    pub fn includes_start(&self) -> bool {
+        matches!(
+            self.operation,
+            NativeScalarBinaryOperation::Start(_)
+                | NativeScalarBinaryOperation::StartAndMatch { .. }
+        )
+    }
+
+    /// Fused `bs_match` source when this row combines `bs_start_match` + `bs_match`.
+    #[inline]
+    pub fn fused_match_source(&self) -> Option<InstructionSource> {
+        match &self.operation {
+            NativeScalarBinaryOperation::StartAndMatch { match_source, .. } => Some(*match_source),
+            _ => None,
+        }
+    }
+
     /// Original source of this instruction.
+    #[inline]
     pub fn source(&self) -> InstructionSource {
         self.source
     }
     /// X register holding the input context.
+    #[inline]
     pub fn source_x(&self) -> u16 {
         self.source_x
     }
     /// Ordered writes, with the context first for a match.
+    #[inline]
     pub fn destinations(&self) -> &[Register] {
         match &self.operation {
             NativeScalarBinaryOperation::Start(dst) => std::slice::from_ref(dst),
-            NativeScalarBinaryOperation::Match { destinations, .. } => destinations,
+            NativeScalarBinaryOperation::Match { destinations, .. }
+            | NativeScalarBinaryOperation::StartAndMatch { destinations, .. } => destinations,
         }
     }
     /// Number of original commands, zero for a start.
+    #[inline]
     pub fn command_count(&self) -> usize {
         match &self.operation {
             NativeScalarBinaryOperation::Start(_) => 0,
-            NativeScalarBinaryOperation::Match { commands, .. } => commands.len(),
+            NativeScalarBinaryOperation::Match { commands, .. }
+            | NativeScalarBinaryOperation::StartAndMatch { commands, .. } => commands.len(),
         }
     }
     /// Success successor in the original module.
+    #[inline]
     pub fn successor(&self) -> usize {
         self.successor
     }
     /// Match failure successor, absent for a start.
+    #[inline]
     pub fn failure(&self) -> Option<usize> {
         self.failure
     }
@@ -4346,10 +4499,15 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         let Some(context) = cached.as_mut() else {
             return Ok(NativeScalarBinaryOutcome::BeforeInstruction);
         };
-        let NativeScalarBinaryOperation::Match {
+        let (NativeScalarBinaryOperation::Match {
             destinations,
             commands,
-        } = &site.operation
+        }
+        | NativeScalarBinaryOperation::StartAndMatch {
+            destinations,
+            commands,
+            ..
+        }) = &site.operation
         else {
             return Ok(NativeScalarBinaryOutcome::Success);
         };
@@ -4579,6 +4737,37 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         }
     }
 
+    /// Select the original external-call entry debit for a source already bound
+    /// to this reader's exact callable module (`ProjectedCalls`).
+    ///
+    /// # Errors
+    /// Refuses a stale table or invalid site.
+    #[doc(hidden)]
+    #[inline]
+    pub fn external_call_entry_cost_for_owner(
+        &self,
+        source: InstructionSource,
+    ) -> Result<i32, NativeLocalCallEntryRefusal> {
+        debug_assert_eq!(
+            source.function.module,
+            self.request.owner.module().semantic_identity()
+        );
+        if self.bif_table.is_none() {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        let offset = source.offset.index();
+        let entry = source.function.entry.0;
+        let save_calls = self.save_calls_depth.is_some();
+        if let Some((cached_offset, cached_entry, cached_save, cost)) = self.entry_cost_cache.get()
+            && cached_offset == offset
+            && cached_entry == entry
+            && cached_save == save_calls
+        {
+            return Ok(cost);
+        }
+        self.external_call_entry_cost(source)
+    }
+
     /// Select the original external-call entry debit without applying its body.
     ///
     /// # Errors
@@ -4637,10 +4826,12 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
-        Ok(
-            select_original_entry_debit(inst_cost, true, self.save_calls_depth.is_some(), target)
-                .min(i32::MAX as u32) as i32,
-        )
+        let save_calls = self.save_calls_depth.is_some();
+        let cost = select_original_entry_debit(inst_cost, true, save_calls, target)
+            .min(i32::MAX as u32) as i32;
+        self.entry_cost_cache
+            .set(Some((offset, entry, save_calls, cost)));
+        Ok(cost)
     }
 
     /// Borrow the exact callable generation that created this reader.
@@ -4858,6 +5049,55 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         })
     }
 
+    /// Fast word-level entry to [`Self::try_fixed_counter_add`] avoiding per-call
+    /// slot classification when the canonical word triple repeats in-loan.
+    ///
+    /// # Errors
+    /// Rejects a malformed execution word or owner refusal.
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_fixed_counter_add_words(
+        &self,
+        bif: BifRef,
+        words: [ProcessWord; 3],
+        result: ProcessWord,
+        reductions: i32,
+    ) -> Result<Option<i32>, NativeLocalCallEntryRefusal> {
+        if self.gates.resident_stateless_bif().is_some()
+            || self.selected_call_trace.is_some()
+            || self.gates.selected_completed_call_trace_entry().is_some()
+            || self.resident_lexical_semantic.identity.is_some()
+        {
+            return Ok(None);
+        }
+        if let Some((_, _, cost, _)) = self
+            .fixed_counter_result
+            .get()
+            .filter(|(retained_bif, word, _, _)| *retained_bif == bif && *word == result)
+        {
+            if reductions <= cost {
+                return Ok(None);
+            }
+            if let Some(table) = self.bif_table.as_deref() {
+                let mut counter = self.counter.borrow_mut();
+                let (_, retained_words, prepared_scope) = &mut *counter;
+                if *retained_words == Some(words)
+                    && prepared_scope.expected_bif == Some(bif)
+                    && prepared_scope.try_apply_retained()
+                {
+                    table.record_selected_counters_cost(bif);
+                    return Ok(Some(reductions.saturating_sub(cost)));
+                }
+            }
+        }
+        let slots = [
+            native_integer_slot(words[0])?,
+            native_integer_slot(words[1])?,
+            native_integer_slot(words[2])?,
+        ];
+        self.try_fixed_counter_add(bif, slots, result, reductions)
+    }
+
     /// Invoke the canonical fixed counter body inside this original heap loan.
     /// The fixed return word is admitted before any effect; argument rejection
     /// keeps ordinary exception publication without applying an update.
@@ -4882,7 +5122,22 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
             .fixed_counter_result
             .get()
             .filter(|(retained_bif, word, _, _)| *retained_bif == bif && *word == result);
-        if retained_result.is_none() {
+        if let Some((_, _, cost, _)) = retained_result {
+            if reductions <= cost {
+                return Ok(None);
+            }
+            if let Some(table) = self.bif_table.as_deref() {
+                let mut counter = self.counter.borrow_mut();
+                let (retained_slots, _, prepared_scope) = &mut *counter;
+                if *retained_slots == Some(arguments)
+                    && prepared_scope.expected_bif == Some(bif)
+                    && prepared_scope.try_apply_retained()
+                {
+                    table.record_selected_counters_cost(bif);
+                    return Ok(Some(reductions.saturating_sub(cost)));
+                }
+            }
+        } else {
             self.word(NativeIntegerSlot::Resident(result))?;
         }
         let mut words = [dreamvm_term::execution_word_proof().nil(); 3];
@@ -4937,17 +5192,19 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
             (cost, atom)
         };
         let mut counter = self.counter.borrow_mut();
-        let (retained_words, prepared_scope) = &mut *counter;
+        let (retained_slots, retained_words, prepared_scope) = &mut *counter;
         if *retained_words == Some(words)
             && prepared_scope.expected_bif == Some(bif)
             && prepared_scope.try_apply_retained()
         {
+            *retained_slots = Some(arguments);
             table.record_selected_counters_cost(bif);
             return Ok(Some(reductions.saturating_sub(cost)));
         }
         if *retained_words != Some(words) || prepared_scope.expected_bif != Some(bif) {
             prepared_scope.retire();
             prepared_scope.expected_bif = Some(bif);
+            *retained_slots = Some(arguments);
             *retained_words = Some(words);
         }
         let mut remaining = reductions;

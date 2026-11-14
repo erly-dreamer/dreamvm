@@ -19,6 +19,7 @@ pub(crate) struct ScalarBinaryInvocation<'loan, 'reader, 'owner, 'effect> {
     sites: &'loan [NativeScalarBinarySite],
     epoch: u64,
     incident: Option<ScalarBinaryIncident>,
+    cached_input: Option<(u64, ExecutionWord)>,
     cached_context: Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>,
 }
 
@@ -34,6 +35,7 @@ impl<'loan, 'reader, 'owner, 'effect> ScalarBinaryInvocation<'loan, 'reader, 'ow
             sites,
             epoch,
             incident: None,
+            cached_input: None,
             cached_context: None,
         })
     }
@@ -50,6 +52,7 @@ impl<'loan, 'reader, 'owner, 'effect> ScalarBinaryInvocation<'loan, 'reader, 'ow
         let reader = self.reader;
         let sites = self.sites;
         let epoch = self.epoch;
+        let cached_input = &mut self.cached_input;
         let cached_context = &mut self.cached_context;
         let status = contain(&mut self.incident, || {
             if reader.code_epoch().load(Ordering::Acquire) != epoch
@@ -60,11 +63,24 @@ impl<'loan, 'reader, 'owner, 'effect> ScalarBinaryInvocation<'loan, 'reader, 'ow
             let index = usize::try_from(ordinal).map_err(|_| ())?;
             let site = sites.get(index).ok_or(())?;
             #[cfg(test)]
-            test_fault::inject(site.source())?;
-            let proof = execution_word_proof();
-            let word = proof
-                .classify_execution_storage(proof.object_word(input))
-                .map_err(|_| ())?;
+            {
+                test_fault::inject(site.source())?;
+                if let Some(match_source) = site.fused_match_source() {
+                    test_fault::inject(match_source)?;
+                }
+            }
+            let word = if let Some((last_raw, last_word)) = *cached_input
+                && last_raw == input
+            {
+                last_word
+            } else {
+                let proof = execution_word_proof();
+                let word = proof
+                    .classify_execution_storage(proof.object_word(input))
+                    .map_err(|_| ())?;
+                *cached_input = Some((input, word));
+                word
+            };
             #[cfg(all(test, feature = "test-observability"))]
             let before = reader
                 .observe_scalar_binary_position_with_cache(word, cached_context)
@@ -91,7 +107,11 @@ impl<'loan, 'reader, 'owner, 'effect> ScalarBinaryInvocation<'loan, 'reader, 'ow
             .ok()
             .and_then(|index| sites.get(index))
         {
-            crate::native_code_service::execution_word_invocation::observation::record_scalar_binary(site, status);
+            crate::native_code_service::execution_word_invocation::observation::record_scalar_binary(
+                site,
+                status,
+                self.cached_context.is_some(),
+            );
         }
         status
     }

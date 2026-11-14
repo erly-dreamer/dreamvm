@@ -115,38 +115,86 @@ pub(crate) fn lower_execution_word_integer_body(
     if !(1..=2).contains(&head.arity) {
         return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
     }
-    let Some(members) = recursion_scc_for(module, head, bif_table, RecursionAdmission::IntegerBody)
-    else {
-        // A scalar leaf, self-tail loop or external caller uses the same
-        // qualified body. Self-tail calls retain charged member boundaries;
-        // external calls publish before ordinary interpreter dispatch.
-        let facts = module
-            .analyze_function(head)
-            .map_err(|_| RecursiveCallPublicationError::Semantic)?;
-        let execution = facts.compiler_execution_ir();
-        let mut returns = false;
-        for node in execution.instructions() {
-            if !matches!(
-                &node.reachability,
-                dreamvm_ir::InstructionReachability::Reachable(_)
+    if let Some(members) =
+        recursion_scc_for(module, head, bif_table, RecursionAdmission::IntegerBody)
+        && let Some(selected) = members
+            .iter()
+            .position(|member| member.func_ir.entry == head.entry)
+    {
+        let fused = if fused_non_tail_scc_admitted(module, &members)
+            && fused_non_tail_typed_hot_admitted_for(
+                module,
+                &members,
+                bif_table,
+                RecursionAdmission::IntegerBody,
             ) {
-                continue;
-            }
-            let instruction = module
-                .instructions
-                .get(node.source.offset.index())
-                .ok_or(RecursiveCallPublicationError::Semantic)?;
-            match instruction {
-                Instruction::CallOnly { label, arity }
-                    if *label == head.entry && *arity == head.arity => {}
-                Instruction::Call { .. } | Instruction::CallOnly { .. } => {
-                    return Err(RecursiveCallPublicationError::NotRecursion);
-                }
-                Instruction::Return | Instruction::CallExtOnly { .. } => returns = true,
-                _ => {}
-            }
+            Some(fused_non_tail_entry_body_inputs(module, &members, selected))
+        } else if fused_tail_cycle_admitted(module, &members) {
+            Some(fused_tail_body_inputs(module, &members, selected))
+        } else {
+            None
+        };
+        if let Some((instructions, sources, _)) = fused {
+            let entries: Vec<_> = members.iter().map(|member| member.func_ir.entry).collect();
+            return lower_integer_body(
+                module,
+                head,
+                &entries,
+                &instructions,
+                &sources,
+                bif_table,
+                call_conv,
+            );
         }
-        if !returns {
+    }
+    let (entries, instructions, sources) = closed_integer_body_inputs(module, head)?;
+    lower_integer_body(
+        module,
+        head,
+        &entries,
+        &instructions,
+        &sources,
+        bif_table,
+        call_conv,
+    )
+}
+
+type IntegerBodyInputs = (Vec<Label>, Vec<Instruction>, Vec<usize>);
+
+fn closed_integer_body_inputs(
+    module: &DreamModule,
+    head: &FunctionIr,
+) -> Result<IntegerBodyInputs, crate::execution_word_lowering::RecursiveCallPublicationError> {
+    use crate::execution_word_lowering::RecursiveCallPublicationError;
+    let facts = module
+        .analyze_function(head)
+        .map_err(|_| RecursiveCallPublicationError::Semantic)?;
+    let execution = facts.compiler_execution_ir();
+    let mut has_non_self_tail_local_call = false;
+    let mut head_returns = false;
+    for node in execution.instructions() {
+        if !matches!(
+            &node.reachability,
+            dreamvm_ir::InstructionReachability::Reachable(_)
+        ) {
+            continue;
+        }
+        let instruction = module
+            .instructions
+            .get(node.source.offset.index())
+            .ok_or(RecursiveCallPublicationError::Semantic)?;
+        match instruction {
+            Instruction::CallOnly { label, arity }
+                if *label == head.entry && *arity == head.arity => {}
+            Instruction::Call { .. } | Instruction::CallOnly { .. } => {
+                has_non_self_tail_local_call = true;
+            }
+            Instruction::Return | Instruction::CallExtOnly { .. } => head_returns = true,
+            _ => {}
+        }
+    }
+    if !has_non_self_tail_local_call {
+        if !head_returns {
             return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
         }
         let (start, end) = function_instruction_range(module, head);
@@ -160,43 +208,132 @@ pub(crate) fn lower_execution_word_integer_body(
             .try_reserve_exact(end - start)
             .map_err(|_| RecursiveCallPublicationError::Storage)?;
         sources.extend(start..end);
-        return lower_integer_body(
-            module,
-            head,
-            &[head.entry],
-            &instructions,
-            &sources,
-            bif_table,
-            call_conv,
-        );
-    };
-    let selected = members
-        .iter()
-        .position(|member| member.func_ir.entry == head.entry)
-        .ok_or(RecursiveCallPublicationError::NotRecursion)?;
-    let (instructions, sources, _) = if fused_non_tail_scc_admitted(module, &members)
-        && fused_non_tail_typed_hot_admitted_for(
-            module,
-            &members,
-            bif_table,
-            RecursionAdmission::IntegerBody,
-        ) {
-        fused_non_tail_entry_body_inputs(module, &members, selected)
-    } else if fused_tail_cycle_admitted(module, &members) {
-        fused_tail_body_inputs(module, &members, selected)
-    } else {
+        return Ok((vec![head.entry], instructions, sources));
+    }
+
+    // Closed multi-member integer group: admit forward-reachable local helpers
+    // (such as `id/1` inside `rm(N, Acc) -> rm(N - 1, id(N))`) only when `head`
+    // itself lies on a genuine recursion/tail cycle. Acyclic entry wrappers
+    // whose tail call merely hands off into a separate cycle (`jit_tailchain:run/1`)
+    // have no incoming cycle edge to `head` and remain `NotRecursion`.
+    let label_map: HashMap<u32, &FunctionIr> =
+        module.functions.iter().map(|f| (f.entry.0, f)).collect();
+    let mut in_set: HashSet<u32> = HashSet::new();
+    in_set.insert(head.entry.0);
+    let mut order: Vec<&FunctionIr> = vec![head];
+    let mut queue: std::collections::VecDeque<&FunctionIr> = std::collections::VecDeque::new();
+    queue.push_back(head);
+    let mut head_has_cycle_edge = false;
+    let mut any_returns = false;
+
+    while let Some(f) = queue.pop_front() {
+        let member_facts = module
+            .analyze_function(f)
+            .map_err(|_| RecursiveCallPublicationError::Semantic)?;
+        let member_exec = member_facts.compiler_execution_ir();
+        for node in member_exec.instructions() {
+            if !matches!(
+                &node.reachability,
+                dreamvm_ir::InstructionReachability::Reachable(_)
+            ) {
+                continue;
+            }
+            let instr = module
+                .instructions
+                .get(node.source.offset.index())
+                .ok_or(RecursiveCallPublicationError::Semantic)?;
+            match instr {
+                Instruction::Call { label, arity } | Instruction::CallOnly { label, arity } => {
+                    let callee = label_map
+                        .get(&label.0)
+                        .copied()
+                        .ok_or(RecursiveCallPublicationError::NotRecursion)?;
+                    if callee.arity != *arity || !(1..=2).contains(&callee.arity) {
+                        return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
+                    }
+                    if label.0 == head.entry.0 {
+                        head_has_cycle_edge = true;
+                    }
+                    if in_set.insert(label.0) {
+                        if in_set.len() > RECURSION_SCC_MAX {
+                            return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
+                        }
+                        order.push(callee);
+                        queue.push_back(callee);
+                    }
+                }
+                Instruction::Return | Instruction::CallExtOnly { .. } => {
+                    any_returns = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !head_has_cycle_edge {
+        return Err(RecursiveCallPublicationError::NotRecursion);
+    }
+    if !any_returns {
         return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
-    };
-    let entries: Vec<_> = members.iter().map(|member| member.func_ir.entry).collect();
-    lower_integer_body(
-        module,
-        head,
-        &entries,
-        &instructions,
-        &sources,
-        bif_table,
-        call_conv,
-    )
+    }
+
+    // Reject a `head` tail-escape (`CallOnly`) to a function that cannot return
+    // to `head` when `parent_count == 0` unless `head` itself is on a cycle;
+    // even on a cycle, keep `CallOnly` from cycle members inside `reaches_head`
+    // unless called beneath a non-tail `Call` helper. Checking that any
+    // `CallOnly` from `reaches_head` stays in `reaches_head` preserves exact
+    // tail-cycle closure while letting one-way non-tail `Call` helpers `Return`.
+    let reaches_head = scc_members_reaching_head(head.entry.0, &order, module);
+    for f in &order {
+        let (s, e) = function_instruction_range(module, f);
+        if reaches_head.contains(&f.entry.0) {
+            for instr in &module.instructions[s..e] {
+                if let Instruction::CallOnly { label, .. } = instr
+                    && !reaches_head.contains(&label.0)
+                {
+                    return Err(RecursiveCallPublicationError::NotRecursion);
+                }
+            }
+        } else {
+            // Keep one-way local helpers closed inside the module so every
+            // helper return stays strictly in-register without external exits.
+            for instr in &module.instructions[s..e] {
+                if matches!(
+                    instr,
+                    Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
+                ) {
+                    return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
+                }
+            }
+        }
+    }
+
+    let total_len: usize = order
+        .iter()
+        .map(|f| {
+            let (s, e) = function_instruction_range(module, f);
+            e - s
+        })
+        .sum();
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(order.len())
+        .map_err(|_| RecursiveCallPublicationError::Storage)?;
+    let mut instructions = Vec::new();
+    instructions
+        .try_reserve_exact(total_len)
+        .map_err(|_| RecursiveCallPublicationError::Storage)?;
+    let mut sources = Vec::new();
+    sources
+        .try_reserve_exact(total_len)
+        .map_err(|_| RecursiveCallPublicationError::Storage)?;
+    for f in order {
+        entries.push(f.entry);
+        let (s, e) = function_instruction_range(module, f);
+        instructions.extend(module.instructions[s..e].iter().cloned());
+        sources.extend(s..e);
+    }
+    Ok((entries, instructions, sources))
 }
 
 pub(super) fn recursion_scc(

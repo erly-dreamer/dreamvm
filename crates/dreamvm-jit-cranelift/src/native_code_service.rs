@@ -3011,6 +3011,29 @@ impl NativeCodeService {
     }
 
     #[cfg(feature = "execution-word-jit")]
+    pub(crate) fn pending_integer_head_settled(
+        &self,
+        source: RawBeamSha256,
+        entry_ip: usize,
+        arity: u32,
+    ) -> Option<bool> {
+        let state = lock(&self.inner.state);
+        if state.lifecycle != ServiceLifecycle::Open {
+            return Some(false);
+        }
+        let Some(index) = state
+            .find_integer_head(source, entry_ip, arity)
+            .or_else(|| state.find_entry(source))
+        else {
+            return Some(false);
+        };
+        match &state.entry(index).state {
+            EntryState::Building { .. } => None,
+            EntryState::Owned { .. } => Some(true),
+        }
+    }
+
+    #[cfg(feature = "execution-word-jit")]
     fn machine_child_integer_entry_ready(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
