@@ -1045,6 +1045,10 @@ impl ActivatedModuleLiteralTermRef<'_> {
 }
 
 impl ActivatedModuleLiteralSelection<'_> {
+    pub(in crate::execution_word) fn belongs_to_vm(&self, vm: &crate::VmIdentityDomain) -> bool {
+        self.state.vm.same_vm(vm)
+    }
+
     pub(in crate::execution_word) fn matches_reuse_vm(&self, lease: &SchedulerTermLease) -> bool {
         lease.belongs_to_vm(&self.state.vm)
     }

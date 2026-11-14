@@ -62,8 +62,9 @@ use super::hamt_layout::{
     HamtRouteStart, build_hamt_route_layout_with_bound,
 };
 use super::otp_internal_hash::{
-    OtpHashEntryRole, OtpHashReport, OtpHashTask, OtpHashVisit, OtpMapHashPath, is_immediate_value,
-    otp_immediate_value_word, otp_internal_hash_with_workspace,
+    OtpHashEntryRole, OtpHashReport, OtpHashTask, OtpHashVisit, OtpMapHashPath, OtpObjectId,
+    is_immediate_value, otp_immediate_value_word, otp_internal_hash_erased_source,
+    otp_internal_hash_with_workspace,
 };
 use super::persistent_map::{
     PersistentFragmentSemanticEdge, PersistentMapPairRoot, PersistentRoot,
@@ -541,7 +542,7 @@ impl SemanticWorkspaceBudget {
         Ok(())
     }
 
-    fn release_known_payload_bytes(
+    pub(super) fn release_known_payload_bytes(
         &self,
         released_known_payload_bytes: usize,
     ) -> Result<(), PersistentMapRejection> {
@@ -7849,8 +7850,8 @@ fn checked_fragment_schedule_report_totals(
 }
 
 struct PersistentSemanticWorkspace {
-    prepared_hash_tasks: Vec<OtpHashTask<PreparedSemanticObject>>,
-    prepared_hash_visits: SemanticTable<PreparedSemanticObject, OtpHashVisit>,
+    prepared_hash_tasks: Vec<OtpHashTask<OtpObjectId>>,
+    prepared_hash_visits: Vec<Option<OtpHashVisit>>,
     prepared_pair_tasks: Vec<PreparedPairTask>,
     prepared_pair_seen:
         SemanticTable<(PreparedSemanticObject, PreparedSemanticObject), EqualityVisit>,
@@ -7919,7 +7920,7 @@ impl Default for PersistentSemanticWorkspace {
     fn default() -> Self {
         Self {
             prepared_hash_tasks: Vec::new(),
-            prepared_hash_visits: SemanticTable::default(),
+            prepared_hash_visits: Vec::new(),
             prepared_pair_tasks: Vec::new(),
             prepared_pair_seen: SemanticTable::default(),
             fragment_edges: Vec::new(),
@@ -10262,11 +10263,11 @@ impl PersistentSemanticWorkspace {
         for (capacity, element_bytes) in [
             (
                 self.prepared_hash_tasks.capacity(),
-                size_of::<OtpHashTask<PreparedSemanticObject>>(),
+                size_of::<OtpHashTask<OtpObjectId>>(),
             ),
             (
                 self.prepared_hash_visits.capacity(),
-                size_of::<(PreparedSemanticObject, OtpHashVisit)>(),
+                size_of::<Option<OtpHashVisit>>(),
             ),
             (
                 self.prepared_pair_tasks.capacity(),
@@ -11397,14 +11398,14 @@ impl PersistentSemanticWorkspace {
 
     fn run_prepared_hash(
         source: &PreparedSemanticSource<'_>,
-        tasks: &mut Vec<OtpHashTask<PreparedSemanticObject>>,
-        visited: &mut SemanticTable<PreparedSemanticObject, OtpHashVisit>,
+        tasks: &mut Vec<OtpHashTask<OtpObjectId>>,
+        visited: &mut Vec<Option<OtpHashVisit>>,
         allow_growth: bool,
         budget: Option<&SemanticWorkspaceBudget>,
     ) -> Result<(u64, SemanticWork), PersistentMapRejection> {
-        let (hash, report) = otp_internal_hash_with_workspace(
+        let (hash, report) = otp_internal_hash_erased_source(
             source,
-            source.root_value()?,
+            Some(source.root_value()?),
             tasks,
             visited,
             allow_growth,

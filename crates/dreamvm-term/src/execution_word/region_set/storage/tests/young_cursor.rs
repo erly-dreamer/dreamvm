@@ -1350,6 +1350,179 @@ fn young_cursor_flat_promotion_retains_the_cohort_comparison_debit() {
 }
 
 #[test]
+fn young_cursor_bind_or_reuse_module_literal_word_binds_reuses_and_rolls_back() {
+    let domain = Domain::new();
+    let alpha = Atom::known("alpha");
+    let beta = Atom::known("beta");
+    let atom_a = EtfTerm::Atom(alpha.clone());
+    let atom_b = EtfTerm::Atom(beta);
+    let key_a = ExecutionWord::atom(atom_registry::intern_atom(&alpha).index()).unwrap();
+    let input = EtfTerm::Map(vec![
+        (atom_a, EtfTerm::SmallInteger(1)),
+        (atom_b, EtfTerm::SmallInteger(2)),
+    ]);
+    let qualification = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&input)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    let selection = qualification
+        .select_role(&qualification.roles()[0])
+        .unwrap();
+    let small = |value| ExecutionWord::small(value).unwrap();
+
+    // Prepared (admission not yet enabled) area is refused cleanly.
+    {
+        let mut owner = copy_destination(&domain, 256, 4);
+        let before = owner_projection_state(&owner);
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = owner.open_segment(&mut state);
+        let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+        let err = cursor
+            .bind_or_reuse_module_literal_word(&selection)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            YoungAllocError::Rejected(RegionSetTermBuildRejection::InvalidBuiltTerm)
+        ));
+        drop(cursor);
+        assert_eq!(owner_projection_state(segment.owner()), before);
+    }
+
+    qualification
+        .resident_literal_area()
+        .unwrap()
+        .enable_admission()
+        .unwrap();
+
+    // Uncommitted YoungCursor drop rolls back both cold slot and literal_area_slots.
+    {
+        let mut owner = copy_destination(&domain, 256, 4);
+        let before = owner_projection_state(&owner);
+        {
+            let mut state = RegionSetSegmentState::default();
+            let mut segment = owner.open_segment(&mut state);
+            let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+            let bound = cursor
+                .bind_or_reuse_module_literal_word(&selection)
+                .unwrap();
+            assert!(matches!(
+                bound.decode(),
+                Ok(DecodedExecutionWord::External(_))
+            ));
+            // drop cursor without commit_in_place
+        }
+        let core = owner.core.as_ref().unwrap();
+        assert_eq!(core.descriptor, before.descriptor);
+        assert!(core.free_cold_slots.is_empty());
+        assert!(core.literal_area_slots.is_empty());
+        assert!(core.validate_geometry().is_ok());
+        assert!(owner.reused_module_literal_word(&selection).is_none());
+
+        // With literal_area_slots capacity already present, uncommitted drop preserves
+        // the complete projection state bitwise.
+        let second_before = owner_projection_state(&owner);
+        {
+            let mut state = RegionSetSegmentState::default();
+            let mut segment = owner.open_segment(&mut state);
+            let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+            let _ = cursor
+                .bind_or_reuse_module_literal_word(&selection)
+                .unwrap();
+        }
+        assert_eq!(owner_projection_state(&owner), second_before);
+    }
+
+    // First touch binds 1 cold slot, updates the map in the SAME cursor, and
+    // subsequent calls in both the same and a later cursor reuse that slot.
+    {
+        let mut owner = copy_destination(&domain, 256, 4);
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = owner.open_segment(&mut state);
+        let (first_bound, second_bound, updated) = build_young(&mut segment, |cursor| {
+            let first = cursor.bind_or_reuse_module_literal_word(&selection)?;
+            let second = cursor.bind_or_reuse_module_literal_word(&selection)?;
+            let updated = cursor.update_map(true, first, &[(key_a, small(99))])?;
+            Ok((first, second, updated))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(first_bound, second_bound);
+        assert_eq!(
+            segment
+                .owner()
+                .core
+                .as_ref()
+                .unwrap()
+                .literal_area_slots
+                .len(),
+            1
+        );
+        let RegionSetInlineMapUpdate::Updated { word } = updated else {
+            panic!();
+        };
+        assert_eq!(cursor_map_small_value(segment.owner(), word, key_a), 99);
+
+        let third_bound = build_young(&mut segment, |cursor| {
+            cursor.bind_or_reuse_module_literal_word(&selection)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(third_bound, first_bound);
+        assert_eq!(
+            segment
+                .owner()
+                .core
+                .as_ref()
+                .unwrap()
+                .literal_area_slots
+                .len(),
+            1
+        );
+    }
+
+    // Full cold table returns OutOfSpace { needed_words: 1 } so callers trigger NeedCapacity.
+    {
+        let mut owner = copy_destination(&domain, 256, 0);
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = owner.open_segment(&mut state);
+        let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+        let err = cursor
+            .bind_or_reuse_module_literal_word(&selection)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            YoungAllocError::OutOfSpace { needed_words: 1 }
+        ));
+    }
+
+    // Retiring (closed admission) area refuses fresh binding.
+    qualification
+        .resident_literal_area()
+        .unwrap()
+        .close_admission();
+    {
+        let mut owner = copy_destination(&domain, 256, 4);
+        let before = owner_projection_state(&owner);
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = owner.open_segment(&mut state);
+        let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+        let err = cursor
+            .bind_or_reuse_module_literal_word(&selection)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            YoungAllocError::Rejected(RegionSetTermBuildRejection::InvalidBuiltTerm)
+        ));
+        drop(cursor);
+        assert_eq!(owner_projection_state(segment.owner()), before);
+    }
+}
+
+#[test]
 fn young_cursor_direct_float_payload_is_a_raw_leaf_through_copy_and_gc() {
     fn empty(domain: &Domain) -> RegionSetOwner {
         let mut young = FreshDirectInput::empty();

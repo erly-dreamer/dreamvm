@@ -172,6 +172,25 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
         })
     }
 
+    pub(super) fn from_owned_source(
+        owner: &'owner RegionSetOwner,
+        source: LiveB5Source<'owner>,
+        root: ExecutionWord,
+    ) -> Self {
+        Self {
+            owner,
+            source: LiveRegionSemanticStorage::Owned(source),
+            root,
+
+            wire_identity: std::cell::OnceCell::new(),
+            flat_map_cache: std::cell::Cell::new(None),
+        }
+    }
+
+    pub(super) fn b5_source(&self) -> &LiveB5Source<'owner> {
+        &self.source
+    }
+
     /// Qualify a public FlatMap root across direct, literal-area, and cold storage.
     /// The exact typed map header supplies the pair count after its family is known.
     pub(super) fn flat_map_root_pair_count(&self) -> Result<Option<usize>, PersistentMapRejection> {

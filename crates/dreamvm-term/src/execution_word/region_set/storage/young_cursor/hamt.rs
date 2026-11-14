@@ -198,7 +198,7 @@ impl YoungCursor<'_> {
     }
 
     fn bounded_promotion_key_order(
-        &self,
+        lazy: &mut super::maps::LazyFlatKeySource<'_>,
         left: ExecutionWord,
         right: ExecutionWord,
         work: &mut InlineWork,
@@ -218,7 +218,7 @@ impl YoungCursor<'_> {
             }
             return Ok(left_name.name().cmp(right_name.name()));
         }
-        self.flat_key_order(left, right, work)
+        super::maps::flat_key_order_with_source(lazy, left, right, work)
     }
 
     pub(super) fn promote_small_map(
@@ -251,10 +251,12 @@ impl YoungCursor<'_> {
         // Full-hash collisions retain canonical key order, which differs from
         // the FlatMap loader's root-atom registry order.
         let mut order = std::array::from_fn::<_, 33, _>(|index| index);
+        let mut lazy = super::maps::LazyFlatKeySource::new(self.owner, self.core().descriptor);
         for index in 1..order.len() {
             let mut at = index;
             while at != 0 {
-                let comparison = self.bounded_promotion_key_order(
+                let comparison = Self::bounded_promotion_key_order(
+                    &mut lazy,
                     entries[order[at - 1]].key,
                     entries[order[at]].key,
                     work,
@@ -266,6 +268,7 @@ impl YoungCursor<'_> {
                 at -= 1;
             }
         }
+        drop(lazy);
         let words = map_allocation::small_hamt_promotion_words(&entries);
         let start = self.core().descriptor.young_len;
         self.reserve(words, DirectStartShape::Boxed)?;

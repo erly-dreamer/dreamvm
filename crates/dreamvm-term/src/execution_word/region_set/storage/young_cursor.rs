@@ -242,7 +242,11 @@ impl<'seg> YoungCursor<'seg> {
     }
 
     #[inline]
-    fn qualify(&self, words: &[ExecutionWord]) -> Result<(), YoungAllocError> {
+    pub(super) fn qualify_words_in(
+        owner: &RegionSetOwner,
+        descriptor: CanonicalDescriptor,
+        words: &[ExecutionWord],
+    ) -> Result<(), YoungAllocError> {
         for (index, word) in words.iter().enumerate() {
             if matches!(
                 word.decode(),
@@ -256,17 +260,16 @@ impl<'seg> YoungCursor<'seg> {
             }
             // Retain the original reference and invalid-word checks from the
             // first value that needs more than canonical immediate decoding.
-            return self
-                .owner
-                .qualify_holders_in(
-                    &SegmentGeometry {
-                        descriptor: self.core().descriptor,
-                    },
-                    &words[index..],
-                )
+            return owner
+                .qualify_holders_in(&SegmentGeometry { descriptor }, &words[index..])
                 .map_err(Into::into);
         }
         Ok(())
+    }
+
+    #[inline]
+    fn qualify(&self, words: &[ExecutionWord]) -> Result<(), YoungAllocError> {
+        Self::qualify_words_in(self.owner, self.core().descriptor, words)
     }
 
     fn reserve(
@@ -745,6 +748,88 @@ impl<'seg> YoungCursor<'seg> {
         self.physical_words = next_physical;
         self.binary_credit = next_credit;
         Ok(word)
+    }
+
+    /// Bind an unbound borrowable `ResidentLiteralArea` into one cold slot and
+    /// return its qualified external execution word, or reuse an already-bound
+    /// or inline literal word without writing.
+    ///
+    /// # Errors
+    /// Returns [`YoungAllocError::OutOfSpace`] when cold capacity is exhausted,
+    /// or [`YoungAllocError::Rejected`] for copy-only, unpublished, retiring,
+    /// allocation-refused, or foreign-VM selections.
+    #[doc(hidden)]
+    pub fn bind_or_reuse_module_literal_word(
+        &mut self,
+        selection: &crate::ActivatedModuleLiteralSelection<'_>,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        if !selection.belongs_to_vm(&self.core().vm) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        if let Some(word) = self.owner.reused_module_literal_word(selection) {
+            return Ok(word);
+        }
+        if self.compound_incomplete {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        let mut area_and_root: Option<(
+            ResidentLiteralArea,
+            crate::execution_word::structural_fragment::ResolvedFragmentRoot,
+        )> = None;
+        let mut lookup_failure = false;
+        let mut qualification_work = 0_usize;
+        let qualified = {
+            let vm = &self.core().vm;
+            selection.qualify_reused_roots_in_vm(
+                true,
+                |qualification, selection_vm, fragment, root| {
+                    if let Some(area) = qualification.resident_area()
+                        && area.belongs_to_vm(selection_vm)
+                        && area.belongs_to_vm(vm)
+                        && area.fragment_identity() == fragment
+                        && area.contains_public_root(root)
+                    {
+                        area_and_root = Some((area, root));
+                        Ok(true)
+                    } else {
+                        lookup_failure = true;
+                        Ok(false)
+                    }
+                },
+                |work| qualification_work = qualification_work.saturating_add(work),
+            )
+        };
+        if lookup_failure || !qualified.unwrap_or(false) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        let Some((area, root)) = area_and_root else {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        };
+        let admission = area
+            .try_admit()
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        self.next_cold_slot().map_err(|error| match error {
+            YoungAllocError::OutOfSpace { .. } => YoungAllocError::OutOfSpace { needed_words: 1 },
+            other => other,
+        })?;
+        if let Some(slots) = self
+            .core()
+            .prepare_literal_area_slot_capacity(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?
+        {
+            self.core_mut().literal_area_slots = slots;
+        }
+        self.alloc_cold_with(0, B5BinaryVHeapScan::default(), || {
+            ColdRecord::LiteralArea(admission.area().clone())
+        })?;
+        drop(admission);
+        let slot = self
+            .core()
+            .lookup_literal_area_slot(&area)
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+            .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        area.external_word_for_root(slot, root)
+            .ok_or_else(|| RegionSetTermBuildRejection::InvalidBuiltTerm.into())
     }
 
     /// Copy a heap binary, admitting its payload backing only when needed.
