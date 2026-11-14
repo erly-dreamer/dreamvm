@@ -241,7 +241,11 @@ impl YoungCursor<'_> {
                         } = parent.destination
                         && let CopyDestination::Cons { word: next, first } = frame.destination
                     {
-                        self.qualify(&[next])?;
+                        if !matches!(frame.children, CopyChildren::Build { .. }) {
+                            self.qualify(&[next])?;
+                        } else {
+                            debug_assert!(self.qualify(&[next]).is_ok());
+                        }
                         self.core_mut().young.words[previous + 1] =
                             ObjectStorageWord::execution(next);
                         parent.children = frame.children;
@@ -653,8 +657,10 @@ impl YoungCursor<'_> {
                     Ok(())
                 })??;
             }
-        } else {
+        } else if !matches!(frame.children, CopyChildren::Build { .. }) {
             self.qualify(&[child])?;
+        } else {
+            debug_assert!(self.qualify(&[child]).is_ok());
         }
         let index = frame.next;
         if let CopyDestination::FlatHead { pair_count, .. } = frame.destination

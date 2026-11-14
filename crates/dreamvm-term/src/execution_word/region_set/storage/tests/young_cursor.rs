@@ -1804,3 +1804,193 @@ fn young_cursor_owned_binary_keeps_the_prepared_allocation_and_accounting() {
         })
         .unwrap();
 }
+
+#[test]
+fn direct_buffer_validate_interior_range_preserves_fast_paths_and_first_error() {
+    let mut buffer = physical::DirectBuffer::prepare(40, &capture_allocator()).unwrap();
+    buffer
+        .fill_starts(1, 39, DirectStartMetadata::heap(DirectStartShape::Interior))
+        .unwrap();
+    // 1-word fast path on Heap Interior (0x01), plus 16-word u64 chunk across even & odd spans.
+    buffer
+        .validate_interior_range(DirectSpace::Young, 1, 2)
+        .unwrap();
+    buffer
+        .validate_interior_range(DirectSpace::Young, 2, 3)
+        .unwrap();
+    buffer
+        .validate_interior_range(DirectSpace::Young, 1, 39)
+        .unwrap();
+    buffer
+        .validate_interior_range(DirectSpace::Young, 2, 38)
+        .unwrap();
+
+    // Non-0x01 Interior nibble (e.g. fragment bit on an Interior shape) rejects via start().
+    let corrupt_interior = DirectStartMetadata {
+        shape: DirectStartShape::Interior,
+        placement: HeapObjectPlacement::Fragment,
+        private_map_allocation: false,
+    };
+    buffer.set_start(3, corrupt_interior).unwrap();
+    assert!(matches!(
+        buffer.validate_interior_range(DirectSpace::Young, 3, 4),
+        Err(B5RelocationRejection::Source(
+            B5ProjectionRejection::InvalidCanonicalDescriptor
+        ))
+    ));
+    assert!(matches!(
+        buffer.validate_interior_range(DirectSpace::Young, 1, 39),
+        Err(B5RelocationRejection::Source(
+            B5ProjectionRejection::InvalidCanonicalDescriptor
+        ))
+    ));
+    buffer
+        .set_start(3, DirectStartMetadata::heap(DirectStartShape::Interior))
+        .unwrap();
+
+    // 1-word rejection reports InvalidDirectStart at the exact index.
+    buffer
+        .set_start(4, DirectStartMetadata::heap(DirectStartShape::Boxed))
+        .unwrap();
+    assert!(matches!(
+        buffer.validate_interior_range(DirectSpace::Young, 4, 5),
+        Err(B5RelocationRejection::InvalidDirectStart {
+            space: DirectSpace::Young,
+            index: 4,
+            observed: DirectStartShape::Boxed,
+        })
+    ));
+    buffer
+        .set_start(4, DirectStartMetadata::heap(DirectStartShape::Interior))
+        .unwrap();
+
+    // Corruption inside a >16-word chunk reports the exact first offending index.
+    buffer
+        .set_start(27, DirectStartMetadata::heap(DirectStartShape::Cons))
+        .unwrap();
+    buffer
+        .set_start(28, DirectStartMetadata::heap(DirectStartShape::Boxed))
+        .unwrap();
+    assert!(matches!(
+        buffer.validate_interior_range(DirectSpace::Young, 2, 38),
+        Err(B5RelocationRejection::InvalidDirectStart {
+            space: DirectSpace::Young,
+            index: 27,
+            observed: DirectStartShape::Cons,
+        })
+    ));
+}
+
+#[test]
+fn young_cursor_list_spine_and_tuple_builds_preserve_odd_offsets_fragment_placement_and_rollback() {
+    let domain = Domain::new();
+    let list_len = 25_usize;
+    let mut events_vec = vec![YoungBuildEvent::List(list_len), YoungBuildEvent::Tuple(4)];
+    for i in 0..4 {
+        events_vec.push(YoungBuildEvent::Small(100 + i));
+    }
+    for i in 1..list_len {
+        events_vec.push(YoungBuildEvent::Small(i as i64));
+    }
+    events_vec.push(YoungBuildEvent::Small(999));
+
+    for odd_offset in [false, true] {
+        for fragment_mode in [false, true] {
+            let mut owner = copy_destination(&domain, 256, 0);
+            let mut roots = Vec::new();
+            let mut state = RegionSetSegmentState::default();
+            if odd_offset {
+                // Float header + payload consumes 2 words, Tuple(2) consumes 3 words -> odd young_len (5).
+                let mut segment = owner.open_segment(&mut state);
+                let pad = build_young(&mut segment, |cursor| {
+                    cursor.alloc_float(1.5)?;
+                    cursor.alloc_tuple_from_slice(&[nil_word(), nil_word()])
+                })
+                .unwrap()
+                .unwrap();
+                roots.push(pad);
+                assert_eq!(
+                    segment.owner().core.as_ref().unwrap().descriptor.young_len % 2,
+                    1
+                );
+            }
+            let built = {
+                let mut segment = owner.open_segment(&mut state);
+                let placement = if fragment_mode {
+                    HeapObjectPlacement::Fragment
+                } else {
+                    HeapObjectPlacement::Heap
+                };
+                let mut cursor = segment.open_young_cursor_in(placement).unwrap().unwrap();
+                let mut stream = CursorBuildEvents(events_vec.clone().into_iter());
+                let word = cursor.build_from_source(&mut stream).unwrap();
+                cursor.commit().unwrap();
+                word
+            };
+            roots.push(built);
+            assert_heap_stock_matches_census(&owner);
+            assert!(owner.core.as_ref().unwrap().validate_geometry().is_ok());
+
+            for kind in [
+                RegionSetCollectionKind::Minor,
+                RegionSetCollectionKind::Full,
+            ] {
+                owner
+                    .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                    .unwrap();
+                assert_heap_stock_matches_census(&owner);
+                assert!(owner.core.as_ref().unwrap().validate_geometry().is_ok());
+            }
+
+            let mut current = *roots.last().unwrap();
+            let head_word = owner
+                .with_owner_term_ref(current, |cell| {
+                    let (h, t) = cell.cons_words().unwrap().unwrap();
+                    current = t;
+                    h
+                })
+                .unwrap();
+            owner
+                .with_owner_term_ref(head_word, |tuple| {
+                    assert_eq!(tuple.tuple_arity().unwrap(), Some(4));
+                    assert_eq!(
+                        tuple.tuple_element_word(3).unwrap(),
+                        Some(ExecutionWord::small(103).unwrap())
+                    );
+                })
+                .unwrap();
+            for expected in 1..list_len {
+                let (h, t) = owner
+                    .with_owner_term_ref(current, |cell| cell.cons_words().unwrap().unwrap())
+                    .unwrap();
+                assert_eq!(h, ExecutionWord::small(expected as i64).unwrap());
+                current = t;
+            }
+            assert_eq!(current, ExecutionWord::small(999).unwrap());
+            owner.close();
+        }
+    }
+
+    // Verify OutOfSpace rollback on reserve_list_spine leaves owner geometry untouched.
+    let mut small_owner = copy_destination(&domain, 16, 0);
+    let before = owner_projection_state(&small_owner);
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = small_owner.open_segment(&mut state);
+    assert!(
+        build_young(&mut segment, |cursor| {
+            cursor.build_from_source(&mut CursorBuildEvents(events_vec.clone().into_iter()))
+        })
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(owner_projection_state(segment.owner()), before);
+    assert!(
+        segment
+            .owner()
+            .core
+            .as_ref()
+            .unwrap()
+            .validate_geometry()
+            .is_ok()
+    );
+}

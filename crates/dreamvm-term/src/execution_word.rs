@@ -557,6 +557,7 @@ impl ExecutionWord {
     ///
     /// Returns [`ExecutionWordError::SmallOutOfRange`] when `value` requires a
     /// bignum object.
+    #[inline]
     fn small(value: i64) -> Result<Self, ExecutionWordError> {
         if !(SMALL_MIN..=SMALL_MAX).contains(&value) {
             return Err(ExecutionWordError::SmallOutOfRange(value));
@@ -667,6 +668,7 @@ impl ExecutionWord {
     ///
     /// Returns the exact structural error for malformed, reserved, or
     /// heap-private encodings.
+    #[inline]
     fn from_raw(raw: u64) -> Result<Self, ExecutionWordError> {
         let word = Self::from_bits(raw);
         Self::decode_raw(raw)?;
@@ -774,6 +776,7 @@ impl ExecutionWordProof {
     ///
     /// Returns [`ExecutionWordError::SmallOutOfRange`] when `value` requires a
     /// heap object.
+    #[inline]
     pub fn small(&self, value: i64) -> Result<ExecutionWord, ExecutionWordError> {
         ExecutionWord::small(value)
     }
@@ -874,6 +877,7 @@ impl ExecutionWordProof {
 
     /// Retain arbitrary object-storage bits for classification tests.
     #[must_use]
+    #[inline]
     pub const fn object_word(&self, raw: u64) -> ObjectStorageWord {
         ObjectStorageWord::from_raw(raw)
     }
@@ -946,6 +950,7 @@ impl ExecutionWordProof {
     /// # Errors
     ///
     /// Returns the exact malformed or heap-control classification.
+    #[inline]
     pub fn classify_execution_storage(
         &self,
         word: ObjectStorageWord,
@@ -1304,6 +1309,7 @@ impl ObjectStorageWord {
     /// # Errors
     ///
     /// Rejects heap-control words and every malformed execution form.
+    #[inline]
     fn decode_execution(self) -> Result<ExecutionWord, ExecutionWordError> {
         ExecutionWord::from_raw(self.raw)
     }

@@ -7611,6 +7611,7 @@ impl<'owner> LiveB5Source<'owner> {
     }
 
     /// Prove the owner's term domain live, unless a segment already holds it.
+    #[inline]
     fn ensure_domain_live(&self) -> Result<(), TermDomainClockRejection> {
         if self.domain_pinned {
             Ok(())

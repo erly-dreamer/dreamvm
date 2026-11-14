@@ -141,6 +141,7 @@ pub struct RegionSetScalarBinaryMatch<'loan> {
 }
 impl RegionSetScalarBinaryMatch<'_> {
     /// Test the original inert word before reusing this borrow.
+    #[inline]
     pub fn matches_word(&self, word: ExecutionWord) -> bool {
         self.word == word
     }
@@ -148,6 +149,7 @@ impl RegionSetScalarBinaryMatch<'_> {
     /// A declined or failed preparation preserves the original cursor.
     /// # Errors
     /// Rejects invalid cursor state or a preparation error before publication.
+    #[inline]
     pub fn with_source<R>(
         &mut self,
         prepare: impl for<'source> FnOnce(
@@ -284,6 +286,7 @@ impl ResidentBinaryMatchSource<'_> {
         })
     }
 
+    #[inline]
     pub(super) fn bytes(&self) -> &[u8] {
         match &self.backing {
             PreparedResidentBinaryMatchBacking::Inline(bytes) => &bytes.bytes,
@@ -293,6 +296,7 @@ impl ResidentBinaryMatchSource<'_> {
         }
     }
 
+    #[inline]
     pub(super) fn backing_bit_start(&self) -> u64 {
         match self.backing {
             PreparedResidentBinaryMatchBacking::Inline(_) => 0,
@@ -302,6 +306,7 @@ impl ResidentBinaryMatchSource<'_> {
 
     /// Current source-relative cursor.
     #[must_use]
+    #[inline]
     pub const fn bit_position(&self) -> u64 {
         self.bit_position
     }
@@ -314,6 +319,7 @@ impl ResidentBinaryMatchSource<'_> {
 
     /// Bits not yet consumed by this cursor.
     #[must_use]
+    #[inline]
     pub const fn bits_remaining(&self) -> u64 {
         self.bit_end - self.bit_position
     }
@@ -390,6 +396,7 @@ impl ResidentBinaryMatchSource<'_> {
     }
 
     /// Replace the cursor after checked `bs_set_position` validation.
+    #[inline]
     pub fn set_bit_position(&mut self, position: u64) -> bool {
         if position > self.bit_end {
             return false;
@@ -550,22 +557,28 @@ impl ResidentBinaryMatchSource<'_> {
                     .fold(0_u64, |value, byte| (value << 8) | u64::from(*byte)),
             }
         } else {
-            let mut magnitude = 0_u64;
-            let mut remaining = bit_len;
-            let mut cursor = self.bit_position;
-            while remaining != 0 {
-                let width = remaining.min(8);
-                magnitude = (magnitude << width) | u64::from(self.stream_byte(cursor, width));
-                cursor += width;
-                remaining -= width;
-            }
-            magnitude
+            self.get_unsigned_small_be_unaligned(bit_len)
         };
         if magnitude > crate::execution_word::SMALL_MAX as u64 {
             return None;
         }
         self.bit_position += bit_len;
         Some(magnitude as i64)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_unsigned_small_be_unaligned(&self, bit_len: u64) -> u64 {
+        let mut magnitude = 0_u64;
+        let mut remaining = bit_len;
+        let mut cursor = self.bit_position;
+        while remaining != 0 {
+            let width = remaining.min(8);
+            magnitude = (magnitude << width) | u64::from(self.stream_byte(cursor, width));
+            cursor += width;
+            remaining -= width;
+        }
+        magnitude
     }
 
     /// Extract one integer and advance only on success.
@@ -663,6 +676,7 @@ impl ResidentBinaryMatchSource<'_> {
     }
 
     /// Skip a checked field, leaving the cursor unchanged on failure.
+    #[inline]
     pub fn skip(&mut self, bit_len: u64) -> bool {
         if bit_len > self.bits_remaining() {
             return false;

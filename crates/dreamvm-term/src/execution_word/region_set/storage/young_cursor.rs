@@ -493,6 +493,106 @@ impl<'seg> YoungCursor<'seg> {
         Ok(word)
     }
 
+    fn reserve_nil_tuple(
+        &mut self,
+        arity: usize,
+    ) -> Result<(ExecutionWord, usize), YoungAllocError> {
+        if arity == 0 {
+            return Ok((ExecutionWord::empty_tuple(), 0));
+        }
+        let words = arity
+            .checked_add(1)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let header = ObjectStorageWord::header(
+            ObjectKind::Tuple,
+            u64::try_from(arity).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+        )
+        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let (start, word) = self.reserve(words, DirectStartShape::Boxed)?;
+        let young = &mut self.core_mut().young;
+        young.words[start] = header;
+        young.words[start + 1..start + words]
+            .fill(ObjectStorageWord::execution(ExecutionWord::nil()));
+        self.account(words)?;
+        self.incomplete -= 1;
+        Ok((word, start))
+    }
+
+    fn reserve_list_spine(
+        &mut self,
+        length: usize,
+    ) -> Result<(ExecutionWord, usize), YoungAllocError> {
+        if length == 0 {
+            return Ok((ExecutionWord::nil(), 0));
+        }
+        let total_words = length
+            .checked_mul(2)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let start = self.core().descriptor.young_len;
+        let end = start
+            .checked_add(total_words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if end > self.young_limit {
+            return Err(YoungAllocError::OutOfSpace {
+                needed_words: end - self.initial.young_len,
+            });
+        }
+        let fragment_words = self
+            .core()
+            .descriptor
+            .young_fragment_words
+            .checked_add(if self.placement == HeapObjectPlacement::Fragment {
+                total_words
+            } else {
+                0
+            })
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let next_physical_words = self
+            .physical_words
+            .checked_add(total_words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let first_pointer = self
+            .core()
+            .young
+            .pointer(start)
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let root = ExecutionWord::direct(first_pointer, DirectKind::Cons)
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let base_addr = u64::try_from(first_pointer.as_ptr().addr())
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let cell_stride = u64::try_from(size_of::<ObjectStorageWord>() * 2)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let last_addr = u64::try_from(length - 1)
+            .ok()
+            .and_then(|count| count.checked_mul(cell_stride))
+            .and_then(|delta| base_addr.checked_add(delta))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        ExecutionWord::direct_address(last_addr, DirectKind::Cons)
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        self.account(total_words)?;
+        self.physical_words = next_physical_words;
+        let placement = self.placement;
+        let core = self.core_mut();
+        core.descriptor.young_len = end;
+        core.descriptor.young_fragment_words = fragment_words;
+        core.young
+            .fill_cons_pairs(start, length, placement)
+            .expect("the cursor writes only its admitted list spine");
+        let nil_storage = ObjectStorageWord::execution(ExecutionWord::nil());
+        let mut next_raw = root.raw();
+        let last_index = length - 1;
+        for (index, cell) in core.young.words[start..end].chunks_exact_mut(2).enumerate() {
+            next_raw += cell_stride;
+            cell[0] = nil_storage;
+            cell[1] = if index < last_index {
+                ObjectStorageWord::execution(ExecutionWord::from_bits(next_raw))
+            } else {
+                nil_storage
+            };
+        }
+        Ok((root, start))
+    }
+
     /// Append a finite float as a header and one raw payload word.
     ///
     /// # Errors

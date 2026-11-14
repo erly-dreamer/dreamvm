@@ -7964,6 +7964,7 @@ impl LiveB5Source<'_> {
     }
 }
 
+#[inline]
 pub(super) fn direct_object_end(
     source: &LiveB5Source<'_>,
     space: DirectSpace,

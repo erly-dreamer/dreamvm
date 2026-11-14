@@ -918,6 +918,7 @@ impl RegionSetTermReadLoan<'_> {
     /// # Errors
     /// Rejects malformed binary coordinates or corrupt payloads.
     #[doc(hidden)]
+    #[inline]
     pub fn with_etf_encode_aligned_binary_bytes<R>(
         &self,
         value: &RegionSetEtfEncodeValue,

@@ -347,14 +347,14 @@ impl YoungCursor<'_> {
                     return Ok(CopyStep::Value(tail));
                 }
                 YoungBuildEvent::Tuple(arity) => {
-                    let word = self.alloc_tuple_with(arity, |_, _| Ok(ExecutionWord::nil()))?;
                     if arity == 0 {
-                        return Ok(CopyStep::Value(word));
+                        return Ok(CopyStep::Value(ExecutionWord::empty_tuple()));
                     }
+                    let (word, start) = self.reserve_nil_tuple(arity)?;
                     (
                         CopyDestination::Direct {
                             word,
-                            first: self.fresh_copy_index(word)? + 1,
+                            first: start + 1,
                         },
                         arity,
                     )
@@ -376,22 +376,7 @@ impl YoungCursor<'_> {
                     let count = length
                         .checked_add(1)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let mut root = ExecutionWord::nil();
-                    let mut first = 0;
-                    let mut previous = None;
-                    for index in 0..length {
-                        let word = self.alloc_cons(ExecutionWord::nil(), ExecutionWord::nil())?;
-                        let start = self.fresh_copy_index(word)?;
-                        if index == 0 {
-                            root = word;
-                            first = start;
-                        }
-                        if let Some(previous) = previous {
-                            self.core_mut().young.words[previous + 1] =
-                                ObjectStorageWord::execution(word);
-                        }
-                        previous = Some(start);
-                    }
+                    let (root, first) = self.reserve_list_spine(length)?;
                     (
                         CopyDestination::List {
                             word: root,

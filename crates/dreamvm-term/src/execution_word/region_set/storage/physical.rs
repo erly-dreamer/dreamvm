@@ -317,6 +317,7 @@ impl DirectBuffer {
         Ok(Self { words, starts })
     }
 
+    #[inline]
     pub(super) fn word(&self, index: usize) -> Result<ObjectStorageWord, B5ProjectionRejection> {
         self.words
             .get(index)
@@ -334,6 +335,7 @@ impl DirectBuffer {
             .ok_or(B5ProjectionRejection::IndexOutOfBounds)
     }
 
+    #[inline]
     pub(super) fn start(&self, index: usize) -> Result<DirectStartMetadata, B5ProjectionRejection> {
         if index >= self.words.len() {
             return Err(B5ProjectionRejection::IndexOutOfBounds);
@@ -358,6 +360,22 @@ impl DirectBuffer {
                 B5ProjectionRejection::IndexOutOfBounds,
             ));
         }
+        if end - start == 1 {
+            let packed = self.starts[start / STARTS_PER_BYTE];
+            let shift = (start % STARTS_PER_BYTE) * START_BITS;
+            if (packed >> shift) & 0b1111 == 0x01 {
+                return Ok(());
+            }
+            let observed = self.start(start)?.shape;
+            if observed != DirectStartShape::Interior {
+                return Err(B5RelocationRejection::InvalidDirectStart {
+                    space,
+                    index: start,
+                    observed,
+                });
+            }
+            return Ok(());
+        }
         let mut cursor = start;
         if cursor % STARTS_PER_BYTE == 1 {
             if (self.starts[cursor / STARTS_PER_BYTE] >> START_BITS) & 0b1111 != 0x01 {
@@ -369,6 +387,18 @@ impl DirectBuffer {
                 });
             }
             cursor += 1;
+        }
+        while cursor + 16 <= end {
+            let byte_idx = cursor / STARTS_PER_BYTE;
+            let chunk = u64::from_ne_bytes(
+                self.starts[byte_idx..byte_idx + 8]
+                    .try_into()
+                    .expect("eight packed start bytes cover sixteen words"),
+            );
+            if chunk != 0x1111_1111_1111_1111 {
+                break;
+            }
+            cursor += 16;
         }
         while cursor + 1 < end {
             if self.starts[cursor / STARTS_PER_BYTE] != 0x11 {
@@ -455,6 +485,40 @@ impl DirectBuffer {
         }
         if !end.is_multiple_of(STARTS_PER_BYTE) {
             self.set_start(end - 1, metadata)?;
+        }
+        Ok(())
+    }
+
+    /// Fill `length` contiguous two-word cons cells (`[Cons, Interior, ...]`).
+    #[inline]
+    pub(super) fn fill_cons_pairs(
+        &mut self,
+        start: usize,
+        length: usize,
+        placement: HeapObjectPlacement,
+    ) -> Result<(), B5ProjectionRejection> {
+        if length == 0 {
+            return Ok(());
+        }
+        let total_words = length
+            .checked_mul(2)
+            .ok_or(B5ProjectionRejection::IndexOutOfBounds)?;
+        let end = start
+            .checked_add(total_words)
+            .ok_or(B5ProjectionRejection::IndexOutOfBounds)?;
+        if end > self.words.len() {
+            return Err(B5ProjectionRejection::IndexOutOfBounds);
+        }
+        let cons_meta = DirectStartMetadata::allocated(DirectStartShape::Cons, placement);
+        let interior_meta = DirectStartMetadata::heap(DirectStartShape::Interior);
+        if start.is_multiple_of(STARTS_PER_BYTE) {
+            let packed = cons_meta.bits() | (interior_meta.bits() << START_BITS);
+            self.starts[start / STARTS_PER_BYTE..end / STARTS_PER_BYTE].fill(packed);
+        } else {
+            self.set_start(start, cons_meta)?;
+            let packed = interior_meta.bits() | (cons_meta.bits() << START_BITS);
+            self.starts[(start + 1) / STARTS_PER_BYTE..(end - 1) / STARTS_PER_BYTE].fill(packed);
+            self.set_start(end - 1, interior_meta)?;
         }
         Ok(())
     }
