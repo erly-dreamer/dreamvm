@@ -522,9 +522,7 @@ impl RegionSetTermReadLoan<'_> {
         &self,
         value: &RegionSetEtfEncodeValue,
     ) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
-        self.with_encode_read(value, |read| match read {
-            EncodeRead::Resident(term) => term.class(),
-        })
+        self.classify_word(value.word)
     }
 
     /// Read both cons children and optionally classify the head as a byte.

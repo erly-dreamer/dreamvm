@@ -97,6 +97,9 @@ fn literal_area_classification_uses_the_public_value_semantics() {
                 assert_eq!(term.class(), Ok(*expected), "{value:?}");
             })
             .unwrap();
+        owner.with_owner_term_read_loan(|reader| {
+            assert_eq!(reader.classify_word(*root), Ok(*expected), "{value:?}");
+        });
     }
     owner.close();
 }
@@ -657,6 +660,14 @@ fn live_semantic_source_rejects_malformed_map_and_descriptor_mismatch() {
         .unwrap();
     owner.core.as_mut().unwrap().direct_mut(space).words[start + 1] =
         ObjectStorageWord::from_raw(u64::MAX);
+    owner.with_owner_term_read_loan(|reader| {
+        assert_eq!(
+            reader.classify_word(map),
+            Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+        );
+        assert!(reader.classify_word(ExecutionWord::non_value()).is_err());
+        assert!(reader.classify_word(external_word(9999)).is_err());
+    });
     owner
         .with_owner_term_ref(map, |map| {
             assert_eq!(
@@ -1113,5 +1124,71 @@ fn etf_list_reader_projects_literal_area_cells_and_improper_tail() {
             .unwrap()
         })
         .unwrap();
+    owner.close();
+}
+
+#[test]
+fn read_loan_reuses_open_source_for_immediate_children() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let small = builder.small(42)?;
+        let tuple = builder.tuple(&[small])?;
+        builder.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let built = owner
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap();
+    owner.with_owner_term_read_loan(|reader| {
+        reader
+            .with_term_ref(ExecutionWord::nil(), |term| {
+                assert!(
+                    term.source.is_none(),
+                    "immediates alone keep source admission lazy"
+                );
+            })
+            .unwrap();
+        reader
+            .with_term_ref(built.exported_root, |term| {
+                assert!(
+                    term.source.is_some(),
+                    "a real compound opens the original source"
+                );
+            })
+            .unwrap();
+        let source = reader.source.get().unwrap();
+        for word in [
+            ExecutionWord::small(42).unwrap(),
+            ExecutionWord::nil(),
+            ExecutionWord::empty_tuple(),
+        ] {
+            reader
+                .with_term_ref(word, |term| {
+                    assert!(
+                        term.source
+                            .is_some_and(|joined| core::ptr::eq(joined, source)),
+                        "children reuse the already open immutable source"
+                    );
+                    assert!(term.class().is_ok());
+                })
+                .unwrap();
+        }
+        assert!(
+            reader
+                .with_term_ref(ExecutionWord::non_value(), |_| ())
+                .is_err()
+        );
+    });
     owner.close();
 }

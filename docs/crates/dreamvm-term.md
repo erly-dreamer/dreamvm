@@ -74,7 +74,11 @@ escaping. Purpose-specific list and tuple projections use that same current
 segment geometry, preserving source and selected-child checks before any
 output changes. Direct owner callers retain ordinary reader admission.
 The optimization does not create a cached root authority or weaken
-current-domain and wire-identity checks. Geometry is reusable only while the
+current-domain and wire-identity checks. An immutable loan reuses its opened
+source for immediate children even when it has no segment geometry. ETF
+classification joins that source and the original decoded word directly to
+the same coordinate and payload validator, without a duplicate root admission.
+Geometry is reusable only while the
 segment retains its actual term-domain pin; structural validity alone cannot
 stand in for domain liveness.
 

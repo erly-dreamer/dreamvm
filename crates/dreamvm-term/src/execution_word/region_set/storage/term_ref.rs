@@ -731,7 +731,9 @@ impl<'owner> RegionSetTermReadLoan<'owner> {
                 DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
             )
         {
-            return Ok(None);
+            // Keep admission lazy for an immediate-only loan, but never
+            // discard an original source already opened for its compound.
+            return Ok(self.source.get());
         }
         if self.source.get().is_none() {
             let source = LiveB5Source::open_detach_in(self.owner, self.geometry.as_ref())
@@ -740,6 +742,27 @@ impl<'owner> RegionSetTermReadLoan<'owner> {
             let _ = self.source.set(source);
         }
         Ok(self.source.get())
+    }
+
+    // Classification itself qualifies the exact coordinate and payload. It
+    // needs this loan's source, without a preceding duplicate root admission.
+    pub(super) fn classify_word(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
+        let decoded = word.decode().map_err(|_| {
+            map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentWord)
+        })?;
+        let source = self
+            .source_for(decoded)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        RegionSetTermRef {
+            owner: self.owner,
+            word,
+            source,
+            _thread_bound: PhantomData,
+        }
+        .class_from_decoded(decoded)
     }
 
     /// Lend one exact owner-joined word through this shared lexical source.
@@ -1790,8 +1813,19 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// Returns a projection rejection if the owner-joined source is malformed
     /// or semantic projection scratch cannot be allocated.
     pub fn class(&self) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
-        if let Some(class) = qualified_immediate_term_class(self.owner, self.word, self.source)
-            .map_err(map_live_semantic_rejection)?
+        let decoded = self.word.decode().map_err(|_| {
+            map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentWord)
+        })?;
+        self.class_from_decoded(decoded)
+    }
+
+    fn class_from_decoded(
+        &self,
+        decoded: DecodedExecutionWord,
+    ) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
+        if let Some(class) =
+            qualified_decoded_immediate_term_class(self.owner, decoded, self.source)
+                .map_err(map_live_semantic_rejection)?
         {
             return Ok(class);
         }
@@ -1800,7 +1834,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentProjection)
             })?;
             if let Some(class) = self
-                .class_in_open_source(source)
+                .class_in_open_source(source, decoded)
                 .map_err(map_live_semantic_rejection)?
             {
                 return Ok(class);
@@ -1818,13 +1852,10 @@ impl<'owner> RegionSetTermRef<'owner> {
     fn class_in_open_source(
         &self,
         source: &LiveB5Source<'_>,
+        decoded: DecodedExecutionWord,
     ) -> Result<Option<LexicalTermClass>, PersistentMapRejection> {
         let invalid = || PersistentMapRejection::InvalidFragmentProjection;
-        let class = match self
-            .word
-            .decode()
-            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
-        {
+        let class = match decoded {
             DecodedExecutionWord::Direct(reference) => {
                 let (space, start, kind) = source
                     .direct_coordinate(reference, RelocationWordLocation::Root(0))
