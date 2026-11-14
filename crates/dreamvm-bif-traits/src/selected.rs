@@ -2111,6 +2111,11 @@ pub trait NativeSocketRegistrySender {
 /// caller can install the mapped exception as the only terminal.
 #[doc(hidden)]
 pub trait NativeCallBackend {
+    /// Original invocation allowance before callback-owned work is charged.
+    fn reductions_remaining(&self) -> u32 {
+        0
+    }
+
     /// Stage aligned ETF bytes for the existing post-read cursor installer.
     /// A declined backend leaves the terminal available for the yielding route.
     fn install_return_etf_decode(
@@ -2393,6 +2398,14 @@ impl<'call> NativeCall<'call> {
         incident: Box<dyn core::any::Any + Send>,
     ) -> Result<(), NativeCallRetirementIncidentRejection> {
         self.backend.retain_retirement_incident(incident)
+    }
+
+    /// Remaining caller allowance available to a bounded synchronous producer.
+    #[doc(hidden)]
+    pub fn reductions_remaining(&self) -> u32 {
+        self.backend
+            .reductions_remaining()
+            .saturating_sub(self.extra_reductions)
     }
 
     /// Record work beyond the dispatch descriptor's reduction charge.

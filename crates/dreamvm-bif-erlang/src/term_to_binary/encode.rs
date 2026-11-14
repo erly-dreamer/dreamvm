@@ -139,6 +139,27 @@ fn pay_map_internal(internal: &mut usize, size_only: bool, units: &mut i64) -> b
     true
 }
 
+/// The common enc_term_int entry debit, including its prepaid output root.
+#[inline]
+pub(super) fn admit_entry(
+    frames: &[Frame],
+    sizing: bool,
+    entry_paid: &mut bool,
+    units: &mut i64,
+) -> bool {
+    if matches!(frames.last(), Some(Frame::Value(_))) {
+        if sizing || !*entry_paid {
+            *units -= 1;
+            if *units <= 0 {
+                *entry_paid = !sizing;
+                return false;
+            }
+        }
+        *entry_paid = false;
+    }
+    true
+}
+
 /// Advance one existing frame without installing anything in the process heap.
 /// Frame-stack reservation precedes withdrawal. A refused map cursor
 /// admission restores the source before the stream receives its header.
@@ -830,6 +851,163 @@ pub(super) fn advance(
             frames.push(Frame::Value(child));
             Ok(SelectedEtfEncodeAdvance::Advanced)
         }
+    }
+}
+
+/// Drain the existing semantic writer within one caller-derived allowance.
+/// No recovery association or heap mutation publishes on refusal.
+pub(super) fn synchronous(
+    reader: &Reader<'_>,
+    source: Value,
+    sizing_options: dreamvm_etf::SelectedEtfEncodeOptions,
+    options: dreamvm_etf::SelectedEtfEncodeOptions,
+    deterministic: bool,
+    remaining: u32,
+) -> Option<(Vec<u8>, u32)> {
+    use dreamvm_etf::{SelectedEtfEncodeFinishWork as Work, SelectedEtfEncodedBytes};
+    let after_base = remaining.saturating_sub(1);
+    let initial = (i64::from(after_base) * 32).min(65_536);
+    if initial <= 0 {
+        return None;
+    }
+    // A physical byte envelope adds no fee and admits the canonical corpus.
+    let byte_envelope = usize::try_from(initial).ok()?.checked_mul(16)?;
+    let mut units = initial;
+    let mut frames = Vec::new();
+    frames.try_reserve(1).ok()?;
+    frames.push(Frame::Value(source.try_clone().ok()?));
+    let mut scattered = Vec::new();
+    let mut entry_paid = false;
+    let mut sizing = SelectedEtfEncodeStream::new_external_size(sizing_options);
+    loop {
+        if !admit_entry(&frames, true, &mut entry_paid, &mut units) {
+            return None;
+        }
+        match advance(
+            reader,
+            &mut sizing,
+            &mut frames,
+            &mut scattered,
+            true,
+            deterministic,
+            &mut units,
+        )
+        .ok()?
+        {
+            SelectedEtfEncodeAdvance::Advanced if units >= 0 => {}
+            SelectedEtfEncodeAdvance::Complete => break,
+            _ => return None,
+        }
+    }
+    let size = sizing.finish_external_size().ok()?;
+    if size > byte_envelope {
+        return None;
+    }
+    let simple = size <= 64;
+    if !simple && units < initial - units {
+        return None;
+    }
+    let mut stream = SelectedEtfEncodeStream::new(options, size);
+    frames.push(Frame::Value(source));
+    entry_paid = true;
+    if simple {
+        units = i64::MAX;
+    }
+    loop {
+        if !admit_entry(&frames, false, &mut entry_paid, &mut units) {
+            return None;
+        }
+        match advance(
+            reader,
+            &mut stream,
+            &mut frames,
+            &mut scattered,
+            false,
+            deterministic,
+            &mut units,
+        )
+        .ok()?
+        {
+            SelectedEtfEncodeAdvance::Advanced if units >= 0 => {}
+            SelectedEtfEncodeAdvance::Complete => break,
+            _ => return None,
+        }
+    }
+    let mut finish = stream.finish().ok()?;
+    let mut receipt = SelectedEtfEncodeBudget::Active {
+        initial,
+        remaining: if simple { initial } else { units },
+        trap_reductions: after_base,
+    };
+    let mut before_compression = 0;
+    loop {
+        let kind = finish.work_kind();
+        if kind == Work::Compression && !simple && receipt.compression_allowance().is_none() {
+            let (worked, next) = receipt.begin_compression(after_base);
+            before_compression = worked;
+            receipt = next?;
+        }
+        let bytes = match kind {
+            Work::Copy => size,
+            Work::LocalHash if simple => usize::MAX,
+            Work::LocalHash => usize::try_from(receipt.parts().1.max(0))
+                .ok()?
+                .saturating_mul(128),
+            Work::Compression if simple => usize::MAX,
+            Work::Compression => {
+                receipt.compression_byte_budget(finish.compression_output_remaining())?
+            }
+        };
+        let (encoded, work) = finish.resume_in_place(bytes).ok()?;
+        if kind == Work::LocalHash && !simple {
+            let SelectedEtfEncodeBudget::Active { remaining, .. } = &mut receipt else {
+                return None;
+            };
+            *remaining -= i64::try_from(work / 128).ok()?;
+            if *remaining < 0 {
+                return None;
+            }
+        }
+        let Some(encoded) = encoded else {
+            // Flatten and framing both report Copy. The full measured body
+            // fits this byte allowance, so the following framing step is
+            // bounded even when the public work category stays unchanged.
+            if finish.work_kind() == kind && kind != Work::Copy {
+                return None;
+            }
+            continue;
+        };
+        let reductions = if simple {
+            2
+        } else {
+            1u32.saturating_add(if kind == Work::Compression {
+                before_compression.saturating_add(
+                    SelectedEtfEncodeBudget::compression_completed_reductions(work),
+                )
+            } else {
+                receipt.completed_reductions()
+            })
+        };
+        let (bytes, magic, segments) = encoded.into_buffered_iovec_parts();
+        if !segments.is_empty()
+            || !matches!(
+                magic.take_next(),
+                dreamvm_etf::SelectedEtfMagicSaveStep::Complete
+            )
+        {
+            return None;
+        }
+        return match bytes {
+            SelectedEtfEncodedBytes::Buffer(bytes) => Some((bytes, reductions)),
+            SelectedEtfEncodedBytes::Chunks(chunks) => {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(size).ok()?;
+                for chunk in chunks {
+                    bytes.extend_from_slice(chunk.as_ref());
+                }
+                Some((bytes, reductions))
+            }
+        };
     }
 }
 

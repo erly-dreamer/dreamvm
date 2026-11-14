@@ -365,3 +365,104 @@ fn list_scan_keeps_string_limit_and_prefix_debit() {
             .unwrap();
     }
 }
+
+#[test]
+fn synchronous_encoder_obeys_allowance_and_reuses_source_after_refusal() {
+    use dreamvm_etf::{MinorVersion, SelectedEtfCompression, SelectedEtfEncodeOptions};
+    use erly_etf::Term;
+
+    for value in [
+        Term::Tuple(vec![Term::SmallInteger(42), Term::SmallInteger(7)]),
+        Term::Tuple(vec![
+            Term::Binary(vec![17; 8192]),
+            Term::Tuple(vec![Term::Integer(1000); 40]),
+        ]),
+    ] {
+        let resident = resident::Resident::new(std::slice::from_ref(&value));
+        resident
+            .owner
+            .with_term_ref(&resident.lease, resident.words[0], |term| {
+                term.with_etf_encode_reader(|reader, source| {
+                    let options = || SelectedEtfEncodeOptions::otp_default();
+                    assert!(
+                        synchronous(
+                            reader,
+                            source.try_clone().unwrap(),
+                            options(),
+                            options(),
+                            false,
+                            1
+                        )
+                        .is_none()
+                    );
+                    let (bytes, reductions) = synchronous(
+                        reader,
+                        source.try_clone().unwrap(),
+                        options(),
+                        options(),
+                        false,
+                        4000,
+                    )
+                    .expect("the fitting producer completes without the continuation");
+                    // The independent format decoder verifies the complete tree.
+                    assert_eq!(erly_etf::decode_with_prefix(&bytes).unwrap(), value);
+                    assert!((2..=4000).contains(&reductions));
+                    if bytes.len() <= 64 {
+                        assert_eq!(
+                            reductions, 2,
+                            "OTP's small result has a fixed completion fee"
+                        );
+                    }
+                    for local in [false, true] {
+                        let options = || {
+                            SelectedEtfEncodeOptions::new(
+                                MinorVersion::V2,
+                                false,
+                                local.then(|| reader.etf_encode_identity_domain().unwrap()),
+                                SelectedEtfCompression::Level(6),
+                            )
+                            .unwrap()
+                        };
+                        let (bytes, reductions) = synchronous(
+                            reader,
+                            source.try_clone().unwrap(),
+                            options(),
+                            options(),
+                            false,
+                            4000,
+                        )
+                        .expect("fitting compressed and LOCAL producers use the same finalizer");
+                        assert!(!bytes.is_empty());
+                        assert!((2..=4000).contains(&reductions));
+                    }
+                })
+                .unwrap()
+            })
+            .unwrap();
+    }
+
+    let value = map(2);
+    let resident = resident::Resident::new(&[value]);
+    resident
+        .owner
+        .with_term_ref(&resident.lease, resident.words[0], |term| {
+            term.with_etf_encode_reader(|reader, source| {
+                let options = || SelectedEtfEncodeOptions::otp_default();
+                REFUSE_MAP_CURSOR.with(|refuse| refuse.set(true));
+                assert!(
+                    synchronous(
+                        reader,
+                        source.try_clone().unwrap(),
+                        options(),
+                        options(),
+                        false,
+                        4000
+                    )
+                    .is_none()
+                );
+                assert!(synchronous(reader, source, options(), options(), false, 4000).is_some());
+            })
+            .unwrap()
+        })
+        .unwrap();
+}

@@ -152,6 +152,10 @@ owner; `NativeOutcome` carries the selected installed terminal, trap future,
 yielding start, or mailbox-await start. This crate never schedules or publishes
 one of those effects itself.
 
+A hidden remaining-allowance query lends a scalar snapshot to bounded native
+producers. Backends without an active invocation return zero; already charged
+callback work reduces the snapshot. It grants no heap or scheduling authority.
+
 A selected decoder can stage retained aligned bytes and scalar options as a
 source-free result recipe. The original argument read ends before the runtime
 attempts the shared measured cursor writer. Successful construction publishes

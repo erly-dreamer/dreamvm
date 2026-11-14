@@ -670,6 +670,7 @@ pub(crate) struct ResidentStatelessBifCallBackend<'call, 'sender> {
     pub(crate) retained_pins: Vec<Option<RegionSetPinnedTerm>>,
     pub(crate) terminal: Option<ResidentStatelessBifStagedTerminal>,
     pub(crate) direct_fixed_atoms: bool,
+    reductions_remaining: u32,
     prepared_fixed_atom: Option<erly_symbols::Atom>,
     next_handle_slot: usize,
 }
@@ -685,6 +686,7 @@ impl<'call, 'sender> ResidentStatelessBifCallBackend<'call, 'sender> {
             retained_pins: Vec::new(),
             terminal: None,
             direct_fixed_atoms,
+            reductions_remaining: 0,
             prepared_fixed_atom: None,
             next_handle_slot: 0,
         }
@@ -706,6 +708,7 @@ impl<'call, 'sender> ResidentStatelessBifCallBackend<'call, 'sender> {
             retained_pins: Vec::new(),
             terminal: None,
             direct_fixed_atoms: false,
+            reductions_remaining: 0,
             prepared_fixed_atom,
             next_handle_slot: 0,
         }
@@ -725,6 +728,10 @@ impl ResidentStatelessBifCallBackend<'_, '_> {
 }
 
 impl NativeCallBackend for ResidentStatelessBifCallBackend<'_, '_> {
+    fn reductions_remaining(&self) -> u32 {
+        self.reductions_remaining
+    }
+
     fn install_return_etf_decode(
         &mut self,
         input: dreamvm_term::RegionSetBinaryInput,
@@ -1984,6 +1991,7 @@ impl ProcessImpl {
             trace_session_retirement,
         );
         call_backend.socket_registry_sender = socket_registry_sender;
+        call_backend.reductions_remaining = (*fcalls).max(0) as u32;
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
         let prepared_dispatch = if site == ResidentStatelessBifSite::CallExt
             && let Some(scope) = prepared_scope.as_deref_mut()

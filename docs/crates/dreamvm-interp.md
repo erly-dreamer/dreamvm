@@ -32,6 +32,11 @@ building a semantic plan. The call keeps its ordinary entry accounting,
 destination validation and tail continuation. ETS system-info setup captures
 only its original registry/VM membership decision before the process borrow.
 
+The stateless native backend captures the current invocation allowance after
+descriptor accounting. A bounded encoder uses that scalar for its original
+walker and prepares an ordinary result plan after the argument read closes.
+Its completed receipt is charged once by the existing callback settlement.
+
 A fitting selected ETF decode stages only retained bytes and scalar options
 while its argument cohort is read. After that loan closes, settlement invokes
 the same measured cursor builder as the yielding destination and publishes

@@ -936,18 +936,14 @@ impl SelectedEtfContinuation {
                                 }
                                 host_steps += 1;
                                 let sizing = output.is_some();
-                                if matches!(frames.last(), Some(SelectedEtfEncodeFrame::Value(_))) {
-                                    if sizing || !entry_paid {
-                                        units -= 1;
-                                        if units <= 0 {
-                                            // Size resumes retry its entry check. Encoding resumes
-                                            // after the entry debit saved by enc_term_int.
-                                            entry_paid = !sizing;
-                                            reductions = trap_reductions;
-                                            return Ok(true);
-                                        }
-                                    }
-                                    entry_paid = false;
+                                if !encode::admit_entry(
+                                    &frames,
+                                    sizing,
+                                    &mut entry_paid,
+                                    &mut units,
+                                ) {
+                                    reductions = trap_reductions;
+                                    return Ok(true);
                                 }
                                 match encode::advance(
                                     reader,
@@ -2335,9 +2331,10 @@ fn start_selected_iovec(has_options: bool) -> YieldingBifStart {
     })
 }
 
-fn synchronous_size_options(
+fn synchronous_encode_options(
     args: BifArgs<'_>,
     has_options: bool,
+    maximum_options: usize,
 ) -> Result<YieldingEtfEncodeOptions, ()> {
     let mut options = YieldingEtfEncodeOptions::default();
     if !has_options {
@@ -2345,7 +2342,7 @@ fn synchronous_size_options(
     }
     let mut valid = true;
     let visited = args.with_term_ref(1, |list| {
-        list.visit_list(usize::MAX, |item| {
+        list.visit_list(maximum_options, |item| {
             let dreamvm_bif_traits::TermRefListItem::Element(option) = item else {
                 valid = false;
                 return false;
@@ -2402,13 +2399,66 @@ fn synchronous_size_options(
     }
 }
 
+fn synchronous_term_to_binary<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    has_options: bool,
+) -> Option<dreamvm_bif_traits::NativeOutcome<'call>> {
+    let remaining = call.reductions_remaining();
+    if remaining <= 1 {
+        return None;
+    }
+    let options = synchronous_encode_options(args, has_options, 32).ok()?;
+    let encoded = args.with_term_ref(0, |term| {
+        term.with_etf_encode_reader(|reader, source| {
+            let minor = match options.minor_version {
+                YieldingEtfMinorVersion::V0 => dreamvm_etf::MinorVersion::V0,
+                YieldingEtfMinorVersion::V1 => dreamvm_etf::MinorVersion::V1,
+                YieldingEtfMinorVersion::V2 => dreamvm_etf::MinorVersion::V2,
+            };
+            let local = if options.local {
+                Some(reader.etf_encode_identity_domain().ok()?)
+            } else {
+                None
+            };
+            let normalized = || {
+                dreamvm_etf::SelectedEtfEncodeOptions::new(
+                    minor,
+                    options.deterministic,
+                    local.clone(),
+                    options.compression.map_or(
+                        dreamvm_etf::SelectedEtfCompression::Disabled,
+                        dreamvm_etf::SelectedEtfCompression::Level,
+                    ),
+                )
+                .ok()
+            };
+            encode::synchronous(
+                reader,
+                source,
+                normalized()?,
+                normalized()?,
+                options.deterministic,
+                remaining,
+            )
+        })
+    });
+    let (bytes, reductions) = match encoded {
+        Ok(Ok(Some(encoded))) => encoded,
+        _ => return None,
+    };
+    let returned = call.return_binary(args, bytes).ok()?;
+    call.charge_extra_reductions(reductions);
+    Some(returned)
+}
+
 fn synchronous_external_size<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
     has_options: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     use dreamvm_bif_traits::ExceptionSpec;
-    let options = match synchronous_size_options(args, has_options) {
+    let options = match synchronous_encode_options(args, has_options, usize::MAX) {
         Ok(options) => options,
         Err(()) => {
             return call
@@ -2505,7 +2555,7 @@ pub fn bif_external_size_2_selected<'call>(
     synchronous_external_size(call, args, true)
 }
 
-/// Selected `erlang:term_to_binary/1` through the resident yielding owner.
+/// Selected `erlang:term_to_binary/1` through the resident encoder.
 
 #[dreamvm_bif_macro::bif(
     module = "erlang",
@@ -2515,16 +2565,18 @@ pub fn bif_external_size_2_selected<'call>(
     charge_owner = "continuation"
 )]
 pub fn bif_term_to_binary_1_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_etf(
-        SelectedEtfPurpose::Encode,
-        false,
-    ))
+    synchronous_term_to_binary(call, args, false).unwrap_or_else(|| {
+        dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_etf(
+            SelectedEtfPurpose::Encode,
+            false,
+        ))
+    })
 }
 
-/// Selected `erlang:term_to_binary/2` through the resident yielding owner.
+/// Selected `erlang:term_to_binary/2` through the resident encoder.
 
 #[dreamvm_bif_macro::bif(
     module = "erlang",
@@ -2534,13 +2586,15 @@ pub fn bif_term_to_binary_1_selected<'call>(
     charge_owner = "continuation"
 )]
 pub fn bif_term_to_binary_2_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_etf(
-        SelectedEtfPurpose::Encode,
-        true,
-    ))
+    synchronous_term_to_binary(call, args, true).unwrap_or_else(|| {
+        dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_etf(
+            SelectedEtfPurpose::Encode,
+            true,
+        ))
+    })
 }
 
 /// Decode one ETF term without a default size or nesting-depth policy limit.

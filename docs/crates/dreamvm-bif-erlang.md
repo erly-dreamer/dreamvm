@@ -67,7 +67,7 @@ for values. `min` and `max` return the first argument on arithmetic ties,
 including ties inside compound values. Local ordering scratch refusal raises
 `system_limit` before a result is published.
 
-`term_to_binary/1` enters the same resident encoding continuation as its
+`term_to_binary/1` shares its resident encoding authority with its
 option-taking form. Bounded semantic slices preserve reduction charging,
 same-home progress, and collection while the original source remains rooted.
 An immutable whole-graph loan does not provide those scheduling contracts.
@@ -1095,6 +1095,14 @@ that admission uses the same capability-filtered BIF inventory as ordinary
 function introspection and native fun validation.
 The selected `erlang:term_to_binary/{1,2}` callbacks are the sole BEAM
 encoder route; the old owning-term callbacks are retired.
+Fitting binary results drain the same semantic walker, sizing pass and
+finalizer under one lexical read, using the actual caller allowance capped at
+65,536 raw units. Small output retains OTP's fixed completion debit; larger
+output retains its traversal floor and separate local-hash/compression receipt.
+A refused allowance, source admission or recovery association leaves the
+original yielding encoder responsible for the result. Byte custody moves into
+the ordinary native result plan after the read closes. Iovec output retains
+its existing continuation and segmented ownership.
 List traversal rejoins the original fenced source once per cons to capture both
 children and, when needed, byte eligibility. The original string-prefix debit
 and trap boundaries remain with the encoder continuation.
