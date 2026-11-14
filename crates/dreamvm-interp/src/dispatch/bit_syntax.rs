@@ -192,10 +192,22 @@ pub(crate) fn evaluate_scalar_match_slice(
             _ => {}
         }
     }
+    evaluate_scalar_match_slice_general(commands, expected_values, &proof, source, scratch)
+}
+
+#[cold]
+#[inline(never)]
+fn evaluate_scalar_match_slice_general(
+    commands: &[ScalarBinaryMatchCommand],
+    expected_values: usize,
+    proof: &dreamvm_term::ExecutionWordProof,
+    source: &mut dreamvm_term::ResidentBinaryMatchSource<'_>,
+    scratch: &mut [ProcessWord],
+) -> Result<ScalarMatchEvaluation, ResidentStatelessBifFailure> {
     let mut count = 0;
     for &command in commands {
         if let Some(early) =
-            evaluate_scalar_match_command(command, &proof, source, scratch, &mut count)?
+            evaluate_scalar_match_command(command, proof, source, scratch, &mut count)?
         {
             return Ok(early);
         }

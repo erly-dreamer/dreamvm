@@ -1517,6 +1517,7 @@ impl VmRegistries {
 
     /// Report whether a debugger is attached to this VM.
     #[doc(hidden)]
+    #[inline]
     pub fn debugger_attachment_active(&self) -> bool {
         self.debugger_attached.load(Ordering::Acquire)
     }

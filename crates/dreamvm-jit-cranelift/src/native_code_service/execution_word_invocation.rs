@@ -1114,6 +1114,136 @@ impl PreparedMachineChild {
         )
         .map_err(|_| ())
     }
+
+    fn try_finish_quiet_return<'loan, 'ctx>(
+        &mut self,
+        caller_binding: &CodeBindingLease,
+        caller_scratch: &mut Scratch,
+        loan: &mut NativeLocalCallLoan<'loan, 'ctx>,
+        quiet_poll: impl FnOnce(&mut NativeLocalCallLoan<'loan, 'ctx>, u64, usize, i32) -> Option<i32>,
+    ) -> Option<Result<usize, ()>> {
+        if self.receipt.entered != 1 || self.receipt.status != 1 {
+            return None;
+        }
+        let stopped = self.stopped().ok()?;
+        if stopped.parent_count != 0 || stopped.reductions > 0 {
+            return None;
+        }
+        if !matches!(
+            self.continuation
+                .request
+                .callable()
+                .module()
+                .module()
+                .instructions
+                .get(stopped.source.offset.index()),
+            Some(Instruction::Return)
+        ) {
+            return None;
+        }
+        let caller_packet = caller_binding
+            .binding
+            .artifact
+            .as_ref()
+            .and_then(|artifact| artifact.integer_packet())?;
+        let child_packet = self
+            .continuation
+            .binding
+            .binding
+            .artifact
+            .as_ref()
+            .and_then(|artifact| artifact.integer_packet())?;
+        if caller_scratch.metadata[2] != self.site.source().offset.index() as u64 + 1
+            || caller_scratch.metadata[0] != i64::from(stopped.reductions) as u64
+            || caller_scratch.metadata[1] != stopped.observed_epoch
+        {
+            return None;
+        }
+        let caller_parent_count = usize::try_from(caller_scratch.metadata[3]).ok()?;
+        if caller_parent_count > caller_scratch.capacity {
+            return None;
+        }
+        let caller_site = caller_packet
+            .verify_current_frame(
+                self.site.source(),
+                INTEGER_RUNNING_X_WORDS,
+                INTEGER_CURRENT_Y_WORDS,
+            )
+            .ok()?;
+        let child_site = child_packet
+            .verify_current_frame(
+                stopped.source,
+                INTEGER_RUNNING_X_WORDS,
+                INTEGER_CURRENT_Y_WORDS,
+            )
+            .ok()?;
+        let caller_frame = NativeIntegerFrame {
+            x: [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS],
+            y: [NativeIntegerSlot::NonValue; INTEGER_CURRENT_Y_WORDS],
+            source: self.site.source(),
+            frame_words: caller_site.frame_words(),
+            parent_count: caller_parent_count,
+            resume: caller_scratch.metadata[2],
+            reductions: stopped.reductions,
+            observed_epoch: caller_scratch.metadata[1],
+        };
+        let caller_stack_words = loan
+            .private_stack_words_before_instruction(&caller_frame, caller_site)
+            .ok()?;
+        let child_stack_words = caller_stack_words
+            .checked_add(usize::from(stopped.frame_words))?
+            .checked_add(usize::from(child_site.frame_open()))?;
+        let quiet_allowed = loan
+            .with_integer_machine_child_read_scope(&self.site, |_, _, reader| {
+                reader.quiet_projected_call_allowed()
+            })
+            .ok()?;
+        if !quiet_allowed {
+            return None;
+        }
+        let budget = quiet_poll(
+            loan,
+            stopped.observed_epoch,
+            child_stack_words,
+            stopped.reductions,
+        )?;
+        if budget <= 0 {
+            return Some(Err(()));
+        }
+        let settled = loan
+            .with_integer_machine_child_read_scope(&self.site, |parent_bank, child_bank, _| {
+                let result_word = child_bank.x[0];
+                decode(result_word)?;
+                let nil = execution_word_proof().nil();
+                let non_value = execution_word_proof().non_value();
+                parent_bank.x[0] = result_word;
+                parent_bank.x[1..].fill(nil);
+                child_bank.x.fill(nil);
+                child_bank.y.fill(non_value);
+                for parent in &mut child_bank.parents {
+                    parent.y0 = nil;
+                    parent.return_coordinate = 0;
+                }
+                Ok::<_, ()>(())
+            })
+            .map_err(|_| ())
+            .and_then(|inner| inner);
+        if settled.is_err() {
+            return Some(Err(()));
+        }
+        let Some(child_scratch) = self.continuation.scratch.as_mut() else {
+            return Some(Err(()));
+        };
+        child_scratch.metadata = [0; 4];
+        self.receipt = Default::default();
+        caller_scratch.metadata = [
+            i64::from(budget) as u64,
+            stopped.observed_epoch,
+            self.site.successor().offset.index() as u64 + 1,
+            caller_parent_count as u64,
+        ];
+        Some(Ok(caller_parent_count))
+    }
 }
 
 // Data projections of current exported arithmetic leaves, never callable owners.
@@ -1508,6 +1638,9 @@ impl SelectedNativeContinuation for Continuation {
                     retirement_pending = pending;
                     let mut private_resume = false;
                     loop {
+                        #[cfg(test)]
+                        let was_resumed =
+                            private_resume || loan.frozen_integer_bank_resume().is_some();
                         let result = execute(
                             binding,
                             request,
@@ -1518,9 +1651,36 @@ impl SelectedNativeContinuation for Continuation {
                             true,
                             machine_child.as_mut(),
                         );
-                        if let Some(child) = machine_child.as_ref()
+                        if let Some(child) = machine_child.as_mut()
                             && child.receipt.entered != 0
                         {
+                            match child.try_finish_quiet_return(
+                                binding,
+                                scratch,
+                                &mut loan,
+                                |loan, epoch, words, rem| quiet_poll(loan, epoch, words, rem),
+                            ) {
+                                Some(Ok(_parent_count)) => {
+                                    #[cfg(test)]
+                                    {
+                                        let source_identity = request
+                                            .callable()
+                                            .module()
+                                            .module()
+                                            .metadata
+                                            .source_identity;
+                                        observation::record(source_identity, was_resumed, 1);
+                                        observation::record_quiet_refill(
+                                            source_identity,
+                                            _parent_count,
+                                        );
+                                    }
+                                    private_resume = true;
+                                    continue;
+                                }
+                                Some(Err(())) => break Ok(NativeExit::PrivateInvariant),
+                                None => {}
+                            }
                             if child.freeze_entered(binding, scratch, &mut loan).is_err() {
                                 break Ok(NativeExit::PrivateInvariant);
                             }
@@ -1603,6 +1763,54 @@ impl SelectedNativeContinuation for Continuation {
                                 }
                                 break freeze_quiet_frame(binding, &mut loan, quiet)
                                     .or(Ok(NativeExit::PrivateInvariant));
+                            }
+                            Ok(NativeExit::QuietProjectedArithmetic(projected)) => {
+                                if let Some(budget) = quiet_poll(
+                                    &mut loan,
+                                    projected.quiet.frame.observed_epoch,
+                                    projected.quiet.stack_words,
+                                    projected.poll_remaining,
+                                ) {
+                                    if budget <= 0 || budget <= projected.post_refill_debit {
+                                        break Ok(NativeExit::PrivateInvariant);
+                                    }
+                                    if loan
+                                        .with_integer_bank_read_scope(|bank, _| {
+                                            bank.x[0] = projected.result_word;
+                                            bank.x[1..].fill(execution_word_proof().nil());
+                                        })
+                                        .is_err()
+                                    {
+                                        break Ok(NativeExit::PrivateInvariant);
+                                    }
+                                    #[cfg(test)]
+                                    observation::record_quiet_refill(
+                                        request
+                                            .callable()
+                                            .module()
+                                            .module()
+                                            .metadata
+                                            .source_identity,
+                                        projected.quiet.frame.parent_count,
+                                    );
+                                    scratch.metadata = [
+                                        i64::from(budget - projected.post_refill_debit) as u64,
+                                        projected.quiet.frame.observed_epoch,
+                                        projected.successor_selector,
+                                        projected.quiet.frame.parent_count as u64,
+                                    ];
+                                    private_resume = true;
+                                    continue;
+                                }
+                                break finish_external_before_instruction_in_binding(
+                                    binding,
+                                    request,
+                                    &mut loan,
+                                    projected.quiet.frame,
+                                    projected.quiet.site_index,
+                                    scratch.capacity,
+                                )
+                                .or(Ok(NativeExit::PrivateInvariant));
                             }
                             Ok(NativeExit::PrivateDeopt(quiet)) => {
                                 break publish_quiet_frame(binding, &mut loan, quiet)
@@ -1858,7 +2066,10 @@ fn finish_invocation(
             SelectedNativeOutcome::ContinueBytecode
         }
         Ok(Ok(
-            NativeExit::Quiet(_) | NativeExit::PrivateDeopt(_) | NativeExit::PrivateInvariant,
+            NativeExit::Quiet(_)
+            | NativeExit::QuietProjectedArithmetic(_)
+            | NativeExit::PrivateDeopt(_)
+            | NativeExit::PrivateInvariant,
         )) => {
             unreachable!("private quiet frames never leave the scoped dispatcher")
         }
@@ -1938,10 +2149,20 @@ enum NativeExit {
     Yield,
     External,
     Quiet(QuietIntegerFrame),
+    QuietProjectedArithmetic(QuietProjectedArithmetic),
     PrivateDeopt(QuietIntegerFrame),
     PrivateInvariant,
     CallbackProtocol,
     CallbackPanic(Box<dyn std::any::Any + Send>),
+}
+
+#[derive(Clone, Copy)]
+struct QuietProjectedArithmetic {
+    quiet: QuietIntegerFrame,
+    poll_remaining: i32,
+    post_refill_debit: i32,
+    result_word: ExecutionWord,
+    successor_selector: u64,
 }
 
 fn settle_scalar_binary_incident(
@@ -2018,6 +2239,65 @@ fn freeze_quiet_frame(
     loan.freeze_integer_bank_before_instruction(packet, quiet.frame, site)
         .map_err(|_| ())?;
     Ok(NativeExit::Yield)
+}
+
+#[cfg_attr(not(test), allow(unused_variables))]
+fn finish_external_before_instruction_in_binding(
+    binding: &CodeBindingLease,
+    request: &NativeLocalCallEntryRequest,
+    loan: &mut NativeLocalCallLoan<'_, '_>,
+    frame: NativeIntegerFrame,
+    site_index: usize,
+    capacity: usize,
+) -> Result<NativeExit, ()> {
+    let packet = binding
+        .binding
+        .artifact
+        .as_ref()
+        .and_then(|artifact| artifact.integer_packet())
+        .ok_or(())?;
+    #[cfg(test)]
+    let module = request.callable().module().module();
+    let site = packet.sites().get(site_index).ok_or(())?;
+    if let Some(action) = packet.external_call(site.source())
+        && loan
+            .retain_integer_external_caller(packet, frame, site, action)
+            .map_err(|_| ())?
+    {
+        #[cfg(test)]
+        if deep_external_observation::record_retention(request, frame.parent_count) {
+            let (banks, parents, _, _) = loan.test_retained_native_integer_banks();
+            deep_external_observation::record_epoch_census(banks, parents);
+            loan.code_epoch()
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        return Ok(NativeExit::External);
+    }
+    #[cfg(test)]
+    if frame.parent_count == capacity
+        && matches!(
+            module.instructions.get(site.source().offset.index()),
+            Some(Instruction::Call { .. })
+        )
+    {
+        deep_external_observation::record_parent_capacity_refusal(request);
+    }
+    #[cfg(test)]
+    if packet.external_call(site.source()).is_some() {
+        deep_external_observation::record_external_publication(request, frame.parent_count);
+    }
+    loan.publish_integer_bank_before_instruction(packet, frame, site)
+        .map_err(|_| ())?;
+    if let Some(action) = packet.external_call(site.source()) {
+        #[cfg(test)]
+        observation::record_forward_fallback(
+            module.metadata.source_identity,
+            site.source().offset.index(),
+        );
+        loan.park_external_caller(action).map_err(|_| ())?;
+        return Ok(NativeExit::External);
+    }
+    Ok(NativeExit::Bytecode)
 }
 
 #[allow(
@@ -2286,7 +2566,9 @@ fn execute(
             {
                 inputs = inputs.with_machine_child(target, frame, receipt);
             }
+            let mut quiet_projected: Option<(i32, i32, ExecutionWord, u64)>;
             let result = loop {
+                quiet_projected = None;
                 let (original_x, original_y, original_metadata) = {
                     let (x, y, _, metadata) = inputs.banks_mut();
                     (*x, *y, *metadata)
@@ -2386,17 +2668,17 @@ fn execute(
                     let body_budget = reductions.checked_sub(entry_cost).unwrap_or(i32::MIN);
                     let mut forwarding_binding = None;
                     let result = match &call.operation {
-                        ProjectedCallOperation::Arithmetic { op, a, b }
-                            if body_budget > call.cost =>
-                        {
-                            if let (NativeIntegerSlot::Small(a), NativeIntegerSlot::Small(b)) =
-                                (decode(x[*a])?, decode(x[*b])?)
+                        ProjectedCallOperation::Arithmetic { op, a, b } => {
+                            let projected_word = if let (
+                                NativeIntegerSlot::Small(lhs),
+                                NativeIntegerSlot::Small(rhs),
+                            ) = (decode(x[*a])?, decode(x[*b])?)
                             {
                                 use crate::compiler::InspectionIntegerOpcode as Op;
                                 let value = match op {
-                                    Op::Add => a.checked_add(b),
-                                    Op::Sub => a.checked_sub(b),
-                                    Op::Mul => a.checked_mul(b),
+                                    Op::Add => lhs.checked_add(rhs),
+                                    Op::Sub => lhs.checked_sub(rhs),
+                                    Op::Mul => lhs.checked_mul(rhs),
                                     _ => None,
                                 };
                                 value
@@ -2405,12 +2687,33 @@ fn execute(
                                             ..=dreamvm_term::fixnum::FIXNUM_MAX)
                                             .contains(value)
                                     })
-                                    .map(|value| {
-                                        (
-                                            encode(NativeIntegerSlot::Small(value)),
-                                            call.cost.saturating_add(entry_cost),
-                                        )
-                                    })
+                                    .and_then(|value| encode(NativeIntegerSlot::Small(value)).ok())
+                            } else {
+                                None
+                            };
+                            if let Some(word) = projected_word {
+                                if body_budget > call.cost {
+                                    Some((Ok(word), call.cost.saturating_add(entry_cost)))
+                                } else if quiet_enabled
+                                    && reductions > 0
+                                    && (0..=16).contains(&call.cost)
+                                    && reader.quiet_projected_call_allowed()
+                                {
+                                    let (poll_remaining, post_refill_debit) = if body_budget <= 0 {
+                                        (body_budget, call.cost)
+                                    } else {
+                                        (body_budget - call.cost, 0)
+                                    };
+                                    quiet_projected = Some((
+                                        poll_remaining,
+                                        post_refill_debit,
+                                        word,
+                                        call.successor as u64 + 1,
+                                    ));
+                                    None
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -2561,7 +2864,9 @@ fn execute(
                 let incident = helper_invocation
                     .as_mut()
                     .and_then(|helper| helper.take_incident());
-                result.map(|(status, x, y, metadata)| (status, x, y, metadata, incident))
+                result.map(|(status, x, y, metadata)| {
+                    (status, x, y, metadata, incident, quiet_projected)
+                })
             }
         };
     let result = if let Some(site) = machine_site {
@@ -2571,7 +2876,7 @@ fn execute(
     } else {
         loan.with_integer_bank_read_scope(|bank, reader| run_bank(bank, reader, None))
     };
-    let (status, original_x, original_y, original_metadata, helper_incident) =
+    let (status, original_x, original_y, original_metadata, helper_incident, quiet_projected) =
         result.map_err(|_| ())??;
     if status != 5 && helper_incident.is_some() {
         return Ok(NativeExit::PrivateInvariant);
@@ -2667,6 +2972,28 @@ fn execute(
         reductions,
         observed_epoch: scratch.metadata[1],
     };
+    if status == 3
+        && quiet_enabled
+        && let Some((poll_remaining, post_refill_debit, result_word, successor_selector)) =
+            quiet_projected
+    {
+        let stack_words = loan
+            .private_stack_words_before_instruction(&frame, site)
+            .map_err(|_| ())?;
+        return Ok(NativeExit::QuietProjectedArithmetic(
+            QuietProjectedArithmetic {
+                quiet: QuietIntegerFrame {
+                    frame,
+                    site_index,
+                    stack_words,
+                },
+                poll_remaining,
+                post_refill_debit,
+                result_word,
+                successor_selector,
+            },
+        ));
+    }
     if (status == 1 && quiet_enabled) || private_deopt {
         let stack_words = loan
             .private_stack_words_before_instruction(&frame, site)

@@ -4950,6 +4950,14 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
             .is_some_and(NativeArgumentForwardingObserver::is_current)
     }
 
+    /// Whether a pure projected external call at a quantum boundary may poll
+    /// and refill in-loan without an active call-trace, saved-call, or debugger gate.
+    #[doc(hidden)]
+    #[inline]
+    pub fn quiet_projected_call_allowed(&self) -> bool {
+        self.argument_forwarding_allowed() && self.argument_forwarding_observers_current()
+    }
+
     fn argument_forwarding_allowed(&self) -> bool {
         self.request.entry_mode == NativeLocalCallEntryMode::Direct
             && self.forwarding_observer.is_some()
@@ -5090,6 +5098,18 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
                 }
             }
         }
+        self.try_fixed_counter_add_words_slow(bif, words, result, reductions)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_fixed_counter_add_words_slow(
+        &self,
+        bif: BifRef,
+        words: [ProcessWord; 3],
+        result: ProcessWord,
+        reductions: i32,
+    ) -> Result<Option<i32>, NativeLocalCallEntryRefusal> {
         let slots = [
             native_integer_slot(words[0])?,
             native_integer_slot(words[1])?,

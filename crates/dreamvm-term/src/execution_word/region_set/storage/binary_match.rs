@@ -537,7 +537,7 @@ impl ResidentBinaryMatchSource<'_> {
     /// Extract one unsigned big-endian integer within the canonical small range
     /// and advance only on success. A field up to 64 bits can fit when its
     /// leading bits are zero; a larger magnitude leaves the cursor unchanged.
-    #[inline]
+    #[inline(always)]
     pub fn get_unsigned_small_be(&mut self, bit_len: u64) -> Option<i64> {
         if bit_len > self.bits_remaining() || bit_len > u64::from(u64::BITS) {
             return None;

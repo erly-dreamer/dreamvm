@@ -219,6 +219,7 @@ pub struct PreparedCountersAddEffect<'scope> {
 }
 
 impl PreparedCountersAddEffect<'_> {
+    #[inline]
     fn apply_one(&self) {
         self.allocation
             .add_at(self.index, self.delta, self.backend, self.stripe);
@@ -817,6 +818,7 @@ impl CountersAllocation {
             .then_some(index * self.homes + home - 1)
     }
 
+    #[inline]
     fn add_at(&self, index: usize, delta: i64, backend: Backend, stripe: Option<usize>) {
         if let Some(stripe) = stripe {
             self.stripes[stripe].0.fetch_add(delta, Ordering::Relaxed);
