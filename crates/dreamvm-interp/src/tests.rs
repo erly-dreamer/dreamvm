@@ -12059,3 +12059,526 @@ fn abandoned_spawn_sources_survive_unwind_until_postlease_retirement() {
         assert!(!dropped_in_lease.load(Ordering::SeqCst));
     }
 }
+
+#[test]
+fn rootless_return_atom_direct_completion_and_replay_via_real_beam() {
+    use dreamvm_term::PreparedTermBuildPlan;
+
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+
+    struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+    impl Drop for RegistryRestore {
+        fn drop(&mut self) {
+            dreamvm_bif_erlang::restore_current_vm(self.0.take());
+        }
+    }
+
+    let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+    let atoms = Arc::new(make_atom_table());
+    let bifs = BifTable::new();
+    let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+    let domain = activation
+        .server
+        .lock()
+        .unwrap()
+        .vm_identity_domain()
+        .clone();
+    let vm = Arc::new(
+        dreamvm_bif_erlang::VmRegistries::with_spawn_defaults_environment_and_identity(
+            Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+            Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+            domain.clone(),
+        )
+        .expect("qualified test VM registry"),
+    );
+    dreamvm_bif_erlang::set_current_vm(Arc::clone(&vm));
+
+    let portable = lower_test_module(
+        dreamvm_test_fixtures::fixture_bytes("bif_reduction_cost"),
+        &bifs,
+    );
+    let name = portable.module_name().clone();
+    let module = activation.publish(
+        Arc::new(portable),
+        dreamvm_loader::LoadedModuleInfo {
+            name,
+            md5: [0; 16],
+            on_load: None,
+        },
+        None,
+    );
+    let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+        Arc::clone(&atoms),
+        Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+        Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+        dreamvm_process::ProcessLimit::DEFAULT,
+        domain.clone(),
+        activation._term_owner.acquire_scheduler_lease().unwrap(),
+    );
+    let providers = ProcessBifTable::new();
+
+    let mut run_case = |function: &str,
+                        setup_args: &dyn Fn(
+        &mut dreamvm_gc::ProcessHeap,
+        &dreamvm_term::SchedulerTermLease,
+        &mut Process,
+    )| {
+        let mut heap =
+            dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 256).unwrap();
+        let mut process = heap.with_term_scope(|scope| {
+            Process::new_in_term_scope(domain.mint_pid(1, 0).unwrap(), scope)
+        });
+        process.ip = module
+            .module()
+            .resolve_function(&erly_symbols::Atom::known(function), 2)
+            .unwrap();
+        process.seed_activated_dispatch_module(&module);
+        process.fcalls = 4_000;
+        setup_args(&mut heap, &activation.lease, &mut process);
+
+        heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let bif_services = crate::resident::lexical::TestBifServices::new();
+            let mut context =
+                ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
+            context.term_context = Some(&terms);
+            context.vm_registries = Some(&vm);
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
+                .with_preemptible(false);
+            let result = dispatcher
+                .run_slot(false)
+                .map_err(|DispatchStop| dispatcher.take_stop_error())
+                .unwrap_or_else(|err| panic!("real fixture `{function}` failed: {err:?}"));
+            assert!(dispatcher.process.gates.resident_stateless_bif().is_none());
+            let mut observed_atom = None;
+            let mut observed_tuple_tag = None;
+            terms
+                .with_term_ref(result, &mut |term| {
+                    if let Ok(Some(atom)) = term.as_atom() {
+                        observed_atom = Some(atom.as_str().to_owned());
+                    } else if let Ok(Some(tag)) = term.with_tuple_element(0, |el| {
+                        el.as_atom().ok().flatten().map(|a| a.as_str().to_owned())
+                    }) {
+                        observed_tuple_tag = tag;
+                    }
+                })
+                .unwrap();
+            (
+                observed_atom,
+                observed_tuple_tag,
+                dispatcher.test_inline_stateless_bif_invocations,
+                dispatcher.test_inline_stateless_bif_direct_completions,
+                4_000 - dispatcher.process.fcalls,
+            )
+        })
+    };
+
+    let build_int_list = |heap: &mut dreamvm_gc::ProcessHeap,
+                          lease: &dreamvm_term::SchedulerTermLease,
+                          process: &mut Process,
+                          key: i64,
+                          len: usize| {
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let mut list = builder.nil()?;
+            for i in (0..len).rev() {
+                let elem = builder.small(i as i64)?;
+                list = builder.cons(elem, list)?;
+            }
+            builder.select_result(list)
+        })
+        .unwrap();
+        heap.with_term_scope(|scope| {
+            process.x_regs[0] = scope.small(key).unwrap();
+        });
+        let built = heap.with_term_scope(|mut scope| {
+            let root_map =
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap();
+            scope
+                .prepare_term_build(
+                    lease,
+                    plan,
+                    root_map,
+                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts()
+                .0
+        });
+        built.publish_into(&mut process.x_regs[1]);
+    };
+
+    // Non-tail CallExt to lists:member/2 (> 32 elements so Inline::ListsMember2 declines)
+    // settles ReturnAtom(true) via Direct rootless completion.
+    let (atom, _, invocations, direct, spent) =
+        run_case("member_catch", &|heap, lease, process| {
+            build_int_list(heap, lease, process, 63, 64);
+        });
+    assert_eq!(atom.as_deref(), Some("unexpected_success"));
+    assert_eq!(invocations, 1);
+    assert_eq!(direct, 1);
+    assert!(spent >= 4);
+
+    // Tail CallExtOnly to lists:member/2 settles ReturnAtom(false) via Replay arm
+    // (CallExtOnly uses the ordinary rooted cohort, not rootless inline_admission).
+    let (atom, _, invocations, direct, _) = run_case("member_tail", &|heap, lease, process| {
+        build_int_list(heap, lease, process, 999, 40);
+    });
+    assert_eq!(atom.as_deref(), Some("false"));
+    assert_eq!(invocations, 0);
+    assert_eq!(direct, 0);
+
+    // Non-tail CallExt to lists:keymember/3 with lossy small_key_float settles ReturnAtom(true)
+    // via Direct rootless completion.
+    let (atom, _, invocations, direct, _) = run_case("keymember_catch", &|heap, lease, process| {
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let flt = builder.float(9_007_199_254_740_992.0)?;
+            let val = builder.atom(erly_symbols::Atom::known("ok"))?;
+            let tup = builder.tuple(&[flt, val])?;
+            let nil = builder.nil()?;
+            let list = builder.cons(tup, nil)?;
+            builder.select_result(list)
+        })
+        .unwrap();
+        heap.with_term_scope(|scope| {
+            process.x_regs[0] = scope.small(9_007_199_254_740_993).unwrap();
+        });
+        let built = heap.with_term_scope(|mut scope| {
+            let root_map =
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap();
+            scope
+                .prepare_term_build(
+                    lease,
+                    plan,
+                    root_map,
+                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts()
+                .0
+        });
+        built.publish_into(&mut process.x_regs[1]);
+    });
+    assert_eq!(atom.as_deref(), Some("unexpected_success"));
+    assert_eq!(invocations, 1);
+    assert_eq!(direct, 1);
+
+    // Tail CallExtOnly to lists:keysearch/3 returns {value, {1.0, found}} synchronously.
+    let (_, tag, invocations, direct, _) = run_case("keysearch_tail", &|heap, lease, process| {
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let flt = builder.float(1.0)?;
+            let val = builder.atom(erly_symbols::Atom::known("found"))?;
+            let tup = builder.tuple(&[flt, val])?;
+            let nil = builder.nil()?;
+            let list = builder.cons(tup, nil)?;
+            builder.select_result(list)
+        })
+        .unwrap();
+        heap.with_term_scope(|scope| {
+            process.x_regs[0] = scope.small(1).unwrap();
+        });
+        let built = heap.with_term_scope(|mut scope| {
+            let root_map =
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap();
+            scope
+                .prepare_term_build(
+                    lease,
+                    plan,
+                    root_map,
+                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts()
+                .0
+        });
+        built.publish_into(&mut process.x_regs[1]);
+    });
+    assert_eq!(tag.as_deref(), Some("value"));
+    assert_eq!(invocations, 0);
+    assert_eq!(direct, 0);
+}
+
+#[test]
+fn bounded_sync_length_and_list_search_boundaries_in_interp() {
+    use dreamvm_term::PreparedTermBuildPlan;
+
+    let _ = dreamvm_bif_lists::selected_stateless_bif_link_anchor();
+
+    struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+    impl Drop for RegistryRestore {
+        fn drop(&mut self) {
+            dreamvm_bif_erlang::restore_current_vm(self.0.take());
+        }
+    }
+
+    let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+    let atoms = Arc::new(make_atom_table());
+    let bifs = BifTable::new();
+    let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+    let domain = activation
+        .server
+        .lock()
+        .unwrap()
+        .vm_identity_domain()
+        .clone();
+    let vm = Arc::new(
+        dreamvm_bif_erlang::VmRegistries::with_spawn_defaults_environment_and_identity(
+            Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+            Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+            domain.clone(),
+        )
+        .expect("qualified test VM registry"),
+    );
+    dreamvm_bif_erlang::set_current_vm(Arc::clone(&vm));
+
+    let length_portable = lower_test_module(
+        dreamvm_test_fixtures::fixture_bytes("fairness_length"),
+        &bifs,
+    );
+    let length_name = length_portable.module_name().clone();
+    let length_module = activation.publish(
+        Arc::new(length_portable),
+        dreamvm_loader::LoadedModuleInfo {
+            name: length_name,
+            md5: [0; 16],
+            on_load: None,
+        },
+        None,
+    );
+    let lists_portable = lower_test_module(
+        dreamvm_test_fixtures::fixture_bytes("bif_reduction_cost"),
+        &bifs,
+    );
+    let lists_name = lists_portable.module_name().clone();
+    let lists_module = activation.publish(
+        Arc::new(lists_portable),
+        dreamvm_loader::LoadedModuleInfo {
+            name: lists_name,
+            md5: [0; 16],
+            on_load: None,
+        },
+        None,
+    );
+    let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+        Arc::clone(&atoms),
+        Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+        Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+        dreamvm_process::ProcessLimit::DEFAULT,
+        domain.clone(),
+        activation._term_owner.acquire_scheduler_lease().unwrap(),
+    );
+    let providers = ProcessBifTable::new();
+
+    let publish_arg = |heap: &mut dreamvm_gc::ProcessHeap,
+                       process: &mut Process,
+                       plan: PreparedTermBuildPlan,
+                       slot: usize| {
+        let built = heap.with_term_scope(|mut scope| {
+            let root_map =
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap();
+            scope
+                .prepare_term_build(
+                    &activation.lease,
+                    plan,
+                    root_map,
+                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts()
+                .0
+        });
+        built.publish_into(&mut process.x_regs[slot]);
+    };
+
+    // 1. erlang:length/1 on 100-element proper list (> 63 inline cap) finishes synchronously
+    //    inside bif_length_selected and charges 100 / 16 = 6 reductions.
+    {
+        let mut heap =
+            dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 128).unwrap();
+        let mut process = heap.with_term_scope(|scope| {
+            Process::new_in_term_scope(domain.mint_pid(1, 0).unwrap(), scope)
+        });
+        process.ip = length_module
+            .module()
+            .resolve_function(&erly_symbols::Atom::known("measure"), 1)
+            .unwrap();
+        process.seed_activated_dispatch_module(&length_module);
+        process.fcalls = 4_000;
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let mut list = builder.nil()?;
+            for i in (0..100).rev() {
+                let elem = builder.small(i)?;
+                list = builder.cons(elem, list)?;
+            }
+            builder.select_result(list)
+        })
+        .unwrap();
+        publish_arg(&mut heap, &mut process, plan, 0);
+
+        let result = heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let bif_services = crate::resident::lexical::TestBifServices::new();
+            let mut context =
+                ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
+            context.term_context = Some(&terms);
+            context.vm_registries = Some(&vm);
+            let mut dispatcher =
+                test_dispatcher(&mut process, &length_module, &bifs, Some(&mut context))
+                    .with_preemptible(false);
+            let word = dispatcher
+                .run_slot(false)
+                .expect("100-element length/1 completes synchronously");
+            assert!(!dispatcher.process.has_resident_yielding_bif());
+            let mut observed = None;
+            terms
+                .with_term_ref(word, &mut |t| observed = t.as_small())
+                .unwrap();
+            (observed, 4_000 - dispatcher.process.fcalls)
+        });
+        assert_eq!(result.0, Some(100));
+        assert_eq!(result.1, 7); // 6 length reductions + Return
+    }
+
+    // 2. erlang:length/1 on improper list falls back to YieldingBifStart with trap_arity = 3.
+    {
+        let mut heap =
+            dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 128).unwrap();
+        let mut process = heap.with_term_scope(|scope| {
+            Process::new_in_term_scope(domain.mint_pid(2, 0).unwrap(), scope)
+        });
+        process.ip = length_module
+            .module()
+            .resolve_function(&erly_symbols::Atom::known("improper"), 1)
+            .unwrap();
+        process.seed_activated_dispatch_module(&length_module);
+        process.fcalls = 4_000;
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let mut list = builder.atom(erly_symbols::Atom::known("tail"))?;
+            for i in (0..70).rev() {
+                let elem = builder.small(i)?;
+                list = builder.cons(elem, list)?;
+            }
+            builder.select_result(list)
+        })
+        .unwrap();
+        publish_arg(&mut heap, &mut process, plan, 0);
+
+        heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let bif_services = crate::resident::lexical::TestBifServices::new();
+            let mut context =
+                ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
+            context.term_context = Some(&terms);
+            context.vm_registries = Some(&vm);
+            let mut dispatcher =
+                test_dispatcher(&mut process, &length_module, &bifs, Some(&mut context))
+                    .with_preemptible(false);
+            let err = dispatcher
+                .run_slot(false)
+                .map_err(|DispatchStop| dispatcher.take_stop_error())
+                .expect_err("improper length/1 must yield to erlang:length/3 continuation");
+            assert!(
+                matches!(err, InterpError::ResidentYieldingBifReady),
+                "expected ResidentYieldingBifReady for `improper`, got {err:?}"
+            );
+            let yielding = dispatcher
+                .process
+                .yielding_bif
+                .as_ref()
+                .expect("yielding length continuation installed");
+            let origin = yielding
+                .origin
+                .as_ref()
+                .expect("length continuation retains origin");
+            let entry = bifs
+                .entry_view(origin.bif)
+                .expect("registered length entry");
+            assert_eq!(entry.function, "length");
+            assert_eq!(origin.trap_arity, Some(3));
+        });
+    }
+
+    // 3. > 1,024-cell lists fall back to ResidentYieldingBifReady for length/1, member/2, keyfind/3.
+    for (func, is_length) in [
+        ("measure", true),
+        ("member_tail", false),
+        ("keyfind_tail", false),
+    ] {
+        let target_module = if is_length {
+            &length_module
+        } else {
+            &lists_module
+        };
+        let arity = if is_length { 1 } else { 2 };
+        let mut heap =
+            dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 256).unwrap();
+        let mut process = heap.with_term_scope(|scope| {
+            Process::new_in_term_scope(domain.mint_pid(3, 0).unwrap(), scope)
+        });
+        process.ip = target_module
+            .module()
+            .resolve_function(&erly_symbols::Atom::known(func), arity)
+            .unwrap();
+        process.seed_activated_dispatch_module(target_module);
+        process.fcalls = 4_000;
+        let is_keyfind = func == "keyfind_tail";
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let mut list = builder.nil()?;
+            for i in (0..1_025).rev() {
+                let elem = if is_keyfind {
+                    let k = builder.small(i)?;
+                    builder.tuple(&[k])?
+                } else {
+                    builder.small(i)?
+                };
+                list = builder.cons(elem, list)?;
+            }
+            builder.select_result(list)
+        })
+        .unwrap();
+        if is_length {
+            publish_arg(&mut heap, &mut process, plan, 0);
+        } else {
+            heap.with_term_scope(|scope| {
+                process.x_regs[0] = scope.small(2_000).unwrap();
+            });
+            publish_arg(&mut heap, &mut process, plan, 1);
+        }
+
+        heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let bif_services = crate::resident::lexical::TestBifServices::new();
+            let mut context =
+                ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
+            context.term_context = Some(&terms);
+            context.vm_registries = Some(&vm);
+            let mut dispatcher =
+                test_dispatcher(&mut process, target_module, &bifs, Some(&mut context))
+                    .with_preemptible(false);
+            let err = dispatcher
+                .run_slot(false)
+                .map_err(|DispatchStop| dispatcher.take_stop_error())
+                .expect_err("over-1024 list must fall back to yielding continuation");
+            assert!(
+                matches!(err, InterpError::ResidentYieldingBifReady),
+                "expected ResidentYieldingBifReady for `improper`, got {err:?}"
+            );
+            assert!(dispatcher.process.has_resident_yielding_bif());
+        });
+    }
+}

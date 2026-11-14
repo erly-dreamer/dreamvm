@@ -20306,6 +20306,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         &invocation,
                         prepared_fixed_atom.as_ref(),
                         context,
+                        ctx.atom_table,
                     )
                 {
                     #[cfg(test)]
@@ -20349,10 +20350,28 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     } if retained_pins.is_empty()
                         && prepared_fixed_atom
                             .as_ref()
-                            .is_some_and(|(prepared, _)| prepared == &atom) =>
+                            .is_none_or(|(prepared, _)| prepared == &atom) =>
                     {
-                        let (_, word) = prepared_fixed_atom
-                            .expect("a selected fixed return retains its prepared word");
+                        let word = match prepared_fixed_atom {
+                            Some((_, word)) => word,
+                            None => {
+                                let idx = ctx
+                                    .atom_table
+                                    .existing(atom.as_str())
+                                    .map(Ok)
+                                    .unwrap_or_else(|| ctx.atom_table.intern(atom.as_str()))
+                                    .map_err(|_| {
+                                        InterpError::StatelessBifDispatchFailed(
+                                            ResidentStatelessBifFailure::TerminalInstall,
+                                        )
+                                    })?;
+                                context.atom_word(&idx).map_err(|_| {
+                                    InterpError::StatelessBifDispatchFailed(
+                                        ResidentStatelessBifFailure::TerminalInstall,
+                                    )
+                                })?
+                            }
+                        };
                         self.process
                             .finish_resident_stateless_bif_return_immediate(target, word)
                             .map_err(InterpError::StatelessBifDispatchFailed)?;

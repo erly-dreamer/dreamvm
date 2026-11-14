@@ -597,11 +597,13 @@ impl DreamModule {
     pub const SELECT_VAL_INDEX_MIN_CASES: usize = 16;
 
     /// Resolve one atom locus against this module's exact portable image.
+    #[inline]
     #[must_use]
     pub fn atom(&self, index: ModuleAtomIndex) -> Option<&Atom> {
         self.atom_image.get(index)
     }
 
+    #[inline]
     pub(crate) fn own_atom(&self, index: ModuleAtomIndex) -> &Atom {
         self.atom(index)
             .expect("an executable atom locus belongs to its module image")
@@ -613,6 +615,7 @@ impl DreamModule {
     ///
     /// Panics only if an internal constructor violated the atom-image
     /// membership invariant for the module-name locus.
+    #[inline]
     #[must_use]
     pub fn module_name(&self) -> &Atom {
         self.atom(self.name)
@@ -862,6 +865,7 @@ impl DreamModule {
     /// replay, but do not represent a BEAM caller in an exception trace.
     /// Such per-VM catalog images are regenerated rather than serialized.
     #[doc(hidden)]
+    #[inline]
     #[must_use]
     pub const fn is_native_process_entry(&self) -> bool {
         self.native_process_entry
@@ -900,6 +904,7 @@ impl DreamModule {
     /// un-becomes it within a module's lifetime), so `Relaxed` ordering is
     /// sufficient -- a racing reader that misses a just-set bit merely pays
     /// one more no-op compile probe, which sets it again.
+    #[inline]
     pub fn jit_skip_get(&self, ip: usize) -> bool {
         self.jit_skip.get().is_some_and(|b| {
             b.get(ip)
@@ -927,17 +932,20 @@ impl DreamModule {
     /// `None` when the module carries no line info (compiled `+slim` or
     /// hand-synthesised) or `ip` precedes the first `line` marker. The
     /// stacktrace builder then falls back to the no-location slot.
+    #[inline]
     pub fn location_at_ip(&self, ip: usize) -> Option<ResolvedLocation> {
         self.line_map.location_at_ip(ip)
     }
 
     /// Resolve the `{file, line}` source location active at instruction
     /// offset `ip` bounded to a function beginning at `min_ip`.
+    #[inline]
     pub fn location_at_ip_bounded(&self, ip: usize, min_ip: usize) -> Option<ResolvedLocation> {
         self.line_map.location_at_ip_bounded(ip, min_ip)
     }
 
     /// Return the instruction offset where `function` begins.
+    #[inline]
     #[must_use]
     pub fn function_entry_ip(&self, function: &FunctionIr) -> Option<usize> {
         self.label_offsets.get(&function.entry).copied()

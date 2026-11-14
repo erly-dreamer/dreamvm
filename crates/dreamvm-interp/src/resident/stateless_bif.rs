@@ -1917,8 +1917,43 @@ impl ProcessImpl {
         term_backend: &dyn TermScopeBackend,
         table: &dreamvm_bif_erlang::BifTable,
         prepared_fixed_atom: Option<erly_symbols::Atom>,
+        prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
+        socket_registry_sender: Option<&mut dyn dreamvm_bif_traits::NativeSocketRegistrySender>,
+    ) -> Result<ResidentStatelessBifInvocation, ResidentStatelessBifFailure> {
+        Self::invoke_resident_stateless_body_with_direct_atoms(
+            target,
+            site,
+            retirement_incident,
+            trace_session_retirement,
+            fcalls,
+            term_backend,
+            table,
+            prepared_fixed_atom,
+            prepared_scope,
+            socket_registry_sender,
+            false,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the shared body keeps disjoint original cohort fields and the exact term lender borrowed"
+    )]
+    #[inline(always)]
+    fn invoke_resident_stateless_body_with_direct_atoms(
+        target: ResidentBifTarget,
+        site: ResidentStatelessBifSite,
+        retirement_incident: &mut Option<Box<dyn core::any::Any + Send>>,
+        trace_session_retirement: &mut Vec<
+            dreamvm_trace::registry::SelectedTraceSessionRetirementSource,
+        >,
+        fcalls: &mut i32,
+        term_backend: &dyn TermScopeBackend,
+        table: &dreamvm_bif_erlang::BifTable,
+        prepared_fixed_atom: Option<erly_symbols::Atom>,
         mut prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
         socket_registry_sender: Option<&mut dyn dreamvm_bif_traits::NativeSocketRegistrySender>,
+        allow_direct_atoms: bool,
     ) -> Result<ResidentStatelessBifInvocation, ResidentStatelessBifFailure> {
         let brand = NativeCallBrand::new();
         let term_scope = TermScope::from_backend(&brand, term_backend);
@@ -1990,6 +2025,8 @@ impl ProcessImpl {
             retirement_incident,
             trace_session_retirement,
         );
+        call_backend.direct_fixed_atoms =
+            allow_direct_atoms && call_backend.prepared_fixed_atom.is_none();
         call_backend.socket_registry_sender = socket_registry_sender;
         call_backend.reductions_remaining = (*fcalls).max(0) as u32;
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
@@ -2178,7 +2215,7 @@ impl ProcessImpl {
                             arguments,
                             context: loan,
                         };
-                        Self::invoke_resident_stateless_body(
+                        Self::invoke_resident_stateless_body_with_direct_atoms(
                             request.target,
                             request.site,
                             &mut admission.retirement_incident,
@@ -2189,6 +2226,7 @@ impl ProcessImpl {
                             prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
                             None,
                             None,
+                            prepared_fixed_atom.is_none(),
                         )
                     })
                 }))
@@ -2223,7 +2261,7 @@ impl ProcessImpl {
                     arguments: &holder.arguments,
                     context: loan,
                 };
-                Self::invoke_resident_stateless_body(
+                Self::invoke_resident_stateless_body_with_direct_atoms(
                     holder.target,
                     holder.site,
                     &mut holder.retirement_incident,
@@ -2234,6 +2272,7 @@ impl ProcessImpl {
                     prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
                     None,
                     None,
+                    prepared_fixed_atom.is_none(),
                 )
             })?
         };

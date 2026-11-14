@@ -249,15 +249,45 @@ fn selected_tl_exception<'call>(
     charge_owner = "continuation"
 )]
 pub fn bif_length_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if let Some(outcome) = try_fast_length_1(call, args) {
+        return outcome;
+    }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_length())
 }
 
 /// OTP's cells-per-reduction rate for `length/1`
 /// (`max_iter = ERTS_BIF_REDS_LEFT(p) * 16`).
 const LENGTH_CELLS_PER_REDUCTION: i64 = 16;
+/// Maximum cons cells scanned synchronously by `erlang:length/1` before
+/// falling back to the yielding continuation.
+const LENGTH_FAST_MAX_CELLS: usize = 1_024;
+/// Maximum reductions consumed by [`LENGTH_FAST_MAX_CELLS`].
+const LENGTH_FAST_MAX_REDUCTIONS: u32 =
+    (LENGTH_FAST_MAX_CELLS / (LENGTH_CELLS_PER_REDUCTION as usize)) as u32;
+
+fn try_fast_length_1<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> Option<dreamvm_bif_traits::NativeOutcome<'call>> {
+    if call.reductions_remaining() <= LENGTH_FAST_MAX_REDUCTIONS {
+        return None;
+    }
+    let Ok(Ok(RegionSetListVisit::Proper { elements })) =
+        args.with_term_ref(0, |list| list.visit_list(LENGTH_FAST_MAX_CELLS, |_| true))
+    else {
+        return None;
+    };
+    let count = i64::try_from(elements).ok()?;
+    let reductions = u32::try_from(elements / (LENGTH_CELLS_PER_REDUCTION as usize)).ok()?;
+    let outcome = call.return_small(args, count).ok()?;
+    if reductions > 0 {
+        call.charge_extra_reductions(reductions);
+    }
+    Some(outcome)
+}
 /// Reductions one slice may consume. OTP sizes each activation from the
 /// process's *remaining* budget; a continuation cannot see `fcalls`, so DREAM
 /// uses the full slot budget, matching the other list-walking continuations.
@@ -11777,4 +11807,228 @@ pub fn bif_code_set_coverage_mode_selected<'call>(
     };
     let old = crate::vm_registries::with_current_or_fallback(|vm| vm.set_coverage_mode(mode));
     selected_coverage_atom(call, args, erly_symbols::Atom::known(old.as_str()))
+}
+
+#[cfg(test)]
+mod length_fast_tests {
+    use super::*;
+    use dreamvm_bif_traits::{
+        NativeCallBackend, NativeCallBackendRejection, NativeCallBrand, NativeOutcome,
+        RegionTermRefPairVisitor, RegionTermRefVisitor, TermScope, TermScopeBackend,
+    };
+    use dreamvm_term::{
+        ExecutionWord, PreparedTermBuildPlan, RegionSetFragmentInstallVHeapBase, RegionSetOwner,
+        RegionSetPinnedTerm, SchedulerTermLease, TermBuildRootMap, VmIdentityDomain,
+        VmIdentityRuntimeOwner,
+    };
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn test_intern_atom(
+        atom: erly_symbols::Atom,
+    ) -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> {
+        static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        Ok(dreamvm_term::AtomIndex::pack(atom, id, 0))
+    }
+
+    struct ResidentListArg {
+        _runtime: VmIdentityRuntimeOwner,
+        owner: RegionSetOwner,
+        lease: SchedulerTermLease,
+        word: ExecutionWord,
+    }
+
+    impl ResidentListArg {
+        fn build(
+            build: impl FnOnce(
+                &mut dreamvm_term::TermBuilder<'_>,
+            ) -> Result<(), RegionSetTermBuildRejection>,
+        ) -> Self {
+            let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+            let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+            let mut owner = RegionSetOwner::new_empty(&lease).unwrap();
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| build(builder))
+                .unwrap()
+                .prepare_same_vm_process_term_build(
+                    test_intern_atom,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                )
+                .unwrap();
+            let word = owner
+                .install_prepared_term_build(
+                    &lease,
+                    Box::new([]),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    plan,
+                )
+                .unwrap()
+                .exported_root;
+            Self {
+                _runtime: runtime,
+                owner,
+                lease,
+                word,
+            }
+        }
+    }
+
+    impl TermScopeBackend for ResidentListArg {
+        fn argument_count(&self) -> usize {
+            1
+        }
+
+        fn with_argument(
+            &self,
+            index: usize,
+            visitor: &mut dyn RegionTermRefVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            if index != 0 {
+                return Err(BifArgAccessRejection::OutOfRange { index, len: 1 });
+            }
+            self.owner
+                .with_term_ref(&self.lease, self.word, |value| visitor.visit(value))
+                .map_err(BifArgAccessRejection::Resident)
+        }
+
+        fn with_argument_pair(
+            &self,
+            _left: usize,
+            _right: usize,
+            _visitor: &mut dyn RegionTermRefPairVisitor,
+        ) -> Result<(), BifArgAccessRejection> {
+            Err(BifArgAccessRejection::BackendInvariant)
+        }
+
+        fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
+            if index == 0 {
+                Ok(1)
+            } else {
+                Err(BifArgAccessRejection::OutOfRange { index, len: 1 })
+            }
+        }
+    }
+
+    struct LengthCallBackend {
+        reductions_remaining: u32,
+        small: Option<i64>,
+    }
+
+    impl NativeCallBackend for LengthCallBackend {
+        fn retain_pin(
+            &mut self,
+            _value: RegionSetPinnedTerm,
+        ) -> Result<usize, NativeCallBackendRejection> {
+            Err(NativeCallBackendRejection::Invariant)
+        }
+
+        fn install_return_argument(&mut self, _index: usize) -> bool {
+            false
+        }
+
+        fn install_return_term(&mut self, _value: RegionSetPinnedTerm) -> bool {
+            false
+        }
+
+        fn install_return_small(&mut self, value: i64) -> bool {
+            self.small = Some(value);
+            true
+        }
+
+        fn install_return_build(
+            &mut self,
+            _arguments: &[usize],
+            _pins: Vec<usize>,
+            _plan: PreparedTermBuildPlan,
+        ) -> Result<(), NativeCallBackendRejection> {
+            Err(NativeCallBackendRejection::Invariant)
+        }
+
+        fn install_exception(
+            &mut self,
+            _exception: ExceptionSpec,
+            _value: Option<RegionSetPinnedTerm>,
+        ) -> bool {
+            false
+        }
+
+        fn reductions_remaining(&self) -> u32 {
+            self.reductions_remaining
+        }
+    }
+
+    enum LengthOutcome {
+        Small { value: i64, extra_reds: u32 },
+        Yielding,
+    }
+
+    fn run_length(arg: &ResidentListArg, reductions_remaining: u32) -> LengthOutcome {
+        let brand = NativeCallBrand::new();
+        let scope = TermScope::from_backend(&brand, arg);
+        let args = BifArgs::from_scope(scope);
+        let mut backend = LengthCallBackend {
+            reductions_remaining,
+            small: None,
+        };
+        let mut call = NativeCall::from_backend(&brand, &mut backend);
+        let outcome = bif_length_selected_shim(&mut call, args);
+        let extra_reds = call.take_extra_reductions();
+        match outcome {
+            NativeOutcome::Return(_) => LengthOutcome::Small {
+                value: backend.small.expect("fast length installs small"),
+                extra_reds,
+            },
+            NativeOutcome::YieldingBifStart(_) => {
+                assert_eq!(extra_reds, 0, "fallback must not charge extra reductions");
+                assert_eq!(backend.small, None);
+                LengthOutcome::Yielding
+            }
+            _ => panic!("unexpected length outcome"),
+        }
+    }
+
+    fn build_proper_list(
+        builder: &mut dreamvm_term::TermBuilder<'_>,
+        len: usize,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        let mut list = builder.nil()?;
+        for i in (0..len).rev() {
+            let elem = builder.small(i as i64)?;
+            list = builder.cons(elem, list)?;
+        }
+        builder.select_result(list)
+    }
+
+    #[test]
+    fn fast_length_handles_proper_lists_up_to_bound_with_exact_reductions() {
+        for (len, expected_reds) in [(0, 0), (1, 0), (15, 0), (16, 1), (17, 1), (1_024, 64)] {
+            let arg = ResidentListArg::build(|b| build_proper_list(b, len));
+            match run_length(&arg, 4_000) {
+                LengthOutcome::Small { value, extra_reds } => {
+                    assert_eq!(value, len as i64);
+                    assert_eq!(extra_reds, expected_reds);
+                }
+                LengthOutcome::Yielding => panic!("expected synchronous fast path for len={len}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fast_length_falls_back_on_low_budget_long_list_and_improper_tail() {
+        let short = ResidentListArg::build(|b| build_proper_list(b, 8));
+        assert!(matches!(run_length(&short, 64), LengthOutcome::Yielding));
+
+        let long = ResidentListArg::build(|b| build_proper_list(b, 1_025));
+        assert!(matches!(run_length(&long, 4_000), LengthOutcome::Yielding));
+
+        let improper = ResidentListArg::build(|builder| {
+            let head = builder.small(1)?;
+            let tail = builder.small(2)?;
+            let cell = builder.cons(head, tail)?;
+            builder.select_result(cell)
+        });
+        assert!(matches!(
+            run_length(&improper, 4_000),
+            LengthOutcome::Yielding
+        ));
+    }
 }

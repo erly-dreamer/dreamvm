@@ -124,6 +124,7 @@ impl ProcessImpl {
         invocation: &ResidentStatelessBifInvocation,
         prepared_fixed_atom: Option<&(erly_symbols::Atom, dreamvm_term::ExecutionWord)>,
         context: &dreamvm_process::ProcessTermContext<'_>,
+        atom_table: &dreamvm_atom_table::AtomTable,
     ) -> bool {
         let Some(admission) = request.inline_admission.as_ref() else {
             return false;
@@ -156,9 +157,15 @@ impl ProcessImpl {
             ResidentStatelessBifStagedTerminal::ReturnSmall(value) => {
                 context.small_word(*value).ok()
             }
-            ResidentStatelessBifStagedTerminal::ReturnAtom(atom) => prepared_fixed_atom
-                .filter(|(prepared, _)| prepared == atom)
-                .map(|(_, word)| *word),
+            ResidentStatelessBifStagedTerminal::ReturnAtom(atom) => match prepared_fixed_atom {
+                Some((prepared, word)) => (prepared == atom).then_some(*word),
+                None => atom_table
+                    .existing(atom.as_str())
+                    .map(Ok)
+                    .unwrap_or_else(|| atom_table.intern(atom.as_str()))
+                    .ok()
+                    .and_then(|idx| context.atom_word(&idx).ok()),
+            },
             ResidentStatelessBifStagedTerminal::ReturnCurrentPid => {
                 context.local_pid_word(&self.pid).ok()
             }
