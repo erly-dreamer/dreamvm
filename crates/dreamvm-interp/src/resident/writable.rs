@@ -67,7 +67,7 @@ pub(crate) enum ResidentWritableConstructionStage {
         source_bits: u64,
         tail_bits: u64,
         placeholder: Option<OwnedBitstringBytes>,
-        builder: BinaryBuilder,
+        builder: BinaryBuilder<'static>,
         resolved_bits: Vec<Option<usize>>,
         next_segment: usize,
         next_operand: usize,
@@ -77,7 +77,7 @@ pub(crate) enum ResidentWritableConstructionStage {
     PostAppend {
         source_bits: u64,
         tail_bits: u64,
-        builder: BinaryBuilder,
+        builder: BinaryBuilder<'static>,
         resolved_bits: Vec<Option<usize>>,
         next_segment: usize,
         next_operand: usize,

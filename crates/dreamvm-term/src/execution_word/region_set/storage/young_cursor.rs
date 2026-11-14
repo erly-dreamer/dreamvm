@@ -710,6 +710,44 @@ impl<'seg> YoungCursor<'seg> {
         })
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         owned.extend_from_slice(bytes);
+        self.alloc_owned_heap_bitstring(owned, bit_len)
+    }
+
+    /// Move one prepared binary buffer into the ordinary lease/window writer.
+    /// Small results still use inline words; larger results retain this exact
+    /// allocation instead of copying it into another byte vector.
+    /// # Errors
+    /// Rejects invalid extent, backing refusal or insufficient tail seats.
+    pub fn alloc_owned_heap_bitstring(
+        &mut self,
+        mut owned: Vec<u8>,
+        bit_len: u64,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        if owned.len() <= 64 {
+            return self.alloc_heap_bitstring(&owned, bit_len);
+        }
+        if usize::try_from(bit_len.div_ceil(8)).ok() != Some(owned.len())
+            || !crate::resident_binary_bit_extent_supported(bit_len)
+        {
+            return Err(RegionSetTermBuildRejection::Capacity.into());
+        }
+        if self.compound_incomplete {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        let end = self
+            .core()
+            .descriptor
+            .young_len
+            .checked_add(6)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if end > self.young_limit
+            || (self.core().free_cold_slots.is_empty()
+                && self.core().cold.len() == self.core().descriptor.cold_capacity)
+        {
+            return Err(YoungAllocError::OutOfSpace {
+                needed_words: end - self.initial.young_len,
+            });
+        }
         if !bit_len.is_multiple_of(8) {
             let mask = u8::MAX << (8 - bit_len % 8);
             *owned

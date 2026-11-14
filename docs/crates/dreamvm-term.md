@@ -552,7 +552,10 @@ remain distinct. No callback may export a resident word or Store root.
 ## Binary and bit-syntax ownership
 
 `BinaryBuilder`, build flags and typed errors assemble bits into a reserved
-buffer. Only the owner publishes a binary or bitstring. Semantic size limits
+buffer. Scoped builders can borrow fixed output storage; retained builders own
+their original growable vector. Both use the same segment and padding writer.
+A prepared owned output can move directly into the cursor's ordinary lease and
+window publication without another payload vector. Only the owner publishes a binary or bitstring. Semantic size limits
 remain distinct from recoverable host allocation failure; oversized results
 can reject before host output reservation and face the same limit at final
 publication.

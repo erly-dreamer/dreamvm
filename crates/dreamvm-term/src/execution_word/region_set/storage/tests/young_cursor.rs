@@ -1763,3 +1763,44 @@ fn local_ref_fragment_import_preserves_extent_and_message_occurrences() {
         sender.close();
     }
 }
+
+#[test]
+fn young_cursor_owned_binary_keeps_the_prepared_allocation_and_accounting() {
+    let domain = Domain::new();
+    let mut young = FreshDirectInput::empty();
+    young.capacity = 128;
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 1,
+        },
+    )
+    .unwrap();
+    let bytes = vec![0x75; 257];
+    let original = bytes.as_ptr() as usize;
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+    let binary = cursor.alloc_owned_heap_bitstring(bytes, 257 * 8).unwrap();
+    let report = cursor.commit().unwrap();
+    assert_eq!(report.allocation_words, 8);
+    assert_eq!(report.physical_words, 9);
+    assert_eq!(report.young_binary_words_added, 257 / 8);
+    segment
+        .with_term_ref(binary, |term| {
+            term.with_binary_bytes(|bytes| {
+                assert_eq!(bytes, &[0x75; 257]);
+                assert_eq!(
+                    bytes.as_ptr() as usize,
+                    original,
+                    "leased output keeps the prepared Vec allocation"
+                );
+            })
+            .unwrap()
+            .unwrap();
+        })
+        .unwrap();
+}

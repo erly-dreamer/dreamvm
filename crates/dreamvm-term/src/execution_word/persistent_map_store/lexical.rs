@@ -26,7 +26,7 @@ where
 
 pub(in crate::execution_word) fn lexical_push_binary<Source>(
     source: &Source,
-    builder: &mut BinaryBuilder,
+    builder: &mut BinaryBuilder<'_>,
     size_bits: Option<usize>,
     unit: u32,
 ) -> Result<Result<u64, BuildError>, PersistentMapRejection>
@@ -77,7 +77,7 @@ where
 
 pub(in crate::execution_word) fn lexical_push_integer<Source>(
     source: &Source,
-    builder: &mut BinaryBuilder,
+    builder: &mut BinaryBuilder<'_>,
     num_bits: usize,
     flags: BuildFlags,
 ) -> Result<Result<(), BuildError>, PersistentMapRejection>
@@ -108,7 +108,7 @@ where
 
 pub(in crate::execution_word) fn lexical_push_float<Source>(
     source: &Source,
-    builder: &mut BinaryBuilder,
+    builder: &mut BinaryBuilder<'_>,
     num_bits: usize,
     flags: BuildFlags,
 ) -> Result<Result<(), BuildError>, PersistentMapRejection>

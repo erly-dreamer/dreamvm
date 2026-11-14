@@ -130,19 +130,101 @@ impl BuildFlags {
 /// small enough that the multiply cannot overflow `usize` on 64-bit.
 const MAX_BITS: u64 = crate::binary_storage::BINARY_SYSTEM_LIMIT_BITS;
 
-/// A growable bit buffer that binary-construction segments push into.
+/// A bit buffer that binary-construction segments push into.
+///
+/// Ordinary builders own growable storage. A scoped construction may borrow
+/// a pre-sized buffer and use the same segment algorithms without allocating.
+/// A borrowed builder cannot outlive that buffer. Retained runtime builders
+/// own their storage.
 ///
 /// Bits are stored MSB-first within each byte, matching BEAM's bit order.
 /// `bit_len` is the number of significant bits; the final partial byte (if
 /// `bit_len % 8 != 0`) holds its bits in the high positions with the low
 /// positions zero until more bits arrive.
-#[derive(Debug, Clone, Default)]
-pub struct BinaryBuilder {
-    bytes: Vec<u8>,
+#[derive(Debug)]
+pub struct BinaryBuilder<'buffer> {
+    bytes: BinaryBuildBytes<'buffer>,
     bit_len: usize,
 }
 
-impl BinaryBuilder {
+#[derive(Debug)]
+enum BinaryBuildBytes<'buffer> {
+    Owned(Vec<u8>),
+    Borrowed {
+        bytes: &'buffer mut [u8],
+        len: usize,
+    },
+}
+
+impl core::ops::Deref for BinaryBuildBytes<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Borrowed { bytes, len } => &bytes[..*len],
+        }
+    }
+}
+
+impl core::ops::DerefMut for BinaryBuildBytes<'_> {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Borrowed { bytes, len } => &mut bytes[..*len],
+        }
+    }
+}
+
+impl BinaryBuildBytes<'_> {
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.capacity(),
+            Self::Borrowed { bytes, .. } => bytes.len(),
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        match self {
+            Self::Owned(bytes) => bytes.push(byte),
+            Self::Borrowed { bytes, len } => {
+                bytes[*len] = byte;
+                *len += 1;
+            }
+        }
+    }
+
+    fn extend_from_slice(&mut self, added: &[u8]) {
+        match self {
+            Self::Owned(bytes) => bytes.extend_from_slice(added),
+            Self::Borrowed { bytes, len } => {
+                let end = *len + added.len();
+                bytes[*len..end].copy_from_slice(added);
+                *len = end;
+            }
+        }
+    }
+}
+
+impl Default for BinaryBuilder<'_> {
+    fn default() -> Self {
+        Self {
+            bytes: BinaryBuildBytes::Owned(Vec::new()),
+            bit_len: 0,
+        }
+    }
+}
+
+impl Clone for BinaryBuilder<'_> {
+    fn clone(&self) -> Self {
+        let bytes = with_current_category(AllocationCategory::Binary, || self.bytes.to_vec());
+        Self {
+            bytes: BinaryBuildBytes::Owned(bytes),
+            bit_len: self.bit_len,
+        }
+    }
+}
+
+impl<'buffer> BinaryBuilder<'buffer> {
     /// Fallibly reserve the complete byte capacity for a known bit extent.
     ///
     /// `bs_create_bin` sizes every segment before it commits a leading
@@ -167,7 +249,37 @@ impl BinaryBuilder {
             bytes.try_reserve_exact(bit_capacity.div_ceil(8))
         })
         .map_err(|_| SelectedBinaryBuilderReservationFailure::Allocation)?;
-        Ok(Self { bytes, bit_len: 0 })
+        Ok(Self {
+            bytes: BinaryBuildBytes::Owned(bytes),
+            bit_len: 0,
+        })
+    }
+
+    /// Borrow a complete fixed buffer for a nonescaping construction.
+    ///
+    /// The selected extent must fit both the buffer and the semantic limit.
+    /// The borrowed writer shares all ordinary bit and segment algorithms;
+    /// its buffer cannot grow and remains borrowed until the writer drops.
+    #[doc(hidden)]
+    pub fn try_with_borrowed_bit_capacity(
+        bytes: &'buffer mut [u8],
+        bit_capacity: usize,
+    ) -> Option<Self> {
+        if u64::try_from(bit_capacity).map_or(true, |bits| bits > MAX_BITS) {
+            return None;
+        }
+        let bytes = bytes.get_mut(..bit_capacity.div_ceil(8))?;
+        bytes.fill(0);
+        Some(Self {
+            bytes: BinaryBuildBytes::Borrowed { bytes, len: 0 },
+            bit_len: 0,
+        })
+    }
+
+    /// Borrow the initialized offset-zero output, including its zero padding.
+    #[doc(hidden)]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
     }
 
     /// The number of significant bits accumulated so far.
@@ -461,7 +573,10 @@ impl BinaryBuilder {
         let total = (self.bit_len as u64)
             .checked_add(add_bits)
             .ok_or(BuildError::SystemLimit)?;
-        if total > MAX_BITS {
+        if total > MAX_BITS
+            || (matches!(self.bytes, BinaryBuildBytes::Borrowed { .. })
+                && total > (self.bytes.capacity() as u64).saturating_mul(8))
+        {
             return Err(BuildError::SystemLimit);
         }
         Ok(())
@@ -476,7 +591,13 @@ impl BinaryBuilder {
     /// MSB-first from bit zero, with any trailing bits of the final byte zero.
     pub fn finish_bits(self) -> (Vec<u8>, u64) {
         let bit_len = self.bit_len as u64;
-        (self.bytes, bit_len)
+        let bytes = match self.bytes {
+            BinaryBuildBytes::Owned(bytes) => bytes,
+            BinaryBuildBytes::Borrowed { bytes, len } => {
+                with_current_category(AllocationCategory::Binary, || bytes[..len].to_vec())
+            }
+        };
+        (bytes, bit_len)
     }
 }
 
@@ -605,6 +726,32 @@ fn f16_round_shift(sig: u64, drop: u32, sign: u16, exp_field: u16) -> u16 {
 #[cfg(test)]
 mod normalized_copy_tests {
     use super::*;
+
+    #[test]
+    fn borrowed_storage_keeps_shared_bit_order_padding_and_refusal() {
+        let source = OwnedBitstringBytes::try_from_vec(vec![0xd6, 0xa8], 13).unwrap();
+        let mut storage = [0xff; 64];
+        let mut writer = BinaryBuilder::try_with_borrowed_bit_capacity(&mut storage, 18).unwrap();
+        writer
+            .push_selected_integer_limbs(Some(5), false, 0, |_| None, 3, BuildFlags::default())
+            .unwrap();
+        writer.push_owned_bitstring(&source, None, 1).unwrap();
+        writer
+            .push_selected_integer_limbs(Some(3), false, 0, |_| None, 2, BuildFlags::default())
+            .unwrap();
+        assert_eq!(writer.bit_len(), 18);
+        assert_eq!(writer.as_bytes(), &[0xba, 0xd5, 0xc0]);
+        assert_eq!(
+            writer.push_owned_bitstring(&source, Some(7), 1),
+            Err(BuildError::SystemLimit)
+        );
+        assert_eq!(writer.bit_len(), 18);
+        assert_eq!(writer.as_bytes(), &[0xba, 0xd5, 0xc0]);
+        drop(writer);
+        assert_eq!(&storage[..3], &[0xba, 0xd5, 0xc0]);
+        assert!(storage[3..].iter().all(|byte| *byte == 0xff));
+        assert!(BinaryBuilder::try_with_borrowed_bit_capacity(&mut storage[..1], 9).is_none());
+    }
 
     #[test]
     fn owned_bitstring_append_preserves_prefix_tail_padding_and_refusal() {

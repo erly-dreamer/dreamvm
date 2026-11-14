@@ -1075,6 +1075,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         if live > self.process.x_regs.len() {
             return Err(WritableConstructionSettlementFailure::RootInventory.into());
         }
+        if self.try_bs_create_bin_inline(fail, destination, segments)? {
+            return Ok(DispatchStep::Continue);
+        }
         let destination_slot = self.process.reserve_operand_destination(destination)?;
         let operand_count = segments.iter().try_fold(0usize, |count, segment| {
             let additional = match segment {

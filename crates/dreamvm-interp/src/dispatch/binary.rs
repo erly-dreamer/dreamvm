@@ -13,7 +13,7 @@ use dreamvm_term::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
 use crate::{ProcessImpl, resolve_label};
 use dreamvm_term::{
     OtpUtfSizingRole, OwnedBitstringBytes, RegionSetBinarySizeInteger, RegionSetNumber,
-    RegionSetTermRef, RegionSetWritableAppendMode, SelectedBinaryBuilderReservationFailure,
+    RegionSetWritableAppendMode, SelectedBinaryBuilderReservationFailure,
 };
 
 #[cfg(feature = "test-observability")]
@@ -305,34 +305,13 @@ const fn otp_utf16_sizing_bytes(word: u64) -> usize {
     }
 }
 
-enum SelectedWritableTermRef<'term> {
-    Resident(RegionSetTermRef<'term>),
-    Activated(dreamvm_term::ActivatedModuleLiteralTermRef<'term>),
-}
-
-impl SelectedWritableTermRef<'_> {
+impl crate::LexicalOperandRef<'_> {
     fn number(
         &self,
     ) -> Result<Option<RegionSetNumber>, dreamvm_term::RegionSetTermProjectionRejection> {
         match self {
             Self::Resident(term) => term.as_number(),
             Self::Activated(term) => term.as_number(),
-        }
-    }
-
-    fn bitstring_bit_len(
-        &self,
-    ) -> Result<Option<u64>, dreamvm_term::RegionSetTermProjectionRejection> {
-        match self {
-            Self::Resident(term) => term.bitstring_bit_len(),
-            Self::Activated(term) => term.bitstring_bit_len(),
-        }
-    }
-
-    fn small(&self) -> Result<Option<i64>, dreamvm_term::RegionSetTermProjectionRejection> {
-        match self {
-            Self::Resident(term) => Ok(term.as_small()),
-            Self::Activated(term) => term.as_small(),
         }
     }
 
@@ -354,7 +333,7 @@ impl SelectedWritableTermRef<'_> {
 
     fn push_bitstring_into(
         &self,
-        builder: &mut BinaryBuilder,
+        builder: &mut BinaryBuilder<'_>,
         size_bits: Option<usize>,
         unit: u32,
     ) -> Result<Result<u64, BuildError>, dreamvm_term::RegionSetTermProjectionRejection> {
@@ -366,7 +345,7 @@ impl SelectedWritableTermRef<'_> {
 
     fn push_integer_into(
         &self,
-        builder: &mut BinaryBuilder,
+        builder: &mut BinaryBuilder<'_>,
         bits: usize,
         flags: BuildFlags,
     ) -> Result<Result<(), BuildError>, dreamvm_term::RegionSetTermProjectionRejection> {
@@ -378,7 +357,7 @@ impl SelectedWritableTermRef<'_> {
 
     fn push_float_into(
         &self,
-        builder: &mut BinaryBuilder,
+        builder: &mut BinaryBuilder<'_>,
         bits: usize,
         flags: BuildFlags,
     ) -> Result<Result<(), BuildError>, dreamvm_term::RegionSetTermProjectionRejection> {
@@ -406,7 +385,7 @@ fn with_selected_writable_operand<R>(
     operand_index: usize,
     coordinate: &Operand,
     read: impl for<'term> FnOnce(
-        SelectedWritableTermRef<'term>,
+        crate::LexicalOperandRef<'term>,
     ) -> Result<R, dreamvm_term::RegionSetTermProjectionRejection>,
 ) -> Result<R, crate::WritableConstructionSettlementFailure> {
     let locus = holder
@@ -427,7 +406,7 @@ fn with_selected_writable_operand<R>(
                     let read = read
                         .take()
                         .expect("one resident operand invokes one lexical projection");
-                    output = Some(read(SelectedWritableTermRef::Resident(term)));
+                    output = Some(read(crate::LexicalOperandRef::Resident(term)));
                 })
                 .map_err(|_| crate::WritableConstructionSettlementFailure::HeapInstall)?;
             output
@@ -439,7 +418,7 @@ fn with_selected_writable_operand<R>(
             .activated_module()
             .operand(value)
             .map_err(|_| crate::WritableConstructionSettlementFailure::HeapInstall)?
-            .with_term_ref(|term| read(SelectedWritableTermRef::Activated(term)))
+            .with_term_ref(|term| read(crate::LexicalOperandRef::Activated(term)))
             .map_err(selected_projection_failure)?
             .map_err(selected_projection_failure),
         _ => Err(crate::WritableConstructionSettlementFailure::StaleRequest),
@@ -495,7 +474,7 @@ fn selected_writable_push_bitstring(
     terms: &dreamvm_process::ProcessTermContext<'_>,
     operand_index: usize,
     coordinate: &Operand,
-    builder: &mut BinaryBuilder,
+    builder: &mut BinaryBuilder<'_>,
     size_bits: Option<usize>,
     unit: u32,
 ) -> Result<Result<u64, BuildError>, crate::WritableConstructionSettlementFailure> {
@@ -509,7 +488,7 @@ fn selected_writable_push_integer(
     terms: &dreamvm_process::ProcessTermContext<'_>,
     operand_index: usize,
     coordinate: &Operand,
-    builder: &mut BinaryBuilder,
+    builder: &mut BinaryBuilder<'_>,
     bits: usize,
     flags: BuildFlags,
 ) -> Result<Result<(), BuildError>, crate::WritableConstructionSettlementFailure> {
@@ -523,7 +502,7 @@ fn selected_writable_push_float(
     terms: &dreamvm_process::ProcessTermContext<'_>,
     operand_index: usize,
     coordinate: &Operand,
-    builder: &mut BinaryBuilder,
+    builder: &mut BinaryBuilder<'_>,
     bits: usize,
     flags: BuildFlags,
 ) -> Result<Result<(), BuildError>, crate::WritableConstructionSettlementFailure> {
@@ -542,7 +521,7 @@ fn selected_writable_small(
     coordinate: &Operand,
 ) -> Result<Option<i64>, crate::WritableConstructionSettlementFailure> {
     with_selected_writable_operand(holder, terms, operand_index, coordinate, |term| {
-        term.small()
+        term.as_small()
     })
 }
 
@@ -1612,6 +1591,338 @@ fn segment_type_atom(seg: &BsConstructSegment) -> &'static str {
         BsConstructSegment::Utf8 { .. } => "utf8",
         BsConstructSegment::Utf16 { .. } => "utf16",
         BsConstructSegment::Utf32 { .. } => "utf32",
+    }
+}
+
+/// Pure admission outcomes for one fresh segment's complete bit extent.
+enum FreshSegmentSize {
+    Bits(usize),
+    Invalid,
+    Unsupported,
+}
+
+enum FreshBinaryPreparation<'buffer> {
+    Ready {
+        builder: BinaryBuilder<'buffer>,
+        copy_reductions: u32,
+    },
+    Invalid {
+        copy_reductions: u32,
+    },
+    Unsupported,
+}
+
+struct FreshBinaryInputs<'read, 'owner> {
+    process: &'read ProcessImpl,
+    module: &'read crate::ActivatedExecutionModule,
+    loan: &'read dreamvm_term::RegionSetTermReadLoan<'owner>,
+}
+
+#[allow(clippy::result_large_err)]
+impl FreshBinaryInputs<'_, '_> {
+    fn read<R>(
+        &self,
+        operand: &Operand,
+        read: impl for<'term> FnOnce(
+            crate::LexicalOperandRef<'term>,
+        )
+            -> Result<R, dreamvm_term::RegionSetTermProjectionRejection>,
+    ) -> Result<R, crate::InterpError> {
+        match operand {
+            Operand::Register(register) => {
+                let word = self.process.resident_process_word(*register)?;
+                self.loan
+                    .with_term_ref(word, |term| read(crate::LexicalOperandRef::Resident(term)))
+                    .map_err(|_| crate::InterpError::MalformedLexicalOperand)?
+                    .map_err(|_| crate::InterpError::MalformedLexicalOperand)
+            }
+            Operand::Literal(value) => self
+                .module
+                .operand(value)
+                .map_err(|_| crate::InterpError::ForeignActivatedOperand)?
+                .with_term_ref(|term| read(crate::LexicalOperandRef::Activated(term)))
+                .map_err(|_| crate::InterpError::MalformedLexicalOperand)?
+                .map_err(|_| crate::InterpError::MalformedLexicalOperand),
+        }
+    }
+
+    fn codepoint(&self, operand: &Operand) -> Result<Option<char>, crate::InterpError> {
+        Ok(self
+            .read(operand, |term| term.as_small())?
+            .and_then(|value| u32::try_from(value).ok())
+            .and_then(char::from_u32))
+    }
+
+    fn segment_bits(
+        &self,
+        segment: &BsConstructSegment,
+    ) -> Result<FreshSegmentSize, crate::InterpError> {
+        use FreshSegmentSize::{Bits, Invalid, Unsupported};
+        Ok(match segment {
+            BsConstructSegment::Integer { size, unit, .. }
+            | BsConstructSegment::Float { size, unit, .. }
+            | BsConstructSegment::Binary {
+                size: Some(size),
+                unit,
+                ..
+            } => match self.read(size, |term| term.as_small())? {
+                Some(value) if value >= 0 => (value as u64)
+                    .checked_mul(u64::from(*unit))
+                    .and_then(|bits| usize::try_from(bits).ok())
+                    .map_or(Unsupported, Bits),
+                Some(_) => Invalid,
+                None => {
+                    if self.read(size, |term| term.class())?
+                        == dreamvm_term::LexicalTermClass::Integer
+                    {
+                        Unsupported
+                    } else {
+                        Invalid
+                    }
+                }
+            },
+            BsConstructSegment::Binary {
+                size: None, value, ..
+            } => match self.read(value, |term| term.bitstring_bit_len())? {
+                Some(bits) => usize::try_from(bits).ok().map_or(Unsupported, Bits),
+                None => Invalid,
+            },
+            BsConstructSegment::String { bytes, .. } => {
+                bytes.len().checked_mul(8).map_or(Unsupported, Bits)
+            }
+            BsConstructSegment::Utf8 { value, .. } => self
+                .codepoint(value)?
+                .map_or(Invalid, |c| Bits(c.len_utf8() * 8)),
+            BsConstructSegment::Utf32 { value, .. } => {
+                self.codepoint(value)?.map_or(Invalid, |_| Bits(32))
+            }
+            BsConstructSegment::Utf16 { value, .. } => {
+                // Invalid UTF-16 uses OTP's unvalidated Eterm-word sizing.
+                // Keep its original geometry and error ordering authority.
+                self.codepoint(value)?
+                    .map_or(Unsupported, |c| Bits(c.len_utf16() * 16))
+            }
+            BsConstructSegment::Append { .. } => Unsupported,
+        })
+    }
+
+    fn valid_value(
+        &self,
+        segment: &BsConstructSegment,
+        bits: usize,
+    ) -> Result<bool, crate::InterpError> {
+        Ok(match segment {
+            BsConstructSegment::Integer { value, .. } => {
+                self.read(value, |term| term.class())? == dreamvm_term::LexicalTermClass::Integer
+            }
+            BsConstructSegment::Float { value, .. } => {
+                if !matches!(bits, 16 | 32 | 64)
+                    || !matches!(
+                        self.read(value, |term| term.class())?,
+                        dreamvm_term::LexicalTermClass::Integer
+                            | dreamvm_term::LexicalTermClass::Float
+                    )
+                {
+                    false
+                } else {
+                    matches!(
+                        self.read(value, |term| term.fconv_f64())?,
+                        dreamvm_term::LexicalFconvF64::Value(_)
+                    )
+                }
+            }
+            BsConstructSegment::Binary {
+                value, size, unit, ..
+            } => self
+                .read(value, |term| term.bitstring_bit_len())?
+                .is_some_and(|available| {
+                    bits as u64 <= available
+                        && (size.is_some() || bitstring_fits_unit(available, *unit))
+                }),
+            BsConstructSegment::Utf8 { value, .. }
+            | BsConstructSegment::Utf16 { value, .. }
+            | BsConstructSegment::Utf32 { value, .. } => self.codepoint(value)?.is_some(),
+            BsConstructSegment::String { .. } => true,
+            BsConstructSegment::Append { .. } => false,
+        })
+    }
+
+    fn prepare<'buffer>(
+        &self,
+        segments: &[BsConstructSegment],
+        inline: &'buffer mut [u8; 64],
+    ) -> Result<FreshBinaryPreparation<'buffer>, crate::InterpError> {
+        // Complete OTP's sizing phase before classifying any put failure.
+        let mut total = 0usize;
+        for segment in segments {
+            let bits = match self.segment_bits(segment)? {
+                FreshSegmentSize::Bits(bits) => bits,
+                FreshSegmentSize::Invalid => {
+                    return Ok(FreshBinaryPreparation::Invalid { copy_reductions: 0 });
+                }
+                FreshSegmentSize::Unsupported => return Ok(FreshBinaryPreparation::Unsupported),
+            };
+            let Some(next) = total.checked_add(bits).filter(|bits| *bits <= 4096 * 8) else {
+                return Ok(FreshBinaryPreparation::Unsupported);
+            };
+            total = next;
+        }
+        if total > 64 * 8 && !total.is_multiple_of(8) {
+            return Ok(FreshBinaryPreparation::Unsupported);
+        }
+        let mut copy_reductions = 0u32;
+        for segment in segments {
+            let FreshSegmentSize::Bits(bits) = self.segment_bits(segment)? else {
+                return Ok(FreshBinaryPreparation::Unsupported);
+            };
+            if !self.valid_value(segment, bits)? {
+                return Ok(FreshBinaryPreparation::Invalid { copy_reductions });
+            }
+            if matches!(segment, BsConstructSegment::Binary { .. }) {
+                copy_reductions += (bits as u64 / BITS_PER_REDUCTION) as u32;
+            }
+        }
+        let mut builder = if total <= 64 * 8 {
+            BinaryBuilder::try_with_borrowed_bit_capacity(inline, total)
+                .expect("the inline extent is prechecked")
+        } else {
+            match BinaryBuilder::try_with_selected_bit_capacity(total) {
+                Ok(builder) => builder,
+                Err(_) => return Ok(FreshBinaryPreparation::Unsupported),
+            }
+        };
+        for segment in segments {
+            let FreshSegmentSize::Bits(bits) = self.segment_bits(segment)? else {
+                return Ok(FreshBinaryPreparation::Unsupported);
+            };
+            let result = match segment {
+                BsConstructSegment::Integer { value, flags, .. } => self.read(value, |term| {
+                    term.push_integer_into(&mut builder, bits, build_flags(*flags))
+                })?,
+                BsConstructSegment::Float { value, flags, .. } => self.read(value, |term| {
+                    term.push_float_into(&mut builder, bits, build_flags(*flags))
+                })?,
+                BsConstructSegment::Binary {
+                    value, size, unit, ..
+                } => self
+                    .read(value, |term| {
+                        term.push_bitstring_into(&mut builder, size.as_ref().map(|_| bits), *unit)
+                    })?
+                    .map(|_| ()),
+                BsConstructSegment::String { bytes, .. } => builder.push_selected_bytes(bytes),
+                BsConstructSegment::Utf8 { value, .. } => {
+                    let value = self
+                        .read(value, |term| term.as_small())?
+                        .expect("codepoint admitted");
+                    builder.push_utf8_small(value)
+                }
+                BsConstructSegment::Utf16 { value, flags, .. } => {
+                    let value = self
+                        .read(value, |term| term.as_small())?
+                        .expect("codepoint admitted");
+                    builder.push_utf16_small(value, build_flags(*flags))
+                }
+                BsConstructSegment::Utf32 { value, flags, .. } => {
+                    let value = self
+                        .read(value, |term| term.as_small())?
+                        .expect("codepoint admitted");
+                    builder.push_utf32_small(value, build_flags(*flags))
+                }
+                BsConstructSegment::Append { .. } => unreachable!("fresh sizing refuses Append"),
+            };
+            if result.is_err() {
+                // The original EEP-54 owner remains the error authority.
+                return Ok(FreshBinaryPreparation::Unsupported);
+            }
+        }
+        debug_assert_eq!(builder.bit_len(), total);
+        Ok(FreshBinaryPreparation::Ready {
+            builder,
+            copy_reductions,
+        })
+    }
+}
+
+#[allow(clippy::result_large_err)]
+impl crate::Dispatcher<'_, '_, '_> {
+    pub(crate) fn try_bs_create_bin_inline(
+        &mut self,
+        fail: Label,
+        destination: dreamvm_ir::Register,
+        segments: &[BsConstructSegment],
+    ) -> Result<bool, crate::InterpError> {
+        if self.process.resident_writable_construction.is_some()
+            || segments
+                .iter()
+                .any(|segment| matches!(segment, BsConstructSegment::Append { .. }))
+        {
+            return Ok(false);
+        }
+        let Some(generation) = self.process.next_writable_construction_generation else {
+            return Ok(false);
+        };
+        let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context) else {
+            return Ok(false);
+        };
+        let mut inline = [0u8; 64];
+        terms.with_current_scope(|scope| {
+            if scope.is_encode_fenced() {
+                return Ok(false);
+            }
+            let prepared = scope.with_term_read_loan(|loan| {
+                FreshBinaryInputs {
+                    process: self.process,
+                    module: self.cur_module.activated_module(),
+                    loan,
+                }
+                .prepare(segments, &mut inline)
+            })?;
+            let (builder, copy_reductions) = match prepared {
+                FreshBinaryPreparation::Unsupported => return Ok(false),
+                FreshBinaryPreparation::Invalid { copy_reductions } => {
+                    if fail == Label::NO_FAIL {
+                        return Ok(false);
+                    }
+                    let target = resolve_label(self.cur_module.owner().module(), fail)?;
+                    self.process.charge_reductions(copy_reductions);
+                    self.process.next_writable_construction_generation = generation
+                        .get()
+                        .checked_add(1)
+                        .and_then(core::num::NonZeroU64::new);
+                    self.process.ip = target;
+                    return Ok(true);
+                }
+                FreshBinaryPreparation::Ready {
+                    builder,
+                    copy_reductions,
+                } => (builder, copy_reductions),
+            };
+            let bits = builder.bit_len();
+            let destination = self.process.reserve_operand_destination(destination)?;
+            let cold = usize::from(bits > 64 * 8);
+            let direct = if cold == 0 { 3 + bits.div_ceil(64) } else { 6 };
+            let built = scope
+                .with_young_built_term(direct, cold, move |cursor| {
+                    if cold == 0 {
+                        cursor.alloc_heap_bitstring(builder.as_bytes(), bits as u64)
+                    } else {
+                        let (bytes, observed) = builder.finish_bits();
+                        cursor.alloc_owned_heap_bitstring(bytes, observed)
+                    }
+                })
+                .map_err(|_| crate::WritableConstructionSettlementFailure::HeapInstall)?;
+            let Some(built) = built else {
+                return Ok(false);
+            };
+            built.publish_into(self.process.prepared_operand_destination_slot(destination));
+            self.process.charge_reductions(copy_reductions);
+            self.process.next_writable_construction_generation = generation
+                .get()
+                .checked_add(1)
+                .and_then(core::num::NonZeroU64::new);
+            self.process.ip += 1;
+            Ok(true)
+        })
     }
 }
 

@@ -539,6 +539,15 @@ unchanged for its existing complete-root plan fallback. The single-part
 request uses that same batch consumer; order and reduction receipts remain
 with the original continuation.
 
+Fitting fresh binary construction completes sizing and value validation under
+one immutable term loan before writing through the shared bit builder. Small
+outputs borrow stack bytes; larger bounded whole-byte outputs retain one
+prepared vector through the ordinary young lease/window writer. Source views
+end before heap publication. Per-segment copy debits keep OTP's truncation and
+successful-prefix rules. Unsupported input, capacity misses and no-fail error
+formatting retain canonical settlement. Invalid UTF-16 keeps its original raw
+word sizing and error-order authority. Append retains its writer-epoch owner.
+
 Binary construction first validates sizing and reserves the complete append
 tail, then performs ordered writes. Successful earlier append effects survive
 a later put failure, but the destination and IP do not publish success.

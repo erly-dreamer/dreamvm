@@ -5096,7 +5096,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// builder input and capacity errors.
     pub fn push_bitstring_into(
         &self,
-        builder: &mut BinaryBuilder,
+        builder: &mut BinaryBuilder<'_>,
         size_bits: Option<usize>,
         unit: u32,
     ) -> Result<Result<u64, BuildError>, RegionSetTermProjectionRejection> {
@@ -5114,7 +5114,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// builder input and capacity errors.
     pub fn push_integer_into(
         &self,
-        builder: &mut BinaryBuilder,
+        builder: &mut BinaryBuilder<'_>,
         bits: usize,
         flags: BuildFlags,
     ) -> Result<Result<(), BuildError>, RegionSetTermProjectionRejection> {
@@ -5132,7 +5132,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// builder input and capacity errors.
     pub fn push_float_into(
         &self,
-        builder: &mut BinaryBuilder,
+        builder: &mut BinaryBuilder<'_>,
         bits: usize,
         flags: BuildFlags,
     ) -> Result<Result<(), BuildError>, RegionSetTermProjectionRejection> {
