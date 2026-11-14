@@ -725,6 +725,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             });
         }
         if self.process.gates.resident_stateless_bif().is_none() {
+            if self.try_tail_bs_match(*fail, ctx, commands, module)? {
+                return Ok(DispatchStep::Continue);
+            }
             if self.try_scalar_bs_match(*fail, ctx, commands, module)? {
                 return Ok(DispatchStep::Continue);
             }
@@ -804,6 +807,128 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             )?;
             self.finish_resident_stateless_bif_replay()
         }
+    }
+
+    // OTP combines common scalar prefixes and tail extraction into BsMatch.
+    // Evaluate through the shared scalar authority, build the final view, then
+    // publish the original cursor and all destinations in bytecode order.
+    fn try_tail_bs_match(
+        &mut self,
+        fail: Label,
+        context: &Operand,
+        commands: &[BsMatchCommand],
+        module: &DreamModule,
+    ) -> Result<bool, InterpError> {
+        let Some((BsMatchCommand::GetTail { unit, dst, .. }, prefix)) = commands.split_last()
+        else {
+            return Ok(false);
+        };
+        if prefix.len() > 2 {
+            return Ok(false);
+        }
+        let Operand::Register(context) = context else {
+            return Ok(false);
+        };
+        let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context) else {
+            return Ok(false);
+        };
+        let Some(generation) = self.process.next_resident_stateless_bif_generation else {
+            return Ok(false);
+        };
+        let mut scalar = [None; 2];
+        let mut destinations = [*context; 4];
+        let mut count = 1;
+        for (index, command) in prefix.iter().enumerate() {
+            let Some(prepared) = ScalarBinaryMatchCommand::from_ir(command) else {
+                return Ok(false);
+            };
+            scalar[index] = Some(prepared);
+            if let BsMatchCommand::Integer { dst, .. } = command {
+                destinations[count] = *dst;
+                count += 1;
+            }
+        }
+        destinations[count] = *dst;
+        let mut prepared_destinations = [None; 4];
+        for (slot, destination) in prepared_destinations
+            .iter_mut()
+            .zip(&destinations[..=count])
+        {
+            *slot = Some(self.process.reserve_operand_destination(*destination)?);
+        }
+        let word = self.process.resident_process_word(*context)?;
+        let mut scratch = [self.process.nil_word; 2];
+        let prepared = terms
+            .with_term_read_loan(|loan| {
+                let Some(mut context) = loan.borrow_scalar_binary_context(word)? else {
+                    return Ok(None);
+                };
+                context.with_source(|source| {
+                    let mut result = evaluate_scalar_match_commands(
+                        scalar[..prefix.len()].iter().copied(),
+                        count - 1,
+                        source,
+                        &mut scratch,
+                    )
+                    .map_err(|_| {
+                        dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed
+                    })?;
+                    if matches!(result, ScalarMatchEvaluation::Matched(_))
+                        && *unit > 1
+                        && !source.bits_remaining().is_multiple_of(u64::from(*unit))
+                    {
+                        result = ScalarMatchEvaluation::Mismatch;
+                    }
+                    Ok((Some((result, source.bit_position())), false))
+                })
+            })
+            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+        let Some((result, position)) = prepared else {
+            return Ok(false);
+        };
+        match result {
+            ScalarMatchEvaluation::BeforeInstruction => return Ok(false),
+            ScalarMatchEvaluation::Mismatch => {
+                if fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                }
+                self.process.ip = resolve_label(module, fail)?;
+            }
+            ScalarMatchEvaluation::Matched(_) => {
+                let built = terms
+                    .with_current_scope(|scope| {
+                        if scope.is_encode_fenced() {
+                            return Ok(None);
+                        }
+                        scope.with_young_cursor(|cursor| {
+                            cursor.try_alloc_binary_match_tail_from_position(word, position)
+                        })
+                    })
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let Some(Some(tail)) = built else {
+                    return Ok(false);
+                };
+                publish_vm_match_cursor(terms, word, position)?;
+                for (index, destination) in prepared_destinations[..=count].iter().enumerate() {
+                    let value = if index == 0 {
+                        word
+                    } else if index == count {
+                        tail
+                    } else {
+                        scratch[index - 1]
+                    };
+                    *self.process.prepared_operand_destination_slot(
+                        destination.expect("destination admitted"),
+                    ) = value;
+                }
+                self.process.ip += 1;
+            }
+        }
+        self.process.next_resident_stateless_bif_generation = generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+        Ok(true)
     }
 
     /// Complete a fitting scalar command pair without a retained build or
@@ -974,41 +1099,39 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     });
                 }
             };
-            if self.process.gates.resident_stateless_bif().is_none() {
-                if let (Some(terms), Some(generation)) = (
+            if self.process.gates.resident_stateless_bif().is_none()
+                && let (Some(terms), Some(generation)) = (
                     self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context),
                     self.process.next_resident_stateless_bif_generation,
-                ) {
-                    let position = with_lexical_operand(
-                        pos,
-                        self.process,
-                        self.cur_module.activated_module(),
-                        terms,
-                        |term| {
-                            term.as_small()
-                                .map_err(|_| ResidentStatelessBifFailure::Dispatch.into())
-                        },
-                    )?;
-                    if let Some(position) =
-                        position.and_then(|position| u64::try_from(position).ok())
-                    {
-                        let word = self.process.resident_process_word(context)?;
-                        let updated = terms
-                            .with_term_read_loan(|loan| {
-                                loan.with_term_ref(word, |term| {
-                                    term.set_binary_match_position(position)
-                                })
+                )
+            {
+                let position = with_lexical_operand(
+                    pos,
+                    self.process,
+                    self.cur_module.activated_module(),
+                    terms,
+                    |term| {
+                        term.as_small()
+                            .map_err(|_| ResidentStatelessBifFailure::Dispatch.into())
+                    },
+                )?;
+                if let Some(position) = position.and_then(|position| u64::try_from(position).ok()) {
+                    let word = self.process.resident_process_word(context)?;
+                    let updated = terms
+                        .with_term_read_loan(|loan| {
+                            loan.with_term_ref(word, |term| {
+                                term.set_binary_match_position(position)
                             })
-                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
-                            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
-                        if updated {
-                            self.process.next_resident_stateless_bif_generation = generation
-                                .get()
-                                .checked_add(1)
-                                .and_then(core::num::NonZeroU64::new);
-                            self.process.ip += 1;
-                            return Ok(DispatchStep::Continue);
-                        }
+                        })
+                        .map_err(|_| ResidentStatelessBifFailure::Dispatch)?
+                        .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                    if updated {
+                        self.process.next_resident_stateless_bif_generation = generation
+                            .get()
+                            .checked_add(1)
+                            .and_then(core::num::NonZeroU64::new);
+                        self.process.ip += 1;
+                        return Ok(DispatchStep::Continue);
                     }
                 }
             }

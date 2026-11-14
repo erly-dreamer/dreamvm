@@ -82,9 +82,9 @@ fn fitting_borrowed_binary_builds_need_no_allocation_or_cold_seat() {
 fn cursor_match_context_and_tail_keep_bits_and_source_through_collection() {
     let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
-    for (bytes, bits, position, width, expected) in [
-        (vec![0xd6, 0xa8], 13, 4, 9, 0xd5),
-        (vec![0xa5; 257], 2056, 3, 8, 0x2d),
+    for (bytes, bits, position, width, expected, later_width, later_expected) in [
+        (vec![0xd6, 0xa8], 13, 4, 9, 0xd5, 8, 0xd5),
+        (vec![0xa5; 257], 2056, 3, 8, 0x2d, 8, 0x5a),
     ] {
         let mut owner = RegionSetOwner::new_empty(&lease).unwrap();
         let mut scratch = RegionSetGcScratch::default();
@@ -106,7 +106,7 @@ fn cursor_match_context_and_tail_keep_bits_and_source_through_collection() {
         let mut state = RegionSetSegmentState::default();
         let mut segment = owner.open_segment(&mut state);
         assert!(segment.reserve_cold_slots(2).unwrap());
-        let ((context, tail), _) = segment
+        let ((context, tail, later), _) = segment
             .with_young_cursor(|cursor| {
                 let binary = cursor.alloc_heap_bitstring(&bytes, bits)?;
                 let context = cursor.try_alloc_binary_match_context(binary)?.unwrap();
@@ -117,12 +117,21 @@ fn cursor_match_context_and_tail_keep_bits_and_source_through_collection() {
                         .unwrap()
                 );
                 let tail = cursor.try_alloc_binary_match_tail(context)?.unwrap();
-                Ok((context, tail))
+                let later = cursor
+                    .try_alloc_binary_match_tail_from_position(context, position + 1)?
+                    .unwrap();
+                assert_eq!(
+                    cursor
+                        .with_term_ref(context, |term| term.binary_match_position())
+                        .unwrap()
+                        .unwrap(),
+                    Some(position)
+                );
+                Ok((context, tail, later))
             })
             .unwrap()
             .unwrap();
-        let mut roots = [context, tail];
-        drop(segment);
+        let mut roots = [context, tail, later];
         for kind in [
             RegionSetCollectionKind::Minor,
             RegionSetCollectionKind::Full,
@@ -155,6 +164,16 @@ fn cursor_match_context_and_tail_keep_bits_and_source_through_collection() {
                     assert_eq!(term.bitstring_bit_len().unwrap(), Some(bits - position));
                     let mut source = term.prepare_binary_match_source().unwrap().unwrap();
                     assert_eq!(source.get_unsigned_small_be(width), Some(expected));
+                })
+                .unwrap();
+            segment
+                .with_term_ref(roots[2], |term| {
+                    assert_eq!(term.bitstring_bit_len().unwrap(), Some(bits - position - 1));
+                    let mut source = term.prepare_binary_match_source().unwrap().unwrap();
+                    assert_eq!(
+                        source.get_unsigned_small_be(later_width),
+                        Some(later_expected)
+                    );
                 })
                 .unwrap();
         }

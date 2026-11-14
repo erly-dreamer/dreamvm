@@ -1007,6 +1007,27 @@ impl<'seg> YoungCursor<'seg> {
         &mut self,
         context: ExecutionWord,
     ) -> Result<Option<ExecutionWord>, YoungAllocError> {
+        self.alloc_binary_match_tail_at(context, None)
+    }
+
+    /// Extract a tail prepared at a later position in the current context.
+    /// This does not publish that position; the caller commits the original
+    /// cursor only after its complete output cohort succeeds.
+    /// # Errors
+    /// Rejects a position before the current cursor, malformed storage or capacity.
+    pub fn try_alloc_binary_match_tail_from_position(
+        &mut self,
+        context: ExecutionWord,
+        position: u64,
+    ) -> Result<Option<ExecutionWord>, YoungAllocError> {
+        self.alloc_binary_match_tail_at(context, Some(position))
+    }
+
+    fn alloc_binary_match_tail_at(
+        &mut self,
+        context: ExecutionWord,
+        prepared_position: Option<u64>,
+    ) -> Result<Option<ExecutionWord>, YoungAllocError> {
         let Some(CursorBinaryMatchWindow {
             space,
             start,
@@ -1018,6 +1039,11 @@ impl<'seg> YoungCursor<'seg> {
         else {
             return Ok(None);
         };
+        let next_position = prepared_position.unwrap_or(position);
+        if next_position < position || next_position > end {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        let position = next_position;
         let bits = end - position;
         if bits <= BINARY_INLINE_BITS_LIMIT {
             let mut bytes = [0u8; 64];

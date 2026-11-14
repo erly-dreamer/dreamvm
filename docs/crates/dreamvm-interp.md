@@ -522,8 +522,10 @@ original holder path in charge. Broader command lists keep that same path.
 
 Fitting register-backed match start and tail extraction use that scope's young
 writer before preparing an escaping match holder. Capacity misses and unsupported
-backing preserve canonical settlement. Match-position updates on existing
-contexts use the original checked setter, so aliases observe one cursor without
+backing preserve canonical settlement. A combined BsMatch with a fitting scalar
+prefix and final GetTail uses the same scalar evaluator and tail writer; only
+the prefix advances the original cursor after every result is ready.
+Match-position updates on existing contexts use the original checked setter, so aliases observe one cursor without
 a prepared result cohort. Operand reads precede destination publication.
 
 Binary matching restores its entry cursor and commits no partial destination
