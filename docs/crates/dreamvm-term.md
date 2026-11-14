@@ -395,6 +395,13 @@ full-hash collisions retain all remaining routing levels before the
 collision tuple. Routing hashes qualified keys with the pinned OTP internal
 stream, including the continuous state through nested maps and the actual
 typed HAMT nodes of each source.
+Immutable literal forests resolve their root owner coordinates during
+preparation. Inline roots continue borrowing their original immediate payload;
+resolved descriptors retain no self-reference or additional payload owner.
+Their backing participates in semantic workspace admission and retained-byte
+accounting. Bounded activated HAMT queries project the leaf already borrowed
+from the checked map instead of resolving its route again.
+
 Canonical map births use Flat nodes through the Flat limit and actual HAMT
 nodes above it. Copy and module-literal preparation use the same admitted
 route layout for hashing and output. An immutable Fragment whose older

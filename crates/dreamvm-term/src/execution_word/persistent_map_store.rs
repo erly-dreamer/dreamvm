@@ -7912,6 +7912,8 @@ pub(super) enum PersistentLiteralProjection<'source> {
 )]
 pub(super) struct PersistentSemanticForest {
     roots: Box<[PersistentRoot]>,
+    // Immutable owner coordinates; immediate payloads remain borrowed from roots.
+    resolved_objects: Box<[Option<PreparedSemanticObject>]>,
     cohort_census: PersistentSemanticRootCensus,
     fragment_edges: Box<[PersistentFragmentSemanticEdge]>,
     nested_stores: Box<[PersistentNestedStoreEdge]>,
@@ -8366,23 +8368,8 @@ impl PersistentSemanticPlan {
         >,
         dense_nested_schedule: Option<&'source PersistentDenseNestedSemanticSchedule>,
     ) -> Result<PreparedSemanticSource<'source>, PersistentMapRejection> {
-        let (nested_store_indices, nested_orders, nested_entry_checkpoints, nested_order_indices) =
-            dense_nested_schedule.map_or(
-                (
-                    &self.nested_store_indices,
-                    self.nested_orders.as_ref(),
-                    self.nested_entry_checkpoints.as_ref(),
-                    self.nested_order_indices.as_ref(),
-                ),
-                |dense| {
-                    (
-                        &dense.store_indices,
-                        dense.orders.as_ref(),
-                        dense.entry_checkpoints.as_ref(),
-                        dense.order_indices.as_ref(),
-                    )
-                },
-            );
+        let nested_store_indices =
+            dense_nested_schedule.map_or(&self.nested_store_indices, |dense| &dense.store_indices);
         let prepared_root = match root.project()? {
             PersistentRootProjection::Inline(immediate) => PreparedSemanticRoot::Inline(immediate),
             PersistentRootProjection::Fragment { resolved, .. } => {
@@ -8424,7 +8411,43 @@ impl PersistentSemanticPlan {
                 ))
             }
         };
-        Ok(PreparedSemanticSource {
+        Ok(self.source_from_prepared_root(
+            prepared_root,
+            fragment_edges,
+            nested_stores,
+            fragment_map_store_overrides,
+            dense_nested_schedule,
+        ))
+    }
+
+    fn source_from_prepared_root<'source>(
+        &'source self,
+        prepared_root: PreparedSemanticRoot<'source>,
+        fragment_edges: &'source [PersistentFragmentSemanticEdge],
+        nested_stores: &'source [PersistentNestedStoreEdge],
+        fragment_map_store_overrides: Option<
+            &'source SemanticTable<(SemanticFragmentOwnerLocus, ResolvedFragmentRoot), usize>,
+        >,
+        dense_nested_schedule: Option<&'source PersistentDenseNestedSemanticSchedule>,
+    ) -> PreparedSemanticSource<'source> {
+        let (nested_store_indices, nested_orders, nested_entry_checkpoints, nested_order_indices) =
+            dense_nested_schedule.map_or(
+                (
+                    &self.nested_store_indices,
+                    self.nested_orders.as_ref(),
+                    self.nested_entry_checkpoints.as_ref(),
+                    self.nested_order_indices.as_ref(),
+                ),
+                |dense| {
+                    (
+                        &dense.store_indices,
+                        dense.orders.as_ref(),
+                        dense.entry_checkpoints.as_ref(),
+                        dense.order_indices.as_ref(),
+                    )
+                },
+            );
+        PreparedSemanticSource {
             root: prepared_root,
             owners: PreparedSemanticOwners::Dense {
                 fragment_edges,
@@ -8443,7 +8466,7 @@ impl PersistentSemanticPlan {
             nested_orders: PreparedNestedOrders::Canonical(nested_orders),
             nested_entry_checkpoints,
             nested_order_indices,
-        })
+        }
     }
 
     fn retained_known_payload_bytes(&self) -> usize {
@@ -8620,9 +8643,41 @@ impl PersistentSemanticForest {
             PersistentSemanticPlan::finish(&mut workspace, budget)?;
         let fragment_map_store_overrides =
             core::mem::take(&mut workspace.fragment_map_store_overrides);
+        let mut resolved_objects = Vec::new();
+        preparation_scratch.reserve_vec(
+            &mut resolved_objects,
+            roots.len(),
+            true,
+            "semantic forest resolved roots",
+        )?;
+        for root in roots.iter() {
+            let source = plan.prepared_source(
+                root,
+                &fragment_edges,
+                &nested_stores,
+                Some(&fragment_map_store_overrides),
+                dense_nested_schedule.as_ref(),
+            )?;
+            resolved_objects.push(match source.root {
+                PreparedSemanticRoot::Inline(_) => None,
+                PreparedSemanticRoot::Object(object) => Some(object),
+            });
+        }
+        let resolved_objects = finish_semantic_exact_box(
+            resolved_objects,
+            "semantic forest resolved roots box",
+            Some(budget),
+        )?;
         let retained_known_payload_bytes = roots
             .len()
             .checked_mul(size_of::<PersistentRoot>())
+            .and_then(|bytes| {
+                bytes.checked_add(
+                    resolved_objects
+                        .len()
+                        .checked_mul(size_of::<Option<PreparedSemanticObject>>())?,
+                )
+            })
             .and_then(|bytes| {
                 bytes.checked_add(
                     fragment_edges
@@ -8656,6 +8711,7 @@ impl PersistentSemanticForest {
         drop(preparation_scratch);
         Ok(Self {
             roots,
+            resolved_objects,
             cohort_census,
             fragment_edges,
             nested_stores,
@@ -8974,15 +9030,30 @@ impl PersistentSemanticForest {
         &self,
         index: usize,
     ) -> Result<PreparedSemanticSource<'_>, PersistentMapRejection> {
-        self.plan.prepared_source(
-            self.roots
-                .get(index)
-                .ok_or(PersistentMapRejection::InvalidFragmentRoot)?,
+        let resolved = self
+            .resolved_objects
+            .get(index)
+            .ok_or(PersistentMapRejection::InvalidFragmentRoot)?;
+        let root = match resolved {
+            Some(object) => PreparedSemanticRoot::Object(*object),
+            None => {
+                let root = self
+                    .roots
+                    .get(index)
+                    .ok_or(PersistentMapRejection::InvalidFragmentRoot)?;
+                let PersistentRootProjection::Inline(immediate) = root.project()? else {
+                    return Err(PersistentMapRejection::InvalidFragmentProjection);
+                };
+                PreparedSemanticRoot::Inline(immediate)
+            }
+        };
+        Ok(self.plan.source_from_prepared_root(
+            root,
             &self.fragment_edges,
             &self.nested_stores,
             Some(&self.fragment_map_store_overrides),
             self.dense_nested_schedule.as_ref(),
-        )
+        ))
     }
 
     /// Borrow the original published HAMT for a Fragment map locus.
@@ -9187,6 +9258,15 @@ impl ExactMapKeySemanticSource for PersistentSemanticForestRoot<'_> {
 }
 
 impl PersistentSemanticForestRoot<'_> {
+    pub(super) fn map_entry_value<'a>(
+        &'a self,
+        root: &'a PersistentRoot,
+    ) -> Result<SemanticValue<'a, PreparedSemanticObject>, PersistentMapRejection> {
+        self.forest
+            .source_for(self.root)?
+            .persistent_root_value(root)
+    }
+
     pub(super) fn borrowed_map_store(
         &self,
         object: PreparedSemanticObject,

@@ -162,7 +162,6 @@ impl<'map> ActivatedModuleLiteralTermRef<'map> {
                 return Ok(ActivatedInlineMapQuery::Undecided);
             };
             let mut node = root_node;
-            let mut path = crate::execution_word::otp_internal_hash::OtpMapHashPath::ROOT;
             let mut depth = 0_usize;
             loop {
                 if let Some(bitmap) = node.physical_bitmap() {
@@ -177,20 +176,14 @@ impl<'map> ActivatedModuleLiteralTermRef<'map> {
                     let index = (bitmap & bit.wrapping_sub(1)).count_ones() as usize;
                     match node.child(index) {
                         Some(crate::otp_hamt::OtpHamtHashChild::Node(child)) => {
-                            path = path.child(index)?;
                             node = child;
                             depth += 1;
                         }
-                        Some(crate::otp_hamt::OtpHamtHashChild::Entry(_)) => {
+                        Some(crate::otp_hamt::OtpHamtHashChild::Entry(entry)) => {
                             if !work.charge(1) {
                                 return Ok(ActivatedInlineMapQuery::Undecided);
                             }
-                            let stored = self.map_hash_entry_at(
-                                map_object,
-                                path,
-                                index,
-                                crate::execution_word::otp_internal_hash::OtpHashEntryRole::Key,
-                            )?;
+                            let stored = self.map_entry_value(entry.key())?;
                             return match semantic_values_equal_bounded(
                                 self,
                                 stored,
@@ -202,12 +195,7 @@ impl<'map> ActivatedModuleLiteralTermRef<'map> {
                                 None => Ok(ActivatedInlineMapQuery::Undecided),
                                 Some(false) => Ok(ActivatedInlineMapQuery::Absent),
                                 Some(true) => {
-                                    let value = self.map_hash_entry_at(
-                                        map_object,
-                                        path,
-                                        index,
-                                        crate::execution_word::otp_internal_hash::OtpHashEntryRole::Value,
-                                    )?;
+                                    let value = self.map_entry_value(entry.value())?;
                                     Ok(ActivatedInlineMapQuery::Present(
                                         Self::classify_inline_value(value),
                                     ))
@@ -222,12 +210,12 @@ impl<'map> ActivatedModuleLiteralTermRef<'map> {
                         if !work.charge(1) {
                             return Ok(ActivatedInlineMapQuery::Undecided);
                         }
-                        let stored = self.map_hash_entry_at(
-                            map_object,
-                            path,
-                            index,
-                            crate::execution_word::otp_internal_hash::OtpHashEntryRole::Key,
-                        )?;
+                        let Some(crate::otp_hamt::OtpHamtHashChild::Entry(entry)) =
+                            node.child(index)
+                        else {
+                            return Err(PersistentMapRejection::InvalidFragmentProjection);
+                        };
+                        let stored = self.map_entry_value(entry.key())?;
                         match semantic_values_equal_bounded(
                             self,
                             stored,
@@ -239,12 +227,7 @@ impl<'map> ActivatedModuleLiteralTermRef<'map> {
                             None => return Ok(ActivatedInlineMapQuery::Undecided),
                             Some(false) => {}
                             Some(true) => {
-                                let value = self.map_hash_entry_at(
-                                    map_object,
-                                    path,
-                                    index,
-                                    crate::execution_word::otp_internal_hash::OtpHashEntryRole::Value,
-                                )?;
+                                let value = self.map_entry_value(entry.value())?;
                                 return Ok(ActivatedInlineMapQuery::Present(
                                     Self::classify_inline_value(value),
                                 ));

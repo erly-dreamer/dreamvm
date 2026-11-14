@@ -1277,6 +1277,17 @@ impl ActivatedModuleLiteralSelection<'_> {
 }
 
 impl ActivatedModuleLiteralTermRef<'_> {
+    // Only a leaf borrowed from this term's checked HAMT enters here.
+    pub(in crate::execution_word) fn map_entry_value<'a>(
+        &'a self,
+        root: &'a PersistentRoot,
+    ) -> Result<SemanticValue<'a, PreparedSemanticObject>, PersistentMapRejection> {
+        let ActivatedModuleLiteralTermSource::Forest(source) = &self.source else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        source.map_entry_value(root)
+    }
+
     pub(in crate::execution_word) fn borrowed_exact_map_store(
         &self,
         object: PreparedSemanticObject,
