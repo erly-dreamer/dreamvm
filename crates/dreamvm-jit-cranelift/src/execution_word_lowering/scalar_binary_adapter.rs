@@ -19,6 +19,7 @@ pub(crate) struct ScalarBinaryInvocation<'loan, 'reader, 'owner, 'effect> {
     sites: &'loan [NativeScalarBinarySite],
     epoch: u64,
     incident: Option<ScalarBinaryIncident>,
+    cached_context: Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>,
 }
 
 impl<'loan, 'reader, 'owner, 'effect> ScalarBinaryInvocation<'loan, 'reader, 'owner, 'effect> {
@@ -33,11 +34,13 @@ impl<'loan, 'reader, 'owner, 'effect> ScalarBinaryInvocation<'loan, 'reader, 'ow
             sites,
             epoch,
             incident: None,
+            cached_context: None,
         })
     }
 
     /// Return the closed generated-body status. A non-success scratch prefix
     /// is never observed. The first incident remains owned until settlement.
+    #[inline]
     pub(crate) fn invoke(
         &mut self,
         ordinal: u64,
@@ -47,6 +50,7 @@ impl<'loan, 'reader, 'owner, 'effect> ScalarBinaryInvocation<'loan, 'reader, 'ow
         let reader = self.reader;
         let sites = self.sites;
         let epoch = self.epoch;
+        let cached_context = &mut self.cached_context;
         let status = contain(&mut self.incident, || {
             if reader.code_epoch().load(Ordering::Acquire) != epoch
                 || !reader.argument_forwarding_observers_current()
@@ -62,16 +66,22 @@ impl<'loan, 'reader, 'owner, 'effect> ScalarBinaryInvocation<'loan, 'reader, 'ow
                 .classify_execution_storage(proof.object_word(input))
                 .map_err(|_| ())?;
             #[cfg(all(test, feature = "test-observability"))]
-            let before = reader.observe_scalar_binary_position(word).ok().flatten();
+            let before = reader
+                .observe_scalar_binary_position_with_cache(word, cached_context)
+                .ok()
+                .flatten();
             let outcome = reader
-                .evaluate_scalar_binary_site(site, word, scratch)
+                .evaluate_scalar_binary_site_with_cache(site, word, cached_context, scratch)
                 .map_err(|_| ())?;
             #[cfg(all(test, feature = "test-observability"))]
             if matches!(
                 outcome,
                 NativeScalarBinaryOutcome::Mismatch | NativeScalarBinaryOutcome::BeforeInstruction
             ) {
-                let after = reader.observe_scalar_binary_position(word).ok().flatten();
+                let after = reader
+                    .observe_scalar_binary_position_with_cache(word, cached_context)
+                    .ok()
+                    .flatten();
                 crate::native_code_service::execution_word_invocation::observation::record_scalar_rollback(site, outcome, before, after);
             }
             Ok(outcome)

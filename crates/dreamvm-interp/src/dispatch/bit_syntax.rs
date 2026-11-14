@@ -104,6 +104,108 @@ impl ScalarBinaryMatchCommand {
     }
 }
 
+/// Execute one prepared scalar binary command, returning `Some(outcome)` to
+/// short-circuit on mismatch or non-Small fallback.
+#[inline]
+fn evaluate_scalar_match_command(
+    command: ScalarBinaryMatchCommand,
+    proof: &dreamvm_term::ExecutionWordProof,
+    source: &mut dreamvm_term::ResidentBinaryMatchSource<'_>,
+    scratch: &mut [ProcessWord],
+    count: &mut usize,
+) -> Result<Option<ScalarMatchEvaluation>, ResidentStatelessBifFailure> {
+    let matched = match command {
+        ScalarBinaryMatchCommand::NeverMatches => false,
+        ScalarBinaryMatchCommand::EnsureAtLeast { size, unit } => {
+            let remaining = source.bits_remaining();
+            remaining >= size && (unit <= 1 || (remaining - size).is_multiple_of(u64::from(unit)))
+        }
+        ScalarBinaryMatchCommand::EnsureExactly { stride } => source.bits_remaining() == stride,
+        ScalarBinaryMatchCommand::Integer { bits } => {
+            if *count >= scratch.len() {
+                return Err(ResidentStatelessBifFailure::Dispatch);
+            }
+            if bits > source.bits_remaining() {
+                false
+            } else {
+                let Some(value) = source.get_unsigned_small_be(bits) else {
+                    // A valid non-Small result is a frontier, not mismatch.
+                    return Ok(Some(ScalarMatchEvaluation::BeforeInstruction));
+                };
+                scratch[*count] = proof
+                    .small(value)
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                *count += 1;
+                true
+            }
+        }
+        ScalarBinaryMatchCommand::Eq { bits, value } => source.match_integer(bits, value),
+        ScalarBinaryMatchCommand::Skip { stride } => source.skip(stride),
+    };
+    if !matched {
+        return Ok(Some(ScalarMatchEvaluation::Mismatch));
+    }
+    Ok(None)
+}
+
+/// Evaluate a slice of prepared scalar match commands before committing the cursor.
+#[inline]
+pub(crate) fn evaluate_scalar_match_slice(
+    commands: &[ScalarBinaryMatchCommand],
+    expected_values: usize,
+    source: &mut dreamvm_term::ResidentBinaryMatchSource<'_>,
+    scratch: &mut [ProcessWord],
+) -> Result<ScalarMatchEvaluation, ResidentStatelessBifFailure> {
+    let proof = dreamvm_term::execution_word_proof();
+    if expected_values == 1 && !scratch.is_empty() {
+        match commands {
+            [
+                ScalarBinaryMatchCommand::EnsureAtLeast { size, unit },
+                ScalarBinaryMatchCommand::Integer { bits },
+            ]
+            | [
+                ScalarBinaryMatchCommand::EnsureAtLeast { size, unit },
+                ScalarBinaryMatchCommand::Integer { bits },
+                ScalarBinaryMatchCommand::Skip { .. },
+            ] => {
+                let remaining = source.bits_remaining();
+                if remaining < *size
+                    || (*unit > 1 && !(remaining - *size).is_multiple_of(u64::from(*unit)))
+                    || *bits > remaining
+                {
+                    return Ok(ScalarMatchEvaluation::Mismatch);
+                }
+                let Some(value) = source.get_unsigned_small_be(*bits) else {
+                    // A valid non-Small result is a frontier, not mismatch.
+                    return Ok(ScalarMatchEvaluation::BeforeInstruction);
+                };
+                scratch[0] = proof
+                    .small(value)
+                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                if let [_, _, ScalarBinaryMatchCommand::Skip { stride }] = commands
+                    && !source.skip(*stride)
+                {
+                    return Ok(ScalarMatchEvaluation::Mismatch);
+                }
+                return Ok(ScalarMatchEvaluation::Matched(1));
+            }
+            _ => {}
+        }
+    }
+    let mut count = 0;
+    for &command in commands {
+        if let Some(early) =
+            evaluate_scalar_match_command(command, &proof, source, scratch, &mut count)?
+        {
+            return Ok(early);
+        }
+    }
+    if count != expected_values {
+        return Err(ResidentStatelessBifFailure::Dispatch);
+    }
+    Ok(ScalarMatchEvaluation::Matched(count))
+}
+
 /// Prepare all writes before the source owner commits its original cursor.
 pub(crate) fn evaluate_scalar_match_commands(
     commands: impl Iterator<Item = Option<ScalarBinaryMatchCommand>>,
@@ -114,37 +216,11 @@ pub(crate) fn evaluate_scalar_match_commands(
     let proof = dreamvm_term::execution_word_proof();
     let mut count = 0;
     for command in commands {
-        let matched = match command.ok_or(ResidentStatelessBifFailure::Dispatch)? {
-            ScalarBinaryMatchCommand::NeverMatches => false,
-            ScalarBinaryMatchCommand::EnsureAtLeast { size, unit } => {
-                source.bits_remaining() >= size
-                    && (unit <= 1
-                        || (source.bits_remaining() - size).is_multiple_of(u64::from(unit)))
-            }
-            ScalarBinaryMatchCommand::EnsureExactly { stride } => source.bits_remaining() == stride,
-            ScalarBinaryMatchCommand::Integer { bits } => {
-                if count >= scratch.len() {
-                    return Err(ResidentStatelessBifFailure::Dispatch);
-                }
-                if bits > source.bits_remaining() {
-                    false
-                } else {
-                    let Some(value) = source.get_unsigned_small_be(bits) else {
-                        // A valid non-Small result is a frontier, not mismatch.
-                        return Ok(ScalarMatchEvaluation::BeforeInstruction);
-                    };
-                    scratch[count] = proof
-                        .small(value)
-                        .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
-                    count += 1;
-                    true
-                }
-            }
-            ScalarBinaryMatchCommand::Eq { bits, value } => source.match_integer(bits, value),
-            ScalarBinaryMatchCommand::Skip { stride } => source.skip(stride),
-        };
-        if !matched {
-            return Ok(ScalarMatchEvaluation::Mismatch);
+        let command = command.ok_or(ResidentStatelessBifFailure::Dispatch)?;
+        if let Some(early) =
+            evaluate_scalar_match_command(command, &proof, source, scratch, &mut count)?
+        {
+            return Ok(early);
         }
     }
     if count != expected_values {

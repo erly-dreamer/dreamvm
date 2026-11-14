@@ -712,6 +712,7 @@ pub(super) struct NativeArgumentForwardingObserver<'observer> {
 }
 
 impl NativeArgumentForwardingObserver<'_> {
+    #[inline]
     pub(super) fn is_current(self) -> bool {
         self.vm
             .selected_trace_pattern_generation
@@ -4299,7 +4300,38 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         if site.source.function.module != owner.module().semantic_identity() {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
-        let mut cached = self.binary_context(word)?;
+        let mut cached = self.binary.borrow_mut();
+        self.evaluate_scalar_binary_site_with_cache(site, word, &mut cached, scratch)
+    }
+
+    /// Evaluate one sealed scalar site using an invocation-owned cursor cache.
+    /// The caller must supply sites already bound to this reader's exact
+    /// callable module (`CodeBindingLease::scalar_binary_sites_for_reader`).
+    ///
+    /// # Errors
+    /// Rejects a malformed owner word or cursor state.
+    #[doc(hidden)]
+    #[inline]
+    pub fn evaluate_scalar_binary_site_with_cache(
+        &self,
+        site: &NativeScalarBinarySite,
+        word: ProcessWord,
+        cached: &mut Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>,
+        scratch: &mut [ProcessWord; INTEGER_RUNNING_X_WORDS],
+    ) -> Result<NativeScalarBinaryOutcome, NativeLocalCallEntryRefusal> {
+        debug_assert_eq!(
+            site.source.function.module,
+            self.request.owner.module().semantic_identity()
+        );
+        if cached
+            .as_ref()
+            .is_none_or(|context| !context.matches_word(word))
+        {
+            *cached = self
+                .terms
+                .borrow_scalar_binary_context(word)
+                .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
+        }
         let Some(context) = cached.as_mut() else {
             return Ok(NativeScalarBinaryOutcome::BeforeInstruction);
         };
@@ -4312,8 +4344,8 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         };
         context
             .with_source(|source| {
-                let evaluated = crate::dispatch::bit_syntax::evaluate_scalar_match_commands(
-                    commands.iter().copied().map(Some),
+                let evaluated = crate::dispatch::bit_syntax::evaluate_scalar_match_slice(
+                    commands,
                     destinations.len() - 1,
                     source,
                     scratch,
@@ -4342,7 +4374,32 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         &self,
         word: ProcessWord,
     ) -> Result<Option<u64>, NativeLocalCallEntryRefusal> {
-        let mut cached = self.binary_context(word)?;
+        let mut cached = self.binary.borrow_mut();
+        self.observe_scalar_binary_position_with_cache(word, &mut cached)
+    }
+
+    /// Observe the original match-context cursor using an invocation-owned
+    /// cursor cache during focused diagnostics.
+    ///
+    /// # Errors
+    /// Rejects a malformed owner or cursor.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    #[inline]
+    pub fn observe_scalar_binary_position_with_cache(
+        &self,
+        word: ProcessWord,
+        cached: &mut Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>,
+    ) -> Result<Option<u64>, NativeLocalCallEntryRefusal> {
+        if cached
+            .as_ref()
+            .is_none_or(|context| !context.matches_word(word))
+        {
+            *cached = self
+                .terms
+                .borrow_scalar_binary_context(word)
+                .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
+        }
         let Some(context) = cached.as_mut() else {
             return Ok(None);
         };
@@ -4589,6 +4646,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
     /// # Panics
     ///
     /// Panics if the dispatcher has not installed this process's code epoch.
+    #[inline]
     pub fn code_epoch(&self) -> &AtomicU64 {
         self.code_load_epoch
             .as_ref()
@@ -4687,6 +4745,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
     /// Whether the original dispatcher still qualifies the inactive observer
     /// set captured when this reader began.
     #[doc(hidden)]
+    #[inline]
     pub fn argument_forwarding_observers_current(&self) -> bool {
         self.forwarding_observer
             .is_some_and(NativeArgumentForwardingObserver::is_current)
@@ -6758,5 +6817,623 @@ mod scalar_binary_site_tests {
             .expect("admitted row contains an integer result");
         flags.signed = true;
         assert!(!row.matches_module(&module));
+    }
+
+    fn site_for_head_opcode(
+        module: &DreamModule,
+        head_name: &str,
+        predicate: impl Fn(&Instruction) -> bool,
+    ) -> NativeScalarBinarySite {
+        let head = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 2
+                    && module
+                        .atom_image
+                        .get(function.name)
+                        .is_some_and(|name| name.as_str() == head_name)
+            })
+            .expect("fixture contains head");
+        let start = *module.label_offsets.get(&head.entry).expect("head entry");
+        let ip = (start..module.instructions.len())
+            .find(|&ip| predicate(&module.instructions[ip]))
+            .expect("head contains expected binary instruction");
+        NativeScalarBinarySite::from_module(
+            module,
+            InstructionSource {
+                function: FunctionSourceIdentity {
+                    module: module.semantic_identity(),
+                    entry: head.entry,
+                },
+                offset: InstructionOffset::new(ip),
+            },
+        )
+        .expect("site is scalar-binary admissible")
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn evaluate_scalar_binary_site_with_cache_reuses_refreshes_and_rolls_back() {
+        use std::convert::Infallible;
+        let bifs = dreamvm_bif_erlang::BifTable::new();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "binary_match_admission",
+        ))
+        .expect("committed fixture parses");
+        let portable = Arc::new(dreamvm_ir::lower(&beam, &bifs).expect("fixture lowers"));
+        let start_site = site_for_head_opcode(&portable, "scalar_words", |inst| {
+            matches!(
+                inst,
+                Instruction::BsStartMatch3 { .. } | Instruction::BsStartMatch4 { .. }
+            )
+        });
+        let word_site = site_for_head_opcode(&portable, "scalar_words", |inst| {
+            matches!(inst, Instruction::BsMatch { .. })
+        });
+        let pair_site = site_for_head_opcode(&portable, "scalar_pair", |inst| {
+            matches!(inst, Instruction::BsMatch { .. })
+        });
+        let tag_site = site_for_head_opcode(&portable, "scalar_tag", |inst| {
+            matches!(inst, Instruction::BsMatch { .. })
+        });
+
+        let atoms = Arc::new(dreamvm_atom_table::AtomTable::default());
+        let vm = dreamvm_term::VmIdentityDomain::new();
+        let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(vm.clone());
+        let (_term_owner, lease) = runtime_owner
+            .claim_term_domain_owner()
+            .expect("test VM claims term domain");
+        let mut server = dreamvm_code_server::CodeServer::new(vm.clone(), atoms);
+        let name = portable.module_name().clone();
+        let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) =
+            server.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+        else {
+            panic!("mutation permission available");
+        };
+        let mut claim = server
+            .reserve_module_activation(
+                Arc::clone(&portable),
+                dreamvm_loader::LoadedModuleInfo {
+                    name: name.clone(),
+                    md5: [0; 16],
+                    on_load: None,
+                },
+                None,
+            )
+            .expect("reserve activation");
+        claim.prepare_activation(&lease).expect("prepare");
+        let prepared = claim.into_prepared().expect("prepared");
+        let mut token = Some(server.stage_activated(prepared).expect("stage"));
+        server
+            .commit_staged_module(&permission, &mut token)
+            .expect("commit");
+        permission.release().expect("release");
+        let callable = server
+            .admit_current_module(&name)
+            .expect("current callable");
+        let owner = ExecutionModuleOwner::callable(callable);
+
+        let mut heap = dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&lease, 256)
+            .expect("process heap");
+        let pid = vm.mint_pid(1, 0).expect("pid");
+        let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+        let proof = dreamvm_term::execution_word_proof();
+        let build_with_roots =
+            |scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+             live: &mut [&mut ProcessWord],
+             plan: dreamvm_term::PreparedTermBuildPlan| {
+                let mut out = proof.nil();
+                scope
+                    .prepare_term_build(
+                        &lease,
+                        plan,
+                        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                            live.len(),
+                            Box::new([]),
+                        )
+                        .unwrap(),
+                        |_| -> Result<_, Infallible> { unreachable!() },
+                        |admission| {
+                            let mut roots = dreamvm_gc::Rootset::with_capacity(live.len());
+                            for root in live.iter_mut() {
+                                admission.admit(**root).unwrap();
+                                roots.push(root);
+                            }
+                            Ok::<_, Infallible>(roots)
+                        },
+                    )
+                    .unwrap_or_else(|_| panic!("test heap builds term"))
+                    .build()
+                    .unwrap()
+                    .into_parts()
+                    .0
+                    .publish_into(&mut out);
+                out
+            };
+        let (bin1, ctx1, ctx2) = heap.with_term_scope(|mut scope| {
+            let mut bin1 = build_with_roots(
+                &mut scope,
+                &mut [],
+                dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+                    let bin = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![
+                        0, 0, 0, 7, 0, 0, 0, 42, 5, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                    ]))?;
+                    builder.select_result(bin)
+                })
+                .expect("bin1 plan"),
+            );
+            let source1 = scope
+                .with_term_ref(bin1, |term| term.prepare_binary_match_source())
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let mut ctx1 = build_with_roots(
+                &mut scope,
+                &mut [&mut bin1],
+                dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+                    let ctx = builder.binary_match_context(&source1)?;
+                    builder.select_result(ctx)
+                })
+                .expect("ctx1 plan"),
+            );
+            let mut bin2 = build_with_roots(
+                &mut scope,
+                &mut [&mut bin1, &mut ctx1],
+                dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+                    let bin = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![
+                        0, 0, 0, 99, 0, 0, 0, 100,
+                    ]))?;
+                    builder.select_result(bin)
+                })
+                .expect("bin2 plan"),
+            );
+            let source2 = scope
+                .with_term_ref(bin2, |term| term.prepare_binary_match_source())
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let ctx2 = build_with_roots(
+                &mut scope,
+                &mut [&mut bin1, &mut ctx1, &mut bin2],
+                dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+                    let ctx = builder.binary_match_context(&source2)?;
+                    builder.select_result(ctx)
+                })
+                .expect("ctx2 plan"),
+            );
+            (bin1, ctx1, ctx2)
+        });
+
+        let dispatch_borrow = owner.dispatch_borrow();
+        let request = NativeLocalCallEntryRequest {
+            owner: dispatch_borrow.shared_dispatch_borrow(),
+            generation: core::num::NonZeroU64::MIN,
+            entry_ip: 0,
+            arity: 2,
+            kind: NativeLocalCallKind::Call,
+            entry_mode: NativeLocalCallEntryMode::Direct,
+            return_resume: false,
+            slot_steps: 0,
+        };
+        process.dispatch_module = Some(owner.shared_execution_handle());
+        process.ip = word_site.source().offset.index();
+        process.native_local_call.active = Some(NativeLocalCallState {
+            owner: dispatch_borrow,
+            generation: core::num::NonZeroU64::MIN,
+            entry_ip: 0,
+            arity: 2,
+            kind: NativeLocalCallKind::Call,
+            entry_mode: NativeLocalCallEntryMode::Direct,
+            base_y: 0,
+            base_words: 0,
+            base_calls: 0,
+            capacity: 0,
+            parents: 0,
+            frame_words: 0,
+            resume: 1,
+            source: word_site.source(),
+            observed: 0,
+            paid: None,
+            returned_x_clobber: false,
+        });
+        process.native_local_call.bank =
+            Some(NativeIntegerBank::try_new(0, proof.nil(), proof.non_value()).unwrap());
+        process.gates.note_native_state();
+
+        heap.with_term_scope(|mut scope| {
+            process
+                .with_native_local_call_entry(&request, &mut scope, |mut loan| {
+                    loan.with_integer_bank_read_scope(|_bank, reader| {
+                        let mut scratch = [proof.nil(); INTEGER_RUNNING_X_WORDS];
+                        let mut cached = None;
+
+                        // Start on a non-context binary declines BeforeInstruction with empty cache.
+                        assert_eq!(
+                            reader
+                                .evaluate_scalar_binary_site_with_cache(
+                                    &start_site,
+                                    bin1,
+                                    &mut cached,
+                                    &mut scratch,
+                                )
+                                .unwrap(),
+                            NativeScalarBinaryOutcome::BeforeInstruction
+                        );
+                        assert!(cached.is_none());
+
+                        // Start on a context populates cache and succeeds.
+                        assert_eq!(
+                            reader
+                                .evaluate_scalar_binary_site_with_cache(
+                                    &start_site,
+                                    ctx1,
+                                    &mut cached,
+                                    &mut scratch,
+                                )
+                                .unwrap(),
+                            NativeScalarBinaryOutcome::Success
+                        );
+                        assert!(cached.as_ref().is_some_and(|ctx| ctx.matches_word(ctx1)));
+
+                        // Consecutive matches reuse the cached ctx1 borrow and advance cursor.
+                        assert_eq!(
+                            reader
+                                .evaluate_scalar_binary_site_with_cache(
+                                    &word_site,
+                                    ctx1,
+                                    &mut cached,
+                                    &mut scratch,
+                                )
+                                .unwrap(),
+                            NativeScalarBinaryOutcome::Success
+                        );
+                        assert_eq!(
+                            proof.classify(scratch[0]).unwrap(),
+                            dreamvm_term::DecodedExecutionWord::Small(7)
+                        );
+                        assert!(cached.as_ref().is_some_and(|ctx| ctx.matches_word(ctx1)));
+
+                        assert_eq!(
+                            reader
+                                .evaluate_scalar_binary_site_with_cache(
+                                    &word_site,
+                                    ctx1,
+                                    &mut cached,
+                                    &mut scratch,
+                                )
+                                .unwrap(),
+                            NativeScalarBinaryOutcome::Success
+                        );
+                        assert_eq!(
+                            proof.classify(scratch[0]).unwrap(),
+                            dreamvm_term::DecodedExecutionWord::Small(42)
+                        );
+                        let pos_before_rollback = cached
+                            .as_mut()
+                            .unwrap()
+                            .with_source(|source| Ok((source.bit_position(), false)))
+                            .unwrap();
+                        assert_eq!(pos_before_rollback, 64);
+
+                        // BeforeInstruction (valid non-Small) preserves ctx1 cursor.
+                        assert_eq!(
+                            reader
+                                .evaluate_scalar_binary_site_with_cache(
+                                    &pair_site,
+                                    ctx1,
+                                    &mut cached,
+                                    &mut scratch,
+                                )
+                                .unwrap(),
+                            NativeScalarBinaryOutcome::BeforeInstruction
+                        );
+                        let pos_after_before_inst = cached
+                            .as_mut()
+                            .unwrap()
+                            .with_source(|source| Ok((source.bit_position(), false)))
+                            .unwrap();
+                        assert_eq!(pos_after_before_inst, 64);
+
+                        // Mismatch after extracting first byte preserves ctx1 cursor.
+                        assert_eq!(
+                            reader
+                                .evaluate_scalar_binary_site_with_cache(
+                                    &tag_site,
+                                    ctx1,
+                                    &mut cached,
+                                    &mut scratch,
+                                )
+                                .unwrap(),
+                            NativeScalarBinaryOutcome::Mismatch
+                        );
+                        let pos_after_mismatch = cached
+                            .as_mut()
+                            .unwrap()
+                            .with_source(|source| Ok((source.bit_position(), false)))
+                            .unwrap();
+                        assert_eq!(pos_after_mismatch, 64);
+
+                        // Switching to ctx2 refreshes the cache cleanly without touching ctx1.
+                        assert_eq!(
+                            reader
+                                .evaluate_scalar_binary_site_with_cache(
+                                    &word_site,
+                                    ctx2,
+                                    &mut cached,
+                                    &mut scratch,
+                                )
+                                .unwrap(),
+                            NativeScalarBinaryOutcome::Success
+                        );
+                        assert_eq!(
+                            proof.classify(scratch[0]).unwrap(),
+                            dreamvm_term::DecodedExecutionWord::Small(99)
+                        );
+                        assert!(cached.as_ref().is_some_and(|ctx| ctx.matches_word(ctx2)));
+                        assert!(!cached.as_ref().is_some_and(|ctx| ctx.matches_word(ctx1)));
+
+                        // Verify ctx1 cursor is still at bit 64 and next step on ctx1 refreshes back.
+                        assert_eq!(
+                            reader
+                                .evaluate_scalar_binary_site_with_cache(
+                                    &word_site,
+                                    ctx1,
+                                    &mut cached,
+                                    &mut scratch,
+                                )
+                                .unwrap(),
+                            NativeScalarBinaryOutcome::Success
+                        );
+                        assert_eq!(
+                            proof.classify(scratch[0]).unwrap(),
+                            dreamvm_term::DecodedExecutionWord::Small(0x0580_FFFF)
+                        );
+                        assert!(cached.as_ref().is_some_and(|ctx| ctx.matches_word(ctx1)));
+                    })
+                })
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn evaluate_scalar_match_slice_matches_command_iterator_semantics() {
+        use crate::dispatch::bit_syntax::{
+            ScalarBinaryMatchCommand as Cmd, evaluate_scalar_match_commands,
+            evaluate_scalar_match_slice,
+        };
+        use std::convert::Infallible;
+
+        let vm = dreamvm_term::VmIdentityDomain::new();
+        let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(vm.clone());
+        let (_term_owner, lease) = runtime_owner
+            .claim_term_domain_owner()
+            .expect("test VM claims term domain");
+        let mut heap =
+            dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&lease, 256).expect("heap");
+        let proof = dreamvm_term::execution_word_proof();
+        let ctx_word = heap.with_term_scope(|mut scope| {
+            let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                let bin = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(vec![
+                    0x12, 0x34, 0x56, 0x78, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+                ]))?;
+                builder.select_result(bin)
+            })
+            .expect("plan");
+            let mut bin = proof.nil();
+            scope
+                .prepare_term_build(
+                    &lease,
+                    plan,
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
+                    |_| -> Result<_, Infallible> { unreachable!() },
+                    |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap_or_else(|_| panic!("test heap builds binary"))
+                .build()
+                .unwrap()
+                .into_parts()
+                .0
+                .publish_into(&mut bin);
+            let source = scope
+                .with_term_ref(bin, |term| term.prepare_binary_match_source())
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let mut ctx = proof.nil();
+            scope
+                .prepare_term_build(
+                    &lease,
+                    dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+                        let ctx = builder.binary_match_context(&source)?;
+                        builder.select_result(ctx)
+                    })
+                    .expect("ctx plan"),
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
+                    |_| -> Result<_, Infallible> { unreachable!() },
+                    |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap_or_else(|_| panic!("test heap builds context"))
+                .build()
+                .unwrap()
+                .into_parts()
+                .0
+                .publish_into(&mut ctx);
+            ctx
+        });
+
+        let cases: &[(&[Cmd], usize, usize)] = &[
+            // 2-command fast path: match, unit mismatch, size mismatch, bits > remaining
+            (
+                &[
+                    Cmd::EnsureAtLeast { size: 32, unit: 8 },
+                    Cmd::Integer { bits: 32 },
+                ],
+                1,
+                4,
+            ),
+            (
+                &[
+                    Cmd::EnsureAtLeast { size: 32, unit: 16 },
+                    Cmd::Integer { bits: 32 },
+                ],
+                1,
+                4,
+            ),
+            (
+                &[
+                    Cmd::EnsureAtLeast { size: 128, unit: 1 },
+                    Cmd::Integer { bits: 32 },
+                ],
+                1,
+                4,
+            ),
+            (
+                &[
+                    Cmd::EnsureAtLeast { size: 16, unit: 1 },
+                    Cmd::Integer { bits: 128 },
+                ],
+                1,
+                4,
+            ),
+            // 2-command fast path hitting BeforeInstruction (64 bits > i60 Small)
+            (
+                &[
+                    Cmd::EnsureAtLeast { size: 64, unit: 1 },
+                    Cmd::Integer { bits: 64 },
+                ],
+                1,
+                4,
+            ),
+            // 3-command fast path with Skip (success & short skip mismatch)
+            (
+                &[
+                    Cmd::EnsureAtLeast { size: 24, unit: 1 },
+                    Cmd::Integer { bits: 16 },
+                    Cmd::Skip { stride: 8 },
+                ],
+                1,
+                4,
+            ),
+            (
+                &[
+                    Cmd::EnsureAtLeast { size: 16, unit: 1 },
+                    Cmd::Integer { bits: 16 },
+                    Cmd::Skip { stride: 200 },
+                ],
+                1,
+                4,
+            ),
+            // General loop cases: NeverMatches, EnsureExactly, Eq, multi-Integer, error mismatches
+            (&[Cmd::NeverMatches], 0, 4),
+            (&[Cmd::EnsureExactly { stride: 96 }], 0, 4),
+            (&[Cmd::EnsureExactly { stride: 64 }], 0, 4),
+            (
+                &[Cmd::Eq {
+                    bits: 16,
+                    value: 0x1234,
+                }],
+                0,
+                4,
+            ),
+            (
+                &[Cmd::Eq {
+                    bits: 16,
+                    value: 0x9999,
+                }],
+                0,
+                4,
+            ),
+            (&[Cmd::Integer { bits: 8 }, Cmd::Integer { bits: 8 }], 2, 4),
+            // Error cases (expected_values mismatch / scratch overflow)
+            (
+                &[
+                    Cmd::EnsureAtLeast { size: 16, unit: 1 },
+                    Cmd::Integer { bits: 16 },
+                ],
+                0,
+                4,
+            ),
+            (
+                &[
+                    Cmd::EnsureAtLeast { size: 16, unit: 1 },
+                    Cmd::Integer { bits: 16 },
+                ],
+                1,
+                0,
+            ),
+        ];
+
+        heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            terms
+                .with_term_read_loan(|loan| {
+                    let mut ctx = loan.borrow_scalar_binary_context(ctx_word)?.unwrap();
+                    for &(commands, expected_values, scratch_len) in cases {
+                        // Position at offset 32 bits for the 64-bit non-Small test so 0xFFFF... is read.
+                        let start_pos = if matches!(commands, [_, Cmd::Integer { bits: 64 }]) {
+                            32
+                        } else {
+                            0
+                        };
+                        let mut scratch_a = [proof.nil(); 4];
+                        let mut scratch_b = [proof.nil(); 4];
+                        let (res_a, pos_a) = ctx.with_source(|source| {
+                            source.set_bit_position(start_pos);
+                            let r = evaluate_scalar_match_slice(
+                                commands,
+                                expected_values,
+                                source,
+                                &mut scratch_a[..scratch_len],
+                            );
+                            Ok(((r, source.bit_position()), false))
+                        })?;
+                        let (res_b, pos_b) = ctx.with_source(|source| {
+                            source.set_bit_position(start_pos);
+                            let r = evaluate_scalar_match_commands(
+                                commands.iter().copied().map(Some),
+                                expected_values,
+                                source,
+                                &mut scratch_b[..scratch_len],
+                            );
+                            Ok(((r, source.bit_position()), false))
+                        })?;
+                        assert_eq!(res_a.is_ok(), res_b.is_ok(), "commands={commands:?}");
+                        if let (Ok(a), Ok(b)) = (res_a, res_b) {
+                            match (a, b) {
+                                (
+                                    ScalarMatchEvaluation::Matched(ca),
+                                    ScalarMatchEvaluation::Matched(cb),
+                                ) => {
+                                    assert_eq!(ca, cb);
+                                    assert_eq!(pos_a, pos_b);
+                                    assert_eq!(scratch_a[..ca], scratch_b[..cb]);
+                                }
+                                (
+                                    ScalarMatchEvaluation::Mismatch,
+                                    ScalarMatchEvaluation::Mismatch,
+                                )
+                                | (
+                                    ScalarMatchEvaluation::BeforeInstruction,
+                                    ScalarMatchEvaluation::BeforeInstruction,
+                                ) => {}
+                                _ => panic!("mismatched outcomes for {commands:?}"),
+                            }
+                        }
+                    }
+                    Ok::<(), dreamvm_term::RegionSetTermProjectionRejection>(())
+                })
+                .unwrap();
+        });
     }
 }
