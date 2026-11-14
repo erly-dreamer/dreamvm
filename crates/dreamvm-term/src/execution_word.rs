@@ -195,8 +195,8 @@ pub use persistent_term_store::{
 };
 pub use region_set::{
     ActivatedInlineMapQuery, ActivatedInlineMapValue, BuiltTerm, CanonicalMapBuildBudget,
-    ModuleLiteralTermBuildPreparationRejection, OwnedBinaryBytes, OwnedBitstringBytes,
-    OwnedTermTermBuildPreparationRejection, PreparedDirectHamtInsertRoute,
+    FlatMapImmediateLookup, ModuleLiteralTermBuildPreparationRejection, OwnedBinaryBytes,
+    OwnedBitstringBytes, OwnedTermTermBuildPreparationRejection, PreparedDirectHamtInsertRoute,
     PreparedDirectHamtPointCandidates, PreparedDirectHamtPointTerminal,
     PreparedGetMapElementsSelectionBatch, PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
     PreparedGetMapElementsSelectionBatchOwnerTransferStorage,
@@ -862,6 +862,7 @@ impl ExecutionWordProof {
     /// # Errors
     ///
     /// Rejects malformed forms and the interpreter-private non-value sentinel.
+    #[inline]
     pub fn classify_public(
         &self,
         word: ExecutionWord,

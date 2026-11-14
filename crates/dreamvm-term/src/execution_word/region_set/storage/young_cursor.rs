@@ -51,7 +51,6 @@ pub struct YoungCursorCommit {
 #[doc(hidden)]
 pub struct YoungCursor<'seg> {
     owner: &'seg mut RegionSetOwner,
-    state: &'seg mut RegionSetSegmentState,
     initial: CanonicalDescriptor,
     initial_young_cold_len: usize,
     young_limit: usize,
@@ -79,17 +78,12 @@ impl<'seg> YoungCursor<'seg> {
     #[inline]
     pub(super) fn open(
         owner: &'seg mut RegionSetOwner,
-        state: &'seg mut RegionSetSegmentState,
-        geometry: SegmentGeometry,
         placement: HeapObjectPlacement,
     ) -> Result<Self, RegionSetTermBuildRejection> {
         let core = owner
             .core
             .as_ref()
             .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-        if core.descriptor != geometry.descriptor {
-            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-        }
         debug_assert!(core.validate_geometry().is_ok());
         let initial = core.descriptor;
         let young_limit = if initial.old_capacity == 0 {
@@ -102,7 +96,6 @@ impl<'seg> YoungCursor<'seg> {
         let initial_young_cold_len = core.young_cold_slots.len();
         Ok(Self {
             owner,
-            state,
             initial,
             initial_young_cold_len,
             young_limit,
@@ -138,13 +131,7 @@ impl<'seg> YoungCursor<'seg> {
         &self,
         read: impl FnOnce(&LiveB5Source<'_>) -> R,
     ) -> Result<R, RegionSetTermBuildRejection> {
-        let source = LiveB5Source::from_geometry(
-            self.owner,
-            &SegmentGeometry {
-                descriptor: self.core().descriptor,
-            },
-        )
-        .map_err(map_term_build_relocation_rejection)?;
+        let source = LiveB5Source::from_qualified_core(self.core());
         Ok(read(&source))
     }
 
@@ -244,7 +231,7 @@ impl<'seg> YoungCursor<'seg> {
     #[inline]
     pub(super) fn qualify_words_in(
         owner: &RegionSetOwner,
-        descriptor: CanonicalDescriptor,
+        core: &RegionSetCore,
         words: &[ExecutionWord],
     ) -> Result<(), YoungAllocError> {
         for (index, word) in words.iter().enumerate() {
@@ -261,7 +248,7 @@ impl<'seg> YoungCursor<'seg> {
             // Retain the original reference and invalid-word checks from the
             // first value that needs more than canonical immediate decoding.
             return owner
-                .qualify_holders_in(&SegmentGeometry { descriptor }, &words[index..])
+                .qualify_holders_in(core, &words[index..])
                 .map_err(Into::into);
         }
         Ok(())
@@ -269,7 +256,7 @@ impl<'seg> YoungCursor<'seg> {
 
     #[inline]
     fn qualify(&self, words: &[ExecutionWord]) -> Result<(), YoungAllocError> {
-        Self::qualify_words_in(self.owner, self.core().descriptor, words)
+        Self::qualify_words_in(self.owner, self.core(), words)
     }
 
     fn reserve(
@@ -374,13 +361,7 @@ impl<'seg> YoungCursor<'seg> {
         read: impl for<'view> FnOnce(RegionSetTermRef<'view>) -> R,
     ) -> Result<R, YoungAllocError> {
         self.owner
-            .with_owner_term_ref_in(
-                Some(&SegmentGeometry {
-                    descriptor: self.core().descriptor,
-                }),
-                word,
-                read,
-            )
+            .with_owner_term_ref_in(Some(self.core()), word, read)
             .map_err(|error| RegionSetTermBuildRejection::ExistingValue(error).into())
     }
 
@@ -1326,13 +1307,7 @@ impl<'seg> YoungCursor<'seg> {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
         };
         let prepared = {
-            let source = LiveB5Source::from_geometry(
-                self.owner,
-                &SegmentGeometry {
-                    descriptor: self.core().descriptor,
-                },
-            )
-            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            let source = LiveB5Source::from_qualified_core(self.core());
             match subject_word
                 .decode()
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
@@ -1541,11 +1516,7 @@ impl<'seg> YoungCursor<'seg> {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
         }
         let stock = self.stock;
-        let descriptor = self.core().descriptor;
         self.core_mut().add_heap_word_stock(stock);
-        if let Some(Some(geometry)) = self.state.geometry.get_mut() {
-            geometry.descriptor = descriptor;
-        }
         self.committed = true;
         Ok(self.allocation_report())
     }

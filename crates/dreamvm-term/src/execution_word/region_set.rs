@@ -24,8 +24,8 @@ pub(in crate::execution_word) use storage::{
 pub use storage::run_map_census_consumer;
 pub use storage::{
     ActivatedInlineMapQuery, ActivatedInlineMapValue, BuiltTerm, CanonicalMapBuildBudget,
-    ModuleLiteralTermBuildPreparationRejection, OwnedBinaryBytes, OwnedBitstringBytes,
-    OwnedTermTermBuildPreparationRejection, PreparedDirectHamtInsertRoute,
+    FlatMapImmediateLookup, ModuleLiteralTermBuildPreparationRejection, OwnedBinaryBytes,
+    OwnedBitstringBytes, OwnedTermTermBuildPreparationRejection, PreparedDirectHamtInsertRoute,
     PreparedDirectHamtPointCandidates, PreparedDirectHamtPointTerminal,
     PreparedGetMapElementsSelectionBatch, PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
     PreparedGetMapElementsSelectionBatchOwnerTransferStorage,

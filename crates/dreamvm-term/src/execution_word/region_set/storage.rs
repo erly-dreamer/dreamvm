@@ -131,8 +131,9 @@ pub use young_cursor::{
     YoungCursor, YoungCursorCommit,
 };
 mod semantic_pair;
-use segment::SegmentGeometry;
-pub use segment::{RegionSetSegment, RegionSetSegmentMut, RegionSetSegmentState};
+pub use segment::{
+    FlatMapImmediateLookup, RegionSetSegment, RegionSetSegmentMut, RegionSetSegmentState,
+};
 mod semantic_source;
 mod term_build_plan;
 mod term_ref;
@@ -5856,8 +5857,8 @@ enum LexicalMapKey<'key> {
 #[doc(hidden)]
 pub struct RegionSetTermReadLoan<'owner> {
     owner: &'owner RegionSetOwner,
-    // The segment's qualified geometry, when the loan runs under one.
-    geometry: Option<SegmentGeometry>,
+    // The segment's qualified core, when the loan runs under one.
+    qualified_core: Option<&'owner RegionSetCore>,
     source: std::cell::OnceCell<LiveB5Source<'owner>>,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
@@ -7299,35 +7300,22 @@ impl<'owner> LiveB5Source<'owner> {
         })
     }
 
-    fn geometry(&self) -> SegmentGeometry {
-        SegmentGeometry {
-            descriptor: self.descriptor,
-        }
-    }
-
     #[inline]
-    fn from_geometry(
-        owner: &'owner RegionSetOwner,
-        geometry: &SegmentGeometry,
-    ) -> Result<Self, B5RelocationRejection> {
-        let core = owner.live_header()?;
-        if core.descriptor != geometry.descriptor {
-            return Err(B5ProjectionRejection::AllocationExtentMismatch.into());
-        }
-        Ok(Self {
+    fn from_qualified_core(core: &'owner RegionSetCore) -> Self {
+        Self {
             core,
-            descriptor: geometry.descriptor,
+            descriptor: core.descriptor,
             domain_pinned: true,
-        })
+        }
     }
 
     #[inline]
     fn open_detach_in(
         owner: &'owner RegionSetOwner,
-        geometry: Option<&SegmentGeometry>,
+        qualified_core: Option<&'owner RegionSetCore>,
     ) -> Result<Self, B5RelocationRejection> {
-        match geometry {
-            Some(geometry) => Self::from_geometry(owner, geometry),
+        match qualified_core {
+            Some(core) => Ok(Self::from_qualified_core(core)),
             None => Self::open_region_set_detach(owner),
         }
     }
@@ -10186,9 +10174,12 @@ impl RegionSetOwner {
 
     fn heap_word_observation_in(
         &self,
-        geometry: Option<&SegmentGeometry>,
+        qualified_core: Option<&RegionSetCore>,
     ) -> RegionSetHeapWordObservation {
-        LiveB5Source::open_detach_in(self, geometry)
+        if let Some(core) = qualified_core {
+            return core.heap_word_stock;
+        }
+        LiveB5Source::open_region_set_detach(self)
             .expect("published ordinary objects retain qualified semantic extents");
         self.core
             .as_deref()
@@ -10219,8 +10210,8 @@ impl RegionSetOwner {
         self.occupied_cold_record_words_in(None)
     }
 
-    fn occupied_cold_record_words_in(&self, geometry: Option<&SegmentGeometry>) -> usize {
-        let source = LiveB5Source::open_detach_in(self, geometry)
+    fn occupied_cold_record_words_in(&self, qualified_core: Option<&RegionSetCore>) -> usize {
+        let source = LiveB5Source::open_detach_in(self, qualified_core)
             .expect("a published RegionSet retains checked physical storage");
         let bytes = source
             .core

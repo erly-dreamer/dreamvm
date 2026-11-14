@@ -199,8 +199,8 @@ impl RegionSetTermReadLoan<'_> {
                 .current_encode_identity_domain()
                 .map_err(|_| invalid());
         }
-        let source = LiveB5Source::open_detach_in(self.owner, self.geometry.as_ref())
-            .map_err(|_| invalid())?;
+        let source =
+            LiveB5Source::open_detach_in(self.owner, self.qualified_core).map_err(|_| invalid())?;
         source
             .marker()
             .current_encode_identity_domain()
@@ -1452,19 +1452,19 @@ impl RegionSetTermRef<'_> {
         read: impl for<'loan> FnOnce(&RegionSetTermReadLoan<'loan>, RegionSetEtfEncodeValue) -> R,
     ) -> Result<R, RegionSetTermProjectionRejection> {
         let source_cell = std::cell::OnceCell::new();
-        let geometry = if let Some(existing) = self.source {
+        let qualified_core = if let Some(existing) = self.source {
             let _ = source_cell.set(LiveB5Source {
                 core: existing.core,
                 descriptor: existing.descriptor,
                 domain_pinned: existing.domain_pinned,
             });
-            existing.domain_pinned.then(|| existing.geometry())
+            existing.domain_pinned.then_some(existing.core)
         } else {
             None
         };
         let reader = RegionSetTermReadLoan {
             owner: self.owner,
-            geometry,
+            qualified_core,
             source: source_cell,
             _thread_bound: PhantomData,
         };

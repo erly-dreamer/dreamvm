@@ -237,6 +237,8 @@ pub fn snapshot_young_capacity(
 pub fn take_young_capacity_request() -> Option<dreamvm_term::YoungCapacityRequest> {
     dreamvm_term::take_young_capacity_request()
 }
+#[doc(hidden)]
+pub use dreamvm_term::{FlatMapImmediateLookup, YoungAllocSlot, with_young_alloc_slot};
 pub use node_accounting::GcAccounting;
 #[cfg(feature = "test-observability")]
 pub use observability::{GcObservationSnapshot, reset_gc_observation, take_gc_observation};

@@ -200,8 +200,8 @@ fn segment_rejects_geometry_without_a_domain_pin() {
     let mut state = RegionSetSegmentState::default();
     let segment = owner.open_segment(&mut state);
     assert!(
-        segment.geometry().is_none(),
-        "geometry requires its actual domain pin"
+        segment.qualified_core().is_none(),
+        "qualification requires its actual domain pin"
     );
     assert_eq!(segment.owner_lexical_class(word), expected);
 }
@@ -1781,4 +1781,321 @@ fn prepared_match_values_keep_cold_integers_out_of_scalar_storage() {
         );
         assert_eq!(match_integer_value(value), NumBigInt::from(position));
     }
+}
+
+#[test]
+fn qualified_core_reuses_qualification_and_invalidates_on_owner_mut() {
+    let domain = Domain::new();
+    let proof = execution_word_proof();
+    let small_word = |v: i64| proof.small(v).unwrap();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: direct_input_with_capacity(0, 16, DirectStartShape::Vacant),
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    assert!(segment.qualified_core().is_some());
+
+    #[cfg(feature = "test-observability")]
+    let before_openings = crate::storage_access_observation::snapshot().source_openings;
+
+    let head = small_word(7);
+    let cons = segment
+        .try_alloc_cons_direct(head, nil_word())
+        .unwrap()
+        .expect("cons fits in 16-word young capacity");
+    let tuple = segment
+        .try_alloc_tuple_direct(&[small_word(11), cons])
+        .unwrap()
+        .expect("tuple fits in 16-word young capacity")
+        .0;
+    let updated = segment
+        .try_alloc_tuple_update_direct(tuple, 2, &[(0, small_word(99))])
+        .unwrap()
+        .expect("tuple update fits in 16-word young capacity")
+        .0;
+
+    assert_eq!(
+        segment.owner_lexical_class(updated).unwrap(),
+        Ok(LexicalTermClass::Tuple { arity: 2 })
+    );
+    let mut elem0 = nil_word();
+    assert!(
+        segment
+            .project_tuple_element_into(updated, 0, &mut elem0)
+            .unwrap()
+    );
+    assert_eq!(elem0, small_word(99));
+
+    let mut cursor = cons;
+    let mut projected_head = nil_word();
+    assert_eq!(
+        segment
+            .project_list_cell_into(&mut cursor, &mut projected_head)
+            .unwrap(),
+        RegionSetResidentListCell::Cons
+    );
+    assert_eq!(projected_head, head);
+    assert_eq!(cursor, nil_word());
+
+    #[cfg(feature = "test-observability")]
+    {
+        let after_in_place = crate::storage_access_observation::snapshot().source_openings;
+        assert_eq!(
+            after_in_place, before_openings,
+            "in-place direct allocations and reads must reuse qualified_core without reopening"
+        );
+    }
+
+    // Touching owner_mut invalidates the cached qualification bit so the next read re-qualifies.
+    {
+        let _guard = segment.owner_mut();
+    }
+    assert_eq!(
+        segment.owner_lexical_class(tuple).unwrap(),
+        Ok(LexicalTermClass::Tuple { arity: 2 })
+    );
+
+    #[cfg(feature = "test-observability")]
+    {
+        let after_owner_mut = crate::storage_access_observation::snapshot().source_openings;
+        assert_eq!(after_owner_mut, before_openings + 1);
+    }
+}
+
+#[test]
+fn flat_map_lookup_immediates_and_tagged_tuple_helpers() {
+    let domain = Domain::new();
+    let proof = execution_word_proof();
+    let small_word = |v: i64| proof.small(v).unwrap();
+    let tag_word = proof.atom(7).unwrap();
+    let key_a = small_word(10);
+    let key_b = small_word(20);
+    let key_missing = small_word(30);
+    let val_a = small_word(101);
+    let val_b = small_word(202);
+
+    // Layout:
+    // [0..3]: key tuple (2 words payload: key_a, key_b) -> total 3 words
+    // [3..8]: FlatMap(count=2, keys=Direct(Boxed,0), vals=[val_a, val_b]) -> total 5 words
+    // [8..11]: tagged tuple {tag, 42} -> total 3 words
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput {
+                words: vec![
+                    ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                    ObjectStorageWord::execution(key_a),
+                    ObjectStorageWord::execution(key_b),
+                    ObjectStorageWord::header(ObjectKind::FlatMap, 4).unwrap(),
+                    ObjectStorageWord::from_raw(2),
+                    ObjectStorageWord::execution(nil_word()),
+                    ObjectStorageWord::execution(val_a),
+                    ObjectStorageWord::execution(val_b),
+                    ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                    ObjectStorageWord::execution(tag_word),
+                    ObjectStorageWord::execution(small_word(42)),
+                ]
+                .into_boxed_slice(),
+                starts: vec![
+                    DirectStartShape::Boxed,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Boxed,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Boxed,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                ]
+                .into_boxed_slice(),
+                capacity: 16,
+            },
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let keys_tuple = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+        .unwrap();
+    owner.live_core_mut().unwrap().young.words[5] = ObjectStorageWord::execution(keys_tuple);
+    let flat_map = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 3, DirectKind::Boxed)
+        .unwrap();
+    let tagged_tuple = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 8, DirectKind::Boxed)
+        .unwrap();
+
+    let mut state = RegionSetSegmentState::default();
+    let segment = owner.open_segment(&mut state);
+    assert!(
+        segment
+            .is_tagged_tuple_word(tagged_tuple, 2, tag_word)
+            .unwrap()
+    );
+    assert!(
+        !segment
+            .is_tagged_tuple_word(tagged_tuple, 3, tag_word)
+            .unwrap()
+    );
+    assert!(
+        !segment
+            .is_tagged_tuple_word(tagged_tuple, 2, small_word(1))
+            .unwrap()
+    );
+    assert!(
+        !segment
+            .is_tagged_tuple_word(tagged_tuple, 0, tag_word)
+            .unwrap()
+    );
+    assert!(!segment.is_tagged_tuple_word(key_a, 2, tag_word).unwrap());
+
+    let mut out = [nil_word(), nil_word()];
+    assert_eq!(
+        segment
+            .flat_map_lookup_immediates(flat_map, &[key_b, key_a], Some(&mut out))
+            .unwrap(),
+        FlatMapImmediateLookup::Matched
+    );
+    assert_eq!(out, [val_b, val_a]);
+
+    let sentinel = small_word(999);
+    let mut untouched = [sentinel];
+    assert_eq!(
+        segment
+            .flat_map_lookup_immediates(flat_map, &[key_missing], Some(&mut untouched))
+            .unwrap(),
+        FlatMapImmediateLookup::Absent
+    );
+    assert_eq!(untouched, [sentinel]);
+
+    assert_eq!(
+        segment
+            .flat_map_lookup_immediates(flat_map, &[key_a], None)
+            .unwrap(),
+        FlatMapImmediateLookup::Matched
+    );
+    // Non-immediate key falls back cleanly instead of misreporting Absent.
+    assert_eq!(
+        segment
+            .flat_map_lookup_immediates(flat_map, &[tagged_tuple], None)
+            .unwrap(),
+        FlatMapImmediateLookup::Fallback
+    );
+    assert_eq!(
+        segment
+            .flat_map_lookup_immediates(tagged_tuple, &[key_a], None)
+            .unwrap(),
+        FlatMapImmediateLookup::Fallback
+    );
+}
+
+#[test]
+fn cursor_free_direct_builders_handle_edge_cases() {
+    let domain = Domain::new();
+    let proof = execution_word_proof();
+    let small_word = |v: i64| proof.small(v).unwrap();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput {
+                words: vec![
+                    ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                    ObjectStorageWord::execution(small_word(1)),
+                    ObjectStorageWord::execution(small_word(2)),
+                ]
+                .into_boxed_slice(),
+                starts: vec![
+                    DirectStartShape::Boxed,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                ]
+                .into_boxed_slice(),
+                capacity: 6,
+            },
+            old: FreshDirectInput {
+                words: vec![
+                    ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                    ObjectStorageWord::execution(small_word(10)),
+                    ObjectStorageWord::execution(small_word(20)),
+                ]
+                .into_boxed_slice(),
+                starts: vec![
+                    DirectStartShape::Boxed,
+                    DirectStartShape::Interior,
+                    DirectStartShape::Interior,
+                ]
+                .into_boxed_slice(),
+                capacity: 12,
+            },
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let old_tuple = owner
+        .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Boxed)
+        .unwrap();
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+
+    // Empty tuple requires zero young words and returns empty_tuple word.
+    let (empty, empty_words) = segment.try_alloc_tuple_direct(&[]).unwrap().unwrap();
+    assert_eq!(empty_words, 0);
+    assert_eq!(
+        segment.owner_lexical_class(empty).unwrap(),
+        Ok(LexicalTermClass::Tuple { arity: 0 })
+    );
+
+    // Arity mismatch on update returns Ok(None) without consuming young capacity.
+    assert_eq!(
+        segment
+            .try_alloc_tuple_update_direct(old_tuple, 3, &[(0, small_word(5))])
+            .unwrap(),
+        None
+    );
+
+    // Old-to-young tuple update consumes 3 words (remaining capacity = 0).
+    let (updated, words) = segment
+        .try_alloc_tuple_update_direct(old_tuple, 2, &[(1, small_word(99))])
+        .unwrap()
+        .expect("old-to-young tuple update fits in 3 remaining young words");
+    assert_eq!(words, 3);
+
+    let mut elem0 = nil_word();
+    let mut elem1 = nil_word();
+    assert!(
+        segment
+            .project_tuple_element_into(updated, 0, &mut elem0)
+            .unwrap()
+    );
+    assert!(
+        segment
+            .project_tuple_element_into(updated, 1, &mut elem1)
+            .unwrap()
+    );
+    assert_eq!(elem0, small_word(10));
+    assert_eq!(elem1, small_word(99));
+
+    // Remaining young capacity is now 0, so further direct builds return Ok(None).
+    assert_eq!(
+        segment
+            .try_alloc_cons_direct(small_word(1), nil_word())
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        segment.try_alloc_tuple_direct(&[small_word(1)]).unwrap(),
+        None
+    );
 }

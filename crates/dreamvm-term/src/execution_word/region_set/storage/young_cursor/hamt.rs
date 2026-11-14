@@ -42,11 +42,8 @@ impl YoungCursor<'_> {
         if left == right {
             return Ok(true);
         }
-        let geometry = SegmentGeometry {
-            descriptor: self.core().descriptor,
-        };
         self.owner
-            .with_owner_term_ref_pair_in(Some(&geometry), left, right, |left, right| {
+            .with_owner_term_ref_pair_in(Some(self.core()), left, right, |left, right| {
                 let left = left.semantic_source()?;
                 let right = right.semantic_source()?;
                 semantic_values_equal_bounded(
@@ -69,18 +66,15 @@ impl YoungCursor<'_> {
         key: ExecutionWord,
         work: &mut InlineWork,
     ) -> Result<Selection, YoungAllocError> {
-        let geometry = SegmentGeometry {
-            descriptor: self.core().descriptor,
-        };
+        let core = self.core();
         let (root, count) = self
             .owner
-            .map_update_direct_hamt_shape_in(Some(&geometry), map)
+            .map_update_direct_hamt_shape_in(Some(core), map)
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
         let hash = self.bounded_key_hash(key, work)?;
         let route = {
-            let source = LiveB5Source::from_geometry(self.owner, &geometry)
-                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            let source = LiveB5Source::from_qualified_core(core);
             map_allocation::direct_hamt_point_route_from_node(&source, root, hash)
                 .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
         };
@@ -108,13 +102,7 @@ impl YoungCursor<'_> {
         route: &DirectHamtPointRoute,
         candidate: usize,
     ) -> Result<ExecutionWord, YoungAllocError> {
-        let source = LiveB5Source::from_geometry(
-            self.owner,
-            &SegmentGeometry {
-                descriptor: self.core().descriptor,
-            },
-        )
-        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let source = LiveB5Source::from_qualified_core(self.core());
         route
             .candidate_key(&source, candidate)
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant.into())
@@ -251,7 +239,7 @@ impl YoungCursor<'_> {
         // Full-hash collisions retain canonical key order, which differs from
         // the FlatMap loader's root-atom registry order.
         let mut order = std::array::from_fn::<_, 33, _>(|index| index);
-        let mut lazy = super::maps::LazyFlatKeySource::new(self.owner, self.core().descriptor);
+        let mut lazy = super::maps::LazyFlatKeySource::new(self.owner, self.core());
         for index in 1..order.len() {
             let mut at = index;
             while at != 0 {
@@ -307,12 +295,7 @@ impl YoungCursor<'_> {
         }
         if pairs.is_empty() {
             self.owner
-                .map_update_direct_hamt_shape_in(
-                    Some(&SegmentGeometry {
-                        descriptor: self.core().descriptor,
-                    }),
-                    source_word,
-                )
+                .map_update_direct_hamt_shape_in(Some(self.core()), source_word)
                 .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
         }
@@ -322,13 +305,7 @@ impl YoungCursor<'_> {
             let selection = self.hamt_selection(map, key, work)?;
             let (count, change) = if let Some(candidate) = selection.candidate {
                 let stored = {
-                    let source = LiveB5Source::from_geometry(
-                        self.owner,
-                        &SegmentGeometry {
-                            descriptor: self.core().descriptor,
-                        },
-                    )
-                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                    let source = LiveB5Source::from_qualified_core(self.core());
                     selection
                         .route
                         .candidate_value(&source, candidate)

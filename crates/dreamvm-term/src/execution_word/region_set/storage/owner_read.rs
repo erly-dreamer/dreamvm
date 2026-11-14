@@ -4,6 +4,18 @@
 
 use super::*;
 
+#[inline]
+pub(super) fn direct_live_words(
+    core: &RegionSetCore,
+    space: DirectSpace,
+) -> Option<&[ObjectStorageWord]> {
+    let live_len = match space {
+        DirectSpace::Young => core.descriptor.young_len,
+        DirectSpace::Old => core.descriptor.old_len,
+    };
+    core.direct(space).words.get(..live_len)
+}
+
 impl RegionSetOwner {
     /// Shallow-validate one execution root against this exact B5 owner.
     ///
@@ -148,14 +160,14 @@ impl RegionSetOwner {
 
     pub(super) fn with_owner_term_ref_in<R>(
         &self,
-        geometry: Option<&SegmentGeometry>,
+        qualified_core: Option<&RegionSetCore>,
         word: ExecutionWord,
         read: impl for<'view> FnOnce(RegionSetTermRef<'view>) -> R,
     ) -> Result<R, RegionSetTermRefRejection> {
         let decoded = word.decode().map_err(|error| {
             RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
         })?;
-        self.with_owner_decoded_term_ref(geometry, word, decoded, read)
+        self.with_owner_decoded_term_ref(qualified_core, word, decoded, read)
     }
 
     /// Classify one exact resident lexical operand without returning a term
@@ -176,7 +188,7 @@ impl RegionSetOwner {
 
     pub(super) fn owner_lexical_class_in(
         &self,
-        geometry: Option<&SegmentGeometry>,
+        qualified_core: Option<&RegionSetCore>,
         word: ExecutionWord,
     ) -> Result<Result<LexicalTermClass, RegionSetTermProjectionRejection>, RegionSetTermRefRejection>
     {
@@ -190,8 +202,7 @@ impl RegionSetOwner {
             | DecodedExecutionWord::Atom(_)
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => {
-                let source =
-                    geometry.and_then(|geometry| LiveB5Source::from_geometry(self, geometry).ok());
+                let source = qualified_core.map(LiveB5Source::from_qualified_core);
                 Ok(
                     match qualified_decoded_immediate_term_class(self, decoded, source.as_ref()) {
                         Ok(Some(class)) => Ok(class),
@@ -200,29 +211,80 @@ impl RegionSetOwner {
                     },
                 )
             }
-            DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Cons => {
-                let source = LiveB5Source::open_detach_in(self, geometry)
+            DecodedExecutionWord::Direct(reference) => {
+                let source = LiveB5Source::open_detach_in(self, qualified_core)
                     .map_err(map_root_storage_rejection)
                     .map_err(RegionSetTermRefRejection::Root)?;
                 // Preserve ordinary root admission before the inner class
-                // projection's domain error. A Cons class has no header or
-                // child read, so the generic view's second coordinate check
-                // adds no qualification under this immutable source.
-                source
+                // projection's domain error. Under an immutable segment
+                // source, direct headers for Tuple, Float, and FlatMap decide
+                // class directly from the validated slice without reopening or
+                // rebuilding a full semantic view.
+                let (space, start, kind) = source
                     .direct_coordinate(reference, RelocationWordLocation::Root(0))
                     .map_err(map_root_storage_rejection)
                     .map_err(RegionSetTermRefRejection::Root)?;
-                Ok(source
-                    .ensure_domain_live()
-                    .map(|()| LexicalTermClass::ListCell)
-                    .map_err(|_| {
-                        map_live_semantic_rejection(
-                            PersistentMapRejection::InvalidFragmentProjection,
-                        )
-                    }))
+                if source.ensure_domain_live().is_err() {
+                    return Ok(Err(map_live_semantic_rejection(
+                        PersistentMapRejection::InvalidFragmentProjection,
+                    )));
+                }
+                if kind == DirectKind::Cons {
+                    return Ok(Ok(LexicalTermClass::ListCell));
+                }
+                if let Some(core) = qualified_core
+                    && let Some(live_words) = direct_live_words(core, space)
+                    && let Some(ObjectStorageControl::Header(header)) =
+                        live_words.get(start).and_then(|w| w.decode_control().ok())
+                {
+                    match header.kind() {
+                        ObjectKind::Tuple => {
+                            return Ok(usize::try_from(header.payload_words())
+                                .map(|arity| LexicalTermClass::Tuple { arity })
+                                .map_err(|_| {
+                                    map_live_semantic_rejection(
+                                        PersistentMapRejection::CounterOverflow,
+                                    )
+                                }));
+                        }
+                        ObjectKind::Float => {
+                            let valid = header.payload_words() == 1
+                                && start
+                                    .checked_add(2)
+                                    .is_some_and(|end| end <= live_words.len())
+                                && core
+                                    .direct(space)
+                                    .validate_interior_range(space, start + 1, start + 2)
+                                    .is_ok()
+                                && f64::from_bits(live_words[start + 1].raw()).is_finite();
+                            return Ok(if valid {
+                                Ok(LexicalTermClass::Float)
+                            } else {
+                                Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                            });
+                        }
+                        ObjectKind::FlatMap => {
+                            let pair_count = usize::try_from(header.payload_words())
+                                .ok()
+                                .and_then(|payload| payload.checked_sub(2));
+                            let stored_ok = pair_count.is_some_and(|pairs| {
+                                live_words
+                                    .get(start + 1)
+                                    .is_some_and(|w| u64::try_from(pairs).ok() == Some(w.raw()))
+                            });
+                            return Ok(if let Some(pairs) = pair_count.filter(|_| stored_ok) {
+                                Ok(LexicalTermClass::Map { pairs })
+                            } else {
+                                Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                self.with_owner_decoded_term_ref(qualified_core, word, decoded, |term| term.class())
             }
-            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => {
-                self.with_owner_decoded_term_ref(geometry, word, decoded, |term| term.class())
+            DecodedExecutionWord::External(_) => {
+                self.with_owner_decoded_term_ref(qualified_core, word, decoded, |term| term.class())
             }
         }
     }
@@ -242,7 +304,7 @@ impl RegionSetOwner {
 
     pub(super) fn owner_lexical_small_in(
         &self,
-        geometry: Option<&SegmentGeometry>,
+        qualified_core: Option<&RegionSetCore>,
         word: ExecutionWord,
     ) -> Result<Option<i64>, RegionSetTermRefRejection> {
         let decoded = word.decode().map_err(|error| {
@@ -256,7 +318,7 @@ impl RegionSetOwner {
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => Ok(None),
             DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => {
-                let source = LiveB5Source::open_detach_in(self, geometry)
+                let source = LiveB5Source::open_detach_in(self, qualified_core)
                     .map_err(map_root_storage_rejection)
                     .map_err(RegionSetTermRefRejection::Root)?;
                 self.validate_decoded_owner_term_in_source(decoded, Some(&source))?;
@@ -283,7 +345,7 @@ impl RegionSetOwner {
 
     pub(super) fn owner_lexical_exact_probe_in(
         &self,
-        geometry: Option<&SegmentGeometry>,
+        qualified_core: Option<&RegionSetCore>,
         word: ExecutionWord,
     ) -> Result<
         Result<RegionSetExactProbe, RegionSetTermProjectionRejection>,
@@ -314,7 +376,7 @@ impl RegionSetOwner {
                 RegionSetExactImmediate::Nil,
             ))),
             DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => self
-                .with_owner_decoded_term_ref(geometry, word, decoded, |term| {
+                .with_owner_decoded_term_ref(qualified_core, word, decoded, |term| {
                     term.class().map(RegionSetExactProbe::OtherClass)
                 }),
         }
@@ -322,20 +384,20 @@ impl RegionSetOwner {
 
     fn with_owner_decoded_term_ref<R>(
         &self,
-        geometry: Option<&SegmentGeometry>,
+        qualified_core: Option<&RegionSetCore>,
         word: ExecutionWord,
         decoded: DecodedExecutionWord,
         read: impl for<'view> FnOnce(RegionSetTermRef<'view>) -> R,
     ) -> Result<R, RegionSetTermRefRejection> {
         // A segment's source is cheap to build and carries the domain pin, so
         // even an immediate is classified under it without opening anything.
-        let source = if geometry.is_some()
+        let source = if qualified_core.is_some()
             || matches!(
                 decoded,
                 DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
             ) {
             Some(
-                LiveB5Source::open_detach_in(self, geometry)
+                LiveB5Source::open_detach_in(self, qualified_core)
                     .map_err(map_root_storage_rejection)
                     .map_err(RegionSetTermRefRejection::Root)?,
             )
@@ -378,7 +440,7 @@ impl RegionSetOwner {
 
     pub(super) fn is_owner_non_value_in(
         &self,
-        geometry: Option<&SegmentGeometry>,
+        qualified_core: Option<&RegionSetCore>,
         word: ExecutionWord,
     ) -> Result<bool, RegionSetTermRefRejection> {
         let decoded = word.decode().map_err(|error| {
@@ -389,7 +451,7 @@ impl RegionSetOwner {
         }
         let source = match decoded {
             DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => Some(
-                LiveB5Source::open_detach_in(self, geometry)
+                LiveB5Source::open_detach_in(self, qualified_core)
                     .map_err(map_root_storage_rejection)
                     .map_err(RegionSetTermRefRejection::Root)?,
             ),
@@ -416,7 +478,7 @@ impl RegionSetOwner {
 
     pub(super) fn with_owner_term_ref_pair_in<R>(
         &self,
-        geometry: Option<&SegmentGeometry>,
+        qualified_core: Option<&RegionSetCore>,
         left: ExecutionWord,
         right: ExecutionWord,
         read: impl for<'view> FnOnce(RegionSetTermRef<'view>, RegionSetTermRef<'view>) -> R,
@@ -433,7 +495,7 @@ impl RegionSetOwner {
                 )
             {
                 source = Some(
-                    LiveB5Source::open_detach_in(self, geometry)
+                    LiveB5Source::open_detach_in(self, qualified_core)
                         .map_err(map_root_storage_rejection)
                         .map_err(RegionSetTermRefRejection::Root)?,
                 );
@@ -660,17 +722,11 @@ impl RegionSetOwner {
 
     pub(super) fn project_owner_list_cell_into_in(
         &self,
-        geometry: Option<&SegmentGeometry>,
+        qualified_core: Option<&RegionSetCore>,
         source_slot: &mut ExecutionWord,
         head_slot: &mut ExecutionWord,
     ) -> Result<RegionSetResidentListCell, RegionSetTermProjectionRejection> {
-        // This owner is already published. The complete dense directory was
-        // checked at publication; list projection needs only the exact source
-        // and child loci. Reopening the complete directory for every cons
-        // would make a long-lived list walk depend on unrelated cold records.
-        let source = LiveB5Source::open_detach_in(self, geometry)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let validate = |word: ExecutionWord| match word
+        let validate_child = |source: &LiveB5Source<'_>, word: ExecutionWord| match word
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
         {
@@ -690,7 +746,80 @@ impl RegionSetOwner {
                 .validate_external(reference, RelocationWordLocation::Root(0))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
         };
-        validate(*source_slot)?;
+        if let Some(core) = qualified_core {
+            let decoded = source_slot
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            match decoded {
+                DecodedExecutionWord::Nil => return Ok(RegionSetResidentListCell::Nil),
+                DecodedExecutionWord::NonValue => {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::LocalPid { .. }
+                | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::EmptyTuple => {
+                    return Ok(RegionSetResidentListCell::Improper);
+                }
+                DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Cons => {
+                    let source = LiveB5Source::from_qualified_core(core);
+                    let (space, start, kind) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    if kind != DirectKind::Cons {
+                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                    }
+                    let pair = direct_live_words(core, space)
+                        .and_then(|live| live.get(start..start + 2))
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let head = pair[0]
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let tail = pair[1]
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    validate_child(&source, head)?;
+                    validate_child(&source, tail)?;
+                    *head_slot = head;
+                    *source_slot = tail;
+                    return Ok(RegionSetResidentListCell::Cons);
+                }
+                DecodedExecutionWord::Direct(reference) => {
+                    let source = LiveB5Source::from_qualified_core(core);
+                    source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    return Ok(RegionSetResidentListCell::Improper);
+                }
+                DecodedExecutionWord::External(reference) => {
+                    let source = LiveB5Source::from_qualified_core(core);
+                    source
+                        .validate_external(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    if reference.kind() != ExternalKind::Cons {
+                        return Ok(RegionSetResidentListCell::Improper);
+                    }
+                    let term = RegionSetTermRef {
+                        owner: self,
+                        word: *source_slot,
+                        source: Some(&source),
+                        _thread_bound: PhantomData,
+                    };
+                    let (head, tail) = term
+                        .with_cons(|head, tail| (head.word, tail.word))?
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    validate_child(&source, head)?;
+                    validate_child(&source, tail)?;
+                    *head_slot = head;
+                    *source_slot = tail;
+                    return Ok(RegionSetResidentListCell::Cons);
+                }
+            }
+        }
+        // Unqualified fallback without a segment pin: validate owner and open source.
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        validate_child(&source, *source_slot)?;
         match source_slot
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
@@ -713,8 +842,8 @@ impl RegionSetOwner {
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
                     .decode_execution()
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                validate(head)?;
-                validate(tail)?;
+                validate_child(&source, head)?;
+                validate_child(&source, tail)?;
                 *head_slot = head;
                 *source_slot = tail;
                 Ok(RegionSetResidentListCell::Cons)
@@ -729,8 +858,8 @@ impl RegionSetOwner {
                 let (head, tail) = term
                     .with_cons(|head, tail| (head.word, tail.word))?
                     .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                validate(head)?;
-                validate(tail)?;
+                validate_child(&source, head)?;
+                validate_child(&source, tail)?;
                 *head_slot = head;
                 *source_slot = tail;
                 Ok(RegionSetResidentListCell::Cons)
@@ -753,7 +882,7 @@ impl RegionSetOwner {
 
     pub(super) fn project_owner_tuple_element_into_in(
         &self,
-        geometry: Option<&SegmentGeometry>,
+        qualified_core: Option<&RegionSetCore>,
         tuple: ExecutionWord,
         index: usize,
         output_slot: &mut ExecutionWord,
@@ -773,14 +902,63 @@ impl RegionSetOwner {
             _ => {}
         }
         // Reuse one immutable published source for the tuple and its child.
-        let source = LiveB5Source::open_detach_in(self, geometry)
+        let source = LiveB5Source::open_detach_in(self, qualified_core)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let validate_projected = |projected: ExecutionWord| match projected
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::EmptyTuple
+            | DecodedExecutionWord::Nil => Ok(()),
+            DecodedExecutionWord::NonValue => {
+                Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+            }
+            DecodedExecutionWord::Direct(reference) => source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map(|_| ())
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+            DecodedExecutionWord::External(reference) => source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+        };
         let reference = match decoded {
             DecodedExecutionWord::Direct(reference) => reference,
             DecodedExecutionWord::External(reference) => {
                 source
                     .validate_external(reference, RelocationWordLocation::Root(0))
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                if let Some(view) =
+                    crate::execution_word::region_set::storage::term_ref::literal_area_object_view(
+                        self,
+                        &source,
+                        reference,
+                        ExternalKind::Boxed,
+                    )?
+                {
+                    if view.shape() != FragmentObjectShape::Tuple {
+                        return Ok(false);
+                    }
+                    let arity = view
+                        .physical_words()
+                        .checked_sub(1)
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    if index >= arity {
+                        return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                            index,
+                            arity,
+                        });
+                    }
+                    let projected = view
+                        .public_value_at(index + 1, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    validate_projected(projected)?;
+                    *output_slot = projected;
+                    return Ok(true);
+                }
                 return RegionSetTermRef {
                     owner: self,
                     word: tuple,
@@ -797,9 +975,12 @@ impl RegionSetOwner {
         if kind != DirectKind::Boxed {
             return Ok(false);
         }
-        let header = match source
-            .word(space, start)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        let words = direct_live_words(source.core, space)
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let header = match words
+            .get(start)
+            .copied()
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
             .decode_control()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
         {
@@ -811,34 +992,17 @@ impl RegionSetOwner {
         if index >= arity {
             return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds { index, arity });
         }
-        let projected = source
-            .word(space, start + 1 + index)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        let elem_index = start
+            .checked_add(1)
+            .and_then(|base| base.checked_add(index))
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let projected = words
+            .get(elem_index)
+            .copied()
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
             .decode_execution()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        match projected
-            .decode()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-        {
-            DecodedExecutionWord::Small(_)
-            | DecodedExecutionWord::LocalPid { .. }
-            | DecodedExecutionWord::Atom(_)
-            | DecodedExecutionWord::EmptyTuple
-            | DecodedExecutionWord::Nil => {}
-            DecodedExecutionWord::NonValue => {
-                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
-            }
-            DecodedExecutionWord::Direct(reference) => {
-                source
-                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            }
-            DecodedExecutionWord::External(reference) => {
-                source
-                    .validate_external(reference, RelocationWordLocation::Root(0))
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            }
-        }
+        validate_projected(projected)?;
         *output_slot = projected;
         Ok(true)
     }
@@ -1153,14 +1317,14 @@ impl RegionSetOwner {
         self.validate_decoded_owner_term_in_source(decoded, source)
     }
 
-    /// Qualify holder words entering a construction under `geometry`.
+    /// Qualify holder words entering a construction under `qualified_core`.
     ///
     /// A direct word needs its exact object start, an external word its slot,
     /// root offset, kind and typed record; an immediate is canonical by
     /// decode. A word this owner did not mint is refused before any write.
     pub(super) fn qualify_holders_in(
         &self,
-        geometry: &SegmentGeometry,
+        qualified_core: &RegionSetCore,
         words: &[ExecutionWord],
     ) -> Result<(), RegionSetTermBuildRejection> {
         let mut source = None;
@@ -1176,14 +1340,7 @@ impl RegionSetOwner {
                 DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
             ) && source.is_none()
             {
-                source = Some(
-                    LiveB5Source::from_geometry(self, geometry)
-                        .map_err(map_root_storage_rejection)
-                        .map_err(|rejection| RegionSetTermBuildRejection::Root {
-                            index: 0,
-                            rejection,
-                        })?,
-                );
+                source = Some(LiveB5Source::from_qualified_core(qualified_core));
             }
             self.validate_decoded_owner_term_in_source(decoded, source.as_ref())
                 .map_err(|rejection| match rejection {

@@ -22,15 +22,15 @@ fn immediate_rank(word: ExecutionWord) -> Option<(u8, i64)> {
 
 pub(super) struct LazyFlatKeySource<'owner> {
     owner: &'owner RegionSetOwner,
-    descriptor: CanonicalDescriptor,
+    core: &'owner RegionSetCore,
     live: Option<LiveRegionSemanticSource<'owner>>,
 }
 
 impl<'owner> LazyFlatKeySource<'owner> {
-    pub(super) fn new(owner: &'owner RegionSetOwner, descriptor: CanonicalDescriptor) -> Self {
+    pub(super) fn new(owner: &'owner RegionSetOwner, core: &'owner RegionSetCore) -> Self {
         Self {
             owner,
-            descriptor,
+            core,
             live: None,
         }
     }
@@ -43,13 +43,7 @@ impl<'owner> LazyFlatKeySource<'owner> {
         &mut self,
     ) -> Result<&LiveRegionSemanticSource<'owner>, RegionSetTermBuildRejection> {
         if self.live.is_none() {
-            let source = LiveB5Source::from_geometry(
-                self.owner,
-                &SegmentGeometry {
-                    descriptor: self.descriptor,
-                },
-            )
-            .map_err(map_term_build_relocation_rejection)?;
+            let source = LiveB5Source::from_qualified_core(self.core);
             self.live = Some(LiveRegionSemanticSource::from_owned_source(
                 self.owner,
                 source,
@@ -165,11 +159,8 @@ pub(super) fn flat_key_order_with_source(
 
 impl YoungCursor<'_> {
     fn read_flat_map(&self, source_word: ExecutionWord, input: &mut FlatInput) -> Option<()> {
-        let geometry = SegmentGeometry {
-            descriptor: self.core().descriptor,
-        };
         let (pair_count, keys_tuple) = {
-            let source = LiveB5Source::from_geometry(self.owner, &geometry).ok()?;
+            let source = LiveB5Source::from_qualified_core(self.core());
             let keys = &mut input.keys;
             let values = &mut input.values;
             let (pair_count, keys_tuple, keys_decoded) = match source_word.decode().ok()? {
@@ -415,8 +406,10 @@ impl YoungCursor<'_> {
             }
         }
         let owner = &*self.owner;
-        let descriptor = self.core().descriptor;
-        let mut lazy = LazyFlatKeySource::new(owner, descriptor);
+        let Some(core) = owner.core.as_deref() else {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant.into());
+        };
+        let mut lazy = LazyFlatKeySource::new(owner, core);
         if all_immediate {
             if input.count > 1 && !work.charge(input.count - 1) {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
@@ -436,7 +429,7 @@ impl YoungCursor<'_> {
         let mut keys_changed = false;
         let mut values_changed = false;
         for (pair_index, &(key, value)) in pairs.iter().enumerate() {
-            Self::qualify_words_in(owner, descriptor, &[key, value])?;
+            Self::qualify_words_in(owner, core, &[key, value])?;
             let key_rank = if all_immediate {
                 immediate_rank(key)
             } else {
@@ -586,12 +579,7 @@ impl map_allocation::DirectHamtPointSink for &mut YoungCursor<'_> {
         &self,
         read: impl FnOnce(&LiveB5Source<'_>, &RegionSetCore) -> Result<R, B5RelocationRejection>,
     ) -> Result<R, B5RelocationRejection> {
-        let source = LiveB5Source::from_geometry(
-            self.owner,
-            &SegmentGeometry {
-                descriptor: self.core().descriptor,
-            },
-        )?;
+        let source = LiveB5Source::from_qualified_core(self.core());
         read(&source, source.core)
     }
 

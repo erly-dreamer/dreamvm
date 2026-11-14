@@ -2173,7 +2173,7 @@ impl RegionSetOwner {
         let placement = HeapObjectPlacement::Heap;
         let reader = RegionSetTermReadLoan {
             owner: source_owner,
-            geometry: None,
+            qualified_core: None,
             source: std::cell::OnceCell::from(source),
             _thread_bound: PhantomData,
         };
@@ -2474,7 +2474,7 @@ impl RegionSetOwner {
                 .map_err(map_term_build_relocation_rejection)?;
             let reader = RegionSetTermReadLoan {
                 owner: self,
-                geometry: None,
+                qualified_core: None,
                 source: std::cell::OnceCell::from(source),
                 _thread_bound: PhantomData,
             };

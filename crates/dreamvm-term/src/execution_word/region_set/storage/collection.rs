@@ -8031,9 +8031,9 @@ pub(super) fn semantic_heap_observation(
     owner: &RegionSetOwner,
     marks: Option<&B5Reachability>,
     binary_placement: Option<HeapObjectPlacement>,
-    geometry: Option<&SegmentGeometry>,
+    qualified_core: Option<&RegionSetCore>,
 ) -> Result<(RegionSetHeapWordObservation, [usize; 2]), B5RelocationRejection> {
-    let source = LiveB5Source::open_detach_in(owner, geometry)?;
+    let source = LiveB5Source::open_detach_in(owner, qualified_core)?;
     let literal_marks = literal_reachability_marks(&source)?;
     let mut words = RegionSetHeapWordObservation::default();
     let mut binaries = [0usize; 2];

@@ -371,3 +371,155 @@ fn active_writable_append_allocation_accounting() {
         "Private append reuses the sub-binary in place and must account 0 words"
     );
 }
+
+#[test]
+fn cursor_free_process_scope_builders_respect_slot_accounting_and_encode_fence() {
+    use core::num::NonZeroU64;
+
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+    let (_term_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+
+    // Fresh empty ProcessHeap has 0 young words, so non-empty direct builders return Ok(None)
+    // while empty tuple returns Ok(Some(_)) with 0 words committed.
+    heap.with_term_scope(|mut scope| {
+        crate::with_young_alloc_slot(|slot| {
+            let one = scope.small(1).unwrap();
+            assert!(scope.alloc_tuple_with_slot(slot, &[]).unwrap().is_some());
+            assert_eq!(
+                scope.alloc_cons_with_slot(slot, one, scope.nil()).unwrap(),
+                None
+            );
+            assert_eq!(scope.alloc_tuple_with_slot(slot, &[one]).unwrap(), None);
+        });
+    });
+    assert_eq!(heap.committed_allocation_words(), 0);
+
+    // Reserve 64 words of young capacity via minor/full collection sizing.
+    heap.with_term_scope(|mut scope| {
+        scope
+            .collect_with_region_root_inventory_and_max_heap_semantics(
+                &lease,
+                dreamvm_term::RegionSetCollectionKind::Full,
+                INITIAL_HEAP_SIZE,
+                ProcessRegionCollectionCapacity::new(0, 64, 64),
+                |_admission| {
+                    Ok::<_, Infallible>((
+                        Rootset::with_capacity(0),
+                        ProcessRegionPostCollection::none(),
+                        None,
+                    ))
+                },
+            )
+            .unwrap();
+    });
+
+    let (empty, cons, tuple, updated) = heap.with_term_scope(|mut scope| {
+        crate::with_young_alloc_slot(|slot| {
+            let empty = scope.alloc_tuple_with_slot(slot, &[]).unwrap().unwrap();
+            let cons = scope
+                .alloc_cons_with_slot(slot, scope.small(10).unwrap(), scope.nil())
+                .unwrap()
+                .unwrap();
+
+            let tuple = scope
+                .alloc_tuple(&[scope.small(1).unwrap(), scope.small(2).unwrap(), cons])
+                .unwrap()
+                .unwrap();
+            let updated = scope
+                .try_alloc_tuple_update_direct_with_slot(
+                    slot,
+                    tuple,
+                    3,
+                    &[(1, scope.small(22).unwrap())],
+                )
+                .unwrap()
+                .unwrap();
+            (empty, cons, tuple, updated)
+        })
+    });
+
+    assert_eq!(heap.committed_allocation_words(), 2 + 4 + 4);
+
+    heap.with_term_scope(|mut scope| {
+        assert_eq!(
+            scope.owner_lexical_class(empty).unwrap(),
+            Ok(dreamvm_term::LexicalTermClass::Tuple { arity: 0 })
+        );
+        let mut head = scope.nil();
+        let mut tail = cons;
+        assert_eq!(
+            scope.project_list_cell_into(&mut tail, &mut head).unwrap(),
+            dreamvm_term::RegionSetResidentListCell::Cons
+        );
+        assert_eq!(head, scope.small(10).unwrap());
+        assert_eq!(tail, scope.nil());
+
+        let mut e0 = scope.nil();
+        let mut e1 = scope.nil();
+        let mut e2 = scope.nil();
+        assert!(
+            scope
+                .project_tuple_element_into(updated, 0, &mut e0)
+                .unwrap()
+        );
+        assert!(
+            scope
+                .project_tuple_element_into(updated, 1, &mut e1)
+                .unwrap()
+        );
+        assert!(
+            scope
+                .project_tuple_element_into(updated, 2, &mut e2)
+                .unwrap()
+        );
+        assert_eq!(e0, scope.small(1).unwrap());
+        assert_eq!(e1, scope.small(22).unwrap());
+        assert_eq!(e2, cons);
+        crate::with_young_alloc_slot(|slot| {
+            assert_eq!(
+                scope
+                    .try_alloc_tuple_update_direct_with_slot(slot, tuple, 99, &[(0, e0)])
+                    .unwrap(),
+                None
+            );
+        });
+    });
+
+    // Encode fence rejects cursor-free direct builders cleanly with 0 words committed.
+    let serial = NonZeroU64::new(1).unwrap();
+    let claim = heap.with_term_scope(|mut scope| scope.arm_encode_fence(&lease, serial).unwrap());
+    let committed_before = heap.committed_allocation_words();
+    heap.with_term_scope(|mut scope| {
+        crate::with_young_alloc_slot(|slot| {
+            let one = scope.small(1).unwrap();
+            assert_eq!(
+                scope.alloc_cons(one, scope.nil()).unwrap_err(),
+                dreamvm_term::RegionSetTermBuildRejection::EncodeFenced
+            );
+            assert_eq!(
+                scope
+                    .alloc_cons_with_slot(slot, one, scope.nil())
+                    .unwrap_err(),
+                dreamvm_term::RegionSetTermBuildRejection::EncodeFenced
+            );
+            assert_eq!(
+                scope.alloc_tuple(&[one]).unwrap_err(),
+                dreamvm_term::RegionSetTermBuildRejection::EncodeFenced
+            );
+            assert_eq!(
+                scope.alloc_tuple_with_slot(slot, &[one]).unwrap_err(),
+                dreamvm_term::RegionSetTermBuildRejection::EncodeFenced
+            );
+            assert_eq!(
+                scope
+                    .try_alloc_tuple_update_direct_with_slot(slot, tuple, 3, &[(0, one)])
+                    .unwrap_err(),
+                dreamvm_term::RegionSetTermBuildRejection::EncodeFenced
+            );
+        });
+    });
+    assert_eq!(heap.committed_allocation_words(), committed_before);
+    heap.with_term_scope(|mut scope| scope.release_encode_fence(&lease, serial, &claim).unwrap());
+}

@@ -725,7 +725,7 @@ impl<'owner> RegionSetTermReadLoan<'owner> {
         &'loan self,
         decoded: DecodedExecutionWord,
     ) -> Result<Option<&'loan LiveB5Source<'owner>>, RegionSetTermRefRejection> {
-        if self.geometry.is_none()
+        if self.qualified_core.is_none()
             && !matches!(
                 decoded,
                 DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
@@ -736,7 +736,7 @@ impl<'owner> RegionSetTermReadLoan<'owner> {
             return Ok(self.source.get());
         }
         if self.source.get().is_none() {
-            let source = LiveB5Source::open_detach_in(self.owner, self.geometry.as_ref())
+            let source = LiveB5Source::open_detach_in(self.owner, self.qualified_core)
                 .map_err(map_root_storage_rejection)
                 .map_err(RegionSetTermRefRejection::Root)?;
             let _ = self.source.set(source);
@@ -849,12 +849,12 @@ impl RegionSetOwner {
 
     pub(super) fn with_owner_term_read_loan_in<R>(
         &self,
-        geometry: Option<&SegmentGeometry>,
+        qualified_core: Option<&RegionSetCore>,
         visit: impl for<'loan> FnOnce(&RegionSetTermReadLoan<'loan>) -> R,
     ) -> R {
         let loan = RegionSetTermReadLoan {
             owner: self,
-            geometry: geometry.copied(),
+            qualified_core,
             source: std::cell::OnceCell::new(),
             _thread_bound: PhantomData,
         };

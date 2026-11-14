@@ -287,6 +287,7 @@ impl ProcessTermScope<'_> {
     }
 
     /// Construct the nil immediate in this process scope.
+    #[inline]
     #[must_use]
     pub fn nil(&self) -> ExecutionWord {
         self.region.owner().nil_word()
@@ -319,6 +320,7 @@ impl ProcessTermScope<'_> {
     /// # Errors
     ///
     /// Rejects values outside the signed i60 immediate range.
+    #[inline]
     pub fn small(&self, value: i64) -> Result<ExecutionWord, ExecutionWordError> {
         self.region.owner().small_word(value)
     }
@@ -342,6 +344,7 @@ impl ProcessTermScope<'_> {
     /// the word to a register before any collection can run.
     #[doc(hidden)]
     #[must_use]
+    #[inline]
     pub fn reused_module_literal_word(
         &self,
         selection: &dreamvm_term::ActivatedModuleLiteralSelection<'_>,
@@ -349,11 +352,52 @@ impl ProcessTermScope<'_> {
         self.region.owner().reused_module_literal_word(selection)
     }
 
+    /// Return the cold descriptor slot already bound to `area`, if any.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn bound_literal_area_slot(&self, area: &dreamvm_term::ResidentLiteralArea) -> Option<u32> {
+        self.region.bound_literal_area_slot(area)
+    }
+
+    /// Check whether `word` is a tuple of `arity >= 1` whose first element equals `tag_word`.
+    ///
+    /// # Errors
+    /// Rejects non-values, foreign words, or malformed owner storage.
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_tagged_tuple_word(
+        &self,
+        word: ExecutionWord,
+        arity: usize,
+        tag_word: ExecutionWord,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.region.is_tagged_tuple_word(word, arity, tag_word)
+    }
+
+    /// Look up one or more immediate keys in a resident FlatMap without
+    /// modifying `values_out` on `Absent` or `Fallback`.
+    ///
+    /// # Errors
+    /// Rejects malformed resident child values inside a matched FlatMap.
+    #[doc(hidden)]
+    #[inline]
+    pub fn flat_map_lookup_immediates(
+        &self,
+        map_word: ExecutionWord,
+        keys: &[ExecutionWord],
+        values_out: Option<&mut [ExecutionWord]>,
+    ) -> Result<dreamvm_term::FlatMapImmediateLookup, RegionSetTermProjectionRejection> {
+        self.region
+            .flat_map_lookup_immediates(map_word, keys, values_out)
+    }
+
     /// Construct one canonical atom immediate in this process scope.
     ///
     /// # Errors
     ///
     /// Rejects an atom index outside the execution-word payload.
+    #[inline]
     pub fn atom(&self, atom: &AtomIndex) -> Result<ExecutionWord, ExecutionWordError> {
         self.region.owner().atom_word(atom)
     }
@@ -378,6 +422,7 @@ impl ProcessTermScope<'_> {
     /// Project the existing scalar lexical class decision without lending a
     /// general term view to the caller.
     #[doc(hidden)]
+    #[inline]
     pub fn owner_lexical_class(
         &mut self,
         word: ExecutionWord,
@@ -390,6 +435,7 @@ impl ProcessTermScope<'_> {
 
     /// Project the existing resident Small ordering guard result.
     #[doc(hidden)]
+    #[inline]
     pub fn owner_lexical_small(
         &mut self,
         word: ExecutionWord,
@@ -513,6 +559,7 @@ impl ProcessTermScope<'_> {
     ///
     /// Returns a projection rejection when the source is malformed, stale, or
     /// not joined to this heap owner.
+    #[inline]
     pub fn project_list_cell_into(
         &mut self,
         source_slot: &mut ExecutionWord,
@@ -530,6 +577,7 @@ impl ProcessTermScope<'_> {
     ///
     /// Returns a projection rejection when the tuple is malformed, stale, not
     /// joined to this owner, or `index` exceeds its arity.
+    #[inline]
     pub fn project_tuple_element_into(
         &mut self,
         tuple: ExecutionWord,

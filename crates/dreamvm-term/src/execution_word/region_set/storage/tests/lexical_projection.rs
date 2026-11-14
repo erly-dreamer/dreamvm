@@ -1218,13 +1218,10 @@ fn etf_encode_reader_inherits_pinned_source_without_inferring_absent_pin() {
         .unwrap();
 
     // Pinned caller source (`domain_pinned: true`) is inherited directly by
-    // `with_etf_encode_reader` along with its geometry, instead of opening a
-    // fresh unpinned `LiveB5Source`.
+    // `with_etf_encode_reader` along with its qualified core, instead of
+    // opening a fresh unpinned `LiveB5Source`.
     let core = owner.live_header().unwrap();
-    let geometry = SegmentGeometry {
-        descriptor: core.descriptor,
-    };
-    let pinned_source = LiveB5Source::from_geometry(&owner, &geometry).unwrap();
+    let pinned_source = LiveB5Source::from_qualified_core(core);
     for word in [ExecutionWord::nil(), built.exported_root] {
         let term = RegionSetTermRef {
             owner: &owner,
@@ -1239,7 +1236,7 @@ fn etf_encode_reader_inherits_pinned_source_without_inferring_absent_pin() {
                 .expect("pinned caller source should be inherited");
             assert!(borrowed.domain_pinned);
             assert!(core::ptr::eq(borrowed.core, pinned_source.core));
-            assert!(reader.geometry.is_some());
+            assert!(reader.qualified_core.is_some());
             assert!(reader.etf_encode_identity_domain().is_ok());
             assert!(reader.etf_encode_step(&encoded).is_ok());
         })
@@ -1253,7 +1250,7 @@ fn etf_encode_reader_inherits_pinned_source_without_inferring_absent_pin() {
             assert!(term.source.is_none());
             term.with_etf_encode_reader(|reader, encoded| {
                 assert!(reader.source.get().is_none());
-                assert!(reader.geometry.is_none());
+                assert!(reader.qualified_core.is_none());
                 assert!(matches!(
                     reader.etf_encode_step(&encoded).unwrap(),
                     RegionSetEtfEncodeStep::Nil

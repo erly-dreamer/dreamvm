@@ -111,17 +111,10 @@ impl YoungCursor<'_> {
             return Ok(core::cmp::Ordering::Equal);
         }
         self.owner
-            .with_owner_term_ref_pair_in(
-                Some(&SegmentGeometry {
-                    descriptor: self.core().descriptor,
-                }),
-                left,
-                right,
-                |left, right| {
-                    left.compare_map_build_key(&right)
-                        .map_err(semantic_rejection)
-                },
-            )
+            .with_owner_term_ref_pair_in(Some(self.core()), left, right, |left, right| {
+                left.compare_map_build_key(&right)
+                    .map_err(semantic_rejection)
+            })
             .map_err(invalid)?
     }
 
