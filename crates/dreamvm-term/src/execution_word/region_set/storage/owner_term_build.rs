@@ -1573,6 +1573,7 @@ impl RegionSetOwner {
             words,
             starts: PreparedTermTailStarts::Planned(&plan.direct_starts),
             records,
+            literal_area_slot_reservation: None,
         });
         RegionSetTermBuildCommit {
             cohort_outputs,

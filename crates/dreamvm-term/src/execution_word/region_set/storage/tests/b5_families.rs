@@ -107,6 +107,7 @@ pub(super) fn physical_requested_bytes(owner: &RegionSetOwner) -> usize {
         + core.cold.capacity() * size_of::<physical::ColdSlot>()
         + core.young_cold_slots.capacity() * size_of::<u32>()
         + core.free_cold_slots.capacity() * size_of::<u32>()
+        + core.literal_area_slots.capacity() * size_of::<(usize, u32)>()
         + physical_boxed_requested_bytes(owner)
 }
 

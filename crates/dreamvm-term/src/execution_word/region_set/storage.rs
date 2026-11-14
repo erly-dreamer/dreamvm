@@ -7346,30 +7346,6 @@ impl<'owner> LiveB5Source<'owner> {
             .then_some((&entry.origin, entry.source_root))
     }
 
-    fn lookup_borrowed_literal_origin(
-        &self,
-        qualification: &Arc<ModuleLiteralSourceQualification>,
-        vm: &crate::VmIdentityDomain,
-        fragment: crate::execution_word::UniqueFragmentIdentity,
-        root: ResolvedFragmentRoot,
-    ) -> Result<Option<ExecutionWord>, FragmentHeapCopyRejection> {
-        // An Area import keeps one live binding for the whole source, not an
-        // origin row for each selected root. The activation, VM and Fragment
-        // must still name that exact area, and only a public root may leave it.
-        if let Some(area) = qualification.resident_area()
-            && area.belongs_to_vm(vm)
-            && area.fragment_identity() == fragment
-            && area.contains_public_root(root)
-            && let Some(slot) = self.lookup_literal_area_slot(&area)?
-        {
-            let word = area
-                .external_word_for_root(slot, root)
-                .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
-            return Ok(Some(word));
-        }
-        Ok(None)
-    }
-
     fn lookup_literal_area_coordinate_charging(
         &self,
         vm: &crate::vm_identity::VmIdentityDomain,
@@ -7421,25 +7397,7 @@ impl<'owner> LiveB5Source<'owner> {
         &self,
         area: &ResidentLiteralArea,
     ) -> Result<Option<u32>, FragmentHeapCopyRejection> {
-        for index in 0..self.descriptor.cold_len {
-            let (_, plan, record) = self
-                .record_pointer(index)
-                .map_err(map_fragment_relocation_rejection)?;
-            if plan.kind != DescriptorRecordKind::ResidentLiteralArea
-                || !record.literal_area().same_source(area)
-            {
-                continue;
-            }
-            // `record_pointer` resolves the current cold generation. Reuse
-            // this live binding directly so its age and placement stay intact.
-            let one_based = index
-                .checked_add(1)
-                .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            return u32::try_from(one_based)
-                .map(Some)
-                .map_err(|_| FragmentHeapCopyRejection::Capacity);
-        }
-        Ok(None)
+        self.core.lookup_literal_area_slot(area)
     }
 
     fn lookup_planned_literal_origin(
@@ -9572,6 +9530,26 @@ struct PreparedTermBuildTail<
     words: Words,
     starts: PreparedTermTailStarts<'plan>,
     records: Records,
+    literal_area_slot_reservation: Option<physical::LiteralAreaSlots>,
+}
+
+impl<Words, Records: AsRef<[PreparedTermTailRecord]>> PreparedTermBuildTail<'_, Words, Records> {
+    fn prepare_literal_area_slots(
+        &mut self,
+        source: &LiveB5Source<'_>,
+    ) -> Result<(), FragmentHeapCopyRejection> {
+        let count = self
+            .records
+            .as_ref()
+            .iter()
+            .filter(|(plan, _, _)| plan.kind == DescriptorRecordKind::ResidentLiteralArea)
+            .count();
+        self.literal_area_slot_reservation = source
+            .core
+            .prepare_literal_area_slot_capacity(count)
+            .map_err(map_fragment_build_rejection)?;
+        Ok(())
+    }
 }
 
 fn remap_cold_append_word(
@@ -9838,7 +9816,16 @@ impl B5Draft {
         marker: PublicationTargetMarker,
         allocator: OriginAllocator,
     ) -> Result<Self, B5BuildRejection> {
-        let core = RegionSetCore::prepare(marker, plan.descriptor.unwrap_or_default(), allocator)?;
+        let mut core =
+            RegionSetCore::prepare(marker, plan.descriptor.unwrap_or_default(), allocator)?;
+        let area_count = plan
+            .records
+            .iter()
+            .filter(|record| record.kind == DescriptorRecordKind::ResidentLiteralArea)
+            .count();
+        if let Some(slots) = core.prepare_literal_area_slot_capacity(area_count)? {
+            core.literal_area_slots = slots;
+        }
         Ok(Self {
             core: Some(core),
             plan,
@@ -12146,6 +12133,7 @@ impl RegionSetOwner {
                 words,
                 starts: PreparedTermTailStarts::Borrowed(&starts),
                 records: BuildVec::new_in(capture_allocator()),
+                literal_area_slot_reservation: None,
             };
             self.commit_prepared_term_tail(prepared_tail);
             let copied_bits = self.commit_active_writable_alias(
@@ -12531,6 +12519,7 @@ impl RegionSetOwner {
             words,
             starts,
             mut records,
+            literal_area_slot_reservation,
         } = tail;
         let records = records.as_mut();
         // An all-inline or wholly reused graph has no physical tail to
@@ -12579,6 +12568,17 @@ impl RegionSetOwner {
                 .core
                 .as_deref_mut()
                 .expect("a prepared tail retains its original core");
+            if let Some(slots) = literal_area_slot_reservation {
+                assert_eq!(slots.as_slice(), core.literal_area_slots.as_slice());
+                core.literal_area_slots = slots;
+            }
+            let area_count = records
+                .iter()
+                .filter(|(plan, _, _)| plan.kind == DescriptorRecordKind::ResidentLiteralArea)
+                .count();
+            assert!(
+                area_count <= core.literal_area_slots.capacity() - core.literal_area_slots.len()
+            );
             for (plan, record, slot) in records.iter_mut() {
                 assert_eq!(slot.age, HeapObjectAge::Fresh);
                 slot.placement = placement;

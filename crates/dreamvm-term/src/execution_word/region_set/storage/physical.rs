@@ -469,6 +469,8 @@ impl DirectBuffer {
     }
 }
 
+pub(super) type LiteralAreaSlots = ControlVec<(usize, u32), OriginAllocator>;
+
 /// Moving this box transfers the complete authority. No record retains an
 /// edge back to this core.
 pub(super) struct RegionSetCore {
@@ -482,6 +484,8 @@ pub(super) struct RegionSetCore {
     pub(super) old: DirectBuffer,
     pub(super) cold: ControlVec<ColdSlot, OriginAllocator>,
     pub(super) cold_occupied: usize,
+    // Sorted source/slot coordinates, without payload custody or root authority.
+    pub(super) literal_area_slots: LiteralAreaSlots,
     pub(super) young_cold_slots: ControlVec<u32, OriginAllocator>,
     /// Changes when a noncollection removal reorders surviving Young entries.
     /// Independent bounded scans retain this revision, without invalidating
@@ -540,6 +544,7 @@ impl RegionSetCore {
                 old,
                 cold,
                 cold_occupied: 0,
+                literal_area_slots: ControlVec::new_in(allocator.clone()),
                 young_cold_slots,
                 young_cold_order_revision: 0,
                 free_cold_slots,
@@ -646,6 +651,122 @@ impl RegionSetCore {
             .expect("the replacement lease retains its original stock seat");
     }
 
+    pub(super) fn lookup_borrowed_literal_origin(
+        &self,
+        qualification: &Arc<ModuleLiteralSourceQualification>,
+        vm: &crate::VmIdentityDomain,
+        fragment: crate::execution_word::UniqueFragmentIdentity,
+        root: ResolvedFragmentRoot,
+    ) -> Result<Option<ExecutionWord>, FragmentHeapCopyRejection> {
+        // An Area import keeps one live binding for the whole source, not an
+        // origin row for each selected root. The activation, VM and Fragment
+        // must still name that exact area, and only a public root may leave it.
+        if let Some(area) = qualification.resident_area()
+            && area.belongs_to_vm(vm)
+            && area.fragment_identity() == fragment
+            && area.contains_public_root(root)
+            && let Some(slot) = self.lookup_literal_area_slot(&area)?
+        {
+            let word = area
+                .external_word_for_root(slot, root)
+                .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+            return Ok(Some(word));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn lookup_literal_area_slot(
+        &self,
+        area: &ResidentLiteralArea,
+    ) -> Result<Option<u32>, FragmentHeapCopyRejection> {
+        let key = area.source_key();
+        let slots = &self.literal_area_slots;
+        let position = if slots.len() <= 4 {
+            slots.iter().position(|&(source, _)| source == key)
+        } else {
+            let position = slots.partition_point(|&(source, _)| source < key);
+            slots
+                .get(position)
+                .filter(|&&(source, _)| source == key)
+                .map(|_| position)
+        };
+        let candidate = position.map(|position| slots[position].1);
+        #[cfg(debug_assertions)]
+        {
+            let expected = self.cold.iter().position(|slot| {
+                matches!(&slot.record, ColdRecord::LiteralArea(bound) if bound.same_source(area))
+            }).map(|index| u32::try_from(index + 1).expect("cold slots fit u32"));
+            debug_assert_eq!(
+                candidate, expected,
+                "literal index follows the current cold directory"
+            );
+        }
+        let Some(slot) = candidate else {
+            return Ok(None);
+        };
+        let index = slot as usize - 1;
+        let record = self
+            .cold
+            .get(index)
+            .filter(|_| index < self.descriptor.cold_len)
+            .ok_or(B5ProjectionRejection::SlotOutOfBounds)
+            .map_err(|error| map_fragment_relocation_rejection(error.into()))?;
+        if record.record.kind() != DescriptorRecordKind::ResidentLiteralArea
+            || !record.record.literal_area().same_source(area)
+        {
+            return Err(FragmentHeapCopyRejection::InvalidReference);
+        }
+        Ok(Some(slot))
+    }
+
+    /// Prepare spare index capacity without changing the published owner.
+    /// A fitting tail moves this original-allocator buffer in before writes.
+    pub(super) fn prepare_literal_area_slot_capacity(
+        &self,
+        additional: usize,
+    ) -> Result<Option<LiteralAreaSlots>, B5BuildRejection> {
+        let needed = self
+            .literal_area_slots
+            .len()
+            .checked_add(additional)
+            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+        if needed <= self.literal_area_slots.capacity() {
+            return Ok(None);
+        }
+        let mut slots = ControlVec::new_in(self.cold.allocator().clone());
+        slots
+            .try_reserve_exact(needed)
+            .map_err(|_| B5BuildRejection::AllocationFailure)?;
+        slots.extend_from_slice(&self.literal_area_slots);
+        Ok(Some(slots))
+    }
+
+    fn index_literal_area(&mut self, index: usize) {
+        let ColdRecord::LiteralArea(area) = &self.cold[index].record else {
+            return;
+        };
+        let entry = (
+            area.source_key(),
+            u32::try_from(index + 1).expect("cold indices fit their wire slot"),
+        );
+        let position = self
+            .literal_area_slots
+            .binary_search(&entry)
+            .expect_err("one live cold seat has one index entry");
+        assert!(
+            self.literal_area_slots.len() < self.literal_area_slots.capacity(),
+            "literal index storage is admitted before publication"
+        );
+        self.literal_area_slots.insert(position, entry);
+    }
+
+    fn unindex_literal_area(&mut self, index: usize) {
+        if matches!(self.cold[index].record, ColdRecord::LiteralArea(_)) {
+            self.literal_area_slots
+                .retain(|&(_, slot)| slot as usize != index + 1);
+        }
+    }
+
     pub(super) fn append_record(&mut self, slot: ColdSlot) {
         assert!(self.cold.len() < self.descriptor.cold_capacity);
         assert!(!slot.record.is_vacant());
@@ -656,6 +777,7 @@ impl RegionSetCore {
             .checked_add(slot.record.boxed_requested_bytes())
             .expect("prepared cold capacity bounds every owned box extent");
         self.cold.push(slot);
+        self.index_literal_area(index);
         self.cold_occupied += 1;
         if self.cold[index].age != HeapObjectAge::Old {
             self.young_cold_slots
@@ -701,6 +823,7 @@ impl RegionSetCore {
         };
         self.young_cold_slots
             .push(u32::try_from(index).expect("cold indices fit their wire slot"));
+        self.index_literal_area(index);
         self.cold_occupied = cold_occupied;
         self.boxed_record_bytes = boxed_record_bytes;
         let binary = Self::binary_stock(&self.cold[index]);
@@ -719,6 +842,7 @@ impl RegionSetCore {
                 .expect("an admitted young seat exists") as usize;
             let binary = Self::binary_stock(&self.cold[index]);
             self.remove_binary_stock(binary);
+            self.unindex_literal_area(index);
             let slot = if index >= initial_len {
                 assert_eq!(index + 1, self.cold.len());
                 self.cold.pop().expect("the appended slot is last")
@@ -783,6 +907,7 @@ impl RegionSetCore {
         };
         let binary = Self::binary_stock(&self.cold[index]);
         self.remove_binary_stock(binary);
+        self.unindex_literal_area(index);
         let record = std::mem::replace(&mut self.cold[index].record, ColdRecord::Vacant);
         self.cold[index].generation = generation;
         self.cold[index].age = HeapObjectAge::Old;
@@ -821,12 +946,14 @@ impl RegionSetCore {
             + self.cold.capacity() * size_of::<ColdSlot>()
             + self.young_cold_slots.capacity() * size_of::<u32>()
             + self.free_cold_slots.capacity() * size_of::<u32>()
+            + self.literal_area_slots.capacity() * size_of::<(usize, u32)>()
             + self.boxed_record_bytes
     }
 }
 
 impl RegionSetCore {
     pub(super) fn retire_records(&mut self) -> Option<B5RetirementIncident> {
+        self.literal_area_slots.clear();
         let mut first_incident = None;
         // Drain withdraws the initialized prefix before invoking payloads.
         // Each next advances custody before a potentially hostile drop; an

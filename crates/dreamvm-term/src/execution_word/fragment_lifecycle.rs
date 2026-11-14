@@ -7571,6 +7571,11 @@ impl ResidentLiteralArea {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    // A live Area binding retains the allocation; the key grants no access.
+    pub(in crate::execution_word) fn source_key(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
     #[cfg(test)]
     pub(in crate::execution_word) fn root_coordinate(
         &self,

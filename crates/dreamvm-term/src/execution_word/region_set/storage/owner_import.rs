@@ -877,7 +877,7 @@ impl RegionSetOwner {
         &self,
         vm_matches: bool,
         selection: &crate::ActivatedModuleLiteralSelection<'activation>,
-        source: &LiveB5Source<'_>,
+        source: &RegionSetCore,
         qualification_work: &mut usize,
     ) -> Result<Option<ExecutionWord>, FragmentHeapCopyRejection> {
         if !vm_matches {
@@ -960,9 +960,9 @@ impl RegionSetOwner {
         &self,
         selection: &crate::ActivatedModuleLiteralSelection<'_>,
     ) -> Option<ExecutionWord> {
-        let source = LiveB5Source::open_region_set_detach(self).ok()?;
+        let core = self.live_header().ok()?;
         let mut qualification_work = 0;
-        self.reused_literal_word(true, selection, &source, &mut qualification_work)
+        self.reused_literal_word(true, selection, core, &mut qualification_work)
             .ok()
             .flatten()
     }
@@ -1056,7 +1056,7 @@ impl RegionSetOwner {
                 let word = self.reused_literal_word(
                     selection.matches_reuse_vm(lease),
                     &selection,
-                    &source,
+                    source.core,
                     &mut qualification_work,
                 );
                 // Retain attempted work even when the qualified lookup refuses.
@@ -1473,6 +1473,7 @@ impl RegionSetOwner {
                 &record_plans,
                 &copy_faults,
             )?;
+            tail.prepare_literal_area_slots(&source)?;
             tail.cold_end = cold_end;
             copy_faults.check(FragmentHeapCopyFaultPoint::BeforeFinalMatch)?;
             self.publication_marker()
@@ -2087,6 +2088,7 @@ impl RegionSetOwner {
                 &record_plans,
                 &copy_faults,
             )?;
+            tail.prepare_literal_area_slots(&source)?;
             tail.cold_end = cold_end;
             let fragment_span = if tail.placement == HeapObjectPlacement::Fragment
                 && imported_allocation_words > 0
@@ -3551,6 +3553,7 @@ impl RegionSetOwner {
                 &record_plans,
                 &copy_faults,
             )?;
+            tail.prepare_literal_area_slots(&source)?;
             tail.cold_end = cold_end;
             let first_byte = descriptor.young_len / STARTS_PER_BYTE;
             let end_byte = packed_start_bytes(young_end).map_err(map_fragment_build_rejection)?;
@@ -4051,6 +4054,7 @@ impl RegionSetOwner {
             words,
             starts: PreparedTermTailStarts::Planned(&plan.direct_starts),
             records: BuildVec::new_in(capture_allocator()),
+            literal_area_slot_reservation: None,
         };
         self.commit_prepared_term_tail(tail);
         Ok(Some(RegionSetTermBuildCommit {

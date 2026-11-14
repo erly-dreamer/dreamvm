@@ -741,7 +741,13 @@ already acquired; a source observed as unpublished or retiring uses the
 requested owning-copy purpose, and admission-counter overflow is a typed
 failure. Every checked public object start in the area, including nested
 boxed and cons values, keeps its original kind and offset through one cold
-binding. Later imports into the same owner reuse that area's binding. Private
+binding. Later imports into the same owner reuse that area's binding. A compact
+source/slot index skips unrelated cold records. Its sorted coordinates retain
+no Area payload or root authority; each hit still checks the current binding's
+source identity. Fallible preparation admits index capacity with the original
+owner allocator before infallible publication. Reused seats, rollback, Minor
+withdrawal and moving drafts maintain the same index. Requested bytes include
+its actual backing; an owner without Area bindings allocates none. Private
 HAMT starts remain typed links and cannot escape as public roots. Term returns
 the source claims in ordinary and fused import commits before retiring the
 source carriers. Cross-crate qualification remains required: GC, Process and

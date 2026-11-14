@@ -5834,7 +5834,11 @@ fn activated_empty_map_import_reuses_its_exact_literal_alias() {
         "the pre-grown empty-map import moved the core; requested bytes {} -> {}",
         before.requested_bytes, after.requested_bytes
     );
-    assert_eq!(after.requested_bytes, before.requested_bytes);
+    assert_eq!(owner.live_header().unwrap().literal_area_slots.len(), 1);
+    assert_eq!(
+        after.requested_bytes,
+        before.requested_bytes + size_of::<(usize, u32)>()
+    );
     assert_eq!(
         after.requested_bytes,
         super::b5_families::physical_requested_bytes(&owner)
@@ -11475,4 +11479,114 @@ fn retired_literal_area_preserves_local_pid_float_and_ref_leaves() {
         source.core.cold[0].record.kind(),
         DescriptorRecordKind::ResidentPid
     );
+}
+
+#[test]
+fn literal_area_index_tracks_reused_seats_and_moving_collections() {
+    let domain = Domain::new();
+    let cohorts = (0_u8..9)
+        .map(|value| {
+            let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(value)]);
+            let cohort = domain
+                .lease
+                .activate_module_literal_image(
+                    &[ModuleLiteralInput::etf(&literal)],
+                    module_literal_activation_identity(),
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                )
+                .unwrap();
+            cohort.enable_literal_area_admission_for_test();
+            cohort
+        })
+        .collect::<Vec<_>>();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    assert_eq!(
+        owner.live_header().unwrap().literal_area_slots.capacity(),
+        0
+    );
+    let mut roots = Vec::new();
+    for index in 0..6 {
+        let mut commit = owner
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                roots.clone().into_boxed_slice(),
+                prepare_module_literal_batch(&cohorts[index], &[0], &domain.lease),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        if let Some(rewritten) = commit.rewritten_existing_roots.take() {
+            roots = rewritten.into_vec();
+        }
+        roots.push(commit.exported_roots[0]);
+        assert_eq!(
+            owner.live_header().unwrap().literal_area_slots.len(),
+            index + 1
+        );
+        for (prior, &root) in roots.iter().enumerate() {
+            let selection = cohorts[prior]
+                .select_role(&cohorts[prior].roles()[0])
+                .unwrap();
+            assert_eq!(owner.reused_module_literal_word(&selection), Some(root));
+        }
+    }
+    // More than four Areas exercise the sorted search. Dead Fresh bindings
+    // become stable directory holes; later imports reuse those exact seats.
+    roots = roots.into_iter().step_by(2).collect();
+    let initial_extent = owner.live_header().unwrap().descriptor.cold_len;
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+        .unwrap();
+    assert_eq!(
+        owner.live_header().unwrap().descriptor.cold_len,
+        initial_extent
+    );
+    assert_eq!(owner.live_header().unwrap().literal_area_slots.len(), 3);
+    assert_eq!(owner.live_header().unwrap().free_cold_slots.len(), 3);
+    for cohort in &cohorts[6..] {
+        let mut commit = owner
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                roots.clone().into_boxed_slice(),
+                prepare_module_literal_batch(cohort, &[0], &domain.lease),
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        if let Some(rewritten) = commit.rewritten_existing_roots.take() {
+            roots = rewritten.into_vec();
+        }
+        roots.push(commit.exported_roots[0]);
+    }
+    assert_eq!(
+        owner.live_header().unwrap().descriptor.cold_len,
+        initial_extent
+    );
+    assert!(owner.live_header().unwrap().free_cold_slots.is_empty());
+    for kind in [
+        RegionSetCollectionKind::Minor,
+        RegionSetCollectionKind::Full,
+        RegionSetCollectionKind::Hibernate,
+    ] {
+        owner
+            .compact_stopped_roots(&domain.lease, kind, &mut roots)
+            .unwrap();
+        assert_eq!(owner.live_header().unwrap().literal_area_slots.len(), 6);
+        for (index, cohort) in cohorts.iter().enumerate() {
+            let selection = cohort.select_role(&cohort.roles()[0]).unwrap();
+            let position = [0, 2, 4, 6, 7, 8].iter().position(|&live| live == index);
+            assert_eq!(
+                owner.reused_module_literal_word(&selection),
+                position.map(|i| roots[i])
+            );
+        }
+    }
+    roots.clear();
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+        .unwrap();
+    assert!(owner.live_header().unwrap().literal_area_slots.is_empty());
+    for cohort in &cohorts {
+        let selection = cohort.select_role(&cohort.roles()[0]).unwrap();
+        assert_eq!(owner.reused_module_literal_word(&selection), None);
+    }
+    owner.close();
 }

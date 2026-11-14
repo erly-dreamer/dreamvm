@@ -3465,6 +3465,7 @@ impl RegionSetOwner {
                 words,
                 starts: PreparedTermTailStarts::Borrowed(&[]),
                 records: BuildVec::new_in(capture_allocator()),
+                literal_area_slot_reservation: None,
             },
             starts,
             private_map_starts,
@@ -4029,6 +4030,7 @@ impl RegionSetOwner {
                 tail.young_end = next_direct;
                 tail.cold_end = cold_slots.cold_len;
                 tail.records = records;
+                tail.prepare_literal_area_slots(&source)?;
                 let mut outputs = Vec::new();
                 outputs
                     .try_reserve_exact(1)
@@ -4123,6 +4125,7 @@ impl RegionSetOwner {
                     copy_faults,
                 )?;
             tail.records = records;
+            tail.prepare_literal_area_slots(&source)?;
             tail.cold_end = cold_end;
             let source_root_counts = finish_exact_box(root_counts, source_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
@@ -4207,6 +4210,7 @@ impl RegionSetOwner {
                 copy_faults,
             )?;
             tail.records = records;
+            tail.prepare_literal_area_slots(&source)?;
             tail.cold_end = cold_end;
             tail.placement = new_placement;
             let source_root_counts = finish_exact_box(root_counts, source_count)
