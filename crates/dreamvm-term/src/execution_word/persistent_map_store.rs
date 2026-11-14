@@ -1444,7 +1444,7 @@ fn normalized_reference_words(words: &[u32]) -> &[u32] {
     &words[..normalized]
 }
 
-fn compare_reference_words(left: &[u32], right: &[u32]) -> Ordering {
+pub(super) fn compare_reference_words(left: &[u32], right: &[u32]) -> Ordering {
     let left = normalized_reference_words(left);
     let right = normalized_reference_words(right);
     left.len()

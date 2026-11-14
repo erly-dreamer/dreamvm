@@ -339,6 +339,13 @@ unpriced extensions carry no authenticated backing charge.
 All observable value operations must match pinned OTP. Semantic equality,
 ordering, portable hashing and physical identity are distinct operations.
 
+Same-owner exact equality reads qualified direct tuple and cons slices under
+one immutable source. It decodes each child only when visited, with inline
+continuations and fallible spill for deeper graphs. Finite float, local
+reference and canonical inline binary leaves retain their shared payload
+validation. Map, cold and other binary subtrees use the existing semantic
+comparator. Equivalent numeric equality keeps its independent relation.
+
 - Canonical Small integers occupy signed i60, `-2^59..=2^59-1`. Spare encoding
   bits do not enlarge the domain. Larger integers use normalized BigInt
   storage. Float copying preserves signed-zero bits.

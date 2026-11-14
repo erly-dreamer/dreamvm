@@ -501,7 +501,12 @@ fn synchronous_equivalent_invokes_activated_scalar_fragment_and_store_compositio
 #[test]
 fn exact_stack_refusal_preserves_the_readable_owner() {
     use Shape::*;
-    let value = Tuple(vec![Tuple(vec![Small(1)]), Small(2)]);
+    // The direct reader keeps ordinary continuations inline. Exceed that
+    // capacity so this still exercises a real fallible reservation.
+    let mut value = Tuple(vec![Small(1)]);
+    for _ in 0..12 {
+        value = Tuple(vec![value, Small(2)]);
+    }
     {
         let _fault = super::super::exact_equality::refuse_stack_reservations();
         let (exact, reference) = decide_fallible(&value, &value);
@@ -512,6 +517,16 @@ fn exact_stack_refusal_preserves_the_readable_owner() {
         );
     }
     assert_inline(&value, &value, true);
+}
+
+#[test]
+fn direct_exact_inline_continuations_need_no_stack_reservation() {
+    use Shape::*;
+    let value = Tuple(vec![Tuple(vec![Small(1)]), Small(2)]);
+    let _fault = super::super::exact_equality::refuse_stack_reservations();
+    let (selected, reference) = decide_fallible(&value, &value);
+    assert_eq!(selected, Ok(true));
+    assert!(reference);
 }
 
 fn assert_equivalent(left: &Shape, right: &Shape, expected: bool) {

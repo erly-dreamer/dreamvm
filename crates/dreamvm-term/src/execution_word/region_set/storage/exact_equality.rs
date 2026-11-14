@@ -1130,14 +1130,227 @@ fn equal<'a>(
     }
 }
 
+// Checked views into one immutable direct buffer. Cold and map subtrees
+// continue through the existing semantic comparator under this same loan.
+enum DirectEqualityValue<'a> {
+    Cons(&'a [ObjectStorageWord]),
+    Tuple(&'a [ObjectStorageWord]),
+    Float(u64),
+    Reference(LocalRefPayload),
+    Binary {
+        bit_len: u64,
+        words: &'a [ObjectStorageWord],
+    },
+}
+
+fn direct_equality_value<'a>(
+    source: &'a LiveB5Source<'a>,
+    word: ExecutionWord,
+) -> Result<Option<DirectEqualityValue<'a>>, PersistentMapRejection> {
+    let bad = || PersistentMapRejection::InvalidFragmentProjection;
+    let DecodedExecutionWord::Direct(reference) = word
+        .decode()
+        .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+    else {
+        return Ok(None);
+    };
+    let (space, start, kind) = source
+        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+        .map_err(|_| bad())?;
+    let direct = source.core.direct(space);
+    if kind == DirectKind::Cons {
+        let end = collection::direct_object_end(source, space, start).map_err(|_| bad())?;
+        return Ok(Some(DirectEqualityValue::Cons(
+            direct.words.get(start..end).ok_or_else(bad)?,
+        )));
+    }
+    let header = LiveRegionSemanticSource::direct_header(source, space, start)?;
+    Ok(Some(match header.kind() {
+        ObjectKind::Tuple => {
+            let end = collection::direct_object_end(source, space, start).map_err(|_| bad())?;
+            DirectEqualityValue::Tuple(direct.words.get(start + 1..end).ok_or_else(bad)?)
+        }
+        ObjectKind::Float => DirectEqualityValue::Float(
+            source
+                .direct_float_bits(space, start, header)
+                .map_err(|_| bad())?,
+        ),
+        ObjectKind::Ref => DirectEqualityValue::Reference(
+            source
+                .direct_ref_payload(space, start, header)
+                .map_err(|_| bad())?,
+        ),
+        ObjectKind::Binary | ObjectKind::BitBinary => {
+            if source.word(space, start + 1).map_err(|_| bad())?.raw() != BINARY_WINDOW_INLINE {
+                return Ok(None);
+            }
+            let window = source
+                .validate_binary_window(space, start, header)
+                .map_err(|_| bad())?;
+            let end = collection::direct_object_end(source, space, start).map_err(|_| bad())?;
+            DirectEqualityValue::Binary {
+                bit_len: window.bit_len,
+                words: direct.words.get(start + 3..end).ok_or_else(bad)?,
+            }
+        }
+        _ => return Ok(None),
+    }))
+}
+
+fn equal_resident_pair<'a>(
+    owner: &'a RegionSetOwner,
+    source: &'a LiveB5Source<'a>,
+    left: ExecutionWord,
+    right: ExecutionWord,
+) -> Result<bool, PersistentMapRejection> {
+    let left_source = SocketMessageSource {
+        live: LiveRegionSemanticSource::from_open_source(owner, source, left)?,
+    };
+    let right_source = SocketMessageSource {
+        live: LiveRegionSemanticSource::from_open_source(owner, source, right)?,
+    };
+    equal(
+        &ExactSource::Resident(&left_source),
+        &ExactSource::Resident(&right_source),
+        SemanticEquality::Exact,
+    )
+}
+
+fn equal_resident_direct<'a>(
+    owner: &'a RegionSetOwner,
+    source: &'a LiveB5Source<'a>,
+    mut left: ExecutionWord,
+    mut right: ExecutionWord,
+) -> Result<bool, PersistentMapRejection> {
+    #[cfg(feature = "test-observability")]
+    crate::storage_access_observation::note_exact_comparison();
+    source
+        .ensure_domain_live()
+        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+    // A frame borrows the remaining fields, so even wide tuples need only one
+    // continuation. Decode each field when reached, preserving rejection order.
+    let mut fields =
+        smallvec::SmallVec::<[(&[ObjectStorageWord], &[ObjectStorageWord], usize); 8]>::new();
+    loop {
+        #[cfg(feature = "test-observability")]
+        crate::storage_access_observation::note_exact_pair();
+        let left_immediate = is_validated_same_source_immediate(left)?;
+        let right_immediate = is_validated_same_source_immediate(right)?;
+        let mut children = None;
+        let same = if left_immediate && right_immediate {
+            left == right
+        } else {
+            match (
+                direct_equality_value(source, left)?,
+                direct_equality_value(source, right)?,
+            ) {
+                (Some(DirectEqualityValue::Cons(a)), Some(DirectEqualityValue::Cons(b)))
+                | (Some(DirectEqualityValue::Tuple(a)), Some(DirectEqualityValue::Tuple(b))) => {
+                    if a.len() != b.len() {
+                        return Ok(false);
+                    }
+                    if left != right && !a.is_empty() {
+                        children = Some((a, b));
+                    }
+                    true
+                }
+                (Some(DirectEqualityValue::Float(a)), Some(DirectEqualityValue::Float(b))) => {
+                    a == b
+                }
+                (
+                    Some(DirectEqualityValue::Reference(a)),
+                    Some(DirectEqualityValue::Reference(b)),
+                ) => {
+                    crate::execution_word::persistent_map_store::compare_reference_words(
+                        a.ids(),
+                        b.ids(),
+                    ) == Ordering::Equal
+                }
+                (
+                    Some(DirectEqualityValue::Binary {
+                        bit_len: a_bits,
+                        words: a,
+                    }),
+                    Some(DirectEqualityValue::Binary {
+                        bit_len: b_bits,
+                        words: b,
+                    }),
+                ) => {
+                    a_bits == b_bits
+                        && a.iter()
+                            .map(|word| word.raw())
+                            .eq(b.iter().map(|word| word.raw()))
+                }
+                (Some(_), Some(_)) => false,
+                _ => equal_resident_pair(owner, source, left, right)?,
+            }
+        };
+        if !same {
+            return Ok(false);
+        }
+        if let Some((a, b)) = children {
+            if a.len() > 1 {
+                #[cfg(test)]
+                if fields.len() == fields.capacity() && REFUSE_STACK_RESERVATION.with(Cell::get) {
+                    return Err(PersistentMapRejection::Storage {
+                        stage: "direct exact equality continuations",
+                    });
+                }
+                fields
+                    .try_reserve(1)
+                    .map_err(|_| PersistentMapRejection::Storage {
+                        stage: "direct exact equality continuations",
+                    })?;
+                fields.push((&a[1..], &b[1..], 0));
+            }
+            left = a[0]
+                .decode_execution()
+                .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
+            right = b[0]
+                .decode_execution()
+                .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
+            continue;
+        }
+        let Some((a, b, next)) = fields.last_mut() else {
+            return Ok(true);
+        };
+        let index = *next;
+        left = a[index]
+            .decode_execution()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
+        right = b[index]
+            .decode_execution()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
+        *next += 1;
+        if *next == a.len() {
+            fields.pop();
+        }
+    }
+}
+
 impl RegionSetTermRef<'_> {
     pub(super) fn equal_synchronous(
         &self,
         other: &RegionSetTermRef<'_>,
         relation: SemanticEquality,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        if core::ptr::eq(self.owner, other.owner) && self.word == other.word {
-            return Ok(true);
+        if core::ptr::eq(self.owner, other.owner) {
+            if self.word == other.word {
+                return Ok(true);
+            }
+            if relation == SemanticEquality::Exact {
+                let opened;
+                let source = match self.source {
+                    Some(source) => source,
+                    None => {
+                        opened = LiveB5Source::open_region_set_detach(self.owner)
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        &opened
+                    }
+                };
+                return equal_resident_direct(self.owner, source, self.word, other.word)
+                    .map_err(term_ref::map_live_semantic_rejection);
+            }
         }
         let left_source = SocketMessageSource {
             live: self
