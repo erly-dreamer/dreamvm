@@ -638,17 +638,23 @@ impl ProcessImpl {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn put_map_in_scope(
+    pub(crate) fn put_map_in_scope<'op>(
         &mut self,
         operation: ResidentMapUpdateOperation,
         fail: Label,
-        source: &Operand,
+        source: &'op Operand,
         destination: Register,
-        pairs: &[(Operand, Operand)],
+        pairs: &'op [(Operand, Operand)],
         owner: &ExecutionModuleDispatchBorrow,
         heap: &mut dreamvm_gc::ProcessTermScope<'_>,
         resume_ip: usize,
     ) -> Result<Option<FittingMapUpdate>, InterpError> {
+        #[derive(Clone, Copy)]
+        enum MapOperand<'a> {
+            Word(ExecutionWord),
+            UnboundImage(&'a ModuleValue),
+        }
+
         if self.resident_map_update.is_some()
             || self.pending_resident_exception_materialization.is_some()
             || !matches!(
@@ -673,19 +679,32 @@ impl ProcessImpl {
             Some(fail_ip)
         };
         let activated = owner.activated_module();
-        let resolve = |operand| {
-            self.construction_word_with(activated, operand, |value| {
-                activated
-                    .operand(value)
-                    .ok()
-                    .and_then(|operand| heap.reused_module_literal_word(&operand.into_selection()))
-            })
+        let mut has_unbound_image = false;
+        let mut resolve = |operand: &'op Operand| -> Result<Option<MapOperand<'op>>, InterpError> {
+            let mut unbound = false;
+            let word = self.construction_word_with(activated, operand, |value| {
+                let selected = activated.operand(value).ok()?;
+                if let Some(word) = heap.reused_module_literal_word(&selected.into_selection()) {
+                    Some(word)
+                } else {
+                    unbound = true;
+                    None
+                }
+            })?;
+            if let Some(word) = word {
+                return Ok(Some(MapOperand::Word(word)));
+            }
+            if unbound && let Operand::Literal(value) = operand {
+                has_unbound_image = true;
+                return Ok(Some(MapOperand::UnboundImage(value.as_ref())));
+            }
+            Ok(None)
         };
-        let Some(source_word) = resolve(source)? else {
+        let Some(source_op) = resolve(source)? else {
             return Ok(None);
         };
-        let mut resolved = smallvec::SmallVec::<[(ExecutionWord, ExecutionWord); 8]>::new();
-        if resolved.try_reserve(pairs.len()).is_err() {
+        let mut staged = smallvec::SmallVec::<[(MapOperand<'op>, MapOperand<'op>); 8]>::new();
+        if staged.try_reserve(pairs.len()).is_err() {
             return Ok(None);
         }
         for (key, value) in pairs {
@@ -695,28 +714,76 @@ impl ProcessImpl {
             let Some(value) = resolve(value)? else {
                 return Ok(None);
             };
-            resolved.push((key, value));
+            staged.push((key, value));
         }
         let Ok(destination_slot) = self.reserve_operand_destination(destination) else {
             return Ok(None);
         };
         let exact = operation == ResidentMapUpdateOperation::Exact;
         let mut needed_words = 0;
+        let mut exact_key_absent = false;
         let result = heap
             .with_young_cursor(|cursor| {
-                cursor
-                    .update_map(exact, source_word, &resolved)
-                    .inspect_err(|error| {
-                        if let dreamvm_term::YoungAllocError::OutOfSpace {
-                            needed_words: needed,
-                        } = error
-                        {
-                            needed_words = *needed;
+                let record_need = |error: &dreamvm_term::YoungAllocError,
+                                   needed_words: &mut usize| {
+                    if let dreamvm_term::YoungAllocError::OutOfSpace {
+                        needed_words: needed,
+                    } = error
+                    {
+                        *needed_words = *needed;
+                    }
+                };
+                let resolve_cursor =
+                    |cursor: &mut dreamvm_term::YoungCursor<'_>,
+                     op: MapOperand<'op>,
+                     needed_words: &mut usize| {
+                        match op {
+                            MapOperand::Word(word) => Ok(word),
+                            MapOperand::UnboundImage(value) => {
+                                let selected = activated.operand(value).map_err(|_| {
+                                    dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm
+                                })?;
+                                cursor
+                                    .bind_or_reuse_module_literal_word(&selected.into_selection())
+                                    .inspect_err(|err| record_need(err, needed_words))
+                            }
                         }
-                    })
+                    };
+                let source_word = resolve_cursor(cursor, source_op, &mut needed_words)?;
+                let mut resolved = smallvec::SmallVec::<[(ExecutionWord, ExecutionWord); 8]>::new();
+                resolved
+                    .try_reserve(staged.len())
+                    .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+                for &(key_op, value_op) in &staged {
+                    let key = resolve_cursor(cursor, key_op, &mut needed_words)?;
+                    let value = resolve_cursor(cursor, value_op, &mut needed_words)?;
+                    resolved.push((key, value));
+                }
+                let updated = cursor
+                    .update_map(exact, source_word, &resolved)
+                    .inspect_err(|err| record_need(err, &mut needed_words))?;
+                if matches!(
+                    updated,
+                    dreamvm_term::RegionSetInlineMapUpdate::ExactKeyAbsent
+                ) && has_unbound_image
+                {
+                    exact_key_absent = true;
+                    return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                }
+                Ok(updated)
             })
             .ok()
             .flatten();
+        if exact_key_absent {
+            let Some(fail_ip) = fail_ip else {
+                return Ok(None);
+            };
+            self.next_map_update_generation = generation
+                .get()
+                .checked_add(1)
+                .and_then(core::num::NonZeroU64::new);
+            return Ok(Some(FittingMapUpdate::Committed { next_ip: fail_ip }));
+        }
         match result {
             Some(dreamvm_term::RegionSetInlineMapUpdate::Updated { word, .. }) => {
                 *self.prepared_operand_destination_slot(destination_slot) = word;

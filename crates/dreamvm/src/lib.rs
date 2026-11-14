@@ -1600,6 +1600,9 @@ mod tests {
         let mut vm = Vm::new();
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("factorial"))
             .expect("the real factorial fixture loads as portable input");
+        let lowered_min = vm
+            .with_default_bif_table(|table| table.lookup("erlang", "min", 2))
+            .expect("the facade lowering table contains erlang:min/2");
         let module = vm
             .seed
             .atom_table
@@ -1610,6 +1613,14 @@ mod tests {
             .seed
             .try_build_persistent_scheduler()
             .expect("the first exact activation batch publishes");
+        assert!(
+            vm.seed
+                .default_bif_table
+                .lock()
+                .expect("default_bif_table mutex is unpoisoned")
+                .is_none(),
+            "first production scheduler moves the cached lowering BIF table instead of rebuilding"
+        );
         let first = first_snapshot
             .get(&module)
             .expect("the first committed snapshot contains factorial");
@@ -1634,10 +1645,6 @@ mod tests {
             "separate scheduler builds must not reuse activation identity"
         );
 
-        let lowered_min = vm
-            .bif_table
-            .lookup("erlang", "min", 2)
-            .expect("the facade lowering table contains erlang:min/2");
         let running_min = first_scheduler
             .arc_environment()
             .bifs
