@@ -837,11 +837,15 @@ impl ProcessTermScope<'_> {
 
     /// Build one nonmoving result with the ordinary publication custody.
     ///
+    /// The measured direct-word lower bound is checked before reserving cold
+    /// seats or running the builder. Remaining layout needs still use rollback.
+    ///
     /// # Errors
     /// Rejects the same transaction and accounting failures as the cursor loan.
     #[doc(hidden)]
     pub fn with_young_built_term(
         &mut self,
+        minimum_direct_words: usize,
         cold_slots: usize,
         build: impl FnOnce(
             &mut dreamvm_term::YoungCursor<'_>,
@@ -849,6 +853,9 @@ impl ProcessTermScope<'_> {
     ) -> Result<Option<ProcessBuiltTerm>, RegionSetTermBuildRejection> {
         if self.is_encode_fenced() {
             return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
+        if !self.region.has_young_cursor_capacity(minimum_direct_words) {
+            return Ok(None);
         }
         if !self.region.reserve_cold_slots(cold_slots)? {
             return Ok(None);

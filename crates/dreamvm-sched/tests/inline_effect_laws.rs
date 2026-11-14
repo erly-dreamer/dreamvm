@@ -880,3 +880,96 @@ fn warmed_fitting_minor_collections_do_not_allocate() {
 fn etf_decode_grows_physical_reserve_without_repeated_minor_collections() {
     run_probe_on_scheduler_stack("etf_old_reserve");
 }
+
+#[test]
+fn measured_cursor_refusal_precedes_cold_reservation_and_callback() {
+    use core::convert::Infallible;
+    use dreamvm_gc::{ProcessHeap, ProcessRegionPostCollection, Rootset};
+    use dreamvm_term::{
+        AtomIndex, PreparedTermBuildPlan, RegionSetCollectionKind, TermBuildRootMap,
+        VmIdentityDomain, VmIdentityRuntimeOwner,
+    };
+
+    let _observation = GLOBAL.observe_global().expect("installed test provider");
+    let before = dreamvm_alloc::thread_allocations();
+    let control = std::hint::black_box(vec![0_u8; 128]);
+    assert!(dreamvm_alloc::thread_allocations() > before);
+    drop(control);
+    let mut control = allocator_api2::vec::Vec::<u8, _>::new_in(dreamvm_alloc::capture_allocator());
+    let before = dreamvm_alloc::thread_allocations();
+    control.try_reserve_exact(128).unwrap();
+    assert!(dreamvm_alloc::thread_allocations() > before);
+    drop(control);
+
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let mut root = heap.with_term_scope(|scope| scope.nil());
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let value = builder.small(7)?;
+        let root = builder.tuple(&[value])?;
+        builder.select_result(root)
+    })
+    .unwrap();
+    heap.with_term_scope(|mut scope| {
+        scope
+            .prepare_term_build(
+                &lease,
+                plan,
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                |_| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut root);
+    });
+    for (kind, minimum) in [
+        (RegionSetCollectionKind::Full, 233),
+        (RegionSetCollectionKind::Minor, 233),
+        (RegionSetCollectionKind::Minor, 4185),
+    ] {
+        heap.with_term_scope(|mut scope| {
+            scope
+                .collect_with_region_root_inventory_and_min_heap_size(
+                    &lease,
+                    kind,
+                    minimum,
+                    |admission| {
+                        admission.admit(root).unwrap();
+                        let mut roots = Rootset::with_capacity(1);
+                        roots.push(&mut root);
+                        Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none()))
+                    },
+                )
+                .unwrap();
+        });
+    }
+    heap.with_term_scope(|mut scope| {
+        assert!(scope.observation().max_heap_young_limit >= 4185);
+        let before = dreamvm_alloc::thread_allocations();
+        let declined = scope
+            .with_young_built_term(1024, 8, |_| {
+                panic!("an impossible measured direct cohort must not start building")
+            })
+            .unwrap();
+        assert!(declined.is_none());
+        assert_eq!(dreamvm_alloc::thread_allocations() - before, 0);
+        let fitted = scope
+            .with_young_built_term(2, 0, |cursor| cursor.alloc_tuple_from_slice(&[root]))
+            .unwrap();
+        assert!(fitted.is_some());
+        assert_eq!(
+            scope
+                .with_term_ref(root, |term| {
+                    term.with_tuple_element(0, |value| value.as_small())
+                        .unwrap()
+                })
+                .unwrap(),
+            Some(Some(7))
+        );
+    });
+}

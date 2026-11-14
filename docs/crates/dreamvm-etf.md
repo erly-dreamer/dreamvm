@@ -163,11 +163,15 @@ derived from the current caller allowance after reserving base and completion
 debits. The byte bound is physical admission only; it adds no fee for bignum
 magnitude bytes that OTP does not bill. Refused work keeps the same retained input for
 bounded decoding. Admission therefore follows the existing decoder reduction
-rate rather than a byte-length cutoff. Direct construction preadmits measured cold seats and publishes
-through the ordinary result partition. Direct-word capacity refusal rolls
-back before requesting the scheduler's existing collection lane and retrying;
-trace, heap limits and complete-root refresh stay with that owner. Retry adds
-no second setup debit. Successful direct and recipe decoding use the same
+rate rather than a byte-length cutoff. After semantic Young admission, direct
+construction checks its measured direct-word lower bound against the physical
+tail before reserving cold seats or writing. Additional identity and HAMT
+routing words retain normal rollback checks. Physical refusal returns to the
+existing selected decoder's complete-root growth; it does not force another
+Minor collection into the same retained Old reserve. Successful construction
+publishes through the ordinary result partition. Trace, heap limits and
+complete-root refresh remain with their original owner. Retry adds no second
+setup debit. Successful direct and recipe decoding use the same
 pinned-OTP structural work: tags in each pass, charged tuple/list links,
 string characters and whole binary payload words. Identity headers retain
 their size-pass charges; the continuation also retains fun and record header

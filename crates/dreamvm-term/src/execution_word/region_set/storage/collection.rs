@@ -370,7 +370,27 @@ impl RegionSetGcScratch {
 
     #[cfg(test)]
     pub(super) fn assert_cached_budget_for_test(&self) {
-        let bytes = self.roots_out.0.as_ref().map_or(0, GcBuffer::backing_bytes)
+        let bytes = self
+            .cold_marks
+            .0
+            .as_ref()
+            .map_or(0, GcBuffer::backing_bytes)
+            + self
+                .cold_destinations
+                .0
+                .as_ref()
+                .map_or(0, GcBuffer::backing_bytes)
+            + self
+                .ordinary_marks
+                .0
+                .as_ref()
+                .map_or(0, GcBuffer::backing_bytes)
+            + self
+                .retained_plan
+                .0
+                .as_ref()
+                .map_or(0, GcBuffer::backing_bytes)
+            + self.roots_out.0.as_ref().map_or(0, GcBuffer::backing_bytes)
             + self.young.0.as_ref().map_or(0, GcBuffer::backing_bytes)
             + self
                 .young_marks
@@ -410,6 +430,25 @@ impl RegionSetGcScratch {
                 .as_ref()
                 .map_or(0, GcBuffer::backing_bytes);
         assert!(self.roots_out.0.as_ref().is_none_or(Vec::is_empty));
+        assert!(
+            self.cold_marks
+                .0
+                .as_ref()
+                .is_none_or(|marks| marks.is_empty())
+        );
+        assert!(
+            self.cold_destinations
+                .0
+                .as_ref()
+                .is_none_or(|destinations| destinations.is_empty())
+        );
+        assert!(self.ordinary_marks.0.as_ref().is_none_or(Vec::is_empty));
+        assert!(
+            self.retained_plan
+                .0
+                .as_ref()
+                .is_none_or(|plan| { plan.destinations.is_empty() && plan.starts.is_empty() })
+        );
         assert_eq!(self.retained_bytes, bytes);
         assert!(bytes <= Self::RETAINED_BYTES_LIMIT);
         assert!(self.cold_word_patches.0.as_ref().is_none_or(Vec::is_empty));

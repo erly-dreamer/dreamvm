@@ -2429,29 +2429,30 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         let mut decode_failure = None;
         let built = {
             let table = self.resident.context.state.atom_table();
-            self.heap_scope
-                .with_young_built_term(measure.cold_slots, |cursor| {
-                    match dreamvm_etf::b2t_build_in_young_cursor(
-                        cursor,
-                        &identity_domain,
-                        input.as_bytes(),
-                        &measure,
-                        &mut |atom| {
-                            table.intern(atom).map_err(|_| {
-                                DecodeFailure::Badarg(dreamvm_etf::EtfError::UnsupportedTermShape {
-                                    reason: "atom admission refused",
-                                })
+            self.heap_scope.with_young_built_term(
+                measure.direct_words,
+                measure.cold_slots,
+                |cursor| match dreamvm_etf::b2t_build_in_young_cursor(
+                    cursor,
+                    &identity_domain,
+                    input.as_bytes(),
+                    &measure,
+                    &mut |atom| {
+                        table.intern(atom).map_err(|_| {
+                            DecodeFailure::Badarg(dreamvm_etf::EtfError::UnsupportedTermShape {
+                                reason: "atom admission refused",
                             })
-                        },
-                    ) {
-                        Ok(word) => Ok(word),
-                        Err(B2tBuildFailure::Young(error)) => Err(error),
-                        Err(B2tBuildFailure::Decode(error)) => {
-                            decode_failure = Some(error);
-                            Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm.into())
-                        }
+                        })
+                    },
+                ) {
+                    Ok(word) => Ok(word),
+                    Err(B2tBuildFailure::Young(error)) => Err(error),
+                    Err(B2tBuildFailure::Decode(error)) => {
+                        decode_failure = Some(error);
+                        Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm.into())
                     }
-                })
+                },
+            )
         };
         if let Some(error) = decode_failure {
             return Ok(match error {

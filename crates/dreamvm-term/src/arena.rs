@@ -291,31 +291,6 @@ pub fn request_young_capacity(words: usize) -> bool {
     })
 }
 
-/// Record an actual storage-capacity refusal under the running owner.
-///
-/// A physical young-tail or cold-seat miss can occur while the logical soft
-/// cap still fits. Preserve the real additional need for the same scheduler
-/// collection owner rather than inflating occupancy or inventing a soft miss.
-#[doc(hidden)]
-pub fn record_young_capacity_miss(words: usize) {
-    YOUNG_ALLOC_STATE.with(|state| {
-        let request = capacity_request(
-            state.cap.get(),
-            state.count.get(),
-            state.stack_words.get(),
-            words,
-        );
-        let previous = state.need.get();
-        state.need.set(Some(YoungCapacityRequest {
-            additional_words: words.max(previous.map_or(0, |request| request.additional_words)),
-            reserved_words: request
-                .non_heap_need
-                .max(previous.map_or(0, |request| request.reserved_words)),
-        }));
-        state.pressure.set(true);
-    });
-}
-
 /// Consume the current slot's largest pending heap reservation.
 #[inline]
 pub fn take_young_capacity_request() -> Option<YoungCapacityRequest> {
@@ -352,22 +327,6 @@ mod tests {
             pressure: false,
         };
         assert!(saturated.request_fits(0));
-    }
-
-    #[test]
-    fn physical_miss_retains_real_need_without_faking_logical_occupancy() {
-        super::set_young_alloc_cap(100, 3);
-        super::set_young_stack_words(4);
-        assert!(super::request_young_capacity(2));
-        super::record_young_capacity_miss(2);
-        let snapshot = super::snapshot_young_capacity(0).unwrap();
-        assert_eq!(snapshot.occupied_words(), 3);
-        assert!(snapshot.pressure());
-        super::record_young_capacity_miss(5);
-        let request = super::take_young_capacity_request().unwrap();
-        assert_eq!(request.additional_words(), 5);
-        assert_eq!(request.reserved_words(), 13);
-        super::clear_young_alloc_cap();
     }
 
     #[test]

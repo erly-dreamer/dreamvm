@@ -853,7 +853,7 @@ mod scalar_tests {
             let mut heap = heap(&lease);
             heap.with_term_scope(|mut scope| {
                 let built = scope
-                    .with_young_built_term(measure.cold_slots, |cursor| {
+                    .with_young_built_term(measure.direct_words, measure.cold_slots, |cursor| {
                         let root = b2t_build_in_young_cursor(
                             cursor,
                             &identity_domain,
@@ -934,19 +934,25 @@ mod scalar_tests {
             let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
             let mut heap = heap_with_min(&lease, 4096);
             heap.with_term_scope(|mut scope| {
-                let result = scope.with_young_built_term(measure.cold_slots, |cursor| {
-                    assert!(matches!(
-                        b2t_build_in_young_cursor(
-                            cursor,
-                            &identity_domain,
-                            &bytes,
-                            &measure,
-                            &mut |_| unreachable!(),
-                        ),
-                        Err(B2tBuildFailure::Decode(SelectedEtfDecodeFailure::Badarg(_)))
-                    ));
-                    Err::<ExecutionWord, _>(RegionSetTermBuildRejection::InvalidBuiltTerm.into())
-                });
+                let result = scope.with_young_built_term(
+                    measure.direct_words,
+                    measure.cold_slots,
+                    |cursor| {
+                        assert!(matches!(
+                            b2t_build_in_young_cursor(
+                                cursor,
+                                &identity_domain,
+                                &bytes,
+                                &measure,
+                                &mut |_| unreachable!(),
+                            ),
+                            Err(B2tBuildFailure::Decode(SelectedEtfDecodeFailure::Badarg(_)))
+                        ));
+                        Err::<ExecutionWord, _>(
+                            RegionSetTermBuildRejection::InvalidBuiltTerm.into(),
+                        )
+                    },
+                );
                 assert!(result.is_err());
             });
         }
@@ -1010,7 +1016,7 @@ mod scalar_tests {
             let mut heap = heap(&lease);
             heap.with_term_scope(|mut scope| {
                 let result = scope
-                    .with_young_built_term(measure.cold_slots, |cursor| {
+                    .with_young_built_term(measure.direct_words, measure.cold_slots, |cursor| {
                         let root = b2t_build_in_young_cursor(
                             cursor,
                             &identity_domain,
@@ -1071,7 +1077,7 @@ mod scalar_tests {
             let mut heap = heap(&lease);
             heap.with_term_scope(|mut scope| {
                 let result = scope
-                    .with_young_built_term(measure.cold_slots, |cursor| {
+                    .with_young_built_term(measure.direct_words, measure.cold_slots, |cursor| {
                         let root = b2t_build_in_young_cursor(
                             cursor,
                             &identity_domain,

@@ -1343,7 +1343,7 @@ impl ProcessImpl {
                 .roots;
             (roots.word(subject)?, roots.word(parts)?)
         };
-        let built = scope.with_young_built_term(0, |cursor| {
+        let built = scope.with_young_built_term(ranges.len().saturating_mul(2), 0, |cursor| {
             let mut list = parts_word;
             for &(start, len) in ranges {
                 let start = usize::try_from(start).map_err(|_| Rejected::InvalidBuiltTerm)?;

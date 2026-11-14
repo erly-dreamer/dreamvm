@@ -92,6 +92,20 @@ impl<'o> RegionSetSegment<'o> {
         RegionSetSegmentMut { segment: self }
     }
 
+    /// Check a measured lower bound against the current vacant direct tail.
+    /// This does not reserve storage or open a writing cursor. Extra identity
+    /// or map-routing words remain subject to ordinary cursor rollback.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_young_cursor_capacity(&self, words: usize) -> bool {
+        self.geometry().is_some_and(|geometry| {
+            let descriptor = geometry.descriptor;
+            descriptor.young_len.checked_add(words).is_some_and(|end| {
+                end <= descriptor.young_capacity && collection::direct_tail_fits(descriptor, end)
+            })
+        })
+    }
+
     /// Admit measured additional cold records before a cursor opens.
     /// Vacant reusable seats keep their original generations and LIFO order.
     /// An owner without physical storage requires ordinary capacity service.

@@ -513,6 +513,12 @@ the complete contract and evidence. The
 owns conversion and deletion prerequisites. No production word constructor
 lands while those documents or the `dreamvm-term` scope disagree.
 
+Measured nonmoving builds check their direct-word lower bound before reserving
+cold records or invoking their writer. The segment uses the same Young extent
+and retained Old-reserve constraint as the actual cursor. A refusal leaves cold
+storage untouched and retains the caller's ordinary rooted growth fallback;
+additional identity or HAMT words still use cursor rollback.
+
 ## Scope segment
 
 `ProcessHeap` holds its `RegionSet` owner and a `ProcessHeapPolicy`.

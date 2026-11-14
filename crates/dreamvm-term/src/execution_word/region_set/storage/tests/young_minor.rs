@@ -1348,3 +1348,74 @@ fn minor_workspace_reuses_marks_forwarding_and_promotion_without_retaining_sourc
     scratch.clear();
     scratch.assert_cached_budget_for_test();
 }
+
+#[test]
+fn minor_workspace_accounts_for_spilled_cold_and_retained_fragment_buffers() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut values = Vec::new();
+        for index in 0..6 {
+            values.push(builder.binary(crate::OwnedBinaryBytes::from_vec(vec![
+                index as u8;
+                128 + index
+            ]))?);
+        }
+        let root = builder.tuple(&values)?;
+        builder.select_result(root)
+    })
+    .unwrap();
+    let built = install(
+        &mut owner,
+        &domain,
+        &mut Vec::new(),
+        prepare(plan, 0, Box::new([])).with_incoming_message_allocation(None),
+    );
+    assert!(
+        LiveB5Source::open(&owner)
+            .unwrap()
+            .core
+            .young_cold_slots
+            .len()
+            > 4
+    );
+    let mut roots = [built.exported_root];
+    let mut spans = vec![built.fragment_span.unwrap()].into_boxed_slice();
+    let placements = [RegionSetHeapRootPlacement::OffHeap];
+    let mut scratch = RegionSetGcScratch::default();
+    for kind in [
+        RegionSetCollectionKind::Minor,
+        RegionSetCollectionKind::Full,
+        RegionSetCollectionKind::Minor,
+    ] {
+        let commit = owner
+            .compact_stopped_roots_with_scratch(
+                &domain.lease,
+                kind,
+                &mut roots,
+                Some(RegionSetCollectionRootSelection::Placements(&placements)),
+                &spans,
+                None,
+                |_| true,
+                |_| 128,
+                &mut scratch,
+            )
+            .unwrap()
+            .unwrap();
+        spans = commit.retained_fragment_spans;
+        scratch.assert_cached_budget_for_test();
+        let children = fields(&owner, roots[0]);
+        assert_eq!(children.len(), 6);
+        for (index, child) in children.into_iter().enumerate() {
+            assert_eq!(
+                owner
+                    .with_owner_term_ref(child, |term| term.binary_len().unwrap())
+                    .unwrap(),
+                Some(128 + index)
+            );
+        }
+    }
+    owner.close();
+    scratch.clear();
+    scratch.assert_cached_budget_for_test();
+}
