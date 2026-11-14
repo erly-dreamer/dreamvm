@@ -2291,11 +2291,15 @@ impl ProcessImpl {
                 self.finish_resident_stateless_bif_return_build(target, built)?;
                 Ok(None)
             }
-            Build::Unsupported | Build::Retry => {
-                Ok(Some(ResidentStatelessBifInvocation::Yielding(
-                    dreamvm_bif_erlang::start_selected_binary_to_term(has_options),
-                )))
-            }
+            Build::Unsupported => Ok(Some(ResidentStatelessBifInvocation::Yielding(
+                dreamvm_bif_erlang::start_selected_binary_to_term(has_options),
+            ))),
+            Build::Retry(premeasure) => Ok(Some(ResidentStatelessBifInvocation::Yielding(
+                dreamvm_bif_erlang::start_selected_binary_to_term_premeasured(
+                    has_options,
+                    premeasure,
+                ),
+            ))),
             Build::Badarg | Build::SystemLimit => {
                 let spec = if matches!(attempt, Build::Badarg) {
                     ExceptionSpec::Badarg

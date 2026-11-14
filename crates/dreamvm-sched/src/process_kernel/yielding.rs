@@ -2369,17 +2369,27 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         input: &dreamvm_term::RegionSetBinaryInput,
         options: dreamvm_error::YieldingEtfDecodeOptions,
     ) -> Result<dreamvm_error::YieldingEtfCursorDecode, dreamvm_error::YieldingResumeFailure> {
+        self.try_decode_etf_in_young_cursor_premeasured(input, options, None)
+    }
+
+    fn try_decode_etf_in_young_cursor_premeasured(
+        &mut self,
+        input: &dreamvm_term::RegionSetBinaryInput,
+        options: dreamvm_error::YieldingEtfDecodeOptions,
+        premeasured: Option<dreamvm_error::YieldingEtfPremeasure>,
+    ) -> Result<dreamvm_error::YieldingEtfCursorDecode, dreamvm_error::YieldingResumeFailure> {
         use dreamvm_bif_erlang::SelectedEtfCursorBuild as Build;
         use dreamvm_error::YieldingEtfCursorDecode as Outcome;
         let remaining = self.task.interp.fcalls;
         let domain = self.resident.context.state.identity_domain().clone();
-        let attempt = dreamvm_bif_erlang::try_build_etf_in_young_cursor(
+        let attempt = dreamvm_bif_erlang::try_build_etf_in_young_cursor_premeasured(
             self.heap_scope,
             self.resident.context.state.atom_table(),
             &domain,
             input,
             options,
             remaining,
+            premeasured,
             || {
                 self.task.interp.prepare_resident_yielding_build_target(
                     dreamvm_error::YieldingBuildTarget::Return,
@@ -2401,7 +2411,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             Build::Unsupported => Outcome::Unsupported,
             Build::Badarg => Outcome::Badarg,
             Build::SystemLimit => Outcome::SystemLimit,
-            Build::Retry => Outcome::Retry,
+            Build::Retry(premeasure) => Outcome::Retry(premeasure),
         })
     }
 

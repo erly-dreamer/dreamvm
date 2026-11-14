@@ -2226,6 +2226,7 @@ impl SelectedEtfEncodeStream {
         self.iovec_layout
     }
 
+    #[inline]
     fn ensure_local_iovec_prefix(&mut self) -> Result<(), SelectedEtfEncodeFailure> {
         if self.iovec_layout
             && self.options.local_domain.is_some()
@@ -2321,6 +2322,7 @@ impl SelectedEtfEncodeStream {
         Ok(())
     }
 
+    #[inline]
     fn complete_shape_value(&mut self) -> Result<(), SelectedEtfEncodeFailure> {
         if let Some((expected, seen)) = self.shape_frames.last_mut() {
             *seen = seen
@@ -2345,6 +2347,7 @@ impl SelectedEtfEncodeStream {
         Ok(())
     }
 
+    #[inline]
     fn begin_shape_container(&mut self, expected: usize) -> Result<(), SelectedEtfEncodeFailure> {
         self.shape_frames
             .try_reserve(1)
@@ -2353,6 +2356,7 @@ impl SelectedEtfEncodeStream {
         Ok(())
     }
 
+    #[inline]
     fn end_shape_container(&mut self) -> Result<(), SelectedEtfEncodeFailure> {
         let Some((expected, seen)) = self.shape_frames.pop() else {
             return Err(SelectedEtfEncodeFailure::Etf(projection(
@@ -2541,40 +2545,71 @@ impl SelectedEtfEncodeStream {
     ///
     /// Returns a typed capacity, wire, identity, or malformed-stream failure
     /// before a complete output or MagicRef publication becomes visible.
+    #[inline]
     pub fn push(&mut self, event: SelectedEtfEncodeEvent) -> Result<(), SelectedEtfEncodeFailure> {
         self.ensure_local_iovec_prefix()?;
-        if matches!(event, SelectedEtfEncodeEvent::BeginStreamingList) {
-            self.shape_frames
-                .try_reserve(1)
-                .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
-            self.visitor.begin_streaming_list()?;
-            self.shape_frames.push((None, 0));
-            return Ok(());
-        }
-        if let SelectedEtfEncodeEvent::EndStreamingList { length } = event {
-            let expected = usize::try_from(length)
-                .ok()
-                .and_then(|n| n.checked_add(1))
-                .ok_or(SelectedEtfEncodeFailure::Capacity)?;
-            if self.shape_frames.last() != Some(&(None, expected)) {
-                return Err(SelectedEtfEncodeFailure::Etf(projection(
-                    "streaming list has an invalid element or tail count",
-                )));
+        match event {
+            SelectedEtfEncodeEvent::Small(value) => {
+                self.complete_shape_value()?;
+                self.visitor.small_integer(value).map_err(Into::into)
             }
-            self.visitor.end_streaming_list(length)?;
-            self.shape_frames.pop();
-            return self.complete_shape_value();
+            SelectedEtfEncodeEvent::Float(value) => {
+                self.complete_shape_value()?;
+                self.visitor.float(value).map_err(Into::into)
+            }
+            SelectedEtfEncodeEvent::Atom(atom) => {
+                self.complete_shape_value()?;
+                self.visitor.atom(atom).map_err(Into::into)
+            }
+            SelectedEtfEncodeEvent::Nil => {
+                self.complete_shape_value()?;
+                self.visitor.scalar_leaf(&[TAG_NIL_EXT]).map_err(Into::into)
+            }
+            SelectedEtfEncodeEvent::BeginTuple { arity } => {
+                self.begin_shape_container(arity)?;
+                self.visitor.begin_tuple(arity).map_err(Into::into)
+            }
+            SelectedEtfEncodeEvent::BeginStreamingList => {
+                self.shape_frames
+                    .try_reserve(1)
+                    .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+                self.visitor.begin_streaming_list()?;
+                self.shape_frames.push((None, 0));
+                Ok(())
+            }
+            SelectedEtfEncodeEvent::EndStreamingList { length } => {
+                let expected = usize::try_from(length)
+                    .ok()
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or(SelectedEtfEncodeFailure::Capacity)?;
+                if self.shape_frames.last() != Some(&(None, expected)) {
+                    return Err(SelectedEtfEncodeFailure::Etf(projection(
+                        "streaming list has an invalid element or tail count",
+                    )));
+                }
+                self.visitor.end_streaming_list(length)?;
+                self.shape_frames.pop();
+                self.complete_shape_value()
+            }
+            SelectedEtfEncodeEvent::End => {
+                self.end_shape_container()?;
+                self.visitor.end_frame().map_err(Into::into)
+            }
+            cold => self.push_cold_after_prefix(cold),
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_cold_after_prefix(
+        &mut self,
+        event: SelectedEtfEncodeEvent,
+    ) -> Result<(), SelectedEtfEncodeFailure> {
         match &event {
-            SelectedEtfEncodeEvent::Small(_)
-            | SelectedEtfEncodeEvent::Atom(_)
-            | SelectedEtfEncodeEvent::Nil
-            | SelectedEtfEncodeEvent::Float(_)
-            | SelectedEtfEncodeEvent::Reference(_)
+            SelectedEtfEncodeEvent::Reference(_)
             | SelectedEtfEncodeEvent::MagicReference { .. }
             | SelectedEtfEncodeEvent::Port(_)
             | SelectedEtfEncodeEvent::Pid(_) => self.complete_shape_value()?,
-            SelectedEtfEncodeEvent::BeginTuple { arity } => self.begin_shape_container(*arity)?,
             SelectedEtfEncodeEvent::BeginList { length } => self.begin_shape_container(
                 length
                     .checked_add(1)
@@ -2591,7 +2626,6 @@ impl SelectedEtfEncodeStream {
             SelectedEtfEncodeEvent::BeginNativeRecord { field_count, .. } => {
                 self.begin_shape_container(*field_count)?
             }
-            SelectedEtfEncodeEvent::End => self.end_shape_container()?,
             SelectedEtfEncodeEvent::EndBigInt
             | SelectedEtfEncodeEvent::EndBinary
             | SelectedEtfEncodeEvent::EndString => self.complete_shape_value()?,
@@ -2603,8 +2637,14 @@ impl SelectedEtfEncodeStream {
             | SelectedEtfEncodeEvent::StringChunk(_)
             | SelectedEtfEncodeEvent::NativeRecordField { .. }
             | SelectedEtfEncodeEvent::NativeRecordValue => {}
-            SelectedEtfEncodeEvent::BeginStreamingList
-            | SelectedEtfEncodeEvent::EndStreamingList { .. } => unreachable!(),
+            SelectedEtfEncodeEvent::Small(_)
+            | SelectedEtfEncodeEvent::Float(_)
+            | SelectedEtfEncodeEvent::Atom(_)
+            | SelectedEtfEncodeEvent::Nil
+            | SelectedEtfEncodeEvent::BeginTuple { .. }
+            | SelectedEtfEncodeEvent::BeginStreamingList
+            | SelectedEtfEncodeEvent::EndStreamingList { .. }
+            | SelectedEtfEncodeEvent::End => unreachable!(),
         }
         match event {
             SelectedEtfEncodeEvent::BeginBinary {

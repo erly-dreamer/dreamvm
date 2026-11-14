@@ -178,7 +178,9 @@ pub use term_printer::{
 mod term_to_binary;
 #[doc(hidden)]
 pub use term_to_binary::{
-    SelectedEtfCursorBuild, start_selected_binary_to_term, try_build_etf_in_young_cursor,
+    SelectedEtfCursorBuild, start_selected_binary_to_term,
+    start_selected_binary_to_term_premeasured, try_build_etf_in_young_cursor,
+    try_build_etf_in_young_cursor_premeasured,
 };
 mod termcap_ffi;
 pub(crate) mod time_calendar;

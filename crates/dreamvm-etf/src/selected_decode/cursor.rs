@@ -26,6 +26,45 @@ pub struct B2tMeasure {
     limits: DecodeLimits,
 }
 
+impl B2tMeasure {
+    /// Reconstruct a previously validated measurement for retry after GC.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn from_raw_parts(
+        direct_words: usize,
+        cold_slots: usize,
+        physical_words: usize,
+        bytes_used: usize,
+        work_charged: usize,
+        used: bool,
+        limits: DecodeLimits,
+    ) -> Self {
+        Self {
+            direct_words,
+            cold_slots,
+            physical_words,
+            bytes_used,
+            work_charged,
+            used,
+            limits,
+        }
+    }
+
+    /// Whether the `:used` suffix option was enabled during measurement.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn used(&self) -> bool {
+        self.used
+    }
+
+    /// The configured decode limits validated during measurement.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn limits(&self) -> DecodeLimits {
+        self.limits
+    }
+}
+
 /// Refusal while filling a measured borrowed source.
 #[doc(hidden)]
 #[derive(Debug)]
@@ -309,6 +348,8 @@ pub fn b2t_measure_uncompressed(
     let mut direct_words = usize::from(used) * 3;
     let mut cold_slots = 0usize;
     let mut physical_words = direct_words;
+    let byte_limit = slice_limit.saturating_mul(8);
+    let max_end = bytes.len().min(source.read.maximum_payload_bytes);
     while let Some((remaining, depth)) = pending.last_mut() {
         if source.work > slice_limit {
             return Ok(None);
@@ -317,16 +358,48 @@ pub fn b2t_measure_uncompressed(
             pending.pop();
             continue;
         }
-        *remaining -= 1;
         let depth = *depth;
+        if depth <= limits.max_depth {
+            while *remaining > 0 {
+                let pos = source.read.pos;
+                let Some(next_work) = source.work.checked_add(2) else {
+                    break;
+                };
+                if next_work > slice_limit {
+                    break;
+                }
+                let Some(&tag) = bytes.get(pos) else {
+                    break;
+                };
+                let step_len = match tag {
+                    direct_tag::SMALL_INTEGER => 2usize,
+                    direct_tag::INTEGER => 5usize,
+                    _ => break,
+                };
+                let Some(end) = pos.checked_add(step_len) else {
+                    break;
+                };
+                if end > max_end || end > byte_limit {
+                    break;
+                }
+                source.read.pos = end;
+                source.work = next_work;
+                *remaining -= 1;
+            }
+            if *remaining == 0 {
+                pending.pop();
+                continue;
+            }
+        }
+        *remaining -= 1;
         let event = match source.event(depth) {
             Ok(event) => event,
             Err(_) if source.unsupported => return Ok(None),
             Err(error) => return Err(error),
         };
-        // Byte traversal has a separate bound: OTP does not bill every
-        // bignum magnitude byte, so logical fees cannot cap its scans.
-        if source.work > slice_limit || source.read.pos > slice_limit {
+        // Byte traversal has a separate bound: OTP bills 1 unit per 8 binary
+        // bytes, so 8 * slice_limit caps unbilled bignum magnitude scans.
+        if source.work > slice_limit || source.read.pos > byte_limit {
             return Ok(None);
         }
         let layout = match event {
@@ -511,7 +584,36 @@ mod tests {
                 &bytes,
                 false,
                 DecodeLimits::default(),
-                measure.bytes_used - 1,
+                measure.work_charged - 1,
+                &mut |_| unreachable!(),
+            )
+            .unwrap()
+            .is_none()
+        );
+        // Binary bytes bill 1 unit per 8 bytes and fit when logical work fits.
+        assert!(measure.work_charged < measure.bytes_used);
+        assert!(
+            b2t_measure_uncompressed(
+                &bytes,
+                false,
+                DecodeLimits::default(),
+                measure.work_charged,
+                &mut |_| unreachable!(),
+            )
+            .unwrap()
+            .is_some()
+        );
+        // Unbilled byte scans remain capped at 8 * slice_limit.
+        let mut big = vec![131, direct_tag::LARGE_BIG];
+        big.extend_from_slice(&8_000_u32.to_be_bytes());
+        big.push(0);
+        big.resize(big.len() + 8_000, 1);
+        assert!(
+            b2t_measure_uncompressed(
+                &big,
+                false,
+                DecodeLimits::default(),
+                1_000,
                 &mut |_| unreachable!(),
             )
             .unwrap()
@@ -519,10 +621,10 @@ mod tests {
         );
         assert!(
             b2t_measure_uncompressed(
-                &bytes,
+                &big,
                 false,
                 DecodeLimits::default(),
-                measure.bytes_used,
+                1_001,
                 &mut |_| unreachable!(),
             )
             .unwrap()
@@ -540,6 +642,87 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    #[test]
+    fn borrowed_measure_fast_integers_match_exact_work_and_limit_checks() {
+        // [10, 1000, -1, 42] followed by trailing byte (with used=false / used=true).
+        let mut bytes = vec![131, direct_tag::LIST];
+        bytes.extend_from_slice(&4_u32.to_be_bytes());
+        bytes.extend_from_slice(&[direct_tag::SMALL_INTEGER, 10]);
+        bytes.push(direct_tag::INTEGER);
+        bytes.extend_from_slice(&1000_i32.to_be_bytes());
+        bytes.push(direct_tag::INTEGER);
+        bytes.extend_from_slice(&(-1_i32).to_be_bytes());
+        bytes.extend_from_slice(&[direct_tag::SMALL_INTEGER, 42]);
+        bytes.push(direct_tag::NIL);
+
+        let measure = b2t_measure_uncompressed(
+            &bytes,
+            false,
+            DecodeLimits::default(),
+            usize::MAX,
+            &mut |_| unreachable!(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(measure.bytes_used, bytes.len());
+        // LIST(4): 2 + 3 = 5, 4 small/int elements: 4*2 = 8, NIL: 2 => 15
+        assert_eq!(measure.work_charged, 15);
+        assert_eq!(measure.direct_words, 8);
+        assert_eq!(measure.cold_slots, 0);
+
+        // Work boundary stops cleanly at work_charged - 1 while admitting work_charged.
+        assert!(
+            b2t_measure_uncompressed(
+                &bytes,
+                false,
+                DecodeLimits::default(),
+                14,
+                &mut |_| unreachable!(),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            b2t_measure_uncompressed(
+                &bytes,
+                false,
+                DecodeLimits::default(),
+                15,
+                &mut |_| unreachable!(),
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        // Truncated integer payload still returns DecodeError::Truncated, and size limit rejects.
+        let truncated = &bytes[..bytes.len() - 2];
+        assert!(matches!(
+            b2t_measure_uncompressed(
+                truncated,
+                false,
+                DecodeLimits::default(),
+                usize::MAX,
+                &mut |_| unreachable!(),
+            ),
+            Err(SelectedEtfDecodeFailure::Badarg(EtfError::Decode(_)))
+        ));
+        assert!(matches!(
+            b2t_measure_uncompressed(
+                &bytes,
+                false,
+                DecodeLimits {
+                    max_depth: u32::MAX,
+                    max_size_bytes: bytes.len() - 1,
+                },
+                usize::MAX,
+                &mut |_| unreachable!(),
+            ),
+            Err(SelectedEtfDecodeFailure::Badarg(
+                EtfError::SizeLimitExceeded { .. }
+            ))
+        ));
     }
 
     #[test]

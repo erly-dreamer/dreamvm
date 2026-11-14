@@ -480,3 +480,113 @@ fn synchronous_encoder_obeys_allowance_and_reuses_source_after_refusal() {
         })
         .unwrap();
 }
+
+#[test]
+fn batched_list_and_tuple_encode_preserves_units_and_output_across_traps() {
+    use dreamvm_etf::{SelectedEtfEncodeOptions, SelectedEtfEncodeStream, SelectedEtfEncodedBytes};
+    use erly_etf::Term;
+
+    let mut elements = Vec::with_capacity(80);
+    for i in 0..80_i32 {
+        let cube = i * i * i;
+        let cube_term = u8::try_from(cube).map_or(Term::Integer(cube), Term::SmallInteger);
+        elements.push(Term::Tuple(vec![
+            Term::Integer(1000 + i),
+            Term::Binary(vec![(i & 0xff) as u8; 16]),
+            Term::Atom(erly_symbols::Atom::known("ok")),
+            Term::Nil,
+            Term::Float(erly_etf::EtfFloat::try_from(f64::from(i) * 0.5).unwrap()),
+            cube_term,
+        ]));
+    }
+    let value = Term::List {
+        elements,
+        tail: Box::new(Term::SmallInteger(7)),
+    };
+    let resident = resident::Resident::new(std::slice::from_ref(&value));
+    resident
+        .owner
+        .with_term_ref(&resident.lease, resident.words[0], |term| {
+            term.with_etf_encode_reader(|reader, source| {
+                let options = || SelectedEtfEncodeOptions::otp_default();
+                let (sync_bytes, sync_red) = synchronous(
+                    reader,
+                    source.try_clone().unwrap(),
+                    options(),
+                    options(),
+                    false,
+                    4000,
+                )
+                .unwrap();
+                assert_eq!(erly_etf::decode_with_prefix(&sync_bytes).unwrap(), value);
+
+                // Drive the same traversal with 5-unit slices to exercise trap/resume
+                // transitions across batched ListStream and Tuple steps.
+                let mut stream = SelectedEtfEncodeStream::new(options(), sync_bytes.len());
+                let mut frames = vec![Frame::Value(source)];
+                let mut scattered = Vec::new();
+                let mut entry_paid = false;
+                let mut total_units = 0_i64;
+                loop {
+                    let mut units = 5_i64;
+                    let mut trapped = false;
+                    loop {
+                        let before = units;
+                        if !admit_entry(&frames, false, &mut entry_paid, &mut units) {
+                            total_units += before - units;
+                            trapped = true;
+                            break;
+                        }
+                        match advance(
+                            reader,
+                            &mut stream,
+                            &mut frames,
+                            &mut scattered,
+                            false,
+                            false,
+                            &mut units,
+                        )
+                        .unwrap()
+                        {
+                            SelectedEtfEncodeAdvance::Advanced => {
+                                total_units += before - units;
+                                if units <= 0 {
+                                    trapped = true;
+                                    break;
+                                }
+                            }
+                            SelectedEtfEncodeAdvance::Trapped => {
+                                total_units += before - units;
+                                trapped = true;
+                                break;
+                            }
+                            SelectedEtfEncodeAdvance::Complete => {
+                                total_units += before - units;
+                                break;
+                            }
+                            _ => panic!("unexpected advance outcome"),
+                        }
+                    }
+                    if !trapped {
+                        break;
+                    }
+                }
+                let mut finish = stream.finish().unwrap();
+                let encoded = loop {
+                    if let (Some(encoded), _) = finish.resume_in_place(usize::MAX).unwrap() {
+                        break encoded;
+                    }
+                };
+                let (bytes, _, segments) = encoded.into_buffered_iovec_parts();
+                assert!(segments.is_empty());
+                let SelectedEtfEncodedBytes::Buffer(stepped_bytes) = bytes else {
+                    panic!("expected single buffer");
+                };
+                assert_eq!(stepped_bytes, sync_bytes);
+                assert!(sync_red > 2);
+                assert!(total_units > 80 * 7);
+            })
+            .unwrap()
+        })
+        .unwrap();
+}

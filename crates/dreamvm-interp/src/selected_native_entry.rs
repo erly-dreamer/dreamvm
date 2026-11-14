@@ -4304,6 +4304,20 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         self.evaluate_scalar_binary_site_with_cache(site, word, &mut cached, scratch)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn refresh_scalar_binary_cache(
+        &self,
+        word: ProcessWord,
+        cached: &mut Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        *cached = self
+            .terms
+            .borrow_scalar_binary_context(word)
+            .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
+        Ok(())
+    }
+
     /// Evaluate one sealed scalar site using an invocation-owned cursor cache.
     /// The caller must supply sites already bound to this reader's exact
     /// callable module (`CodeBindingLease::scalar_binary_sites_for_reader`).
@@ -4327,10 +4341,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
             .as_ref()
             .is_none_or(|context| !context.matches_word(word))
         {
-            *cached = self
-                .terms
-                .borrow_scalar_binary_context(word)
-                .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
+            self.refresh_scalar_binary_cache(word, cached)?;
         }
         let Some(context) = cached.as_mut() else {
             return Ok(NativeScalarBinaryOutcome::BeforeInstruction);
@@ -4395,10 +4406,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
             .as_ref()
             .is_none_or(|context| !context.matches_word(word))
         {
-            *cached = self
-                .terms
-                .borrow_scalar_binary_context(word)
-                .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
+            self.refresh_scalar_binary_cache(word, cached)?;
         }
         let Some(context) = cached.as_mut() else {
             return Ok(None);

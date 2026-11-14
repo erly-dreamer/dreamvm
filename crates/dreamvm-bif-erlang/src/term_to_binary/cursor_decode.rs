@@ -13,7 +13,27 @@ pub enum SelectedEtfCursorBuild<T> {
     },
     Badarg,
     SystemLimit,
-    Retry,
+    Retry(Option<dreamvm_error::YieldingEtfPremeasure>),
+}
+
+const fn to_premeasure(
+    measure: &dreamvm_etf::B2tMeasure,
+    input_len: usize,
+    safe: bool,
+) -> dreamvm_error::YieldingEtfPremeasure {
+    let limits = measure.limits();
+    dreamvm_error::YieldingEtfPremeasure {
+        input_len,
+        direct_words: measure.direct_words,
+        cold_slots: measure.cold_slots,
+        physical_words: measure.physical_words,
+        bytes_used: measure.bytes_used,
+        work_charged: measure.work_charged,
+        safe,
+        used: measure.used(),
+        max_depth: limits.max_depth,
+        max_size_bytes: limits.max_size_bytes,
+    }
 }
 
 /// Try the existing direct ETF measurement and writer under the actual heap.
@@ -29,6 +49,34 @@ pub fn try_build_etf_in_young_cursor<T>(
     remaining_reductions: i32,
     prepare: impl FnOnce() -> Result<T, dreamvm_error::YieldingResumeFailure>,
 ) -> Result<SelectedEtfCursorBuild<T>, dreamvm_error::YieldingResumeFailure> {
+    try_build_etf_in_young_cursor_premeasured(
+        scope,
+        atoms,
+        identity_domain,
+        input,
+        options,
+        remaining_reductions,
+        None,
+        prepare,
+    )
+}
+
+/// Try the existing direct ETF measurement and writer under the actual heap,
+/// reusing a validated pre-GC measurement when options and budgets admit it.
+/// # Errors
+/// Returns destination preparation or framework build refusal before publication.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn try_build_etf_in_young_cursor_premeasured<T>(
+    scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    atoms: &dreamvm_atom_table::AtomTable,
+    identity_domain: &dreamvm_term::VmIdentityDomain,
+    input: &dreamvm_term::RegionSetBinaryInput,
+    options: dreamvm_error::YieldingEtfDecodeOptions,
+    remaining_reductions: i32,
+    premeasured: Option<dreamvm_error::YieldingEtfPremeasure>,
+    prepare: impl FnOnce() -> Result<T, dreamvm_error::YieldingResumeFailure>,
+) -> Result<SelectedEtfCursorBuild<T>, dreamvm_error::YieldingResumeFailure> {
     use dreamvm_etf::{B2tBuildFailure, SelectedEtfDecodeFailure as DecodeFailure};
     let limits = dreamvm_etf::DecodeLimits {
         max_depth: options.max_term_depth,
@@ -41,31 +89,52 @@ pub fn try_build_etf_in_young_cursor<T>(
         .unwrap_or(usize::MAX)
         .saturating_sub(2)
         .saturating_mul(128);
-    let measured = {
-        let table = atoms;
-        dreamvm_etf::b2t_measure_uncompressed(
-            input.as_bytes(),
-            options.used,
+    let bytes = input.as_bytes();
+    let measure = if let Some(cached) = premeasured.filter(|cached| {
+        cached.input_len == bytes.len()
+            && cached.safe == options.safe
+            && cached.used == options.used
+            && cached.max_depth == options.max_term_depth
+            && cached.max_size_bytes == options.max_term_size
+            && cached.work_charged <= maximum_work
+            && cached.bytes_used <= maximum_work.saturating_mul(8)
+    }) {
+        dreamvm_etf::B2tMeasure::from_raw_parts(
+            cached.direct_words,
+            cached.cold_slots,
+            cached.physical_words,
+            cached.bytes_used,
+            cached.work_charged,
+            cached.used,
             limits,
-            maximum_work,
-            &mut |atom| {
-                if options.safe && !table.contains_existing(atom) {
-                    return Err(DecodeFailure::Badarg(
-                        dreamvm_etf::EtfError::UnsupportedTermShape {
-                            reason: "safe atom admission refused",
-                        },
-                    ));
-                }
-                Ok(())
-            },
         )
-    };
-    let measure = match measured {
-        Ok(Some(measure)) => measure,
-        Ok(None) => return Ok(SelectedEtfCursorBuild::Unsupported),
-        Err(DecodeFailure::Badarg(_)) => return Ok(SelectedEtfCursorBuild::Badarg),
-        Err(DecodeFailure::SystemLimit | DecodeFailure::Capacity) => {
-            return Ok(SelectedEtfCursorBuild::SystemLimit);
+    } else {
+        let measured = {
+            let table = atoms;
+            dreamvm_etf::b2t_measure_uncompressed(
+                bytes,
+                options.used,
+                limits,
+                maximum_work,
+                &mut |atom| {
+                    if options.safe && !table.contains_existing(atom) {
+                        return Err(DecodeFailure::Badarg(
+                            dreamvm_etf::EtfError::UnsupportedTermShape {
+                                reason: "safe atom admission refused",
+                            },
+                        ));
+                    }
+                    Ok(())
+                },
+            )
+        };
+        match measured {
+            Ok(Some(measure)) => measure,
+            Ok(None) => return Ok(SelectedEtfCursorBuild::Unsupported),
+            Err(DecodeFailure::Badarg(_)) => return Ok(SelectedEtfCursorBuild::Badarg),
+            Err(DecodeFailure::SystemLimit | DecodeFailure::Capacity) => {
+                return Ok(SelectedEtfCursorBuild::SystemLimit);
+            }
         }
     };
     let needed = measure.physical_words;
@@ -76,7 +145,11 @@ pub fn try_build_etf_in_young_cursor<T>(
         scope.collection_heap_words().contiguous_young_words(),
     );
     if !dreamvm_gc::request_young_capacity(needed) {
-        return Ok(SelectedEtfCursorBuild::Retry);
+        return Ok(SelectedEtfCursorBuild::Retry(Some(to_premeasure(
+            &measure,
+            bytes.len(),
+            options.safe,
+        ))));
     }
     let target = prepare()?;
     let mut decode_failure = None;
@@ -86,7 +159,7 @@ pub fn try_build_etf_in_young_cursor<T>(
             match dreamvm_etf::b2t_build_in_young_cursor(
                 cursor,
                 identity_domain,
-                input.as_bytes(),
+                bytes,
                 &measure,
                 &mut |atom| {
                     table.intern(atom).map_err(|_| {
@@ -127,9 +200,9 @@ pub fn try_build_etf_in_young_cursor<T>(
             // the same cursor after another billed collection.
             Ok(SelectedEtfCursorBuild::Unsupported)
         }
-        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
-            Ok(SelectedEtfCursorBuild::Retry)
-        }
+        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => Ok(
+            SelectedEtfCursorBuild::Retry(Some(to_premeasure(&measure, bytes.len(), options.safe))),
+        ),
         Err(dreamvm_term::RegionSetTermBuildRejection::Capacity) => {
             Ok(SelectedEtfCursorBuild::SystemLimit)
         }

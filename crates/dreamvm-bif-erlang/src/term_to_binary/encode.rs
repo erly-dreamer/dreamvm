@@ -123,10 +123,12 @@ fn required<T>(value: Option<T>) -> Result<T, YieldingResumeFailure> {
     value.ok_or(YieldingResumeFailure::Projection)
 }
 
+#[inline]
 fn push(stream: &mut SelectedEtfEncodeStream, event: Event) -> SelectedEtfEncodeAdvance {
     SelectedEtfContinuation::push_encode_event(stream, event)
 }
 
+#[inline]
 fn retry(advance: &SelectedEtfEncodeAdvance) -> bool {
     matches!(advance, SelectedEtfEncodeAdvance::Retry)
 }
@@ -170,6 +172,587 @@ pub(super) fn admit_entry(
     true
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn advance_value_cold(
+    reader: &Reader<'_>,
+    stream: &mut SelectedEtfEncodeStream,
+    frames: &mut Vec<Frame>,
+    size_only: bool,
+    deterministic: bool,
+    source: Value,
+    step: Step,
+) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
+    match step {
+        Step::BigInt { sign, limb_count } => {
+            let result = push(stream, Event::BeginBigInt { sign, limb_count });
+            if retry(&result) {
+                frames.push(Frame::Value(source));
+            } else if size_only {
+                let high = required(project(
+                    reader.etf_encode_bigint_limb(
+                        &source,
+                        limb_count
+                            .checked_sub(1)
+                            .ok_or(YieldingResumeFailure::Projection)?,
+                    ),
+                )?)?;
+                return Ok(SelectedEtfContinuation::encode_event_result(
+                    stream.count_bigint_payload(high),
+                ));
+            } else {
+                frames.push(Frame::BigInt {
+                    source,
+                    count: limb_count,
+                    next: 0,
+                });
+            }
+            Ok(result)
+        }
+        Step::Identity(identity) => {
+            let event = match identity {
+                Identity::Reference(value) => Event::Reference(value),
+                Identity::MagicReference { reference, payload } => {
+                    Event::MagicReference { reference, payload }
+                }
+                Identity::Port(value) => Event::Port(value),
+                Identity::Pid(value) => Event::Pid(value),
+            };
+            let result = push(stream, event);
+            if retry(&result) {
+                frames.push(Frame::Value(source));
+            }
+            Ok(result)
+        }
+        Step::Function => {
+            let header = required(project(reader.etf_encode_fun_header(&source))?)?;
+            let count = header.env_len;
+            let fun_source = project(source.try_clone())?;
+            let Some(cold) = try_cold(ColdFrame::Fun {
+                source: fun_source,
+                count,
+                next: 0,
+            }) else {
+                frames.push(Frame::Value(source));
+                return Ok(SelectedEtfEncodeAdvance::Retry);
+            };
+            let result = push(stream, Event::BeginFun(header));
+            if retry(&result) {
+                frames.push(Frame::Value(source));
+            } else {
+                frames.push(Frame::Cold(cold));
+            }
+            Ok(result)
+        }
+        Step::Map { pairs: count } => {
+            // Admit the cursor and cold frame before the map header changes the stream.
+            let Some(cursor) = try_map_cursor() else {
+                frames.push(Frame::Value(source));
+                return Ok(SelectedEtfEncodeAdvance::Retry);
+            };
+            let map_source = project(source.try_clone())?;
+            let Some(cold) = try_cold(if deterministic && !size_only {
+                ColdFrame::MapCollect {
+                    source: map_source,
+                    cursor,
+                    pairs: Vec::new(),
+                    count,
+                    pending: None,
+                }
+            } else {
+                ColdFrame::MapStream {
+                    source: map_source,
+                    cursor,
+                    remaining: count,
+                    pending: None,
+                }
+            }) else {
+                frames.push(Frame::Value(source));
+                return Ok(SelectedEtfEncodeAdvance::Retry);
+            };
+            let result = push(stream, Event::BeginMap { pair_count: count });
+            if retry(&result) {
+                frames.push(Frame::Value(source));
+            } else {
+                frames.push(Frame::Cold(cold));
+            }
+            Ok(result)
+        }
+        Step::NativeRecord { .. } => {
+            let header = required(project(reader.etf_encode_record_header(&source))?)?;
+            let field_count = header.field_names.len();
+            let record_source = project(source.try_clone())?;
+            let Some(cold) = try_cold(ColdFrame::Record {
+                source: record_source,
+                fields: header.field_names,
+                field: 0,
+                value: 0,
+                announced: false,
+            }) else {
+                frames.push(Frame::Value(source));
+                return Ok(SelectedEtfEncodeAdvance::Retry);
+            };
+            let result = push(
+                stream,
+                Event::BeginNativeRecord {
+                    module: header.module,
+                    name: header.name,
+                    is_exported: header.is_exported,
+                    field_count,
+                },
+            );
+            if retry(&result) {
+                frames.push(Frame::Value(source));
+            } else {
+                frames.push(Frame::Cold(cold));
+            }
+            Ok(result)
+        }
+        Step::Resource => Ok(SelectedEtfEncodeAdvance::Badarg),
+        Step::Small(_)
+        | Step::Float(_)
+        | Step::Atom(_)
+        | Step::Nil
+        | Step::Tuple { .. }
+        | Step::Binary { .. }
+        | Step::ListCell => unreachable!("hot step handled in advance"),
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn advance_binary_cold(
+    reader: &Reader<'_>,
+    stream: &mut SelectedEtfEncodeStream,
+    frames: &mut Vec<Frame>,
+    scattered: &mut Vec<SelectedEtfIovecSource>,
+    size_only: bool,
+    units: &mut i64,
+    source: Value,
+    bit_len: u64,
+) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
+    let scatter = stream.uses_iovec_layout()
+        && required(project(reader.etf_encode_iovec_scattered(&source))?)?;
+    let range = if scatter {
+        if scattered.try_reserve(1).is_err() {
+            frames.push(Frame::Value(source));
+            return Ok(SelectedEtfEncodeAdvance::Retry);
+        }
+        Some(required(project(reader.etf_encode_binary_range(&source))?)?)
+    } else {
+        None
+    };
+    let original = if scatter && !size_only && bit_len.is_multiple_of(8) {
+        match source.try_clone() {
+            Ok(source) => SelectedEtfIovecSourceOrigin::Raw(source),
+            Err(Projection::Allocation) => {
+                frames.push(Frame::Value(source));
+                return Ok(SelectedEtfEncodeAdvance::Retry);
+            }
+            Err(_) => return Err(YieldingResumeFailure::Projection),
+        }
+    } else {
+        SelectedEtfIovecSourceOrigin::Backing
+    };
+    if scatter && stream.retains_iovec_binary_payload() {
+        let range = range.ok_or(YieldingResumeFailure::Projection)?;
+        let trailing = if bit_len.is_multiple_of(8) {
+            None
+        } else {
+            Some(required(project(
+                reader.etf_encode_binary_chunk(&source, bit_len - bit_len % 8),
+            )?)?)
+        };
+        let prefix = range
+            .checked_driver_byte_subrange(
+                0,
+                usize::try_from(bit_len / 8).map_err(|_| YieldingResumeFailure::Projection)?,
+            )
+            .map_err(|_| YieldingResumeFailure::Projection)?;
+        let result = SelectedEtfContinuation::encode_event_result(
+            stream.push_iovec_binary_range(&prefix, trailing),
+        );
+        if retry(&result) {
+            frames.push(Frame::Value(source));
+        } else if matches!(result, SelectedEtfEncodeAdvance::Advanced) {
+            scattered.push(SelectedEtfIovecSource {
+                range,
+                origin: original,
+            });
+        }
+        return Ok(result);
+    }
+    if !scatter && !size_only && bit_len.is_multiple_of(8) && !stream.uses_iovec_layout() {
+        let copy = bit_len.div_ceil(8) > ((*units).max(0) as u64).saturating_mul(8);
+        if !copy
+            && let Some(res) = project(
+                reader.with_etf_encode_aligned_binary_bytes(&source, |bytes| {
+                    stream.push_aligned_binary_bytes(bytes)
+                }),
+            )?
+        {
+            let result = SelectedEtfContinuation::encode_event_result(res);
+            if retry(&result) {
+                frames.push(Frame::Value(source));
+            }
+            return Ok(result);
+        }
+    }
+    if size_only && !scatter && bit_len.is_multiple_of(8) {
+        let byte_len =
+            usize::try_from(bit_len / 8).map_err(|_| YieldingResumeFailure::Projection)?;
+        let result = SelectedEtfContinuation::encode_event_result(
+            stream.count_aligned_binary_bytes(byte_len),
+        );
+        if retry(&result) {
+            frames.push(Frame::Value(source));
+        }
+        return Ok(result);
+    }
+    let result = push(
+        stream,
+        Event::BeginBinary {
+            bit_len,
+            iovec_scatter: scatter,
+        },
+    );
+    if retry(&result) {
+        frames.push(Frame::Value(source));
+    } else if size_only {
+        return Ok(SelectedEtfContinuation::encode_event_result(
+            stream.count_binary_payload(),
+        ));
+    } else {
+        if let Some(range) = range {
+            scattered.push(SelectedEtfIovecSource {
+                range,
+                origin: original,
+            });
+        }
+        let copy = !size_only
+            && !scatter
+            && bit_len.div_ceil(8) > ((*units).max(0) as u64).saturating_mul(8);
+        frames.push(Frame::Binary {
+            source,
+            bit_len,
+            next: 0,
+            copy,
+        });
+    }
+    Ok(result)
+}
+
+#[cold]
+#[inline(never)]
+fn advance_bigint(
+    reader: &Reader<'_>,
+    stream: &mut SelectedEtfEncodeStream,
+    frames: &mut Vec<Frame>,
+    source: Value,
+    count: usize,
+    next: usize,
+) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
+    if next == count {
+        let result = push(stream, Event::EndBigInt);
+        if retry(&result) {
+            frames.push(Frame::BigInt {
+                source,
+                count,
+                next,
+            });
+        }
+        return Ok(result);
+    }
+    let limb = required(project(reader.etf_encode_bigint_limb(&source, next))?)?;
+    let result = push(stream, Event::BigIntLimb(limb));
+    frames.push(Frame::BigInt {
+        source,
+        count,
+        next: next + usize::from(!retry(&result)),
+    });
+    Ok(result)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn advance_binary_frame(
+    reader: &Reader<'_>,
+    stream: &mut SelectedEtfEncodeStream,
+    frames: &mut Vec<Frame>,
+    units: &mut i64,
+    source: Value,
+    bit_len: u64,
+    next: u64,
+    copy: bool,
+) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
+    if next == bit_len {
+        let result = push(stream, Event::EndBinary);
+        if retry(&result) {
+            frames.push(Frame::Binary {
+                source,
+                bit_len,
+                next,
+                copy,
+            });
+        }
+        return Ok(result);
+    }
+    if copy && *units <= 0 {
+        frames.push(Frame::Binary {
+            source,
+            bit_len,
+            next,
+            copy,
+        });
+        return Ok(SelectedEtfEncodeAdvance::Trapped);
+    }
+    let (bits, mut width) = required(project(reader.etf_encode_binary_chunk(&source, next))?)?;
+    if copy {
+        width = width.min((*units as u64).saturating_mul(8).min(64) as u8);
+    }
+    let result = push(stream, Event::BinaryChunk { bits, width });
+    frames.push(Frame::Binary {
+        source,
+        bit_len,
+        next: next + if retry(&result) { 0 } else { u64::from(width) },
+        copy,
+    });
+    if copy && !retry(&result) {
+        *units -= i64::from(width / 8);
+    }
+    Ok(result)
+}
+
+#[cold]
+#[inline(never)]
+fn advance_list_emit(
+    reader: &Reader<'_>,
+    stream: &mut SelectedEtfEncodeStream,
+    frames: &mut Vec<Frame>,
+    cursor: Value,
+    remaining: usize,
+) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
+    if remaining == 0 {
+        let result = push(stream, Event::EndString);
+        if retry(&result) {
+            frames.push(Frame::ListEmit { cursor, remaining });
+        }
+        return Ok(result);
+    }
+    let mut next = project(cursor.try_clone())?;
+    let count = remaining.min(256);
+    let mut chunk = Vec::new();
+    if chunk.try_reserve_exact(count).is_err() {
+        frames.push(Frame::ListEmit { cursor, remaining });
+        return Ok(SelectedEtfEncodeAdvance::Retry);
+    }
+    for _ in 0..count {
+        let (_, tail, byte) = required(project(reader.etf_encode_list_cell(&next, true))?)?;
+        chunk.push(required(byte)?);
+        next = tail;
+    }
+    let result = push(stream, Event::StringChunk(chunk.into_boxed_slice()));
+    frames.push(Frame::ListEmit {
+        cursor: if retry(&result) { cursor } else { next },
+        remaining: remaining - if retry(&result) { 0 } else { count },
+    });
+    Ok(result)
+}
+
+#[cold]
+#[inline(never)]
+fn advance_cold_frame(
+    reader: &Reader<'_>,
+    stream: &mut SelectedEtfEncodeStream,
+    frames: &mut Vec<Frame>,
+    size_only: bool,
+    units: &mut i64,
+    mut cold: Box<[ColdFrame]>,
+) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
+    match &mut cold[0] {
+        ColdFrame::Fun {
+            source,
+            count,
+            next,
+        } => {
+            if *next == *count {
+                let result = push(stream, Event::End);
+                if retry(&result) {
+                    frames.push(Frame::Cold(cold));
+                }
+                return Ok(result);
+            }
+            let child = project(reader.etf_encode_child(source, *next))?;
+            *next += 1;
+            frames.push(Frame::Cold(cold));
+            frames.push(Frame::Value(child));
+            Ok(SelectedEtfEncodeAdvance::Advanced)
+        }
+        ColdFrame::MapStream {
+            source,
+            cursor,
+            remaining,
+            pending,
+        } => {
+            let selected = match pending.take() {
+                Some(selected) => Some(selected),
+                None => project(reader.etf_encode_map_next(source, cursor))?
+                    .map(|pair| (pair, cursor.take_internal_bitmap_work())),
+            };
+            if let Some((pair, mut internal)) = selected {
+                if *remaining == 0 {
+                    return Err(YieldingResumeFailure::Projection);
+                }
+                if !pay_map_internal(&mut internal, size_only, units) {
+                    *pending = Some((pair, internal));
+                    frames.push(Frame::Cold(cold));
+                    return Ok(SelectedEtfEncodeAdvance::Trapped);
+                }
+                // The common pre-pop reserve admits these three seats before
+                // progress. LIFO visits the complete key, then its value,
+                // before selecting another pair from the original provider.
+                *remaining -= 1;
+                frames.push(Frame::Cold(cold));
+                frames.push(Frame::Value(pair.1));
+                frames.push(Frame::Value(pair.0));
+                Ok(SelectedEtfEncodeAdvance::Advanced)
+            } else {
+                if *remaining != 0 {
+                    return Err(YieldingResumeFailure::Projection);
+                }
+                let result = push(stream, Event::End);
+                if retry(&result) {
+                    frames.push(Frame::Cold(cold));
+                }
+                Ok(result)
+            }
+        }
+        ColdFrame::MapCollect {
+            source,
+            cursor,
+            pairs,
+            count,
+            pending,
+        } => {
+            pairs
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            let selected = match pending.take() {
+                Some(selected) => Some(selected),
+                None => project(reader.etf_encode_map_next(source, cursor))?
+                    .map(|pair| (pair, cursor.take_internal_bitmap_work())),
+            };
+            if let Some((pair, mut internal)) = selected {
+                if !pay_map_internal(&mut internal, size_only, units) {
+                    *pending = Some((pair, internal));
+                    frames.push(Frame::Cold(cold));
+                    return Ok(SelectedEtfEncodeAdvance::Trapped);
+                }
+                pairs.push(pair);
+                frames.push(Frame::Cold(cold));
+            } else {
+                if pairs.len() != *count {
+                    return Err(YieldingResumeFailure::Projection);
+                }
+                let count = *count;
+                let collected = std::mem::take(pairs);
+                cold[0] = if count == 0 {
+                    ColdFrame::Map {
+                        pairs: collected,
+                        next: 0,
+                        value: false,
+                    }
+                } else {
+                    ColdFrame::MapSort {
+                        sort: sort::MapSort::new(collected)?,
+                    }
+                };
+                frames.push(Frame::Cold(cold));
+            }
+            Ok(SelectedEtfEncodeAdvance::Advanced)
+        }
+        ColdFrame::MapSort { sort } => {
+            if sort.advance(reader, units)? {
+                let ColdFrame::MapSort { sort } = std::mem::replace(
+                    &mut cold[0],
+                    ColdFrame::Map {
+                        pairs: Vec::new(),
+                        next: 0,
+                        value: false,
+                    },
+                ) else {
+                    unreachable!()
+                };
+                cold[0] = ColdFrame::Map {
+                    pairs: sort.into_pairs(),
+                    next: 0,
+                    value: false,
+                };
+                frames.push(Frame::Cold(cold));
+                Ok(SelectedEtfEncodeAdvance::Advanced)
+            } else {
+                frames.push(Frame::Cold(cold));
+                Ok(SelectedEtfEncodeAdvance::Trapped)
+            }
+        }
+        ColdFrame::Map { pairs, next, value } => {
+            if *next == pairs.len() {
+                let result = push(stream, Event::End);
+                if retry(&result) {
+                    frames.push(Frame::Cold(cold));
+                }
+                return Ok(result);
+            }
+            let child = project(if *value {
+                pairs[*next].1.try_clone()
+            } else {
+                pairs[*next].0.try_clone()
+            })?;
+            *next += usize::from(*value);
+            *value = !*value;
+            frames.push(Frame::Cold(cold));
+            frames.push(Frame::Value(child));
+            Ok(SelectedEtfEncodeAdvance::Advanced)
+        }
+        ColdFrame::Record {
+            source,
+            fields,
+            field,
+            value,
+            announced,
+        } => {
+            if let Some(atom) = fields.get(*field) {
+                let result = push(stream, Event::NativeRecordField { atom: atom.clone() });
+                *field += usize::from(!retry(&result));
+                frames.push(Frame::Cold(cold));
+                return Ok(result);
+            }
+            if *value == fields.len() {
+                let result = push(stream, Event::End);
+                if retry(&result) {
+                    frames.push(Frame::Cold(cold));
+                }
+                return Ok(result);
+            }
+            if !*announced {
+                let result = push(stream, Event::NativeRecordValue);
+                *announced = !retry(&result);
+                frames.push(Frame::Cold(cold));
+                return Ok(result);
+            }
+            let child = project(reader.etf_encode_child(source, *value))?;
+            *value += 1;
+            *announced = false;
+            frames.push(Frame::Cold(cold));
+            frames.push(Frame::Value(child));
+            Ok(SelectedEtfEncodeAdvance::Advanced)
+        }
+    }
+}
+
 /// Advance one existing frame without installing anything in the process heap.
 /// Frame-stack reservation precedes withdrawal. A refused map cursor
 /// admission restores the source before the stream receives its header.
@@ -182,7 +765,7 @@ pub(super) fn advance(
     deterministic: bool,
     units: &mut i64,
 ) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
-    if frames.try_reserve(2).is_err() {
+    if frames.capacity() - frames.len() < 2 && frames.try_reserve(2).is_err() {
         return Ok(SelectedEtfEncodeAdvance::Retry);
     }
     let Some(frame) = frames.pop() else {
@@ -190,45 +773,11 @@ pub(super) fn advance(
     };
     match frame {
         Frame::Value(source) => {
-            let step = project(reader.etf_encode_step(&source))?;
-            let event = match step {
+            let event = match project(reader.etf_encode_step(&source))? {
                 Step::Small(value) => Event::Small(value),
-                Step::BigInt { sign, limb_count } => {
-                    let result = push(stream, Event::BeginBigInt { sign, limb_count });
-                    if retry(&result) {
-                        frames.push(Frame::Value(source));
-                    } else if size_only {
-                        let high = required(project(
-                            reader.etf_encode_bigint_limb(
-                                &source,
-                                limb_count
-                                    .checked_sub(1)
-                                    .ok_or(YieldingResumeFailure::Projection)?,
-                            ),
-                        )?)?;
-                        return Ok(SelectedEtfContinuation::encode_event_result(
-                            stream.count_bigint_payload(high),
-                        ));
-                    } else {
-                        frames.push(Frame::BigInt {
-                            source,
-                            count: limb_count,
-                            next: 0,
-                        });
-                    }
-                    return Ok(result);
-                }
                 Step::Float(value) => Event::Float(value),
                 Step::Atom(atom) => Event::Atom(atom),
                 Step::Nil => Event::Nil,
-                Step::Identity(identity) => match identity {
-                    Identity::Reference(value) => Event::Reference(value),
-                    Identity::MagicReference { reference, payload } => {
-                        Event::MagicReference { reference, payload }
-                    }
-                    Identity::Port(value) => Event::Port(value),
-                    Identity::Pid(value) => Event::Pid(value),
-                },
                 Step::Tuple { arity } => {
                     let result = push(stream, Event::BeginTuple { arity });
                     if retry(&result) {
@@ -242,84 +791,19 @@ pub(super) fn advance(
                     }
                     return Ok(result);
                 }
-                Step::Function => {
-                    let header = required(project(reader.etf_encode_fun_header(&source))?)?;
-                    let count = header.env_len;
-                    let fun_source = project(source.try_clone())?;
-                    let Some(cold) = try_cold(ColdFrame::Fun {
-                        source: fun_source,
-                        count,
-                        next: 0,
-                    }) else {
-                        frames.push(Frame::Value(source));
-                        return Ok(SelectedEtfEncodeAdvance::Retry);
-                    };
-                    let result = push(stream, Event::BeginFun(header));
-                    if retry(&result) {
-                        frames.push(Frame::Value(source));
-                    } else {
-                        frames.push(Frame::Cold(cold));
-                    }
-                    return Ok(result);
-                }
                 Step::Binary { bit_len } => {
-                    let scatter = stream.uses_iovec_layout()
-                        && required(project(reader.etf_encode_iovec_scattered(&source))?)?;
-                    let range = if scatter {
-                        if scattered.try_reserve(1).is_err() {
-                            frames.push(Frame::Value(source));
-                            return Ok(SelectedEtfEncodeAdvance::Retry);
-                        }
-                        Some(required(project(reader.etf_encode_binary_range(&source))?)?)
-                    } else {
-                        None
-                    };
-                    let original = if scatter && !size_only && bit_len.is_multiple_of(8) {
-                        match source.try_clone() {
-                            Ok(source) => SelectedEtfIovecSourceOrigin::Raw(source),
-                            Err(Projection::Allocation) => {
+                    if !stream.uses_iovec_layout() && bit_len.is_multiple_of(8) {
+                        if size_only {
+                            let byte_len = usize::try_from(bit_len / 8)
+                                .map_err(|_| YieldingResumeFailure::Projection)?;
+                            let result = SelectedEtfContinuation::encode_event_result(
+                                stream.count_aligned_binary_bytes(byte_len),
+                            );
+                            if retry(&result) {
                                 frames.push(Frame::Value(source));
-                                return Ok(SelectedEtfEncodeAdvance::Retry);
                             }
-                            Err(_) => return Err(YieldingResumeFailure::Projection),
+                            return Ok(result);
                         }
-                    } else {
-                        SelectedEtfIovecSourceOrigin::Backing
-                    };
-                    if scatter && stream.retains_iovec_binary_payload() {
-                        let range = range.ok_or(YieldingResumeFailure::Projection)?;
-                        let trailing = if bit_len.is_multiple_of(8) {
-                            None
-                        } else {
-                            Some(required(project(
-                                reader.etf_encode_binary_chunk(&source, bit_len - bit_len % 8),
-                            )?)?)
-                        };
-                        let prefix = range
-                            .checked_driver_byte_subrange(
-                                0,
-                                usize::try_from(bit_len / 8)
-                                    .map_err(|_| YieldingResumeFailure::Projection)?,
-                            )
-                            .map_err(|_| YieldingResumeFailure::Projection)?;
-                        let result = SelectedEtfContinuation::encode_event_result(
-                            stream.push_iovec_binary_range(&prefix, trailing),
-                        );
-                        if retry(&result) {
-                            frames.push(Frame::Value(source));
-                        } else if matches!(result, SelectedEtfEncodeAdvance::Advanced) {
-                            scattered.push(SelectedEtfIovecSource {
-                                range,
-                                origin: original,
-                            });
-                        }
-                        return Ok(result);
-                    }
-                    if !scatter
-                        && !size_only
-                        && bit_len.is_multiple_of(8)
-                        && !stream.uses_iovec_layout()
-                    {
                         let copy = bit_len.div_ceil(8) > ((*units).max(0) as u64).saturating_mul(8);
                         if !copy
                             && let Some(res) = project(
@@ -335,48 +819,9 @@ pub(super) fn advance(
                             return Ok(result);
                         }
                     }
-                    if size_only && !scatter && bit_len.is_multiple_of(8) {
-                        let byte_len = usize::try_from(bit_len / 8)
-                            .map_err(|_| YieldingResumeFailure::Projection)?;
-                        let result = SelectedEtfContinuation::encode_event_result(
-                            stream.count_aligned_binary_bytes(byte_len),
-                        );
-                        if retry(&result) {
-                            frames.push(Frame::Value(source));
-                        }
-                        return Ok(result);
-                    }
-                    let result = push(
-                        stream,
-                        Event::BeginBinary {
-                            bit_len,
-                            iovec_scatter: scatter,
-                        },
+                    return advance_binary_cold(
+                        reader, stream, frames, scattered, size_only, units, source, bit_len,
                     );
-                    if retry(&result) {
-                        frames.push(Frame::Value(source));
-                    } else if size_only {
-                        return Ok(SelectedEtfContinuation::encode_event_result(
-                            stream.count_binary_payload(),
-                        ));
-                    } else {
-                        if let Some(range) = range {
-                            scattered.push(SelectedEtfIovecSource {
-                                range,
-                                origin: original,
-                            });
-                        }
-                        let copy = !size_only
-                            && !scatter
-                            && bit_len.div_ceil(8) > ((*units).max(0) as u64).saturating_mul(8);
-                        frames.push(Frame::Binary {
-                            source,
-                            bit_len,
-                            next: 0,
-                            copy,
-                        });
-                    }
-                    return Ok(result);
                 }
                 Step::ListCell => {
                     let cursor = project(source.try_clone())?;
@@ -388,71 +833,17 @@ pub(super) fn advance(
                     });
                     return Ok(SelectedEtfEncodeAdvance::Advanced);
                 }
-                Step::Map { pairs: count } => {
-                    // Admit the cursor and cold frame before the map header changes the stream.
-                    let Some(cursor) = try_map_cursor() else {
-                        frames.push(Frame::Value(source));
-                        return Ok(SelectedEtfEncodeAdvance::Retry);
-                    };
-                    let map_source = project(source.try_clone())?;
-                    let Some(cold) = try_cold(if deterministic && !size_only {
-                        ColdFrame::MapCollect {
-                            source: map_source,
-                            cursor,
-                            pairs: Vec::new(),
-                            count,
-                            pending: None,
-                        }
-                    } else {
-                        ColdFrame::MapStream {
-                            source: map_source,
-                            cursor,
-                            remaining: count,
-                            pending: None,
-                        }
-                    }) else {
-                        frames.push(Frame::Value(source));
-                        return Ok(SelectedEtfEncodeAdvance::Retry);
-                    };
-                    let result = push(stream, Event::BeginMap { pair_count: count });
-                    if retry(&result) {
-                        frames.push(Frame::Value(source));
-                    } else {
-                        frames.push(Frame::Cold(cold));
-                    }
-                    return Ok(result);
-                }
-                Step::NativeRecord { .. } => {
-                    let header = required(project(reader.etf_encode_record_header(&source))?)?;
-                    let field_count = header.field_names.len();
-                    let record_source = project(source.try_clone())?;
-                    let Some(cold) = try_cold(ColdFrame::Record {
-                        source: record_source,
-                        fields: header.field_names,
-                        field: 0,
-                        value: 0,
-                        announced: false,
-                    }) else {
-                        frames.push(Frame::Value(source));
-                        return Ok(SelectedEtfEncodeAdvance::Retry);
-                    };
-                    let result = push(
+                cold => {
+                    return advance_value_cold(
+                        reader,
                         stream,
-                        Event::BeginNativeRecord {
-                            module: header.module,
-                            name: header.name,
-                            is_exported: header.is_exported,
-                            field_count,
-                        },
+                        frames,
+                        size_only,
+                        deterministic,
+                        source,
+                        cold,
                     );
-                    if retry(&result) {
-                        frames.push(Frame::Value(source));
-                    } else {
-                        frames.push(Frame::Cold(cold));
-                    }
-                    return Ok(result);
                 }
-                Step::Resource => return Ok(SelectedEtfEncodeAdvance::Badarg),
             };
             let result = push(stream, event);
             if retry(&result) {
@@ -463,8 +854,79 @@ pub(super) fn advance(
         Frame::Tuple {
             source,
             arity,
-            next,
+            mut next,
         } => {
+            let mut batched = 0usize;
+            while next < arity && *units > 1 && batched < 64 {
+                let child = project(reader.etf_encode_tuple_child_fast(&source, next))?;
+                let result = match project(reader.etf_encode_step(&child))? {
+                    Step::Small(value) => push(stream, Event::Small(value)),
+                    Step::Float(value) => push(stream, Event::Float(value)),
+                    Step::Atom(atom) => push(stream, Event::Atom(atom)),
+                    Step::Nil => push(stream, Event::Nil),
+                    Step::Binary { bit_len }
+                        if bit_len.is_multiple_of(8) && !stream.uses_iovec_layout() =>
+                    {
+                        if size_only {
+                            let byte_len = usize::try_from(bit_len / 8)
+                                .map_err(|_| YieldingResumeFailure::Projection)?;
+                            SelectedEtfContinuation::encode_event_result(
+                                stream.count_aligned_binary_bytes(byte_len),
+                            )
+                        } else {
+                            let copy = bit_len.div_ceil(8)
+                                > ((*units - 1).max(0) as u64).saturating_mul(8);
+                            if copy {
+                                frames.push(Frame::Tuple {
+                                    source,
+                                    arity,
+                                    next: next + 1,
+                                });
+                                frames.push(Frame::Value(child));
+                                return Ok(SelectedEtfEncodeAdvance::Advanced);
+                            }
+                            let Some(res) = project(
+                                reader.with_etf_encode_aligned_binary_bytes(&child, |bytes| {
+                                    stream.push_aligned_binary_bytes(bytes)
+                                }),
+                            )?
+                            else {
+                                frames.push(Frame::Tuple {
+                                    source,
+                                    arity,
+                                    next: next + 1,
+                                });
+                                frames.push(Frame::Value(child));
+                                return Ok(SelectedEtfEncodeAdvance::Advanced);
+                            };
+                            SelectedEtfContinuation::encode_event_result(res)
+                        }
+                    }
+                    _ => {
+                        frames.push(Frame::Tuple {
+                            source,
+                            arity,
+                            next: next + 1,
+                        });
+                        frames.push(Frame::Value(child));
+                        return Ok(SelectedEtfEncodeAdvance::Advanced);
+                    }
+                };
+                if retry(&result) {
+                    frames.push(Frame::Tuple {
+                        source,
+                        arity,
+                        next,
+                    });
+                    return Ok(result);
+                }
+                if !matches!(result, SelectedEtfEncodeAdvance::Advanced) {
+                    return Ok(result);
+                }
+                *units -= 1;
+                next += 1;
+                batched += 1;
+            }
             if next == arity {
                 let result = push(stream, Event::End);
                 if retry(&result) {
@@ -475,6 +937,14 @@ pub(super) fn advance(
                     });
                 }
                 return Ok(result);
+            }
+            if batched > 0 {
+                frames.push(Frame::Tuple {
+                    source,
+                    arity,
+                    next,
+                });
+                return Ok(SelectedEtfEncodeAdvance::Advanced);
             }
             let child = project(reader.etf_encode_tuple_child_fast(&source, next))?;
             frames.push(Frame::Tuple {
@@ -489,71 +959,13 @@ pub(super) fn advance(
             source,
             count,
             next,
-        } => {
-            if next == count {
-                let result = push(stream, Event::EndBigInt);
-                if retry(&result) {
-                    frames.push(Frame::BigInt {
-                        source,
-                        count,
-                        next,
-                    });
-                }
-                return Ok(result);
-            }
-            let limb = required(project(reader.etf_encode_bigint_limb(&source, next))?)?;
-            let result = push(stream, Event::BigIntLimb(limb));
-            frames.push(Frame::BigInt {
-                source,
-                count,
-                next: next + usize::from(!retry(&result)),
-            });
-            Ok(result)
-        }
+        } => advance_bigint(reader, stream, frames, source, count, next),
         Frame::Binary {
             source,
             bit_len,
             next,
             copy,
-        } => {
-            if next == bit_len {
-                let result = push(stream, Event::EndBinary);
-                if retry(&result) {
-                    frames.push(Frame::Binary {
-                        source,
-                        bit_len,
-                        next,
-                        copy,
-                    });
-                }
-                return Ok(result);
-            }
-            if copy && *units <= 0 {
-                frames.push(Frame::Binary {
-                    source,
-                    bit_len,
-                    next,
-                    copy,
-                });
-                return Ok(SelectedEtfEncodeAdvance::Trapped);
-            }
-            let (bits, mut width) =
-                required(project(reader.etf_encode_binary_chunk(&source, next))?)?;
-            if copy {
-                width = width.min((*units as u64).saturating_mul(8).min(64) as u8);
-            }
-            let result = push(stream, Event::BinaryChunk { bits, width });
-            frames.push(Frame::Binary {
-                source,
-                bit_len,
-                next: next + if retry(&result) { 0 } else { u64::from(width) },
-                copy,
-            });
-            if copy && !retry(&result) {
-                *units -= i64::from(width / 8);
-            }
-            Ok(result)
-        }
+        } => advance_binary_frame(reader, stream, frames, units, source, bit_len, next, copy),
         Frame::ListScan {
             source,
             cursor,
@@ -629,7 +1041,74 @@ pub(super) fn advance(
             }
             Ok(result)
         }
-        Frame::ListStream { cursor, count } => {
+        Frame::ListStream {
+            mut cursor,
+            mut count,
+        } => {
+            let mut batched = 0usize;
+            while batched < 64 && *units > 1 {
+                let Some((head, tail, _)) = project(reader.etf_encode_list_cell(&cursor, false))?
+                else {
+                    frames.push(Frame::ListEnd { count });
+                    frames.push(Frame::Value(cursor));
+                    return Ok(SelectedEtfEncodeAdvance::Advanced);
+                };
+                let next_count = count
+                    .checked_add(1)
+                    .ok_or(YieldingResumeFailure::Projection)?;
+                let event = match project(reader.etf_encode_step(&head))? {
+                    Step::Small(value) => Event::Small(value),
+                    Step::Float(value) => Event::Float(value),
+                    Step::Atom(atom) => Event::Atom(atom),
+                    Step::Nil => Event::Nil,
+                    Step::Tuple { arity } => {
+                        let result = push(stream, Event::BeginTuple { arity });
+                        if retry(&result) {
+                            frames.push(Frame::ListStream {
+                                cursor: tail,
+                                count: next_count,
+                            });
+                            frames.push(Frame::Value(head));
+                        } else if matches!(result, SelectedEtfEncodeAdvance::Advanced) {
+                            *units -= 1;
+                            frames.push(Frame::ListStream {
+                                cursor: tail,
+                                count: next_count,
+                            });
+                            frames.push(Frame::Tuple {
+                                source: head,
+                                arity,
+                                next: 0,
+                            });
+                        }
+                        return Ok(result);
+                    }
+                    _ => {
+                        frames.push(Frame::ListStream {
+                            cursor: tail,
+                            count: next_count,
+                        });
+                        frames.push(Frame::Value(head));
+                        return Ok(SelectedEtfEncodeAdvance::Advanced);
+                    }
+                };
+                let result = push(stream, event);
+                if retry(&result) {
+                    frames.push(Frame::ListStream { cursor, count });
+                    return Ok(result);
+                }
+                if !matches!(result, SelectedEtfEncodeAdvance::Advanced) {
+                    return Ok(result);
+                }
+                *units -= 1;
+                cursor = tail;
+                count = next_count;
+                batched += 1;
+            }
+            if batched > 0 {
+                frames.push(Frame::ListStream { cursor, count });
+                return Ok(SelectedEtfEncodeAdvance::Advanced);
+            }
             if let Some((head, tail, _)) = project(reader.etf_encode_list_cell(&cursor, false))? {
                 let count = count
                     .checked_add(1)
@@ -653,211 +1132,9 @@ pub(super) fn advance(
             Ok(result)
         }
         Frame::ListEmit { cursor, remaining } => {
-            if remaining == 0 {
-                let result = push(stream, Event::EndString);
-                if retry(&result) {
-                    frames.push(Frame::ListEmit { cursor, remaining });
-                }
-                return Ok(result);
-            }
-            let mut next = project(cursor.try_clone())?;
-            let count = remaining.min(256);
-            let mut chunk = Vec::new();
-            if chunk.try_reserve_exact(count).is_err() {
-                frames.push(Frame::ListEmit { cursor, remaining });
-                return Ok(SelectedEtfEncodeAdvance::Retry);
-            }
-            for _ in 0..count {
-                let (_, tail, byte) = required(project(reader.etf_encode_list_cell(&next, true))?)?;
-                chunk.push(required(byte)?);
-                next = tail;
-            }
-            let result = push(stream, Event::StringChunk(chunk.into_boxed_slice()));
-            frames.push(Frame::ListEmit {
-                cursor: if retry(&result) { cursor } else { next },
-                remaining: remaining - if retry(&result) { 0 } else { count },
-            });
-            Ok(result)
+            advance_list_emit(reader, stream, frames, cursor, remaining)
         }
-        Frame::Cold(mut cold) => match &mut cold[0] {
-            ColdFrame::Fun {
-                source,
-                count,
-                next,
-            } => {
-                if *next == *count {
-                    let result = push(stream, Event::End);
-                    if retry(&result) {
-                        frames.push(Frame::Cold(cold));
-                    }
-                    return Ok(result);
-                }
-                let child = project(reader.etf_encode_child(source, *next))?;
-                *next += 1;
-                frames.push(Frame::Cold(cold));
-                frames.push(Frame::Value(child));
-                Ok(SelectedEtfEncodeAdvance::Advanced)
-            }
-            ColdFrame::MapStream {
-                source,
-                cursor,
-                remaining,
-                pending,
-            } => {
-                let selected = match pending.take() {
-                    Some(selected) => Some(selected),
-                    None => project(reader.etf_encode_map_next(source, cursor))?
-                        .map(|pair| (pair, cursor.take_internal_bitmap_work())),
-                };
-                if let Some((pair, mut internal)) = selected {
-                    if *remaining == 0 {
-                        return Err(YieldingResumeFailure::Projection);
-                    }
-                    if !pay_map_internal(&mut internal, size_only, units) {
-                        *pending = Some((pair, internal));
-                        frames.push(Frame::Cold(cold));
-                        return Ok(SelectedEtfEncodeAdvance::Trapped);
-                    }
-                    // The common pre-pop reserve admits these three seats before
-                    // progress. LIFO visits the complete key, then its value,
-                    // before selecting another pair from the original provider.
-                    *remaining -= 1;
-                    frames.push(Frame::Cold(cold));
-                    frames.push(Frame::Value(pair.1));
-                    frames.push(Frame::Value(pair.0));
-                    Ok(SelectedEtfEncodeAdvance::Advanced)
-                } else {
-                    if *remaining != 0 {
-                        return Err(YieldingResumeFailure::Projection);
-                    }
-                    let result = push(stream, Event::End);
-                    if retry(&result) {
-                        frames.push(Frame::Cold(cold));
-                    }
-                    Ok(result)
-                }
-            }
-            ColdFrame::MapCollect {
-                source,
-                cursor,
-                pairs,
-                count,
-                pending,
-            } => {
-                pairs
-                    .try_reserve(1)
-                    .map_err(|_| YieldingResumeFailure::Allocation)?;
-                let selected = match pending.take() {
-                    Some(selected) => Some(selected),
-                    None => project(reader.etf_encode_map_next(source, cursor))?
-                        .map(|pair| (pair, cursor.take_internal_bitmap_work())),
-                };
-                if let Some((pair, mut internal)) = selected {
-                    if !pay_map_internal(&mut internal, size_only, units) {
-                        *pending = Some((pair, internal));
-                        frames.push(Frame::Cold(cold));
-                        return Ok(SelectedEtfEncodeAdvance::Trapped);
-                    }
-                    pairs.push(pair);
-                    frames.push(Frame::Cold(cold));
-                } else {
-                    if pairs.len() != *count {
-                        return Err(YieldingResumeFailure::Projection);
-                    }
-                    let count = *count;
-                    let collected = std::mem::take(pairs);
-                    cold[0] = if count == 0 {
-                        ColdFrame::Map {
-                            pairs: collected,
-                            next: 0,
-                            value: false,
-                        }
-                    } else {
-                        ColdFrame::MapSort {
-                            sort: sort::MapSort::new(collected)?,
-                        }
-                    };
-                    frames.push(Frame::Cold(cold));
-                }
-                Ok(SelectedEtfEncodeAdvance::Advanced)
-            }
-            ColdFrame::MapSort { sort } => {
-                if sort.advance(reader, units)? {
-                    let ColdFrame::MapSort { sort } = std::mem::replace(
-                        &mut cold[0],
-                        ColdFrame::Map {
-                            pairs: Vec::new(),
-                            next: 0,
-                            value: false,
-                        },
-                    ) else {
-                        unreachable!()
-                    };
-                    cold[0] = ColdFrame::Map {
-                        pairs: sort.into_pairs(),
-                        next: 0,
-                        value: false,
-                    };
-                    frames.push(Frame::Cold(cold));
-                    Ok(SelectedEtfEncodeAdvance::Advanced)
-                } else {
-                    frames.push(Frame::Cold(cold));
-                    Ok(SelectedEtfEncodeAdvance::Trapped)
-                }
-            }
-            ColdFrame::Map { pairs, next, value } => {
-                if *next == pairs.len() {
-                    let result = push(stream, Event::End);
-                    if retry(&result) {
-                        frames.push(Frame::Cold(cold));
-                    }
-                    return Ok(result);
-                }
-                let child = project(if *value {
-                    pairs[*next].1.try_clone()
-                } else {
-                    pairs[*next].0.try_clone()
-                })?;
-                *next += usize::from(*value);
-                *value = !*value;
-                frames.push(Frame::Cold(cold));
-                frames.push(Frame::Value(child));
-                Ok(SelectedEtfEncodeAdvance::Advanced)
-            }
-            ColdFrame::Record {
-                source,
-                fields,
-                field,
-                value,
-                announced,
-            } => {
-                if let Some(atom) = fields.get(*field) {
-                    let result = push(stream, Event::NativeRecordField { atom: atom.clone() });
-                    *field += usize::from(!retry(&result));
-                    frames.push(Frame::Cold(cold));
-                    return Ok(result);
-                }
-                if *value == fields.len() {
-                    let result = push(stream, Event::End);
-                    if retry(&result) {
-                        frames.push(Frame::Cold(cold));
-                    }
-                    return Ok(result);
-                }
-                if !*announced {
-                    let result = push(stream, Event::NativeRecordValue);
-                    *announced = !retry(&result);
-                    frames.push(Frame::Cold(cold));
-                    return Ok(result);
-                }
-                let child = project(reader.etf_encode_child(source, *value))?;
-                *value += 1;
-                *announced = false;
-                frames.push(Frame::Cold(cold));
-                frames.push(Frame::Value(child));
-                Ok(SelectedEtfEncodeAdvance::Advanced)
-            }
-        },
+        Frame::Cold(cold) => advance_cold_frame(reader, stream, frames, size_only, units, cold),
     }
 }
 
@@ -881,7 +1158,10 @@ pub(super) fn synchronous(
     let byte_envelope = usize::try_from(initial).ok()?.checked_mul(16)?;
     let mut units = initial;
     let mut frames = Vec::new();
-    frames.try_reserve(1).ok()?;
+    frames
+        .try_reserve(32)
+        .or_else(|_| frames.try_reserve(1))
+        .ok()?;
     frames.push(Frame::Value(source.try_clone().ok()?));
     let mut scattered = Vec::new();
     let mut entry_paid = false;
@@ -1027,7 +1307,8 @@ pub(super) fn external_size(
     let mut stream = SelectedEtfEncodeStream::new_external_size(options);
     let mut frames = Vec::new();
     frames
-        .try_reserve(1)
+        .try_reserve(32)
+        .or_else(|_| frames.try_reserve(1))
         .map_err(|_| SelectedEtfEncodeAdvance::SystemLimit)?;
     frames.push(Frame::Value(source));
     let mut scattered = Vec::new();

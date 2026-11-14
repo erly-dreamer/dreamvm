@@ -39,7 +39,10 @@ use std::sync::Arc;
 // ---------------------------------------------------------------------------
 
 mod cursor_decode;
-pub use cursor_decode::{SelectedEtfCursorBuild, try_build_etf_in_young_cursor};
+pub use cursor_decode::{
+    SelectedEtfCursorBuild, try_build_etf_in_young_cursor,
+    try_build_etf_in_young_cursor_premeasured,
+};
 mod encode;
 use encode::Frame as SelectedEtfEncodeFrame;
 
@@ -55,6 +58,7 @@ struct SelectedEtfSeed {
     purpose: SelectedEtfPurpose,
     has_options: bool,
     iovec: bool,
+    premeasured: Option<dreamvm_error::YieldingEtfPremeasure>,
 }
 
 impl YieldingBifSeed for SelectedEtfSeed {
@@ -89,6 +93,7 @@ impl YieldingBifSeed for SelectedEtfSeed {
             option_value: None,
             encode: YieldingEtfEncodeOptions::default(),
             decode: YieldingEtfDecodeOptions::default(),
+            premeasured: self.premeasured,
             iovec_sources: Vec::new(),
             iovec_output_roots: Vec::new(),
             iovec_segments: Vec::new(),
@@ -187,6 +192,7 @@ struct SelectedEtfContinuation {
     option_value: Option<YieldingRootId>,
     encode: YieldingEtfEncodeOptions,
     decode: YieldingEtfDecodeOptions,
+    premeasured: Option<dreamvm_error::YieldingEtfPremeasure>,
     iovec_sources: Vec<SelectedEtfIovecSource>,
     iovec_output_roots: Vec<YieldingRootId>,
     iovec_segments: Vec<dreamvm_etf::SelectedEtfIovecSegment>,
@@ -472,6 +478,7 @@ impl SelectedEtfContinuation {
         Ok(())
     }
 
+    #[inline]
     fn push_encode_event(
         stream: &mut dreamvm_etf::SelectedEtfEncodeStream,
         event: dreamvm_etf::SelectedEtfEncodeEvent,
@@ -479,6 +486,7 @@ impl SelectedEtfContinuation {
         Self::encode_event_result(stream.push(event))
     }
 
+    #[inline]
     fn encode_event_result(
         result: Result<(), dreamvm_etf::SelectedEtfEncodeFailure>,
     ) -> SelectedEtfEncodeAdvance {
@@ -806,7 +814,11 @@ impl SelectedEtfContinuation {
                         return Ok(YieldingBifStep::Complete { reductions: 1 });
                     };
                     if let Some(input) = context.retain_binary_input(self.source, usize::MAX)? {
-                        match context.try_decode_etf_in_young_cursor(&input, self.decode)? {
+                        match context.try_decode_etf_in_young_cursor_premeasured(
+                            &input,
+                            self.decode,
+                            self.premeasured,
+                        )? {
                             dreamvm_error::YieldingEtfCursorDecode::Unsupported => {}
                             dreamvm_error::YieldingEtfCursorDecode::Returned { work_charged } => {
                                 self.bill(work_charged);
@@ -820,7 +832,8 @@ impl SelectedEtfContinuation {
                                 context.raise_system_limit()?;
                                 return Ok(YieldingBifStep::Complete { reductions: 1 });
                             }
-                            dreamvm_error::YieldingEtfCursorDecode::Retry => {
+                            dreamvm_error::YieldingEtfCursorDecode::Retry(premeasure) => {
+                                self.premeasured = premeasure;
                                 self.runtime = SelectedEtfRuntime::New { budget: None };
                                 return Ok(YieldingBifStep::BudgetExhausted { reductions: 0 });
                             }
@@ -911,7 +924,8 @@ impl SelectedEtfContinuation {
                             };
                             let (initial, mut units, trap_reductions) = receipt.parts();
                             if frames.is_empty() {
-                                if frames.try_reserve(1).is_err() {
+                                if frames.try_reserve(32).is_err() && frames.try_reserve(1).is_err()
+                                {
                                     failure = Some(SelectedEtfEncodeAdvance::SystemLimit);
                                     return Ok(false);
                                 }
@@ -2275,13 +2289,29 @@ fn start_selected_etf(purpose: SelectedEtfPurpose, has_options: bool) -> Yieldin
         purpose,
         has_options,
         iovec: false,
+        premeasured: None,
     })
 }
 
 /// Rejoin the original rooted decoder after a synchronous cursor decline.
 #[doc(hidden)]
 pub fn start_selected_binary_to_term(has_options: bool) -> YieldingBifStart {
-    start_selected_etf(SelectedEtfPurpose::Decode, has_options)
+    start_selected_binary_to_term_premeasured(has_options, None)
+}
+
+/// Rejoin the original rooted decoder while carrying a validated cursor
+/// measurement across young-heap GC.
+#[doc(hidden)]
+pub fn start_selected_binary_to_term_premeasured(
+    has_options: bool,
+    premeasured: Option<dreamvm_error::YieldingEtfPremeasure>,
+) -> YieldingBifStart {
+    YieldingBifStart::new(SelectedEtfSeed {
+        purpose: SelectedEtfPurpose::Decode,
+        has_options,
+        iovec: false,
+        premeasured,
+    })
 }
 
 fn synchronous_binary_to_term<'call>(
@@ -2334,6 +2364,7 @@ fn start_selected_iovec(has_options: bool) -> YieldingBifStart {
         purpose: SelectedEtfPurpose::Encode,
         has_options,
         iovec: true,
+        premeasured: None,
     })
 }
 

@@ -468,6 +468,22 @@ pub struct YieldingEtfEncodeOptions {
     pub local: bool,
 }
 
+/// Cached ETF cursor measurement carried across young-heap GC retry.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YieldingEtfPremeasure {
+    pub input_len: usize,
+    pub direct_words: usize,
+    pub cold_slots: usize,
+    pub physical_words: usize,
+    pub bytes_used: usize,
+    pub work_charged: usize,
+    pub safe: bool,
+    pub used: bool,
+    pub max_depth: u32,
+    pub max_size_bytes: usize,
+}
+
 /// Result of the destination's borrowed direct ETF attempt.
 #[doc(hidden)]
 pub enum YieldingEtfCursorDecode {
@@ -480,7 +496,7 @@ pub enum YieldingEtfCursorDecode {
     /// A permanent representation or quota limit rejected the input.
     SystemLimit,
     /// Retry the original input after ordinary owner-side service.
-    Retry,
+    Retry(Option<YieldingEtfPremeasure>),
 }
 
 /// Scalar options retained by a selected yielding ETF decoder.
@@ -1170,6 +1186,17 @@ pub trait YieldingResumeDestination {
     ) -> Result<YieldingEtfCursorDecode, YieldingResumeFailure> {
         let _ = (input, options);
         Ok(YieldingEtfCursorDecode::Unsupported)
+    }
+
+    /// Attempt one direct decode using an optional prior cursor measurement.
+    fn try_decode_etf_in_young_cursor_premeasured(
+        &mut self,
+        input: &dreamvm_term::RegionSetBinaryInput,
+        options: YieldingEtfDecodeOptions,
+        premeasured: Option<YieldingEtfPremeasure>,
+    ) -> Result<YieldingEtfCursorDecode, YieldingResumeFailure> {
+        let _ = premeasured;
+        self.try_decode_etf_in_young_cursor(input, options)
     }
 
     /// Retain immutable aligned bytes independent of the current heap loan.
@@ -2251,10 +2278,23 @@ impl<'resume> YieldingResumeContext<'resume> {
         input: &dreamvm_term::RegionSetBinaryInput,
         options: YieldingEtfDecodeOptions,
     ) -> Result<YieldingEtfCursorDecode, YieldingResumeFailure> {
+        self.try_decode_etf_in_young_cursor_premeasured(input, options, None)
+    }
+
+    /// Decode a borrowed immutable byte carrier, reusing a prior cursor
+    /// measurement when options and budgets still admit it.
+    /// # Errors
+    /// Rejects a terminal context or destination protocol failure.
+    pub fn try_decode_etf_in_young_cursor_premeasured(
+        &mut self,
+        input: &dreamvm_term::RegionSetBinaryInput,
+        options: YieldingEtfDecodeOptions,
+        premeasured: Option<YieldingEtfPremeasure>,
+    ) -> Result<YieldingEtfCursorDecode, YieldingResumeFailure> {
         self.require_active()?;
         let result = self
             .destination
-            .try_decode_etf_in_young_cursor(input, options)?;
+            .try_decode_etf_in_young_cursor_premeasured(input, options, premeasured)?;
         if matches!(result, YieldingEtfCursorDecode::Returned { .. }) {
             self.terminal = YieldingResumeTerminal::Returned;
         }
