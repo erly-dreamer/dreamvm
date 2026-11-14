@@ -317,46 +317,56 @@ impl<'map> ActivatedModuleLiteralTermRef<'map> {
         if pair_count > INLINE_EXACT_WORK {
             return Ok(ActivatedInlineMapQuery::Undecided);
         }
-        let immediate = ImmediateKey::of(&key.root_value()?);
-        for pair in 0..pair_count {
-            if !work.charge(1) {
-                return Ok(ActivatedInlineMapQuery::Undecided);
-            }
-            let stored = self.object_field_value(map_object, pair)?;
-            let equal = match (&immediate, &stored) {
-                (Some(ImmediateKey::Small(k)), SemanticValue::Scalar(SemanticScalar::Small(s))) => {
-                    *k == s.value()
+        self.with_flat_map_view(map_object, |flat| {
+            let immediate = ImmediateKey::of(&key.root_value()?);
+            for pair in 0..pair_count {
+                if !work.charge(1) {
+                    return Ok(ActivatedInlineMapQuery::Undecided);
                 }
-                (Some(ImmediateKey::Nil), SemanticValue::Scalar(SemanticScalar::Nil)) => true,
-                (Some(ImmediateKey::Atom(k)), SemanticValue::Scalar(SemanticScalar::Atom(s))) => {
-                    *k == *s
+                let stored = match &flat {
+                    Some(flat) => flat.field(pair)?,
+                    None => self.object_field_value(map_object, pair)?,
+                };
+                let equal = match (&immediate, &stored) {
+                    (
+                        Some(ImmediateKey::Small(k)),
+                        SemanticValue::Scalar(SemanticScalar::Small(s)),
+                    ) => *k == s.value(),
+                    (Some(ImmediateKey::Nil), SemanticValue::Scalar(SemanticScalar::Nil)) => true,
+                    (
+                        Some(ImmediateKey::Atom(k)),
+                        SemanticValue::Scalar(SemanticScalar::Atom(s)),
+                    ) => *k == *s,
+                    (Some(_), _) => false,
+                    (None, _) => match semantic_values_equal_bounded(
+                        self,
+                        stored,
+                        key,
+                        key.root_value()?,
+                        SemanticEquality::Exact,
+                        &mut work,
+                    )? {
+                        Some(equal) => equal,
+                        None => return Ok(ActivatedInlineMapQuery::Undecided),
+                    },
+                };
+                if equal {
+                    let value_index = pair_count
+                        .checked_add(pair)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                    let value = match &flat {
+                        Some(flat) => flat.field(value_index)?,
+                        None => self.object_field_value(map_object, value_index)?,
+                    };
+                    return Ok(ActivatedInlineMapQuery::Present(
+                        Self::classify_bound_map_value(value, destination, &mut work, |work| {
+                            self.map_field_literal_origin(map_object, value_index, work)
+                        })?,
+                    ));
                 }
-                (Some(_), _) => false,
-                (None, _) => match semantic_values_equal_bounded(
-                    self,
-                    stored,
-                    key,
-                    key.root_value()?,
-                    SemanticEquality::Exact,
-                    &mut work,
-                )? {
-                    Some(equal) => equal,
-                    None => return Ok(ActivatedInlineMapQuery::Undecided),
-                },
-            };
-            if equal {
-                let value_index = pair_count
-                    .checked_add(pair)
-                    .ok_or(PersistentMapRejection::CounterOverflow)?;
-                let value = self.object_field_value(map_object, value_index)?;
-                return Ok(ActivatedInlineMapQuery::Present(
-                    Self::classify_bound_map_value(value, destination, &mut work, |work| {
-                        self.map_field_literal_origin(map_object, value_index, work)
-                    })?,
-                ));
             }
-        }
-        Ok(ActivatedInlineMapQuery::Absent)
+            Ok(ActivatedInlineMapQuery::Absent)
+        })
     }
 }
 

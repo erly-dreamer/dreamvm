@@ -11258,3 +11258,47 @@ fn high_local_port_hash_keeps_full_id_across_semantic_sources() {
         );
     }
 }
+
+#[test]
+fn flat_map_scan_preserves_semantic_order_over_original_physical_pairs() {
+    let domains = TestDomains::new();
+    let (root, probe) =
+        domains.compound_with_flat_map(FragmentObjectShape::Tuple, &[(3, 30), (1, 10), (2, 20)]);
+    let forest = PersistentSemanticForest::from_persistent_binding_roots(small(7), root).unwrap();
+    let source = forest.root(1).unwrap();
+    let SemanticValue::Object(container) = source.root_value().unwrap() else {
+        panic!("the original tuple must remain compound");
+    };
+    let SemanticValue::Object(map) = source.object_field_value(container, 0).unwrap() else {
+        panic!("the tuple contains its original map");
+    };
+    let small_value = |value| match value {
+        SemanticValue::Scalar(SemanticScalar::Small(value)) => value.value(),
+        _ => panic!("the fixture field is an integer"),
+    };
+    source
+        .with_flat_map_view(map, |view| {
+            let view = view.expect("the original Fragment map is physically Flat");
+            let physical = view.projection.pair(0).unwrap().0.decode().unwrap();
+            assert!(
+                matches!(physical, DecodedFragmentStorageWord::Small(3)),
+                "physical order must differ from semantic order for this law"
+            );
+            assert_ne!(view.pair_indices, &[0, 1, 2]);
+            for (index, expected) in [1, 2, 3, 10, 20, 30].into_iter().enumerate() {
+                assert_eq!(small_value(view.field(index)?), expected);
+                assert_eq!(
+                    small_value(source.object_field_value(map, index)?),
+                    expected
+                );
+            }
+            assert!(matches!(
+                view.field(6),
+                Err(PersistentMapRejection::InvalidFragmentProjection)
+            ));
+            Ok(())
+        })
+        .unwrap();
+    drop(forest);
+    assert!(probe.upgrade().is_none());
+}

@@ -415,7 +415,11 @@ preparation. Inline roots continue borrowing their original immediate payload;
 resolved descriptors retain no self-reference or additional payload owner.
 Their backing participates in semantic workspace admission and retained-byte
 accounting. Bounded activated HAMT queries project the leaf already borrowed
-from the checked map instead of resolving its route again.
+from the checked map instead of resolving its route again. Activated Flat-map
+queries borrow one checked map and keys-tuple projection for the whole scan.
+That view borrows its original prepared source and canonical pair-index slice;
+field values and literal origins retain their semantic ordinals. Neither the
+view nor its source escapes the callback, and no new owner or cache is added.
 
 Canonical map births use Flat nodes through the Flat limit and actual HAMT
 nodes above it. Copy and module-literal preparation use the same admitted

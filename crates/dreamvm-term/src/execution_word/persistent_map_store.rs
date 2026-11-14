@@ -73,7 +73,7 @@ use super::region_set::{RegionSetFragmentDetachRejection, seal_nested_store_owne
 use super::structural_fragment::{
     FragmentBackingV1, FragmentBigIntLimbs, FragmentBigIntSign, FragmentNumericProjection,
     FragmentProjectionRejection, FragmentRootLocation, FragmentStructuralHamtNodeKind,
-    FragmentStructuralMapCursor, ResolvedFragmentRoot,
+    FragmentStructuralMapCursor, FragmentStructuralMapProjection, ResolvedFragmentRoot,
 };
 use super::term_domain::SchedulerTermLease;
 use super::{
@@ -4838,6 +4838,39 @@ pub(super) struct PreparedSemanticSource<'source> {
     nested_order_indices: &'source [usize],
 }
 
+/// One checked Flat map and its existing semantic pair order. The original
+/// prepared source stays in its caller's stack slot for the whole scan.
+pub(super) struct PreparedSemanticFlatMapView<'loan, 'source> {
+    source: &'loan PreparedSemanticSource<'source>,
+    owner: SemanticFragmentOwnerLocus,
+    projection: FragmentStructuralMapProjection<'source>,
+    pair_indices: &'source [usize],
+}
+
+impl<'source> PreparedSemanticFlatMapView<'_, 'source> {
+    pub(super) fn field(
+        &self,
+        index: usize,
+    ) -> Result<SemanticValue<'source, PreparedSemanticObject>, PersistentMapRejection> {
+        let count = self.pair_indices.len();
+        let (pair, value) = if index < count {
+            (index, false)
+        } else {
+            (index - count, true)
+        };
+        let &physical = self
+            .pair_indices
+            .get(pair)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let (key, field) = self
+            .projection
+            .pair(physical)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        self.source
+            .fragment_word_value(self.owner, if value { field } else { key })
+    }
+}
+
 enum PreparedFragmentSchedules<'source> {
     Canonical(&'source [CanonicalFragmentMapSchedule]),
     Borrowed(&'source [OwnedSemanticMapSorter]),
@@ -5356,6 +5389,54 @@ impl<'source> PreparedSemanticSource<'source> {
             .native_record_projection(object)?
             .field_name_str(index)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    fn with_flat_map_view<R>(
+        &self,
+        object: PreparedSemanticObject,
+        scan: impl for<'loan> FnOnce(
+            Option<&'loan PreparedSemanticFlatMapView<'loan, 'source>>,
+        ) -> Result<R, PersistentMapRejection>,
+    ) -> Result<R, PersistentMapRejection> {
+        let PreparedSemanticObject::Map(SemanticMapLocation::Fragment { owner, map }) = object
+        else {
+            return scan(None);
+        };
+        let plan = self.fragment_plan(owner)?;
+        let object = *plan
+            .maps
+            .get(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        if object.shape() != FragmentObjectShape::FlatMap {
+            return scan(None);
+        }
+        let order = plan
+            .order(map)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let end = order
+            .order_start
+            .checked_add(order.pair_count)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let pair_indices = plan
+            .pair_indices
+            .get(order.order_start..end)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        let projection = self
+            .fragment_edge(owner)?
+            .fragment_backing()?
+            .structural_map_projection(object)?;
+        if projection.pair_count() != order.pair_count
+            || order.pair_count.checked_mul(2) != Some(order.field_count)
+        {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        let view = PreparedSemanticFlatMapView {
+            source: self,
+            owner,
+            projection,
+            pair_indices,
+        };
+        scan(Some(&view))
     }
 
     pub(super) fn object_field_value_borrowed(
@@ -9343,6 +9424,17 @@ impl PersistentSemanticForestRoot<'_> {
             self.forest.literal_object_field_projection(object, index)?,
             work,
         )
+    }
+
+    pub(super) fn with_flat_map_view<'source, R>(
+        &'source self,
+        object: PreparedSemanticObject,
+        scan: impl for<'loan> FnOnce(
+            Option<&'loan PreparedSemanticFlatMapView<'loan, 'source>>,
+        ) -> Result<R, PersistentMapRejection>,
+    ) -> Result<R, PersistentMapRejection> {
+        let source = self.forest.source_for(self.root)?;
+        source.with_flat_map_view(object, scan)
     }
 
     pub(super) fn map_entry_value<'a>(

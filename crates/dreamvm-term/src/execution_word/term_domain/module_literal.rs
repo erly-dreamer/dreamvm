@@ -36,11 +36,11 @@ use super::super::persistent_map_store::{
     CanonicalFragmentMapSchedule, CanonicalSmall, ExactMapKeySemanticSource,
     ModuleLiteralFragmentMapBuildPlan, ModuleLiteralMapRepresentation, PERSISTENT_FLAT_MAP_LIMIT,
     PersistentMapRejection, PersistentMapStore, PersistentNestedStoreEdge,
-    PersistentSemanticForest, PersistentSemanticForestRoot, PreparedSemanticObject,
-    SemanticObjectHeader, SemanticScalar, SemanticValue, copy_semantic_binary,
-    lexical_binary_bit_len, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
-    lexical_function_arity_argument, lexical_is_tagged_tuple, lexical_otp_utf_sizing_role,
-    lexical_term_class, prepare_module_literal_fragment_map_schedule,
+    PersistentSemanticForest, PersistentSemanticForestRoot, PreparedSemanticFlatMapView,
+    PreparedSemanticObject, SemanticObjectHeader, SemanticScalar, SemanticValue,
+    copy_semantic_binary, lexical_binary_bit_len, lexical_callable_arity, lexical_exact_f64,
+    lexical_fconv_f64, lexical_function_arity_argument, lexical_is_tagged_tuple,
+    lexical_otp_utf_sizing_role, lexical_term_class, prepare_module_literal_fragment_map_schedule,
 };
 use super::super::persistent_map_store::{
     lexical_push_binary, lexical_push_float, lexical_push_integer,
@@ -1310,6 +1310,21 @@ impl ActivatedModuleLiteralTermRef<'_> {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         };
         source.map_field_literal_origin(object, index, work)
+    }
+
+    pub(in crate::execution_word) fn with_flat_map_view<'source, R>(
+        &'source self,
+        object: PreparedSemanticObject,
+        scan: impl for<'loan> FnOnce(
+            Option<&'loan PreparedSemanticFlatMapView<'loan, 'source>>,
+        ) -> Result<R, PersistentMapRejection>,
+    ) -> Result<R, PersistentMapRejection> {
+        match &self.source {
+            ActivatedModuleLiteralTermSource::Forest(source) => {
+                source.with_flat_map_view(object, scan)
+            }
+            _ => scan(None),
+        }
     }
 
     // Only a leaf borrowed from this term's checked HAMT enters here.
