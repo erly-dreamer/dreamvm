@@ -68,6 +68,91 @@ pub(crate) enum ScalarMatchEvaluation {
     BeforeInstruction,
 }
 
+/// Source-free scalar commands prepared once for a bound native site, or on
+/// the stack for a fitting interpreted instruction. No value needs Drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarBinaryMatchCommand {
+    NeverMatches,
+    EnsureAtLeast { size: u64, unit: u32 },
+    EnsureExactly { stride: u64 },
+    Integer { bits: u64 },
+    Eq { bits: u64, value: i64 },
+    Skip { stride: u64 },
+}
+
+impl ScalarBinaryMatchCommand {
+    pub(crate) fn from_ir(command: &BsMatchCommand) -> Option<Self> {
+        Some(match command {
+            BsMatchCommand::NeverMatches => Self::NeverMatches,
+            BsMatchCommand::EnsureAtLeast { size, unit } => Self::EnsureAtLeast {
+                size: *size,
+                unit: *unit,
+            },
+            BsMatchCommand::EnsureExactly { stride } => Self::EnsureExactly { stride: *stride },
+            BsMatchCommand::Integer {
+                flags, size, unit, ..
+            } if !flags.signed && !flags.little && !flags.native => Self::Integer {
+                bits: size.checked_mul(u64::from(*unit))?,
+            },
+            BsMatchCommand::Eq { bits, value } => Self::Eq {
+                bits: *bits,
+                value: *value,
+            },
+            BsMatchCommand::Skip { stride } => Self::Skip { stride: *stride },
+            _ => return None,
+        })
+    }
+}
+
+/// Prepare all writes before the source owner commits its original cursor.
+pub(crate) fn evaluate_scalar_match_commands(
+    commands: impl Iterator<Item = Option<ScalarBinaryMatchCommand>>,
+    expected_values: usize,
+    source: &mut dreamvm_term::ResidentBinaryMatchSource<'_>,
+    scratch: &mut [ProcessWord],
+) -> Result<ScalarMatchEvaluation, ResidentStatelessBifFailure> {
+    let proof = dreamvm_term::execution_word_proof();
+    let mut count = 0;
+    for command in commands {
+        let matched = match command.ok_or(ResidentStatelessBifFailure::Dispatch)? {
+            ScalarBinaryMatchCommand::NeverMatches => false,
+            ScalarBinaryMatchCommand::EnsureAtLeast { size, unit } => {
+                source.bits_remaining() >= size
+                    && (unit <= 1
+                        || (source.bits_remaining() - size).is_multiple_of(u64::from(unit)))
+            }
+            ScalarBinaryMatchCommand::EnsureExactly { stride } => source.bits_remaining() == stride,
+            ScalarBinaryMatchCommand::Integer { bits } => {
+                if count >= scratch.len() {
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                }
+                if bits > source.bits_remaining() {
+                    false
+                } else {
+                    let Some(value) = source.get_unsigned_small_be(bits) else {
+                        // A valid non-Small result is a frontier, not mismatch.
+                        return Ok(ScalarMatchEvaluation::BeforeInstruction);
+                    };
+                    scratch[count] = proof
+                        .small(value)
+                        .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                    count += 1;
+                    true
+                }
+            }
+            ScalarBinaryMatchCommand::Eq { bits, value } => source.match_integer(bits, value),
+            ScalarBinaryMatchCommand::Skip { stride } => source.skip(stride),
+        };
+        if !matched {
+            return Ok(ScalarMatchEvaluation::Mismatch);
+        }
+    }
+    if count != expected_values {
+        return Err(ResidentStatelessBifFailure::Dispatch);
+    }
+    Ok(ScalarMatchEvaluation::Matched(count))
+}
+
 pub(crate) struct ResidentBinaryMatchAnswer {
     pub(crate) operation: ResidentBinaryMatchOperation,
     pub(crate) input_count: usize,
@@ -498,51 +583,12 @@ impl ResidentBinaryMatchAnswer {
         else {
             return Err(ResidentStatelessBifFailure::Dispatch);
         };
-        let proof = dreamvm_term::execution_word_proof();
-        let mut count = 0_usize;
-        for command in commands.iter() {
-            let matched = match command {
-                BsMatchCommand::NeverMatches => false,
-                BsMatchCommand::EnsureAtLeast { size, unit } => {
-                    source.bits_remaining() >= *size
-                        && (*unit <= 1
-                            || (source.bits_remaining() - *size).is_multiple_of(u64::from(*unit)))
-                }
-                BsMatchCommand::EnsureExactly { stride } => source.bits_remaining() == *stride,
-                BsMatchCommand::Integer {
-                    flags, size, unit, ..
-                } => {
-                    if flags.signed || flags.little || flags.native || count >= scratch.len() {
-                        return Err(ResidentStatelessBifFailure::Dispatch);
-                    }
-                    match Self::fixed_bits(*size, *unit) {
-                        Some(bits) if bits <= source.bits_remaining() => {
-                            let Some(value) = source.get_unsigned_small_be(bits) else {
-                                // A valid non-Small value is an execution
-                                // frontier, not the pattern's fail label.
-                                return Ok(ScalarMatchEvaluation::BeforeInstruction);
-                            };
-                            scratch[count] = proof
-                                .small(value)
-                                .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
-                            count += 1;
-                            true
-                        }
-                        _ => false,
-                    }
-                }
-                BsMatchCommand::Eq { bits, value } => source.match_integer(*bits, *value),
-                BsMatchCommand::Skip { stride } => source.skip(*stride),
-                _ => return Err(ResidentStatelessBifFailure::Dispatch),
-            };
-            if !matched {
-                return Ok(ScalarMatchEvaluation::Mismatch);
-            }
-        }
-        if count + 1 != self.destinations.len() {
-            return Err(ResidentStatelessBifFailure::Dispatch);
-        }
-        Ok(ScalarMatchEvaluation::Matched(count))
+        evaluate_scalar_match_commands(
+            commands.iter().map(ScalarBinaryMatchCommand::from_ir),
+            self.destinations.len() - 1,
+            source,
+            scratch,
+        )
     }
 
     pub(crate) fn plan_from_evaluation(
@@ -676,6 +722,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             });
         }
         if self.process.gates.resident_stateless_bif().is_none() {
+            if self.try_scalar_bs_match(*fail, ctx, commands, module)? {
+                return Ok(DispatchStep::Continue);
+            }
             let mut request = ResidentBinaryMatchRequest {
                 generation: self.process.next_resident_stateless_bif_generation,
                 resume_ip: self.process.ip,
@@ -752,6 +801,100 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             )?;
             self.finish_resident_stateless_bif_replay()
         }
+    }
+
+    /// Complete a fitting scalar command pair without a retained build or
+    /// execution-owner clone. All destinations precede the single cursor commit.
+    fn try_scalar_bs_match(
+        &mut self,
+        fail: Label,
+        context: &Operand,
+        commands: &[BsMatchCommand],
+        module: &DreamModule,
+    ) -> Result<bool, InterpError> {
+        if commands.len() > 2 {
+            return Ok(false);
+        }
+        let Operand::Register(context) = context else {
+            return Ok(false);
+        };
+        let Some(terms) = self.proc_ctx.as_ref().and_then(|ctx| ctx.term_context) else {
+            return Ok(false);
+        };
+        let Some(generation) = self.process.next_resident_stateless_bif_generation else {
+            return Ok(false);
+        };
+        let mut scalar = [None; 2];
+        let mut destinations = [*context; 3];
+        let mut output_count = 1;
+        for (index, command) in commands.iter().enumerate() {
+            let Some(prepared) = ScalarBinaryMatchCommand::from_ir(command) else {
+                return Ok(false);
+            };
+            scalar[index] = Some(prepared);
+            if let BsMatchCommand::Integer { dst, .. } = command {
+                destinations[output_count] = *dst;
+                output_count += 1;
+            }
+        }
+        let mut prepared_destinations = [None; 3];
+        for (prepared, destination) in prepared_destinations
+            .iter_mut()
+            .zip(&destinations[..output_count])
+        {
+            *prepared = Some(self.process.reserve_operand_destination(*destination)?);
+        }
+        let word = self.process.resident_process_word(*context)?;
+        let mut scratch = [self.process.nil_word; 2];
+        let result = terms
+            .with_term_read_loan(|loan| {
+                let Some(mut context) = loan.borrow_scalar_binary_context(word)? else {
+                    return Ok(None);
+                };
+                context.with_source(|source| {
+                    let result = evaluate_scalar_match_commands(
+                        scalar[..commands.len()].iter().copied(),
+                        output_count - 1,
+                        source,
+                        &mut scratch,
+                    )
+                    .map_err(|_| {
+                        dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed
+                    })?;
+                    let commit = matches!(result, ScalarMatchEvaluation::Matched(_));
+                    Ok((Some(result), commit))
+                })
+            })
+            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+        match result {
+            None | Some(ScalarMatchEvaluation::BeforeInstruction) => return Ok(false),
+            Some(ScalarMatchEvaluation::Mismatch) => {
+                self.process.next_resident_stateless_bif_generation = generation
+                    .get()
+                    .checked_add(1)
+                    .and_then(core::num::NonZeroU64::new);
+                if fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                }
+                self.process.ip = resolve_label(module, fail)?;
+            }
+            Some(ScalarMatchEvaluation::Matched(count)) => {
+                // No fallible work remains after the source cursor publishes.
+                // Context writes precede extracted values, including aliases.
+                for (index, prepared) in prepared_destinations[..output_count].iter().enumerate() {
+                    *self.process.prepared_operand_destination_slot(
+                        prepared.expect("destination admitted"),
+                    ) = if index == 0 { word } else { scratch[index - 1] };
+                }
+                debug_assert_eq!(count + 1, output_count);
+                self.process.next_resident_stateless_bif_generation = generation
+                    .get()
+                    .checked_add(1)
+                    .and_then(core::num::NonZeroU64::new);
+                self.process.ip += 1;
+            }
+        }
+        Ok(true)
     }
 
     /// bs_get_position {ctx, dst, live} -- save the match position.

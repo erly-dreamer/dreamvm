@@ -599,15 +599,13 @@ impl ResidentBinaryMatchSource<'_> {
             {
                 PreparedResidentBinaryMatchValue::Small(value as i64)
             } else {
-                PreparedResidentBinaryMatchValue::Integer(NumBigInt::from(value))
+                PreparedResidentBinaryMatchValue::BigInt(Box::new(NumBigInt::from(value)))
             };
             self.bit_position += bit_len;
             return Some(result);
         }
         if bit_len == 0 {
-            return Some(PreparedResidentBinaryMatchValue::Integer(NumBigInt::from(
-                0,
-            )));
+            return Some(PreparedResidentBinaryMatchValue::Small(0));
         }
         let magnitude = self.unsigned_at(self.bit_position, bit_len, flags);
         // OTP erl_bits.c reads the sign from the decoded most-significant
@@ -618,7 +616,7 @@ impl ResidentBinaryMatchSource<'_> {
             magnitude
         };
         self.bit_position += bit_len;
-        Some(PreparedResidentBinaryMatchValue::Integer(value))
+        Some(PreparedResidentBinaryMatchValue::BigInt(Box::new(value)))
     }
 
     /// Extract one finite IEEE float and advance only on success.

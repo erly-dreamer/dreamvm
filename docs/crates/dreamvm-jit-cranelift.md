@@ -93,7 +93,9 @@ projection. No generated binary pointer or independent parser is introduced.
 ABI 2.2 under the existing execution-word default. The compiler seals bounded
 `BsStartMatch3`, `BsStartMatch4` and `BsMatch` rows from the actual instruction
 and requires local normal and failure blocks.
-It retains the original module commands and exact generation binding. A
+It retains the original module and exact generation binding. Scalar command
+metadata is prepared once from that instruction and compared during binding;
+callbacks borrow the prepared commands without rereading IR. A
 helper-bearing artifact is refused before machine-child admission; an ordinary
 external handoff may later enter it with its own reader. Nonhelper children
 retain their existing path.
@@ -104,8 +106,9 @@ evaluator and cursor lease. The callback prepares all Small results before the
 cursor commits; generated code assigns the proven outputs before any call,
 poll or exit. Mismatch and before-instruction fallback preserve the original
 cursor and bank. A protocol refusal and a contained panic settle separately;
-no panic crosses generated frames. Noncollecting does not mean allocation-free:
-the evaluator may create a temporary BigInt before declining a non-Small result.
+no panic crosses generated frames. Scalar evaluation writes only fixed scratch;
+a valid non-Small result declines before publication without constructing a
+BigInt. Canonical interpreted extraction retains its separate numeric path.
 
 The independent completed-CLIF check closes the exact call, source, bank,
 status and poll shapes, including unreachable instructions. It trusts the

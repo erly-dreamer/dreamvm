@@ -602,6 +602,11 @@ the exact visible bits into its new writer, trying the existing direct and
 cold tail before complete-root growth. Match contexts do not enter this
 literal-area path.
 
+Prepared match values retain ordinary integers and positions inline; only a
+cold boxed integer result carries a boxed arbitrary-precision payload. Binary
+range coordinates still set the enum's minimum inline extent. This separates
+cold numeric ownership from the common scalar scratch bank.
+
 Opaque match-context aliases share one checked cursor, as OTP requires.
 Ordinary binaries report position zero and are not contexts. Evaluation and
 fallible output preparation precede cursor commit; failure leaves position

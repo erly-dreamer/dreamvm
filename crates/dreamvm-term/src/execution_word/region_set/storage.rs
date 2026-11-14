@@ -2667,7 +2667,7 @@ impl ResidentBinaryMatchFlags {
 #[doc(hidden)]
 pub enum PreparedResidentBinaryMatchValue {
     Small(i64),
-    Integer(NumBigInt),
+    BigInt(Box<NumBigInt>),
     Float(f64),
     Binary { bit_start: u64, bit_len: u64 },
 }
@@ -2676,7 +2676,13 @@ impl PreparedResidentBinaryMatchValue {
     /// Encode one saved match position without exposing the numeric backend.
     #[must_use]
     pub fn position(bit_position: u64) -> Self {
-        Self::Integer(NumBigInt::from(bit_position))
+        match i64::try_from(bit_position)
+            .ok()
+            .filter(|value| *value <= crate::execution_word::SMALL_MAX)
+        {
+            Some(value) => Self::Small(value),
+            None => Self::BigInt(Box::new(NumBigInt::from(bit_position))),
+        }
     }
 }
 

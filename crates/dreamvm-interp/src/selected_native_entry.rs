@@ -4076,7 +4076,6 @@ pub struct NativeBinaryStep {
 pub struct NativeScalarBinarySite {
     source: InstructionSource,
     source_x: u16,
-    command_count: usize,
     successor: usize,
     failure: Option<usize>,
     operation: NativeScalarBinaryOperation,
@@ -4084,7 +4083,10 @@ pub struct NativeScalarBinarySite {
 
 enum NativeScalarBinaryOperation {
     Start(Register),
-    Match(ResidentBinaryMatchAnswer),
+    Match {
+        destinations: smallvec::SmallVec<[Register; 4]>,
+        commands: smallvec::SmallVec<[crate::dispatch::bit_syntax::ScalarBinaryMatchCommand; 2]>,
+    },
 }
 
 impl NativeScalarBinarySite {
@@ -4119,7 +4121,6 @@ impl NativeScalarBinarySite {
                 Some(Self {
                     source,
                     source_x,
-                    command_count: 0,
                     successor: ip.checked_add(1)?,
                     failure: None,
                     operation: NativeScalarBinaryOperation::Start(*dst),
@@ -4162,22 +4163,22 @@ impl NativeScalarBinarySite {
                         _ => return None,
                     }
                 }
-                let answer = ResidentBinaryMatchAnswer {
-                    operation: ResidentBinaryMatchOperation::Match {
-                        instruction_ip: ip,
-                        opcode_debit: Some(0),
-                    },
-                    input_count: 1,
-                    destinations,
-                    cursor_update: None,
-                };
+                let mut scalar_commands = smallvec::SmallVec::new();
+                scalar_commands.try_reserve_exact(commands.len()).ok()?;
+                for command in commands {
+                    scalar_commands.push(
+                        crate::dispatch::bit_syntax::ScalarBinaryMatchCommand::from_ir(command)?,
+                    );
+                }
                 Some(Self {
                     source,
                     source_x,
-                    command_count: commands.len(),
                     successor: ip.checked_add(1)?,
                     failure: Some(*module.label_offsets.get(fail)?),
-                    operation: NativeScalarBinaryOperation::Match(answer),
+                    operation: NativeScalarBinaryOperation::Match {
+                        destinations,
+                        commands: scalar_commands,
+                    },
                 })
             }
             _ => None,
@@ -4188,11 +4189,26 @@ impl NativeScalarBinarySite {
     pub fn retained_heap_bytes(&self) -> Option<usize> {
         match &self.operation {
             NativeScalarBinaryOperation::Start(_) => Some(0),
-            NativeScalarBinaryOperation::Match(answer) if answer.destinations.spilled() => answer
-                .destinations
-                .capacity()
-                .checked_mul(std::mem::size_of::<Register>()),
-            NativeScalarBinaryOperation::Match(_) => Some(0),
+            NativeScalarBinaryOperation::Match {
+                destinations,
+                commands,
+            } => {
+                let destinations = if destinations.spilled() {
+                    destinations
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<Register>())?
+                } else {
+                    0
+                };
+                let commands = if commands.spilled() {
+                    commands.capacity().checked_mul(std::mem::size_of::<
+                        crate::dispatch::bit_syntax::ScalarBinaryMatchCommand,
+                    >())?
+                } else {
+                    0
+                };
+                destinations.checked_add(commands)
+            }
         }
     }
 
@@ -4205,12 +4221,17 @@ impl NativeScalarBinarySite {
                     NativeScalarBinaryOperation::Start(_),
                     NativeScalarBinaryOperation::Start(_)
                 ) | (
-                    NativeScalarBinaryOperation::Match(_),
-                    NativeScalarBinaryOperation::Match(_)
+                    NativeScalarBinaryOperation::Match { .. },
+                    NativeScalarBinaryOperation::Match { .. }
                 )
-            ) && self.source_x == other.source_x
+            ) && match (&self.operation, &other.operation) {
+                (
+                    NativeScalarBinaryOperation::Match { commands: a, .. },
+                    NativeScalarBinaryOperation::Match { commands: b, .. },
+                ) => a == b,
+                _ => true,
+            } && self.source_x == other.source_x
                 && self.destinations() == other.destinations()
-                && self.command_count == other.command_count
                 && self.successor == other.successor
                 && self.failure == other.failure
         })
@@ -4228,12 +4249,15 @@ impl NativeScalarBinarySite {
     pub fn destinations(&self) -> &[Register] {
         match &self.operation {
             NativeScalarBinaryOperation::Start(dst) => std::slice::from_ref(dst),
-            NativeScalarBinaryOperation::Match(answer) => &answer.destinations,
+            NativeScalarBinaryOperation::Match { destinations, .. } => destinations,
         }
     }
     /// Number of original commands, zero for a start.
     pub fn command_count(&self) -> usize {
-        self.command_count
+        match &self.operation {
+            NativeScalarBinaryOperation::Start(_) => 0,
+            NativeScalarBinaryOperation::Match { commands, .. } => commands.len(),
+        }
     }
     /// Success successor in the original module.
     pub fn successor(&self) -> usize {
@@ -4279,21 +4303,24 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         let Some(context) = cached.as_mut() else {
             return Ok(NativeScalarBinaryOutcome::BeforeInstruction);
         };
-        let NativeScalarBinaryOperation::Match(answer) = &site.operation else {
+        let NativeScalarBinaryOperation::Match {
+            destinations,
+            commands,
+        } = &site.operation
+        else {
             return Ok(NativeScalarBinaryOutcome::Success);
         };
         context
             .with_source(|source| {
-                let evaluated = answer
-                    .evaluate_scalar_match_into_scratch(
-                        owner,
-                        site.source.offset.index(),
-                        source,
-                        scratch,
-                    )
-                    .map_err(|_| {
-                        dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed
-                    })?;
+                let evaluated = crate::dispatch::bit_syntax::evaluate_scalar_match_commands(
+                    commands.iter().copied().map(Some),
+                    destinations.len() - 1,
+                    source,
+                    scratch,
+                )
+                .map_err(|_| {
+                    dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed
+                })?;
                 Ok(match evaluated {
                     ScalarMatchEvaluation::Matched(_) => (NativeScalarBinaryOutcome::Success, true),
                     ScalarMatchEvaluation::Mismatch => (NativeScalarBinaryOutcome::Mismatch, false),
@@ -6704,6 +6731,21 @@ mod scalar_binary_site_tests {
         row.source_x ^= 1;
         assert!(!row.matches_module(&module));
         row.source_x ^= 1;
+        // A supported scalar change must not pass merely because the source,
+        // destination list and command count retain the same shape.
+        let original = module.instructions[ip].clone();
+        if let Instruction::BsMatch { commands, .. } = &mut module.instructions[ip] {
+            let size = commands
+                .iter_mut()
+                .find_map(|command| match command {
+                    BsMatchCommand::Integer { size, .. } => Some(size),
+                    _ => None,
+                })
+                .expect("admitted row has an integer");
+            *size = if *size == 0 { 1 } else { 0 };
+        }
+        assert!(!row.matches_module(&module));
+        module.instructions[ip] = original;
         let Instruction::BsMatch { commands, .. } = &mut module.instructions[ip] else {
             unreachable!();
         };

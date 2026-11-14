@@ -618,7 +618,7 @@ fn small_binary_match_extraction_preserves_unaligned_bounds_and_fallback() {
             };
             let actual = match source.get_integer(bits, flags) {
                 Some(PreparedResidentBinaryMatchValue::Small(value)) => NumBigInt::from(value),
-                Some(PreparedResidentBinaryMatchValue::Integer(value)) => value,
+                Some(PreparedResidentBinaryMatchValue::BigInt(value)) => *value,
                 _ => panic!("integer field must retain its decoded value"),
             };
             assert_eq!(actual, expected);
@@ -652,7 +652,7 @@ fn small_binary_match_extraction_preserves_unaligned_bounds_and_fallback() {
         .unwrap()
     {
         PreparedResidentBinaryMatchValue::Small(value) => NumBigInt::from(value),
-        PreparedResidentBinaryMatchValue::Integer(value) => value,
+        PreparedResidentBinaryMatchValue::BigInt(value) => *value,
         _ => panic!("wide integer must retain its decoded value"),
     };
     assert_eq!(actual, expected);
@@ -690,7 +690,7 @@ fn unaligned_binary_match_source(
 fn match_integer_value(value: PreparedResidentBinaryMatchValue) -> NumBigInt {
     match value {
         PreparedResidentBinaryMatchValue::Small(value) => NumBigInt::from(value),
-        PreparedResidentBinaryMatchValue::Integer(value) => value,
+        PreparedResidentBinaryMatchValue::BigInt(value) => *value,
         _ => panic!("expected an integer match value"),
     }
 }
@@ -815,10 +815,7 @@ fn fixed_width_binary_match_handles_leased_unaligned_windows_and_signed_extrema(
                 },
             )
             .unwrap();
-        assert!(matches!(
-            value,
-            PreparedResidentBinaryMatchValue::Integer(_)
-        ));
+        assert!(matches!(value, PreparedResidentBinaryMatchValue::BigInt(_)));
         assert_eq!(match_integer_value(value), NumBigInt::from(expected));
         assert_eq!(source.bit_position(), 67);
     }
@@ -1070,8 +1067,8 @@ fn reader_checksum_entry(value: u64, cursor: u64, slot: usize) -> u64 {
 fn reader_result_integer(value: PreparedResidentBinaryMatchValue) -> i64 {
     match value {
         PreparedResidentBinaryMatchValue::Small(value) => value,
-        PreparedResidentBinaryMatchValue::Integer(value) => {
-            num_traits::ToPrimitive::to_i64(&value).expect("workload integer fits i64")
+        PreparedResidentBinaryMatchValue::BigInt(value) => {
+            num_traits::ToPrimitive::to_i64(value.as_ref()).expect("workload integer fits i64")
         }
         _ => panic!("expected an integer reader result"),
     }
@@ -1765,4 +1762,23 @@ fn collection_admission_unwind_retires_whole_owner_and_leaves_terminal_holder() 
     // path; the descriptor guard counter only observes prepublication Drop.
     drop(owner);
     assert_eq!(test_lifecycle(), retired);
+}
+
+#[test]
+fn prepared_match_values_keep_cold_integers_out_of_scalar_storage() {
+    assert!(std::mem::size_of::<PreparedResidentBinaryMatchValue>() <= 24);
+    for position in [
+        0,
+        1,
+        crate::execution_word::SMALL_MAX as u64,
+        crate::execution_word::SMALL_MAX as u64 + 1,
+        u64::MAX,
+    ] {
+        let value = PreparedResidentBinaryMatchValue::position(position);
+        assert_eq!(
+            matches!(value, PreparedResidentBinaryMatchValue::Small(_)),
+            position <= crate::execution_word::SMALL_MAX as u64
+        );
+        assert_eq!(match_integer_value(value), NumBigInt::from(position));
+    }
 }

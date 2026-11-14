@@ -2125,7 +2125,7 @@ impl<'build> GraphTermBuilder<'build> {
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         match value {
             PreparedResidentBinaryMatchValue::Small(value) => self.small(*value),
-            PreparedResidentBinaryMatchValue::Integer(value) => {
+            PreparedResidentBinaryMatchValue::BigInt(value) => {
                 self.stage_leaf(TermBuildLeaf::stage_bigint(value)?)
             }
             PreparedResidentBinaryMatchValue::Float(value) => self.float(*value),

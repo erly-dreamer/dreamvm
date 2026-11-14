@@ -509,6 +509,17 @@ hibernate frame and empty old stack; the caller form retains its real stack.
 
 ## Binary, map, and native-record execution
 
+Bound native scalar match sites prepare source-free command metadata with
+fixed bit widths once, under the exact immutable module. Binding rechecks
+those commands as well as destinations and successors. The callback borrows
+that metadata and the original cursor without rereading the instruction or
+creating an extracted-value vector. Its existing panic containment remains.
+Interpreted scalar command pairs use the same evaluator and stack scratch
+under one current term read loan. Destinations are reserved before evaluation;
+only complete success commits the cursor and then infallible ordered writes.
+A missing context, unsupported command or valid non-Small result leaves the
+original holder path in charge. Broader command lists keep that same path.
+
 Binary matching restores its entry cursor and commits no partial destination
 writes on failure. Match-size rejection follows the fail label, while
 construction preserves OTP's `badarg` versus `system_limit` distinction.

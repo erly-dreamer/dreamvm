@@ -1994,7 +1994,7 @@ impl ProcessImpl {
                         dreamvm_term::PreparedResidentBinaryMatchValue::Small(value) => {
                             return Ok(u64::try_from(value).ok());
                         }
-                        dreamvm_term::PreparedResidentBinaryMatchValue::Integer(value) => value,
+                        dreamvm_term::PreparedResidentBinaryMatchValue::BigInt(value) => *value,
                         _ => return Ok(None),
                     };
                     let (_, digits) = value.to_u64_digits();
