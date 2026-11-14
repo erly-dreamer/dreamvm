@@ -1120,7 +1120,11 @@ version-prefixed buffer directly. The continuation retains that allocation and
 its deferred MagicRef cursor while accounting the same two logical segment
 measurements and bounded consumer byte slices. Result allocation and MagicRef
 publication still begin only after those slices complete. Local/compressed
-output keeps the existing chunk admission and flattening path.
+output keeps the existing chunk admission and flattening path. Completed
+contiguous output admits a shared owner before withdrawing its byte vector.
+Result-plan retries borrow that owner rather than copying the payload again;
+completed MagicRef effects do not replay. Traversal borrows admit up to 4096
+host steps while preserving the original remaining reduction receipt.
 Selected `erlang:external_size/{1,2}` uses that rooted encoder stream to
 measure the complete uncompressed ETF output without building a result
 binary or saving MagicRef state. Its two-argument form validates the same

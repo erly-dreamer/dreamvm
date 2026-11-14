@@ -555,7 +555,10 @@ remain distinct. No callback may export a resident word or Store root.
 buffer. Scoped builders can borrow fixed output storage; retained builders own
 their original growable vector. Both use the same segment and padding writer.
 A prepared owned output can move directly into the cursor's ordinary lease and
-window publication without another payload vector. Only the owner publishes a binary or bitstring. Semantic size limits
+window publication without another payload vector. Completed buffers can also
+admit a retained owner before withdrawing their vector, then lend it to ordinary
+binary result recipes across allocation refusal. Small results follow the inline
+rule; larger results keep that original allocation through plan retries. Only the owner publishes a binary or bitstring. Semantic size limits
 remain distinct from recoverable host allocation failure; oversized results
 can reject before host output reservation and face the same limit at final
 publication.

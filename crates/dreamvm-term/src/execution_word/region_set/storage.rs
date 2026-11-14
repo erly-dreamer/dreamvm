@@ -2934,6 +2934,45 @@ fn prepared_resident_binary_match_source_from_fragment_projection(
 }
 
 impl RetainedBinaryRange {
+    /// Retain completed host bytes without copying their allocation.
+    /// Capacity and shared-owner admission precede withdrawal, so refusal leaves
+    /// the caller's original buffer available for retry.
+    /// # Errors
+    /// Rejects an unsupported extent or failure to admit the shared owner.
+    #[doc(hidden)]
+    pub fn try_from_prepared_bytes_in_place(
+        bytes: &mut Vec<u8>,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
+        let bit_len = u64::try_from(bytes.len())
+            .ok()
+            .and_then(|len| len.checked_mul(8))
+            .filter(|bits| *bits <= BINARY_SYSTEM_LIMIT_BITS)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let owner = BinaryOwnerLease::try_from_prepared_bytes_in_place(bytes)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        Self::from_source(
+            RetainedBinaryRangeOrigin::Source,
+            ResidentBinaryMatchSource {
+                root_alias_eligible: false,
+                match_root_eligible: false,
+                match_area_root: false,
+                original_context_cursor: None,
+                backing: PreparedResidentBinaryMatchBacking::Leased {
+                    descriptor: BinaryMatchLease::Owned(
+                        ResidentBinaryLeaseDescriptor::from_validated_owner(
+                            BinaryLeaseGeneration::Young,
+                            owner,
+                        ),
+                    ),
+                    bit_start: 0,
+                },
+                bit_len,
+                bit_position: 0,
+                bit_end: bit_len,
+            },
+        )
+    }
+
     /// Number of visible bits.
     pub fn bit_len(&self) -> u64 {
         self.bit_len

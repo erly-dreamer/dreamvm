@@ -2699,3 +2699,65 @@ fn fresh_inline_writer_finalizes_in_place_at_each_generation() {
         }
     }
 }
+
+#[test]
+fn prepared_binary_bytes_retain_the_original_buffer_across_plan_refusal() {
+    for length in [3, 64, 65, 257, 4096] {
+        let mut bytes = vec![0xa5; length];
+        let pointer = bytes.as_ptr();
+        let capacity = bytes.capacity();
+        crate::binary_storage::arm_prepared_owner_allocation_fault();
+        assert!(matches!(
+            RetainedBinaryRange::try_from_prepared_bytes_in_place(&mut bytes),
+            Err(RegionSetTermBuildRejection::Allocation)
+        ));
+        assert_eq!(bytes.as_ptr(), pointer);
+        assert_eq!(bytes.capacity(), capacity);
+        assert_eq!(bytes, vec![0xa5; length]);
+        let retained = RetainedBinaryRange::try_from_prepared_bytes_in_place(&mut bytes).unwrap();
+        assert!(bytes.is_empty());
+        assert_eq!(retained.bytes().as_ptr(), pointer);
+        for _ in 0..2 {
+            let refused = PreparedTermBuildPlan::build(0, |builder, _| {
+                let _ = builder.prepared_binary_bytes(&retained)?;
+                Err(RegionSetTermBuildRejection::Allocation)
+            });
+            assert!(matches!(
+                refused,
+                Err(RegionSetTermBuildRejection::Allocation)
+            ));
+            assert_eq!(retained.bytes().as_ptr(), pointer);
+            assert_eq!(retained.bytes(), vec![0xa5; length]);
+        }
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.prepared_binary_bytes(&retained)?;
+            builder.select_result(value)
+        })
+        .unwrap();
+        let TermBuildPlanRecipe::Graph(graph) = &plan.recipe else {
+            panic!("binary graph");
+        };
+        let [
+            TermBuildNode::Binary {
+                payload: Some(payload),
+                source,
+                ..
+            },
+        ] = graph.nodes.as_slice()
+        else {
+            panic!("one ordinary binary payload");
+        };
+        assert_eq!(*source, TermBuildBinarySource::Refc);
+        match payload {
+            TermBuildBinaryPayload::Inline(payload) => {
+                assert!(length <= 64);
+                assert_eq!(payload.bytes, vec![0xa5; length]);
+            }
+            TermBuildBinaryPayload::Leased(payload) => {
+                assert!(length > 64);
+                assert_eq!(payload.owner.read().accessible_bytes().as_ptr(), pointer);
+                assert_eq!(payload.owner.read().referenced_byte_size(), length);
+            }
+        }
+    }
+}

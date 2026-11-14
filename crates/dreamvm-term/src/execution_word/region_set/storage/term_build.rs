@@ -695,6 +695,23 @@ impl<'build> TermBuilder<'build> {
         self.ensure_graph()?.retained_binary_range(range)
     }
 
+    /// Stage a prepared byte buffer as an ordinary newly constructed binary.
+    /// Small values use inline storage; larger values share the retained owner.
+    /// The source remains available when plan admission or sealing refuses.
+    /// # Errors
+    /// Returns an extent, allocation or owner-admission rejection.
+    #[doc(hidden)]
+    pub fn prepared_binary_bytes(
+        &mut self,
+        bytes: &RetainedBinaryRange,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        if !bytes.bit_len.is_multiple_of(8) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        self.ensure_graph()?
+            .stage_retained_binary_range(bytes, TermBuildBinarySource::Refc)
+    }
+
     /// Stage the current cursor as one resident match-context descriptor.
     #[doc(hidden)]
     pub fn binary_match_context(
@@ -1755,7 +1772,16 @@ impl<'build> GraphTermBuilder<'build> {
         &mut self,
         range: &RetainedBinaryRange,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        if matches!(range.origin, RetainedBinaryRangeOrigin::Source)
+        self.stage_retained_binary_range(range, TermBuildBinarySource::ExtractedSlice)
+    }
+
+    fn stage_retained_binary_range(
+        &mut self,
+        range: &RetainedBinaryRange,
+        source: TermBuildBinarySource,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        if (source != TermBuildBinarySource::Refc || range.bit_len > BINARY_INLINE_BITS_LIMIT)
+            && matches!(range.origin, RetainedBinaryRangeOrigin::Source)
             && let PreparedResidentBinaryMatchBacking::Leased {
                 descriptor,
                 bit_start,
@@ -1782,16 +1808,11 @@ impl<'build> GraphTermBuilder<'build> {
                         descriptor.owner().clone_exact(),
                     ),
                 )),
-                source: TermBuildBinarySource::ExtractedSlice,
+                source,
             });
             return self.push_value(TermBuildValue::Node(node));
         }
-        self.stage_binary_match_range(
-            &range.source,
-            range.bit_start,
-            range.bit_len,
-            TermBuildBinarySource::ExtractedSlice,
-        )
+        self.stage_binary_match_range(&range.source, range.bit_start, range.bit_len, source)
     }
 
     fn stage_binary_match_range(

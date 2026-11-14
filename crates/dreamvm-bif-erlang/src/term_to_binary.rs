@@ -13,7 +13,6 @@
 //! implementation is the behavioral authority.
 
 use crate::extensions::dream_extensions_enabled;
-use dreamvm_alloc::{AllocationCategory, with_current_category};
 use dreamvm_bif_traits::ExportLookup;
 
 use dreamvm_bif_traits::{
@@ -380,14 +379,8 @@ enum SelectedEtfRuntime {
     EncodeIovecBuild {
         copied_source: dreamvm_term::PreparedResidentBinaryMatchSource,
     },
-    EncodeTerminalCopy {
-        bytes: Vec<u8>,
-        copy: Vec<u8>,
-        copied: usize,
-    },
     EncodeInstall {
-        bytes: Vec<u8>,
-        copy: Vec<u8>,
+        bytes: dreamvm_term::RetainedBinaryRange,
     },
     EncodeMagicSave {
         bytes: dreamvm_etf::SelectedEtfEncodedBytes,
@@ -931,7 +924,7 @@ impl SelectedEtfContinuation {
                                 // An empty traversal still needs its constant-time
                                 // Complete step before another reader can seed a root.
                                 // Sizing can then seed output at this same boundary.
-                                if host_steps >= 256 && !frames.is_empty() {
+                                if host_steps >= 4096 && !frames.is_empty() {
                                     budget = Some(SelectedEtfEncodeBudget::Active {
                                         initial,
                                         remaining: units,
@@ -1571,23 +1564,22 @@ impl SelectedEtfContinuation {
                         return Err(YieldingResumeFailure::BackendInvariant);
                     }
                 };
-                let mut copy = Vec::new();
-                if with_current_category(AllocationCategory::Binary, || {
-                    copy.try_reserve_exact(bytes.len())
-                })
-                .is_err()
-                {
-                    self.runtime = SelectedEtfRuntime::EncodeTerminal {
-                        bytes: dreamvm_etf::SelectedEtfEncodedBytes::Buffer(bytes),
-                        magic,
+                let mut bytes = bytes;
+                let retained =
+                    match dreamvm_term::RetainedBinaryRange::try_from_prepared_bytes_in_place(
+                        &mut bytes,
+                    ) {
+                        Ok(retained) => retained,
+                        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                            self.runtime = SelectedEtfRuntime::EncodeTerminal {
+                                bytes: dreamvm_etf::SelectedEtfEncodedBytes::Buffer(bytes),
+                                magic,
+                            };
+                            return Ok(YieldingBifStep::Yielded { reductions: 0 });
+                        }
+                        Err(_) => return Err(YieldingResumeFailure::BackendInvariant),
                     };
-                    return Ok(YieldingBifStep::Yielded { reductions: 0 });
-                }
-                self.runtime = SelectedEtfRuntime::EncodeTerminalCopy {
-                    bytes,
-                    copy,
-                    copied: 0,
-                };
+                self.runtime = SelectedEtfRuntime::EncodeInstall { bytes: retained };
                 *flow = SelectedEtfResumeFlow::Continue;
                 Ok(YieldingBifStep::Yielded { reductions: 0 })
             }
@@ -1759,35 +1751,15 @@ impl SelectedEtfContinuation {
                     Err(error) => Err(error),
                 }
             }
-            SelectedEtfRuntime::EncodeTerminalCopy {
-                bytes,
-                mut copy,
-                copied,
-            } => {
-                let take = (bytes.len() - copied).min(SELECTED_ETF_WORK_PER_SLICE as usize * 128);
-                let end = copied + take;
-                copy.extend_from_slice(&bytes[copied..end]);
-                if end == bytes.len() {
-                    self.runtime = SelectedEtfRuntime::EncodeInstall { bytes, copy };
-                    *flow = SelectedEtfResumeFlow::Continue;
-                } else {
-                    self.runtime = SelectedEtfRuntime::EncodeTerminalCopy {
-                        bytes,
-                        copy,
-                        copied: end,
-                    };
-                }
-                Ok(YieldingBifStep::Yielded { reductions: 0 })
-            }
-            SelectedEtfRuntime::EncodeInstall { bytes, copy } => {
-                self.runtime = SelectedEtfRuntime::EncodeTerminal {
-                    bytes: dreamvm_etf::SelectedEtfEncodedBytes::Buffer(bytes),
-                    magic: None,
+            SelectedEtfRuntime::EncodeInstall { bytes } => {
+                self.runtime = SelectedEtfRuntime::EncodeInstall { bytes };
+                let SelectedEtfRuntime::EncodeInstall { bytes } = &self.runtime else {
+                    unreachable!()
                 };
                 let iovec = self.iovec;
                 let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
                     debug_assert!(roots.is_empty());
-                    let binary = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(copy))?;
+                    let binary = builder.prepared_binary_bytes(bytes)?;
                     if iovec {
                         let nil = builder.nil()?;
                         let list = builder.cons(binary, nil)?;
