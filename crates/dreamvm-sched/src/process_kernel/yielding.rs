@@ -2427,7 +2427,6 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .prepare_resident_yielding_build_target(dreamvm_error::YieldingBuildTarget::Return)?;
         let identity_domain = self.resident.context.state.identity_domain().clone();
         let mut decode_failure = None;
-        let mut required = needed;
         let built = {
             let table = self.resident.context.state.atom_table();
             self.heap_scope
@@ -2446,14 +2445,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         },
                     ) {
                         Ok(word) => Ok(word),
-                        Err(B2tBuildFailure::Young(error)) => {
-                            if let dreamvm_term::YoungAllocError::OutOfSpace { needed_words } =
-                                &error
-                            {
-                                required = required.max(*needed_words);
-                            }
-                            Err(error)
-                        }
+                        Err(B2tBuildFailure::Young(error)) => Err(error),
                         Err(B2tBuildFailure::Decode(error)) => {
                             decode_failure = Some(error);
                             Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm.into())
@@ -2478,8 +2470,12 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 })
             }
             Ok(None) => {
-                dreamvm_term::record_young_capacity_miss(required.max(1));
-                Ok(Outcome::Retry)
+                // Semantic Young admission already succeeded. A smaller Old
+                // reserve or cold directory can still refuse this physical
+                // cursor, and Minor need not enlarge either one. Rejoin the
+                // selected decoder's complete-root growth instead of retrying
+                // the same cursor after another billed collection.
+                Ok(Outcome::Unsupported)
             }
             Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => Ok(Outcome::Retry),
             Err(dreamvm_term::RegionSetTermBuildRejection::Capacity) => Ok(Outcome::SystemLimit),

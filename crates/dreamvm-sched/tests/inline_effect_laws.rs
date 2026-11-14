@@ -175,7 +175,12 @@ fn run_checked_probe_on_homes(
     let mut sibling_active = false;
     let mut gc_census = scheduler.running_process_gc_root_observation();
     let mut warmed_gc_checks = 0;
-    for turn in 0..2_000_000 {
+    let turn_limit = if entry == "etf_old_reserve" {
+        10_000
+    } else {
+        2_000_000
+    };
+    for turn in 0..turn_limit {
         let home = turn % scheduler_count;
         let step = schedulers[home].run_one();
         if entry == "minor_gc_rounds" {
@@ -869,4 +874,9 @@ fn warmed_fitting_minor_collections_do_not_allocate() {
         cost.mallocs <= 2.0,
         "unexpected work outside collection: {cost:?}"
     );
+}
+
+#[test]
+fn etf_decode_grows_physical_reserve_without_repeated_minor_collections() {
+    run_probe_on_scheduler_stack("etf_old_reserve");
 }

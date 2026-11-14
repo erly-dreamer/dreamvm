@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-11-13T22:54:17Z"
-git_commit       = "20b6863b3f787adef5c721cc4706f117353574c0"
+generated_at     = "2026-11-14T00:13:59Z"
+git_commit       = "df059210215fb65e1a9b6828f12e2eb8a18b4c79"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -250,7 +250,7 @@ inets_probe = "7713bf59700714ce44215ed6e1b4f9659a41074973419bc9fd2214077b704c96"
 inets_with_active_check = "b25b4f1687693c374eff760649fbf364e18d8d8c5a7a3ae655e993491e4491b5"
 init_get_argument_probe = "97314fcb293d3f7c070d74cea7eafc45b16f4043429db71fd4fcca10c577cd40"
 init_started_gate = "5259e376b7f0fec8cda4cda7f9935e85ed198fc33d19df4e8e03bbbd516e3dbf"
-inline_effect_probes = "2dce679e94fea83f6fa103724b6960e8bc3daf8a6d12e3c68f9058ce4a2d1465"
+inline_effect_probes = "2456b47732bea59a84430e16b44c890a73fd24062c9cfd20c037cb79a73aa172"
 jit_bitmatch = "14bfa3615a560294f3e8ba6d05bed0cb7a81e910f02104a52eae4c279a009654"
 jit_callext_a = "191582f779ea58f1c3d3c3c7c46bb951a53daf8efd11479cd04511c126a425ef"
 jit_callext_b = "fcc1190c5e807239c26e5af4ca4933d0bfc6531f2e0b933bc7fd83b42b63836d"

@@ -677,6 +677,11 @@ Unread mailbox storage, detached message roles and shared backings must retain
 truthful accounting through collection, transfer and final release. Broader
 cold-family and literal-copy parity obligations remain open below.
 
+ETF decoding first admits the original semantic Young request. If its bounded
+nonmoving cursor then declines physical storage, the existing selected decoder
+performs complete-root growth. A smaller retained Old reserve or cold directory
+must not turn that physical miss into repeated billed Minor collections.
+
 The test-only running-root counters also count allocation requests from root
 counting through completed collection and root writeback. An installed-provider
 real-bytecode control checks each warmed fitting Minor at this boundary, with

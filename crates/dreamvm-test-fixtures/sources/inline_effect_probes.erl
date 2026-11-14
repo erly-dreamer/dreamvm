@@ -13,7 +13,7 @@
          self_heap_identity/0, self_offheap_identity/0,
          self_heap_gc/0, self_offheap_gc/0, alias_replies/1,
          monitor_cycles/1, monitor_alias_cycles/1, demonitor_gc_boundary/1,
-         server/0, relay/1, idle/0, minor_gc_rounds/1]).
+         server/0, relay/1, idle/0, minor_gc_rounds/1, etf_old_reserve/0]).
 
 %% --- a gen_server-shaped call -------------------------------------------
 
@@ -264,3 +264,27 @@ minor_gc_rounds(N, Old, Sum) ->
     minor_gc_rounds(N - 1, Old, Sum + element(2, Box)).
 
 minor_gc_box(N) -> {N, N + 1}.
+
+%% Grow the semantic Young limit after creating a small retained Old reserve.
+%% Decoding fits Young, so physical cursor refusal must not bill another GC.
+etf_old_reserve() ->
+    process_flag(min_heap_size, 233),
+    process_flag(fullsweep_after, 65535),
+    put(encoded, <<131, 107, 512:16, 0:4096>>),
+    Old = lists:seq(1, 32),
+    true = erts_internal:garbage_collect(major),
+    true = erts_internal:garbage_collect(minor),
+    {garbage_collection, Before} = process_info(self(), garbage_collection),
+    {minor_gcs, Minors} = lists:keyfind(minor_gcs, 1, Before),
+    ExpectedMinors = Minors + 1,
+    process_flag(min_heap_size, 4096),
+    true = erts_internal:garbage_collect(minor),
+    Decoded = binary_to_term(get(encoded)),
+    {garbage_collection, After} = process_info(self(), garbage_collection),
+    {minor_gcs, ExpectedMinors} = lists:keyfind(minor_gcs, 1, After),
+    32 = length(Old),
+    512 = length(Decoded),
+    etf_zeros(Decoded).
+
+etf_zeros([]) -> ok;
+etf_zeros([0 | Tail]) -> etf_zeros(Tail).
