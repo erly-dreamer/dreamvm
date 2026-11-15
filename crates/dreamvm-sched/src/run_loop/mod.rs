@@ -15543,11 +15543,23 @@ mod suspended_signal_service_tests {
                 )
                 .unwrap();
             let table = Arc::clone(&sched.env.persistent_term_table);
-            table
-                .put(
-                    OwnedTerm::portable_small(92).unwrap(),
-                    OwnedTerm::portable_small(23).unwrap(),
+            let lookup_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.small(23)?;
+                let tuple = builder.tuple(&[value])?;
+                builder.select_result(tuple)
+            })
+            .unwrap();
+            let (lookup_value, lookup_incident) =
+                dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    sched.kernel.state().term_domain_lease(),
+                    Vec::new(),
+                    lookup_plan,
+                    |atom: erly_symbols::Atom| sched.atom_table().intern(atom.as_str()),
                 )
+                .unwrap_or_else(|_| panic!("the unbound lookup binding builds its value"));
+            assert!(!lookup_incident);
+            table
+                .put(OwnedTerm::portable_small(92).unwrap(), lookup_value)
                 .unwrap();
             let plan = PreparedTermBuildPlan::build(0, |builder, _| {
                 let value = builder.small(7)?;
@@ -15714,7 +15726,7 @@ mod suspended_signal_service_tests {
                 erly_etf::Term::Tuple(vec![
                     erly_etf::Term::Atom(Atom::known("release_dependency_after_get")),
                     erly_etf::Term::Pid(target.to_erly()),
-                    erly_etf::Term::SmallInteger(23),
+                    erly_etf::Term::Tuple(vec![erly_etf::Term::SmallInteger(23)]),
                 ])
             );
             assert!(take_mailbox(&mut sched, &parent).is_none());
@@ -15725,6 +15737,75 @@ mod suspended_signal_service_tests {
                 }),
                 Some(false),
                 "the exact release and its Inbox continuation settle"
+            );
+        });
+    }
+
+    #[test]
+    fn inline_persistent_term_get_completes_in_turn_without_holder() {
+        on_beam_stack(|| {
+            let mut sched = new_scheduler();
+            let parent = park_receiver(&mut sched, "inline_persistent_term_parent");
+            let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "max_heap_size_policy_probe",
+            ))
+            .expect("parse committed persistent-term fixture");
+            let module = dreamvm_ir::lower(&beam, sched.env.bifs.bif_table.as_ref())
+                .expect("lower committed persistent-term fixture");
+            let module = sched.activate_portable_module(Arc::new(module)).unwrap();
+            let entry = sched
+                .prepare_selected_direct_entry(
+                    sched
+                        .atom_table()
+                        .intern("persistent_release_dependency_target")
+                        .unwrap(),
+                    &[
+                        erly_etf::Term::Pid(parent.to_erly()),
+                        erly_etf::Term::SmallInteger(92),
+                    ],
+                )
+                .unwrap();
+            sched
+                .env
+                .persistent_term_table
+                .put(
+                    OwnedTerm::portable_small(92).unwrap(),
+                    OwnedTerm::portable_small(23).unwrap(),
+                )
+                .unwrap();
+            let target = sched.spawn_activated_module(module, entry, SpawnOpts::default());
+            assert_eq!(
+                sched
+                    .test_with_resident_mut_rescheduled(&parent, |process| {
+                        let hold = process
+                            .prepare_selected_suspend_hold(target.clone())
+                            .expect("the parent admits its suspension hold");
+                        let count = process.commit_selected_suspend_hold(hold);
+                        process.status = ProcessStatus::Suspended;
+                        count
+                    })
+                    .expect("the parent remains a BEAM resident"),
+                1
+            );
+            let _ = sched.run_one();
+            assert_eq!(
+                sched
+                    .kernel
+                    .with_beam_task(&target, |task| {
+                        task.interp.resident_persistent_term_generation()
+                    })
+                    .flatten(),
+                None,
+                "inline persistent_term:get completes in-turn without installing a holder"
+            );
+            let sent = take_mailbox(&mut sched, &parent).expect("the in-turn send arrives");
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(sent).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(Atom::known("release_dependency_after_get")),
+                    erly_etf::Term::Pid(target.to_erly()),
+                    erly_etf::Term::SmallInteger(23),
+                ])
             );
         });
     }

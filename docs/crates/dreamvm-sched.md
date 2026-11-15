@@ -135,10 +135,10 @@ continuations retire outside heap/resident loans. Cleanup continues after an
 incident and preserves the chronologically first panic for late reporting.
 VM-wide publication and process-limit release still complete.
 
-Panic containment travels with its exact retained retry payload. In the BEAM
-test-observability composition this increases the inline pending terminal by
-eight bytes, from 80 to 88, and the live slot plus body from 1392 to 1400.
-This structural cost does not qualify whole-process density or PSS.
+Panic containment travels with its exact retained retry payload while cold
+terminal cleanup, match-spec, ETS, and process holders stay boxed off the inline
+resident task path, keeping `Task` within its compile-time size bound.
+This structural bound does not by itself qualify whole-process density or PSS.
 
 ## Process admission and state
 

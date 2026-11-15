@@ -475,7 +475,15 @@ public apply arguments after replacing the expanded target registers. Parked
 literal-release inspection uses this semantic span within the complete
 physical root inventory. An exact persistent-term holder awaited by a release
 may finish its original continuation; the retained span stays armed and the
-postlude stops before the following instruction.
+postlude stops before the following instruction. Bounded `persistent_term:get/1,2`
+reads whose key hashes and compares within the inline budget and whose entry is
+inline, already bound in the current process segment, or absent under `get/2`
+complete directly in the active scheduler slot without installing a holder.
+Bounded hash and ordered-set `ets:member/2`, `ets:lookup/2`, and
+`ets:lookup_element/3,4` reads likewise complete in-slot when the table is
+live and readable and result construction fits vacant young capacity with exact
+reduction accounting; oversized, error, or yield-boundary cases fall back
+unchanged to `ResidentPersistentTermHolder` or `ResidentEtsHolder`.
 
 Foreign no-force process-info first queries the target's fixed owner without
 publishing a target signal. Its original call stays rooted through the Task's

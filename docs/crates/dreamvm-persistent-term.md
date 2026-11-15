@@ -175,7 +175,11 @@ Every Cargo composition uses this table authority. The crate has no heap
 migration feature or alternate callback and Store implementation.
 
 The interpreter owns the resident request holder and complete process root
-inventory. It detaches only the key for `get/1`, `get/2`, and `erase/1`, leaving
+inventory. Bounded `get/1` and `get/2` reads borrow the current table version
+in-slot when key hashing/comparison fits the inline budget and the matched
+entry is inline, already bound in the caller segment, or absent under `get/2`.
+Unbound compound entries, `get/1` misses, and oversized buckets fall back to
+the holder, which detaches only the key for `get/1`, `get/2`, and `erase/1`, leaving
 the `get/2` default in the caller heap. Writes detach key and value together.
 A request remains retained across detach-session progress, lookup, snapshot,
 measurement, and result import until the original call instruction consumes
