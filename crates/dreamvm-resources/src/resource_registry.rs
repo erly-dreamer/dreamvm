@@ -324,8 +324,11 @@ impl ResourceOwner {
             let context = current
                 .as_ref()
                 .ok_or(ResourceOwnerError::NoProcessContext)?;
+            if !context.pid_active {
+                return Err(ResourceOwnerError::NoProcessContext);
+            }
             let pid = context
-                .pid
+                .cached_pid
                 .clone()
                 .ok_or(ResourceOwnerError::NoProcessContext)?;
             context.registry.owner(pid)
@@ -419,7 +422,8 @@ impl OwnerRegistration {
 #[derive(Clone)]
 struct CurrentOwnerContext {
     registry: Arc<ResourceOwnerRegistry>,
-    pid: Option<Pid>,
+    cached_pid: Option<Pid>,
+    pid_active: bool,
 }
 
 thread_local! {
@@ -437,7 +441,17 @@ pub struct ResourceOwnerContextSnapshot(Option<CurrentOwnerContext>);
 /// Snapshot the installed owner context without lending its internal cell.
 #[doc(hidden)]
 pub fn snapshot_current_context() -> ResourceOwnerContextSnapshot {
-    ResourceOwnerContextSnapshot(CURRENT_CONTEXT.with(|current| current.borrow().clone()))
+    ResourceOwnerContextSnapshot(CURRENT_CONTEXT.with(|current| {
+        current.borrow().as_ref().map(|ctx| CurrentOwnerContext {
+            registry: Arc::clone(&ctx.registry),
+            cached_pid: if ctx.pid_active {
+                ctx.cached_pid.clone()
+            } else {
+                None
+            },
+            pid_active: ctx.pid_active,
+        })
+    }))
 }
 
 /// Restore the exact context captured before nested scheduler entry.
@@ -453,7 +467,8 @@ pub fn set_current_registry(registry: Arc<ResourceOwnerRegistry>) {
     CURRENT_CONTEXT.with(|current| {
         *current.borrow_mut() = Some(CurrentOwnerContext {
             registry,
-            pid: None,
+            cached_pid: None,
+            pid_active: false,
         });
     });
 }
@@ -470,21 +485,50 @@ pub fn clear_current_registry() {
 /// [`clear_current_process`]. Direct scheduler test drivers that do not install
 /// VM globals leave owner capture unavailable for that slot.
 #[doc(hidden)]
+#[inline]
 pub fn set_current_process(pid: Pid) {
     CURRENT_CONTEXT.with(|current| {
         let mut current = current.borrow_mut();
         if let Some(context) = current.as_mut() {
-            context.pid = Some(pid);
+            if !context
+                .cached_pid
+                .as_mut()
+                .is_some_and(|existing| existing.rebind_same_origin(&pid))
+            {
+                context.cached_pid = Some(pid);
+            }
+            context.pid_active = true;
+        }
+    });
+}
+
+/// Borrowed per-slot process update that rebinds `(id, serial)` in place when
+/// the cached `Pid` already belongs to the same VM identity domain.
+#[doc(hidden)]
+#[inline]
+pub fn set_current_process_ref(pid: &Pid) {
+    CURRENT_CONTEXT.with(|current| {
+        let mut current = current.borrow_mut();
+        if let Some(context) = current.as_mut() {
+            if !context
+                .cached_pid
+                .as_mut()
+                .is_some_and(|existing| existing.rebind_same_origin(pid))
+            {
+                context.cached_pid = Some(pid.clone());
+            }
+            context.pid_active = true;
         }
     });
 }
 
 /// Clear the process from the current VM's resource-owner context.
 #[doc(hidden)]
+#[inline]
 pub fn clear_current_process() {
     CURRENT_CONTEXT.with(|current| {
         if let Some(context) = current.borrow_mut().as_mut() {
-            context.pid = None;
+            context.pid_active = false;
         }
     });
 }

@@ -1415,6 +1415,18 @@ impl PublicationTargetMarker {
             .with_wire_identity(|wire| (wire.atom().clone(), wire.creation())))
     }
 
+    /// Fast liveness check for callers that already hold the immutable
+    /// `VmIdentityDomain` on `RegionSetCore` and do not need to retain a strong
+    /// `TermDomainState` pin across an operation.
+    #[inline]
+    pub(super) fn validate_domain_live_fast(&self) -> Result<(), TermDomainClockRejection> {
+        if self.domain.strong_count() == 0 {
+            Err(TermDomainClockRejection::Terminal)
+        } else {
+            Ok(())
+        }
+    }
+
     /// The immutable encode reader needs the original identity domain for
     /// local ETF validation and hashing, including synchronous size queries.
     pub(super) fn current_encode_identity_domain(

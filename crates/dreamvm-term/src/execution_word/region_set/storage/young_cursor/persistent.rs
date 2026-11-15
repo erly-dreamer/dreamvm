@@ -229,18 +229,26 @@ impl YoungCursor<'_> {
         Ok(Some(tuple))
     }
 
+    #[inline]
+    fn validate_vm_belongs(
+        &self,
+        belongs: impl FnOnce(&crate::VmIdentityDomain) -> bool,
+    ) -> Result<(), YoungAllocError> {
+        let core = self.core();
+        core.marker
+            .validate_domain_live_fast()
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        if !belongs(&core.vm) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        Ok(())
+    }
+
     pub(in crate::execution_word) fn copy_persistent_root(
         &mut self,
         root: &PersistentRoot,
     ) -> Result<ExecutionWord, YoungAllocError> {
-        let vm = self
-            .core()
-            .marker
-            .current_encode_identity_domain()
-            .map_err(RegionSetTermBuildRejection::TermDomain)?;
-        if !root.belongs_to_vm(&vm) {
-            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
-        }
+        self.validate_vm_belongs(|vm| root.belongs_to_vm(vm))?;
         match root.project().map_err(invalid)? {
             PersistentRootProjection::Inline(immediate) => {
                 if let Some(value) = immediate.as_small() {
@@ -302,14 +310,7 @@ impl YoungCursor<'_> {
                 }
             }
             OwnedTermStorage::FragmentRoot(source) => {
-                let vm = self
-                    .core()
-                    .marker
-                    .current_encode_identity_domain()
-                    .map_err(RegionSetTermBuildRejection::TermDomain)?;
-                if !source.belongs_to_vm(&vm) {
-                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
-                }
+                self.validate_vm_belongs(|vm| source.belongs_to_vm(vm))?;
                 let (backing, root) = source.projection().map_err(invalid)?;
                 if let Some(word) = self.try_copy_flat_fragment_tuple(backing, root)? {
                     return Ok(word);
@@ -317,14 +318,7 @@ impl YoungCursor<'_> {
                 self.copy_cursor_value(CopyValue::Fragment { source, root })
             }
             OwnedTermStorage::PersistentTermValue(source) => {
-                let vm = self
-                    .core()
-                    .marker
-                    .current_encode_identity_domain()
-                    .map_err(RegionSetTermBuildRejection::TermDomain)?;
-                if !source.root.belongs_to_vm(&vm) {
-                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
-                }
+                self.validate_vm_belongs(|vm| source.root.belongs_to_vm(vm))?;
                 let (backing, root) = source.root.projection().map_err(invalid)?;
                 if let Some(word) = self.try_copy_flat_fragment_tuple(backing, root)? {
                     return Ok(word);
@@ -523,14 +517,7 @@ impl YoungCursor<'_> {
                 }
                 CopyValue::Message(source) => return source.begin(self),
                 CopyValue::Root(root) => {
-                    let vm = self
-                        .core()
-                        .marker
-                        .current_encode_identity_domain()
-                        .map_err(RegionSetTermBuildRejection::TermDomain)?;
-                    if !root.belongs_to_vm(&vm) {
-                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
-                    }
+                    self.validate_vm_belongs(|vm| root.belongs_to_vm(vm))?;
                     match root.project().map_err(invalid)? {
                         PersistentRootProjection::Inline(immediate) => {
                             let word = if let Some(value) = immediate.as_small() {

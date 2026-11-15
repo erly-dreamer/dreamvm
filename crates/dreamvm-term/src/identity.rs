@@ -158,6 +158,20 @@ impl Pid {
         self.origin.is_internal()
     }
 
+    /// Update `(id, serial)` in place when `other` shares the exact same
+    /// identity origin, avoiding an atomic refcount RMW on the shared domain.
+    #[doc(hidden)]
+    #[inline]
+    pub fn rebind_same_origin(&mut self, other: &Self) -> bool {
+        if self.origin.same_identity_space(&other.origin) {
+            self.id = other.id;
+            self.serial = other.serial;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Return an opaque stable key when this is a VM-local pid.
     #[doc(hidden)]
     #[must_use]

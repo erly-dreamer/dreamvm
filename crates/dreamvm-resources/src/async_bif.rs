@@ -112,6 +112,70 @@ impl Default for AsyncBifVmState {
     }
 }
 
+struct CachedSlotPid {
+    cached: Option<Pid>,
+    active: bool,
+}
+
+impl CachedSlotPid {
+    const fn new() -> Self {
+        Self {
+            cached: None,
+            active: false,
+        }
+    }
+
+    #[inline]
+    fn activate_ref(&mut self, pid: &Pid) {
+        if !self
+            .cached
+            .as_mut()
+            .is_some_and(|existing| existing.rebind_same_origin(pid))
+        {
+            self.cached = Some(pid.clone());
+        }
+        self.active = true;
+    }
+
+    #[inline]
+    fn activate_owned(&mut self, pid: Pid) {
+        if !self
+            .cached
+            .as_mut()
+            .is_some_and(|existing| existing.rebind_same_origin(&pid))
+        {
+            self.cached = Some(pid);
+        }
+        self.active = true;
+    }
+
+    #[inline]
+    fn deactivate(&mut self) {
+        self.active = false;
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.cached = None;
+        self.active = false;
+    }
+
+    #[inline]
+    fn restore(&mut self, pid: Option<Pid>) {
+        self.active = pid.is_some();
+        self.cached = pid;
+    }
+
+    #[inline]
+    fn active_pid(&self) -> Option<Pid> {
+        if self.active {
+            self.cached.clone()
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(not(loom))]
 thread_local! {
     /// The per-VM async-BIF state installed by the Scheduler driving the
@@ -125,17 +189,17 @@ thread_local! {
     /// Current process pid for the active scheduler slot on this OS thread.
     ///
     /// This is the hot attribution payload read by socket, port, and native BIF
-    /// paths. The per-VM state above still supplies cross-VM identity and the
-    /// run-queue executing bit, but reading the pid itself does not need an
-    /// `RwLock` on the scheduler thread.
-    static CURRENT_SLOT_PID: RefCell<Option<Pid>> = const { RefCell::new(None) };
+    /// paths. Retaining one cached same-VM `Pid` across slots avoids cross-core
+    /// atomic refcount traffic on `VmIdentityDomain` at every slot boundary.
+    static CURRENT_SLOT_PID: RefCell<CachedSlotPid> =
+        const { RefCell::new(CachedSlotPid::new()) };
 }
 
 #[cfg(loom)]
 loom::thread_local! {
     static CURRENT_VM_STATE: RefCell<Option<Arc<AsyncBifVmState>>> =
         RefCell::new(None);
-    static CURRENT_SLOT_PID: RefCell<Option<Pid>> = RefCell::new(None);
+    static CURRENT_SLOT_PID: RefCell<CachedSlotPid> = RefCell::new(CachedSlotPid::new());
 }
 
 /// Install `state` as the per-VM async-BIF state for the running scheduler
@@ -144,7 +208,7 @@ loom::thread_local! {
 /// install discipline.
 pub fn set_current_vm_state(state: Arc<AsyncBifVmState>) {
     CURRENT_VM_STATE.with(|c| *c.borrow_mut() = Some(state));
-    CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = None);
+    CURRENT_SLOT_PID.with(|c| c.borrow_mut().reset());
 }
 
 /// Remove the per-VM async-BIF state from the slot-scoped thread-local.
@@ -156,7 +220,7 @@ pub fn clear_current_vm_state() {
         }
         *slot = None;
     });
-    CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = None);
+    CURRENT_SLOT_PID.with(|c| c.borrow_mut().reset());
 }
 
 /// The slot-scoped per-VM async-BIF state, if a scheduler slot is currently
@@ -180,7 +244,7 @@ pub fn snapshot_current_context() -> AsyncBifContextSnapshot {
     let executing = state.as_ref().is_some_and(|state| state.is_executing());
     AsyncBifContextSnapshot {
         state,
-        slot_pid: CURRENT_SLOT_PID.with(|slot| slot.borrow().clone()),
+        slot_pid: CURRENT_SLOT_PID.with(|slot| slot.borrow().active_pid()),
         executing,
     }
 }
@@ -193,7 +257,7 @@ pub fn restore_current_context(snapshot: AsyncBifContextSnapshot) {
         state.executing.store(snapshot.executing, Ordering::Relaxed);
     }
     CURRENT_VM_STATE.with(|slot| *slot.borrow_mut() = snapshot.state);
-    CURRENT_SLOT_PID.with(|slot| *slot.borrow_mut() = snapshot.slot_pid);
+    CURRENT_SLOT_PID.with(|slot| slot.borrow_mut().restore(snapshot.slot_pid));
 }
 
 /// Per-thread fallback used by off-slot BIF callers (unit tests that
@@ -231,7 +295,16 @@ pub fn current_or_fallback() -> Arc<AsyncBifVmState> {
 #[inline]
 pub fn set_slot_pid_only(state: &AsyncBifVmState, pid: Pid) {
     state.mark_executing();
-    CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = Some(pid));
+    CURRENT_SLOT_PID.with(|c| c.borrow_mut().activate_owned(pid));
+}
+
+/// Borrowed per-slot PID update that rebinds `(id, serial)` in place when the
+/// cached slot `Pid` already belongs to the same VM identity domain.
+#[doc(hidden)]
+#[inline]
+pub fn set_slot_pid_only_ref(state: &AsyncBifVmState, pid: &Pid) {
+    state.mark_executing();
+    CURRENT_SLOT_PID.with(|c| c.borrow_mut().activate_ref(pid));
 }
 
 /// Lightweight per-slot PID clear, the counterpart to
@@ -239,7 +312,7 @@ pub fn set_slot_pid_only(state: &AsyncBifVmState, pid: Pid) {
 #[inline]
 pub fn clear_slot_pid_only(state: &AsyncBifVmState) {
     state.clear_executing();
-    CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = None);
+    CURRENT_SLOT_PID.with(|c| c.borrow_mut().deactivate());
 }
 
 /// Record the pid of the process about to run a scheduler slot.
@@ -250,7 +323,7 @@ pub fn clear_slot_pid_only(state: &AsyncBifVmState) {
 /// Schedulers each see only the pid they themselves stamped.
 pub fn set_current_pid(pid: Pid) {
     if let Some(state) = current_vm_state() {
-        CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = Some(pid.clone()));
+        CURRENT_SLOT_PID.with(|c| c.borrow_mut().activate_ref(&pid));
         state.set_current_pid(pid);
     } else {
         fallback_vm_state().set_current_pid(pid);
@@ -260,7 +333,7 @@ pub fn set_current_pid(pid: Pid) {
 /// Clear the current-process pid after a scheduler slot ends.
 pub fn clear_current_pid() {
     if let Some(state) = current_vm_state() {
-        CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = None);
+        CURRENT_SLOT_PID.with(|c| c.borrow_mut().deactivate());
         state.clear_current_pid();
     } else {
         fallback_vm_state().clear_current_pid();
@@ -274,7 +347,7 @@ pub fn clear_current_pid() {
 /// should be explicit.
 pub fn current_pid() -> Option<Pid> {
     CURRENT_SLOT_PID
-        .with(|c| c.borrow().clone())
+        .with(|c| c.borrow().active_pid())
         .or_else(|| current_or_fallback().current_pid())
 }
 

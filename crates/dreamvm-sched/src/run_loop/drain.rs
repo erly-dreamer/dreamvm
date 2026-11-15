@@ -7391,7 +7391,7 @@ impl Scheduler {
                     Ok(None) => {
                         let _attribution = super::ProcessSlotAttributionGuard::install(
                             &self.async_bif_vm_state,
-                            caller.clone(),
+                            caller,
                         );
                         let driver = match self
                             .io

@@ -3203,7 +3203,7 @@ fn settle_running_pending_send<'scope>(
 ) -> PendingResidentMaterializationAttempt {
     let _attribution = ProcessSlotAttributionGuard::install(
         slot.async_bif_vm_state,
-        active_kernel.process().pid.clone(),
+        &active_kernel.process().pid,
     );
     match active_kernel.settle_running_selected_send(
         task,
@@ -3328,7 +3328,7 @@ fn settle_running_pending_stateless_bif<'scope>(
     let materialization = {
         let _attribution = ProcessSlotAttributionGuard::install(
             slot.async_bif_vm_state,
-            active_kernel.process().pid.clone(),
+            &active_kernel.process().pid,
         );
         active_kernel.install_running_resident_stateless_bif(
             task,
@@ -4670,14 +4670,14 @@ struct ProcessSlotAttributionGuard<'slot> {
 }
 
 impl<'slot> ProcessSlotAttributionGuard<'slot> {
-    fn install(async_bif_vm_state: &'slot async_bif::AsyncBifVmState, pid: DreamPid) -> Self {
+    fn install(async_bif_vm_state: &'slot async_bif::AsyncBifVmState, pid: &DreamPid) -> Self {
         debug_assert!(
             async_bif::owning_pid_attribution().is_none(),
             "a resident continuation starts outside another attributed process slot"
         );
-        async_bif::set_slot_pid_only(async_bif_vm_state, pid.clone());
+        async_bif::set_slot_pid_only_ref(async_bif_vm_state, pid);
         let guard = Self { async_bif_vm_state };
-        resource_registry::set_current_process(pid);
+        resource_registry::set_current_process_ref(pid);
         guard
     }
 }
@@ -8529,7 +8529,7 @@ impl Scheduler {
                             let yielding_slice = {
                                 let _attribution = ProcessSlotAttributionGuard::install(
                                     slot.async_bif_vm_state,
-                                    erl_pid.clone(),
+                                    &erl_pid,
                                 );
                                 active_kernel.resume_running_yielding_bif(
                                     task,
@@ -9047,7 +9047,7 @@ impl Scheduler {
                                             let native_started = std::time::Instant::now();
                                             let _attribution = ProcessSlotAttributionGuard::install(
                                                 slot.async_bif_vm_state,
-                                                erl_pid.clone(),
+                                                &erl_pid,
                                             );
                                             let result = match workspace_slot
                                                 .as_deref_mut()
@@ -9119,12 +9119,11 @@ impl Scheduler {
                                         }
                                         let slot_start =
                                             slot_timing_on.then(std::time::Instant::now);
-                                        let current_pid = erl_pid.clone();
-                                        async_bif::set_slot_pid_only(
+                                        async_bif::set_slot_pid_only_ref(
                                             slot.async_bif_vm_state,
-                                            current_pid.clone(),
+                                            &erl_pid,
                                         );
-                                        resource_registry::set_current_process(current_pid);
+                                        resource_registry::set_current_process_ref(&erl_pid);
                                         interp.seed_activated_dispatch_module(home_module);
                                         if interp.bif_table.is_none() {
                                             interp.bif_table =
@@ -10197,7 +10196,7 @@ impl Scheduler {
                                 let settlement = {
                                     let _attribution = ProcessSlotAttributionGuard::install(
                                         slot.async_bif_vm_state,
-                                        erl_pid.clone(),
+                                        &erl_pid,
                                     );
                                     active_kernel.settle_running_selected_send(
                                         task,
@@ -10315,7 +10314,7 @@ impl Scheduler {
                                 let settlement = {
                                     let _attribution = ProcessSlotAttributionGuard::install(
                                         slot.async_bif_vm_state,
-                                        erl_pid.clone(),
+                                        &erl_pid,
                                     );
                                     active_kernel.settle_running_selected_send(
                                         task,
@@ -10576,7 +10575,7 @@ impl Scheduler {
                                 let materialization = {
                                     let _attribution = ProcessSlotAttributionGuard::install(
                                         slot.async_bif_vm_state,
-                                        erl_pid.clone(),
+                                        &erl_pid,
                                     );
                                     active_kernel
                                         .install_running_resident_stateless_bif_with_invocation(
@@ -10907,7 +10906,7 @@ impl Scheduler {
                                 let settlement = {
                                     let _attribution = ProcessSlotAttributionGuard::install(
                                         slot.async_bif_vm_state,
-                                        erl_pid.clone(),
+                                        &erl_pid,
                                     );
                                     active_kernel.settle_running_direct_port_call(
                                         task,
