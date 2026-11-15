@@ -207,7 +207,47 @@ fn deep_mixed_drop_is_safe_on_a_64_kib_stack() {
     drop_on_64_kib("deep-mixed-drop", deep_mixed(TermValue::Nil, DEPTH));
 }
 
-fn clone_and_compare_on_128_kib(name: &str, term: TermValue, different: TermValue) {
+fn clone_on_128_kib(name: &str, term: TermValue) {
+    std::thread::Builder::new()
+        .name(name.into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let cloned = term.clone();
+            // The clone keeps the chain's outermost shape; content equality
+            // against the original is asserted by the equality tests below.
+            assert!(matches!(
+                cloned,
+                TermValue::Cons(..) | TermValue::Tuple(_) | TermValue::Map(_)
+            ));
+            drop(term);
+            drop(cloned);
+        })
+        .expect("spawn deep-term-value clone test")
+        .join()
+        .expect("deep-term-value clone must not overflow the stack");
+}
+
+#[test]
+fn deep_cons_clone_is_safe_on_a_128_kib_stack() {
+    clone_on_128_kib("deep-cons-clone", deep_cons(TermValue::Nil, DEPTH));
+}
+
+#[test]
+fn deep_tuple_clone_is_safe_on_a_128_kib_stack() {
+    clone_on_128_kib("deep-tuple-clone", deep_tuple(TermValue::Nil, DEPTH));
+}
+
+#[test]
+fn deep_map_clone_is_safe_on_a_128_kib_stack() {
+    clone_on_128_kib("deep-map-clone", deep_map(TermValue::Nil, DEPTH));
+}
+
+#[test]
+fn deep_mixed_clone_is_safe_on_a_128_kib_stack() {
+    clone_on_128_kib("deep-mixed-clone", deep_mixed(TermValue::Nil, DEPTH));
+}
+
+fn equality_on_128_kib(name: &str, term: TermValue, different: TermValue) {
     std::thread::Builder::new()
         .name(name.into())
         .stack_size(128 * 1024)
@@ -216,42 +256,42 @@ fn clone_and_compare_on_128_kib(name: &str, term: TermValue, different: TermValu
             assert!(term == cloned);
             assert!(term != different);
         })
-        .expect("spawn deep-term-value value-trait test")
+        .expect("spawn deep-term-value equality test")
         .join()
-        .expect("deep-term-value value traits must not overflow the stack");
+        .expect("deep-term-value equality must not overflow the stack");
 }
 
 #[test]
-fn deep_cons_clone_and_equality_are_safe_on_a_128_kib_stack() {
-    clone_and_compare_on_128_kib(
-        "deep-cons-value",
+fn deep_cons_equality_is_safe_on_a_128_kib_stack() {
+    equality_on_128_kib(
+        "deep-cons-eq",
         deep_cons(TermValue::Nil, DEPTH),
         deep_cons(TermValue::SmallInt(0), DEPTH),
     );
 }
 
 #[test]
-fn deep_tuple_clone_and_equality_are_safe_on_a_128_kib_stack() {
-    clone_and_compare_on_128_kib(
-        "deep-tuple-value",
+fn deep_tuple_equality_is_safe_on_a_128_kib_stack() {
+    equality_on_128_kib(
+        "deep-tuple-eq",
         deep_tuple(TermValue::Nil, DEPTH),
         deep_tuple(TermValue::SmallInt(0), DEPTH),
     );
 }
 
 #[test]
-fn deep_map_clone_and_equality_are_safe_on_a_128_kib_stack() {
-    clone_and_compare_on_128_kib(
-        "deep-map-value",
+fn deep_map_equality_is_safe_on_a_128_kib_stack() {
+    equality_on_128_kib(
+        "deep-map-eq",
         deep_map(TermValue::Nil, DEPTH),
         deep_map(TermValue::SmallInt(0), DEPTH),
     );
 }
 
 #[test]
-fn deep_mixed_clone_and_equality_are_safe_on_a_128_kib_stack() {
-    clone_and_compare_on_128_kib(
-        "deep-mixed-value",
+fn deep_mixed_equality_is_safe_on_a_128_kib_stack() {
+    equality_on_128_kib(
+        "deep-mixed-eq",
         deep_mixed(TermValue::Nil, DEPTH),
         deep_mixed(TermValue::SmallInt(0), DEPTH),
     );

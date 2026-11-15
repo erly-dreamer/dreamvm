@@ -101,6 +101,7 @@ mod build;
 mod error;
 mod index;
 mod parse;
+mod term_value_stack;
 mod types;
 
 // The identity types the parsed dump's own fields carry: process and
