@@ -910,6 +910,8 @@ pub struct VmRegistries {
     pub active_port_trace_sessions: AtomicUsize,
     /// Count of sessions in `trace` with `system_monitor.long_msgq_on > 0`.
     pub active_sysmon_msgq_sessions: AtomicUsize,
+    /// Count of sessions in `trace` with active spawn, new-process, or inheritance tracing.
+    pub active_spawn_trace_sessions: AtomicUsize,
 
     /// The node-global sequential-trace system tracer.
     ///
@@ -1479,6 +1481,7 @@ impl VmRegistries {
     pub fn refresh_active_trace_counters(&self, sessions: &SessionMap) {
         let (message, proc_trace, port_control, sysmon_msgq) =
             sessions.active_fast_out_session_counts();
+        let spawn = crate::trace::count_active_spawn_trace_sessions(sessions);
         self.active_message_trace_sessions
             .store(message, Ordering::Release);
         self.active_proc_trace_sessions
@@ -1487,6 +1490,20 @@ impl VmRegistries {
             .store(port_control, Ordering::Release);
         self.active_sysmon_msgq_sessions
             .store(sysmon_msgq, Ordering::Release);
+        self.active_spawn_trace_sessions
+            .store(spawn, Ordering::Release);
+    }
+
+    /// True when any active session traces message sends or receives.
+    #[inline]
+    pub fn has_active_message_trace_sessions(&self) -> bool {
+        self.active_message_trace_sessions.load(Ordering::Acquire) > 0
+    }
+
+    /// True when any active session traces spawns, new-process defaults, or link/spawn inheritance.
+    #[inline]
+    pub fn has_active_spawn_trace_sessions(&self) -> bool {
+        self.active_spawn_trace_sessions.load(Ordering::Acquire) > 0
     }
 
     /// Observe the registered live PID under the sole registry read lock.
@@ -1832,6 +1849,7 @@ impl VmRegistries {
                     active_proc_trace_sessions: AtomicUsize::new(0),
                     active_port_trace_sessions: AtomicUsize::new(0),
                     active_sysmon_msgq_sessions: AtomicUsize::new(0),
+                    active_spawn_trace_sessions: AtomicUsize::new(0),
                     system_seq_tracer: RwLock::new(None),
                     system_monitor_features: AtomicUsize::new(0),
 

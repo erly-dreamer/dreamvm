@@ -334,115 +334,119 @@ pub(super) fn spawn_sibling_scheduler(
                         .as_ref()
                         .map_or(DynamicDistWorkerPhase::Dormant, DynamicDistWorkers::phase)
                 };
-                loop {
-                    if forced_scheduler_stop_requested(&stop, &sib) {
-                        break;
-                    }
-                    // The distribution phase is a bounded VM transition fence,
-                    // not a `schedulers_online` drive gate. During activation or
-                    // quiescence the primary actively drains retained worker
-                    // batches, and the bridge either reaches its next phase
-                    // within the transition timeout or fails the VM closed.
-                    // `Terminal` is entered only after final quiescence or
-                    // immediately before fail-closed exit.
-                    let phase = phase_now();
-                    let mut run_ordinary_slot = match phase {
-                        DynamicDistWorkerPhase::Dormant => true,
-                        DynamicDistWorkerPhase::Terminal => false,
-                        DynamicDistWorkerPhase::Activating
-                        | DynamicDistWorkerPhase::Running
-                        | DynamicDistWorkerPhase::Quiescing => {
-                            let endpoint = endpoint.as_mut().expect("dynamic phase has endpoint");
-                            match endpoint.drive(&mut sib) {
-                                Ok(DistributionWorkerEndpointDrive::Ready) => {
-                                    phase == DynamicDistWorkerPhase::Running
-                                        || (phase == DynamicDistWorkerPhase::Quiescing
-                                            && endpoint.is_active())
+                {
+                    let mut sib = sib.drive_context();
+                    loop {
+                        if forced_scheduler_stop_requested(&stop, &sib) {
+                            break;
+                        }
+                        // The distribution phase is a bounded VM transition fence,
+                        // not a `schedulers_online` drive gate. During activation or
+                        // quiescence the primary actively drains retained worker
+                        // batches, and the bridge either reaches its next phase
+                        // within the transition timeout or fails the VM closed.
+                        // `Terminal` is entered only after final quiescence or
+                        // immediately before fail-closed exit.
+                        let phase = phase_now();
+                        let mut run_ordinary_slot = match phase {
+                            DynamicDistWorkerPhase::Dormant => true,
+                            DynamicDistWorkerPhase::Terminal => false,
+                            DynamicDistWorkerPhase::Activating
+                            | DynamicDistWorkerPhase::Running
+                            | DynamicDistWorkerPhase::Quiescing => {
+                                let endpoint = endpoint.as_mut().expect("dynamic phase has endpoint");
+                                match endpoint.drive(sib.scheduler_mut()) {
+                                    Ok(DistributionWorkerEndpointDrive::Ready) => {
+                                        phase == DynamicDistWorkerPhase::Running
+                                            || (phase == DynamicDistWorkerPhase::Quiescing
+                                                && endpoint.is_active())
+                                    }
+                                    Ok(DistributionWorkerEndpointDrive::Backpressured) => false,
+                                    Err(error) => {
+                                        if let Some(workers) = &dynamic_dist {
+                                            workers.fail_terminal();
+                                        }
+                                        fail_closed_dynamic_distribution(format!(
+                                            "scheduler {scheduler_number} could not drive its distribution endpoint: {error}"
+                                        ));
+                                    }
                                 }
-                                Ok(DistributionWorkerEndpointDrive::Backpressured) => false,
+                            }
+                        };
+                        if !run_ordinary_slot {
+                            // No alternate loop owns this scheduler. Pausing here is
+                            // safe only because the primary makes bounded transition
+                            // or FIFO progress while this endpoint retains no newly
+                            // generated ordinary work.
+                            if forced_scheduler_stop_requested(&stop, &sib) {
+                                break;
+                            }
+                            sib.park_for_io_public(10);
+                            continue;
+                        }
+                        // Pinned residency requires one complete local slot on every
+                        // physical worker. `schedulers_online` remains reporting
+                        // state until complete owner transfer exists.
+                        let result = sib.run_one();
+                        if phase != DynamicDistWorkerPhase::Dormant {
+                            let endpoint = endpoint.as_mut().expect("dynamic phase has endpoint");
+                            match endpoint.drive(sib.scheduler_mut()) {
+                                Ok(DistributionWorkerEndpointDrive::Ready) => {}
+                                Ok(DistributionWorkerEndpointDrive::Backpressured) => {
+                                    run_ordinary_slot = false;
+                                }
                                 Err(error) => {
                                     if let Some(workers) = &dynamic_dist {
                                         workers.fail_terminal();
                                     }
                                     fail_closed_dynamic_distribution(format!(
-                                        "scheduler {scheduler_number} could not drive its distribution endpoint: {error}"
+                                        "scheduler {scheduler_number} could not publish distribution work: {error}"
                                     ));
                                 }
                             }
                         }
-                    };
-                    if !run_ordinary_slot {
-                        // No alternate loop owns this scheduler. Pausing here is
-                        // safe only because the primary makes bounded transition
-                        // or FIFO progress while this endpoint retains no newly
-                        // generated ordinary work.
-                        if forced_scheduler_stop_requested(&stop, &sib) {
-                            break;
-                        }
-                        sib.park_for_io_public(10);
-                        continue;
-                    }
-                    // Pinned residency requires one complete local slot on every
-                    // physical worker. `schedulers_online` remains reporting
-                    // state until complete owner transfer exists.
-                    let result = sib.run_one();
-                    if phase != DynamicDistWorkerPhase::Dormant {
-                        let endpoint = endpoint.as_mut().expect("dynamic phase has endpoint");
-                        match endpoint.drive(&mut sib) {
-                            Ok(DistributionWorkerEndpointDrive::Ready) => {}
-                            Ok(DistributionWorkerEndpointDrive::Backpressured) => {
-                                run_ordinary_slot = false;
-                            }
-                            Err(error) => {
-                                if let Some(workers) = &dynamic_dist {
-                                    workers.fail_terminal();
-                                }
-                                fail_closed_dynamic_distribution(format!(
-                                    "scheduler {scheduler_number} could not publish distribution work: {error}"
-                                ));
-                            }
-                        }
-                    }
-                    if !run_ordinary_slot {
-                        if forced_scheduler_stop_requested(&stop, &sib) {
-                            break;
-                        }
-                        sib.park_for_io_public(10);
-                        continue;
-                    }
-                    match result {
-                        RunResult::ProcessCapacityWait(wait) => {
-                            sib.park_for_process_capacity(wait);
-                        }
-                        RunResult::ResidentActionWait(_)
-                        | RunResult::ProfileDeliveryWait
-                        | RunResult::TraceLifecycleWait => {
+                        if !run_ordinary_slot {
                             if forced_scheduler_stop_requested(&stop, &sib) {
                                 break;
                             }
                             sib.park_for_io_public(10);
+                            continue;
                         }
-                        // An empty process batch can retain native work. Keep it
-                        // on the busy cadence while preserving a bounded park for
-                        // cross-scheduler signals and stop.
-                        RunResult::Drained => {
-                            if forced_scheduler_stop_requested(&stop, &sib) {
+                        match result {
+                            RunResult::ProcessCapacityWait(wait) => {
+                                sib.park_for_process_capacity(wait);
+                            }
+                            RunResult::ResidentActionWait(_)
+                            | RunResult::ProfileDeliveryWait
+                            | RunResult::TraceLifecycleWait => {
+                                if forced_scheduler_stop_requested(&stop, &sib) {
+                                    break;
+                                }
+                                sib.park_for_io_public(10);
+                            }
+                            // An empty process batch can retain native work. Keep it
+                            // on the busy cadence while preserving a bounded park for
+                            // cross-scheduler signals and stop.
+                            RunResult::Drained => {
+                                if forced_scheduler_stop_requested(&stop, &sib) {
+                                    break;
+                                }
+                                let wait = if sib.has_runnable_work() { 1 } else { 10 };
+                                sib.park_for_io_public(wait);
+                            }
+                            // The Heart owner must keep serving until the primary
+                            // finishes application shutdown and the retained stop.
+                            RunResult::HaltRequested(_) if sib.has_pending_init_stop() => {}
+                            // A sibling that observes the final shared halt winds
+                            // down, unless an active dynamic node still owes worker
+                            // quiescence.
+                            RunResult::HaltRequested(_) | RunResult::NodeTerminated(_)
+                                if phase_now() == DynamicDistWorkerPhase::Dormant =>
+                            {
                                 break;
                             }
-                            sib.park_for_io_public(if sib.has_runnable_work() { 1 } else { 10 });
+                            _ => {}
                         }
-                        // The Heart owner must keep serving until the primary
-                        // finishes application shutdown and the retained stop.
-                        RunResult::HaltRequested(_) if sib.has_pending_init_stop() => {}
-                        // A sibling that observes the final shared halt winds
-                        // down, unless an active dynamic node still owes worker
-                        // quiescence.
-                        RunResult::HaltRequested(_) | RunResult::NodeTerminated(_)
-                            if phase_now() == DynamicDistWorkerPhase::Dormant =>
-                        {
-                            break;
-                        }
-                        _ => {}
                     }
                 }
                 stopped_runtime_observation(&sib)

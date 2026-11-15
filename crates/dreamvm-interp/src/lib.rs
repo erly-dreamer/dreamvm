@@ -9955,6 +9955,20 @@ impl ProcessImpl {
 }
 
 impl ProcessImpl {
+    /// Observe one direct process BIF argument word without detaching.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stateless BIF failure if the call or argument index is invalid.
+    #[inline]
+    pub fn direct_bif_argument_word(
+        &self,
+        call: &ResidentProcessBifCall,
+        index: usize,
+    ) -> Result<dreamvm_term::ExecutionWord, ResidentStatelessBifFailure> {
+        self.direct_process_bif_argument_word(call, index)
+    }
+
     /// Capture the original sending process stack before its event program runs.
     ///
     /// # Errors
@@ -23607,7 +23621,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 result,
             ) => {
                 self.process.settle_selected_send_copy(&request, copy_debit);
-                if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                if self.process.save_calls_depth.is_some()
+                    && let Some(ctx) = self.proc_ctx.as_deref_mut()
+                {
                     ctx.resident_ops.record_actor_saved_call(
                         &self.process.pid,
                         dreamvm_process::SavedCallEvent::Send,
@@ -23622,7 +23638,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 result,
             ) => {
                 self.process.settle_selected_send_copy(&request, copy_debit);
-                if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                if self.process.save_calls_depth.is_some()
+                    && let Some(ctx) = self.proc_ctx.as_deref_mut()
+                {
                     ctx.resident_ops.record_actor_saved_call(
                         &self.process.pid,
                         dreamvm_process::SavedCallEvent::Send,
@@ -23677,7 +23695,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         };
         let target = target.ok_or(SelectedSendFailure::StaleRequest)?;
         let policy = policy.ok_or(SelectedSendFailure::StaleRequest)?;
-        let routes = if ctx.resident_ops.actor_is_sensitive(&self.process.pid) == Some(true) {
+        let routes = if !vm.has_active_message_trace_sessions()
+            || ctx.resident_ops.actor_is_sensitive(&self.process.pid) == Some(true)
+        {
             Vec::new()
         } else {
             dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
@@ -23770,10 +23790,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         Some(debit),
                     ) => {
                         self.process.charge_reductions(debit);
-                        ctx.resident_ops.record_actor_saved_call(
-                            &self.process.pid,
-                            dreamvm_process::SavedCallEvent::Send,
-                        );
+                        if self.process.save_calls_depth.is_some() {
+                            ctx.resident_ops.record_actor_saved_call(
+                                &self.process.pid,
+                                dreamvm_process::SavedCallEvent::Send,
+                            );
+                        }
                         self.process.complete_selected_send_site(site, result);
                         return if outcome
                             == dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop
@@ -24083,12 +24105,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .checked_add(1)
             .ok_or(ResidentReceiveFailure::StaleCandidate)?;
         if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-            let removed = ctx
+            let removal = ctx
                 .resident_ops
                 .try_remove_tokenless_current_receive(candidate);
-            if removed {
+            if removal.is_removed() {
                 self.process.finish_resident_receive_removal(request);
-                if let Some(term_ctx) = ctx.term_context {
+                if let Some(term_ctx) = ctx.term_context
+                    && (!removal.is_no_gc_pressure() || term_ctx.is_bin_vheap_full())
+                {
                     let observation = term_ctx.observation();
                     if ctx.resident_ops.actor_gc_desired(
                         &self.process.pid,

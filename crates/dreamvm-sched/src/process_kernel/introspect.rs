@@ -110,6 +110,70 @@ pub(crate) fn selected_local_spawn_arguments(
         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
 }
 
+/// Try constructing zero-detach inline spawn arguments directly from the caller heap
+/// when all elements are immediate scalars (Small, Atom, Nil, EmptyTuple) and arity <= 8.
+/// Returns None when any argument requires fragment detach or when arity > 8.
+#[cfg(feature = "beam")]
+pub(crate) fn try_fast_local_spawn_arguments(
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    args_word: dreamvm_term::ExecutionWord,
+    arity: usize,
+) -> Option<Vec<dreamvm_term::OwnedTerm>> {
+    use dreamvm_term::{OwnedTerm, RegionSetListItem, RegionSetListVisit};
+
+    if arity == 0 {
+        if args_word == heap_scope.nil() {
+            return Some(Vec::new());
+        }
+        return None;
+    }
+
+    if arity > 8 {
+        return None;
+    }
+
+    let mut args = Vec::new();
+    if args.try_reserve_exact(arity).is_err() {
+        return None;
+    }
+
+    let visit_result = heap_scope.with_term_ref(args_word, |term| {
+        term.visit_list(arity + 1, |item| match item {
+            RegionSetListItem::Element(head) => {
+                if let Some(val) = head.as_small()
+                    && let Ok(owned) = OwnedTerm::portable_small(val)
+                {
+                    args.push(owned);
+                    return true;
+                }
+                if let Ok(Some(atom)) = head.as_atom() {
+                    args.push(OwnedTerm::portable_atom(atom));
+                    return true;
+                }
+                if head.is_nil() {
+                    args.push(OwnedTerm::portable_nil());
+                    return true;
+                }
+                if let Ok(Some(0)) = head.tuple_arity() {
+                    args.push(OwnedTerm::portable_empty_tuple());
+                    return true;
+                }
+                false
+            }
+            RegionSetListItem::ImproperTail(_) => false,
+        })
+    });
+
+    match visit_result {
+        Ok(Ok(RegionSetListVisit::Proper { elements }))
+            if elements == arity && args.len() == arity =>
+        {
+            Some(args)
+        }
+        _ => None,
+    }
+}
+
 /// Select one arbitrary custom DOWN tag by the path the lexical option parser
 /// validated. The detached Opts owner retires after its tag role is retained.
 #[cfg(feature = "beam")]

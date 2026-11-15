@@ -331,13 +331,13 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
     pub fn try_remove_tokenless_current_receive(
         &mut self,
         candidate: &crate::ResidentReceiveCandidate,
-    ) -> bool {
+    ) -> TokenlessReceiveRemoval {
         self.write_current_process(|process| {
             let Some(process) = process else {
-                return false;
+                return TokenlessReceiveRemoval::NotRemoved;
             };
             if process.receive_timer.is_some() || process.has_selected_seq_trace_token() {
-                return false;
+                return TokenlessReceiveRemoval::NotRemoved;
             }
             let prepared =
                 process
@@ -348,14 +348,18 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
                         })
                     });
             let Ok(Some(prepared)) = prepared else {
-                return false;
+                return TokenlessReceiveRemoval::NotRemoved;
             };
             // The original candidate loan has ended; the sole process remains
             // exclusively borrowed through canonical removal and timer reset.
             commit_prepared_resident_receive_payload_from(process, prepared);
             let timer = process.take_armed_receive_timer();
             debug_assert!(timer.is_none());
-            true
+            if process.flags.gc_request.is_none() && process.inbox.received_fragment_words() == 0 {
+                TokenlessReceiveRemoval::RemovedNoGcPressure
+            } else {
+                TokenlessReceiveRemoval::RemovedCheckGc
+            }
         })
     }
 

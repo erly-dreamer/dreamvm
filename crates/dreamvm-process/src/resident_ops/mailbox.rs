@@ -2,6 +2,56 @@
 
 use super::*;
 
+/// Result of attempting to remove a tokenless receive candidate from the current process mailbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenlessReceiveRemoval {
+    /// The candidate was not removed (e.g. stale candidate, receive timer active, or seq trace token active).
+    NotRemoved,
+    /// The candidate was successfully removed, and the process has neither GC request nor fragment words.
+    RemovedNoGcPressure,
+    /// The candidate was successfully removed, but the process has GC request or fragment words that warrant checking GC pressure.
+    RemovedCheckGc,
+}
+
+impl TokenlessReceiveRemoval {
+    /// True when the message was removed from the mailbox.
+    #[inline]
+    #[must_use]
+    pub const fn is_removed(&self) -> bool {
+        matches!(self, Self::RemovedNoGcPressure | Self::RemovedCheckGc)
+    }
+
+    /// True when the message was removed and no inbox/process flags GC pressure is present.
+    #[inline]
+    #[must_use]
+    pub const fn is_no_gc_pressure(&self) -> bool {
+        matches!(self, Self::RemovedNoGcPressure)
+    }
+}
+
+impl std::ops::Not for TokenlessReceiveRemoval {
+    type Output = bool;
+
+    #[inline]
+    fn not(self) -> bool {
+        !self.is_removed()
+    }
+}
+
+impl PartialEq<bool> for TokenlessReceiveRemoval {
+    #[inline]
+    fn eq(&self, other: &bool) -> bool {
+        self.is_removed() == *other
+    }
+}
+
+impl PartialEq<TokenlessReceiveRemoval> for bool {
+    #[inline]
+    fn eq(&self, other: &TokenlessReceiveRemoval) -> bool {
+        *self == other.is_removed()
+    }
+}
+
 /// Why one selected native mailbox message could not detach atomically.
 #[derive(Debug)]
 #[doc(hidden)]

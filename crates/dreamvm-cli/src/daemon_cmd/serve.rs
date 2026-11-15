@@ -70,15 +70,16 @@ where
     tokio::pin!(fut);
     loop {
         let batch = tokio::task::block_in_place(|| {
+            let mut drive_ctx = scheduler.drive_context();
             for _ in 0..256 {
-                match observe_serve_run_result(scheduler.run_one(), shim_runner) {
+                match observe_serve_run_result(drive_ctx.run_one(), shim_runner) {
                     ServeRunObservation::ProcessCapacityWait(wait) => {
-                        scheduler.park_for_process_capacity(wait);
+                        drive_ctx.park_for_process_capacity(wait);
                         return Ok(true);
                     }
                     ServeRunObservation::ResidentActionWait
                     | ServeRunObservation::ProfileDeliveryWait => {
-                        scheduler.park_for_io_public(10);
+                        drive_ctx.park_for_io_public(10);
                         return Ok(true);
                     }
                     ServeRunObservation::Drained => return Ok(true),
@@ -382,94 +383,107 @@ pub(super) async fn drive_scheduler_until_signal(
                 handle.block_on(drive_on_demand_dist_owner_step(dist, &mut scheduler));
                 handle.block_on(service_inbound_listener(&mut dist.runtime));
             }
-            for _ in 0..1024 {
-                if forced_scheduler_stop_requested(&stop_drive, &scheduler) {
-                    finish(None, false, &mut on_demand, &mut scheduler);
-                    break 'drive;
-                }
-                if dynamic_dist_cadence.check_due()
-                    && let Some(dist) = on_demand.as_mut()
-                {
-                    // The worker FIFO drains at most 64 batches here, and the
-                    // run_one below always gives the primary a scheduler slot
-                    // before another worker drain.
-                    handle.block_on(drain_on_demand_dist_workers(dist, &mut scheduler));
-                }
-                let result = scheduler.run_one();
-                dynamic_dist_cadence.complete_primary_slot();
-                match result {
-                    RunResult::ProcessCapacityWait(wait) => {
-                        scheduler.park_for_process_capacity(wait);
-                        break;
+            {
+                let mut drive_ctx = scheduler.drive_context();
+                for _ in 0..1024 {
+                    if forced_scheduler_stop_requested(&stop_drive, &drive_ctx) {
+                        drop(drive_ctx);
+                        finish(None, false, &mut on_demand, &mut scheduler);
+                        break 'drive;
                     }
-
-                    RunResult::ResidentActionWait(_)
-                    | RunResult::ProfileDeliveryWait
-                    | RunResult::TraceLifecycleWait => {
-                        scheduler.park_for_io_public(on_demand_tick_wait(on_demand.as_ref(), 10));
-                        break;
+                    if dynamic_dist_cadence.check_due()
+                        && let Some(dist) = on_demand.as_mut()
+                    {
+                        // The worker FIFO drains at most 64 batches here, and the
+                        // run_one below always gives the primary a scheduler slot
+                        // before another worker drain.
+                        handle.block_on(drain_on_demand_dist_workers(
+                            dist,
+                            drive_ctx.scheduler_mut(),
+                        ));
                     }
-                    RunResult::Drained => {
-                        // Primary-local runnable work is empty. Teardown is
-                        // complete only after the shared live-set watch proves
-                        // that sibling-owned application masters also exited.
-                        if teardown_started && cli_graceful_shutdown_complete(&mut scheduler) {
-                            finish(None, false, &mut on_demand, &mut scheduler);
-                            break 'drive;
-                        }
-                        // An empty process batch can retain a native
-                        // continuation that needs another scheduler turn.
-                        // Keep that work on the bounded busy cadence. Truly
-                        // idle work still parks for up to 10 ms, with socket
-                        // deliveries waking it promptly. The cap also bounds
-                        // stop checks and receive-timer firing.
-                        // An outbound distribution head that needs its next
-                        // turn is CPU work, not something to wait for: go
-                        // round again at once. A head that stays stuck (a peer
-                        // that stopped reading) falls back to the park below.
-                        let head_pending = on_demand.as_ref().is_some_and(|dist| {
-                            dist.runtime.node().selected_dist_outbound_pending()
-                        });
-                        let heads_retired = on_demand
-                            .as_ref()
-                            .map_or(0, |dist| dist.runtime.node().selected_dist_heads_retired());
-                        if !head_pending || heads_retired != last_heads_retired {
-                            head_spins = 0;
-                            last_heads_retired = heads_retired;
-                        }
-                        if head_pending && head_spins < HEAD_SPIN_LIMIT {
-                            head_spins += 1;
+                    let result = drive_ctx.run_one();
+                    dynamic_dist_cadence.complete_primary_slot();
+                    match result {
+                        RunResult::ProcessCapacityWait(wait) => {
+                            drive_ctx.park_for_process_capacity(wait);
                             break;
                         }
-                        let max_wait_ms = if scheduler.has_runnable_work() { 1 } else { 10 };
-                        scheduler.park_for_io_public(on_demand_tick_wait(
-                            on_demand.as_ref(),
-                            max_wait_ms,
-                        ));
-                        break;
+
+                        RunResult::ResidentActionWait(_)
+                        | RunResult::ProfileDeliveryWait
+                        | RunResult::TraceLifecycleWait => {
+                            drive_ctx
+                                .park_for_io_public(on_demand_tick_wait(on_demand.as_ref(), 10));
+                            break;
+                        }
+                        RunResult::Drained => {
+                            // Primary-local runnable work is empty. Teardown is
+                            // complete only after the shared live-set watch proves
+                            // that sibling-owned application masters also exited.
+                            if teardown_started
+                                && cli_graceful_shutdown_complete(drive_ctx.scheduler_mut())
+                            {
+                                drop(drive_ctx);
+                                finish(None, false, &mut on_demand, &mut scheduler);
+                                break 'drive;
+                            }
+                            // An empty process batch can retain a native
+                            // continuation that needs another scheduler turn.
+                            // Keep that work on the bounded busy cadence. Truly
+                            // idle work still parks for up to 10 ms, with socket
+                            // deliveries waking it promptly. The cap also bounds
+                            // stop checks and receive-timer firing.
+                            // An outbound distribution head that needs its next
+                            // turn is CPU work, not something to wait for: go
+                            // round again at once. A head that stays stuck (a peer
+                            // that stopped reading) falls back to the park below.
+                            let head_pending = on_demand.as_ref().is_some_and(|dist| {
+                                dist.runtime.node().selected_dist_outbound_pending()
+                            });
+                            let heads_retired = on_demand.as_ref().map_or(0, |dist| {
+                                dist.runtime.node().selected_dist_heads_retired()
+                            });
+                            if !head_pending || heads_retired != last_heads_retired {
+                                head_spins = 0;
+                                last_heads_retired = heads_retired;
+                            }
+                            if head_pending && head_spins < HEAD_SPIN_LIMIT {
+                                head_spins += 1;
+                                break;
+                            }
+                            let max_wait_ms = if drive_ctx.has_runnable_work() { 1 } else { 10 };
+                            drive_ctx.park_for_io_public(on_demand_tick_wait(
+                                on_demand.as_ref(),
+                                max_wait_ms,
+                            ));
+                            break;
+                        }
+                        RunResult::NodeTerminated(reason) => {
+                            // Operational notice: an app crash triggered node
+                            // termination.  Route through daemon_enote! so
+                            // shell mode stays quiet by default (recoverable
+                            // via DREAM_LOG=info); daemon operators see it on
+                            // stderr as before.  OTP's erl prints nothing for
+                            // this event on the interactive tty.
+                            daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
+                            drop(drive_ctx);
+                            finish(Some(1), false, &mut on_demand, &mut scheduler);
+                            break 'drive;
+                        }
+                        RunResult::HaltRequested(code) => {
+                            let os_code = halt_code_for_exit(code);
+                            // Shell mode: `q().` halts on every clean exit;
+                            // OTP's erl prints nothing here.
+                            daemon_enote!(
+                                "dreamvm daemon: halt requested (init exit code={code}, os={os_code})"
+                            );
+                            drop(drive_ctx);
+                            finish(Some(os_code as i32), true, &mut on_demand, &mut scheduler);
+                            break 'drive;
+                        }
+                        _ => {}
                     }
-                    RunResult::NodeTerminated(reason) => {
-                        // Operational notice: an app crash triggered node
-                        // termination.  Route through daemon_enote! so
-                        // shell mode stays quiet by default (recoverable
-                        // via DREAM_LOG=info); daemon operators see it on
-                        // stderr as before.  OTP's erl prints nothing for
-                        // this event on the interactive tty.
-                        daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
-                        finish(Some(1), false, &mut on_demand, &mut scheduler);
-                        break 'drive;
-                    }
-                    RunResult::HaltRequested(code) => {
-                        let os_code = halt_code_for_exit(code);
-                        // Shell mode: `q().` halts on every clean exit;
-                        // OTP's erl prints nothing here.
-                        daemon_enote!(
-                            "dreamvm daemon: halt requested (init exit code={code}, os={os_code})"
-                        );
-                        finish(Some(os_code as i32), true, &mut on_demand, &mut scheduler);
-                        break 'drive;
-                    }
-                    _ => {}
                 }
             }
         }
@@ -822,31 +836,35 @@ pub(super) fn drain_on_signal_shutdown_with_progress(
         }
 
         let mut batch_drained = false;
-        for _ in 0..1024 {
-            progress(scheduler);
-            match scheduler.run_one() {
-                RunResult::ProcessCapacityWait(wait) => {
-                    scheduler.park_for_process_capacity(wait);
-                }
+        {
+            let mut drive_ctx = scheduler.drive_context();
+            for _ in 0..1024 {
+                progress(drive_ctx.scheduler_mut());
+                match drive_ctx.run_one() {
+                    RunResult::ProcessCapacityWait(wait) => {
+                        drive_ctx.park_for_process_capacity(wait);
+                    }
 
-                RunResult::ResidentActionWait(_)
-                | RunResult::ProfileDeliveryWait
-                | RunResult::TraceLifecycleWait => {
-                    scheduler.park_for_io_public(10);
-                    break;
+                    RunResult::ResidentActionWait(_)
+                    | RunResult::ProfileDeliveryWait
+                    | RunResult::TraceLifecycleWait => {
+                        drive_ctx.park_for_io_public(10);
+                        break;
+                    }
+                    RunResult::Drained => {
+                        // Primary-local work is empty. A sibling application
+                        // master may still be waiting on its own timer or ingress,
+                        // so only the shared live-set watch can finish teardown.
+                        batch_drained = cli_graceful_shutdown_complete(drive_ctx.scheduler_mut());
+                        break;
+                    }
+                    RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                        drop(drive_ctx);
+                        finish_cli_init_stop(scheduler);
+                        return;
+                    }
+                    _ => {}
                 }
-                RunResult::Drained => {
-                    // Primary-local work is empty. A sibling application
-                    // master may still be waiting on its own timer or ingress,
-                    // so only the shared live-set watch can finish teardown.
-                    batch_drained = cli_graceful_shutdown_complete(scheduler);
-                    break;
-                }
-                RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                    finish_cli_init_stop(scheduler);
-                    return;
-                }
-                _ => {}
             }
         }
         if batch_drained {
@@ -1080,22 +1098,23 @@ pub(super) async fn run_until_signal(
         // With the hint, tokio promotes a backup worker, the IO driver keeps
         // ticking, and trap futures complete promptly.
         let (drained, stop_code) = tokio::task::block_in_place(|| {
+            let mut drive_ctx = scheduler.drive_context();
             let mut drained = false;
             let mut stop_code: Option<u8> = None;
             for _ in 0..SLOT_BATCH {
-                match observe_serve_run_result(scheduler.run_one(), &mut shim_runner) {
+                match observe_serve_run_result(drive_ctx.run_one(), &mut shim_runner) {
                     ServeRunObservation::ProcessCapacityWait(wait) => {
-                        scheduler.park_for_process_capacity(wait);
+                        drive_ctx.park_for_process_capacity(wait);
                         break;
                     }
 
                     ServeRunObservation::ResidentActionWait => {
-                        scheduler.park_for_io_public(10);
+                        drive_ctx.park_for_io_public(10);
                         break;
                     }
 
                     ServeRunObservation::ProfileDeliveryWait => {
-                        scheduler.park_for_io_public(10);
+                        drive_ctx.park_for_io_public(10);
                         break;
                     }
                     ServeRunObservation::Drained => {
@@ -1124,7 +1143,7 @@ pub(super) async fn run_until_signal(
                 // reverse `DOP_EXIT` is sent. The check is two `Vec::is_empty`
                 // reads; link/unlink BIFs are rare, so the early break costs at
                 // most one slot of batch throughput.
-                if scheduler.dist_outbox().has_pending_relationship_work() {
+                if drive_ctx.dist_outbox().has_pending_relationship_work() {
                     break;
                 }
             }

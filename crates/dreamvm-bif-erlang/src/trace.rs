@@ -2271,6 +2271,24 @@ pub fn snapshot_selected_call_routes(
     routes
 }
 
+/// Count sessions that have active spawn tracing, new-process defaults, or link/spawn inheritance.
+#[inline]
+pub fn count_active_spawn_trace_sessions(sessions: &dreamvm_trace::registry::SessionMap) -> usize {
+    use dreamvm_trace::flags::{TRACE_PROCS, TRACE_SOL, TRACE_SOL1, TRACE_SOS, TRACE_SOS1};
+    let mut count = 0usize;
+    for session in sessions.sessions.values() {
+        if session.selected_new_process_trace.is_some()
+            || session.selected_tracees.values().any(|(flags, assoc, _)| {
+                ((*flags & TRACE_PROCS != 0) && assoc.destination().is_some())
+                    || (*flags & (TRACE_SOS | TRACE_SOS1 | TRACE_SOL | TRACE_SOL1) != 0)
+            })
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
 /// Snapshot selected message-event routes without retaining the VM lock.
 #[doc(hidden)]
 pub fn snapshot_selected_message_routes(
@@ -5920,6 +5938,7 @@ impl SelectedLegacySystemMonitorContinuation {
         self.vm
             .system_monitor_features
             .store(feature_mask, Ordering::Relaxed);
+        self.vm.refresh_active_trace_counters(&sessions);
         Ok(YieldingBifStep::Complete { reductions })
     }
 }

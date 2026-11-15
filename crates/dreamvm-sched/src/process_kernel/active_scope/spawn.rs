@@ -1414,7 +1414,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let monitor_ref = monitor.and_then(|_| request_ref.clone());
         let observer = self.process().pid.clone();
-        let mut trace_sessions = self.vm_registries.map(|vm| vm.trace_write());
+        let mut trace_sessions = if remote.is_none()
+            && self
+                .vm_registries
+                .as_ref()
+                .is_some_and(|vm| !vm.has_active_spawn_trace_sessions())
+            && self.process().flags.effective_trace_flags() == 0
+        {
+            None
+        } else {
+            self.vm_registries.map(|vm| vm.trace_write())
+        };
         let routes = if let Some(receipt) = remote.as_ref() {
             let source = receipt
                 .source
@@ -1486,12 +1496,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let parent_event_count = routes.len() * if linked { 2 } else { 1 };
         let child_route_count = child_routes.len();
         let term_lease = self.context.state.term_domain_lease();
-        let source = task.interp.detach_direct_process_bif_argument(
-            call,
-            heap_scope,
-            term_lease,
-            args_argument,
-        )?;
         // A route owns the exact authored list, not reconstructed registers.
         // It shares the detached immutable backing retained by child arguments.
         let seq_active = if let Some(receipt) = remote.as_ref() {
@@ -1505,7 +1509,35 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             self.process().prepare_selected_seq_trace_spawn().is_some()
         };
-        let trace_arguments = (!ordinary_routes.is_empty() || seq_active).then(|| source.clone());
+        let (arguments, trace_arguments) = if ordinary_routes.is_empty() && !seq_active {
+            let args_word = task.interp.direct_bif_argument_word(call, args_argument)?;
+            if let Some(fast_args) =
+                crate::process_kernel::introspect::try_fast_local_spawn_arguments(
+                    heap_scope, args_word, arity,
+                )
+            {
+                (fast_args, None)
+            } else {
+                let source = task.interp.detach_direct_process_bif_argument(
+                    call,
+                    heap_scope,
+                    term_lease,
+                    args_argument,
+                )?;
+                let args = selected_local_spawn_arguments(source, arity)?;
+                (args, None)
+            }
+        } else {
+            let source = task.interp.detach_direct_process_bif_argument(
+                call,
+                heap_scope,
+                term_lease,
+                args_argument,
+            )?;
+            let trace_arguments = Some(source.clone());
+            let args = selected_local_spawn_arguments(source, arity)?;
+            (args, trace_arguments)
+        };
         let seq_options = if seq_active && let Some(argument) = options_argument {
             Some(
                 task.interp
@@ -1546,7 +1578,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
-        let arguments = selected_local_spawn_arguments(source, arity)?;
         let mut monitor_tag = if let Some(receipt) = remote.as_ref() {
             receipt
                 .source

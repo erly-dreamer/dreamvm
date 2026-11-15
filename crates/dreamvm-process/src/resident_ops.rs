@@ -88,6 +88,7 @@ pub use mailbox::{
     ResidentSendSourceDetachRequest, ResidentSendSourceDetachSession,
     ResidentSendSourceDetachSessionTransfer, ResidentSendSourceDetachStep,
     ResidentSendSourcePreparationFailure, ResidentSendSourceRetirement, ResidentSendSources,
+    TokenlessReceiveRemoval,
 };
 mod backend;
 use backend::ResidentSemanticBackend;

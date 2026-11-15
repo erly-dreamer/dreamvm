@@ -1182,6 +1182,58 @@ impl ProcessKernel {
                 {
                     return SelectedPendingBeamBuild::Retry;
                 }
+                if inherited_metadata.is_none()
+                    && owned.as_ref().is_some_and(|args| {
+                        args.iter().all(|arg| {
+                            arg.as_portable_small().is_some()
+                                || arg.is_portable_nil()
+                                || arg.as_portable_atom().is_some()
+                        })
+                    })
+                {
+                    let mut direct_words = Vec::new();
+                    if direct_words.try_reserve_exact(expected_arity).is_err() {
+                        return SelectedPendingBeamBuild::Retry;
+                    }
+                    let args = owned.take().unwrap();
+                    drop(plan.take());
+                    for arg in &args {
+                        let word = if let Some(small) = arg.as_portable_small() {
+                            match heap_scope.small(small) {
+                                Ok(w) => w,
+                                Err(_) => return SelectedPendingBeamBuild::Fatal,
+                            }
+                        } else if arg.is_portable_nil() {
+                            heap_scope.nil()
+                        } else if let Some(atom) = arg.as_portable_atom() {
+                            let atom_idx = match atom_table.intern(atom.as_str()) {
+                                Ok(idx) => idx,
+                                Err(_) => return SelectedPendingBeamBuild::Fatal,
+                            };
+                            match heap_scope.atom(&atom_idx) {
+                                Ok(w) => w,
+                                Err(_) => return SelectedPendingBeamBuild::Fatal,
+                            }
+                        } else {
+                            return SelectedPendingBeamBuild::Fatal;
+                        };
+                        direct_words.push(word);
+                    }
+                    interp
+                        .with_selected_spawn_argument_slots(expected_arity, |slots| {
+                            slots.copy_from_slice(&direct_words);
+                        })
+                        .expect(
+                            "selected spawn register capacity was reserved before source transit",
+                        );
+                    interp.ip = entry_ip;
+                    return SelectedPendingBeamBuild::Ready {
+                        interp,
+                        literal_area_admissions:
+                            dreamvm_gc::ProcessLiteralAreaAdmissionCustody::Empty,
+                        retirement_incident: false,
+                    };
+                }
                 let root_plan = RootCountPlan::taskless(process);
                 let authorities = TasklessResidentRootAuthorities {
                     state: state_roots,
