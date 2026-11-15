@@ -128,9 +128,12 @@ impl YieldingBifSeed for JiffySeed {
     charge_owner = "continuation"
 )]
 pub fn bif_encode_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
+    if let Some(outcome) = try_fast_encode(call, args, false) {
+        return outcome;
+    }
     NativeOutcome::YieldingBifStart(JiffySeed::start(Operation::Encode, None))
 }
 
@@ -142,9 +145,12 @@ pub fn bif_encode_selected<'call>(
     charge_owner = "continuation"
 )]
 pub fn bif_encode2_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
+    if let Some(outcome) = try_fast_encode(call, args, true) {
+        return outcome;
+    }
     NativeOutcome::YieldingBifStart(JiffySeed::start(Operation::Encode, Some(1)))
 }
 
@@ -156,9 +162,12 @@ pub fn bif_encode2_selected<'call>(
     charge_owner = "continuation"
 )]
 pub fn bif_decode_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
+    if let Some(outcome) = try_fast_decode(call, args, false) {
+        return outcome;
+    }
     NativeOutcome::YieldingBifStart(JiffySeed::start(Operation::Decode, None))
 }
 
@@ -170,10 +179,864 @@ pub fn bif_decode_selected<'call>(
     charge_owner = "continuation"
 )]
 pub fn bif_decode2_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
+    if let Some(outcome) = try_fast_decode(call, args, true) {
+        return outcome;
+    }
     NativeOutcome::YieldingBifStart(JiffySeed::start(Operation::Decode, Some(1)))
+}
+
+const FAST_SLICE_BYTES_MAX: usize = DEFAULT_BYTES_PER_RED as usize * REDUCTIONS_PER_SLICE;
+const FAST_ENCODE_MAX_NODES: usize = 8_192;
+const FAST_ENCODE_MAX_DEPTH: usize = 128;
+const FAST_OPTIONS_LIMIT: usize = 32;
+
+fn write_json_string(
+    out: &mut Vec<u8>,
+    options: &EncodeOptions,
+    bytes: &[u8],
+) -> Result<(), ()> {
+    let text = if options.force_utf8 {
+        String::from_utf8_lossy(bytes)
+    } else {
+        std::borrow::Cow::Borrowed(std::str::from_utf8(bytes).map_err(|_| ())?)
+    };
+    out.push(b'"');
+    for character in text.chars() {
+        match character {
+            '"' => out.extend_from_slice(br#"\""#),
+            '\\' => out.extend_from_slice(br#"\\"#),
+            '/' if options.escape_forward_slashes => out.extend_from_slice(br#"\/"#),
+            '\u{08}' => out.extend_from_slice(br#"\b"#),
+            '\u{0c}' => out.extend_from_slice(br#"\f"#),
+            '\n' => out.extend_from_slice(br#"\n"#),
+            '\r' => out.extend_from_slice(br#"\r"#),
+            '\t' => out.extend_from_slice(br#"\t"#),
+            value if value < '\u{20}' || (options.uescape && !value.is_ascii()) => {
+                for unit in value.encode_utf16(&mut [0; 2]) {
+                    write!(out, "\\u{unit:04x}").expect("writing to Vec cannot fail");
+                }
+            }
+            value => {
+                let mut buffer = [0; 4];
+                out.extend_from_slice(value.encode_utf8(&mut buffer).as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
+    Ok(())
+}
+
+fn push_fast_indent(out: &mut Vec<u8>, indent: usize) {
+    out.resize(out.len().saturating_add(indent * 2), b' ');
+}
+
+fn push_fast_member_prefix(
+    out: &mut Vec<u8>,
+    options: &EncodeOptions,
+    indent: usize,
+    comma: bool,
+) {
+    if comma {
+        out.push(b',');
+    }
+    if options.pretty {
+        out.push(b'\n');
+        push_fast_indent(out, indent + 1);
+    }
+}
+
+fn push_fast_close(out: &mut Vec<u8>, options: &EncodeOptions, indent: usize, close: u8) {
+    if options.pretty {
+        out.push(b'\n');
+        push_fast_indent(out, indent);
+    }
+    out.push(close);
+}
+
+fn parse_fast_encode_options(args: BifArgs<'_>) -> Option<EncodeOptions> {
+    use dreamvm_bif_traits::{RegionSetListVisit, TermRefListItem};
+
+    let mut options = EncodeOptions::default();
+    let mut invalid = false;
+    let visit = args
+        .with_term_ref(1, |list| {
+            list.visit_list(FAST_OPTIONS_LIMIT, |item| match item {
+                TermRefListItem::Element(opt) => {
+                    if let Ok(Some(atom)) = opt.as_atom() {
+                        match atom.as_str() {
+                            "uescape" => options.uescape = true,
+                            "pretty" => options.pretty = true,
+                            "force_utf8" => options.force_utf8 = true,
+                            "use_nil" => options.use_nil = true,
+                            "escape_forward_slashes" => options.escape_forward_slashes = true,
+                            _ => {
+                                invalid = true;
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                    let ok = opt
+                        .with_tuple(|tuple| {
+                            if tuple.arity() != 2 {
+                                return Ok(false);
+                            }
+                            let Some(name) = tuple.with_element(0, |el| el.as_atom())?? else {
+                                return Ok(false);
+                            };
+                            if !matches!(name.as_str(), "bytes_per_red" | "bytes_per_iter") {
+                                return Ok(false);
+                            }
+                            let Some(count) = tuple
+                                .with_element(1, |el| el.as_small().and_then(|v| u32::try_from(v).ok()))?
+                            else {
+                                return Ok(false);
+                            };
+                            options.bytes_per_red = bytes_per_red(name.as_str(), count);
+                            Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(true)
+                        })
+                        .ok()
+                        .flatten()
+                        .and_then(Result::ok)
+                        .unwrap_or(false);
+                    if !ok {
+                        invalid = true;
+                    }
+                    ok
+                }
+                TermRefListItem::ImproperTail(_) => {
+                    invalid = true;
+                    false
+                }
+            })
+        })
+        .ok()?
+        .ok()?;
+    if invalid || !matches!(visit, RegionSetListVisit::Proper { .. }) {
+        return None;
+    }
+    Some(options)
+}
+
+struct FastEncodeState<'a> {
+    options: &'a EncodeOptions,
+    byte_limit: usize,
+    nodes: usize,
+    out: Vec<u8>,
+}
+
+impl FastEncodeState<'_> {
+    fn bump(&mut self) -> Result<(), ()> {
+        self.nodes += 1;
+        if self.nodes > FAST_ENCODE_MAX_NODES || self.out.len() > self.byte_limit {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_bytes(&self) -> Result<(), ()> {
+        if self.out.len() > self.byte_limit {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn write_key(&mut self, key: dreamvm_bif_traits::TermRef<'_>) -> Result<(), ()> {
+        self.bump()?;
+        if let Some(number) = key.as_number().map_err(|_| ())? {
+            self.out.push(b'"');
+            match number {
+                dreamvm_bif_traits::TermNumber::Integer(value) => write!(self.out, "{value}"),
+                dreamvm_bif_traits::TermNumber::Float(value) => write_float(&mut self.out, value),
+            }
+            .expect("writing to Vec cannot fail");
+            self.out.push(b'"');
+            return self.check_bytes();
+        }
+        if let Some(atom) = key.as_atom().map_err(|_| ())? {
+            write_json_string(&mut self.out, self.options, atom.as_str().as_bytes())?;
+            return self.check_bytes();
+        }
+        if matches!(
+            key.class().map_err(|_| ())?,
+            dreamvm_term::LexicalTermClass::Binary { .. }
+        ) {
+            let written = key
+                .with_binary_bytes(|bytes| {
+                    if self.out.len().saturating_add(bytes.len()) > self.byte_limit {
+                        return Err(());
+                    }
+                    write_json_string(&mut self.out, self.options, bytes)
+                })
+                .map_err(|_| ())?;
+            written.ok_or(())??;
+            return self.check_bytes();
+        }
+        Err(())
+    }
+
+    fn write_iodata(
+        &mut self,
+        term: dreamvm_bif_traits::TermRef<'_>,
+        depth: usize,
+    ) -> Result<(), ()> {
+        use dreamvm_bif_traits::TermRefListItem;
+        use dreamvm_term::LexicalTermClass;
+
+        if depth > FAST_ENCODE_MAX_DEPTH {
+            return Err(());
+        }
+        self.bump()?;
+        match term.class().map_err(|_| ())? {
+            LexicalTermClass::Binary { .. } => {
+                let written = term
+                    .with_binary_bytes(|bytes| {
+                        if self.out.len().saturating_add(bytes.len()) > self.byte_limit {
+                            return Err(());
+                        }
+                        self.out.extend_from_slice(bytes);
+                        Ok(())
+                    })
+                    .map_err(|_| ())?;
+                written.ok_or(())??;
+                self.check_bytes()
+            }
+            LexicalTermClass::Nil => Ok(()),
+            LexicalTermClass::ListCell => {
+                let mut inner_err = false;
+                let visit = term
+                    .visit_list(FAST_ENCODE_MAX_NODES - self.nodes, |item| match item {
+                        TermRefListItem::Element(head) => {
+                            if let Some(byte) = head.as_small().and_then(|v| u8::try_from(v).ok())
+                            {
+                                if self.bump().is_err() {
+                                    inner_err = true;
+                                    return false;
+                                }
+                                self.out.push(byte);
+                                if self.check_bytes().is_err() {
+                                    inner_err = true;
+                                    return false;
+                                }
+                                true
+                            } else if self.write_iodata(head, depth + 1).is_ok() {
+                                true
+                            } else {
+                                inner_err = true;
+                                false
+                            }
+                        }
+                        TermRefListItem::ImproperTail(tail) => {
+                            if self.write_iodata(tail, depth + 1).is_err() {
+                                inner_err = true;
+                            }
+                            false
+                        }
+                    })
+                    .map_err(|_| ())?;
+                if inner_err
+                    || matches!(
+                        visit,
+                        dreamvm_bif_traits::RegionSetListVisit::Limit { .. }
+                            | dreamvm_bif_traits::RegionSetListVisit::Stopped { .. }
+                    )
+                {
+                    Err(())
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn write_value(
+        &mut self,
+        term: dreamvm_bif_traits::TermRef<'_>,
+        indent: usize,
+        depth: usize,
+    ) -> Result<(), ()> {
+        use dreamvm_bif_traits::{RegionSetListVisit, TermNumber, TermRefListItem};
+        use dreamvm_term::LexicalTermClass;
+
+        if depth > FAST_ENCODE_MAX_DEPTH {
+            return Err(());
+        }
+        self.bump()?;
+        if let Some(number) = term.as_number().map_err(|_| ())? {
+            match number {
+                TermNumber::Integer(value) => write!(self.out, "{value}"),
+                TermNumber::Float(value) if value.is_finite() => write_float(&mut self.out, value),
+                TermNumber::Float(_) => return Err(()),
+            }
+            .expect("writing to Vec cannot fail");
+            return self.check_bytes();
+        }
+        if let Some(atom) = term.as_atom().map_err(|_| ())? {
+            match atom.as_str() {
+                "true" | "false" | "null" => self.out.extend_from_slice(atom.as_str().as_bytes()),
+                "nil" if self.options.use_nil => self.out.extend_from_slice(b"null"),
+                other => write_json_string(&mut self.out, self.options, other.as_bytes())?,
+            }
+            return self.check_bytes();
+        }
+        match term.class().map_err(|_| ())? {
+            LexicalTermClass::Binary { .. } => {
+                let written = term
+                    .with_binary_bytes(|bytes| {
+                        if self.out.len().saturating_add(bytes.len()) > self.byte_limit {
+                            return Err(());
+                        }
+                        write_json_string(&mut self.out, self.options, bytes)
+                    })
+                    .map_err(|_| ())?;
+                written.ok_or(())??;
+                self.check_bytes()
+            }
+            LexicalTermClass::Nil => {
+                self.out.extend_from_slice(b"[]");
+                self.check_bytes()
+            }
+            LexicalTermClass::ListCell => {
+                self.out.push(b'[');
+                if self.options.pretty {
+                    self.out.push(b'\n');
+                    push_fast_indent(&mut self.out, indent + 1);
+                }
+                let mut first = true;
+                let mut inner_err = false;
+                let visit = term
+                    .visit_list(FAST_ENCODE_MAX_NODES - self.nodes, |item| match item {
+                        TermRefListItem::Element(head) => {
+                            if !first {
+                                self.out.push(b',');
+                                if self.options.pretty {
+                                    self.out.push(b'\n');
+                                    push_fast_indent(&mut self.out, indent + 1);
+                                }
+                            }
+                            first = false;
+                            if self.write_value(head, indent + 1, depth + 1).is_err() {
+                                inner_err = true;
+                                return false;
+                            }
+                            true
+                        }
+                        TermRefListItem::ImproperTail(_) => {
+                            // EncodeContinuation closes arrays cleanly on improper tails.
+                            false
+                        }
+                    })
+                    .map_err(|_| ())?;
+                if inner_err || matches!(visit, RegionSetListVisit::Limit { .. }) {
+                    return Err(());
+                }
+                push_fast_close(&mut self.out, self.options, indent, b']');
+                self.check_bytes()
+            }
+            LexicalTermClass::Tuple { arity: 1 } => {
+                let ok = term
+                    .with_tuple(|tuple| {
+                        tuple.with_element(0, |list| match list.class().map_err(|_| ())? {
+                            LexicalTermClass::Nil => {
+                                self.out.push(b'{');
+                                push_fast_close(&mut self.out, self.options, indent, b'}');
+                                self.check_bytes()
+                            }
+                            LexicalTermClass::ListCell => {
+                                self.out.push(b'{');
+                                let mut first = true;
+                                let mut inner_err = false;
+                                let visit = list
+                                    .visit_list(FAST_ENCODE_MAX_NODES - self.nodes, |item| {
+                                        match item {
+                                            TermRefListItem::Element(member) => {
+                                                let ok = member
+                                                    .with_tuple(|pair| {
+                                                        if pair.arity() != 2 {
+                                                            return Err(());
+                                                        }
+                                                        push_fast_member_prefix(
+                                                            &mut self.out,
+                                                            self.options,
+                                                            indent,
+                                                            !first,
+                                                        );
+                                                        first = false;
+                                                        pair.with_element(0, |key| {
+                                                            self.write_key(key)
+                                                        })
+                                                        .map_err(|_| ())??;
+                                                        if self.options.pretty {
+                                                            self.out.extend_from_slice(b" : ");
+                                                        } else {
+                                                            self.out.push(b':');
+                                                        }
+                                                        pair.with_element(1, |val| {
+                                                            self.write_value(
+                                                                val,
+                                                                indent + 1,
+                                                                depth + 1,
+                                                            )
+                                                        })
+                                                        .map_err(|_| ())?
+                                                    })
+                                                    .map_err(|_| ())
+                                                    .ok()
+                                                    .flatten()
+                                                    .is_some_and(|r| r.is_ok());
+                                                if !ok {
+                                                    inner_err = true;
+                                                    return false;
+                                                }
+                                                true
+                                            }
+                                            TermRefListItem::ImproperTail(_) => {
+                                                inner_err = true;
+                                                false
+                                            }
+                                        }
+                                    })
+                                    .map_err(|_| ())?;
+                                if inner_err
+                                    || !matches!(visit, RegionSetListVisit::Proper { .. })
+                                {
+                                    return Err(());
+                                }
+                                push_fast_close(&mut self.out, self.options, indent, b'}');
+                                self.check_bytes()
+                            }
+                            _ => Err(()),
+                        })
+                    })
+                    .map_err(|_| ())?;
+                ok.ok_or(())?.map_err(|_| ())?
+            }
+            LexicalTermClass::Tuple { arity: 2 } => {
+                let res = term
+                    .with_tuple(|tuple| {
+                        let is_json = tuple
+                            .with_element(0, |tag| {
+                                Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(
+                                    tag.as_atom()?.is_some_and(|a| a.as_str() == "json"),
+                                )
+                            })
+                            .map_err(|_| ())?
+                            .map_err(|_| ())?;
+                        if !is_json {
+                            return Err(());
+                        }
+                        tuple
+                            .with_element(1, |payload| self.write_iodata(payload, depth + 1))
+                            .map_err(|_| ())?
+                    })
+                    .map_err(|_| ())?;
+                res.ok_or(())?
+            }
+            LexicalTermClass::Map { pairs } if pairs <= 32 => {
+                self.out.push(b'{');
+                if pairs > 0 {
+                    let mut first = true;
+                    let mut inner_err = false;
+                    let visited = term
+                        .visit_map_entries(|key, value| {
+                            push_fast_member_prefix(&mut self.out, self.options, indent, !first);
+                            first = false;
+                            if self.write_key(key).is_err() {
+                                inner_err = true;
+                                return false;
+                            }
+                            if self.options.pretty {
+                                self.out.extend_from_slice(b" : ");
+                            } else {
+                                self.out.push(b':');
+                            }
+                            if self.write_value(value, indent + 1, depth + 1).is_err() {
+                                inner_err = true;
+                                return false;
+                            }
+                            true
+                        })
+                        .map_err(|_| ())?;
+                    if inner_err || visited != Some(pairs) {
+                        return Err(());
+                    }
+                }
+                push_fast_close(&mut self.out, self.options, indent, b'}');
+                self.check_bytes()
+            }
+            _ => Err(()),
+        }
+    }
+}
+
+fn try_fast_encode<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    has_options: bool,
+) -> Option<NativeOutcome<'call>> {
+    let options = if has_options {
+        parse_fast_encode_options(args)?
+    } else {
+        EncodeOptions::default()
+    };
+    let rem_bytes = (call.reductions_remaining() as usize)
+        .saturating_add(10)
+        .saturating_mul(options.bytes_per_red as usize);
+    let byte_limit = FAST_SLICE_BYTES_MAX.min(rem_bytes);
+    let mut state = FastEncodeState {
+        options: &options,
+        byte_limit,
+        nodes: 0,
+        out: Vec::new(),
+    };
+    let encoded = args
+        .with_term_ref(0, |input| state.write_value(input, 0, 0))
+        .ok()?;
+    if encoded.is_err() {
+        return None;
+    }
+    let reductions = slice_reductions(state.out.len(), options.bytes_per_red);
+    let extra = reductions.saturating_sub(10);
+    if extra > call.reductions_remaining() {
+        return None;
+    }
+    let outcome = call.return_binary(args, state.out).ok()?;
+    if extra > 0 {
+        call.charge_extra_reductions(extra);
+    }
+    Some(outcome)
+}
+
+struct FastDecodeOptions {
+    return_maps: bool,
+    return_trailer: bool,
+    dedupe_keys: bool,
+    bytes_per_red: u32,
+    null_atom: erly_symbols::Atom,
+}
+
+impl Default for FastDecodeOptions {
+    fn default() -> Self {
+        Self {
+            return_maps: false,
+            return_trailer: false,
+            dedupe_keys: false,
+            bytes_per_red: DEFAULT_BYTES_PER_RED,
+            null_atom: erly_symbols::Atom::known("null"),
+        }
+    }
+}
+
+fn parse_fast_decode_options(args: BifArgs<'_>) -> Option<FastDecodeOptions> {
+    use dreamvm_bif_traits::{RegionSetListVisit, TermRefListItem};
+
+    let mut options = FastDecodeOptions::default();
+    let mut invalid = false;
+    let visit = args
+        .with_term_ref(1, |list| {
+            list.visit_list(FAST_OPTIONS_LIMIT, |item| match item {
+                TermRefListItem::Element(opt) => {
+                    if let Ok(Some(atom)) = opt.as_atom() {
+                        match atom.as_str() {
+                            "return_maps" => options.return_maps = true,
+                            "use_nil" => options.null_atom = erly_symbols::Atom::known("nil"),
+                            "return_trailer" => options.return_trailer = true,
+                            "dedupe_keys" => options.dedupe_keys = true,
+                            "copy_strings" => {}
+                            _ => {
+                                invalid = true;
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                    let ok = opt
+                        .with_tuple(|tuple| {
+                            if tuple.arity() != 2 {
+                                return Ok(false);
+                            }
+                            let Some(name) = tuple.with_element(0, |el| el.as_atom())?? else {
+                                return Ok(false);
+                            };
+                            match name.as_str() {
+                                "bytes_per_red" | "bytes_per_iter" => {
+                                    let Some(count) = tuple.with_element(1, |el| {
+                                        el.as_small().and_then(|v| u32::try_from(v).ok())
+                                    })?
+                                    else {
+                                        return Ok(false);
+                                    };
+                                    options.bytes_per_red = bytes_per_red(name.as_str(), count);
+                                    Ok(true)
+                                }
+                                "null_term" => {
+                                    let Some(atom) = tuple.with_element(1, |el| el.as_atom())??
+                                    else {
+                                        return Ok(false);
+                                    };
+                                    options.null_atom = atom;
+                                    Ok(true)
+                                }
+                                _ => Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(false),
+                            }
+                        })
+                        .ok()
+                        .flatten()
+                        .and_then(Result::ok)
+                        .unwrap_or(false);
+                    if !ok {
+                        invalid = true;
+                    }
+                    ok
+                }
+                TermRefListItem::ImproperTail(_) => {
+                    invalid = true;
+                    false
+                }
+            })
+        })
+        .ok()?
+        .ok()?;
+    if invalid || !matches!(visit, RegionSetListVisit::Proper { .. }) {
+        return None;
+    }
+    Some(options)
+}
+
+enum FastDecodeOp {
+    Null,
+    True,
+    False,
+    String(Vec<u8>),
+    Int(i64),
+    BigInt(Vec<u8>),
+    Float(f64),
+    CloseArray(usize),
+    CloseEmptyMap,
+    CloseProplist {
+        pairs: usize,
+        keep: Option<Vec<bool>>,
+    },
+}
+
+fn try_fast_decode<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    has_options: bool,
+) -> Option<NativeOutcome<'call>> {
+    use dreamvm_term::LexicalTermClass;
+
+    let options = if has_options {
+        parse_fast_decode_options(args)?
+    } else {
+        FastDecodeOptions::default()
+    };
+
+    let rem_bytes = (call.reductions_remaining() as usize)
+        .saturating_add(10)
+        .saturating_mul(options.bytes_per_red as usize);
+    let byte_limit = FAST_SLICE_BYTES_MAX.min(rem_bytes);
+
+    let parsed = args
+        .with_term_ref(0, |input| {
+            if !matches!(input.class()?, LexicalTermClass::Binary { .. }) {
+                return Ok(None);
+            }
+            let inner = input.with_binary_bytes(|bytes| {
+                if bytes.len() > byte_limit {
+                    return None;
+                }
+                let mut parser = Parser::new(options.dedupe_keys);
+                let mut ops = Vec::new();
+                let mut faults: Vec<Option<Vec<u8>>> = Vec::new();
+                loop {
+                    let event = match parser.step(bytes, usize::MAX) {
+                        Ok(Step::Event(event)) => event,
+                        Ok(Step::Yield) => return None,
+                        Ok(Step::Finished) => {
+                            let trailer_at =
+                                parser.finish(bytes, options.return_trailer).ok()?;
+                            let trailer = if let Some(at) = trailer_at {
+                                try_clone_bytes(&bytes[at..]).ok()?
+                            } else {
+                                Vec::new()
+                            };
+                            if faults.first().is_some_and(Option::is_some) {
+                                return None;
+                            }
+                            return Some((bytes.len(), ops, trailer));
+                        }
+                        Err(_) => return None,
+                    };
+                    match event {
+                        Event::Scalar(Scalar::OutOfRange(text)) => {
+                            if faults.try_reserve(1).is_err() || ops.try_reserve(1).is_err() {
+                                return None;
+                            }
+                            faults.push(Some(text));
+                            ops.push(FastDecodeOp::Null);
+                        }
+                        Event::Scalar(scalar) => {
+                            if faults.try_reserve(1).is_err() || ops.try_reserve(1).is_err() {
+                                return None;
+                            }
+                            faults.push(None);
+                            let op = match scalar {
+                                Scalar::Null => FastDecodeOp::Null,
+                                Scalar::True => FastDecodeOp::True,
+                                Scalar::False => FastDecodeOp::False,
+                                Scalar::String(s) => FastDecodeOp::String(s),
+                                Scalar::Int(v) => FastDecodeOp::Int(v),
+                                Scalar::BigInt(text) => FastDecodeOp::BigInt(text),
+                                Scalar::Float(v) => FastDecodeOp::Float(v),
+                                Scalar::OutOfRange(_) => unreachable!(),
+                            };
+                            ops.push(op);
+                        }
+                        Event::Key(name) => {
+                            if faults.try_reserve(1).is_err() || ops.try_reserve(1).is_err() {
+                                return None;
+                            }
+                            faults.push(None);
+                            ops.push(FastDecodeOp::String(name));
+                        }
+                        Event::CloseArray { len } => {
+                            if len > faults.len() || ops.try_reserve(1).is_err() {
+                                return None;
+                            }
+                            let start = faults.len() - len;
+                            let folded = faults[start..].iter_mut().find_map(Option::take);
+                            faults.truncate(start);
+                            faults.push(folded);
+                            ops.push(FastDecodeOp::CloseArray(len));
+                        }
+                        Event::CloseObject { pairs, keep } => {
+                            let consumed = pairs.saturating_mul(2);
+                            if consumed > faults.len() || ops.try_reserve(1).is_err() {
+                                return None;
+                            }
+                            if options.return_maps {
+                                if pairs > 0 {
+                                    // `NativeBuild` exposes `ordered_atom_map`, not binary-keyed
+                                    // `canonical_map`, so non-empty decoded JSON maps use
+                                    // `DecodeContinuation`.
+                                    return None;
+                                }
+                                faults.push(None);
+                                ops.push(FastDecodeOp::CloseEmptyMap);
+                            } else {
+                                let start = faults.len() - consumed;
+                                let folded = (0..pairs).find_map(|pair| {
+                                    let kept = keep
+                                        .as_deref()
+                                        .is_none_or(|k| k.get(pair).copied().unwrap_or(true));
+                                    if kept {
+                                        faults[start + pair * 2 + 1].take()
+                                    } else {
+                                        None
+                                    }
+                                });
+                                faults.truncate(start);
+                                faults.push(folded);
+                                ops.push(FastDecodeOp::CloseProplist { pairs, keep });
+                            }
+                        }
+                    }
+                }
+            })?;
+            Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(inner.flatten())
+        })
+        .ok()?
+        .ok()??;
+
+    let (byte_len, ops, trailer) = parsed;
+    let reductions = slice_reductions(byte_len, options.bytes_per_red);
+    let extra = reductions.saturating_sub(10);
+    if extra > call.reductions_remaining() {
+        return None;
+    }
+
+    let null_atom = options.null_atom;
+    let with_trailer = options.return_trailer && !trailer.is_empty();
+    let outcome = call
+        .return_built(args, &[], move |builder| {
+            let mut stack = Vec::new();
+            for op in ops {
+                match op {
+                    FastDecodeOp::Null => stack.push(builder.atom(null_atom.clone())?),
+                    FastDecodeOp::True => {
+                        stack.push(builder.atom(erly_symbols::Atom::known("true"))?)
+                    }
+                    FastDecodeOp::False => {
+                        stack.push(builder.atom(erly_symbols::Atom::known("false"))?)
+                    }
+                    FastDecodeOp::String(bytes) => stack.push(builder.binary(bytes)?),
+                    FastDecodeOp::Int(value) => stack.push(builder.signed_integer(value)?),
+                    FastDecodeOp::BigInt(text) => {
+                        let value = NumBigInt::parse_bytes(&text, 10)
+                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        stack.push(builder.bigint(value)?)
+                    }
+                    FastDecodeOp::Float(value) => stack.push(builder.float(value)?),
+                    FastDecodeOp::CloseArray(len) => {
+                        let start = stack.len().checked_sub(len).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?;
+                        let mut tail = builder.nil()?;
+                        for &item in stack[start..].iter().rev() {
+                            tail = builder.cons(item, tail)?;
+                        }
+                        stack.truncate(start);
+                        stack.push(tail);
+                    }
+                    FastDecodeOp::CloseEmptyMap => {
+                        stack.push(builder.ordered_atom_map(&[])?);
+                    }
+                    FastDecodeOp::CloseProplist { pairs, keep } => {
+                        let consumed = pairs.saturating_mul(2);
+                        let start = stack.len().checked_sub(consumed).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?;
+                        let mut list = builder.nil()?;
+                        for (index, entry) in stack[start..].chunks_exact(2).enumerate().rev() {
+                            if keep
+                                .as_deref()
+                                .is_none_or(|flags| flags.get(index).copied().unwrap_or(true))
+                            {
+                                let pair = builder.tuple(&[entry[0], entry[1]])?;
+                                list = builder.cons(pair, list)?;
+                            }
+                        }
+                        stack.truncate(start);
+                        let obj = builder.tuple(&[list])?;
+                        stack.push(obj);
+                    }
+                }
+            }
+            if stack.len() != 1 {
+                return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let result = stack[0];
+            if with_trailer {
+                let tag = builder.atom(erly_symbols::Atom::known("has_trailer"))?;
+                let trailer_bin = builder.binary(trailer)?;
+                let wrapped = builder.tuple(&[tag, result, trailer_bin])?;
+                builder.select(wrapped)
+            } else {
+                builder.select(result)
+            }
+        })
+        .ok()?;
+    if extra > 0 {
+        call.charge_extra_reductions(extra);
+    }
+    Some(outcome)
 }
 
 #[derive(Clone)]
@@ -498,36 +1361,7 @@ impl EncodeContinuation {
     }
 
     fn write_string(&mut self, bytes: &[u8]) -> Result<(), ()> {
-        let text = if self.options.force_utf8 {
-            String::from_utf8_lossy(bytes)
-        } else {
-            std::borrow::Cow::Borrowed(std::str::from_utf8(bytes).map_err(|_| ())?)
-        };
-        self.out.push(b'"');
-        for character in text.chars() {
-            match character {
-                '"' => self.out.extend_from_slice(br#"\""#),
-                '\\' => self.out.extend_from_slice(br#"\\"#),
-                '/' if self.options.escape_forward_slashes => self.out.extend_from_slice(br#"\/"#),
-                '\u{08}' => self.out.extend_from_slice(br#"\b"#),
-                '\u{0c}' => self.out.extend_from_slice(br#"\f"#),
-                '\n' => self.out.extend_from_slice(br#"\n"#),
-                '\r' => self.out.extend_from_slice(br#"\r"#),
-                '\t' => self.out.extend_from_slice(br#"\t"#),
-                value if value < '\u{20}' || (self.options.uescape && !value.is_ascii()) => {
-                    for unit in value.encode_utf16(&mut [0; 2]) {
-                        write!(self.out, "\\u{unit:04x}").expect("writing to Vec cannot fail");
-                    }
-                }
-                value => {
-                    let mut buffer = [0; 4];
-                    self.out
-                        .extend_from_slice(value.encode_utf8(&mut buffer).as_bytes());
-                }
-            }
-        }
-        self.out.push(b'"');
-        Ok(())
+        write_json_string(&mut self.out, &self.options, bytes)
     }
 
     fn raise_invalid(
