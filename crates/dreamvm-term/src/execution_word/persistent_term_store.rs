@@ -1203,6 +1203,136 @@ impl ResidentPersistentTermStoreVersion {
             .persistent_term_memory_bytes()
             .map_err(ResidentPersistentTermRejection::from)
     }
+
+    /// Borrow candidates under one exact key hash without cloning `Arc` roots.
+    ///
+    /// # Errors
+    /// Returns a typed rejection if HAMT candidate navigation fails.
+    #[doc(hidden)]
+    pub fn with_borrowed_candidates<R>(
+        &self,
+        exact_hash: u64,
+        visit: impl FnOnce(ResidentPersistentTermBorrowedCandidates<'_>) -> R,
+    ) -> Result<R, ResidentPersistentTermRejection> {
+        let candidates = self
+            .store
+            .borrowed_candidates(crate::otp_hamt::MapKeyHash64::from_raw(exact_hash))
+            .map_err(ResidentPersistentTermRejection::from)?;
+        Ok(visit(ResidentPersistentTermBorrowedCandidates {
+            candidates,
+        }))
+    }
+}
+
+/// Borrowed immutable persistent-term candidates under one exact key hash.
+#[doc(hidden)]
+pub struct ResidentPersistentTermBorrowedCandidates<'a> {
+    candidates: crate::otp_hamt::OtpHamtBorrowedCandidates<'a, PersistentRoot, PersistentRoot>,
+}
+
+impl ResidentPersistentTermBorrowedCandidates<'_> {
+    /// Number of same-hash candidates in this borrowed HAMT leaf.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.candidates.len()
+    }
+
+    /// Whether this borrowed HAMT leaf has no candidate entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.candidates.len() == 0
+    }
+
+    /// Compare candidate `index`'s key against `probe_key` with exact BEAM
+    /// equality (`=:=`) within `max_work` units, using `resolve_atom` to map
+    /// portable inline atoms into this VM's `AtomIndex` space without mutating
+    /// any atom table.
+    ///
+    /// # Errors
+    /// Returns `ResidentPersistentTermRejection::Invariant` on corrupt root state.
+    pub fn compare_candidate_key_bounded(
+        &self,
+        index: usize,
+        probe_key: &crate::RegionSetTermRef<'_>,
+        mut resolve_atom: impl FnMut(&erly_symbols::Atom) -> Option<crate::AtomIndex>,
+        max_work: usize,
+    ) -> Result<Option<(bool, usize)>, ResidentPersistentTermRejection> {
+        if max_work == 0 {
+            return Ok(None);
+        }
+        let Some(candidate) = self.candidates.get(index) else {
+            return Ok(None);
+        };
+        super::persistent_map::compare_persistent_root_key_bounded(
+            candidate.key(),
+            probe_key,
+            |atom, pidx| Ok(resolve_atom(atom).is_some_and(|resolved| resolved.index() == pidx)),
+            max_work,
+        )
+        .map_err(|()| ResidentPersistentTermRejection::Invariant)
+    }
+
+    /// Materialize candidate `index`'s value as an `ExecutionWord` without
+    /// allocating when inline or already bound as a `ResidentLiteralArea` in
+    /// `segment`. Returns `Ok(None)` when a compound value's literal area is
+    /// not yet bound in `segment`, letting the caller fall back once to
+    /// `ResidentPersistentTermHolder`.
+    ///
+    /// # Errors
+    /// Returns `ResidentPersistentTermRejection::Invariant` on invalid entry index
+    /// or malformed persisted value state.
+    pub fn materialize_candidate_value(
+        &self,
+        index: usize,
+        segment: &crate::RegionSetSegment<'_>,
+        mut resolve_atom: impl FnMut(&erly_symbols::Atom) -> Option<crate::AtomIndex>,
+    ) -> Result<Option<crate::ExecutionWord>, ResidentPersistentTermRejection> {
+        use super::persistent_map::PersistentRootProjection;
+
+        let candidate = self
+            .candidates
+            .get(index)
+            .ok_or(ResidentPersistentTermRejection::Invariant)?;
+        match candidate
+            .value()
+            .project()
+            .map_err(|_| ResidentPersistentTermRejection::Invariant)?
+        {
+            PersistentRootProjection::Inline(imm) => {
+                if let Some(value) = imm.as_small() {
+                    Ok(crate::ExecutionWord::small(value).ok())
+                } else if let Some(atom) = imm.as_atom() {
+                    Ok(resolve_atom(atom)
+                        .and_then(|idx| crate::ExecutionWord::atom(idx.index()).ok()))
+                } else if imm.is_nil() {
+                    Ok(Some(crate::ExecutionWord::nil()))
+                } else if imm.is_empty_tuple() {
+                    Ok(Some(crate::ExecutionWord::empty_tuple()))
+                } else {
+                    Ok(None)
+                }
+            }
+            PersistentRootProjection::Fragment { resolved, .. } => {
+                let Some(source) = candidate.value().persistent_term_source() else {
+                    return Ok(None);
+                };
+                if !source.is_published() {
+                    return Ok(None);
+                }
+                let Some(area) = source.publication.literal_area_for_admission() else {
+                    return Ok(None);
+                };
+                if !area.contains_public_root(resolved) {
+                    return Ok(None);
+                }
+                let Some(slot) = segment.bound_literal_area_slot(area) else {
+                    return Ok(None);
+                };
+                Ok(area.external_word_for_root(slot, resolved))
+            }
+            PersistentRootProjection::NestedMap => Ok(None),
+        }
+    }
 }
 
 fn owned_into_root(owned: OwnedTerm) -> PersistentRoot {

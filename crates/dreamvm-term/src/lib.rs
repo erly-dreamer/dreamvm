@@ -235,11 +235,11 @@ pub use execution_word::{
     ResidentEtsHashSelectedRoute, ResidentEtsHashSlotCursor, ResidentEtsHashSlotStep,
     ResidentEtsHashSnapshot, ResidentEtsHashSnapshotStep, ResidentEtsHashStatistics,
     ResidentEtsHashStoreVersion, ResidentEtsObjectCursor, ResidentEtsSetStoreRejection,
-    ResidentPersistentTermCohortMutationFailure, ResidentPersistentTermEraseFailure,
-    ResidentPersistentTermInfoCursor, ResidentPersistentTermInfoProgress,
-    ResidentPersistentTermLookupFailure, ResidentPersistentTermMutationFailure,
-    ResidentPersistentTermPutNewOutcome, ResidentPersistentTermRejection,
-    ResidentPersistentTermRelease, ResidentPersistentTermSnapshot,
+    ResidentPersistentTermBorrowedCandidates, ResidentPersistentTermCohortMutationFailure,
+    ResidentPersistentTermEraseFailure, ResidentPersistentTermInfoCursor,
+    ResidentPersistentTermInfoProgress, ResidentPersistentTermLookupFailure,
+    ResidentPersistentTermMutationFailure, ResidentPersistentTermPutNewOutcome,
+    ResidentPersistentTermRejection, ResidentPersistentTermRelease, ResidentPersistentTermSnapshot,
     ResidentPersistentTermSnapshotStep, ResidentPersistentTermStoreVersion,
 };
 

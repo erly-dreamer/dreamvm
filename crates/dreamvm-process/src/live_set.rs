@@ -619,11 +619,32 @@ pub(crate) struct LifecycleObservation {
     pub(crate) publication_entry_bytes: usize,
 }
 
+/// Cache-line-aligned wrapper preventing false sharing across adjacent shared atomics or locks.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub struct CacheAligned<T>(pub T);
+
+impl<T> core::ops::Deref for CacheAligned<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> core::ops::DerefMut for CacheAligned<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 struct ProcessPublication {
     domain: VmIdentityDomain,
-    shards: [RwLock<PublicationShard>; NUM_SHARDS],
-    next_generation: AtomicU64,
-    routes_enabled: AtomicBool,
+    shards: [CacheAligned<RwLock<PublicationShard>>; NUM_SHARDS],
+    next_generation: CacheAligned<AtomicU64>,
+    routes_enabled: CacheAligned<AtomicBool>,
     native_resource_domain: OnceLock<Arc<dreamvm_resources::NativeResourceDomain>>,
     close_observer: OnceLock<CloseObserver>,
     #[cfg(feature = "test-observability")]
@@ -636,9 +657,11 @@ impl ProcessPublication {
     fn new(domain: VmIdentityDomain) -> Self {
         Self {
             domain,
-            shards: core::array::from_fn(|_| RwLock::new(PublicationShard::default())),
-            next_generation: AtomicU64::new(1),
-            routes_enabled: AtomicBool::new(false),
+            shards: core::array::from_fn(|_| {
+                CacheAligned(RwLock::new(PublicationShard::default()))
+            }),
+            next_generation: CacheAligned(AtomicU64::new(1)),
+            routes_enabled: CacheAligned(AtomicBool::new(false)),
             native_resource_domain: OnceLock::new(),
             close_observer: OnceLock::new(),
             #[cfg(feature = "test-observability")]
@@ -662,9 +685,9 @@ impl ProcessPublication {
             fail_next_reservation,
         } = self;
         let _: &VmIdentityDomain = domain;
-        let _: &[RwLock<PublicationShard>; NUM_SHARDS] = shards;
-        let _: &AtomicU64 = next_generation;
-        let _: &AtomicBool = routes_enabled;
+        let _: &[CacheAligned<RwLock<PublicationShard>>; NUM_SHARDS] = shards;
+        let _: &CacheAligned<AtomicU64> = next_generation;
+        let _: &CacheAligned<AtomicBool> = routes_enabled;
         let _: &OnceLock<Arc<dreamvm_resources::NativeResourceDomain>> = native_resource_domain;
         let _: &OnceLock<CloseObserver> = close_observer;
         #[cfg(feature = "test-observability")]

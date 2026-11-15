@@ -186,11 +186,11 @@ pub use persistent_map::{PersistentRoot, PortableImmediate, PortableImmediateRej
 #[doc(hidden)]
 pub use persistent_map_store::{PersistentMapMutation, PersistentMapStore};
 pub use persistent_term_store::{
-    ResidentPersistentTermCohortMutationFailure, ResidentPersistentTermEraseFailure,
-    ResidentPersistentTermInfoCursor, ResidentPersistentTermInfoProgress,
-    ResidentPersistentTermLookupFailure, ResidentPersistentTermMutationFailure,
-    ResidentPersistentTermPutNewOutcome, ResidentPersistentTermRejection,
-    ResidentPersistentTermRelease, ResidentPersistentTermSnapshot,
+    ResidentPersistentTermBorrowedCandidates, ResidentPersistentTermCohortMutationFailure,
+    ResidentPersistentTermEraseFailure, ResidentPersistentTermInfoCursor,
+    ResidentPersistentTermInfoProgress, ResidentPersistentTermLookupFailure,
+    ResidentPersistentTermMutationFailure, ResidentPersistentTermPutNewOutcome,
+    ResidentPersistentTermRejection, ResidentPersistentTermRelease, ResidentPersistentTermSnapshot,
     ResidentPersistentTermSnapshotStep, ResidentPersistentTermStoreVersion,
 };
 pub use region_set::{

@@ -958,6 +958,196 @@ impl fmt::Debug for PersistentRoot {
     }
 }
 
+pub(super) fn compare_persistent_root_key_bounded(
+    root: &PersistentRoot,
+    probe_key: &crate::RegionSetTermRef<'_>,
+    mut match_inline_atom: impl FnMut(&Atom, u32) -> Result<bool, ()>,
+    max_work: usize,
+) -> Result<Option<(bool, usize)>, ()> {
+    use super::DecodedExecutionWord;
+    use super::fragment_storage::{DecodedFragmentStorageWord, FragmentStorageWord};
+    use super::structural_fragment::{
+        FragmentBackingV1, FragmentBinaryProjection, FragmentObjectShape, ResolvedFragmentRoot,
+    };
+
+    fn compare_fragment_word(
+        backing: &FragmentBackingV1,
+        frag_word: FragmentStorageWord,
+        probe: &crate::RegionSetTermRef<'_>,
+        work: &mut usize,
+        max_work: usize,
+        depth: usize,
+    ) -> Result<Option<bool>, ()> {
+        if *work >= max_work || depth > 8 {
+            return Ok(None);
+        }
+        *work += 1;
+        let probe_decoded = probe.execution_word().decode().map_err(|_| ())?;
+        match frag_word.decode().map_err(|_| ())? {
+            DecodedFragmentStorageWord::Small(v) => Ok(Some(
+                matches!(probe_decoded, DecodedExecutionWord::Small(pv) if pv == v),
+            )),
+            DecodedFragmentStorageWord::Atom(idx) => Ok(Some(
+                matches!(probe_decoded, DecodedExecutionWord::Atom(pidx) if pidx == idx),
+            )),
+            DecodedFragmentStorageWord::Nil => {
+                Ok(Some(matches!(probe_decoded, DecodedExecutionWord::Nil)))
+            }
+            DecodedFragmentStorageWord::EmptyTuple => Ok(Some(matches!(
+                probe_decoded,
+                DecodedExecutionWord::EmptyTuple
+            ))),
+            DecodedFragmentStorageWord::Local(reference) => {
+                if matches!(
+                    probe_decoded,
+                    DecodedExecutionWord::Small(_)
+                        | DecodedExecutionWord::Atom(_)
+                        | DecodedExecutionWord::Nil
+                        | DecodedExecutionWord::EmptyTuple
+                ) {
+                    return Ok(Some(false));
+                }
+                let resolved = backing.resolve_reference(reference).map_err(|_| ())?;
+                compare_fragment_object(backing, resolved, probe, work, max_work, depth + 1)
+            }
+            DecodedFragmentStorageWord::Header(_) => Err(()),
+        }
+    }
+
+    fn compare_fragment_object(
+        backing: &FragmentBackingV1,
+        resolved: ResolvedFragmentRoot,
+        probe: &crate::RegionSetTermRef<'_>,
+        work: &mut usize,
+        max_work: usize,
+        depth: usize,
+    ) -> Result<Option<bool>, ()> {
+        if *work >= max_work || depth > 8 {
+            return Ok(None);
+        }
+        match resolved.shape() {
+            FragmentObjectShape::Tuple => {
+                let fields = backing.object_fields(resolved).map_err(|_| ())?;
+                let Some(probe_arity) = probe.tuple_arity().map_err(|_| ())? else {
+                    return Ok(Some(false));
+                };
+                if probe_arity != fields.len() {
+                    return Ok(Some(false));
+                }
+                for (i, &field) in fields.iter().enumerate() {
+                    let cmp = probe
+                        .with_tuple_element(i, |child| {
+                            compare_fragment_word(backing, field, &child, work, max_work, depth)
+                        })
+                        .map_err(|_| ())?
+                        .ok_or(())??;
+                    match cmp {
+                        Some(true) => {}
+                        Some(false) => return Ok(Some(false)),
+                        None => return Ok(None),
+                    }
+                }
+                Ok(Some(true))
+            }
+            FragmentObjectShape::Cons => {
+                let fields = backing.object_fields(resolved).map_err(|_| ())?;
+                let [head_f, tail_f] = *fields else {
+                    return Err(());
+                };
+                let cmp = probe
+                    .with_cons(|p_head, p_tail| {
+                        let h =
+                            compare_fragment_word(backing, head_f, &p_head, work, max_work, depth)?;
+                        match h {
+                            Some(true) => compare_fragment_word(
+                                backing, tail_f, &p_tail, work, max_work, depth,
+                            ),
+                            other => Ok(other),
+                        }
+                    })
+                    .map_err(|_| ())?;
+                match cmp {
+                    Some(res) => res,
+                    None => Ok(Some(false)),
+                }
+            }
+            FragmentObjectShape::Binary => {
+                let FragmentBinaryProjection::Inline {
+                    kind: _,
+                    bit_len,
+                    data,
+                } = backing.binary_projection(resolved).map_err(|_| ())?
+                else {
+                    return Ok(None);
+                };
+                if !bit_len.is_multiple_of(8) || bit_len > 512 {
+                    return Ok(None);
+                }
+                let byte_len = (bit_len / 8) as usize;
+                let mut frag_bytes = [0_u8; 64];
+                for (w, word) in data.iter().enumerate() {
+                    let raw = word.scalar_payload_bits().to_be_bytes();
+                    let off = w * 8;
+                    if off >= byte_len {
+                        break;
+                    }
+                    let n = (byte_len - off).min(8);
+                    frag_bytes[off..off + n].copy_from_slice(&raw[..n]);
+                }
+                let matched = probe
+                    .with_binary_bytes(|p_bytes| p_bytes == &frag_bytes[..byte_len])
+                    .map_err(|_| ())?
+                    .unwrap_or(false);
+                Ok(Some(matched))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    if max_work == 0 {
+        return Ok(None);
+    }
+    let probe_decoded = probe_key.execution_word().decode().map_err(|_| ())?;
+    match root.project().map_err(|_| ())? {
+        PersistentRootProjection::Inline(imm) => {
+            let matched = if let Some(v) = imm.as_small() {
+                matches!(probe_decoded, DecodedExecutionWord::Small(pv) if pv == v)
+            } else if let Some(atom) = imm.as_atom() {
+                match probe_decoded {
+                    DecodedExecutionWord::Atom(pidx) => match_inline_atom(atom, pidx)?,
+                    _ => false,
+                }
+            } else if imm.is_nil() {
+                matches!(probe_decoded, DecodedExecutionWord::Nil)
+            } else if imm.is_empty_tuple() {
+                matches!(probe_decoded, DecodedExecutionWord::EmptyTuple)
+            } else {
+                return Ok(None);
+            };
+            Ok(Some((matched, 1)))
+        }
+        PersistentRootProjection::Fragment { backing, resolved } => {
+            if matches!(
+                probe_decoded,
+                DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::Nil
+                    | DecodedExecutionWord::EmptyTuple
+            ) {
+                return Ok(Some((false, 1)));
+            }
+            let mut work = 1_usize;
+            let Some(matched) =
+                compare_fragment_object(backing, resolved, probe_key, &mut work, max_work, 0)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some((matched, work)))
+        }
+        PersistentRootProjection::NestedMap => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::mem::{align_of, needs_drop, size_of};

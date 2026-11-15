@@ -5329,12 +5329,12 @@ fn lexical_peer_message_copy_reads_active_and_once_writable_windows() {
                     None,
                     |loan| {
                         loan.map(|loan| {
-                    for role in 0..3 {
-                        assert_eq!(loan.message_copy_words(role), Some(8),
+                            for role in 0..3 {
+                                assert_eq!(loan.message_copy_words(role), Some(8),
                             "a BinRef-backed occurrence retains its copy shell even when small");
-                    }
-                    loan.commit().unwrap()
-                })
+                            }
+                            loan.commit().unwrap()
+                        })
                     },
                 )
                 .unwrap()
@@ -6309,4 +6309,347 @@ fn rootless_unused_atom_is_resolved_after_constructing_pid() {
         .unwrap();
     assert_resident_pid(&owner, commit.exported_root, &pid);
     owner.close();
+}
+
+#[test]
+fn immediate_scalar_and_tuple_resident_copies_match_pricing_and_fragment_fallback() {
+    let domain = Domain::new();
+    let mut sender_young = FreshDirectInput::empty();
+    sender_young.capacity = 64;
+    let mut sender = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: sender_young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let mut receiver_young = FreshDirectInput::empty();
+    receiver_young.capacity = 64;
+    let mut receiver = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: receiver_young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let pid = domain.vm.mint_pid(12, 1).unwrap();
+    let atom = atom_registry::intern_atom(&Atom::known("ok"));
+    let scalars = [
+        ExecutionWord::small(42).unwrap(),
+        ExecutionWord::atom(atom.index()).unwrap(),
+        ExecutionWord::nil(),
+        ExecutionWord::empty_tuple(),
+        ExecutionWord::local_pid(pid.id(), pid.serial()).unwrap(),
+    ];
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let heap_alloc = Some(RegionSetIncomingMessageAllocation::new(64));
+
+    for scalar in scalars {
+        receiver
+            .with_prepared_resident_message_copy(
+                &sender,
+                &domain.lease,
+                &[scalar],
+                base,
+                heap_alloc,
+                |loan| {
+                    let loan = loan.expect("immediate scalar message loan fits");
+                    assert_eq!(loan.message_copy_words(0), Some(0));
+                    assert!(!loan.requires_fragment_slot());
+                    assert_eq!(loan.fragment_words(), 0);
+                    let commit = loan.commit().unwrap();
+                    assert_eq!(commit.exported_root, scalar);
+                    assert_eq!(commit.allocation_words, 0);
+                    assert_eq!(commit.constructed_objects, 0);
+                    assert!(commit.fragment_span.is_none());
+                },
+            )
+            .unwrap();
+        receiver
+            .with_prepared_resident_graph_copy(&sender, &domain.lease, &[scalar], base, |loan| {
+                let loan = loan.expect("immediate scalar graph loan fits");
+                assert_eq!(loan.message_copy_words(0), None);
+                assert!(!loan.requires_fragment_slot());
+                let commit = loan.commit().unwrap();
+                assert_eq!(commit.exported_root, scalar);
+                assert_eq!(commit.allocation_words, 0);
+            })
+            .unwrap();
+    }
+
+    let tuple_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let elements = [
+            builder.small(7)?,
+            builder.atom(Atom::known("ok"))?,
+            builder.nil()?,
+            builder.tuple(&[])?,
+        ];
+        let tuple = builder.tuple(&elements)?;
+        builder.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |name| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&name)),
+        0,
+        0,
+    )
+    .unwrap();
+    let source_tuple = sender
+        .install_prepared_term_build(&domain.lease, Box::new([]), base, tuple_plan)
+        .unwrap()
+        .exported_root;
+
+    receiver
+        .with_prepared_resident_message_copy(
+            &sender,
+            &domain.lease,
+            &[source_tuple],
+            base,
+            heap_alloc,
+            |loan| {
+                let loan = loan.expect("on-heap immediate tuple copy fits");
+                assert_eq!(loan.message_copy_words(0), Some(5));
+                assert!(!loan.requires_fragment_slot());
+                assert_eq!(loan.fragment_words(), 0);
+                let commit = loan.commit().unwrap();
+                assert_eq!(commit.allocation_words, 5);
+                assert_eq!(commit.constructed_objects, 1);
+                assert!(commit.fragment_span.is_none());
+                commit.exported_root
+            },
+        )
+        .map(|copied| {
+            receiver
+                .with_owner_term_ref(copied, |term| {
+                    assert_eq!(term.tuple_arity().unwrap(), Some(4));
+                    assert_eq!(
+                        term.with_tuple_element(0, |el| el.as_small()).unwrap(),
+                        Some(Some(7))
+                    );
+                    assert_eq!(
+                        term.with_tuple_element(1, |el| el.as_atom()).unwrap(),
+                        Some(Ok(Some(Atom::known("ok"))))
+                    );
+                    assert_eq!(
+                        term.with_tuple_element(2, |el| el.is_nil()).unwrap(),
+                        Some(true)
+                    );
+                    assert_eq!(
+                        term.with_tuple_element(3, |el| el.tuple_arity()).unwrap(),
+                        Some(Ok(Some(0)))
+                    );
+                })
+                .unwrap();
+        })
+        .unwrap();
+
+    receiver
+        .with_prepared_resident_message_copy(
+            &sender,
+            &domain.lease,
+            &[source_tuple],
+            base,
+            None,
+            |loan| {
+                let loan = loan.expect("off-heap immediate tuple falls back to fragment cursor");
+                assert_eq!(loan.message_copy_words(0), Some(5));
+                assert!(loan.requires_fragment_slot());
+                assert_eq!(loan.fragment_words(), 5);
+                let commit = loan.commit().unwrap();
+                assert_eq!(commit.allocation_words, 5);
+                assert_eq!(commit.fragment_words, 5);
+                assert!(commit.fragment_span.is_some());
+                commit.exported_root
+            },
+        )
+        .map(|copied| {
+            receiver
+                .with_owner_term_ref(copied, |term| {
+                    assert_eq!(term.tuple_arity().unwrap(), Some(4));
+                    assert_eq!(
+                        term.with_tuple_element(0, |el| el.as_small()).unwrap(),
+                        Some(Some(7))
+                    );
+                })
+                .unwrap();
+        })
+        .unwrap();
+
+    sender.close();
+    receiver.close();
+}
+
+#[test]
+fn ets_borrowed_candidate_element_and_persistent_term_bound_literal_fast_paths() {
+    // 1. ResidentEtsHashBorrowedCandidates::copy_candidate_element_in_young_cursor
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let make_pair = |a: i64, b: i64| -> OwnedTerm {
+        let (root, _probe) = fragments.tuple_root(&[a, b]);
+        root.into_persistent_term_owned().unwrap()
+    };
+
+    let ets = crate::ResidentEtsHashStoreVersion::new(domain.vm.clone());
+    let ets = match ets.query(0xA1).unwrap().prepare_missing_insert(
+        OwnedTerm::portable_small(1).unwrap(),
+        vec![make_pair(1, 100)],
+        0,
+    ) {
+        Ok(p) => p.into_version(),
+        Err(_) => panic!("single insert prepares"),
+    };
+    let ets = match ets.query(0xB2).unwrap().prepare_missing_insert(
+        OwnedTerm::portable_small(2).unwrap(),
+        vec![make_pair(2, 200), make_pair(2, 300)],
+        0,
+    ) {
+        Ok(p) => p.into_version(),
+        Err(_) => panic!("bag insert prepares"),
+    };
+
+    let mut heap_young = FreshDirectInput::empty();
+    heap_young.capacity = 64;
+    let mut heap = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: heap_young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 4,
+        },
+    )
+    .unwrap();
+    let (single_el, out_of_range, bag_list) = {
+        let mut seg_state = RegionSetSegmentState::default();
+        let mut segment = heap.open_segment(&mut seg_state);
+        let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+        let single_cands = ets.borrowed_candidates(0xA1).unwrap();
+        let single_el = single_cands
+            .copy_candidate_element_in_young_cursor(0, 1, true, &mut cursor)
+            .unwrap()
+            .unwrap();
+        let out_of_range = single_cands
+            .copy_candidate_element_in_young_cursor(0, 2, true, &mut cursor)
+            .unwrap();
+        let bag_cands = ets.borrowed_candidates(0xB2).unwrap();
+        let bag_list = bag_cands
+            .copy_candidate_element_in_young_cursor(0, 1, false, &mut cursor)
+            .unwrap()
+            .unwrap();
+        cursor.commit().unwrap();
+        (single_el, out_of_range, bag_list)
+    };
+    assert_eq!(single_el, ExecutionWord::small(100).unwrap());
+    assert_eq!(out_of_range, None);
+    heap.with_owner_term_ref(bag_list, |list| {
+        list.with_cons(|head, tail| {
+            assert_eq!(head.as_small(), Some(200));
+            tail.with_cons(|head2, tail2| {
+                assert_eq!(head2.as_small(), Some(300));
+                assert!(tail2.is_nil());
+            })
+            .unwrap()
+            .unwrap();
+        })
+        .unwrap()
+        .unwrap();
+    })
+    .unwrap();
+
+    // 2. ResidentPersistentTermBorrowedCandidates: key comparison + bound literal reuse
+    let key_atom = Atom::known("pt_borrowed_key");
+    let exact_hash = crate::exact_hash_atom(&key_atom);
+    let key_atom_idx = atom_registry::intern_atom(&key_atom);
+    let (literal_val, _probe) = fragments.tuple_root(&[7, 9]);
+    let mutation =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(
+                OwnedTerm::portable_atom(key_atom.clone()),
+                literal_val.into_persistent_term_owned().unwrap(),
+            )
+            .unwrap();
+    let published_area = mutation
+        .candidate_literal_area()
+        .expect("the binding has an original literal area")
+        .clone();
+    published_area.enable_admission().unwrap();
+    let pt_version = mutation.into_version().unwrap();
+
+    let probe_word = ExecutionWord::atom(key_atom_idx.index()).unwrap();
+    let cmp = pt_version
+        .with_borrowed_candidates(exact_hash, |candidates| {
+            assert_eq!(candidates.len(), 1);
+            let mut cmp = None;
+            heap.with_owner_term_ref(probe_word, |r| {
+                cmp = Some(
+                    candidates
+                        .compare_candidate_key_bounded(
+                            0,
+                            &r,
+                            |a| (a == &key_atom).then(|| key_atom_idx.clone()),
+                            64,
+                        )
+                        .unwrap(),
+                );
+            })
+            .unwrap();
+            cmp
+        })
+        .unwrap();
+    let unbound_val = {
+        let mut seg_state = RegionSetSegmentState::default();
+        let segment = heap.open_segment(&mut seg_state);
+        pt_version
+            .with_borrowed_candidates(exact_hash, |candidates| {
+                candidates
+                    .materialize_candidate_value(0, &segment, |a| {
+                        (a == &key_atom).then(|| key_atom_idx.clone())
+                    })
+                    .unwrap()
+            })
+            .unwrap()
+    };
+    assert_eq!(cmp, Some(Some((true, 1))));
+    assert!(unbound_val.is_none());
+
+    // Bind the literal area once, then verify subsequent materialization returns the exact same word!
+    let selected = pt_version
+        .lookup(OwnedTerm::portable_atom(key_atom.clone()))
+        .unwrap()
+        .unwrap();
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![selected],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let bound_word = heap
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    let rebound_val = {
+        let mut seg_state = RegionSetSegmentState::default();
+        let segment = heap.open_segment(&mut seg_state);
+        pt_version
+            .with_borrowed_candidates(exact_hash, |candidates| {
+                candidates
+                    .materialize_candidate_value(0, &segment, |a| {
+                        (a == &key_atom).then(|| key_atom_idx.clone())
+                    })
+                    .unwrap()
+            })
+            .unwrap()
+    };
+    assert_eq!(rebound_val, Some(bound_word));
+    heap.close();
 }

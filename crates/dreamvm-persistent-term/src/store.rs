@@ -306,6 +306,21 @@ impl PersistentTermTable {
         self.snapshot_version().lookup(key)
     }
 
+    /// Borrow candidates in one coherent current version under an exact key
+    /// hash without cloning per-entry `Arc` roots or allocating `OwnedTerm`.
+    ///
+    /// # Errors
+    /// Returns a typed rejection if HAMT navigation fails.
+    #[doc(hidden)]
+    pub fn with_borrowed_candidates<R>(
+        &self,
+        exact_hash: u64,
+        visit: impl FnOnce(dreamvm_term::ResidentPersistentTermBorrowedCandidates<'_>) -> R,
+    ) -> Result<R, ResidentPersistentTermRejection> {
+        self.snapshot_version()
+            .with_borrowed_candidates(exact_hash, visit)
+    }
+
     /// Atomically install one key-value pair unless the value is exactly equal.
     ///
     /// An exactly equal candidate preserves the original immutable entry.
@@ -1111,5 +1126,56 @@ mod tests {
         );
         table.put(small(2), small(20)).unwrap();
         assert_eq!(table.info().unwrap().0, 2);
+    }
+
+    #[test]
+    fn table_with_borrowed_candidates_exposes_inline_entries() {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let table = PersistentTermTable::new_in_domain(owner.fragment_publication_domain());
+        table.put(small(42), small(110)).unwrap();
+
+        let proof = dreamvm_term::execution_word_proof();
+        let key_word = proof.small(42).unwrap();
+        let expected_value = proof.small(110).unwrap();
+        let mut heap = dreamvm_term::RegionSetOwner::new_empty(&lease).unwrap();
+        let exact_hash = heap
+            .with_owner_term_ref(key_word, |r| r.exact_hash().unwrap())
+            .unwrap();
+        let matched = table
+            .with_borrowed_candidates(exact_hash, |candidates| {
+                assert_eq!(candidates.len(), 1);
+                assert!(!candidates.is_empty());
+                let mut cmp = None;
+                heap.with_owner_term_ref(key_word, |r| {
+                    cmp = Some(
+                        candidates
+                            .compare_candidate_key_bounded(0, &r, |_| None, 64)
+                            .unwrap(),
+                    );
+                })
+                .unwrap();
+                cmp
+            })
+            .unwrap();
+        let value = {
+            let mut seg_state = dreamvm_term::RegionSetSegmentState::default();
+            let segment = heap.open_segment(&mut seg_state);
+            table
+                .with_borrowed_candidates(exact_hash, |candidates| {
+                    candidates
+                        .materialize_candidate_value(0, &segment, |_| None)
+                        .unwrap()
+                })
+                .unwrap()
+        };
+        assert_eq!(matched, Some(Some((true, 1))));
+        assert_eq!(value, Some(expected_value));
+        assert!(
+            table
+                .with_borrowed_candidates(exact_hash ^ 1, |candidates| candidates.is_empty())
+                .unwrap()
+        );
+        drop(heap);
     }
 }

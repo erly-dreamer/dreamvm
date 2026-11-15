@@ -194,6 +194,14 @@ impl YoungCursor<'_> {
         self.copy_cursor_value(CopyValue::Root(root))
     }
 
+    pub(in crate::execution_word) fn copy_fragment_word(
+        &mut self,
+        source: &SharedFragmentRoot,
+        word: FragmentStorageWord,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        self.copy_cursor_value(CopyValue::Word { source, word })
+    }
+
     #[inline]
     fn copy_cursor_value(
         &mut self,

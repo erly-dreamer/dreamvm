@@ -14682,6 +14682,7 @@ struct ProcessRareOwnerFlight {
     fiber_wake_timer: Option<DreamRef>,
 }
 struct ProcessRareOwnerForward {
+    flight: Vec<ProcessRareOwnerFlight>,
     trace: Option<crate::selected_message_trace_roots::SelectedMessageTraceRootBanksForward>,
     send: Option<crate::ResidentSendSourceDetachSessionOwnerTransferStorage>,
     native: Option<crate::ResidentNativeMailboxDetachSessionForward>,
@@ -14734,8 +14735,16 @@ impl ProcessRareStateBox {
             Some((f, i)) => (Some(f), Some(i)),
             None => (None, None),
         };
+        let mut flight = Vec::new();
+        flight
+            .try_reserve_exact(1)
+            .map_err(|_| dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        if flight.capacity() != 1 {
+            return Err(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation);
+        }
         Ok((
             ProcessRareOwnerForward {
+                flight,
                 trace: trace_forward,
                 send: send_forward,
                 native: native_forward,
@@ -14752,7 +14761,7 @@ impl ProcessRareStateBox {
         self,
         storage: ProcessRareOwnerForward,
         inverse: &mut ProcessRareOwnerInverse,
-    ) -> ProcessRareOwnerFlight {
+    ) -> Box<[ProcessRareOwnerFlight; 1]> {
         let boxed: Box<[ProcessRareState]> = self.0;
         let mut original = boxed.into_vec();
         let payload = original.pop().expect("one original rare-state allocation");
@@ -14842,7 +14851,7 @@ impl ProcessRareStateBox {
             (None, None, None) => None,
             _ => panic!("message trace roots retain their prepared owner transfer"),
         };
-        ProcessRareOwnerFlight {
+        let flight = ProcessRareOwnerFlight {
             timer_cancellations,
             recipient_bif_timers,
             paused_receive_timer,
@@ -14900,7 +14909,13 @@ impl ProcessRareStateBox {
             pending_internal_system_tasks,
             fiber_park,
             fiber_wake_timer,
-        }
+        };
+        let mut boxed_flight = storage.flight;
+        boxed_flight.push(flight);
+        let Ok(boxed_flight) = boxed_flight.into_boxed_slice().try_into() else {
+            unreachable!("pre-reserved capacity-1 ProcessRareOwnerFlight box");
+        };
+        boxed_flight
     }
 }
 impl ProcessRareOwnerFlight {
@@ -15133,8 +15148,9 @@ pub struct ProcessOwnerTransfer {
     synchronous_port_call: bool,
     initial_call: Option<(AtomIndex, AtomIndex, u32)>,
     reductions: u64,
-    rare: Option<ProcessRareOwnerFlight>,
+    rare: Option<Box<[ProcessRareOwnerFlight; 1]>>,
 }
+const _: () = assert!(core::mem::size_of::<ProcessOwnerTransfer>() <= 1024);
 /// Complete preadmitted lifecycle conversion storage while source stays intact.
 #[doc(hidden)]
 pub struct ProcessOwnerTransferStorage {
@@ -15263,7 +15279,7 @@ impl ProcessOwnerTransfer {
     pub fn pending_work_limits(&self) -> PendingWorkLimits {
         self.rare
             .as_ref()
-            .and_then(|rare| rare.pending_work_limits)
+            .and_then(|rare| rare[0].pending_work_limits)
             .unwrap_or_default()
     }
     /// Qualify retained lower holders and preadmit destination rare storage.
@@ -15279,7 +15295,7 @@ impl ProcessOwnerTransfer {
         let rare = self
             .rare
             .as_ref()
-            .map(|rare| rare.prepare_owner_restore_storage(scope, lease))
+            .map(|rare| rare[0].prepare_owner_restore_storage(scope, lease))
             .transpose()?;
         Ok(ProcessOwnerRollbackStorage { rare })
     }
@@ -15291,7 +15307,7 @@ impl ProcessOwnerTransfer {
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         if let Some(rare) = &self.rare {
-            rare.validate_owner_restore(scope, lease)?;
+            rare[0].validate_owner_restore(scope, lease)?;
         }
         Ok(())
     }
@@ -15327,7 +15343,10 @@ impl ProcessOwnerTransfer {
             rare,
         } = self;
         let rare = match (rare, inverse.rare) {
-            (Some(rare), Some(inverse)) => Some(rare.into_prepared_owner_restore(inverse)),
+            (Some(rare), Some(inverse)) => {
+                let [rare] = *rare;
+                Some(rare.into_prepared_owner_restore(inverse))
+            }
             (None, None) => None,
             _ => panic!("original rare state and restore storage must match"),
         };
@@ -17705,6 +17724,29 @@ mod alias_entry_tests {
         );
         let foreign = VmIdentityDomain::new().mint_ref([7, 0, 0]).unwrap();
         assert!(entries.get_key_value(&foreign).is_none());
+    }
+}
+
+#[cfg(test)]
+mod owner_transfer_layout_tests {
+    use super::*;
+
+    #[test]
+    fn owner_transfer_and_cache_aligned_layout_bounds() {
+        let transfer_bytes = core::mem::size_of::<ProcessOwnerTransfer>();
+        assert!(
+            transfer_bytes <= 1024,
+            "ProcessOwnerTransfer exceeded 1024 bytes: {transfer_bytes}"
+        );
+        eprintln!("ProcessOwnerTransfer size = {transfer_bytes} bytes");
+        assert_eq!(
+            core::mem::align_of::<crate::live_set::CacheAligned<core::sync::atomic::AtomicU64>>(),
+            64
+        );
+        assert_eq!(
+            core::mem::size_of::<crate::live_set::CacheAligned<core::sync::atomic::AtomicU64>>(),
+            64
+        );
     }
 }
 

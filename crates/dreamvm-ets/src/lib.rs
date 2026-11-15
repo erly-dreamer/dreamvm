@@ -41,8 +41,9 @@ pub mod selected_literal_build;
 mod types;
 
 pub use selected_ordered_store::{
-    ResidentEtsOrderedCandidate, ResidentEtsOrderedCommitFailure, ResidentEtsOrderedCommitOutcome,
-    ResidentEtsOrderedMissingRoute, ResidentEtsOrderedMutationKind, ResidentEtsOrderedObjectCursor,
+    ResidentEtsOrderedBorrowedLookup, ResidentEtsOrderedCandidate, ResidentEtsOrderedCommitFailure,
+    ResidentEtsOrderedCommitOutcome, ResidentEtsOrderedMissingRoute,
+    ResidentEtsOrderedMutationKind, ResidentEtsOrderedObjectCursor,
     ResidentEtsOrderedPrepareFailure, ResidentEtsOrderedPreparedVersion,
     ResidentEtsOrderedQueryRoute, ResidentEtsOrderedQueryStep, ResidentEtsOrderedRejection,
     ResidentEtsOrderedRouteFailure, ResidentEtsOrderedSelectedRoute,

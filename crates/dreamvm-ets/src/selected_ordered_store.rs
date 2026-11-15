@@ -1623,6 +1623,16 @@ impl ResidentEtsOrderedTablePrepareFailure {
     }
 }
 
+/// One bounded borrowed lookup outcome on a [`ResidentEtsOrderedTable`].
+#[doc(hidden)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResidentEtsOrderedBorrowedLookup<R> {
+    /// Lookup completed within the bounded comparison limit; `Some(R)` on hit, `None` on miss.
+    Decided(Option<R>),
+    /// Comparison limit reached or comparator declined inline comparison; fall back to full route.
+    Fallback,
+}
+
 /// One selected ordered-set publication owner.
 pub struct ResidentEtsOrderedTable {
     table: TableId,
@@ -1631,6 +1641,50 @@ pub struct ResidentEtsOrderedTable {
 }
 
 impl ResidentEtsOrderedTable {
+    /// Descend the current AVL tree directly against borrowed node keys without
+    /// cloning per-node `Arc` handles or reserving route vectors, stopping at
+    /// 64 comparisons (`Fallback`) or returning `Decided(None)` / `Decided(Some(r))`.
+    ///
+    /// # Errors
+    /// Propagates any error returned by `compare` or `on_found`.
+    ///
+    /// # Panics
+    /// Panics if the table publication lock is poisoned.
+    #[doc(hidden)]
+    pub fn with_borrowed_lookup<R, E>(
+        &self,
+        mut compare: impl FnMut(&OwnedTerm) -> Result<Option<Ordering>, E>,
+        on_found: impl FnOnce(&OwnedTerm, &[OwnedTerm]) -> Result<R, E>,
+    ) -> Result<ResidentEtsOrderedBorrowedLookup<R>, E> {
+        const MAX_BORROWED_COMPARISONS: usize = 64;
+        let root = self
+            .publication
+            .read()
+            .expect("selected ordered ETS publication poisoned")
+            .version
+            .root
+            .clone();
+        let mut current = root.as_deref();
+        let mut comparisons = 0_usize;
+        while let Some(node) = current {
+            if comparisons >= MAX_BORROWED_COMPARISONS {
+                return Ok(ResidentEtsOrderedBorrowedLookup::Fallback);
+            }
+            comparisons += 1;
+            let Some(ordering) = compare(&node.key)? else {
+                return Ok(ResidentEtsOrderedBorrowedLookup::Fallback);
+            };
+            match ordering {
+                Ordering::Equal => {
+                    return on_found(&node.key, &node.objects)
+                        .map(|result| ResidentEtsOrderedBorrowedLookup::Decided(Some(result)));
+                }
+                Ordering::Less => current = node.left.as_deref(),
+                Ordering::Greater => current = node.right.as_deref(),
+            }
+        }
+        Ok(ResidentEtsOrderedBorrowedLookup::Decided(None))
+    }
     /// Publish an empty version only against the exact observed generation.
     /// The displaced version remains owned by the caller for postlease cleanup.
     pub(crate) fn commit_clear(
@@ -2952,5 +3006,67 @@ mod tests {
             }
             _ => panic!("seat must be available again after dropping cursor2"),
         }
+    }
+
+    #[test]
+    fn borrowed_lookup_hits_misses_and_respects_bounded_comparisons() {
+        let domain = VmIdentityDomain::new();
+        let table = ResidentEtsOrderedTable::new(TableId(77), domain.clone());
+        let mut version = ResidentEtsOrderedStoreVersion::new(domain);
+        version = insert(&version, &[], 5, 50);
+        version = insert(&version, &[Ordering::Less], 3, 30);
+        version = insert(&version, &[Ordering::Greater], 8, 80);
+        table.publication.write().unwrap().version = version;
+
+        let lookup_i64 = |target: i64| {
+            table
+                .with_borrowed_lookup(
+                    |key| {
+                        let k = key.as_portable_small().expect("small key");
+                        Ok::<_, ()>(Some(target.cmp(&k)))
+                    },
+                    |_, objects| Ok(objects[0].as_portable_small()),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            lookup_i64(3),
+            ResidentEtsOrderedBorrowedLookup::Decided(Some(Some(30)))
+        );
+        assert_eq!(
+            lookup_i64(8),
+            ResidentEtsOrderedBorrowedLookup::Decided(Some(Some(80)))
+        );
+        assert_eq!(
+            lookup_i64(6),
+            ResidentEtsOrderedBorrowedLookup::Decided(None)
+        );
+        // Comparator declining inline comparison triggers Fallback.
+        let declined: ResidentEtsOrderedBorrowedLookup<()> = table
+            .with_borrowed_lookup(|_| Ok::<_, ()>(None), |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(declined, ResidentEtsOrderedBorrowedLookup::Fallback);
+
+        // Deep chain exceeding 64 comparisons falls back cleanly without error.
+        let mut deep_root: Link = None;
+        for k in (1..=70_i64).rev() {
+            deep_root = Some(ResidentEtsOrderedNode::new(
+                small(k),
+                Arc::from([small(k * 10)]),
+                None,
+                deep_root,
+            ));
+        }
+        table.publication.write().unwrap().version.root = deep_root;
+        let overflowed = table
+            .with_borrowed_lookup(
+                |key| {
+                    let k = key.as_portable_small().expect("small key");
+                    Ok::<_, ()>(Some(70_i64.cmp(&k)))
+                },
+                |_, objects| Ok(objects[0].as_portable_small()),
+            )
+            .unwrap();
+        assert_eq!(overflowed, ResidentEtsOrderedBorrowedLookup::Fallback);
     }
 }

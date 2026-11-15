@@ -1345,7 +1345,7 @@ fn qualify_word_slow(
 }
 
 #[inline(always)]
-fn finish_young_direct_object(
+pub(super) fn finish_young_direct_object(
     core: &mut RegionSetCore,
     start: usize,
     words: usize,

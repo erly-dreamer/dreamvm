@@ -84,9 +84,16 @@ enum PreparedResidentGraphCopy<'a> {
         commit: RegionSetTermBuildCommit,
         single_copy_words: Option<usize>,
     },
+    DirectImmediateTuple {
+        destination: &'a mut RegionSetOwner,
+        source_words: &'a [ObjectStorageWord],
+        include_outputs: bool,
+        single_copy_words: Option<usize>,
+    },
     Unchanged {
         destination: &'a mut RegionSetOwner,
         outputs: RegionSetTermBuildOutputs,
+        single_copy_words: Option<usize>,
     },
 }
 
@@ -120,10 +127,17 @@ impl RegionSetGraphCopyCommitLoan<'_> {
         match &self.prepared {
             PreparedResidentGraphCopy::Cursor {
                 single_copy_words, ..
+            }
+            | PreparedResidentGraphCopy::DirectImmediateTuple {
+                single_copy_words, ..
             } if self.message_copy_words.is_none() => {
                 (role == 0).then_some(*single_copy_words).flatten()
             }
-            PreparedResidentGraphCopy::Unchanged { outputs, .. } if role < outputs.len() => Some(0),
+            PreparedResidentGraphCopy::Unchanged {
+                outputs,
+                single_copy_words,
+                ..
+            } if role < outputs.len() => *single_copy_words,
             _ => self.message_copy_words.as_ref()?.get(role).copied(),
         }
     }
@@ -134,7 +148,8 @@ impl RegionSetGraphCopyCommitLoan<'_> {
         match &self.prepared {
             PreparedResidentGraphCopy::Graph { stage, .. } => stage.fragment_span.is_some(),
             PreparedResidentGraphCopy::Cursor { commit, .. } => commit.fragment_span.is_some(),
-            PreparedResidentGraphCopy::Unchanged { .. } => false,
+            PreparedResidentGraphCopy::DirectImmediateTuple { .. }
+            | PreparedResidentGraphCopy::Unchanged { .. } => false,
         }
     }
 
@@ -150,6 +165,7 @@ impl RegionSetGraphCopyCommitLoan<'_> {
             }
             PreparedResidentGraphCopy::Cursor { commit, .. } => commit.fragment_words,
             PreparedResidentGraphCopy::Graph { .. }
+            | PreparedResidentGraphCopy::DirectImmediateTuple { .. }
             | PreparedResidentGraphCopy::Unchanged { .. } => 0,
         }
     }
@@ -196,9 +212,50 @@ impl RegionSetGraphCopyCommitLoan<'_> {
                 debug_assert_eq!(report.allocation_words, commit.allocation_words);
                 Ok(commit)
             }
+            PreparedResidentGraphCopy::DirectImmediateTuple {
+                destination,
+                source_words,
+                include_outputs,
+                ..
+            } => {
+                destination
+                    .validate_term_publication(self.lease)
+                    .map_err(RegionSetTermBuildRejection::TermDomain)?;
+                let words = source_words.len();
+                let core = destination
+                    .core
+                    .as_mut()
+                    .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                let start = core.descriptor.young_len;
+                let end = start + words;
+                core.young.words[start..end].copy_from_slice(source_words);
+                let exported_root = super::segment::finish_young_direct_object(
+                    core,
+                    start,
+                    words,
+                    DirectStartShape::Boxed,
+                    DirectKind::Boxed,
+                )?;
+                let cohort_outputs =
+                    include_outputs.then(|| RegionSetTermBuildOutputs::from_buf([exported_root]));
+                Ok(RegionSetTermBuildCommit {
+                    cohort_outputs,
+                    rewritten_existing_roots: None,
+                    exported_root,
+                    constructed_objects: 1,
+                    constructed_words: words,
+                    allocation_words: words,
+                    fragment_words: 0,
+                    fragment_span: None,
+                    replacement_young_binary_words: self.binary_base.young_binary_words,
+                    replacement_old_binary_words: self.binary_base.old_binary_words,
+                    retirement_incident: false,
+                })
+            }
             PreparedResidentGraphCopy::Unchanged {
                 destination,
                 outputs,
+                ..
             } => {
                 destination
                     .validate_term_publication(self.lease)
@@ -2102,12 +2159,93 @@ impl RegionSetOwner {
                 .shallow_validate_root_word(&source_identity, *root)
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
         }
+        if let [word] = roots
+            && matches!(
+                word.decode(),
+                Ok(DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::EmptyTuple
+                    | DecodedExecutionWord::Nil
+                    | DecodedExecutionWord::LocalPid { .. })
+            )
+        {
+            if self
+                .core
+                .as_ref()
+                .is_none_or(|core| core.validate_geometry().is_err())
+            {
+                return Ok(callback(None));
+            }
+            let outputs = RegionSetTermBuildOutputs::from_buf([*word]);
+            let single_copy_words =
+                matches!(purpose, ResidentGraphCopyPurpose::Message(_)).then_some(0);
+            return Ok(callback(Some(RegionSetGraphCopyCommitLoan {
+                _source: Some(source_owner),
+                lease,
+                prepared: PreparedResidentGraphCopy::Unchanged {
+                    destination: self,
+                    outputs,
+                    single_copy_words,
+                },
+                binary_base,
+                message_copy_words: None,
+            })));
+        }
         let source = LiveB5Source::open_region_set_detach(source_owner)
             .map_err(map_term_build_relocation_rejection)?;
         match Self::measure_tuple_copy(&source, roots, None, &mut 0)? {
             TupleCopyMeasure::OtherGraph => {}
             TupleCopyMeasure::Miss => return Ok(callback(None)),
             TupleCopyMeasure::Ready(copy) => {
+                let placement = match purpose {
+                    ResidentGraphCopyPurpose::Ordinary => HeapObjectPlacement::Heap,
+                    ResidentGraphCopyPurpose::Message(allocation) => allocation
+                        .map_or(HeapObjectPlacement::Fragment, |allocation| {
+                            allocation.placement(Some(copy.words))
+                        }),
+                };
+                if placement == HeapObjectPlacement::Heap {
+                    let Some(core) = self.core.as_ref() else {
+                        return Ok(callback(None));
+                    };
+                    if core.validate_geometry().is_err() {
+                        return Ok(callback(None));
+                    }
+                    let young_limit = if core.descriptor.old_capacity == 0 {
+                        core.descriptor.young_capacity
+                    } else {
+                        core.descriptor.young_capacity.min(
+                            core.descriptor
+                                .old_capacity
+                                .saturating_sub(core.descriptor.old_len),
+                        )
+                    };
+                    let start = core.descriptor.young_len;
+                    let end = start
+                        .checked_add(copy.words)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    if end > young_limit || !collection::direct_tail_fits(core.descriptor, end) {
+                        return Ok(callback(None));
+                    }
+                    let source_words = &source.core.direct(copy.source_space).words
+                        [copy.source_start..copy.source_start + copy.words];
+                    return Ok(callback(Some(RegionSetGraphCopyCommitLoan {
+                        _source: Some(source_owner),
+                        lease,
+                        prepared: PreparedResidentGraphCopy::DirectImmediateTuple {
+                            destination: self,
+                            source_words,
+                            include_outputs: matches!(purpose, ResidentGraphCopyPurpose::Ordinary),
+                            single_copy_words: matches!(
+                                purpose,
+                                ResidentGraphCopyPurpose::Message(_)
+                            )
+                            .then_some(copy.words.min(256_000)),
+                        },
+                        binary_base,
+                        message_copy_words: None,
+                    })));
+                }
                 return self.with_cursor_tuple_copy(
                     Some(source_owner),
                     lease,
@@ -2620,6 +2758,7 @@ impl RegionSetOwner {
                     prepared: PreparedResidentGraphCopy::Unchanged {
                         destination: self,
                         outputs,
+                        single_copy_words: Some(0),
                     },
                     binary_base,
                     message_copy_words: None,

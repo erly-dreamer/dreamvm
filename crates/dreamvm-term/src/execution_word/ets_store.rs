@@ -971,167 +971,6 @@ impl ResidentEtsHashBorrowedCandidates<'_> {
         probe_key: &crate::RegionSetTermRef<'_>,
         max_work: usize,
     ) -> Result<Option<(bool, usize, usize)>, ResidentEtsSetStoreRejection> {
-        use super::DecodedExecutionWord;
-        use super::fragment_storage::DecodedFragmentStorageWord;
-        use super::persistent_map::PersistentRootProjection;
-        use super::structural_fragment::{
-            FragmentBackingV1, FragmentBinaryProjection, FragmentObjectShape, ResolvedFragmentRoot,
-        };
-
-        fn compare_fragment_word(
-            backing: &FragmentBackingV1,
-            frag_word: super::fragment_storage::FragmentStorageWord,
-            probe: &crate::RegionSetTermRef<'_>,
-            work: &mut usize,
-            max_work: usize,
-            depth: usize,
-        ) -> Result<Option<bool>, ResidentEtsSetStoreRejection> {
-            if *work >= max_work || depth > 8 {
-                return Ok(None);
-            }
-            *work += 1;
-            let probe_decoded = probe
-                .execution_word()
-                .decode()
-                .map_err(|_| ResidentEtsSetStoreRejection::Invariant)?;
-            match frag_word
-                .decode()
-                .map_err(|_| ResidentEtsSetStoreRejection::Invariant)?
-            {
-                DecodedFragmentStorageWord::Small(v) => Ok(Some(
-                    matches!(probe_decoded, DecodedExecutionWord::Small(pv) if pv == v),
-                )),
-                DecodedFragmentStorageWord::Atom(idx) => Ok(Some(
-                    matches!(probe_decoded, DecodedExecutionWord::Atom(pidx) if pidx == idx),
-                )),
-                DecodedFragmentStorageWord::Nil => {
-                    Ok(Some(matches!(probe_decoded, DecodedExecutionWord::Nil)))
-                }
-                DecodedFragmentStorageWord::EmptyTuple => Ok(Some(matches!(
-                    probe_decoded,
-                    DecodedExecutionWord::EmptyTuple
-                ))),
-                DecodedFragmentStorageWord::Local(reference) => {
-                    if matches!(
-                        probe_decoded,
-                        DecodedExecutionWord::Small(_)
-                            | DecodedExecutionWord::Atom(_)
-                            | DecodedExecutionWord::Nil
-                            | DecodedExecutionWord::EmptyTuple
-                    ) {
-                        return Ok(Some(false));
-                    }
-                    let resolved = backing
-                        .resolve_reference(reference)
-                        .map_err(|_| ResidentEtsSetStoreRejection::Invariant)?;
-                    compare_fragment_object(backing, resolved, probe, work, max_work, depth + 1)
-                }
-                DecodedFragmentStorageWord::Header(_) => {
-                    Err(ResidentEtsSetStoreRejection::Invariant)
-                }
-            }
-        }
-
-        fn compare_fragment_object(
-            backing: &FragmentBackingV1,
-            resolved: ResolvedFragmentRoot,
-            probe: &crate::RegionSetTermRef<'_>,
-            work: &mut usize,
-            max_work: usize,
-            depth: usize,
-        ) -> Result<Option<bool>, ResidentEtsSetStoreRejection> {
-            if *work >= max_work || depth > 8 {
-                return Ok(None);
-            }
-            match resolved.shape() {
-                FragmentObjectShape::Tuple => {
-                    let fields = backing
-                        .object_fields(resolved)
-                        .map_err(|_| ResidentEtsSetStoreRejection::Invariant)?;
-                    let Some(probe_arity) = probe
-                        .tuple_arity()
-                        .map_err(|_| ResidentEtsSetStoreRejection::Invariant)?
-                    else {
-                        return Ok(Some(false));
-                    };
-                    if probe_arity != fields.len() {
-                        return Ok(Some(false));
-                    }
-                    for (i, &field) in fields.iter().enumerate() {
-                        let cmp = probe
-                            .with_tuple_element(i, |child| {
-                                compare_fragment_word(backing, field, &child, work, max_work, depth)
-                            })
-                            .map_err(|_| ResidentEtsSetStoreRejection::Invariant)?
-                            .ok_or(ResidentEtsSetStoreRejection::Invariant)??;
-                        match cmp {
-                            Some(true) => {}
-                            Some(false) => return Ok(Some(false)),
-                            None => return Ok(None),
-                        }
-                    }
-                    Ok(Some(true))
-                }
-                FragmentObjectShape::Cons => {
-                    let fields = backing
-                        .object_fields(resolved)
-                        .map_err(|_| ResidentEtsSetStoreRejection::Invariant)?;
-                    let [head_f, tail_f] = *fields else {
-                        return Err(ResidentEtsSetStoreRejection::Invariant);
-                    };
-                    let cmp = probe
-                        .with_cons(|p_head, p_tail| {
-                            let h = compare_fragment_word(
-                                backing, head_f, &p_head, work, max_work, depth,
-                            )?;
-                            match h {
-                                Some(true) => compare_fragment_word(
-                                    backing, tail_f, &p_tail, work, max_work, depth,
-                                ),
-                                other => Ok(other),
-                            }
-                        })
-                        .map_err(|_| ResidentEtsSetStoreRejection::Invariant)?;
-                    match cmp {
-                        Some(res) => res,
-                        None => Ok(Some(false)),
-                    }
-                }
-                FragmentObjectShape::Binary => {
-                    let FragmentBinaryProjection::Inline {
-                        kind: _,
-                        bit_len,
-                        data,
-                    } = backing
-                        .binary_projection(resolved)
-                        .map_err(|_| ResidentEtsSetStoreRejection::Invariant)?
-                    else {
-                        return Ok(None);
-                    };
-                    if !bit_len.is_multiple_of(8) || bit_len > 512 {
-                        return Ok(None);
-                    }
-                    let byte_len = (bit_len / 8) as usize;
-                    let mut frag_bytes = [0_u8; 64];
-                    for (w, word) in data.iter().enumerate() {
-                        let raw = word.scalar_payload_bits().to_be_bytes();
-                        let off = w * 8;
-                        if off >= byte_len {
-                            break;
-                        }
-                        let n = (byte_len - off).min(8);
-                        frag_bytes[off..off + n].copy_from_slice(&raw[..n]);
-                    }
-                    let matched = probe
-                        .with_binary_bytes(|p_bytes| p_bytes == &frag_bytes[..byte_len])
-                        .map_err(|_| ResidentEtsSetStoreRejection::Invariant)?
-                        .unwrap_or(false);
-                    Ok(Some(matched))
-                }
-                _ => Ok(None),
-            }
-        }
-
         if max_work == 0 {
             return Ok(None);
         }
@@ -1139,57 +978,21 @@ impl ResidentEtsHashBorrowedCandidates<'_> {
             return Ok(None);
         };
         let object_count = candidate.value().objects().len();
-        let probe_decoded = probe_key
-            .execution_word()
-            .decode()
-            .map_err(|_| ResidentEtsSetStoreRejection::Invariant)?;
-        match candidate
-            .key()
-            .project()
-            .map_err(|_| ResidentEtsSetStoreRejection::Invariant)?
-        {
-            PersistentRootProjection::Inline(imm) => {
-                let matched = if let Some(v) = imm.as_small() {
-                    matches!(probe_decoded, DecodedExecutionWord::Small(pv) if pv == v)
-                } else if let Some(atom) = imm.as_atom() {
-                    match probe_decoded {
-                        DecodedExecutionWord::Atom(pidx) => {
-                            crate::atom_registry::resolve(pidx)
-                                .ok_or(ResidentEtsSetStoreRejection::Invariant)?
-                                .name()
-                                == atom.as_str()
-                        }
-                        _ => false,
-                    }
-                } else if imm.is_nil() {
-                    matches!(probe_decoded, DecodedExecutionWord::Nil)
-                } else if imm.is_empty_tuple() {
-                    matches!(probe_decoded, DecodedExecutionWord::EmptyTuple)
-                } else {
-                    return Ok(None);
-                };
-                Ok(Some((matched, object_count, 1)))
-            }
-            PersistentRootProjection::Fragment { backing, resolved } => {
-                if matches!(
-                    probe_decoded,
-                    DecodedExecutionWord::Small(_)
-                        | DecodedExecutionWord::Atom(_)
-                        | DecodedExecutionWord::Nil
-                        | DecodedExecutionWord::EmptyTuple
-                ) {
-                    return Ok(Some((false, object_count, 1)));
-                }
-                let mut work = 1_usize;
-                let Some(matched) =
-                    compare_fragment_object(backing, resolved, probe_key, &mut work, max_work, 0)?
-                else {
-                    return Ok(None);
-                };
-                Ok(Some((matched, object_count, work)))
-            }
-            PersistentRootProjection::NestedMap => Ok(None),
-        }
+        let Some((matched, work)) = super::persistent_map::compare_persistent_root_key_bounded(
+            candidate.key(),
+            probe_key,
+            |atom, pidx| {
+                crate::atom_registry::resolve(pidx)
+                    .ok_or(())
+                    .map(|resolved| resolved.name() == atom.as_str())
+            },
+            max_work,
+        )
+        .map_err(|()| ResidentEtsSetStoreRejection::Invariant)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((matched, object_count, work)))
     }
 
     /// Copy one candidate bucket under the caller's original cursor loan.
@@ -1212,6 +1015,86 @@ impl ResidentEtsHashBorrowedCandidates<'_> {
             list = cursor.alloc_cons(word, list)?;
         }
         Ok(list)
+    }
+
+    /// Copy the element at 0-based `element_index` of candidate `index` under
+    /// the caller's original cursor loan without copying surrounding tuple
+    /// fields. Returns `Ok(None)` when any candidate record is not a tuple large
+    /// enough for `element_index` or when `single` sees a multi-object bucket.
+    ///
+    /// # Errors
+    /// Refuses an unavailable candidate, unsupported graph or insufficient tail.
+    #[doc(hidden)]
+    pub fn copy_candidate_element_in_young_cursor(
+        &self,
+        index: usize,
+        element_index: usize,
+        single: bool,
+        cursor: &mut crate::YoungCursor<'_>,
+    ) -> Result<Option<crate::ExecutionWord>, crate::YoungAllocError> {
+        use super::persistent_map::PersistentRootProjection;
+        use super::structural_fragment::FragmentObjectShape;
+
+        let candidate = self
+            .candidates
+            .get(index)
+            .ok_or(crate::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let objects = candidate.value().objects();
+        if objects.is_empty() || (single && objects.len() != 1) {
+            return Ok(None);
+        }
+        for object in objects {
+            let PersistentRootProjection::Fragment { backing, resolved } = object
+                .project()
+                .map_err(|_| crate::RegionSetTermBuildRejection::InvalidBuiltTerm)?
+            else {
+                return Ok(None);
+            };
+            if resolved.shape() != FragmentObjectShape::Tuple {
+                return Ok(None);
+            }
+            let fields = backing
+                .object_fields(resolved)
+                .map_err(|_| crate::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            if element_index >= fields.len() {
+                return Ok(None);
+            }
+        }
+        fn element_word_of(
+            object: &super::PersistentRoot,
+            element_index: usize,
+        ) -> Result<
+            (
+                &super::fragment_lifecycle::SharedFragmentRoot,
+                super::fragment_storage::FragmentStorageWord,
+            ),
+            crate::YoungAllocError,
+        > {
+            let source = object
+                .fragment_root()
+                .ok_or(crate::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let PersistentRootProjection::Fragment { backing, resolved } = object
+                .project()
+                .map_err(|_| crate::RegionSetTermBuildRejection::InvalidBuiltTerm)?
+            else {
+                return Err(crate::RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+            };
+            let fields = backing
+                .object_fields(resolved)
+                .map_err(|_| crate::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            Ok((source, fields[element_index]))
+        }
+        if single {
+            let (source, element_word) = element_word_of(&objects[0], element_index)?;
+            return cursor.copy_fragment_word(source, element_word).map(Some);
+        }
+        let mut list = crate::ExecutionWord::nil();
+        for object in objects.iter().rev() {
+            let (source, element_word) = element_word_of(object, element_index)?;
+            let word = cursor.copy_fragment_word(source, element_word)?;
+            list = cursor.alloc_cons(word, list)?;
+        }
+        Ok(Some(list))
     }
 }
 
