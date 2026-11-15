@@ -187,8 +187,8 @@ impl ProcessFlags {
         if self.call {
             atoms.push(atom_term("c"));
         } else if patterns_present && !self.has_event_flags() {
-            // No event flag set + non-empty patterns defaults to including
-            // `c` (`timestamp` and `arity` are modifiers only).
+            // No event flag set + non-empty patterns adds `c`
+            // (`timestamp` and `arity` are modifiers only).
             atoms.push(atom_term("c"));
         }
         if self.send {
