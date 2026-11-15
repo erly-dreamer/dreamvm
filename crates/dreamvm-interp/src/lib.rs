@@ -12242,6 +12242,35 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
     }
 
+    fn consume_in_turn_direct_tail_return(&mut self) -> Result<DispatchStep, InterpError> {
+        debug_assert!(self.process.direct_tail_return_pending);
+        let step = match self.tail_return_step() {
+            Ok(step) => step,
+            Err(error) => {
+                if matches!(
+                    &error,
+                    InterpError::NativeLocalCallEntryRequested(request)
+                        if request.is_return_resume()
+                ) {
+                    self.process.direct_tail_return_pending = false;
+                }
+                return Err(error);
+            }
+        };
+        if matches!(step, DispatchStep::Service { .. }) {
+            // `op_return` returned `Service` before popping the return frame;
+            // retain `direct_tail_return_pending` so the next slot finishes the return.
+            return Ok(step);
+        }
+        self.process.direct_tail_return_pending = false;
+        if matches!(step, DispatchStep::Continue) && self.check_post_bif_gc_yield() {
+            return Ok(DispatchStep::Service {
+                resume_ip: self.process.ip,
+            });
+        }
+        Ok(step)
+    }
+
     /// `true` when a `unicode:characters_to_binary/3` CallExt carries a UTF-16 /
     /// UTF-32 IN or OUT encoding the native `/3` BIF cannot convert, so dispatch
     /// must fall through to the loaded `unicode.beam` `/3` body.
@@ -23564,16 +23593,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
         let (target, priority) = {
             let holder = self.process.validate_selected_send_request(&request)?;
-            // Ready send/3 holders have already validated and charged options.
-            // Tail sends retain owning settlement until their original return
-            // continuation can be consumed in this Dispatcher.
+            // Ready send holders have already validated and charged options.
             if !matches!(
                 holder.site,
                 SelectedSendSite::Opcode
                     | SelectedSendSite::External {
                         function: "send",
-                        arity: 3,
-                        tail: false,
                         ..
                     }
             ) || !holder.routes.is_empty()
@@ -23630,7 +23655,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     );
                 }
                 self.process.complete_selected_send(request, result);
-                Ok(DispatchStep::Continue)
+                if self.process.direct_tail_return_pending {
+                    self.consume_in_turn_direct_tail_return()
+                } else {
+                    Ok(DispatchStep::Continue)
+                }
             }
             (
                 dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop,
@@ -23752,7 +23781,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             && routes.is_empty()
             && matches!(
                 site,
-                SelectedSendSite::Opcode | SelectedSendSite::External { tail: false, .. }
+                SelectedSendSite::Opcode | SelectedSendSite::External { .. }
             )
         {
             let fitting_target = match &target {
@@ -23803,6 +23832,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             Err(InterpError::Yielded {
                                 resume_ip: self.process.ip,
                             })
+                        } else if self.process.direct_tail_return_pending {
+                            self.consume_in_turn_direct_tail_return()
                         } else {
                             Ok(DispatchStep::Continue)
                         };
@@ -23991,63 +24022,40 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     });
                 }
             };
-            let fetched = ctx.resident_ops.acknowledge_exact_current_inbox_fetch(
-                dreamvm_process::ResidentInboxFetchKind::Receive,
-            );
-            // A ready local-service receipt is acknowledged even when its
-            // fold exposed a message. Service itself is selected only when
-            // the private cursor has no earlier message to inspect.
-            if ctx.resident_ops.begin_exact_current_private_signal_drain() {
-                return Err(InterpError::ResidentSignalServiceBoundary);
-            }
-            if !fetched
-                && !ctx
-                    .resident_ops
-                    .exact_current_has_private_receive_candidate()
-            {
-                let step = ctx.resident_ops.begin_exact_current_inbox_fetch(
-                    dreamvm_process::ResidentInboxFetchKind::Receive,
-                );
-                let (charge, service) = match step {
-                    dreamvm_process::ResidentInboxFetchStep::Complete { charge } => (charge, false),
-                    dreamvm_process::ResidentInboxFetchStep::Service { charge } => (charge, true),
-                };
-                if charge {
-                    // OTP receive_helper charges each outer-queue fetch,
-                    // including an empty attempt, before inspecting it.
-                    self.process.charge_reductions(4);
-                }
-                if service {
-                    return Err(InterpError::ResidentSignalServiceBoundary);
-                }
-            }
-            // An immediate fetch may have produced middle work rather than
-            // an inner message. Service it without fetching the outer suffix.
-            if ctx.resident_ops.begin_exact_current_private_signal_drain() {
-                return Err(InterpError::ResidentSignalServiceBoundary);
-            }
             let target = self.process.prepared_operand_destination_slot(destination);
-            let candidate = ctx
+            let step = ctx
                 .resident_ops
-                .install_exact_current_receive_candidate(target)
+                .step_exact_current_beam_loop_rec(target)
                 .map_err(|_| ResidentReceiveFailure::MailboxChanged)?;
-            dreamvm_process::observe_selective_receive_scan!(
-                &mut ctx.resident_ops,
-                candidate.is_some()
-            );
-            if let Some(candidate) = candidate {
-                self.process.resident_receive_candidate =
-                    Some(ResidentReceiveCandidateHolder::Selected {
-                        candidate,
-                        selection_ip: self.process.ip,
-                    });
-                self.process.ip += 1;
-            } else if *fail == Label::NO_FAIL {
-                return Err(InterpError::GuardFailedNoBranch);
-            } else {
-                self.process.ip = resolve_label(&self.cur_module, *fail)?;
+            match step {
+                dreamvm_process::LoopRecResidentStep::SignalService { charge_fetch } => {
+                    if charge_fetch {
+                        self.process.charge_reductions(4);
+                    }
+                    Err(InterpError::ResidentSignalServiceBoundary)
+                }
+                dreamvm_process::LoopRecResidentStep::Ready {
+                    candidate,
+                    charge_fetch,
+                } => {
+                    if charge_fetch {
+                        self.process.charge_reductions(4);
+                    }
+                    if let Some(candidate) = candidate {
+                        self.process.resident_receive_candidate =
+                            Some(ResidentReceiveCandidateHolder::Selected {
+                                candidate,
+                                selection_ip: self.process.ip,
+                            });
+                        self.process.ip += 1;
+                    } else if *fail == Label::NO_FAIL {
+                        return Err(InterpError::GuardFailedNoBranch);
+                    } else {
+                        self.process.ip = resolve_label(&self.cur_module, *fail)?;
+                    }
+                    Ok(DispatchStep::Continue)
+                }
             }
-            Ok(DispatchStep::Continue)
         }
     }
 

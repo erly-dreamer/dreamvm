@@ -170,9 +170,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .x_regs
                 .get(..arity as usize)
                 .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
-            let backend = DirectProcessBifTermBackend { arguments, context };
-            let brand = NativeCallBrand::new();
-            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
             let target_word = arguments
                 .first()
                 .copied()
@@ -180,7 +177,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let designator = decode_selected_send_designator(context, &ctx.services, target_word)
                 .map_err(|()| ResidentStatelessBifFailure::ForeignOperand)?;
             let operation = matches!(designator, SelectedSendDesignator::Port { .. })
-                .then(|| selected_port_bang_operation(args, 1))
+                .then(|| {
+                    let backend = DirectProcessBifTermBackend { arguments, context };
+                    let brand = NativeCallBrand::new();
+                    let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+                    selected_port_bang_operation(args, 1)
+                })
                 .transpose()?;
             Ok::<_, ResidentStatelessBifFailure>((designator, operation))
         })();

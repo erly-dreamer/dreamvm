@@ -782,6 +782,7 @@ impl ProcessImpl {
         result: ExecutionWord,
     ) {
         self.x_regs[0] = result;
+        self.gates.clear_paid_call_source();
         self.charge_virtual_reductions(match site {
             SelectedSendSite::External { arity: 3, .. } => dreamvm_bif_erlang::SEND3_COST,
             _ => dreamvm_bif_erlang::SEND_COST,

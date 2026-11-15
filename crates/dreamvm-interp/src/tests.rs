@@ -12650,3 +12650,320 @@ fn bounded_sync_length_and_list_search_boundaries_in_interp() {
         });
     }
 }
+
+#[test]
+fn test_tail_called_erlang_send_in_turn_completion() {
+    struct TestFittingEffects;
+
+    impl dreamvm_process::FittingOwnerLocalEffects<dreamvm_process::ProcessTable>
+        for TestFittingEffects
+    {
+        fn consume(
+            &mut self,
+            _context: &mut dreamvm_process::ProcessTable,
+            _current: &mut dreamvm_process::Process,
+            _source: &mut dreamvm_gc::ProcessTermScope<'_>,
+            _sender: &dreamvm_term::Pid,
+            effect: dreamvm_process::FittingOwnerLocalEffect<'_>,
+        ) -> dreamvm_process::FittingOwnerLocalEffectResult {
+            if let dreamvm_process::FittingOwnerLocalEffect::Send { copy_debit, .. } = effect {
+                *copy_debit = Some(0);
+            }
+            dreamvm_process::FittingOwnerLocalEffectResult::Published
+        }
+
+        fn native_quiet_has_pending(&self) -> bool {
+            false
+        }
+    }
+
+    let atoms = Arc::new(make_atom_table());
+    let _ = atoms.intern("ok").unwrap();
+    let _ = atoms.intern("noconnect").unwrap();
+    let bifs = BifTable::new();
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let mut table = ProcessTable::new_in_domain(Arc::clone(&atoms), domain.clone());
+    let lease = table.term_domain_lease();
+    let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).expect("same VM heap");
+
+    let mut admission_sender = table
+        .reserve_direct_process(dreamvm_process::SpawnOpts::default())
+        .expect("sender admission");
+    let sender_pid = admission_sender.pid().clone();
+    let mut process = admission_sender
+        .with_initial_term_scope(|scope| Process::new_in_term_scope(sender_pid.clone(), scope));
+    admission_sender.publish(&mut table);
+
+    let mut admission_receiver = table
+        .reserve_direct_process(dreamvm_process::SpawnOpts::default())
+        .expect("receiver admission");
+    let receiver_pid = admission_receiver.pid().clone();
+    let _receiver_proc = admission_receiver
+        .with_initial_term_scope(|scope| Process::new_in_term_scope(receiver_pid.clone(), scope));
+    admission_receiver.publish(&mut table);
+
+    let sender_key = table.local_pid_key(&sender_pid).unwrap();
+    let mut resident_proc = dreamvm_process::Process::new_in_term_domain(
+        domain.clone(),
+        sender_pid.clone(),
+        dreamvm_process::SpawnOpts::default(),
+        table.term_domain_lease(),
+    )
+    .expect("test resident process")
+    .into_process();
+    let callbacks = dreamvm_process::ProcessTable::resident_callbacks_for_test();
+
+    let vm = Arc::new(dreamvm_bif_erlang::VmRegistries::new().expect("qualified test VM clock"));
+    let providers = ProcessBifTable::new();
+    let module = minimal_module(vec![Instruction::Return]);
+
+    // Test 1: tail-called erlang:send/2 completing in-turn with exact reductions and return value
+    heap.with_term_scope(|mut scope| {
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let pid_val = builder.pid(receiver_pid.clone())?;
+            builder.select_result(pid_val)
+        })
+        .unwrap();
+        let commit = scope
+            .prepare_term_build(
+                table.term_domain_lease(),
+                plan,
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap(),
+                |atom: erly_symbols::Atom| {
+                    Ok::<_, core::convert::Infallible>(atoms.intern(atom.as_str()).unwrap())
+                },
+                |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        commit.into_parts().0.publish_into(&mut process.x_regs[0]);
+        let msg_word = scope.small(42).unwrap();
+        process.x_regs[1] = msg_word;
+
+        process.push_return_frame(ReturnFrame {
+            return_ip: 77,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_attachment: None,
+            retained_y_ceiling: 0,
+            native_caller: None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_caller: false,
+        });
+
+        process.fcalls = 4_000;
+        let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+        let mut consumer = TestFittingEffects;
+        let services = table.process_services();
+        let current = dreamvm_process::CurrentResident::new(
+            &sender_pid,
+            &sender_key,
+            table.identity_domain(),
+            &mut resident_proc,
+        );
+        let mut backend = dreamvm_process::ResidentCallbackBackend::with_fitting_effects(
+            &mut table,
+            &callbacks,
+            &mut consumer,
+        );
+        let resident_ops =
+            dreamvm_process::ResidentOps::bind_callbacks_fitting(&mut backend, current, &terms);
+        let bif_services = crate::resident::lexical::TestBifServices::new();
+        let mut ctx = ProcessBifCtx::for_test_with_resident_ops(
+            resident_ops,
+            &providers,
+            &atoms,
+            &bif_services,
+            services,
+            Some(&terms),
+        );
+        ctx.vm_registries = Some(&vm);
+        let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut ctx));
+
+        let res =
+            dispatcher.try_intercept_send("erlang", "send", 2, 2, true, DispatchSite::CallExtOnly);
+        assert!(matches!(res, Some(Ok(DispatchStep::Continue))));
+        assert_eq!(dispatcher.process.ip, 77);
+        assert_eq!(dispatcher.process.x_regs[0], msg_word);
+        assert!(!dispatcher.process.direct_tail_return_pending);
+    });
+
+    // Test 2: tail-called erlang:send/3 ([noconnect]) completing in-turn with ok return value
+    heap.with_term_scope(|mut scope| {
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let pid_val = builder.pid(receiver_pid.clone())?;
+            builder.select_result(pid_val)
+        })
+        .unwrap();
+        let commit = scope
+            .prepare_term_build(
+                table.term_domain_lease(),
+                plan,
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap(),
+                |atom: erly_symbols::Atom| {
+                    Ok::<_, core::convert::Infallible>(atoms.intern(atom.as_str()).unwrap())
+                },
+                |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        commit.into_parts().0.publish_into(&mut process.x_regs[0]);
+        let msg_word = scope.small(99).unwrap();
+        process.x_regs[1] = msg_word;
+
+        // X2: [noconnect]
+        let opt_plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let opt = builder.atom(erly_symbols::Atom::known("noconnect"))?;
+            let tail = builder.nil()?;
+            let list = builder.cons(opt, tail)?;
+            builder.select_result(list)
+        })
+        .unwrap();
+        let commit_opt = scope
+            .prepare_term_build(
+                table.term_domain_lease(),
+                opt_plan,
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap(),
+                |atom: erly_symbols::Atom| {
+                    Ok::<_, core::convert::Infallible>(atoms.intern(atom.as_str()).unwrap())
+                },
+                |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        commit_opt
+            .into_parts()
+            .0
+            .publish_into(&mut process.x_regs[2]);
+
+        process.push_return_frame(ReturnFrame {
+            return_ip: 88,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_attachment: None,
+            retained_y_ceiling: 0,
+            native_caller: None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_caller: false,
+        });
+
+        process.fcalls = 4_000;
+        let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+        let mut consumer = TestFittingEffects;
+        let services = table.process_services();
+        let current = dreamvm_process::CurrentResident::new(
+            &sender_pid,
+            &sender_key,
+            table.identity_domain(),
+            &mut resident_proc,
+        );
+        let mut backend = dreamvm_process::ResidentCallbackBackend::with_fitting_effects(
+            &mut table,
+            &callbacks,
+            &mut consumer,
+        );
+        let resident_ops =
+            dreamvm_process::ResidentOps::bind_callbacks_fitting(&mut backend, current, &terms);
+        let bif_services = crate::resident::lexical::TestBifServices::new();
+        let mut ctx = ProcessBifCtx::for_test_with_resident_ops(
+            resident_ops,
+            &providers,
+            &atoms,
+            &bif_services,
+            services,
+            Some(&terms),
+        );
+        ctx.vm_registries = Some(&vm);
+        let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut ctx));
+
+        let res =
+            dispatcher.try_intercept_send("erlang", "send", 3, 3, true, DispatchSite::CallExtOnly);
+        assert!(matches!(res, Some(Ok(DispatchStep::Continue))));
+        assert_eq!(dispatcher.process.ip, 88);
+        let ok_atom = atoms.existing("ok").unwrap();
+        let ok_word = terms.atom_word(&ok_atom).unwrap();
+        assert_eq!(dispatcher.process.x_regs[0], ok_word);
+        assert!(!dispatcher.process.direct_tail_return_pending);
+    });
+
+    // Test 3: tail-called erlang:send/2 with APPLY_FUN_RETURN_SENTINEL (top-level closure return) -> Halt
+    heap.with_term_scope(|mut scope| {
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let pid_val = builder.pid(receiver_pid.clone())?;
+            builder.select_result(pid_val)
+        })
+        .unwrap();
+        let commit = scope
+            .prepare_term_build(
+                table.term_domain_lease(),
+                plan,
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap(),
+                |atom: erly_symbols::Atom| {
+                    Ok::<_, core::convert::Infallible>(atoms.intern(atom.as_str()).unwrap())
+                },
+                |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        commit.into_parts().0.publish_into(&mut process.x_regs[0]);
+        let msg_word = scope.small(12345).unwrap();
+        process.x_regs[1] = msg_word;
+
+        process.push_return_frame(ReturnFrame {
+            return_ip: APPLY_FUN_RETURN_SENTINEL,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_attachment: None,
+            retained_y_ceiling: 0,
+            native_caller: None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_caller: false,
+        });
+
+        process.fcalls = 4_000;
+        let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+        let mut consumer = TestFittingEffects;
+        let services = table.process_services();
+        let current = dreamvm_process::CurrentResident::new(
+            &sender_pid,
+            &sender_key,
+            table.identity_domain(),
+            &mut resident_proc,
+        );
+        let mut backend = dreamvm_process::ResidentCallbackBackend::with_fitting_effects(
+            &mut table,
+            &callbacks,
+            &mut consumer,
+        );
+        let resident_ops =
+            dreamvm_process::ResidentOps::bind_callbacks_fitting(&mut backend, current, &terms);
+        let bif_services = crate::resident::lexical::TestBifServices::new();
+        let mut ctx = ProcessBifCtx::for_test_with_resident_ops(
+            resident_ops,
+            &providers,
+            &atoms,
+            &bif_services,
+            services,
+            Some(&terms),
+        );
+        ctx.vm_registries = Some(&vm);
+        let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut ctx));
+
+        let res =
+            dispatcher.try_intercept_send("erlang", "send", 2, 2, true, DispatchSite::CallExtOnly);
+        assert!(matches!(res, Some(Ok(DispatchStep::Halt))));
+        assert_eq!(dispatcher.process.x_regs[0], msg_word);
+        assert!(!dispatcher.process.direct_tail_return_pending);
+    });
+}

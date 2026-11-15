@@ -63,32 +63,32 @@ mod mailbox;
 mod ops_mailbox;
 mod term_context;
 pub(crate) use mailbox::PreparedReceiveRareState;
-use mailbox::{
-    NativeMailboxTakeMode, NativeMailboxTaken, ResidentNativeMailboxCandidate,
-    commit_prepared_resident_fiber_receive_removal_from,
-    commit_prepared_resident_receive_payload_from, commit_prepared_resident_receive_removal_from,
-    commit_prepared_resident_receive_token_from, commit_selected_mailbox_await_token,
-    take_native_mailbox_message_owned_from,
-};
 pub use mailbox::{
-    PreparedResidentFiberReceiveRemoval, PreparedResidentFiberReceiveRemovalTransfer,
-    PreparedResidentInetControlForward, PreparedResidentInetControlForwardTransfer,
-    PreparedResidentReceiveRemoval, PreparedResidentReceiveRemovalInverse,
-    PreparedResidentReceiveRemovalTransfer, ResidentDetachStep, ResidentFiberReceiveMatchKind,
-    ResidentFiberReceivePreparation, ResidentFiberReceivePreparationFailure,
-    ResidentFiberReceiveSelection, ResidentInetControlMailboxPreparation,
-    ResidentInetControlMailboxPreparationFailure, ResidentMailboxAwaitPreparation,
-    ResidentMailboxAwaitPreparationFailure, ResidentMailboxAwaitProjectionFailure,
-    ResidentMailboxAwaitReceiveTracePreparationFailure, ResidentNativeMailboxDetachRequest,
-    ResidentNativeMailboxDetachSession, ResidentNativeMailboxTakeFailure,
-    ResidentNativeMailboxTakeOutcome, ResidentNativeMessageKind, ResidentNativeOwnedMatch,
-    ResidentNativeSendPaidSources, ResidentNativeSysMetadata,
+    LoopRecResidentStep, PreparedResidentFiberReceiveRemoval,
+    PreparedResidentFiberReceiveRemovalTransfer, PreparedResidentInetControlForward,
+    PreparedResidentInetControlForwardTransfer, PreparedResidentReceiveRemoval,
+    PreparedResidentReceiveRemovalInverse, PreparedResidentReceiveRemovalTransfer,
+    ResidentDetachStep, ResidentFiberReceiveMatchKind, ResidentFiberReceivePreparation,
+    ResidentFiberReceivePreparationFailure, ResidentFiberReceiveSelection,
+    ResidentInetControlMailboxPreparation, ResidentInetControlMailboxPreparationFailure,
+    ResidentMailboxAwaitPreparation, ResidentMailboxAwaitPreparationFailure,
+    ResidentMailboxAwaitProjectionFailure, ResidentMailboxAwaitReceiveTracePreparationFailure,
+    ResidentNativeMailboxDetachRequest, ResidentNativeMailboxDetachSession,
+    ResidentNativeMailboxTakeFailure, ResidentNativeMailboxTakeOutcome, ResidentNativeMessageKind,
+    ResidentNativeOwnedMatch, ResidentNativeSendPaidSources, ResidentNativeSysMetadata,
     ResidentOwnedSendSourcePreparationFailure, ResidentReceiveRemovalPreparationFailure,
     ResidentSendAuthoredTargetSource, ResidentSendSeqTraceEffect, ResidentSendSourceDetachProgress,
     ResidentSendSourceDetachRequest, ResidentSendSourceDetachSession,
     ResidentSendSourceDetachSessionTransfer, ResidentSendSourceDetachStep,
     ResidentSendSourcePreparationFailure, ResidentSendSourceRetirement, ResidentSendSources,
     TokenlessReceiveRemoval,
+};
+use mailbox::{
+    NativeMailboxTakeMode, NativeMailboxTaken, ResidentNativeMailboxCandidate,
+    commit_prepared_resident_fiber_receive_removal_from,
+    commit_prepared_resident_receive_payload_from, commit_prepared_resident_receive_removal_from,
+    commit_prepared_resident_receive_token_from, commit_selected_mailbox_await_token,
+    take_native_mailbox_message_owned_from,
 };
 mod backend;
 use backend::ResidentSemanticBackend;
@@ -1006,6 +1006,49 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         }
     }
 
+    /// Bind an unleased process table with the exact current resident and heap.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bind_with_current_and_heap(
+        table: &'a mut ProcessTable,
+        current: CurrentResident<'a>,
+        current_heap: &'a ProcessTermContext<'heap>,
+    ) -> Self {
+        Self::validate_current(table, Some(&current));
+        Self {
+            backend: table,
+            current: Some(current),
+            current_heap: Some(current_heap),
+            native_mailbox_detach_retirement: None,
+            slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),
+            _thread_bound: PhantomData,
+        }
+    }
+
+    /// Bind callbacks and current heap with fitting effects for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bind_callbacks_fitting<'context, 'callbacks, C>(
+        backend: &'a mut ResidentCallbackBackend<'context, 'callbacks, C>,
+        current: CurrentResident<'a>,
+        current_heap: &'a ProcessTermContext<'heap>,
+    ) -> Self
+    where
+        'context: 'a,
+        'callbacks: 'a,
+        C: 'a,
+    {
+        Self::validate_current(&backend.inner, Some(&current));
+        Self {
+            backend: &mut backend.inner,
+            current: Some(current),
+            current_heap: Some(current_heap),
+            native_mailbox_detach_retirement: None,
+            slot_requests: SlotRequestBinding::Owned(ResidentSlotRequests::new()),
+            _thread_bound: PhantomData,
+        }
+    }
+
     /// Borrow the exact current pid when the scheduler installed one.
     ///
     /// The reference remains valid for the bound operation scope and can be
@@ -1309,6 +1352,31 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
             self.current.as_ref().map(|current| &*current.process),
             target,
         )
+    }
+}
+
+impl ProcessTable {
+    /// Return a resident callback set for testing.
+    #[doc(hidden)]
+    pub fn resident_callbacks_for_test() -> ResidentCallbacks<ProcessTable> {
+        let callbacks = ResidentCallbacks::new(
+            |table, _current, pid, visit| visit(table.get(pid)),
+            |table, _current, pid, visit| visit(table.get_mut(pid)),
+            |_, _| true,
+            |_, _, _, _, _, _| false,
+            ProcessTable::identity_domain,
+            ProcessTable::atom_table,
+            |table| crate::ProcessState::arc_atom_table(table),
+            ProcessTable::export_lookup,
+            ProcessTable::trace_code_barrier,
+            backend::ResidentSemanticCallbacks::for_process_table_test(),
+        );
+        #[cfg(feature = "test-observability")]
+        let callbacks = callbacks.observing_selective_receive(
+            ProcessTable::record_selective_receive_scan,
+            ProcessTable::record_selective_receive_removal,
+        );
+        callbacks
     }
 }
 

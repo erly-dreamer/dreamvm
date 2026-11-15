@@ -117,6 +117,43 @@ impl<'a, 'heap> ProcessBifCtx<'a, 'heap> {
             scheduler_info: None,
         }
     }
+
+    pub(crate) fn for_test_with_resident_ops(
+        resident_ops: ResidentOps<'a, 'heap>,
+        process_bif_table: &'a ProcessBifTable,
+        atom_table: &'a AtomTable,
+        handles: &'a TestBifServices,
+        services: dreamvm_process::ProcessServices,
+        term_context: Option<&'a dreamvm_process::ProcessTermContext<'heap>>,
+    ) -> Self {
+        ProcessBifCtx {
+            resident_ops,
+            term_context,
+            lexical_semantics: None,
+            services: ProcessServicesCtx::Owned(services),
+            vm_registries: None,
+            current_process: None,
+            running_slot: None,
+            process_bif_table,
+            native_entry_lookup: None,
+            atom_table,
+            prepared_code: &handles.prepared_code,
+            native_local_entry_probe: None,
+            code_load_epoch: &handles.code_load_epoch,
+            resident_ets_registry: None,
+            port_table: None,
+            module_table: None,
+            code_server: None,
+            code_path: None,
+            code_service: None,
+            init_args: None,
+            init_started_gate: &handles.init_started_gate,
+            halt_request: None,
+            halt_caller: false,
+            persistent_term_table: None,
+            scheduler_info: None,
+        }
+    }
 }
 
 // InterpError transports completed, move-only scheduler handoffs inline.

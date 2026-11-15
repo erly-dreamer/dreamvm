@@ -17,9 +17,9 @@ macro_rules! declare_resident_semantic_callbacks {
             $($(#[$mm])* pub $m: fn(&mut C $(, $mt)*) -> $mr,)*
             $($(#[$mcm])* pub $mc: fn(&mut C, Option<&mut Process> $(, $mct)*) -> $mcr,)*
         }
-        #[cfg(test)]
         impl ResidentSemanticCallbacks<ProcessTable> {
-            pub(super) fn for_process_table_test() -> Self {
+            #[doc(hidden)]
+            pub fn for_process_table_test() -> Self {
                 Self {
                     $($(#[$sm])* $s: <ProcessTable as ResidentSemanticBackend>::$s,)*
                     $($(#[$scm])* $sc: <ProcessTable as ResidentSemanticBackend>::$sc,)*

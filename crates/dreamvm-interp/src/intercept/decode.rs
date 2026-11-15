@@ -323,10 +323,11 @@ pub(crate) fn decode_selected_send_designator(
     word: ExecutionWord,
 ) -> Result<SelectedSendDesignator, ()> {
     with_selected_resident_term(context, word, |value| {
-        if let Some(pid) = value.with_pid(Clone::clone).map_err(|_| ())? {
-            return Ok(SelectedSendDesignator::Process(SelectedSendTarget::Pid(
-                pid,
-            )));
+        if let Some(target) = value
+            .with_pid(|pid| SelectedSendDesignator::Process(SelectedSendTarget::Pid(pid.clone())))
+            .map_err(|_| ())?
+        {
+            return Ok(target);
         }
         if let Some(port) = value.as_port().map_err(|_| ())? {
             return Ok(SelectedSendDesignator::Port {

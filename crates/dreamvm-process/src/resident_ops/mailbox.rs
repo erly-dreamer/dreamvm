@@ -2,6 +2,23 @@
 
 use super::*;
 
+/// Completed resident receive progression for one exact BEAM loop_rec instruction.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoopRecResidentStep {
+    /// A candidate is ready (or none found in mailbox), with reduction charge info.
+    Ready {
+        /// Selected candidate if an inner message was available.
+        candidate: Option<crate::ResidentReceiveCandidate>,
+        /// Whether reductions must be charged for an outer-queue fetch.
+        charge_fetch: bool,
+    },
+    /// Execution must pause for signal service at instruction boundary.
+    SignalService {
+        /// Whether reductions must be charged for an outer-queue fetch.
+        charge_fetch: bool,
+    },
+}
+
 /// Result of attempting to remove a tokenless receive candidate from the current process mailbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenlessReceiveRemoval {

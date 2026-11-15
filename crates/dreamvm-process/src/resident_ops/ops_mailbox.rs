@@ -271,11 +271,102 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         })
     }
 
-    /// Install the exact current selected receive candidate into one already
-    /// reserved interpreter root slot.
+    /// Step the exact current resident through one BEAM selective-receive `loop_rec`.
     ///
-    /// This operation is current-resident only. It returns one opaque scalar
-    /// candidate and exposes no mailbox word or trace label to the caller.
+    /// Combines outer-queue fetch acknowledgment, private signal drain, optional
+    /// outer fetch with reduction charge tracking, and candidate installation
+    /// into one atomic resident transaction.
+    ///
+    /// # Errors
+    /// Returns rejection if the resident is missing, or the inbox candidate was modified.
+    #[doc(hidden)]
+    pub fn step_exact_current_beam_loop_rec(
+        &mut self,
+        target: &mut ExecutionWord,
+    ) -> Result<LoopRecResidentStep, crate::ResidentReceiveCandidateRejection> {
+        let current = self
+            .current
+            .as_mut()
+            .ok_or(crate::ResidentReceiveCandidateRejection::Stale)?;
+
+        let fetched = self.backend.acknowledge_current_inbox_fetch(
+            Some(&mut *current.process),
+            ResidentInboxFetchKind::Receive,
+        );
+        if fetched {
+            self.slot_requests
+                .requests()
+                .set_required_prefix_service_pending(false);
+        }
+
+        let has_candidate = current.process.inbox.has_private_receive_candidate();
+        let pending = !has_candidate
+            && (current.process.inbox.has_middle_receive_entries()
+                || current.process.inbox.has_private_receive_signal());
+        let drain_pending = self.backend.begin_current_private_signal_drain(
+            Some(&mut *current.process),
+            current.key,
+            pending,
+        );
+        self.slot_requests
+            .requests()
+            .set_required_prefix_service_pending(drain_pending);
+        if drain_pending {
+            return Ok(LoopRecResidentStep::SignalService {
+                charge_fetch: false,
+            });
+        }
+
+        let mut charge_fetch = false;
+        if !fetched && !has_candidate {
+            let step = self.backend.begin_current_inbox_fetch(
+                Some(&mut *current.process),
+                current.key,
+                ResidentInboxFetchKind::Receive,
+            );
+            let (charge, service) = match step {
+                ResidentInboxFetchStep::Complete { charge } => (charge, false),
+                ResidentInboxFetchStep::Service { charge } => (charge, true),
+            };
+            self.slot_requests
+                .requests()
+                .set_required_prefix_service_pending(service);
+            if service {
+                return Ok(LoopRecResidentStep::SignalService {
+                    charge_fetch: charge,
+                });
+            }
+            charge_fetch = charge;
+
+            let second_pending = !current.process.inbox.has_private_receive_candidate()
+                && (current.process.inbox.has_middle_receive_entries()
+                    || current.process.inbox.has_private_receive_signal());
+            let second_drain_pending = self.backend.begin_current_private_signal_drain(
+                Some(&mut *current.process),
+                current.key,
+                second_pending,
+            );
+            self.slot_requests
+                .requests()
+                .set_required_prefix_service_pending(second_drain_pending);
+            if second_drain_pending {
+                return Ok(LoopRecResidentStep::SignalService { charge_fetch });
+            }
+        }
+
+        let candidate = current
+            .process
+            .inbox
+            .install_current_resident_receive_candidate(target)?;
+        crate::observe_selective_receive_scan!(self, candidate.is_some());
+        Ok(LoopRecResidentStep::Ready {
+            candidate,
+            charge_fetch,
+        })
+    }
+
+    /// Lend the current BEAM candidate into the resident receiver's
+    /// reserved interpreter root slot.
     #[doc(hidden)]
     pub fn install_exact_current_receive_candidate(
         &self,

@@ -372,6 +372,9 @@ pub use resident_ops::{
 pub use resident_ops::ResidentWritableAppendFailure;
 
 #[doc(hidden)]
+pub use resident_ops::LoopRecResidentStep;
+
+#[doc(hidden)]
 pub use resident_ops::SelectedSignalAdmission;
 
 pub use resident_ops::{

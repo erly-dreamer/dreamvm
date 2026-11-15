@@ -5640,8 +5640,15 @@ impl ProcessAdmission {
     }
 
     /// Split the still-private physical owner seat for its one publication.
-    pub(crate) fn into_parts(self) -> (Process, ProcessHeap) {
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (Process, ProcessHeap) {
         (self.process, self.heap)
+    }
+
+    /// Extract the still-private nonheap process record.
+    #[doc(hidden)]
+    pub fn into_process(self) -> Process {
+        self.process
     }
 
     pub(crate) fn heap_observation(&self) -> ProcessHeapObservation {

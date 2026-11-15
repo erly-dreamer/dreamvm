@@ -238,6 +238,25 @@ pub struct MapUpdateSiteSnapshot {
 }
 
 impl MapUpdateSiteSnapshot {
+    /// Const-construct an empty site snapshot with zero counts.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            attempts: 0,
+            outcomes: [0; 4],
+            source_entries: 0,
+            max_source_entries: 0,
+            update_pairs: 0,
+            max_update_pairs: 0,
+            size_buckets: [0; MapUpdateSizeBucket::COUNT],
+            scratch_allocations: 0,
+            scratch_requested_payload_bytes: 0,
+            output_builder_buffers: 0,
+            output_builder_requested_payload_bytes: 0,
+            logical_source_entry_clones: 0,
+        }
+    }
+
     /// Attempt count.
     #[must_use]
     pub const fn attempts(self) -> u64 {
@@ -357,6 +376,14 @@ pub struct MapUpdateObservationSnapshot {
 }
 
 impl MapUpdateObservationSnapshot {
+    /// Const-construct an empty observation snapshot with zero counts.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            rows: [MapUpdateSiteSnapshot::empty(); ROW_COUNT],
+        }
+    }
+
     /// Borrow the exact row for one backend, operation, and source class.
     #[must_use]
     pub const fn site(
@@ -378,7 +405,7 @@ impl MapUpdateObservationSnapshot {
 
 thread_local! {
     static MAP_UPDATE_OBSERVATION: RefCell<MapUpdateObservationSnapshot> =
-        RefCell::new(MapUpdateObservationSnapshot::default());
+        const { RefCell::new(MapUpdateObservationSnapshot::empty()) };
 }
 
 /// One attempt guard that guarantees exactly one terminal classification.
