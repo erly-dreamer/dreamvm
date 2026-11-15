@@ -3419,10 +3419,7 @@ pub fn bif_aead_cipher_nif_4_selected<'call>(
         |data_bytes| {
             let (payload, tag) = match split {
                 None => (data_bytes, AeadTag::Length(state.tag_len)),
-                Some(split) => (
-                    &data_bytes[..split],
-                    AeadTag::Bytes(&data_bytes[split..]),
-                ),
+                Some(split) => (&data_bytes[..split], AeadTag::Bytes(&data_bytes[split..])),
             };
             aead_run(
                 &state.name,
@@ -3507,14 +3504,7 @@ mod chacha_decrypt_tests {
         let mut bad_ciphertext = ciphertext.clone();
         bad_ciphertext[0] ^= 1;
         assert!(matches!(
-            chacha20_poly1305_op(
-                &key,
-                &iv,
-                &bad_ciphertext,
-                &aad,
-                &AeadTag::Bytes(&tag)
-            )
-            .unwrap(),
+            chacha20_poly1305_op(&key, &iv, &bad_ciphertext, &aad, &AeadTag::Bytes(&tag)).unwrap(),
             AeadOutput::AuthenticationFailed
         ));
         let mut bad_aad = aad.clone();

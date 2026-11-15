@@ -73,9 +73,11 @@ fn selected_map_snapshot<'call>(
                     return Ok(None);
                 }
             }
-            Ok(Some(Ok(dreamvm_bif_traits::NativeOutcome::YieldingBifStart(
-                crate::next::selected_map_enumeration_start(role),
-            ))))
+            Ok(Some(Ok(
+                dreamvm_bif_traits::NativeOutcome::YieldingBifStart(
+                    crate::next::selected_map_enumeration_start(role),
+                ),
+            )))
         }
         _ => Ok(Some(call.raise_badmap(map))),
     });

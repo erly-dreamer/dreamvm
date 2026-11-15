@@ -193,11 +193,7 @@ const FAST_ENCODE_MAX_NODES: usize = 8_192;
 const FAST_ENCODE_MAX_DEPTH: usize = 128;
 const FAST_OPTIONS_LIMIT: usize = 32;
 
-fn write_json_string(
-    out: &mut Vec<u8>,
-    options: &EncodeOptions,
-    bytes: &[u8],
-) -> Result<(), ()> {
+fn write_json_string(out: &mut Vec<u8>, options: &EncodeOptions, bytes: &[u8]) -> Result<(), ()> {
     let text = if options.force_utf8 {
         String::from_utf8_lossy(bytes)
     } else {
@@ -233,12 +229,7 @@ fn push_fast_indent(out: &mut Vec<u8>, indent: usize) {
     out.resize(out.len().saturating_add(indent * 2), b' ');
 }
 
-fn push_fast_member_prefix(
-    out: &mut Vec<u8>,
-    options: &EncodeOptions,
-    indent: usize,
-    comma: bool,
-) {
+fn push_fast_member_prefix(out: &mut Vec<u8>, options: &EncodeOptions, indent: usize, comma: bool) {
     if comma {
         out.push(b',');
     }
@@ -290,8 +281,9 @@ fn parse_fast_encode_options(args: BifArgs<'_>) -> Option<EncodeOptions> {
                             if !matches!(name.as_str(), "bytes_per_red" | "bytes_per_iter") {
                                 return Ok(false);
                             }
-                            let Some(count) = tuple
-                                .with_element(1, |el| el.as_small().and_then(|v| u32::try_from(v).ok()))?
+                            let Some(count) = tuple.with_element(1, |el| {
+                                el.as_small().and_then(|v| u32::try_from(v).ok())
+                            })?
                             else {
                                 return Ok(false);
                             };
@@ -412,8 +404,7 @@ impl FastEncodeState<'_> {
                 let visit = term
                     .visit_list(FAST_ENCODE_MAX_NODES - self.nodes, |item| match item {
                         TermRefListItem::Element(head) => {
-                            if let Some(byte) = head.as_small().and_then(|v| u8::try_from(v).ok())
-                            {
+                            if let Some(byte) = head.as_small().and_then(|v| u8::try_from(v).ok()) {
                                 if self.bump().is_err() {
                                     inner_err = true;
                                     return false;
@@ -603,8 +594,7 @@ impl FastEncodeState<'_> {
                                         }
                                     })
                                     .map_err(|_| ())?;
-                                if inner_err
-                                    || !matches!(visit, RegionSetListVisit::Proper { .. })
+                                if inner_err || !matches!(visit, RegionSetListVisit::Proper { .. })
                                 {
                                     return Err(());
                                 }
@@ -860,8 +850,7 @@ fn try_fast_decode<'call>(
                         Ok(Step::Event(event)) => event,
                         Ok(Step::Yield) => return None,
                         Ok(Step::Finished) => {
-                            let trailer_at =
-                                parser.finish(bytes, options.return_trailer).ok()?;
+                            let trailer_at = parser.finish(bytes, options.return_trailer).ok()?;
                             let trailer = if let Some(at) = trailer_at {
                                 try_clone_bytes(&bytes[at..]).ok()?
                             } else {
@@ -985,9 +974,10 @@ fn try_fast_decode<'call>(
                     }
                     FastDecodeOp::Float(value) => stack.push(builder.float(value)?),
                     FastDecodeOp::CloseArray(len) => {
-                        let start = stack.len().checked_sub(len).ok_or(
-                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                        )?;
+                        let start = stack
+                            .len()
+                            .checked_sub(len)
+                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                         let mut tail = builder.nil()?;
                         for &item in stack[start..].iter().rev() {
                             tail = builder.cons(item, tail)?;
@@ -1000,9 +990,10 @@ fn try_fast_decode<'call>(
                     }
                     FastDecodeOp::CloseProplist { pairs, keep } => {
                         let consumed = pairs.saturating_mul(2);
-                        let start = stack.len().checked_sub(consumed).ok_or(
-                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
-                        )?;
+                        let start = stack
+                            .len()
+                            .checked_sub(consumed)
+                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                         let mut list = builder.nil()?;
                         for (index, entry) in stack[start..].chunks_exact(2).enumerate().rev() {
                             if keep

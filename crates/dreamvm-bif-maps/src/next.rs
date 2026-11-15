@@ -101,7 +101,8 @@ fn try_fast_map_next_3<'call>(
         return if list_mode {
             call.return_argument(args, 2).ok()
         } else {
-            call.return_atom(args, erly_symbols::Atom::known("none")).ok()
+            call.return_atom(args, erly_symbols::Atom::known("none"))
+                .ok()
         };
     }
 

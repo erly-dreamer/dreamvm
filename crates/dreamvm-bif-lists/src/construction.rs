@@ -97,9 +97,8 @@ fn try_fast_reverse_2<'call>(
     }
     if improper {
         let elements = match visit {
-            RegionSetListVisit::Stopped { elements } | RegionSetListVisit::Improper { elements } => {
-                elements
-            }
+            RegionSetListVisit::Stopped { elements }
+            | RegionSetListVisit::Improper { elements } => elements,
             _ => return None,
         };
         let extra_reductions = u32::try_from(elements / REVERSE_CELLS_PER_REDUCTION).ok()?;
