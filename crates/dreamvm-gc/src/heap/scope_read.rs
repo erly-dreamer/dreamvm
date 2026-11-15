@@ -293,6 +293,13 @@ impl ProcessTermScope<'_> {
         self.region.owner().nil_word()
     }
 
+    /// Construct the empty-tuple immediate in this process scope.
+    #[inline]
+    #[must_use]
+    pub fn empty_tuple(&self) -> ExecutionWord {
+        self.region.owner().empty_tuple_word()
+    }
+
     /// Construct the interpreter-private non-value sentinel in this process
     /// scope.
     ///

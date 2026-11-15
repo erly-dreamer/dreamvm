@@ -1032,7 +1032,6 @@ impl ProcessKernel {
         module: Arc<dreamvm_code_server::ActivatedExecutionModule>,
         callable: Option<dreamvm_code_server::CallableGenerationLease>,
         entry_ip: usize,
-        plan: PreparedTermBuildPlan,
         activation: dreamvm_process::PendingSpawnActivation<'activation>,
         publish_external: impl FnOnce(
             dreamvm_process::PendingSpawnActivation<'activation>,
@@ -1115,7 +1114,17 @@ impl ProcessKernel {
         }
 
         let mut inherited = claim.take_seq_trace();
-        let plan = if inherited.is_some() {
+        let fast_inline_args = inherited.is_none()
+            && expected_arity <= 8
+            && args.iter().all(|arg| {
+                arg.as_portable_small().is_some()
+                    || arg.is_portable_nil()
+                    || arg.is_portable_empty_tuple()
+                    || arg.as_portable_atom().is_some()
+            });
+        let mut plan = if fast_inline_args {
+            None
+        } else if inherited.is_some() {
             let extended = expected_arity.checked_add(1);
             let prepared = extended
                 .ok_or(RegionSetTermBuildRejection::Capacity)
@@ -1142,7 +1151,7 @@ impl ProcessKernel {
                     })
                 });
             match prepared {
-                Ok(prepared) if args.try_reserve_exact(1).is_ok() => prepared,
+                Ok(prepared) if args.try_reserve_exact(1).is_ok() => Some(prepared),
                 Ok(_) | Err(_) => {
                     claim.restore_seq_trace(inherited);
                     claim.restore_intent(dreamvm_process::SpawnIntent::Mfa {
@@ -1156,7 +1165,33 @@ impl ProcessKernel {
                 }
             }
         } else {
-            plan
+            let prepared = PreparedTermBuildPlan::build(expected_arity, move |builder, roots| {
+                let mut arguments = Vec::new();
+                arguments
+                    .try_reserve_exact(expected_arity)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                for ordinal in 0..expected_arity {
+                    let root = roots
+                        .get(ordinal)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    arguments.push(builder.existing(root)?);
+                }
+                let arguments = builder.tuple(&arguments)?;
+                builder.select_result(arguments)
+            });
+            match prepared {
+                Ok(prepared) => Some(prepared),
+                Err(_) => {
+                    claim.restore_intent(dreamvm_process::SpawnIntent::Mfa {
+                        module: intent_module,
+                        function: intent_function,
+                        args,
+                    });
+                    drop(claim);
+                    let _ = lease.restore_origin_pinned_activation(&activation);
+                    return SelectedPendingBeamActivation::Retry;
+                }
+            }
         };
         let inherited_counters = inherited.as_ref().map(|token| token.counters);
         let mut inherited_metadata = inherited.take().map(|token| {
@@ -1164,7 +1199,6 @@ impl ProcessKernel {
             token.metadata
         });
         let mut owned = Some(args);
-        let mut plan = Some(plan);
         let build = claim.with_heap_scope_pinned_activation(
             &activation,
             |process, mut heap_scope, store| {
@@ -1182,29 +1216,21 @@ impl ProcessKernel {
                 {
                     return SelectedPendingBeamBuild::Retry;
                 }
-                if inherited_metadata.is_none()
-                    && owned.as_ref().is_some_and(|args| {
-                        args.iter().all(|arg| {
-                            arg.as_portable_small().is_some()
-                                || arg.is_portable_nil()
-                                || arg.as_portable_atom().is_some()
-                        })
-                    })
-                {
-                    let mut direct_words = Vec::new();
-                    if direct_words.try_reserve_exact(expected_arity).is_err() {
-                        return SelectedPendingBeamBuild::Retry;
-                    }
-                    let args = owned.take().unwrap();
-                    drop(plan.take());
-                    for arg in &args {
-                        let word = if let Some(small) = arg.as_portable_small() {
+                if fast_inline_args {
+                    let mut direct_words = [heap_scope.nil(); 8];
+                    let args = owned
+                        .as_ref()
+                        .expect("fast inline spawn retains its argument vector");
+                    for (slot, arg) in direct_words[..expected_arity].iter_mut().zip(args.iter()) {
+                        *slot = if let Some(small) = arg.as_portable_small() {
                             match heap_scope.small(small) {
                                 Ok(w) => w,
                                 Err(_) => return SelectedPendingBeamBuild::Fatal,
                             }
                         } else if arg.is_portable_nil() {
                             heap_scope.nil()
+                        } else if arg.is_portable_empty_tuple() {
+                            heap_scope.empty_tuple()
                         } else if let Some(atom) = arg.as_portable_atom() {
                             let atom_idx = match atom_table.intern(atom.as_str()) {
                                 Ok(idx) => idx,
@@ -1217,11 +1243,11 @@ impl ProcessKernel {
                         } else {
                             return SelectedPendingBeamBuild::Fatal;
                         };
-                        direct_words.push(word);
                     }
+                    let _ = owned.take();
                     interp
                         .with_selected_spawn_argument_slots(expected_arity, |slots| {
-                            slots.copy_from_slice(&direct_words);
+                            slots.copy_from_slice(&direct_words[..expected_arity]);
                         })
                         .expect(
                             "selected spawn register capacity was reserved before source transit",

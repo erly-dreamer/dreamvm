@@ -10082,6 +10082,14 @@ impl RegionSetOwner {
         ExecutionWord::nil()
     }
 
+    /// Mint the canonical zero-word empty tuple under this exact process owner.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn empty_tuple_word(&self) -> ExecutionWord {
+        let _ = self;
+        ExecutionWord::empty_tuple()
+    }
+
     /// Mint the interpreter-private non-value sentinel under this exact
     /// process owner.
     ///

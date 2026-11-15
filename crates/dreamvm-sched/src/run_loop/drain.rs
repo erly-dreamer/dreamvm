@@ -761,24 +761,6 @@ fn selected_inbound_dist_spawn_options(
     })
 }
 
-fn selected_spawn_argument_plan(arity: usize) -> Result<PreparedTermBuildPlan, ()> {
-    PreparedTermBuildPlan::build(arity, move |builder, roots| {
-        let mut arguments = Vec::new();
-        arguments
-            .try_reserve_exact(arity)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        for ordinal in 0..arity {
-            let root = roots
-                .get(ordinal)
-                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-            arguments.push(builder.existing(root)?);
-        }
-        let arguments = builder.tuple(&arguments)?;
-        builder.select_result(arguments)
-    })
-    .map_err(|_| ())
-}
-
 fn selected_spawn_terminal_plan(
     header: &crate::resident_store::PendingBeamIntentHeader,
 ) -> Result<PreparedTermBuildPlan, ()> {
@@ -18369,10 +18351,6 @@ impl Scheduler {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .admit_current_module(module.module().module_name())
                 .filter(|lease| std::ptr::eq(lease.module(), module.as_ref()));
-            let plan = match selected_spawn_argument_plan(*arity) {
-                Ok(plan) => plan,
-                Err(()) => return,
-            };
 
             let static_placement = self
                 .kernel
@@ -18433,7 +18411,6 @@ impl Scheduler {
                 module,
                 callable,
                 entry_ip,
-                plan,
                 directory_activation,
                 |directory_activation, _status| {
                     #[cfg(test)]

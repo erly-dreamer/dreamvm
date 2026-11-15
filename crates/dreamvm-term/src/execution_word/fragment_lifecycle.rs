@@ -4730,6 +4730,20 @@ impl OwnedTerm {
         }
     }
 
+    /// Whether this owned value is the canonical empty-tuple immediate.
+    ///
+    /// This observation does not project or traverse a compound Fragment.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_portable_empty_tuple(&self) -> bool {
+        match &self.storage {
+            OwnedTermStorage::Inline(value) => value.is_empty_tuple(),
+            OwnedTermStorage::FragmentRoot(_)
+            | OwnedTermStorage::PersistentTermValue(_)
+            | OwnedTermStorage::PersistentMap(_) => false,
+        }
+    }
+
     /// Borrow the canonical identity of a portable atom.
     ///
     /// Compound values and the other portable immediate families return
