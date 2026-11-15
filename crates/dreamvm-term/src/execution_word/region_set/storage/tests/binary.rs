@@ -2761,3 +2761,352 @@ fn prepared_binary_bytes_retain_the_original_buffer_across_plan_refusal() {
         }
     }
 }
+
+#[test]
+fn incoming_and_export_selected_roots_leased_binary_tails_reuse_cold_slots_and_guard_vheap_overflow()
+ {
+    let domain = Domain::new();
+    let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let bytes = (0_usize..65_536)
+        .map(|index| ((index * 17 + 3) & 0xff) as u8)
+        .collect::<Vec<_>>();
+    let base = RegionSetFragmentInstallVHeapBase::default();
+    let full_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes.clone()))?;
+        builder.select_result(binary)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let full = sender
+        .install_prepared_term_build(&domain.lease, Box::new([]), base, full_plan)
+        .unwrap();
+    let source = sender
+        .with_owner_term_ref(full.exported_root, |term| {
+            term.prepare_binary_match_source().unwrap().unwrap()
+        })
+        .unwrap();
+    let shared_pair_plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+        let root = roots.get(0).unwrap();
+        let left = builder.binary_match_value_from_root(
+            root,
+            &source,
+            &PreparedResidentBinaryMatchValue::Binary {
+                bit_start: 0,
+                bit_len: 16_384 * 8,
+            },
+        )?;
+        let right = builder.binary_match_value_from_root(
+            root,
+            &source,
+            &PreparedResidentBinaryMatchValue::Binary {
+                bit_start: 16_384 * 8,
+                bit_len: 49_152 * 8,
+            },
+        )?;
+        let pair = builder.tuple(&[left, right])?;
+        builder.select_result(pair)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+    )
+    .unwrap();
+    let shared_pair = sender
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([full.exported_root]),
+            RegionSetFragmentInstallVHeapBase {
+                young_binary_words: full.replacement_young_binary_words,
+                old_binary_words: full.replacement_old_binary_words,
+            },
+            shared_pair_plan,
+        )
+        .unwrap();
+    let full_root = shared_pair
+        .rewritten_existing_roots
+        .as_ref()
+        .map_or(full.exported_root, |roots| roots[0]);
+    let owned_single = sender
+        .detach_fragment_root_batch_for_test(&domain.lease, &[full_root])
+        .result
+        .unwrap()
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    let make_shared_fragment = |sender: &mut RegionSetOwner| {
+        sender
+            .detach_fragment_root_batch_for_test(&domain.lease, &[shared_pair.exported_root])
+            .result
+            .unwrap()
+            .fragment
+    };
+
+    let mut receiver = {
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 512;
+        RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                descriptor_capacity: 4,
+            },
+        )
+        .unwrap()
+    };
+    let anchor_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let a = builder.small(42)?;
+        let b = builder.small(99)?;
+        let pair = builder.tuple(&[a, b])?;
+        builder.select_result(pair)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let anchor = receiver
+        .install_prepared_term_build(&domain.lease, Box::new([]), base, anchor_plan)
+        .unwrap();
+    let mut roots = [anchor.exported_root];
+    for _ in 0..2 {
+        receiver
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+            .unwrap();
+    }
+    let desc = LiveB5Source::open(&receiver).unwrap().descriptor;
+    if desc.young_capacity < 512 || desc.old_capacity < 16 || desc.cold_capacity < 4 {
+        let grown = receiver
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                Box::new(roots),
+                B5Growth {
+                    young_capacity: desc.young_capacity.max(512),
+                    old_capacity: desc.old_capacity.max(16),
+                    cold_capacity: desc.cold_capacity.max(4),
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("receiver reserve: {:?}", failure.rejection));
+        receiver = grown.owner;
+        roots = [grown.roots[0]];
+    }
+
+    let initial_generation = receiver.owner_identity().unwrap().0;
+    let mut expected_identity = receiver.owner_identity().unwrap();
+    let initial_base = owner_projection_state(&receiver).base_address;
+    let expected_vheap_words = bytes.len() / BEAM_WORD_BYTES;
+
+    for iteration in 0..16_usize {
+        let place_in_fragment = iteration % 2 == 0;
+        let allocation = Some(RegionSetIncomingMessageAllocation::new(
+            if place_in_fragment { 0 } else { 64 },
+        ));
+        let mut reserved_fragment_slots = 0_usize;
+        let mut retained = Some(vec![owned_single.clone()]);
+        let commit = receiver
+            .try_install_same_vm_incoming_message_batch_with_fragment_slot(
+                &domain.lease,
+                &mut retained,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                allocation,
+                base,
+                || {
+                    reserved_fragment_slots += 1;
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .expect("the 64 KiB leased binary message fits the receiver tail");
+        assert!(retained.is_none());
+        assert!(commit.rewritten_existing_roots.is_none());
+        assert_eq!(receiver.owner_identity().unwrap(), expected_identity);
+        assert_eq!(owner_projection_state(&receiver).base_address, initial_base);
+        assert_eq!(
+            reserved_fragment_slots,
+            usize::from(place_in_fragment),
+            "only fragment-placed binary messages reserve a matched fragment slot"
+        );
+        assert_eq!(commit.report.placed_in_fragment, place_in_fragment);
+        assert_eq!(commit.fragment_span.is_some(), place_in_fragment);
+        assert_eq!(commit.report.imported_young_binary_leases, 1);
+        assert_eq!(
+            commit.report.imported_young_binary_words,
+            expected_vheap_words
+        );
+        assert_eq!(
+            commit.report.replacement_young_binary_words,
+            expected_vheap_words
+        );
+
+        let message_root = commit.exported_roots[0];
+        let live = LiveB5Source::open(&receiver).unwrap();
+        assert_eq!(
+            live.descriptor.cold_len, 1,
+            "vacant cold slot reuse keeps cold_len flat across repeated Minor collections"
+        );
+        let DecodedExecutionWord::Direct(reference) = message_root.decode().unwrap() else {
+            panic!("the imported binary message is a direct window");
+        };
+        let (space, index, _) = live
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .unwrap();
+        let ObjectStorageControl::Header(header) =
+            live.word(space, index).unwrap().decode_control().unwrap()
+        else {
+            panic!("the imported binary starts with an object header");
+        };
+        let window = live.validate_binary_window(space, index, header).unwrap();
+        let lease = window.lease.expect("64 KiB binary uses a cold lease");
+        assert_eq!(lease.slot_index, 0);
+        assert_eq!(
+            lease.slot_generation,
+            DescriptorSlotGeneration::for_test(
+                core::num::NonZeroU64::new(iteration as u64 + 1).unwrap()
+            )
+        );
+        let (slot, _, _) = live.record_pointer(0).unwrap();
+        assert_eq!(
+            slot.placement,
+            if place_in_fragment {
+                HeapObjectPlacement::Fragment
+            } else {
+                HeapObjectPlacement::Heap
+            }
+        );
+
+        assert_eq!(
+            receiver
+                .with_owner_term_ref(message_root, |term| term.as_binary_bytes().unwrap())
+                .unwrap(),
+            Some(bytes.clone())
+        );
+        assert_heap_stock_matches_census(&receiver);
+        receiver
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+            .unwrap();
+        let after_minor = receiver.owner_identity().unwrap();
+        assert_eq!(after_minor.0, initial_generation);
+        assert_eq!(owner_projection_state(&receiver).base_address, initial_base);
+        expected_identity = after_minor;
+        assert_heap_stock_matches_census(&receiver);
+    }
+
+    // Overflow refusal on incoming message batch preserves both caller OwnedTerm and receiver.
+    let before_overflow = owner_projection_state(&receiver);
+    let overflow_base = RegionSetFragmentInstallVHeapBase {
+        young_binary_words: usize::MAX,
+        old_binary_words: 0,
+    };
+    let mut retained = Some(vec![owned_single]);
+    let refusal = receiver
+        .try_install_same_vm_incoming_message_batch(
+            &domain.lease,
+            &mut retained,
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            Some(RegionSetIncomingMessageAllocation::new(64)),
+            overflow_base,
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        refusal.rejection,
+        RegionSetFragmentInstallRejection::YoungBinaryVHeapAccountingOverflow
+    );
+    assert!(retained.is_some());
+    assert_eq!(owner_projection_state(&receiver), before_overflow);
+
+    // Overflow refusal on ExportSelectedRoots multi-fragment copy also preserves receiver.
+    let overflow_transit = receiver
+        .prepare_fragment_heap_copy_transit(&domain.lease, make_shared_fragment(&mut sender))
+        .unwrap();
+    let multi_refusal = match receiver.install_multi_fragment_copy_with_output(
+        &domain.lease,
+        Box::new(roots),
+        vec![overflow_transit],
+        MultiFragmentOutputPlan::ExportSelectedRoots {
+            expected: 1,
+            incoming_message_copy: None,
+        },
+        overflow_base,
+        &OwnedTermImportBatchFaultSelector::default(),
+    ) {
+        Err(failure) => failure,
+        Ok(_) => panic!("overflowing base must reject before mutating the receiver"),
+    };
+    assert_eq!(
+        multi_refusal.rejection,
+        FragmentHeapCopyRejection::YoungBinaryVHeapAccountingOverflow
+    );
+    receiver = multi_refusal.owner;
+    assert_eq!(owner_projection_state(&receiver), before_overflow);
+
+    // Fitting ExportSelectedRoots multi-fragment copy with two slices sharing one carrier
+    // initializes the carrier once, reuses cold slot 0, and preserves receiver identity.
+    let shared_transit = receiver
+        .prepare_fragment_heap_copy_transit(&domain.lease, make_shared_fragment(&mut sender))
+        .unwrap();
+    let multi = receiver
+        .install_multi_fragment_copy_with_output(
+            &domain.lease,
+            Box::new(roots),
+            vec![shared_transit],
+            MultiFragmentOutputPlan::ExportSelectedRoots {
+                expected: 1,
+                incoming_message_copy: None,
+            },
+            base,
+            &OwnedTermImportBatchFaultSelector::default(),
+        )
+        .unwrap_or_else(|failure| panic!("shared ExportSelectedRoots: {:?}", failure.rejection));
+    receiver = multi.owner;
+    assert_eq!(receiver.owner_identity().unwrap(), expected_identity);
+    assert_eq!(owner_projection_state(&receiver).base_address, initial_base);
+    assert_eq!(multi.existing_roots.as_ref(), &roots);
+    assert_eq!(multi.imported_binary_vheap.young_leases, 1);
+    assert_eq!(
+        multi.imported_binary_vheap.young_words,
+        expected_vheap_words
+    );
+    assert_eq!(multi.replacement_young_binary_words, expected_vheap_words);
+    assert_eq!(
+        LiveB5Source::open(&receiver).unwrap().descriptor.cold_len,
+        1
+    );
+    let pair_root = multi.exported_roots[0];
+    receiver
+        .with_owner_term_ref(pair_root, |term| {
+            assert_eq!(term.tuple_arity().unwrap(), Some(2));
+            term.with_tuple_element(0, |left| {
+                assert_eq!(
+                    left.as_binary_bytes().unwrap().as_deref(),
+                    Some(&bytes[..16_384])
+                );
+            })
+            .unwrap()
+            .unwrap();
+            term.with_tuple_element(1, |right| {
+                assert_eq!(
+                    right.as_binary_bytes().unwrap().as_deref(),
+                    Some(&bytes[16_384..])
+                );
+            })
+            .unwrap()
+            .unwrap();
+        })
+        .unwrap();
+    assert_heap_stock_matches_census(&receiver);
+    receiver.close();
+    sender.close();
+}

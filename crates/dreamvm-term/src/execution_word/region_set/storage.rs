@@ -6759,6 +6759,10 @@ struct PreparedFragmentHeapCopy {
     match_lease_pins: smallvec::SmallVec<[usize; 1]>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "transaction-local copy plan avoids an extra heap allocation on nonmoving tails"
+)]
 enum PreparedFragmentCopy {
     Replacement(PreparedFragmentHeapCopy),
     DirectGraphAppend(PreparedDirectFragmentAppend),
@@ -6770,6 +6774,8 @@ struct PreparedDirectFragmentAppend {
     private_map_starts: Box<[usize]>,
     exported_roots: Box<[ExecutionWord]>,
     binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    imported_binary_vheap: B5BinaryVHeapScan,
+    replacement_young_binary_words: usize,
     imported_allocation_words: usize,
     match_lease_pins: smallvec::SmallVec<[usize; 1]>,
 }
@@ -16661,6 +16667,31 @@ fn initialize_fragment_descriptor(
     ))
 }
 
+fn leased_binary_window_words(
+    kind: ObjectKind,
+    bit_len: u64,
+    bit_start: u64,
+    zero_based_slot: usize,
+    slot_generation: DescriptorSlotGeneration,
+) -> Result<[ObjectStorageWord; 6], FragmentHeapCopyRejection> {
+    let one_based_slot = u32::try_from(
+        zero_based_slot
+            .checked_add(1)
+            .ok_or(FragmentHeapCopyRejection::Capacity)?,
+    )
+    .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+    let reference = ExecutionWord::external(ExternalKind::Boxed, one_based_slot, 0)
+        .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
+    Ok([
+        ObjectStorageWord::header(kind, 5).map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+        ObjectStorageWord::from_raw(BINARY_WINDOW_LEASED),
+        ObjectStorageWord::from_raw(bit_len),
+        ObjectStorageWord::from_raw(bit_start),
+        ObjectStorageWord::execution(reference),
+        ObjectStorageWord::from_raw(slot_generation.get()),
+    ])
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "binary initialization keeps every checked destination offset and fault boundary explicit"
@@ -16774,23 +16805,13 @@ fn initialize_fragment_binary(
             {
                 return Err(FragmentHeapCopyRejection::InvalidBinary);
             }
-            let one_based_slot = u32::try_from(
-                zero_based_slot
-                    .checked_add(1)
-                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
-            )
-            .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
-            let reference = ExecutionWord::external(ExternalKind::Boxed, one_based_slot, 0)
-                .map_err(|_| FragmentHeapCopyRejection::InvalidReference)?;
-            let words = [
-                ObjectStorageWord::header(*kind, 5)
-                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
-                ObjectStorageWord::from_raw(BINARY_WINDOW_LEASED),
-                ObjectStorageWord::from_raw(*bit_len),
-                ObjectStorageWord::from_raw(*bit_start),
-                ObjectStorageWord::execution(reference),
-                ObjectStorageWord::from_raw(DescriptorSlotGeneration::INITIAL.get()),
-            ];
+            let words = leased_binary_window_words(
+                *kind,
+                *bit_len,
+                *bit_start,
+                zero_based_slot,
+                DescriptorSlotGeneration::INITIAL,
+            )?;
             for (offset, word) in words.into_iter().enumerate() {
                 write_word(
                     draft,

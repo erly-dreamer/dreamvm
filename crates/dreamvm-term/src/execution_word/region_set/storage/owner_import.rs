@@ -1446,6 +1446,7 @@ impl RegionSetOwner {
                     &source,
                     &sources,
                     &plans,
+                    &record_plans,
                     next_direct,
                     root_count,
                     &copy_faults,
@@ -1471,6 +1472,7 @@ impl RegionSetOwner {
                 &source,
                 &mut plans,
                 &record_plans,
+                tail.placement,
                 &copy_faults,
             )?;
             tail.prepare_literal_area_slots(&source)?;
@@ -2080,16 +2082,47 @@ impl RegionSetOwner {
                     Some(PreparedFragmentDescriptor::Resident(
                         ResidentDescriptorInput::Pid(_) | ResidentDescriptorInput::Ref(_),
                     )) => true,
+                    Some(PreparedFragmentDescriptor::Resident(
+                        ResidentDescriptorInput::BinaryLease(record),
+                    )) => !record.writable_active,
                     _ => false,
-                }) || plan.binary_inputs.iter().any(|input| {
-                    matches!(
-                        input,
-                        Some(fragment_copy::PreparedFragmentBinary::Leased { .. })
-                    )
                 }) || plan.direct_starts.len() != plan.direct_words
-                    || plan.objects().iter().any(|object| {
-                        object.reused.is_none()
-                            && (object.binary_lease_slot.is_some()
+                    || plan
+                        .objects()
+                        .iter()
+                        .enumerate()
+                        .any(|(object_index, object)| {
+                            if object.reused.is_some() {
+                                return false;
+                            }
+                            if matches!(
+                                object.root.shape(),
+                                FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+                            ) {
+                                if !matches!(
+                                    object.placement,
+                                    FragmentCopyPlacement::Direct {
+                                        kind: DirectKind::Boxed,
+                                        ..
+                                    }
+                                ) {
+                                    return true;
+                                }
+                                return !match plan.binary_inputs.get(object_index) {
+                                    Some(Some(fragment_copy::PreparedFragmentBinary::Inline {
+                                        ..
+                                    })) => {
+                                        object.binary_lease_slot.is_none()
+                                            && !object.initializes_binary_lease
+                                    }
+                                    Some(Some(fragment_copy::PreparedFragmentBinary::Leased {
+                                        ..
+                                    })) => object.binary_lease_slot.is_some(),
+                                    _ => false,
+                                };
+                            }
+                            object.binary_lease_slot.is_some()
+                                || object.initializes_binary_lease
                                 || !matches!(
                                     (object.root.shape(), object.placement),
                                     (
@@ -2103,13 +2136,6 @@ impl RegionSetOwner {
                                         }
                                     ) | (
                                         FragmentObjectShape::Tuple,
-                                        FragmentCopyPlacement::Direct {
-                                            kind: DirectKind::Boxed,
-                                            ..
-                                        }
-                                    ) | (
-                                        FragmentObjectShape::Binary
-                                            | FragmentObjectShape::BitBinary,
                                         FragmentCopyPlacement::Direct {
                                             kind: DirectKind::Boxed,
                                             ..
@@ -2138,8 +2164,8 @@ impl RegionSetOwner {
                                             | FragmentObjectShape::Ref,
                                         FragmentCopyPlacement::Cold { .. }
                                     )
-                                ))
-                    })
+                                )
+                        })
                 {
                     return Ok(None);
                 }
@@ -2194,6 +2220,7 @@ impl RegionSetOwner {
                     &source,
                     &sources,
                     &plans,
+                    &record_plans,
                     next_direct,
                     root_count,
                     &copy_faults,
@@ -2230,12 +2257,15 @@ impl RegionSetOwner {
                 &source,
                 &mut plans,
                 &record_plans,
+                tail.placement,
                 &copy_faults,
             )?;
+            let (imported_binary_vheap, replacement_young_binary_words) =
+                Self::precompute_fragment_tail_binary_vheap(&tail.records, binary_base)?;
             tail.prepare_literal_area_slots(&source)?;
             tail.cold_end = cold_end;
             let fragment_span = if tail.placement == HeapObjectPlacement::Fragment
-                && imported_allocation_words > 0
+                && (tail.young_end > tail.descriptor.young_len || !tail.records.is_empty())
             {
                 let mut cold_loci = BuildVec::new_in(capture_allocator());
                 cold_loci
@@ -2289,6 +2319,8 @@ impl RegionSetOwner {
                 imported_allocation_words,
                 root_count,
                 literal_area_admissions,
+                imported_binary_vheap,
+                replacement_young_binary_words,
             )))
         })();
         match attempt {
@@ -2301,6 +2333,8 @@ impl RegionSetOwner {
                 imported_allocation_words,
                 root_count,
                 mut literal_area_admissions,
+                imported_binary_vheap,
+                replacement_young_binary_words,
             ))) => {
                 let tail = PreparedTermBuildTail {
                     starts: PreparedTermTailStarts::Fragment {
@@ -2333,10 +2367,10 @@ impl RegionSetOwner {
                     report: RegionSetFragmentInstallReport {
                         imported_allocation_words,
                         exported_roots: root_count,
-                        replacement_young_binary_words: binary_base.young_binary_words,
+                        replacement_young_binary_words,
                         replacement_old_binary_words: binary_base.old_binary_words,
-                        imported_young_binary_words: 0,
-                        imported_young_binary_leases: 0,
+                        imported_young_binary_words: imported_binary_vheap.young_words,
+                        imported_young_binary_leases: imported_binary_vheap.young_leases,
                         placed_in_fragment: matches!(placement, HeapObjectPlacement::Fragment)
                             && imported_allocation_words > 0,
                     },
@@ -3576,6 +3610,7 @@ impl RegionSetOwner {
                     &source,
                     &sources,
                     &plans,
+                    &record_plans,
                     next_direct,
                     root_count,
                     &copy_faults,
@@ -3695,6 +3730,7 @@ impl RegionSetOwner {
                 &source,
                 &mut plans,
                 &record_plans,
+                tail.placement,
                 &copy_faults,
             )?;
             tail.prepare_literal_area_slots(&source)?;
@@ -3843,6 +3879,9 @@ impl RegionSetOwner {
                 Some(PreparedFragmentDescriptor::Resident(
                     ResidentDescriptorInput::LiteralArea(_),
                 )) => DescriptorRecordKind::ResidentLiteralArea,
+                Some(PreparedFragmentDescriptor::Resident(
+                    ResidentDescriptorInput::BinaryLease(_),
+                )) => DescriptorRecordKind::ResidentBinaryLease,
                 _ => return Err(FragmentHeapCopyRejection::InvalidReference),
             };
             let offset = *slots
@@ -3892,6 +3931,7 @@ impl RegionSetOwner {
         source: &LiveB5Source<'_>,
         plans: &mut [FragmentCopyPlan],
         record_plans: &[DescriptorRecordPlan],
+        placement: HeapObjectPlacement,
         copy_faults: &FragmentHeapCopyFaultSelector,
     ) -> Result<
         BuildVec<(
@@ -3915,7 +3955,8 @@ impl RegionSetOwner {
                         record @ (ResidentDescriptorInput::Pid(_)
                         | ResidentDescriptorInput::Ref(_)
                         | ResidentDescriptorInput::BigInt(_)
-                        | ResidentDescriptorInput::LiteralArea(_)),
+                        | ResidentDescriptorInput::LiteralArea(_)
+                        | ResidentDescriptorInput::BinaryLease(_)),
                     )) => record,
                     Some(PreparedFragmentDescriptor::Fun(fun)) => {
                         copy_faults.check_allocation(
@@ -3957,7 +3998,7 @@ impl RegionSetOwner {
                             .get(record_plan.index)
                             .map_or(DescriptorSlotGeneration::INITIAL, |slot| slot.generation),
                         age: HeapObjectAge::Fresh,
-                        placement: HeapObjectPlacement::Heap,
+                        placement,
                     },
                 ));
                 ordinal += 1;
@@ -3969,6 +4010,55 @@ impl RegionSetOwner {
             }
         }
         Ok(records)
+    }
+
+    pub(super) fn precompute_fragment_tail_binary_vheap(
+        records: &[(
+            DescriptorRecordPlan,
+            Option<PreparedTermBuildTailRecord>,
+            ColdDescriptorSlot,
+        )],
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<(B5BinaryVHeapScan, usize), FragmentHeapCopyRejection> {
+        let mut imported_binary_vheap = B5BinaryVHeapScan::default();
+        let mut young_policy_credit = 0usize;
+        let mut young_policy_charge = 0usize;
+        for (plan, record, _) in records {
+            if plan.kind != DescriptorRecordKind::ResidentBinaryLease {
+                continue;
+            }
+            let Some(PreparedTermBuildTailRecord::Resident(record)) = record.as_ref() else {
+                return Err(FragmentHeapCopyRejection::Destination);
+            };
+            let lease = record.binary_lease();
+            lease
+                .validate_process_ownership()
+                .map_err(|_| FragmentHeapCopyRejection::Destination)?;
+            if lease.borrowed_immutable() {
+                continue;
+            }
+            if lease.generation() != BinaryLeaseGeneration::Young {
+                return Err(FragmentHeapCopyRejection::Destination);
+            }
+            young_policy_credit = young_policy_credit
+                .checked_add(lease.policy_credited_words())
+                .ok_or(FragmentHeapCopyRejection::YoungBinaryVHeapAccountingOverflow)?;
+            young_policy_charge = young_policy_charge
+                .checked_add(lease.policy_charge_words())
+                .ok_or(FragmentHeapCopyRejection::YoungBinaryVHeapAccountingOverflow)?;
+            fold_binary_lease_charge(
+                BinaryLeaseGeneration::Young,
+                lease.retained_words(),
+                1,
+                &mut imported_binary_vheap,
+            )
+            .map_err(|_| FragmentHeapCopyRejection::YoungBinaryVHeapAccountingOverflow)?;
+        }
+        let replacement_young_binary_words = binary_vheap_base
+            .young_binary_words
+            .checked_add(imported_binary_vheap.young_words)
+            .ok_or(FragmentHeapCopyRejection::YoungBinaryVHeapAccountingOverflow)?;
+        Ok((imported_binary_vheap, replacement_young_binary_words))
     }
 
     fn try_install_inline_imported_tuple_update(

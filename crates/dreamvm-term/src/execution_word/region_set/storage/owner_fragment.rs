@@ -2733,7 +2733,8 @@ impl RegionSetOwner {
             }
             PreparedFragmentCopy::DirectGraphAppend(prepared) => {
                 if prepared.tail.placement != HeapObjectPlacement::Fragment
-                    || prepared.imported_allocation_words == 0
+                    || (prepared.tail.young_end == prepared.tail.descriptor.young_len
+                        && prepared.tail.records.is_empty())
                 {
                     return Ok(None);
                 }
@@ -2842,9 +2843,9 @@ impl RegionSetOwner {
                 Ok((
                     original_roots,
                     prepared.exported_roots,
-                    B5BinaryVHeapScan::default(),
+                    prepared.imported_binary_vheap,
                     prepared.imported_allocation_words,
-                    prepared.binary_vheap_base.young_binary_words,
+                    prepared.replacement_young_binary_words,
                     prepared.binary_vheap_base.old_binary_words,
                     None,
                     placed_in_fragment,
@@ -2958,6 +2959,151 @@ impl RegionSetOwner {
             })
     }
 
+    fn are_export_selected_roots_fragment_graphs(
+        fragments: &[FragmentHeapCopySource],
+        plans: &[FragmentCopyPlan],
+    ) -> Result<bool, FragmentHeapCopyRejection> {
+        if fragments.len() != plans.len() {
+            return Ok(false);
+        }
+        for (fragment, plan) in fragments.iter().zip(plans) {
+            if !Self::is_export_selected_roots_fragment_graph(fragment, plan)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn is_export_selected_roots_fragment_graph(
+        fragment: &FragmentHeapCopySource,
+        plan: &FragmentCopyPlan,
+    ) -> Result<bool, FragmentHeapCopyRejection> {
+        let mut has_binary_lease_descriptor = false;
+        if !plan.descriptor_inputs.iter().all(|input| match input {
+            Some(PreparedFragmentDescriptor::Resident(
+                ResidentDescriptorInput::Pid(_)
+                | ResidentDescriptorInput::Ref(_)
+                | ResidentDescriptorInput::BigInt(_)
+                | ResidentDescriptorInput::LiteralArea(_),
+            )) => true,
+            Some(PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::BinaryLease(
+                record,
+            ))) => {
+                has_binary_lease_descriptor = true;
+                !record.writable_active
+            }
+            _ => false,
+        }) {
+            return Ok(false);
+        }
+        if plan.direct_starts.len() != plan.direct_words {
+            return Ok(false);
+        }
+        let mut has_reused_or_area = false;
+        for (object_index, object) in plan.objects().iter().enumerate() {
+            if object.reused.is_some() {
+                has_reused_or_area = true;
+                continue;
+            }
+            if matches!(object.placement, FragmentCopyPlacement::LiteralArea { .. }) {
+                has_reused_or_area = true;
+                if object.binary_lease_slot.is_some() || object.initializes_binary_lease {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if matches!(
+                object.root.shape(),
+                FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
+            ) {
+                if !matches!(
+                    object.placement,
+                    FragmentCopyPlacement::Direct {
+                        kind: DirectKind::Boxed,
+                        ..
+                    }
+                ) {
+                    return Ok(false);
+                }
+                let valid_binary = match plan.binary_inputs.get(object_index) {
+                    Some(Some(fragment_copy::PreparedFragmentBinary::Inline { .. })) => {
+                        object.binary_lease_slot.is_none() && !object.initializes_binary_lease
+                    }
+                    Some(Some(fragment_copy::PreparedFragmentBinary::Leased { .. })) => {
+                        object.binary_lease_slot.is_some()
+                    }
+                    _ => false,
+                };
+                if !valid_binary {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if plan
+                .binary_inputs
+                .get(object_index)
+                .is_none_or(Option::is_some)
+                || object.binary_lease_slot.is_some()
+                || object.initializes_binary_lease
+                || !matches!(
+                    (object.root.shape(), object.placement),
+                    (
+                        FragmentObjectShape::Pid,
+                        FragmentCopyPlacement::LocalPid { .. }
+                    ) | (
+                        FragmentObjectShape::Float | FragmentObjectShape::Ref,
+                        FragmentCopyPlacement::Direct {
+                            kind: DirectKind::Boxed,
+                            ..
+                        }
+                    ) | (
+                        FragmentObjectShape::Tuple,
+                        FragmentCopyPlacement::Direct {
+                            kind: DirectKind::Boxed,
+                            ..
+                        }
+                    ) | (
+                        FragmentObjectShape::FlatMap,
+                        FragmentCopyPlacement::Direct {
+                            kind: DirectKind::Boxed,
+                            ..
+                        }
+                    ) | (
+                        FragmentObjectShape::HamtMap,
+                        FragmentCopyPlacement::Direct {
+                            kind: DirectKind::Boxed,
+                            ..
+                        }
+                    ) | (
+                        FragmentObjectShape::Cons,
+                        FragmentCopyPlacement::Direct {
+                            kind: DirectKind::Cons,
+                            ..
+                        }
+                    ) | (
+                        FragmentObjectShape::Pid
+                            | FragmentObjectShape::Ref
+                            | FragmentObjectShape::BigInt,
+                        FragmentCopyPlacement::Cold { .. }
+                    )
+                )
+            {
+                return Ok(false);
+            }
+        }
+        if has_binary_lease_descriptor && has_reused_or_area {
+            for (object_index, object) in plan.objects().iter().enumerate() {
+                if object.reused.is_none()
+                    && object.binary_lease_slot.is_some()
+                    && plan.is_pruned_by_reuse(fragment, object_index)?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn is_fused_term_build_fragment_graph(plan: &FragmentCopyPlan) -> bool {
         plan.descriptor_inputs.iter().all(|input| {
             matches!(
@@ -3021,12 +3167,14 @@ impl RegionSetOwner {
 
     #[allow(
         clippy::type_complexity,
+        clippy::too_many_arguments,
         reason = "one checked tail retains packed starts and exported words until the sole writer commits"
     )]
     pub(super) fn prepare_direct_fragment_tail(
         source: &LiveB5Source<'_>,
         fragments: &[FragmentHeapCopySource],
         plans: &[FragmentCopyPlan],
+        record_plans: &[DescriptorRecordPlan],
         next_direct: usize,
         output_root_count: usize,
         copy_faults: &FragmentHeapCopyFaultSelector,
@@ -3073,6 +3221,11 @@ impl RegionSetOwner {
         private_map_starts
             .try_reserve_exact(private_start_count)
             .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        let mut initialized_binary_leases = BuildVec::new_in(capture_allocator());
+        initialized_binary_leases
+            .try_reserve_exact(record_plans.len())
+            .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+        initialized_binary_leases.resize(record_plans.len(), false);
         for (fragment, plan) in fragments.iter().zip(plans) {
             let plan_start = words.len();
             for (object_ordinal, object) in plan.objects().iter().enumerate() {
@@ -3132,25 +3285,6 @@ impl RegionSetOwner {
                     object.root.shape(),
                     FragmentObjectShape::Binary | FragmentObjectShape::BitBinary
                 ) {
-                    let Some(Some(fragment_copy::PreparedFragmentBinary::Inline {
-                        kind: binary_kind,
-                        bit_len,
-                        data,
-                    })) = plan.binary_inputs.get(object_ordinal)
-                    else {
-                        return Err(FragmentHeapCopyRejection::InvalidBinary);
-                    };
-                    if kind != DirectKind::Boxed
-                        || object.binary_lease_slot.is_some()
-                        || object.initializes_binary_lease
-                        || !matches!(
-                            (object.root.shape(), *binary_kind),
-                            (FragmentObjectShape::Binary, ObjectKind::Binary)
-                                | (FragmentObjectShape::BitBinary, ObjectKind::BitBinary)
-                        )
-                    {
-                        return Err(FragmentHeapCopyRejection::InvalidBinary);
-                    }
                     let first_plan_word = source
                         .descriptor
                         .young_len
@@ -3159,40 +3293,128 @@ impl RegionSetOwner {
                     let local_start = index
                         .checked_sub(first_plan_word)
                         .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    let width = 3usize
-                        .checked_add(data.len())
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    let local_end = local_start
-                        .checked_add(width)
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    let object_starts = plan
-                        .direct_starts
-                        .get(local_start..local_end)
-                        .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
-                    if object_starts.first() != Some(&DirectStartShape::Boxed)
-                        || object_starts[1..]
-                            .iter()
-                            .any(|shape| *shape != DirectStartShape::Interior)
-                    {
-                        return Err(FragmentHeapCopyRejection::InvalidReference);
-                    }
-                    let payload_words = width
-                        .checked_sub(1)
-                        .and_then(|n| u64::try_from(n).ok())
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                    let metadata = [
-                        ObjectStorageWord::header(*binary_kind, payload_words)
-                            .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
-                        ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE),
-                        ObjectStorageWord::from_raw(*bit_len),
-                    ];
-                    for word in metadata
-                        .into_iter()
-                        .chain(data.iter().copied().map(ObjectStorageWord::from_raw))
-                    {
-                        words.push(word);
-                        copy_faults
-                            .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
+                    match plan.binary_inputs.get(object_ordinal) {
+                        Some(Some(fragment_copy::PreparedFragmentBinary::Inline {
+                            kind: binary_kind,
+                            bit_len,
+                            data,
+                        })) => {
+                            if kind != DirectKind::Boxed
+                                || object.binary_lease_slot.is_some()
+                                || object.initializes_binary_lease
+                                || !matches!(
+                                    (object.root.shape(), *binary_kind),
+                                    (FragmentObjectShape::Binary, ObjectKind::Binary)
+                                        | (FragmentObjectShape::BitBinary, ObjectKind::BitBinary)
+                                )
+                            {
+                                return Err(FragmentHeapCopyRejection::InvalidBinary);
+                            }
+                            let width = 3usize
+                                .checked_add(data.len())
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            let local_end = local_start
+                                .checked_add(width)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            let object_starts = plan
+                                .direct_starts
+                                .get(local_start..local_end)
+                                .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                            if object_starts.first() != Some(&DirectStartShape::Boxed)
+                                || object_starts[1..]
+                                    .iter()
+                                    .any(|shape| *shape != DirectStartShape::Interior)
+                            {
+                                return Err(FragmentHeapCopyRejection::InvalidReference);
+                            }
+                            let payload_words = width
+                                .checked_sub(1)
+                                .and_then(|n| u64::try_from(n).ok())
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            let metadata = [
+                                ObjectStorageWord::header(*binary_kind, payload_words)
+                                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
+                                ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE),
+                                ObjectStorageWord::from_raw(*bit_len),
+                            ];
+                            for word in metadata
+                                .into_iter()
+                                .chain(data.iter().copied().map(ObjectStorageWord::from_raw))
+                            {
+                                words.push(word);
+                                copy_faults.check(
+                                    FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()),
+                                )?;
+                            }
+                        }
+                        Some(Some(fragment_copy::PreparedFragmentBinary::Leased {
+                            kind: binary_kind,
+                            bit_len,
+                            bit_start,
+                        })) => {
+                            let zero_based_slot = object
+                                .binary_lease_slot
+                                .ok_or(FragmentHeapCopyRejection::InvalidBinary)?;
+                            if kind != DirectKind::Boxed
+                                || !matches!(
+                                    (object.root.shape(), *binary_kind),
+                                    (FragmentObjectShape::Binary, ObjectKind::Binary)
+                                        | (FragmentObjectShape::BitBinary, ObjectKind::BitBinary)
+                                )
+                            {
+                                return Err(FragmentHeapCopyRejection::InvalidBinary);
+                            }
+                            let record_ordinal = record_plans
+                                .iter()
+                                .position(|plan| {
+                                    plan.index == zero_based_slot
+                                        && plan.kind == DescriptorRecordKind::ResidentBinaryLease
+                                })
+                                .ok_or(FragmentHeapCopyRejection::InvalidBinary)?;
+                            if object.initializes_binary_lease {
+                                if core::mem::replace(
+                                    &mut initialized_binary_leases[record_ordinal],
+                                    true,
+                                ) {
+                                    return Err(FragmentHeapCopyRejection::InvalidBinary);
+                                }
+                            } else if !initialized_binary_leases[record_ordinal] {
+                                return Err(FragmentHeapCopyRejection::InvalidBinary);
+                            }
+                            let local_end = local_start
+                                .checked_add(6)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                            let object_starts = plan
+                                .direct_starts
+                                .get(local_start..local_end)
+                                .ok_or(FragmentHeapCopyRejection::InvalidReference)?;
+                            if object_starts.first() != Some(&DirectStartShape::Boxed)
+                                || object_starts[1..]
+                                    .iter()
+                                    .any(|shape| *shape != DirectStartShape::Interior)
+                            {
+                                return Err(FragmentHeapCopyRejection::InvalidReference);
+                            }
+                            let slot_generation = source
+                                .core
+                                .cold
+                                .get(zero_based_slot)
+                                .map_or(DescriptorSlotGeneration::INITIAL, |slot| slot.generation);
+                            let window_words = leased_binary_window_words(
+                                *binary_kind,
+                                *bit_len,
+                                *bit_start,
+                                zero_based_slot,
+                                slot_generation,
+                            )?;
+                            for word in window_words {
+                                words.push(word);
+                                copy_faults.check(
+                                    FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()),
+                                )?;
+                            }
+                        }
+                        _ => return Err(FragmentHeapCopyRejection::InvalidBinary),
                     }
                     continue;
                 }
@@ -3433,6 +3655,15 @@ impl RegionSetOwner {
                     exported_roots.len(),
                 ))?;
             }
+        }
+        if record_plans
+            .iter()
+            .zip(initialized_binary_leases.iter().copied())
+            .any(|(plan, initialized)| {
+                plan.kind == DescriptorRecordKind::ResidentBinaryLease && !initialized
+            })
+        {
+            return Err(FragmentHeapCopyRejection::InvalidReference);
         }
         if words.len() != added_words || starts.len() != added_words {
             return Err(FragmentHeapCopyRejection::InvalidReference);
@@ -3978,6 +4209,7 @@ impl RegionSetOwner {
                     &source,
                     &mut plans,
                     &record_plans,
+                    stage.placement,
                     copy_faults,
                 )?;
                 let mut records = records;
@@ -3990,6 +4222,7 @@ impl RegionSetOwner {
                         &source,
                         fragments,
                         &plans,
+                        &record_plans,
                         fragment_direct_end,
                         exported_root_count,
                         copy_faults,
@@ -4047,6 +4280,8 @@ impl RegionSetOwner {
                         private_map_starts,
                         exported_roots: outputs,
                         binary_vheap_base,
+                        imported_binary_vheap: B5BinaryVHeapScan::default(),
+                        replacement_young_binary_words: stage.replacement_young_binary_words,
                         imported_allocation_words,
                         match_lease_pins,
                     }),
@@ -4071,6 +4306,7 @@ impl RegionSetOwner {
                     &source,
                     fragments,
                     &plans,
+                    &[],
                     next_direct,
                     exported_root_count,
                     copy_faults,
@@ -4086,20 +4322,22 @@ impl RegionSetOwner {
                     private_map_starts,
                     exported_roots,
                     binary_vheap_base,
+                    imported_binary_vheap: B5BinaryVHeapScan::default(),
+                    replacement_young_binary_words: binary_vheap_base.young_binary_words,
                     match_lease_pins,
                 }),
                 source_root_counts,
             ));
         }
 
-        if incoming_message_copy.is_none()
+        if message_copy_complete
             && matches!(
                 output_plan,
                 MultiFragmentOutputPlan::ExportSelectedRoots { .. }
             )
             && next_direct <= source.descriptor.young_capacity
             && collection::direct_tail_fits(source.descriptor, next_direct)
-            && plans.iter().all(Self::is_identity_fragment_graph)
+            && Self::are_export_selected_roots_fragment_graphs(fragments, &plans)?
             && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
                 &source,
                 &mut plans,
@@ -4113,13 +4351,17 @@ impl RegionSetOwner {
                 &source,
                 &mut plans,
                 &record_plans,
+                new_placement,
                 copy_faults,
             )?;
+            let (imported_binary_vheap, replacement_young_binary_words) =
+                Self::precompute_fragment_tail_binary_vheap(&records, binary_vheap_base)?;
             let (mut tail, starts, private_map_starts, exported_roots) =
                 Self::prepare_direct_fragment_tail(
                     &source,
                     fragments,
                     &plans,
+                    &record_plans,
                     next_direct,
                     exported_root_count,
                     copy_faults,
@@ -4127,6 +4369,7 @@ impl RegionSetOwner {
             tail.records = records;
             tail.prepare_literal_area_slots(&source)?;
             tail.cold_end = cold_end;
+            tail.placement = new_placement;
             let source_root_counts = finish_exact_box(root_counts, source_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             return Ok((
@@ -4137,6 +4380,8 @@ impl RegionSetOwner {
                     private_map_starts,
                     exported_roots,
                     binary_vheap_base,
+                    imported_binary_vheap,
+                    replacement_young_binary_words,
                     match_lease_pins,
                 }),
                 source_root_counts,
@@ -4199,12 +4444,14 @@ impl RegionSetOwner {
                 &source,
                 &mut plans,
                 &record_plans,
+                new_placement,
                 copy_faults,
             )?;
             let (mut tail, starts, private_map_starts, _) = Self::prepare_direct_fragment_tail(
                 &source,
                 fragments,
                 &plans,
+                &record_plans,
                 next_direct,
                 exported_root_count,
                 copy_faults,
@@ -4223,6 +4470,8 @@ impl RegionSetOwner {
                     private_map_starts,
                     exported_roots,
                     binary_vheap_base,
+                    imported_binary_vheap: B5BinaryVHeapScan::default(),
+                    replacement_young_binary_words: binary_vheap_base.young_binary_words,
                     match_lease_pins,
                 }),
                 source_root_counts,
