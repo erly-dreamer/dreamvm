@@ -5367,7 +5367,31 @@ fn replace_selected_owner_exit_reason_owners(
 
 /// Move-only selected owner-exit effects after one successful source fanout.
 #[doc(hidden)]
-pub struct PreparedSelectedOwnerExit {
+pub struct PreparedSelectedOwnerExit(pub(crate) Box<[Option<PreparedSelectedOwnerExitInner>; 1]>);
+
+const _: () = assert!(core::mem::size_of::<PreparedSelectedOwnerExit>() <= 16);
+
+impl std::ops::Deref for PreparedSelectedOwnerExit {
+    type Target = PreparedSelectedOwnerExitInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.0[0]
+            .as_ref()
+            .expect("prepared selected owner exit contains inner state")
+    }
+}
+
+impl std::ops::DerefMut for PreparedSelectedOwnerExit {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0[0]
+            .as_mut()
+            .expect("prepared selected owner exit contains inner state")
+    }
+}
+
+pub struct PreparedSelectedOwnerExitInner {
     timer_cancellations: Option<Box<[Option<PreparedResidentTimerCancellation>; 3]>>,
     local_recipient_timer_refs: Vec<DreamRef>,
     recipient_timer_cancellations: Vec<PreparedResidentTimerCancellation>,
@@ -5456,7 +5480,7 @@ impl SelectedOwnerExitReasonReplacementFailure {
     }
 }
 
-impl PreparedSelectedOwnerExit {
+impl PreparedSelectedOwnerExitInner {
     /// Whether this prepared exit retains the exact resident close authority.
     ///
     /// The scheduler uses this narrow predicate to keep a resident withdrawn
@@ -5759,6 +5783,18 @@ pub fn prepare_selected_owner_exit<DetachError>(
         Some(pid) => pid,
         None => return Ok(false),
     };
+    let mut storage = Vec::new();
+    storage
+        .try_reserve_exact(1)
+        .map_err(|_| SelectedOwnerExitPrepareError::Storage)?;
+    if storage.capacity() != 1 {
+        return Err(SelectedOwnerExitPrepareError::Storage);
+    }
+    storage.push(None);
+    let mut exit_box: Box<[Option<PreparedSelectedOwnerExitInner>; 1]> = storage
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("exact singleton exit box"));
     if trace_lifecycle.is_none() {
         *trace_lifecycle = owner
             .state()
@@ -6979,7 +7015,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
     };
     exit_traces.clear();
 
-    handoff(PreparedSelectedOwnerExit {
+    exit_box[0] = Some(PreparedSelectedOwnerExitInner {
         timer_cancellations: None,
         local_recipient_timer_refs,
         recipient_timer_cancellations,
@@ -7033,6 +7069,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
             dist_spawn_cleanup_reservation,
         }),
     });
+    handoff(PreparedSelectedOwnerExit(exit_box));
     Ok(true)
 }
 
@@ -7047,18 +7084,20 @@ pub fn commit_prepared_selected_owner_exit_lifecycle(
     owner: &mut impl ResidentOwner,
     prepared: &mut PreparedSelectedOwnerExit,
 ) -> std::thread::Result<()> {
-    let PreparedSelectedOwnerExit {
-        timer_cancellations,
-        system_task_id_retirements,
-        pid,
-        process_liveness_failures,
-        pending_internal_system_task_failures,
-        introspect_failures,
-        introspect_retirements,
-        trace_change_retirements,
-        lifecycle: lifecycle_slot,
+    let PreparedSelectedOwnerExitInner {
+        ref mut timer_cancellations,
+        ref mut system_task_id_retirements,
+        ref pid,
+        ref mut process_liveness_failures,
+        ref mut pending_internal_system_task_failures,
+        ref mut introspect_failures,
+        ref mut introspect_retirements,
+        ref mut trace_change_retirements,
+        lifecycle: ref mut lifecycle_slot,
         ..
-    } = prepared;
+    } = *prepared.0[0]
+        .as_mut()
+        .expect("prepared selected owner exit contains inner state");
     let lifecycle = lifecycle_slot
         .as_mut()
         .expect("one prepared owner exit commits lifecycle once");
@@ -7297,7 +7336,8 @@ pub fn commit_selected_owner_exit(
     {
         return contain_prepared_selected_owner_exit(owner, prepared);
     }
-    let PreparedSelectedOwnerExit {
+    let [inner] = *prepared.0;
+    let PreparedSelectedOwnerExitInner {
         timer_cancellations,
         local_recipient_timer_refs,
         recipient_timer_cancellations,
@@ -7333,7 +7373,7 @@ pub fn commit_selected_owner_exit(
         trace_change_retirements,
         exit_traces,
         lifecycle: _,
-    } = prepared;
+    } = inner.expect("prepared selected owner exit contains inner state");
     assert!(
         trace_change_retirements.is_empty(),
         "committed exit retires every trace-change transfer before publication"

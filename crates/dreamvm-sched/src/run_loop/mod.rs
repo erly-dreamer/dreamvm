@@ -179,8 +179,7 @@ fn shutdown_retire_ports(
         .shutdown_next_port(owner)
         .expect("shutdown retains its original local owner")
     {
-        let mut sessions = vm
-            .trace_write();
+        let mut sessions = vm.trace_write();
         let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&port, &domain)
             .expect("shutdown retains the original full Port domain");
         let mut retirement = if sessions.has_selected_port_trace(&identity, &domain) {
@@ -1136,10 +1135,7 @@ fn clear_consumed_gc_seat(seat: &mut GcRetrySeat) {
 // Original post-dispatch outcome custody; the GC phase and snapshot stay intact.
 pub(crate) struct GcRetrySeatFlight {
     pending: Option<
-        allocator_api2::boxed::Box<
-            [Option<PendingGcFlight>; 1],
-            dreamvm_alloc::OriginAllocator,
-        >,
+        allocator_api2::boxed::Box<[Option<PendingGcFlight>; 1], dreamvm_alloc::OriginAllocator>,
     >,
 }
 #[allow(
@@ -1173,10 +1169,7 @@ pub(crate) struct GcRetrySeatForward {
         dreamvm_interp::InterpErrorInverse,
     )>,
     flight_box: Option<
-        allocator_api2::boxed::Box<
-            [Option<PendingGcFlight>; 1],
-            dreamvm_alloc::OriginAllocator,
-        >,
+        allocator_api2::boxed::Box<[Option<PendingGcFlight>; 1], dreamvm_alloc::OriginAllocator>,
     >,
 }
 pub(crate) struct GcRetrySeatInverse {
@@ -2664,11 +2657,32 @@ pub(crate) enum PostBeamSlotEffect {
 /// owner-exit fanout remains retryable. The selected terminal owns this DTO
 /// beside its resident-close authority and releases it only after scheduler
 /// cleanup and physical close have completed.
-pub(crate) struct PendingActiveBeamCompletion {
+pub(crate) struct PendingActiveBeamCompletion(Box<PendingActiveBeamCompletionInner>);
+
+pub(crate) struct PendingActiveBeamCompletionInner {
     pid: DreamPid,
     outcome: PendingActiveBeamOutcome,
-    post_effect: PostBeamSlotEffect,
+    pub(crate) post_effect: PostBeamSlotEffect,
     pub(crate) native_crash_report: Option<native_crash_report::PendingNativeCrashReport>,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<PendingActiveBeamCompletion>>() <= 96);
+const _: () = assert!(core::mem::size_of::<Option<PendingActiveBeamCompletionFlight>>() <= 96);
+
+impl std::ops::Deref for PendingActiveBeamCompletion {
+    type Target = PendingActiveBeamCompletionInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PendingActiveBeamCompletion {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 enum PendingActiveBeamOutcome {
@@ -2706,12 +2720,12 @@ impl PendingActiveBeamCompletion {
     }
 
     pub(crate) fn new(pid: DreamPid, result: OwnedTerm, post_effect: PostBeamSlotEffect) -> Self {
-        Self {
+        Self(Box::new(PendingActiveBeamCompletionInner {
             pid,
             outcome: PendingActiveBeamOutcome::Returned(result),
             post_effect,
             native_crash_report: None,
-        }
+        }))
     }
 
     fn uncaught(
@@ -2719,12 +2733,12 @@ impl PendingActiveBeamCompletion {
         exception: dreamvm_interp::OwnedUncaughtException,
         post_effect: PostBeamSlotEffect,
     ) -> Self {
-        Self {
+        Self(Box::new(PendingActiveBeamCompletionInner {
             pid,
             outcome: PendingActiveBeamOutcome::Uncaught(exception),
             post_effect,
             native_crash_report: None,
-        }
+        }))
     }
 
     pub(crate) fn port_signal_exit(pid: DreamPid, reason: OwnedTerm) -> Self {
@@ -2750,7 +2764,13 @@ impl PendingActiveBeamCompletion {
     }
 
     fn into_parts(self) -> (DreamPid, PendingActiveBeamOutcome, PostBeamSlotEffect) {
-        (self.pid, self.outcome, self.post_effect)
+        let PendingActiveBeamCompletionInner {
+            pid,
+            outcome,
+            post_effect,
+            ..
+        } = *self.0;
+        (pid, outcome, post_effect)
     }
 }
 
@@ -2783,44 +2803,47 @@ impl PendingEmulatorErrorReportFlight {
         }
     }
 }
-pub(crate) struct PendingActiveBeamCompletionFlight {
+pub(crate) struct PendingActiveBeamCompletionFlight(Box<PendingActiveBeamCompletionFlightInner>);
+
+pub(crate) struct PendingActiveBeamCompletionFlightInner {
     pid: DreamPid,
     outcome: PendingActiveBeamOutcome,
     post_effect: PostBeamSlotEffectFlight,
     native_crash_report: Option<native_crash_report::PendingNativeCrashReport>,
 }
+
 impl PendingActiveBeamCompletion {
     pub(crate) fn into_owner_transfer(self) -> PendingActiveBeamCompletionFlight {
-        let Self {
+        let PendingActiveBeamCompletionInner {
             pid,
             outcome,
             post_effect,
             native_crash_report,
-        } = self;
+        } = *self.0;
         let post_effect = post_effect.into_owner_transfer();
-        PendingActiveBeamCompletionFlight {
+        PendingActiveBeamCompletionFlight(Box::new(PendingActiveBeamCompletionFlightInner {
             pid,
             outcome,
             post_effect,
             native_crash_report,
-        }
+        }))
     }
 }
 impl PendingActiveBeamCompletionFlight {
     pub(crate) fn restore(self) -> PendingActiveBeamCompletion {
-        let Self {
+        let PendingActiveBeamCompletionFlightInner {
             pid,
             outcome,
             post_effect,
             native_crash_report,
-        } = self;
+        } = *self.0;
         let post_effect = post_effect.restore();
-        PendingActiveBeamCompletion {
+        PendingActiveBeamCompletion(Box::new(PendingActiveBeamCompletionInner {
             pid,
             outcome,
             post_effect,
             native_crash_report,
-        }
+        }))
     }
 }
 #[allow(
@@ -6487,7 +6510,9 @@ impl Scheduler {
                 // A plain increment on this scheduler's own thread; no atomics.
                 self.logical_slot_clock = self.logical_slot_clock.wrapping_add(1);
 
-                dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(dreamvm_bif_erlang::msacc::MsaccState::Aux);
+                dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(
+                    dreamvm_bif_erlang::msacc::MsaccState::Aux,
+                );
 
                 {
                     // Crashdump requests originate off-thread, but every local
@@ -6650,8 +6675,8 @@ impl Scheduler {
                         if host_pending {
                             self.drive_rust_hosts();
                         }
-                        let host_retry = host_pending
-                            && self.kernel.selected_rust_host_operation_pending();
+                        let host_retry =
+                            host_pending && self.kernel.selected_rust_host_operation_pending();
                         self.drain_host_ops();
                         if !host_retry {
                             let host_cutoff = self.kernel.selected_rust_host_operation_pending();
@@ -6762,7 +6787,9 @@ impl Scheduler {
                     // and active BEAM execution together. A stale token is therefore
                     // rejected at the authority boundary instead of becoming a
                     // separate ghost-pid recovery path.
-                    dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
+                    dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(
+                        dreamvm_bif_erlang::msacc::MsaccState::Other,
+                    );
                     if let Some(reason) = self.io.pending_node_termination.take() {
                         return RunResult::NodeTerminated(reason);
                     }
@@ -7975,7 +8002,9 @@ impl Scheduler {
                             );
                         }
 
-                        dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(dreamvm_bif_erlang::msacc::MsaccState::Emulator);
+                        dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(
+                            dreamvm_bif_erlang::msacc::MsaccState::Emulator,
+                        );
                         slot_timing_on = long_schedule_timing_on;
 
                         if let Some(pending) = task.pending_fiber_relationship.take() {
@@ -11437,7 +11466,9 @@ impl Scheduler {
                             .unwrap_or(task.module.as_ref());
                         selected_system_monitor_mfa_at_ip(module, post_slot_ip)
                     });
-                    dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
+                    dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(
+                        dreamvm_bif_erlang::msacc::MsaccState::Other,
+                    );
 
                     // Fold the original interpreter's visible slot receipt once.
                     // Virtual send work shortens the slot but is excluded from
@@ -12051,7 +12082,9 @@ impl Scheduler {
                         && dreamvm_bif_erlang::trace::system_monitor_gc_on(&slot.env.vm_registries);
                     let gc_start = gc_timing_on.then(std::time::Instant::now);
                     if will_gc {
-                        dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(dreamvm_bif_erlang::msacc::MsaccState::Gc);
+                        dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(
+                            dreamvm_bif_erlang::msacc::MsaccState::Gc,
+                        );
                     }
 
                     // Updated inside the `proc` borrow via a Cell so the `emit_gc_event`
@@ -12327,7 +12360,9 @@ impl Scheduler {
                             gc_elapsed = start.elapsed();
                         }
                         gc_did_run = did_gc_cell.get();
-                        dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
+                        dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(
+                            dreamvm_bif_erlang::msacc::MsaccState::Other,
+                        );
                     }
 
                     {
@@ -12687,9 +12722,10 @@ impl Scheduler {
                             && selected_name_trace_callback.borrow().is_none()
                             && selected_rootless_trace_callback.borrow().is_none()
                         {
-                            task.pending_resident_materialization.release_empty_to_spare(
-                                slot.slot_context_cache.materialization_spare(),
-                            );
+                            task.pending_resident_materialization
+                                .release_empty_to_spare(
+                                    slot.slot_context_cache.materialization_spare(),
+                                );
                         }
                         RunResult::Waiting(erl_pid)
                     }
@@ -12752,9 +12788,10 @@ impl Scheduler {
                             && selected_name_trace_callback.borrow().is_none()
                             && selected_rootless_trace_callback.borrow().is_none()
                         {
-                            task.pending_resident_materialization.release_empty_to_spare(
-                                slot.slot_context_cache.materialization_spare(),
-                            );
+                            task.pending_resident_materialization
+                                .release_empty_to_spare(
+                                    slot.slot_context_cache.materialization_spare(),
+                                );
                         }
                         RunResult::Waiting(erl_pid)
                     }
@@ -13143,12 +13180,14 @@ impl Scheduler {
             if let Some((pid, retirement)) = selected_fitting_send_retirement.borrow_mut().take()
                 && let Err(incident) = retirement.retire()
             {
-                same_slot_incident.get_or_insert(crate::PendingSelectedSlotIncident::new(pid, incident));
+                same_slot_incident
+                    .get_or_insert(crate::PendingSelectedSlotIncident::new(pid, incident));
             }
             if let Some(mut continuation) = next_same_slot.borrow_mut().take() {
                 if let Err(incident) = kernel.retire_marked_native_callers(&continuation.0) {
                     same_slot_incident.get_or_insert(crate::PendingSelectedSlotIncident::new(
-                        continuation.0.clone(), incident,
+                        continuation.0.clone(),
+                        incident,
                     ));
                 }
                 if let Some(request) = native_step.borrow_mut().take() {
@@ -13188,7 +13227,8 @@ impl Scheduler {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retirement)))
                     {
                         same_slot_incident.get_or_insert(crate::PendingSelectedSlotIncident::new(
-                            continuation.0.clone(), incident,
+                            continuation.0.clone(),
+                            incident,
                         ));
                     }
                     same_slot_native_settlement = settle_restored_native_outcome(
@@ -13211,7 +13251,8 @@ impl Scheduler {
                 // resident loan, heap projection or code guard remains here.
                 if let Err(incident) = retirement.retire() {
                     same_slot_incident.get_or_insert(crate::PendingSelectedSlotIncident::new(
-                        continuation.0.clone(), incident,
+                        continuation.0.clone(),
+                        incident,
                     ));
                 }
                 #[cfg(feature = "scoped-transaction-jit")]
@@ -14022,7 +14063,13 @@ impl Scheduler {
         use futures_util::FutureExt;
         // A completed bounded native slice can prompt another pass without
         // queueing external work. Consume that permit even without Tokio.
-        if self.kernel.external_ingress_notify().notified().now_or_never().is_some() {
+        if self
+            .kernel
+            .external_ingress_notify()
+            .notified()
+            .now_or_never()
+            .is_some()
+        {
             return;
         }
         if self.io.has_queued_external_work() || self.has_queued_host_work() {

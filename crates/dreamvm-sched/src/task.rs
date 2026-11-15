@@ -3953,10 +3953,6 @@ pub(crate) struct ProcessApplyPostpublicationRetirement {
 }
 
 /// Detached settlement awaiting original-home restoration.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the already boxed parent preadmits terminal storage before execution; another box adds fallible terminal allocation"
-)]
 pub(crate) enum ProcessApplySettlement {
     Returned(dreamvm_node_substrate::ProcessApplyResult),
     Terminal {
@@ -6178,7 +6174,10 @@ impl Task {
         let (pending_fiber_receive, receive_shell) = match pending_fiber_receive {
             Some(boxed) => {
                 let (original, shell) = boxed.into_parts();
-                (Some(original.into_owner_transfer(&mut receive)), Some(shell))
+                (
+                    Some(original.into_owner_transfer(&mut receive)),
+                    Some(shell),
+                )
             }
             None => (None, None),
         };

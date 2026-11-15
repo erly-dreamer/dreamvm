@@ -1258,6 +1258,10 @@ pub(crate) struct ResidentBodyContents {
     heap: ProcessHeap,
 }
 
+const _: () = assert!(core::mem::size_of::<ResidentBodyContents>() <= 1024);
+#[cfg(not(test))]
+const _: () = assert!(core::mem::size_of::<ResidentBodyContents>() <= 992);
+
 /// One discoverable resident-service retry retained beside its exact body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PendingResidentServiceRetry {

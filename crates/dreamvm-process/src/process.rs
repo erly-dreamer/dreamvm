@@ -2332,15 +2332,6 @@ pub struct ProcessFlags {
     /// OTP: `F_TRAP_EXIT` (`1 << 22`).
     pub trap_exit: bool,
 
-    /// Minimum heap size in term slots (BEAM `min_heap_size` process flag).
-    ///
-    /// This sets the initial heap capacity. In the selected composition it is
-    /// also an input to ordinary minor and full-sweep sizing, so a later
-    /// collection does not shrink below the rounded process-local floor.
-    /// Hibernate retains OTP's separate compaction rule and may shrink below
-    /// this value.
-    pub min_heap_size: usize,
-
     /// Process priority (`low | normal | high | max`).
     ///
     /// Honored by the scheduler: the resident store reads this field at each
@@ -2382,49 +2373,6 @@ pub struct ProcessFlags {
     /// OTP: `F_SENSITIVE` and the `process_flag_2` `am_sensitive` arm.
     pub sensitive: bool,
 
-    /// Subscription counter for the `monitor_nodes` per-process flag
-    /// (`process_flag(monitor_nodes, true | false)`, the legacy per-process
-    /// node-monitor surface that `net_kernel:monitor_nodes/{1,2}` wraps). OTP
-    /// stores this on the process control block as `MONITOR_NODES(c_p)`;
-    /// `process_flag` returns the PRIOR count as an integer, which
-    /// `net_kernel:monitor_nodes/1`'s guard `case ... of N when
-    /// is_integer(N) -> ok end` relies on. `true` increments, `false`
-    /// decrements (saturating at 0). Reading back returns the value that was
-    /// current *before* the increment / decrement, matching OTP's prior-value
-    /// semantics.
-    ///
-    /// OTP: the `process_flag_2` `am_monitor_nodes` arm and `MONITOR_NODES`.
-    /// The live `net_kernel:monitor_nodes/{1,2}` subscription option sets held
-    /// by this process.
-    ///
-    /// OTP keeps one monitor and delivery shape per distinct normalized option
-    /// set. Re-enabling the same set increments its refcount without adding a
-    /// second fanout delivery. Different sets remain distinct, so two option
-    /// maps can produce two different Info shapes on one nodeup/nodedown event.
-    ///
-    /// The default composition retains the legacy ordered-multiset model:
-    /// subscribe pushes and unsubscribe removes the first matching entry. The
-    /// selected composition instead keeps one delivery row per normalized
-    /// option set and stores repeated-enable count in
-    /// `monitor_nodes_refcounts`; disabling removes that unique row and returns
-    /// its exact prior count. Distinct option sets still produce distinct event
-    /// shapes in both compositions.
-    ///
-    /// `process_flag(monitor_nodes, _)` returns the PRIOR subscription count as
-    /// an integer (the count `net_kernel:monitor_nodes/1`'s `is_integer(N)`
-    /// guard requires). Default derives it from this vector. Selected reads the
-    /// matching normalized-option refcount instead of total vector length.
-    ///
-    /// OTP: `erts_monitor_nodes` (per-subscription tree) and
-    /// `send_nodes_mon_msgs` (per-subscription emit); the `process_flag_2`
-    /// `am_monitor_nodes` arm (prior-count return).
-    pub monitor_nodes: Vec<MonitorNodesOpts>,
-
-    /// Selected `process_flag/2` refcounts for each normalized node-monitor
-    /// option set. The delivery vector above retains one entry per option set;
-    /// this scalar side table preserves OTP's repeated-enable return values.
-    pub monitor_nodes_refcounts: Vec<(MonitorNodesOpts, usize)>,
-
     /// The kernel-event sources this process has opted into.
     ///
     /// One bit per source (OS signals / node topology / pg membership), set by
@@ -2448,120 +2396,6 @@ pub struct ProcessFlags {
     /// mirroring OTP's layout.
     pub trace_flags: u32,
 
-    /// The tracer PID receiving trace events for this process.
-    ///
-    /// `None` when `trace_flags == 0` or when no tracer was supplied.
-    /// When `None` and trace_flags is non-zero, the calling process
-    /// (the one that issued `erlang:trace/3`) acts as the tracer
-    /// (OTP's "no tracer specified, use caller" rule).
-    ///
-    /// OTP: `ErtsTracer` on the process PCB.
-    pub tracer: Option<Pid>,
-
-    /// `process_flag(error_handler, Module)`: the module to call when an
-    /// undefined function is invoked on this process.
-    ///
-    /// Default: `error_handler` (the OTP stdlib module `error_handler.erl`,
-    /// which loads the missing module and retries, or raises `undef`).
-    /// Elixir's compiler sets this to `Kernel.ErrorHandler` on each process
-    /// that uses the `Code.ensure_loaded` + retrying load pattern.
-    ///
-    /// When an external call (`CallExt` / `CallExtOnly`) fails to resolve
-    /// (the module is not loaded or the function is not exported), the
-    /// interpreter falls back to `ErrorHandler:undefined_function/3` with
-    /// the original `{Module, Function, Args}`. If `error_handler` is the
-    /// atom `error_handler` (the default), the fallback is the OTP
-    /// stdlib's `error_handler:undefined_function/3`.
-    ///
-    /// `None` means "use the default `error_handler` module".
-    ///
-    /// OTP: set by the `process_flag_2` `am_error_handler` arm.
-    pub error_handler: Option<AtomIndex>,
-
-    /// `process_flag(max_heap_size, Size)`: configured heap limit in BEAM words.
-    ///
-    /// The selected collector applies this limit with the configured kill
-    /// and error-logging policy. `None` means "no limit" (default). Selected
-    /// `process_flag/2` accepts both the integer form and OTP's option map
-    /// with `size`, `kill`, `error_logger`, and `include_shared_binaries`.
-    pub max_heap_size: Option<usize>,
-
-    /// Whether to kill the process when `max_heap_size` is exceeded.
-    ///
-    /// OTP: the `kill` key in the `max_heap_size` map option, stored in the
-    /// `MAX_HEAP_SIZE_KILL` flag. When false, the GC logs a warning (if
-    /// `error_logger` is set) but does not kill. Default: true (kill on
-    /// exceed).
-    ///
-    /// OTP: `MAX_HEAP_SIZE_KILL` and `reached_max_heap_size`.
-    pub max_heap_size_kill: bool,
-
-    /// Whether to emit an error-logger message when `max_heap_size` is exceeded.
-    ///
-    /// OTP: the `error_logger` key in the `max_heap_size` map option, stored in
-    /// the `MAX_HEAP_SIZE_LOG` bit. When true, a `heap_size_limit_reached`
-    /// diagnostic is logged regardless of whether the process is also killed.
-    /// Default: true (log on exceed).
-    ///
-    /// OTP: `MAX_HEAP_SIZE_LOG` and the `reached_max_heap_size`
-    /// `MAX_HEAP_SIZE_LOG` branch.
-    pub max_heap_size_error_logger: bool,
-
-    /// Whether shared off-heap binaries participate in the maximum-heap
-    /// policy. The selected scheduler charges both young and old binary virtual
-    /// heap usage when this bit is set, matching OTP's opt-in accounting.
-    pub max_heap_size_include_shared_binaries: bool,
-
-    /// `process_flag(fullsweep_after, N)`: major GC after N minor GCs.
-    ///
-    /// Wired to `ProcessHeap::set_max_minor_gcs(N as u16)` so the GC crate
-    /// auto-escalates to a major (full-sweep) collection after exactly N
-    /// minor collections. Setting N=0 makes every collection a full sweep.
-    ///
-    /// `None` means "use the heap's current `max_minor_gcs`" (unset / default).
-    ///
-    /// OTP: the `process_flag_2` `am_fullsweep_after` arm and `MAX_GEN_GCS` /
-    /// `erts_set_gc_state`.
-    pub fullsweep_after: Option<u32>,
-
-    /// Self-GC and system-task explicit GC request.
-    ///
-    /// Set by `erlang:garbage_collect/0`, `erts_internal:garbage_collect/1`,
-    /// or a system task to signal the scheduler that a GC should run at the
-    /// next owned boundary rather than waiting for heap pressure to trigger it
-    /// naturally. OTP's `erlang:garbage_collect/1` remains an Erlang wrapper
-    /// over `garbage_collect/2`; remote requests therefore use the system-task
-    /// path rather than setting this flag directly.
-    ///
-    /// The scheduler checks this flag at the GC trigger point in `run_one`.
-    /// When set, it forces the heap's `gc_minor` to run even when
-    /// `young_len() == 0` (i.e. the young generation has no live data yet),
-    /// which mirrors OTP's `erts_garbage_collect_nobump` being called
-    /// immediately in the BIF body.
-    ///
-    /// Cleared by the scheduler immediately before running GC so a
-    /// subsequent BIF call to `garbage_collect/0` in the same slot can
-    /// re-arm it.
-    ///
-    /// OTP: `bif.c` `garbage_collect_0` calls `erts_garbage_collect_nobump`
-    /// in-place (synchronous). DREAM defers to the slot boundary because the
-    /// BIF layer does not own the register set needed to form the root set.
-    pub gc_request: Option<GcRequest>,
-
-    /// `process_flag(save_calls, N)` -- enable recent-call ring buffer.
-    ///
-    /// When `Some(N)`, the most recent N external calls are recorded in
-    /// `Process::last_calls`.  When `None` (the default), call recording is
-    /// disabled and `process_info(Pid, last_calls)` returns `false`.
-    ///
-    /// Setting N=0 disables recording (equivalent to `None` for read-back
-    /// purposes: OTP returns `false` when the depth is 0).
-    ///
-    /// OTP source: `bif.c::process_flag_2` `am_save_calls` arm; the value is
-    /// stored in `erts_psd.h::ERTS_PSD_SAVED_CALLS_BUF`.  OTP clears the
-    /// buffer on disable.  DREAM clears on `None` and resizes on change.
-    pub save_calls_depth: Option<usize>,
-
     /// Whether this process is a system process (set at spawn time, never
     /// changed afterwards).
     ///
@@ -2578,20 +2412,140 @@ pub struct ProcessFlags {
     /// OTP: `ERTS_STC_FLG_SYSTEM_PROC` and `erts_internal_is_system_process_1`.
     pub system_process: bool,
 
-    /// Active resident token. Its arbitrary label is one exact process-heap
-    /// word visited only through the process root authority.
-    pub(crate) seq_trace_token: Option<ResidentSeqTraceToken>,
-
-    /// Sessions whose low message-queue edge is armed, paired with the exact
-    /// configuration version. Session IDs and versions are rootless scalars.
-    pub system_monitor_msgq_low: Vec<(u64, u64)>,
-
     /// This process is a fiber: its entire execution is one `FiberFuture` in
     /// `pending_trap`, and the scheduler resumes it through the fiber-aware
     /// branch of `resume_completed_traps` (reading [`Process::fiber_park`]),
     /// never through the bytecode dispatch loop. Gates that branch with zero
     /// overhead on the non-fiber trap path.
     pub is_fiber: bool,
+
+    /// Rare flags boxed to keep `ProcessFlags` compact (`<= 32 B`).
+    pub(crate) rare_flags: Box<ProcessRareFlags>,
+}
+
+/// Rare process flags allocated in an out-of-line box.
+#[derive(Debug)]
+pub struct ProcessRareFlags {
+    /// Minimum heap size in term slots (BEAM `min_heap_size` process flag).
+    pub min_heap_size: usize,
+
+    /// `process_flag(max_heap_size, Size)`: configured heap limit in BEAM words.
+    pub max_heap_size: Option<usize>,
+
+    /// Whether to kill the process when `max_heap_size` is exceeded.
+    pub max_heap_size_kill: bool,
+
+    /// Whether to emit an error-logger message when `max_heap_size` is exceeded.
+    pub max_heap_size_error_logger: bool,
+
+    /// Whether shared off-heap binaries participate in the maximum-heap
+    /// policy.
+    pub max_heap_size_include_shared_binaries: bool,
+
+    /// `process_flag(fullsweep_after, N)`: major GC after N minor GCs.
+    pub fullsweep_after: Option<u32>,
+
+    /// Self-GC and system-task explicit GC request.
+    pub gc_request: Option<GcRequest>,
+
+    /// Subscription counter for the `monitor_nodes` per-process flag.
+    pub monitor_nodes: Vec<MonitorNodesOpts>,
+
+    /// Selected `process_flag/2` refcounts for each normalized node-monitor
+    /// option set.
+    pub monitor_nodes_refcounts: Vec<(MonitorNodesOpts, usize)>,
+
+    /// Sessions whose low message-queue edge is armed, paired with the exact
+    /// configuration version.
+    pub system_monitor_msgq_low: Vec<(u64, u64)>,
+
+    /// The tracer PID receiving trace events for this process.
+    pub tracer: Option<Pid>,
+
+    /// `process_flag(save_calls, N)` -- enable recent-call ring buffer.
+    pub save_calls_depth: Option<usize>,
+
+    /// `process_flag(error_handler, Module)`: the module to call when an
+    /// undefined function is invoked on this process.
+    pub error_handler: Option<AtomIndex>,
+
+    /// Active resident token. Its arbitrary label is one exact process-heap
+    /// word visited only through the process root authority.
+    pub(crate) seq_trace_token: Option<ResidentSeqTraceToken>,
+}
+
+impl Default for ProcessRareFlags {
+    fn default() -> Self {
+        Self {
+            min_heap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
+            max_heap_size: None,
+            max_heap_size_kill: true,
+            max_heap_size_error_logger: true,
+            max_heap_size_include_shared_binaries: false,
+            fullsweep_after: None,
+            gc_request: None,
+            monitor_nodes: Vec::new(),
+            monitor_nodes_refcounts: Vec::new(),
+            system_monitor_msgq_low: Vec::new(),
+            tracer: None,
+            save_calls_depth: None,
+            error_handler: None,
+            seq_trace_token: None,
+        }
+    }
+}
+
+impl ProcessRareFlags {
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            min_heap_size,
+            max_heap_size,
+            max_heap_size_kill,
+            max_heap_size_error_logger,
+            max_heap_size_include_shared_binaries,
+            fullsweep_after,
+            gc_request,
+            monitor_nodes,
+            monitor_nodes_refcounts,
+            system_monitor_msgq_low,
+            tracer,
+            save_calls_depth,
+            error_handler,
+            seq_trace_token,
+        } = self;
+        let _: &usize = min_heap_size;
+        let _: &Option<usize> = max_heap_size;
+        let _: &bool = max_heap_size_kill;
+        let _: &bool = max_heap_size_error_logger;
+        let _: &bool = max_heap_size_include_shared_binaries;
+        let _: &Option<u32> = fullsweep_after;
+        let _: &Option<GcRequest> = gc_request;
+        let _: &Vec<MonitorNodesOpts> = monitor_nodes;
+        let _: &Vec<(MonitorNodesOpts, usize)> = monitor_nodes_refcounts;
+        let _: &Vec<(u64, u64)> = system_monitor_msgq_low;
+        let _: &Option<Pid> = tracer;
+        let _: &Option<usize> = save_calls_depth;
+        let _: &Option<AtomIndex> = error_handler;
+        let _: &Option<ResidentSeqTraceToken> = seq_trace_token;
+        let _: fn(&MonitorNodesOpts) = MonitorNodesOpts::assert_gc_field_contract;
+        let _: fn(&GcRequest) = GcRequest::assert_gc_field_contract;
+    }
+}
+
+impl std::ops::Deref for ProcessFlags {
+    type Target = ProcessRareFlags;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.rare_flags
+    }
+}
+
+impl std::ops::DerefMut for ProcessFlags {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.rare_flags
+    }
 }
 
 /// Result of admitting one exact message into a resident process.
@@ -2696,29 +2650,14 @@ impl Default for ProcessFlags {
         Self {
             receive_timeout_started: false,
             trap_exit: false,
-            min_heap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
             priority: ProcessPriority::Normal,
             async_dist: false,
             sensitive: false,
-            monitor_nodes: Vec::new(),
-
-            monitor_nodes_refcounts: Vec::new(),
             kernel_mask: KernelMask::EMPTY,
             trace_flags: 0,
-            tracer: None,
-            error_handler: None,
-            max_heap_size: None,
-            max_heap_size_kill: true,
-            max_heap_size_error_logger: true,
-            max_heap_size_include_shared_binaries: false,
-            fullsweep_after: None,
-            gc_request: None,
-            save_calls_depth: None,
             system_process: false,
-            seq_trace_token: None,
-
-            system_monitor_msgq_low: Vec::new(),
             is_fiber: false,
+            rare_flags: Box::new(ProcessRareFlags::default()),
         }
     }
 }
@@ -2737,59 +2676,26 @@ impl ProcessFlags {
         let Self {
             receive_timeout_started,
             trap_exit,
-            min_heap_size,
             priority,
             async_dist,
             sensitive,
-            monitor_nodes,
-
-            monitor_nodes_refcounts,
             kernel_mask,
             trace_flags,
-            tracer,
-            error_handler,
-            max_heap_size,
-            max_heap_size_kill,
-            max_heap_size_error_logger,
-            max_heap_size_include_shared_binaries,
-            fullsweep_after,
-            gc_request,
-            save_calls_depth,
             system_process,
-            seq_trace_token,
-
-            system_monitor_msgq_low,
             is_fiber,
+            rare_flags,
         } = self;
         let _: &bool = receive_timeout_started;
         let _: &bool = trap_exit;
-        let _: &usize = min_heap_size;
         let _: &ProcessPriority = priority;
         let _: &bool = async_dist;
         let _: &bool = sensitive;
-        let _: &Vec<MonitorNodesOpts> = monitor_nodes;
-
-        let _: &Vec<(MonitorNodesOpts, usize)> = monitor_nodes_refcounts;
         let _: &KernelMask = kernel_mask;
         let _: &u32 = trace_flags;
-        let _: &Option<Pid> = tracer;
-        let _: &Option<AtomIndex> = error_handler;
-        let _: &Option<usize> = max_heap_size;
-        let _: &bool = max_heap_size_kill;
-        let _: &bool = max_heap_size_error_logger;
-        let _: &bool = max_heap_size_include_shared_binaries;
-        let _: &Option<u32> = fullsweep_after;
-        let _: &Option<GcRequest> = gc_request;
-        let _: &Option<usize> = save_calls_depth;
         let _: &bool = system_process;
-
-        let _: &Option<ResidentSeqTraceToken> = seq_trace_token;
-
-        let _: &Vec<(u64, u64)> = system_monitor_msgq_low;
         let _: &bool = is_fiber;
         let _: fn(&ProcessPriority) = ProcessPriority::assert_gc_field_contract;
-        let _: fn(&MonitorNodesOpts) = MonitorNodesOpts::assert_gc_field_contract;
-        let _: fn(&GcRequest) = GcRequest::assert_gc_field_contract;
+        rare_flags.assert_gc_field_contract();
     }
 
     /// The trace flags in effect after honoring the `sensitive` process flag.
@@ -4896,26 +4802,14 @@ pub struct SignalInvocationCharge {
 /// `process_hot_record_stays_compact` (in `tests`) pins the post-hoist
 /// `size_of::<Process>()` so a future field addition lands in the right
 /// cluster rather than silently re-inflating the hot record.
-pub struct ProcessRareState {
+pub struct ProcessUltraColdRareState {
     /// Original preadmitted cancellation controls for armed moved-owner refs.
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
     /// Exact active refs or sole paused payloads owned by this recipient.
     pub recipient_bif_timers: Option<Arc<RecipientBifTimerCohort>>,
     paused_receive_timer: Option<dreamvm_timer::PausedTimer>,
     parked_process_dictionary: Option<NativeDictionaryStorage>,
-    /// Process-local sequential-trace Lamport counter.
-    ///
-    /// The full unsigned counter survives token clearing. Token publication
-    /// projects its signed sixty-bit value, matching OTP's `make_small`.
-    pub(crate) seq_trace_clock: u64,
-    /// Serial observed at the most recent token-carrying receive.
-    pub(crate) seq_trace_lastcnt: u64,
-    /// Exact VM generation that produced the retained sequential counters.
-    pub(crate) seq_trace_counter_generation: Option<crate::SeqTraceGenerationStamp>,
     /// The process's explicit pending-work constraints.
-    ///
-    /// VM defaults stay in the shared table store. Keeping only an actual
-    /// constraint here leaves the common process's cold-state box unallocated.
     pub(crate) pending_work_limits: Option<PendingWorkLimits>,
     /// Monotonic generation for process-owned bounded send detach slots.
     resident_send_detach_generation: u64,
@@ -4939,243 +4833,121 @@ pub struct ProcessRareState {
     /// the original arrival position occupied.
     resident_signal_fold: Option<ResidentSignalFoldHolder>,
     /// Committed raw units shared by one selected OTP signal-fold invocation.
-    /// Zero means no BEAM signal-count receipt is open.
     signal_count_units: u64,
     /// Limit extension earned by committed adjustment work in this receipt.
-    /// It also survives a late BEAM Task binding after cold admission.
     signal_adjustment_raw_units: u64,
-    /// The original Task allowance for this open signal invocation. A
-    /// physical Service retry keeps the same limit and raw-count receipt.
+    /// The original Task allowance for this open signal invocation.
     signal_invocation: Option<SignalInvocationBudget>,
     /// Monotonic identity for one selected native mailbox await.
     selected_mailbox_await_generation: u64,
-    /// Exact selected mailbox-await lifecycle, including its sole temporary
-    /// resident message root after a match.
+    /// Exact selected mailbox-await lifecycle.
     selected_mailbox_await: Option<SelectedMailboxAwaitState>,
     /// One already visible message awaiting its ordinary receive trace.
-    /// The inbox entry remains the sole process root until settlement.
     selected_receive_trace: Option<SelectedPendingReceiveTrace>,
     selected_message_trace_roots:
         Option<crate::selected_message_trace_roots::SelectedMessageTraceRootBanksOwner>,
-    /// Messages already forwarded out of the VM inbox but not yet received by
-    /// this native process body's async or thread execution home.
+    /// Messages already forwarded out of the VM inbox but not yet received.
     pub native_pending_messages: Option<PendingMessageTracker>,
-    /// Owner-heap mailbox builders keyed by the id carried in the matching
-    /// arrival-ordered `Signal::DeferredMessage` placeholder. Original builders
-    /// move with the whole process; their inert words stay in the complete
-    /// inventory and grant no independent heap or execution authority.
+    /// Owner-heap mailbox builders keyed by id.
     pub deferred_message_builders: HashMap<u64, DeferredMessageEntry>,
     /// Next process-local deferred-message id.
     pub next_deferred_message_id: u64,
-    /// The nodes this process watches with `erlang:monitor_node/{2,3}`, as an
-    /// ordered multiset of node names.
-    ///
-    /// A separate surface from `ProcessFlags::monitor_nodes`: that one is
-    /// `net_kernel:monitor_nodes/{1,2}`, a subscription to *every* topology
-    /// change with an Info shape; this one watches one named node and delivers
-    /// only the bare `{nodedown, Node}`.
-    ///
-    /// OTP keeps a per-process `ERTS_MON_TYPE_NODE` monitor per node with a
-    /// reference count: `monitor_node(Node, true)` increments it,
-    /// `monitor_node(Node, false)` decrements it, and when the connection drops
-    /// the process receives one `{nodedown, Node}` *per outstanding count*
-    /// (`erl_proc_sig_queue.c::convert_to_nodedown_messages` loops
-    /// `mdep->u.refc` times). A multiset of node names reproduces that exactly:
-    /// push on `true`, remove one matching entry on `false`, and drain every
-    /// matching entry when the node goes down.
-    ///
-    /// Cold: watching a node by name is rare enough that the hot record must
-    /// not carry the vector (`process_hot_record_stays_compact`).
-    ///
-    /// OTP: `dist.c::monitor_node` (the `ERTS_MON_TYPE_NODE` tree) and
-    /// `erl_proc_sig_queue.c::convert_to_nodedown_messages` (the emit).
+    /// The nodes this process watches with `erlang:monitor_node/{2,3}`.
     pub node_monitors: Vec<erly_symbols::Atom>,
-
-    /// The bidirectional link set: pids this process is linked to. Empty for
-    /// the common (unlinked) process; materialised on the first `link/1` /
-    /// `spawn_link` and walked on exit to propagate exit signals.
-    ///
-    /// Storage uses lifecycle-stable private keys; BEAM-visible traversal
-    /// takes an explicitly sorted wrapper snapshot matching C BEAM's
-    /// `erts_link_tree` order.
-    pub links: PidRegistrySet,
-
-    /// Peers linked with the EEP-76 `[priority]` option. A pure additive
-    /// overlay on [`Self::links`]; empty for the common path. Hoisted twin of
-    /// the former inline `priority_links`.
+    /// Peers linked with the EEP-76 `[priority]` option.
     pub priority_links: PidRegistrySet,
-
     /// Caller-owned priority reception options for canonical Port identities.
     pub priority_port_links: PortRegistrySet,
-
-    /// Monitors this process placed on other processes. Keyed by the monitor
-    /// [`DreamRef`]; each value retains one typed pid-or-name target. A name
-    /// target carries its visible object and any resolved local pid together,
-    /// so parallel maps cannot disagree. See the `monitors_out` cleanup
-    /// contract (two-half invariant) documented on the former inline field.
-    pub monitors_out: RefRegistryMap<OutgoingMonitorTarget>,
-
-    /// The local process MONITOR parked by the current logical BEAM turn.
-    /// Target identity and every option remain in the canonical origin maps.
-    /// Scheduler lease restoration alone does not publish this request.
-    pub pending_local_monitor: Option<DreamRef>,
-
     /// Selected custom DOWN tags owned by this monitor origin.
-    ///
-    /// The default runtime keeps detached compatibility terms in the physical
-    /// resident store. Selected distributed spawn retains the exact immutable
-    /// tag beside its canonical monitor origin until the matching DOWN builds
-    /// under this process's destination owner.
     pub selected_monitor_tags: RefRegistryMap<OwnedTerm>,
-
-    /// Monitor refs placed with the `[priority]` option (OTP 28+). A subset of
-    /// [`Self::monitors_out`]'s keys. Hoisted twin of the former inline
-    /// `priority_monitors_out`.
-    pub priority_monitors_out: RefRegistrySet,
-
-    /// Monitor refs placed with a demonitor-class `{alias, Mode}` option
-    /// (OTP 24+; what `gen:call/3` mints), each mapped to its deactivation
-    /// mode. A subset of [`Self::monitors_out`]'s keys. Hoisted twin of the
-    /// former inline `alias_monitors_out`.
-    ///
-    /// Both modes deactivate the alias when the monitor fires its DOWN; the
-    /// mode distinguishes what ELSE deactivates it. [`AliasMonitorMode::Demonitor`]
-    /// (`gen:call/3`) deactivates only on DOWN. [`AliasMonitorMode::ReplyDemonitor`]
-    /// ALSO deactivates -- and auto-removes the monitor -- on the FIRST message
-    /// delivered via the alias (OTP `ERTS_ML_STATE_ALIAS_ONCE`). An
-    /// `explicit_unalias` alias is absent from this map (it survives the DOWN).
-    pub alias_monitors_out: RefRegistryMap<AliasMonitorMode>,
-
-    /// Port monitors this process placed (`erlang:monitor(port, PortOrName)`),
-    /// keyed by the monitor [`DreamRef`]. The origin half of a port monitor: the
-    /// target half lives in the per-scheduler `dreamvm_port::PortTable`'s
-    /// `monitored_by` set. Kept separate from [`Self::monitors_out`]
-    /// (which is process-typed, `DreamRef -> Pid`) because a port target is a
-    /// [`DreamPort`], not a [`Pid`], and the DOWN carries `port` rather than
-    /// `process`.
-    ///
-    /// Consulted by `process_info(Pid, monitors)` -- reports `{port, Port}` for
-    /// a by-handle monitor or `{port, {Name, Node}}` for a by-name one -- and by
-    /// `demonitor/1,2`, which uses the stored `port` to find the port whose
-    /// `monitored_by` set to clear.
+    /// Port monitors this process placed.
     pub port_monitors_out: RefRegistryMap<PortMonitorOut>,
-
     /// Outstanding distributed-spawn requests initiated by this process.
-    ///
-    /// OTP stores the same state as pending `ERTS_MON_TYPE_DIST_PROC` entries
-    /// in the requester's monitor tree. Keeping it in the process's cold state
-    /// makes ownership explicit. Process teardown transfers any sent
-    /// link/monitor cleanup into a VM-wide
-    /// cold registry. The map is materialised only for a process that uses
-    /// distributed spawn.
     pub dist_spawn_reply_state: RefRegistryMap<crate::table::DistSpawnReplyState>,
-
-    /// Monitors other processes placed on this process. Keyed by the monitor
-    /// ref; walked on exit to deliver DOWN. Hoisted twin of the former inline
-    /// `monitors_in`.
-    pub monitors_in: RefRegistryMap<Pid>,
-
     /// Registered-name override for the DOWN `Object` of a name-target monitor.
-    /// A subset of [`Self::monitors_in`]'s keys. Hoisted twin of the former
-    /// inline `name_monitors_in`.
     pub name_monitors_in: RefRegistryMap<AtomIndex>,
-
-    /// Pending unlink operations initiated by this process (async unlink
-    /// protocol). Maps `Target -> unlink_id`; the inactive internal link node
-    /// remains until `Signal::UnlinkAck`, but is omitted from process-info links
-    /// and cannot propagate linked exits. OTP: `ErtsILink::unlinking`, set in
-    /// `unlink_1` and cleared in `handle_unlink_ack`.
+    /// Pending unlink operations initiated by this process.
     pub links_unlinking: PidRegistryMap<u64>,
-
-    /// Per-suspender nested suspend counts (`erlang:suspend_process/1,2`).
-    /// Non-empty iff this process is scheduler-suspended. OTP:
-    /// `erts_internal_suspend_process_2` / `resume_process_1` (the
-    /// `ErtsMonitorSuspend` per-origin tree).
+    /// Per-suspender nested suspend counts.
     pub suspenders: PidRegistryMap<u32>,
-
-    /// Origin-side mirror of `suspenders`: targets this process is currently
-    /// suspending. Kept so a suspender's exit can release its outstanding
-    /// suspends without an O(N) table walk.
+    /// Origin-side mirror of `suspenders`.
     pub suspending: PidRegistryMap<u32>,
-
     /// Caller-owned activation bit for each counted suspension relationship.
-    /// A pending first request has no active marker until its ordered reply.
     pub active_suspends: PidRegistrySet,
-
-    /// Cross-scheduler origin half of `suspending` (#138): targets on a
-    /// sibling scheduler this process is suspending. An over-approximation
-    /// drained as idempotent `CrossSchedSignal::ReleaseSuspend` on exit.
+    /// Cross-scheduler origin half of `suspending`.
     pub suspending_remote: PidRegistrySet,
-
-    /// Distribution controller ports this process is parked on because it
-    /// drove a peer's outbound queue over the `+zdbbl` busy limit
-    /// (`busy_dist_port` back-pressure). OTP: the busy-dist-port suspend and
-    /// resume sites.
+    /// Distribution controller ports this process is parked on.
     pub dist_busy_ports: PortRegistrySet,
-
-    /// Resident I/O option values, indexed by canonical atom identity.
+    /// Resident I/O option values.
     pub(crate) io_opts: HashMap<AtomIndex, ExecutionWord>,
-
     /// Move-only detached replies waiting for destination-heap installation.
     pub(crate) io_reply_waiters: RefRegistryMap<IoReplyCell>,
-
-    /// Pending cross-scheduler `process_info` / `check_process_code` reply
-    /// waiters (the N>1 RESUME leg). At N=1 this is never populated.
+    /// Pending cross-scheduler `process_info` reply waiters.
     pub introspect_reply_waiters: RefRegistryMap<IntrospectReplyCell>,
-
     /// In-flight `soft_purge` / `purge` fan-out state.
-    /// `Some` only while this process is trapped mid-purge.
     pub pending_purge_scan: Option<PendingPurgeScan>,
-
-    /// Ring buffer of the most recent external calls (`process_flag(save_calls,
-    /// N)`). Non-empty only when `flags.save_calls_depth` is `Some`. OTP:
-    /// `erts_psd.h::ERTS_PSD_SAVED_CALLS_BUF`.
+    /// Ring buffer of the most recent external calls.
     pub last_calls: VecDeque<SavedCallEvent>,
-
     /// Parked cross-process introspection requests.
-    ///
-    /// Empty for ordinary processes; populated only while a target must serve
-    /// `process_info` / `check_process_code` from its own slot or saved state.
-    /// Kept cold so ordinary processes do not carry an empty `Vec`.
     pub pending_introspect: Vec<PendingIntrospect>,
-
     /// Exact lifecycle holder recorded before selected introspection admission.
-    ///
-    /// This rootless scalar remains armed while a fallible pending-holder
-    /// reservation retries with the boxed request still in the Inbox. It lives
-    /// beside that rare request queue so ordinary processes pay no hot-record
-    /// footprint for introspection.
     selected_introspect_admission_status: Option<ProcessStatus>,
-
     /// Taskless selected process-info request role imported into this process.
-    ///
-    /// A task-backed target uses the interpreter holder of the same purpose.
-    /// This cold process holder lets a Rust-side or ghost resident parse and
-    /// build arbitrary key/list roles under its exact taskless inventory.
     pub(crate) resident_introspect_source: Option<ExecutionWord>,
-
     /// System-GC replies waiting for the scheduler to finish the collection.
     pub pending_system_gc: Vec<PendingSystemGc>,
-
     /// System-task code checks waiting for this process's interpreter slot.
     pub pending_system_code_checks: Vec<PendingSystemCodeCheck>,
-
     /// Rootless selected purge checks waiting for this process's owner slot.
     pub pending_internal_system_tasks: Vec<PendingInternalSystemTask>,
-
-    /// The park state a suspended FIBER is waiting on across trap
-    /// polls, or `None`. `Some` only on a fiber process (`flags.is_fiber`),
-    /// which is a rare subset, so it lives in the cold cluster and does not
-    /// tax the hot `Process` record. Accessed through
-    /// [`Process::fiber_park`] / [`Process::set_fiber_park`] /
-    /// [`Process::take_fiber_park`]. See [`FiberPark`].
+    /// The park state a suspended FIBER is waiting on.
     pub fiber_park: Option<FiberPark>,
-
-    /// Timer-wheel ref that wakes an event-driven fiber park, if one is armed.
-    /// Kept beside [`Self::fiber_park`] because only fiber processes use it.
-    /// Expiry and early mailbox resolution both clear the ref; a fired-late
-    /// wheel entry then fails the ref check and becomes a harmless tombstone.
+    /// Timer-wheel ref that wakes an event-driven fiber park.
     pub fiber_wake_timer: Option<DreamRef>,
+}
+
+/// Preadmitted and cold process lifecycle state, allocated on first use.
+///
+/// Holds the relatively common links, monitors, and sequence trace counters
+/// inline (`<= 384 B`), while delegating ultra-cold state into `ProcessUltraColdRareState`.
+pub struct ProcessRareState {
+    /// Process-local sequential-trace Lamport counter.
+    pub(crate) seq_trace_clock: u64,
+    /// Serial observed at the most recent token-carrying receive.
+    pub(crate) seq_trace_lastcnt: u64,
+    /// Exact VM generation that produced the retained sequential counters.
+    pub(crate) seq_trace_counter_generation: Option<crate::SeqTraceGenerationStamp>,
+    /// The local process MONITOR parked by the current logical BEAM turn.
+    pub pending_local_monitor: Option<DreamRef>,
+    /// The bidirectional link set: pids this process is linked to.
+    pub links: PidRegistrySet,
+    /// Monitors this process placed on other processes.
+    pub monitors_out: RefRegistryMap<OutgoingMonitorTarget>,
+    /// Monitor refs placed with the `[priority]` option (OTP 28+).
+    pub priority_monitors_out: RefRegistrySet,
+    /// Monitor refs placed with a demonitor-class `{alias, Mode}` option (OTP 24+).
+    pub alias_monitors_out: RefRegistryMap<AliasMonitorMode>,
+    /// Monitors other processes placed on this process.
+    pub monitors_in: RefRegistryMap<Pid>,
+    pub(crate) cold: Box<ProcessUltraColdRareState>,
+}
+
+const _: () = assert!(core::mem::size_of::<ProcessRareState>() <= 384);
+
+impl std::ops::Deref for ProcessRareState {
+    type Target = ProcessUltraColdRareState;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.cold
+    }
+}
+
+impl std::ops::DerefMut for ProcessRareState {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.cold
+    }
 }
 
 /// Frozen receiver event for one exact visible mailbox entry.
@@ -5194,13 +4966,7 @@ pub struct SelectedPendingReceiveTrace {
     pub batch_prepared: bool,
 }
 
-impl ProcessRareState {
-    /// Compile-time tripwire for the cold process state's root classification.
-    ///
-    /// Root-bearing collections are named explicitly for the scheduler's
-    /// inventory. Every remaining field is identity-only or owns detached
-    /// storage. The exhaustive pattern makes a newly added field fail to
-    /// compile until its ownership is classified here.
+impl ProcessUltraColdRareState {
     #[allow(
         dead_code,
         reason = "This exhaustive ownership contract is checked by compilation, not execution."
@@ -5211,51 +4977,30 @@ impl ProcessRareState {
             recipient_bif_timers,
             paused_receive_timer,
             parked_process_dictionary,
-            seq_trace_clock,
-            seq_trace_lastcnt,
-
-            seq_trace_counter_generation,
             pending_work_limits,
-
             resident_send_detach_generation,
-
             resident_send_detach,
-
             resident_native_mailbox_detach_generation,
-
             resident_native_mailbox_detach,
-
             selected_native_ref_cursor,
-
             resident_signal_fold_generation,
-
             resident_signal_fold,
             signal_count_units,
             signal_adjustment_raw_units,
             signal_invocation,
-
             selected_mailbox_await_generation,
-
             selected_mailbox_await,
-
             selected_receive_trace,
             selected_message_trace_roots,
             native_pending_messages,
             deferred_message_builders,
             next_deferred_message_id,
             node_monitors,
-            links,
             priority_links,
             priority_port_links,
-            monitors_out,
-            pending_local_monitor,
-
             selected_monitor_tags,
-            priority_monitors_out,
-            alias_monitors_out,
             port_monitors_out,
             dist_spawn_reply_state,
-            monitors_in,
             name_monitors_in,
             links_unlinking,
             suspenders,
@@ -5269,13 +5014,10 @@ impl ProcessRareState {
             pending_purge_scan,
             last_calls,
             pending_introspect,
-
             selected_introspect_admission_status,
-
             resident_introspect_source,
             pending_system_gc,
             pending_system_code_checks,
-
             pending_internal_system_tasks,
             fiber_park,
             fiber_wake_timer,
@@ -5293,10 +5035,6 @@ impl ProcessRareState {
         let _: &Option<NativeDictionaryStorage> = parked_process_dictionary;
         let _: fn(&crate::table::PreparedResidentTimerCancellation) =
             crate::table::PreparedResidentTimerCancellation::assert_detached_root_contract;
-        let _: &u64 = seq_trace_clock;
-        let _: &u64 = seq_trace_lastcnt;
-
-        let _: &Option<crate::SeqTraceGenerationStamp> = seq_trace_counter_generation;
         let _: &Option<PendingWorkLimits> = pending_work_limits;
 
         let _: &u64 = resident_send_detach_generation;
@@ -5336,18 +5074,12 @@ impl ProcessRareState {
         let _: &u64 = next_deferred_message_id;
         // Interned node names only; no term roots.
         let _: &Vec<erly_symbols::Atom> = node_monitors;
-        let _: &PidRegistrySet = links;
         let _: &PidRegistrySet = priority_links;
         let _: &PortRegistrySet = priority_port_links;
-        let _: &RefRegistryMap<OutgoingMonitorTarget> = monitors_out;
-        let _: &Option<DreamRef> = pending_local_monitor;
 
         let _: &RefRegistryMap<OwnedTerm> = selected_monitor_tags;
-        let _: &RefRegistrySet = priority_monitors_out;
-        let _: &RefRegistryMap<AliasMonitorMode> = alias_monitors_out;
         let _: &RefRegistryMap<PortMonitorOut> = port_monitors_out;
         let _: &RefRegistryMap<crate::table::DistSpawnReplyState> = dist_spawn_reply_state;
-        let _: &RefRegistryMap<Pid> = monitors_in;
         let _: &RefRegistryMap<AtomIndex> = name_monitors_in;
         let _: &PidRegistryMap<u64> = links_unlinking;
         let _: &PidRegistryMap<u32> = suspenders;
@@ -5377,16 +5109,8 @@ impl ProcessRareState {
         let _: fn(&PendingWorkLimits) = PendingWorkLimits::assert_gc_field_contract;
         let _: fn(&PendingMessageTracker) = PendingMessageTracker::assert_gc_field_contract;
         let _: fn(&PidRegistrySet) = PidRegistrySet::assert_gc_field_contract;
-        let _: fn(&RefRegistryMap<OutgoingMonitorTarget>) =
-            RefRegistryMap::<OutgoingMonitorTarget>::assert_gc_storage_contract;
-
         let _: fn(&RefRegistryMap<OwnedTerm>) =
             RefRegistryMap::<OwnedTerm>::assert_gc_storage_contract;
-        let _: fn(&OutgoingMonitorTarget) = OutgoingMonitorTarget::assert_gc_field_contract;
-        let _: fn(&RefRegistrySet) = RefRegistrySet::assert_gc_field_contract;
-        let _: fn(&RefRegistryMap<AliasMonitorMode>) =
-            RefRegistryMap::<AliasMonitorMode>::assert_gc_storage_contract;
-        let _: fn(&AliasMonitorMode) = AliasMonitorMode::assert_gc_field_contract;
         let _: fn(&RefRegistryMap<PortMonitorOut>) =
             RefRegistryMap::<PortMonitorOut>::assert_gc_storage_contract;
         let _: fn(&PortMonitorOut) = PortMonitorOut::assert_gc_field_contract;
@@ -5394,7 +5118,6 @@ impl ProcessRareState {
             RefRegistryMap::<crate::table::DistSpawnReplyState>::assert_gc_storage_contract;
         let _: fn(&crate::table::DistSpawnReplyState) =
             crate::table::DistSpawnReplyState::assert_detached_root_contract;
-        let _: fn(&RefRegistryMap<Pid>) = RefRegistryMap::<Pid>::assert_gc_storage_contract;
         let _: fn(&RefRegistryMap<AtomIndex>) =
             RefRegistryMap::<AtomIndex>::assert_gc_storage_contract;
         let _: fn(&PidRegistryMap<u64>) = PidRegistryMap::<u64>::assert_gc_storage_contract;
@@ -5416,51 +5139,30 @@ impl ProcessRareState {
             recipient_bif_timers: None,
             paused_receive_timer: None,
             parked_process_dictionary: None,
-            seq_trace_clock: 0,
-            seq_trace_lastcnt: 0,
-
-            seq_trace_counter_generation: None,
             pending_work_limits: None,
-
             resident_send_detach_generation: 0,
-
             resident_send_detach: None,
-
             resident_native_mailbox_detach_generation: 0,
-
             resident_native_mailbox_detach: None,
-
             selected_native_ref_cursor: None,
-
             resident_signal_fold_generation: 0,
-
             resident_signal_fold: None,
             signal_count_units: 0,
             signal_adjustment_raw_units: 0,
             signal_invocation: None,
-
             selected_mailbox_await_generation: 0,
-
             selected_mailbox_await: None,
-
             selected_receive_trace: None,
             selected_message_trace_roots: None,
             native_pending_messages: None,
             deferred_message_builders: HashMap::new(),
             next_deferred_message_id: 0,
             node_monitors: Vec::new(),
-            links: PidRegistrySet::new(identity_domain.clone()),
             priority_links: PidRegistrySet::new(identity_domain.clone()),
             priority_port_links: PortRegistrySet::new(identity_domain.clone()),
-            monitors_out: RefRegistryMap::new(identity_domain.clone()),
-            pending_local_monitor: None,
-
             selected_monitor_tags: RefRegistryMap::new(identity_domain.clone()),
-            priority_monitors_out: RefRegistrySet::new(identity_domain.clone()),
-            alias_monitors_out: RefRegistryMap::new(identity_domain.clone()),
             port_monitors_out: RefRegistryMap::new(identity_domain.clone()),
             dist_spawn_reply_state: RefRegistryMap::new(identity_domain.clone()),
-            monitors_in: RefRegistryMap::new(identity_domain.clone()),
             name_monitors_in: RefRegistryMap::new(identity_domain.clone()),
             links_unlinking: PidRegistryMap::new(identity_domain.clone()),
             suspenders: PidRegistryMap::new(identity_domain.clone()),
@@ -5474,16 +5176,75 @@ impl ProcessRareState {
             pending_purge_scan: None,
             last_calls: VecDeque::new(),
             pending_introspect: Vec::new(),
-
             selected_introspect_admission_status: None,
-
             resident_introspect_source: None,
             pending_system_gc: Vec::new(),
             pending_system_code_checks: Vec::new(),
-
             pending_internal_system_tasks: Vec::new(),
             fiber_park: None,
             fiber_wake_timer: None,
+        }
+    }
+}
+
+impl ProcessRareState {
+    /// Compile-time tripwire for the cold process state's root classification.
+    ///
+    /// Root-bearing collections are named explicitly for the scheduler's
+    /// inventory. Every remaining field is identity-only or owns detached
+    /// storage. The exhaustive pattern makes a newly added field fail to
+    /// compile until its ownership is classified here.
+    #[allow(
+        dead_code,
+        reason = "This exhaustive ownership contract is checked by compilation, not execution."
+    )]
+    fn assert_gc_field_contract(&self) {
+        let Self {
+            seq_trace_clock,
+            seq_trace_lastcnt,
+            seq_trace_counter_generation,
+            pending_local_monitor,
+            links,
+            monitors_out,
+            priority_monitors_out,
+            alias_monitors_out,
+            monitors_in,
+            cold,
+        } = self;
+
+        let _: &u64 = seq_trace_clock;
+        let _: &u64 = seq_trace_lastcnt;
+        let _: &Option<crate::SeqTraceGenerationStamp> = seq_trace_counter_generation;
+        let _: &Option<DreamRef> = pending_local_monitor;
+        let _: &PidRegistrySet = links;
+        let _: &RefRegistryMap<OutgoingMonitorTarget> = monitors_out;
+        let _: &RefRegistrySet = priority_monitors_out;
+        let _: &RefRegistryMap<AliasMonitorMode> = alias_monitors_out;
+        let _: &RefRegistryMap<Pid> = monitors_in;
+        let _: fn(&PidRegistrySet) = PidRegistrySet::assert_gc_field_contract;
+        let _: fn(&RefRegistryMap<OutgoingMonitorTarget>) =
+            RefRegistryMap::<OutgoingMonitorTarget>::assert_gc_storage_contract;
+        let _: fn(&OutgoingMonitorTarget) = OutgoingMonitorTarget::assert_gc_field_contract;
+        let _: fn(&RefRegistrySet) = RefRegistrySet::assert_gc_field_contract;
+        let _: fn(&RefRegistryMap<AliasMonitorMode>) =
+            RefRegistryMap::<AliasMonitorMode>::assert_gc_storage_contract;
+        let _: fn(&AliasMonitorMode) = AliasMonitorMode::assert_gc_field_contract;
+        let _: fn(&RefRegistryMap<Pid>) = RefRegistryMap::<Pid>::assert_gc_storage_contract;
+        cold.assert_gc_field_contract();
+    }
+
+    pub(crate) fn new(identity_domain: VmIdentityDomain) -> Self {
+        Self {
+            seq_trace_clock: 0,
+            seq_trace_lastcnt: 0,
+            seq_trace_counter_generation: None,
+            links: PidRegistrySet::new(identity_domain.clone()),
+            monitors_out: RefRegistryMap::new(identity_domain.clone()),
+            pending_local_monitor: None,
+            priority_monitors_out: RefRegistrySet::new(identity_domain.clone()),
+            alias_monitors_out: RefRegistryMap::new(identity_domain.clone()),
+            monitors_in: RefRegistryMap::new(identity_domain.clone()),
+            cold: Box::new(ProcessUltraColdRareState::new(identity_domain)),
         }
     }
 }
@@ -5658,7 +5419,7 @@ pub struct Process {
     /// Cleared by the scheduler after it creates the corresponding `Task<P>`.
     /// `None` for the root process (which is spawned directly by the caller
     /// rather than via `erlang:spawn/3`).
-    pub spawn_intent: Option<SpawnIntent>,
+    pub spawn_intent: Option<Box<SpawnIntent>>,
 
     /// The receive-after timer armed for this process while it is parked in a
     /// `receive ... after T` (A4 idle-timer wakeup).
@@ -5717,7 +5478,7 @@ pub struct Process {
     /// NOTE (B1b merge seam): B1b concurrently adds an application-master boot
     /// field to this struct. Both are single additive fields with `Default`
     /// initialisation in `Process::new`; the two reconcile mechanically at merge.
-    pub pinned_code_gen: Option<CodePin>,
+    pub pinned_code_gen: Option<Box<CodePin>>,
 
     /// The group leader PID for this process.
     ///
@@ -5760,7 +5521,7 @@ pub struct Process {
     /// The scheduler owns the attachment half in its resident record. Keeping
     /// the reason here makes an arbitrary resident word part of the ordinary
     /// process root census while the Exiting process remains undispatchable.
-    pub(crate) pending_owner_exit_reason: Option<ExitReason>,
+    pub(crate) pending_owner_exit_reason: Option<Box<ExitReason>>,
 
     /// Whether this trap depends on mailbox or signal arrivals.
     ///
@@ -5825,6 +5586,9 @@ pub struct Process {
     // [`Process::rare_opt`].
     pub(crate) rare: Option<ProcessRareStateBox>,
 }
+
+const _: () = assert!(core::mem::size_of::<ProcessFlags>() <= 32);
+const _: () = assert!(core::mem::size_of::<Process>() <= 584);
 
 enum ProcessMailboxMode {
     Private(u8),
@@ -7368,7 +7132,7 @@ impl Process {
             ProcessExecutionRootKind::PendingOwnerExitReason,
             usize::from(
                 self.pending_owner_exit_reason
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(|reason| matches!(reason, ExitReason::Abnormal(_))),
             ),
         );
@@ -9307,7 +9071,8 @@ impl Process {
         );
         let inbox_authority = inbox_authority.with_pending_fragment_spans(pending_fragment_spans);
         if let Some(rare) = rare.as_deref_mut() {
-            if let Some(owner) = &mut rare.selected_message_trace_roots {
+            let cold = &mut *rare.cold;
+            if let Some(owner) = &mut cold.selected_message_trace_roots {
                 let banks = owner.banks_mut();
                 for (kind, bank) in [
                     (ProcessExecutionRootKind::SelectedSendTrace, &mut banks.send),
@@ -9329,39 +9094,39 @@ impl Process {
                     }
                 }
             }
-            if let Some(dictionary) = rare.parked_process_dictionary.as_mut() {
+            if let Some(dictionary) = cold.parked_process_dictionary.as_mut() {
                 dictionary[0].visit_roots_mut(|bucket: &'roots mut ExecutionWord| {
                     visit(ProcessExecutionRootKind::ProcessDictionaryBucket, bucket);
                     visited.increment(ProcessExecutionRootKind::ProcessDictionaryBucket);
                 });
             }
-            for builder in rare.deferred_message_builders.values_mut() {
+            for builder in cold.deferred_message_builders.values_mut() {
                 builder.visit_execution_word_roots_mut(&mut |slot| {
                     visit(ProcessExecutionRootKind::DeferredMessage, slot);
                     visited.increment(ProcessExecutionRootKind::DeferredMessage);
                 });
             }
-            for value in rare.io_opts.values_mut() {
+            for value in cold.io_opts.values_mut() {
                 visit(ProcessExecutionRootKind::IoOption, value);
                 visited.increment(ProcessExecutionRootKind::IoOption);
             }
-            if let Some(source) = rare.resident_introspect_source.as_mut() {
+            if let Some(source) = cold.resident_introspect_source.as_mut() {
                 visit(ProcessExecutionRootKind::ResidentIntrospectSource, source);
                 visited.increment(ProcessExecutionRootKind::ResidentIntrospectSource);
             }
-            if let Some((_, detach)) = rare.resident_send_detach.as_mut() {
+            if let Some((_, detach)) = cold.resident_send_detach.as_mut() {
                 detach.visit_roots_mut(|slot| {
                     visit(ProcessExecutionRootKind::ResidentProcessSendDetach, slot);
                     visited.increment(ProcessExecutionRootKind::ResidentProcessSendDetach);
                 });
             }
-            if let Some((_, detach)) = rare.resident_native_mailbox_detach.as_mut() {
+            if let Some((_, detach)) = cold.resident_native_mailbox_detach.as_mut() {
                 detach.visit_roots_mut(|slot| {
                     visit(ProcessExecutionRootKind::ResidentNativeMailboxDetach, slot);
                     visited.increment(ProcessExecutionRootKind::ResidentNativeMailboxDetach);
                 });
             }
-            if let Some(holder) = rare.resident_signal_fold.as_mut() {
+            if let Some(holder) = cold.resident_signal_fold.as_mut() {
                 let request = holder.request;
                 match &mut holder.signal {
                     ResidentSignalFoldSource::Resident(Signal::AliasMsg {
@@ -9404,7 +9169,7 @@ impl Process {
                     ResidentSignalFoldSource::Staged(_) => {}
                 }
             }
-            if let Some(slot) = rare
+            if let Some(slot) = cold
                 .selected_mailbox_await
                 .as_mut()
                 .and_then(SelectedMailboxAwaitState::message_root_mut)
@@ -9412,13 +9177,13 @@ impl Process {
                 visit(ProcessExecutionRootKind::ResidentMailboxAwaitMessage, slot);
                 visited.increment(ProcessExecutionRootKind::ResidentMailboxAwaitMessage);
             }
-            for request in &mut rare.pending_system_gc {
+            for request in &mut cold.pending_system_gc {
                 if let Some(slot) = request.request_id.resident_word_mut() {
                     visit(ProcessExecutionRootKind::PendingSystemGcRequestId, slot);
                     visited.increment(ProcessExecutionRootKind::PendingSystemGcRequestId);
                 }
             }
-            for request in &mut rare.pending_system_code_checks {
+            for request in &mut cold.pending_system_code_checks {
                 if let Some(slot) = request.request_id.resident_word_mut() {
                     visit(
                         ProcessExecutionRootKind::PendingSystemCodeCheckRequestId,
@@ -9429,7 +9194,7 @@ impl Process {
             }
         }
         if let Some(slot) = pending_owner_exit_reason
-            .as_mut()
+            .as_deref_mut()
             .and_then(ExitReason::selected_root_mut)
         {
             visit(ProcessExecutionRootKind::PendingOwnerExitReason, slot);
@@ -9451,7 +9216,7 @@ impl Process {
     /// remains the sole owner until this infallible rollback tail runs.
     #[doc(hidden)]
     pub fn restore_claimed_owner_exit_reason(&mut self, reason: ExitReason) {
-        self.pending_owner_exit_reason = Some(reason);
+        self.pending_owner_exit_reason = Some(Box::new(reason));
     }
 
     /// Whether the purpose-bound pending owner-exit root slot is occupied.
@@ -9463,7 +9228,8 @@ impl Process {
     /// Recover the exact selected owner-exit reason for one bounded retry.
     #[doc(hidden)]
     pub fn take_pending_owner_exit_reason(&mut self) -> ExitReason {
-        self.pending_owner_exit_reason
+        *self
+            .pending_owner_exit_reason
             .take()
             .expect("a pending owner-exit attachment retains its exact reason")
     }
@@ -9682,35 +9448,38 @@ impl Process {
                 generation_claim: None,
                 mailbox_mode: ProcessMailboxMode::Private(u8::from(message_queue_data_off_heap)),
                 unlink_id_counter: AtomicU64::new(1),
-                flags: ProcessFlags {
-                    min_heap_size: initial_heap,
-                    fullsweep_after: effective_fsa,
-                    priority: opts.priority.unwrap_or(ProcessPriority::Normal),
+                flags: {
+                    let mut flags = ProcessFlags {
+                        priority: opts.priority.unwrap_or(ProcessPriority::Normal),
+                        // Per-spawn async_dist: OTP's `SPO_ASYNC_DIST` spawn flag. The
+                        // VM-wide default is `false` (`+pad false`), so an absent opt
+                        // leaves the child unflagged.
+                        async_dist: opts.async_dist.unwrap_or(false),
+                        ..Default::default()
+                    };
+                    flags.min_heap_size = initial_heap;
+                    flags.fullsweep_after = effective_fsa;
                     // Per-spawn max_heap_size takes precedence; otherwise fall back
                     // to the VM-wide default written by
                     // `erlang:system_flag(max_heap_size, V)`. A `0` VM-wide default
                     // means "no limit" -> `None`, matching OTP's `H_MAX_SIZE`
                     // applied to newly spawned processes (`erl_process.c` spawn init).
-                    max_heap_size: opts.max_heap_size.or_else(|| {
+                    flags.max_heap_size = opts.max_heap_size.or_else(|| {
                         (defaults.max_heap_size != 0).then_some(defaults.max_heap_size)
-                    }),
+                    });
                     // kill/error_logger flags: per-spawn opt wins, else the VM-wide
                     // default (which itself defaults to true, so behaviour is
                     // unchanged unless system_flag(max_heap_size, #{...}) altered it).
-                    max_heap_size_kill: opts
+                    flags.max_heap_size_kill = opts
                         .max_heap_size_kill
-                        .unwrap_or(defaults.max_heap_size_kill),
-                    max_heap_size_error_logger: opts
+                        .unwrap_or(defaults.max_heap_size_kill);
+                    flags.max_heap_size_error_logger = opts
                         .max_heap_size_error_logger
-                        .unwrap_or(defaults.max_heap_size_error_logger),
-                    max_heap_size_include_shared_binaries: opts
+                        .unwrap_or(defaults.max_heap_size_error_logger);
+                    flags.max_heap_size_include_shared_binaries = opts
                         .max_heap_size_include_shared_binaries
-                        .unwrap_or(defaults.max_heap_size_include_shared_binaries),
-                    // Per-spawn async_dist: OTP's `SPO_ASYNC_DIST` spawn flag. The
-                    // VM-wide default is `false` (`+pad false`), so an absent opt
-                    // leaves the child unflagged.
-                    async_dist: opts.async_dist.unwrap_or(false),
-                    ..Default::default()
+                        .unwrap_or(defaults.max_heap_size_include_shared_binaries);
+                    flags
                 },
                 status: ProcessStatus::Created,
                 spawn_intent: None,
@@ -9942,17 +9711,18 @@ impl Process {
         let Some(rare) = self.rare_opt_mut() else {
             return false;
         };
-        let Some(budget) = rare.signal_invocation.as_mut() else {
+        let cold = &mut *rare.cold;
+        let Some(budget) = cold.signal_invocation.as_mut() else {
             return false;
         };
-        if rare.signal_count_units == 0 {
+        if cold.signal_count_units == 0 {
             return false;
         }
         if budget.slice_yield {
             return true;
         }
         if matches!(
-            rare.pending_internal_system_tasks.first(),
+            cold.pending_internal_system_tasks.first(),
             Some(PendingInternalSystemTask::LiteralRelease(request))
                 if request.unread_gc_need.is_none()
         ) {
@@ -9964,7 +9734,7 @@ impl Process {
         if !more_signals {
             return false;
         }
-        if rare.signal_count_units <= budget.current_raw_limit {
+        if cold.signal_count_units <= budget.current_raw_limit {
             return false;
         }
         if budget.receive_fetch
@@ -13418,8 +13188,9 @@ impl Process {
         let Some(rare) = self.rare_opt_mut() else {
             return;
         };
+        let cold = &mut *rare.cold;
         let Some(PendingInternalSystemTask::LiteralRelease(request)) =
-            rare.pending_internal_system_tasks.first_mut()
+            cold.pending_internal_system_tasks.first_mut()
         else {
             return;
         };
@@ -13430,20 +13201,20 @@ impl Process {
             // A true budget slice reenters handle_cla and its enclosing
             // non-message arm. Physical retries leave both entry units in
             // the original receipt instead.
-            rare.signal_count_units = rare.signal_count_units.saturating_add(2);
-            rare.signal_adjustment_raw_units = rare.signal_adjustment_raw_units.saturating_add(1);
-            if let Some(budget) = rare.signal_invocation.as_mut() {
+            cold.signal_count_units = cold.signal_count_units.saturating_add(2);
+            cold.signal_adjustment_raw_units = cold.signal_adjustment_raw_units.saturating_add(1);
+            if let Some(budget) = cold.signal_invocation.as_mut() {
                 budget.current_raw_limit = budget.current_raw_limit.saturating_add(1);
                 budget.absolute_raw_limit = budget.absolute_raw_limit.max(budget.current_raw_limit);
             }
         }
         if request.unread_slice_raw_limit.is_none()
-            && let Some(budget) = rare.signal_invocation
+            && let Some(budget) = cold.signal_invocation
         {
             let minimum = 4 * OTP_SIGNAL_CONTEXT_REDS / 6;
             let remaining = budget
                 .current_raw_limit
-                .saturating_sub(rare.signal_count_units)
+                .saturating_sub(cold.signal_count_units)
                 .saturating_add(1);
             request.unread_slice_raw_limit = Some(if has_following_entry {
                 minimum
@@ -14613,16 +14384,11 @@ impl SelectedMailboxAwaitAdmissionTransfer {
         }
     }
 }
-// Complete original Process and rare-state custody. The original resident
-// root inventory and exact installed heap remain upper scheduler authorities.
-struct ProcessRareOwnerFlight {
+struct ProcessUltraColdRareFlight {
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
     recipient_bif_timers: Option<Arc<RecipientBifTimerCohort>>,
     paused_receive_timer: Option<dreamvm_timer::PausedTimer>,
     parked_process_dictionary: Option<NativeDictionaryStorage>,
-    seq_trace_clock: u64,
-    seq_trace_lastcnt: u64,
-    seq_trace_counter_generation: Option<crate::SeqTraceGenerationStamp>,
     pending_work_limits: Option<PendingWorkLimits>,
     resident_send_detach_generation: u64,
     resident_send_detach: Option<(
@@ -14649,17 +14415,11 @@ struct ProcessRareOwnerFlight {
     deferred_message_builders: HashMap<u64, DeferredMessageEntry>,
     next_deferred_message_id: u64,
     node_monitors: Vec<erly_symbols::Atom>,
-    links: PidRegistrySet,
     priority_links: PidRegistrySet,
     priority_port_links: PortRegistrySet,
-    monitors_out: RefRegistryMap<OutgoingMonitorTarget>,
-    pending_local_monitor: Option<DreamRef>,
     selected_monitor_tags: RefRegistryMap<OwnedTerm>,
-    priority_monitors_out: RefRegistrySet,
-    alias_monitors_out: RefRegistryMap<AliasMonitorMode>,
     port_monitors_out: RefRegistryMap<PortMonitorOut>,
     dist_spawn_reply_state: RefRegistryMap<crate::table::DistSpawnReplyState>,
-    monitors_in: RefRegistryMap<Pid>,
     name_monitors_in: RefRegistryMap<AtomIndex>,
     links_unlinking: PidRegistryMap<u64>,
     suspenders: PidRegistryMap<u32>,
@@ -14680,6 +14440,39 @@ struct ProcessRareOwnerFlight {
     pending_internal_system_tasks: Vec<PendingInternalSystemTask>,
     fiber_park: Option<FiberPark>,
     fiber_wake_timer: Option<DreamRef>,
+}
+
+// Complete original Process and rare-state custody. The original resident
+// root inventory and exact installed heap remain upper scheduler authorities.
+struct ProcessRareOwnerFlight {
+    seq_trace_clock: u64,
+    seq_trace_lastcnt: u64,
+    seq_trace_counter_generation: Option<crate::SeqTraceGenerationStamp>,
+    pending_local_monitor: Option<DreamRef>,
+    links: PidRegistrySet,
+    monitors_out: RefRegistryMap<OutgoingMonitorTarget>,
+    priority_monitors_out: RefRegistrySet,
+    alias_monitors_out: RefRegistryMap<AliasMonitorMode>,
+    monitors_in: RefRegistryMap<Pid>,
+    cold: Box<ProcessUltraColdRareFlight>,
+}
+
+const _: () = assert!(core::mem::size_of::<ProcessRareOwnerFlight>() <= 384);
+
+impl std::ops::Deref for ProcessRareOwnerFlight {
+    type Target = ProcessUltraColdRareFlight;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.cold
+    }
+}
+
+impl std::ops::DerefMut for ProcessRareOwnerFlight {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.cold
+    }
 }
 struct ProcessRareOwnerForward {
     flight: Vec<ProcessRareOwnerFlight>,
@@ -14767,13 +14560,22 @@ impl ProcessRareStateBox {
         let payload = original.pop().expect("one original rare-state allocation");
         inverse.original = original;
         let ProcessRareState {
+            seq_trace_clock,
+            seq_trace_lastcnt,
+            seq_trace_counter_generation,
+            pending_local_monitor,
+            links,
+            monitors_out,
+            priority_monitors_out,
+            alias_monitors_out,
+            monitors_in,
+            cold,
+        } = payload;
+        let ProcessUltraColdRareState {
             timer_cancellations,
             recipient_bif_timers,
             paused_receive_timer,
             parked_process_dictionary,
-            seq_trace_clock,
-            seq_trace_lastcnt,
-            seq_trace_counter_generation,
             pending_work_limits,
             resident_send_detach_generation,
             resident_send_detach,
@@ -14793,17 +14595,11 @@ impl ProcessRareStateBox {
             deferred_message_builders,
             next_deferred_message_id,
             node_monitors,
-            links,
             priority_links,
             priority_port_links,
-            monitors_out,
-            pending_local_monitor,
             selected_monitor_tags,
-            priority_monitors_out,
-            alias_monitors_out,
             port_monitors_out,
             dist_spawn_reply_state,
-            monitors_in,
             name_monitors_in,
             links_unlinking,
             suspenders,
@@ -14824,7 +14620,7 @@ impl ProcessRareStateBox {
             pending_internal_system_tasks,
             fiber_park,
             fiber_wake_timer,
-        } = payload;
+        } = *cold;
         let resident_send_detach = match (resident_send_detach, storage.send) {
             (Some((request, owner)), Some(storage)) => {
                 Some((request, owner.into_prepared_owner_transfer(storage)))
@@ -14851,14 +14647,11 @@ impl ProcessRareStateBox {
             (None, None, None) => None,
             _ => panic!("message trace roots retain their prepared owner transfer"),
         };
-        let flight = ProcessRareOwnerFlight {
+        let cold_flight = Box::new(ProcessUltraColdRareFlight {
             timer_cancellations,
             recipient_bif_timers,
             paused_receive_timer,
             parked_process_dictionary,
-            seq_trace_clock,
-            seq_trace_lastcnt,
-            seq_trace_counter_generation,
             pending_work_limits,
             resident_send_detach_generation,
             resident_send_detach,
@@ -14878,17 +14671,11 @@ impl ProcessRareStateBox {
             deferred_message_builders,
             next_deferred_message_id,
             node_monitors,
-            links,
             priority_links,
             priority_port_links,
-            monitors_out,
-            pending_local_monitor,
             selected_monitor_tags,
-            priority_monitors_out,
-            alias_monitors_out,
             port_monitors_out,
             dist_spawn_reply_state,
-            monitors_in,
             name_monitors_in,
             links_unlinking,
             suspenders,
@@ -14909,6 +14696,18 @@ impl ProcessRareStateBox {
             pending_internal_system_tasks,
             fiber_park,
             fiber_wake_timer,
+        });
+        let flight = ProcessRareOwnerFlight {
+            seq_trace_clock,
+            seq_trace_lastcnt,
+            seq_trace_counter_generation,
+            pending_local_monitor,
+            links,
+            monitors_out,
+            priority_monitors_out,
+            alias_monitors_out,
+            monitors_in,
+            cold: cold_flight,
         };
         let mut boxed_flight = storage.flight;
         boxed_flight.push(flight);
@@ -14972,13 +14771,22 @@ impl ProcessRareOwnerFlight {
     }
     fn into_prepared_owner_restore(self, inverse: ProcessRareOwnerInverse) -> ProcessRareStateBox {
         let Self {
+            seq_trace_clock,
+            seq_trace_lastcnt,
+            seq_trace_counter_generation,
+            pending_local_monitor,
+            links,
+            monitors_out,
+            priority_monitors_out,
+            alias_monitors_out,
+            monitors_in,
+            cold,
+        } = self;
+        let ProcessUltraColdRareFlight {
             timer_cancellations,
             recipient_bif_timers,
             paused_receive_timer,
             parked_process_dictionary,
-            seq_trace_clock,
-            seq_trace_lastcnt,
-            seq_trace_counter_generation,
             pending_work_limits,
             resident_send_detach_generation,
             resident_send_detach,
@@ -14998,17 +14806,11 @@ impl ProcessRareOwnerFlight {
             deferred_message_builders,
             next_deferred_message_id,
             node_monitors,
-            links,
             priority_links,
             priority_port_links,
-            monitors_out,
-            pending_local_monitor,
             selected_monitor_tags,
-            priority_monitors_out,
-            alias_monitors_out,
             port_monitors_out,
             dist_spawn_reply_state,
-            monitors_in,
             name_monitors_in,
             links_unlinking,
             suspenders,
@@ -15029,7 +14831,7 @@ impl ProcessRareOwnerFlight {
             pending_internal_system_tasks,
             fiber_park,
             fiber_wake_timer,
-        } = self;
+        } = *cold;
         let ProcessRareOwnerInverse {
             mut original,
             send,
@@ -15055,14 +14857,11 @@ impl ProcessRareOwnerFlight {
             (None, None) => None,
             _ => panic!("message trace roots retain their prepared owner restoration"),
         };
-        original.push(ProcessRareState {
+        let cold = Box::new(ProcessUltraColdRareState {
             timer_cancellations,
             recipient_bif_timers,
             paused_receive_timer,
             parked_process_dictionary,
-            seq_trace_clock,
-            seq_trace_lastcnt,
-            seq_trace_counter_generation,
             pending_work_limits,
             resident_send_detach_generation,
             resident_send_detach,
@@ -15082,17 +14881,11 @@ impl ProcessRareOwnerFlight {
             deferred_message_builders,
             next_deferred_message_id,
             node_monitors,
-            links,
             priority_links,
             priority_port_links,
-            monitors_out,
-            pending_local_monitor,
             selected_monitor_tags,
-            priority_monitors_out,
-            alias_monitors_out,
             port_monitors_out,
             dist_spawn_reply_state,
-            monitors_in,
             name_monitors_in,
             links_unlinking,
             suspenders,
@@ -15113,6 +14906,18 @@ impl ProcessRareOwnerFlight {
             pending_internal_system_tasks,
             fiber_park,
             fiber_wake_timer,
+        });
+        original.push(ProcessRareState {
+            seq_trace_clock,
+            seq_trace_lastcnt,
+            seq_trace_counter_generation,
+            pending_local_monitor,
+            links,
+            monitors_out,
+            priority_monitors_out,
+            alias_monitors_out,
+            monitors_in,
+            cold,
         });
         ProcessRareStateBox(
             original.into_boxed_slice().try_into().unwrap_or_else(|_| {
@@ -15135,14 +14940,14 @@ pub struct ProcessOwnerTransfer {
     unlink_id_counter: AtomicU64,
     flags: ProcessFlags,
     status: ProcessStatus,
-    spawn_intent: Option<SpawnIntent>,
+    spawn_intent: Option<Box<SpawnIntent>>,
     receive_timer: Option<DreamRef>,
     receive_timeout_ip: Option<usize>,
     receive_timed_out: Option<usize>,
-    pinned_code_gen: Option<CodePin>,
+    pinned_code_gen: Option<Box<CodePin>>,
     group_leader: Option<Pid>,
     pending_trap: Option<TrapFuture>,
-    pending_owner_exit_reason: Option<ExitReason>,
+    pending_owner_exit_reason: Option<Box<ExitReason>>,
     trap_wants_mailbox: bool,
     busy_port_wait: Option<dreamvm_error::BusyPortWait>,
     synchronous_port_call: bool,
