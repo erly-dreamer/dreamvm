@@ -122,7 +122,7 @@ impl PreparedClassicDriverCommand {
         notice: &mut Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
     ) {
         if let Self::Tcp(command) = self {
-            command.activity.record_driver_output(command.command.len());
+            command.activity.record_driver_output(command.command_len);
             if let Some(sending) = command.sending.as_mut() {
                 sending.admit_caller(notice);
             }
@@ -201,6 +201,7 @@ pub struct PreparedClassicTcpCommand {
     backing: TcpCommandBacking,
     activity: PortActivitySource,
     command: Vec<u8>,
+    command_len: usize,
     outputv_windows: Vec<dreamvm_term::RetainedBinaryRange>,
     caller_tag_end: Option<usize>,
     sending: Option<PreparedClassicSocketSend>,
@@ -252,20 +253,16 @@ impl PreparedClassicTcpCommand {
         else {
             return Ok(());
         };
-        let body = &self.command[start..];
+        let body_len = self.command.len().checked_sub(start).ok_or(())?;
         let header = match FrameMode::from_packet_mode(packet) {
             Some(FrameMode::LenPrefix(width)) => usize::from(width),
             _ => 0,
         };
-        let mut payload = Vec::new();
-        payload
-            .try_reserve_exact(body.len().checked_add(header).ok_or(())?)
-            .map_err(|_| ())?;
-        if header != 0 {
-            let length = (body.len() as u32).to_be_bytes();
-            payload.extend_from_slice(&length[length.len() - header..]);
+        let total_len = body_len.checked_add(header).ok_or(())?;
+        let extra = header.saturating_sub(start);
+        if extra > 0 {
+            self.command.try_reserve(extra).map_err(|_| ())?;
         }
-        payload.extend_from_slice(body);
         let timer = if let (Some(milliseconds), Some(route)) =
             (*timeout_ms, self.failure_route.as_ref())
             && milliseconds != 0
@@ -278,6 +275,23 @@ impl PreparedClassicTcpCommand {
         } else {
             None
         };
+        let mut payload = std::mem::take(&mut self.command);
+        if header == 0 {
+            if start != 0 {
+                payload.copy_within(start.., 0);
+                payload.truncate(body_len);
+            }
+        } else {
+            let length = (body_len as u32).to_be_bytes();
+            if start < header {
+                payload.resize(total_len, 0);
+                payload.copy_within(start..start + body_len, header);
+            } else if start > header {
+                payload.copy_within(start.., header);
+                payload.truncate(total_len);
+            }
+            payload[..header].copy_from_slice(&length[length.len() - header..]);
+        }
         let mut sending =
             PreparedClassicSocketSend::prepare(inner.clone(), payload, *timeout_ms == Some(0));
         sending.prepare_timer(timer);
@@ -385,10 +399,12 @@ pub fn prepare_classic_tcp_command(
         let length = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
         length.checked_add(2).filter(|end| *end <= command.len())
     });
+    let command_len = command.len();
     Ok(PreparedClassicTcpCommand {
         backing,
         activity,
         command,
+        command_len,
         outputv_windows,
         caller_tag_end,
         sending: None,

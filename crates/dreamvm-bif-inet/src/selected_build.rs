@@ -109,16 +109,33 @@ pub(crate) fn list<'build, B: TermSink<'build>>(
     Ok(tail)
 }
 
+pub(crate) fn charlist_onto<'build, B: TermSink<'build>>(
+    builder: &mut B,
+    bytes: &[u8],
+    mut tail: B::Value,
+) -> Result<B::Value, RegionSetTermBuildRejection> {
+    let mut cached_smalls: [Option<B::Value>; 256] = [None; 256];
+    for byte in bytes.iter().rev().copied() {
+        let idx = usize::from(byte);
+        let head = match cached_smalls[idx] {
+            Some(head) => head,
+            None => {
+                let head = builder.small(i64::from(byte))?;
+                cached_smalls[idx] = Some(head);
+                head
+            }
+        };
+        tail = builder.cons(head, tail)?;
+    }
+    Ok(tail)
+}
+
 pub(crate) fn charlist<'build, B: TermSink<'build>>(
     builder: &mut B,
     bytes: &[u8],
 ) -> Result<B::Value, RegionSetTermBuildRejection> {
-    let mut tail = builder.nil()?;
-    for byte in bytes.iter().rev().copied() {
-        let head = builder.small(i64::from(byte))?;
-        tail = builder.cons(head, tail)?;
-    }
-    Ok(tail)
+    let tail = builder.nil()?;
+    charlist_onto(builder, bytes, tail)
 }
 
 pub(crate) fn ip<'build, B: TermSink<'build>>(
@@ -240,7 +257,7 @@ pub(crate) fn bytes<'build>(
 
 pub(crate) fn binary_with_header<'build>(
     builder: &mut TermBuilder<'build>,
-    value: Vec<u8>,
+    mut value: Vec<u8>,
     header: u32,
 ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
     let header = header as usize;
@@ -250,12 +267,16 @@ pub(crate) fn binary_with_header<'build>(
     if header > value.len() {
         return charlist(builder, &value);
     }
-    let mut tail = binary(builder, value[header..].to_vec())?;
-    for byte in value[..header].iter().rev().copied() {
-        let head = builder.small(i64::from(byte))?;
-        tail = builder.cons(head, tail)?;
+    if header <= 16 {
+        let mut prefix = [0_u8; 16];
+        prefix[..header].copy_from_slice(&value[..header]);
+        value.drain(..header);
+        let tail = binary(builder, value)?;
+        return charlist_onto(builder, &prefix[..header], tail);
     }
-    Ok(tail)
+    let tail = value.split_off(header);
+    let tail = binary(builder, tail)?;
+    charlist_onto(builder, &value, tail)
 }
 
 fn http_version<'build>(

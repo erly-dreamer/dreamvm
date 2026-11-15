@@ -79,12 +79,11 @@ fn admitted_local_ref(
     reference: ErlRef,
     domain: &dreamvm_term::VmIdentityDomain,
 ) -> Result<DreamRef, DistError> {
-    let display = reference.to_string();
     let classified = domain.classify_ref(reference, None)?;
     if classified.local_parts(domain).is_none() {
         return Err(DistError::NonLocalControlIdentity {
             kind: "reference",
-            value: display,
+            value: classified.to_string(),
         });
     }
     Ok(classified)
@@ -95,12 +94,11 @@ fn admitted_external_pid(
     domain: &dreamvm_term::VmIdentityDomain,
     kind: &'static str,
 ) -> Result<DreamPid, DistError> {
-    let display = pid.to_string();
     let classified = domain.classify_pid(pid, None)?;
     if classified.local_parts(domain).is_some() {
         return Err(DistError::UnexpectedLocalControlIdentity {
             kind,
-            value: display,
+            value: classified.to_string(),
         });
     }
     Ok(classified)
@@ -111,12 +109,11 @@ fn admitted_external_ref(
     domain: &dreamvm_term::VmIdentityDomain,
     kind: &'static str,
 ) -> Result<DreamRef, DistError> {
-    let display = reference.to_string();
     let classified = domain.classify_ref(reference, None)?;
     if classified.local_parts(domain).is_some() {
         return Err(DistError::UnexpectedLocalControlIdentity {
             kind,
-            value: display,
+            value: classified.to_string(),
         });
     }
     Ok(classified)

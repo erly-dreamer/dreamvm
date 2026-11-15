@@ -1241,6 +1241,33 @@ pub trait YieldingResumeDestination {
         Ok(())
     }
 
+    /// Atomically prepend ordered `{Pos, Len}` 2-tuples to a retained list,
+    /// preserving the exact slice order (`pairs[0]` becomes the new head).
+    fn prepend_match_pairs(
+        &mut self,
+        matches: YieldingRootId,
+        pairs: &[(u64, u64)],
+    ) -> Result<(), YieldingResumeFailure> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let plan = crate::build_prepend_match_pairs_plan(pairs)
+            .map_err(|_| YieldingResumeFailure::Build)?;
+        self.install_term_plan(plan, &[matches], YieldingBuildTarget::Retained(matches))
+    }
+
+    /// Atomically build and install `{ok, Payload}` directly from owned bytes.
+    fn install_return_ok_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+        binary_mode: bool,
+        header: u32,
+    ) -> Result<(), YieldingResumeFailure> {
+        let plan = crate::build_ok_bytes_plan(bytes, binary_mode, header)
+            .map_err(|_| YieldingResumeFailure::Build)?;
+        self.install_term_plan(plan, &[], YieldingBuildTarget::Return)
+    }
+
     /// Copy one exact byte window without exposing resident backing.
     fn copy_binary_window(
         &mut self,
@@ -2356,6 +2383,22 @@ impl<'resume> YieldingResumeContext<'resume> {
             .prepend_binary_parts(subject, parts, ranges)
     }
 
+    /// Prepend ordered `{Pos, Len}` 2-tuples to a retained list root in a
+    /// single atomic transaction, preserving `pairs` order (`pairs[0]` first).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal, the
+    /// list root is invalid, or the destination refuses installation.
+    pub fn prepend_match_pairs(
+        &mut self,
+        matches: YieldingRootId,
+        pairs: &[(u64, u64)],
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.prepend_match_pairs(matches, pairs)
+    }
+
     /// Copy one exact retained binary byte window into host-owned scratch.
     ///
     /// # Errors
@@ -2912,6 +2955,36 @@ impl<'resume> YieldingResumeContext<'resume> {
         match self
             .destination
             .install_term_plan(plan, local_roots, YieldingBuildTarget::Return)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically build and publish `{ok, Payload}` directly from owned bytes.
+    /// A rejected destination install leaves the context active for retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination refuses the direct build or fallback plan.
+    pub fn return_ok_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+        binary_mode: bool,
+        header: u32,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_return_ok_bytes(bytes, binary_mode, header)
         {
             Ok(()) => {
                 self.terminal = YieldingResumeTerminal::Returned;

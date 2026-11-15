@@ -751,6 +751,63 @@ impl SplitContinuation {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MatchWindowBounds {
+    start: usize,
+    hi: usize,
+    global: bool,
+}
+
+fn scan_match_window(
+    window: &[u8],
+    bounds: MatchWindowBounds,
+    cursor: &mut usize,
+    scan_mode: &mut MatchScanMode,
+    scanner: &mut BilledMatchScanner,
+    found: &mut Vec<(usize, usize)>,
+) -> Result<(u32, bool), ()> {
+    let window_end = bounds.start + window.len();
+    let final_window = window_end == bounds.hi;
+    let mut reductions = 0_u32;
+    while *cursor < window_end {
+        if found.try_reserve(1).is_err() {
+            return Err(());
+        }
+        let slice = &window[*cursor - bounds.start..];
+        let (progress, billed) =
+            scanner.scan(slice, *cursor, final_window, std::mem::take(scan_mode));
+        reductions = reductions.saturating_add(billed);
+        match progress {
+            MatchWindow::Continue { consumed } => {
+                *cursor += consumed;
+                return Ok((reductions, false));
+            }
+            MatchWindow::Done {
+                found: Some((position, length)),
+                ..
+            } => {
+                found.push((position, length));
+                // The matcher may consume one lookahead byte when settling a
+                // longest candidate. Search it again after the nonoverlapping
+                // match.
+                *cursor = position + length;
+                if !bounds.global {
+                    return Ok((reductions, true));
+                }
+                *scan_mode = MatchScanMode::Restart;
+                if *cursor == bounds.hi {
+                    return Ok((reductions, true));
+                }
+            }
+            MatchWindow::Done { found: None, .. } => {
+                *cursor = window_end;
+                return Ok((reductions, true));
+            }
+        }
+    }
+    Ok((reductions, *cursor == bounds.hi))
+}
+
 impl YieldingBifContinuation for SplitContinuation {
     fn resume(
         &mut self,
@@ -763,69 +820,135 @@ impl YieldingBifContinuation for SplitContinuation {
             self.finish_search();
             return self.build_slice(context);
         }
-        // A slice scans up to one window of bytes however many matches it
-        // finds; see `MatchesContinuation::resume`.
-        let mut reductions = 0_u32;
-        let mut scanned = 0_usize;
-        loop {
-            // Reserve before advancing the scanner. After it finds a match
-            // there is no fallible step between consuming bytes and saving its
-            // offsets.
-            self.found
-                .try_reserve(1)
-                .map_err(|_| YieldingResumeFailure::Allocation)?;
-            let count = (self.options.hi - self.cursor).min(MATCH_BYTES_PER_SLICE - scanned);
-            let final_window = self.cursor + count == self.options.hi;
-            let (progress, billed) = context
-                .with_binary_window(self.subject, self.cursor, count, |bytes| {
-                    self.scanner.scan(
-                        bytes,
-                        self.cursor,
-                        final_window,
-                        std::mem::take(&mut self.scan_mode),
-                    )
-                })?
-                .ok_or(YieldingResumeFailure::Projection)?;
-            reductions = reductions.saturating_add(billed);
-            let consumed = match &progress {
-                MatchWindow::Continue { consumed } | MatchWindow::Done { consumed, .. } => {
-                    *consumed
-                }
-            };
-            self.cursor += consumed;
-            scanned += consumed;
-            match progress {
-                MatchWindow::Continue { .. } => break,
-                MatchWindow::Done {
-                    found: Some((position, length)),
-                    ..
-                } => {
-                    self.found.push((position, length));
-                    if !self.options.global {
-                        self.finish_search();
-                        break;
-                    }
-                    // The matcher may consume one lookahead byte when settling
-                    // a longest candidate. Search it again after the
-                    // nonoverlapping match.
-                    self.cursor = position + length;
-                    self.scan_mode = MatchScanMode::Restart;
-                    if self.cursor == self.options.hi {
-                        self.finish_search();
-                        break;
-                    }
-                    if scanned >= MATCH_BYTES_PER_SLICE {
-                        break;
-                    }
-                }
-                MatchWindow::Done { found: None, .. } => {
-                    self.finish_search();
-                    break;
-                }
-            }
+        // Borrow one bounded window once per slice so dense matches reuse the
+        // same byte slice instead of calling `with_binary_window` per match.
+        let window_start = self.cursor;
+        let count = (self.options.hi - window_start).min(MATCH_BYTES_PER_SLICE);
+        let bounds = MatchWindowBounds {
+            start: window_start,
+            hi: self.options.hi,
+            global: self.options.global,
+        };
+        let scan_result = context
+            .with_binary_window(self.subject, window_start, count, |bytes| {
+                scan_match_window(
+                    bytes,
+                    bounds,
+                    &mut self.cursor,
+                    &mut self.scan_mode,
+                    &mut self.scanner,
+                    &mut self.found,
+                )
+            })?
+            .ok_or(YieldingResumeFailure::Projection)?;
+        let (reductions, finished) = scan_result.map_err(|()| YieldingResumeFailure::Allocation)?;
+        if finished {
+            self.finish_search();
         }
         Ok(YieldingBifStep::Yielded { reductions })
     }
+}
+
+fn try_selected_split_fast_path<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    seed: &mut SplitSeed,
+) -> Option<dreamvm_bif_traits::NativeOutcome<'call>> {
+    let window_len = seed.options.hi.checked_sub(seed.options.lo)?;
+    if window_len > MATCH_BYTES_PER_SLICE {
+        return None;
+    }
+    let mut found = Vec::new();
+    let mut cursor = seed.options.lo;
+    let mut scan_mode = MatchScanMode::Continue;
+    let bounds = MatchWindowBounds {
+        start: seed.options.lo,
+        hi: seed.options.hi,
+        global: seed.options.global,
+    };
+    let scan_result = args
+        .with_term_ref(0, |subject| {
+            subject.with_binary_window(seed.options.lo, window_len, |window| {
+                scan_match_window(
+                    window,
+                    bounds,
+                    &mut cursor,
+                    &mut scan_mode,
+                    &mut seed.scanner,
+                    &mut found,
+                )
+            })
+        })
+        .ok()?
+        .ok()??;
+    let (reductions, finished) = scan_result.ok()?;
+    debug_assert!(finished);
+    if found.is_empty() {
+        let outcome = if seed.size != 0 || !(seed.options.trim || seed.options.trim_all) {
+            call.return_built(args, &[0], |builder| {
+                let subject = builder.argument(0)?;
+                let nil = builder.nil()?;
+                let list = builder.cons(subject, nil)?;
+                builder.select(list)
+            })
+            .ok()?
+        } else {
+            call.return_nil(args).ok()?
+        };
+        if reductions > 0 {
+            call.charge_extra_reductions(reductions);
+        }
+        return Some(outcome);
+    }
+    let mut part_coords = Vec::new();
+    let mut end = seed.size;
+    let mut trim_trailing = seed.options.trim && !seed.options.trim_all;
+    for &(position, length) in found.iter().rev() {
+        let start = position + length;
+        let len = end - start;
+        if !(len == 0 && (seed.options.trim_all || trim_trailing)) {
+            let start = u64::try_from(start).ok()?;
+            let len = u64::try_from(len).ok()?;
+            part_coords.try_reserve(1).ok()?;
+            part_coords.push((start, len));
+            trim_trailing = false;
+        }
+        end = position;
+    }
+    if !(end == 0 && (seed.options.trim_all || trim_trailing)) {
+        let len = u64::try_from(end).ok()?;
+        part_coords.try_reserve(1).ok()?;
+        part_coords.push((0, len));
+    }
+    if part_coords.is_empty() {
+        let outcome = call.return_nil(args).ok()?;
+        if reductions > 0 {
+            call.charge_extra_reductions(reductions);
+        }
+        return Some(outcome);
+    }
+    let built = args.with_term_ref(0, |subject| {
+        let mut ranges = Vec::new();
+        ranges.try_reserve_exact(part_coords.len()).ok()?;
+        for &(start, len) in &part_coords {
+            let range = subject.prepare_binary_part_range(start, len).ok()??;
+            ranges.push(range);
+        }
+        call.return_built(args, &[0], move |builder| {
+            let mut list = builder.nil()?;
+            for range in ranges {
+                let part = builder.binary_part_range(range)?;
+                list = builder.cons(part, list)?;
+            }
+            builder.select(list)
+        })
+        .ok()
+    });
+    let outcome = built.ok()??;
+    if reductions > 0 {
+        call.charge_extra_reductions(reductions);
+    }
+    Some(outcome)
 }
 
 fn selected_split_body<'call>(
@@ -867,7 +990,10 @@ fn selected_split_body<'call>(
         })
     })();
     match prepared {
-        Ok(seed) => {
+        Ok(mut seed) => {
+            if let Some(outcome) = try_selected_split_fast_path(call, args, &mut seed) {
+                return outcome;
+            }
             dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(seed))
         }
         Err(error) => call.raise(error).expect("split failure terminal available"),
@@ -1724,25 +1850,23 @@ impl MatchesContinuation {
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         // OTP charges both integer conversion and tuple/cons construction.
-        // Preparing one bounded graph per resume also bounds destination heap
+        // Preparing one bounded slice per resume also bounds destination heap
         // work and leaves the prior root intact on a failed installation.
         const MATCHES_PER_BUILD_SLICE: usize = 2_000;
         let start = self.remaining.saturating_sub(MATCHES_PER_BUILD_SLICE);
         let items = &self.found[start..self.remaining];
         if !items.is_empty() {
-            context.replace_root(self.result, &[self.result], |builder, roots| {
-                let tail = roots.get(0).expect("one retained result root");
-                let mut list = builder.existing(tail)?;
-                for &(position, length) in items.iter().rev() {
-                    let position = builder
-                        .signed_integer(i64::try_from(position).expect("validated subject size"))?;
-                    let length = builder
-                        .signed_integer(i64::try_from(length).expect("validated subject size"))?;
-                    let tuple = builder.tuple(&[position, length])?;
-                    list = builder.cons(tuple, list)?;
-                }
-                builder.select_result(list)
-            })?;
+            let mut pairs = Vec::new();
+            pairs
+                .try_reserve_exact(items.len())
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            for &(position, length) in items {
+                pairs.push((
+                    u64::try_from(position).expect("validated subject size"),
+                    u64::try_from(length).expect("validated subject size"),
+                ));
+            }
+            context.prepend_match_pairs(self.result, &pairs)?;
             self.remaining = start;
         }
         let reductions = 0;
@@ -1767,64 +1891,90 @@ impl YieldingBifContinuation for MatchesContinuation {
             self.finish_search();
             return self.build_slice(context);
         }
-        // A slice scans up to one window of bytes however many matches it
-        // finds, so a match every few bytes does not make every match its own
-        // slice. Each slice that bills nothing still costs the scheduler one
-        // reduction.
-        let mut reductions = 0_u32;
-        let mut scanned = 0_usize;
-        loop {
-            // Reserve before the scanner advances, so an allocation refusal
-            // cannot consume a match that the next resume would need to replay.
-            self.found
-                .try_reserve(1)
-                .map_err(|_| YieldingResumeFailure::Allocation)?;
-            let count = (self.hi - self.cursor).min(MATCH_BYTES_PER_SLICE - scanned);
-            let final_window = self.cursor + count == self.hi;
-            let (progress, billed) = context
-                .with_binary_window(self.subject, self.cursor, count, |bytes| {
-                    self.scanner.scan(
-                        bytes,
-                        self.cursor,
-                        final_window,
-                        std::mem::take(&mut self.scan_mode),
-                    )
-                })?
-                .ok_or(YieldingResumeFailure::Projection)?;
-            reductions = reductions.saturating_add(billed);
-            let consumed = match progress {
-                MatchWindow::Continue { consumed } | MatchWindow::Done { consumed, .. } => consumed,
-            };
-            self.cursor += consumed;
-            scanned += consumed;
-            match progress {
-                MatchWindow::Continue { .. } => break,
-                MatchWindow::Done {
-                    found: Some((position, length)),
-                    ..
-                } => {
-                    self.found.push((position, length));
-                    // The NFA can read one lookahead byte to settle a longest
-                    // candidate. Revisit that byte when scanning after the
-                    // nonoverlapping match instead of silently skipping it.
-                    self.cursor = position + length;
-                    self.scan_mode = MatchScanMode::Restart;
-                    if self.cursor == self.hi {
-                        self.finish_search();
-                        break;
-                    }
-                    if scanned >= MATCH_BYTES_PER_SLICE {
-                        break;
-                    }
-                }
-                MatchWindow::Done { found: None, .. } => {
-                    self.finish_search();
-                    break;
-                }
-            }
+        // Borrow one bounded window once per slice so dense matches reuse the
+        // same byte slice instead of calling `with_binary_window` per match.
+        let window_start = self.cursor;
+        let count = (self.hi - window_start).min(MATCH_BYTES_PER_SLICE);
+        let bounds = MatchWindowBounds {
+            start: window_start,
+            hi: self.hi,
+            global: true,
+        };
+        let scan_result = context
+            .with_binary_window(self.subject, window_start, count, |bytes| {
+                scan_match_window(
+                    bytes,
+                    bounds,
+                    &mut self.cursor,
+                    &mut self.scan_mode,
+                    &mut self.scanner,
+                    &mut self.found,
+                )
+            })?
+            .ok_or(YieldingResumeFailure::Projection)?;
+        let (reductions, finished) = scan_result.map_err(|()| YieldingResumeFailure::Allocation)?;
+        if finished {
+            self.finish_search();
         }
         Ok(YieldingBifStep::Yielded { reductions })
     }
+}
+
+fn try_selected_matches_fast_path<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    seed: &mut MatchesSeed,
+) -> Option<dreamvm_bif_traits::NativeOutcome<'call>> {
+    let window_len = seed.hi.checked_sub(seed.lo)?;
+    if window_len > MATCH_BYTES_PER_SLICE {
+        return None;
+    }
+    let mut found = Vec::new();
+    let mut cursor = seed.lo;
+    let mut scan_mode = MatchScanMode::Continue;
+    let bounds = MatchWindowBounds {
+        start: seed.lo,
+        hi: seed.hi,
+        global: true,
+    };
+    let scan_result = args
+        .with_term_ref(0, |subject| {
+            subject.with_binary_window(seed.lo, window_len, |window| {
+                scan_match_window(
+                    window,
+                    bounds,
+                    &mut cursor,
+                    &mut scan_mode,
+                    &mut seed.scanner,
+                    &mut found,
+                )
+            })
+        })
+        .ok()?
+        .ok()??;
+    let (reductions, finished) = scan_result.ok()?;
+    debug_assert!(finished);
+    let outcome = if found.is_empty() {
+        call.return_nil(args).ok()?
+    } else {
+        call.return_built(args, &[], move |builder| {
+            let mut list = builder.nil()?;
+            for &(position, length) in found.iter().rev() {
+                let position =
+                    builder.unsigned_integer(u64::try_from(position).expect("validated size"))?;
+                let length =
+                    builder.unsigned_integer(u64::try_from(length).expect("validated size"))?;
+                let tuple = builder.tuple(&[position, length])?;
+                list = builder.cons(tuple, list)?;
+            }
+            builder.select(list)
+        })
+        .ok()?
+    };
+    if reductions > 0 {
+        call.charge_extra_reductions(reductions);
+    }
+    Some(outcome)
 }
 
 fn selected_matches_body<'call>(
@@ -1856,7 +2006,10 @@ fn selected_matches_body<'call>(
         Ok::<_, ExceptionSpec>(MatchesSeed { lo, hi, scanner })
     })();
     match prepared {
-        Ok(seed) => {
+        Ok(mut seed) => {
+            if let Some(outcome) = try_selected_matches_fast_path(call, args, &mut seed) {
+                return outcome;
+            }
             dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(seed))
         }
         Err(error) => call
@@ -4126,12 +4279,10 @@ pub fn bif_binary_decode_unsigned_2_selected<'call>(
 
 #[dreamvm_bif_macro::bif(module = "binary", name = "list_to_bin", arity = 1, cost = 1)]
 pub fn bif_binary_list_to_bin_1_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(
-        crate::stdlib::start_list_to_binary_selected(),
-    )
+    crate::stdlib::selected_list_to_binary_body(call, args)
 }
 
 // ---------------------------------------------------------------------------

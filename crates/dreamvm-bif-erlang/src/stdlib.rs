@@ -6934,9 +6934,14 @@ pub fn bif_binary_to_float_1_selected<'call>(
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_to_binary", arity = 1, cost = 1)]
 pub fn bif_iolist_to_binary_1_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if let Some(outcome) =
+        try_selected_iolist_fast_path(call, args, IolistTopForm::Iodata, IolistResultForm::Binary)
+    {
+        return outcome;
+    }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_iolist_to_binary_selected())
 }
 
@@ -6963,9 +6968,14 @@ pub fn bif_iolist_to_iovec_selected<'call>(
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_size", arity = 1, cost = 1)]
 pub fn bif_iolist_size_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if let Some(outcome) =
+        try_selected_iolist_fast_path(call, args, IolistTopForm::Iodata, IolistResultForm::Size)
+    {
+        return outcome;
+    }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(ListToBinarySeed {
         top_form: IolistTopForm::Iodata,
         result_form: IolistResultForm::Size,
@@ -7092,12 +7102,177 @@ fn start_iolist_to_binary_selected() -> YieldingBifStart {
     })
 }
 
+const BOUNDED_IOLIST_MAX_NODES: usize = 64;
+const BOUNDED_IOLIST_MAX_BYTES: usize = 16_384;
+
+fn try_selected_iolist_fast_path<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    top_form: IolistTopForm,
+    result_form: IolistResultForm,
+) -> Option<dreamvm_bif_traits::NativeOutcome<'call>> {
+    if !matches!(
+        result_form,
+        IolistResultForm::Binary | IolistResultForm::Size
+    ) {
+        return None;
+    }
+    let top_class = args.with_term_ref(0, |root| root.class()).ok()?.ok()?;
+    match top_class {
+        LexicalTermClass::Binary { bit_len }
+            if top_form == IolistTopForm::Iodata && bit_len.is_multiple_of(8) =>
+        {
+            match result_form {
+                IolistResultForm::Binary => Some(
+                    call.return_argument(args, 0)
+                        .expect("iolist_to_binary passthrough terminal available"),
+                ),
+                IolistResultForm::Size => {
+                    let small = i64::try_from(bit_len / 8).ok()?;
+                    call.return_small(args, small).ok()
+                }
+                _ => None,
+            }
+        }
+        LexicalTermClass::Nil => match result_form {
+            IolistResultForm::Binary => call.return_binary(args, Vec::new()).ok(),
+            IolistResultForm::Size => call.return_small(args, 0).ok(),
+            _ => None,
+        },
+        LexicalTermClass::ListCell => {
+            let mut nodes = 0_usize;
+            let mut visits = 0_usize;
+            let mut bytes_len = 0_usize;
+            let mut output = (result_form == IolistResultForm::Binary).then(Vec::new);
+            let mut fallback = false;
+            let walk_result = args.with_term_ref(0, |root| {
+                root.walk_selected(|event| match event {
+                    TermRefWalkEvent::Leave { .. } => RegionSetTermWalkControl::Skip,
+                    TermRefWalkEvent::Enter { edge, value } => {
+                        nodes += 1;
+                        if nodes > BOUNDED_IOLIST_MAX_NODES {
+                            fallback = true;
+                            return RegionSetTermWalkControl::Stop;
+                        }
+                        match value.class() {
+                            Ok(LexicalTermClass::Nil) => {
+                                if !matches!(edge, RegionSetTermWalkEdge::ListHead) {
+                                    visits += 1;
+                                }
+                                RegionSetTermWalkControl::Skip
+                            }
+                            Ok(LexicalTermClass::ListCell) => {
+                                visits += 1;
+                                RegionSetTermWalkControl::ListCell
+                            }
+                            Ok(LexicalTermClass::Integer)
+                                if matches!(edge, RegionSetTermWalkEdge::ListHead) =>
+                            {
+                                let Some(byte) = value
+                                    .as_small()
+                                    .and_then(|number| u8::try_from(number).ok())
+                                else {
+                                    fallback = true;
+                                    return RegionSetTermWalkControl::Stop;
+                                };
+                                if bytes_len + 1 > BOUNDED_IOLIST_MAX_BYTES {
+                                    fallback = true;
+                                    return RegionSetTermWalkControl::Stop;
+                                }
+                                bytes_len += 1;
+                                if let Some(buffer) = output.as_mut() {
+                                    if buffer.try_reserve(1).is_err() {
+                                        fallback = true;
+                                        return RegionSetTermWalkControl::Stop;
+                                    }
+                                    buffer.push(byte);
+                                }
+                                RegionSetTermWalkControl::Skip
+                            }
+                            Ok(LexicalTermClass::Binary { bit_len })
+                                if bit_len.is_multiple_of(8) =>
+                            {
+                                if !matches!(edge, RegionSetTermWalkEdge::ListHead) {
+                                    visits += 1;
+                                }
+                                let Ok(len) = usize::try_from(bit_len / 8) else {
+                                    fallback = true;
+                                    return RegionSetTermWalkControl::Stop;
+                                };
+                                if bytes_len
+                                    .checked_add(len)
+                                    .is_none_or(|total| total > BOUNDED_IOLIST_MAX_BYTES)
+                                {
+                                    fallback = true;
+                                    return RegionSetTermWalkControl::Stop;
+                                }
+                                bytes_len += len;
+                                if let Some(buffer) = output.as_mut() {
+                                    let copied = value.with_binary_bytes(|source| {
+                                        if buffer.try_reserve(source.len()).is_err() {
+                                            return Err(());
+                                        }
+                                        buffer.extend_from_slice(source);
+                                        Ok(())
+                                    });
+                                    if !matches!(copied, Ok(Some(Ok(())))) {
+                                        fallback = true;
+                                        return RegionSetTermWalkControl::Stop;
+                                    }
+                                }
+                                RegionSetTermWalkControl::Skip
+                            }
+                            _ => {
+                                fallback = true;
+                                RegionSetTermWalkControl::Stop
+                            }
+                        }
+                    }
+                })
+            });
+            if fallback || !matches!(walk_result, Ok(Ok(RegionSetTermWalkVisit::Complete { .. }))) {
+                return None;
+            }
+            let outcome = match result_form {
+                IolistResultForm::Binary => call
+                    .return_binary(args, output.expect("iolist binary output buffer"))
+                    .ok()?,
+                IolistResultForm::Size => call
+                    .return_small(args, i64::try_from(bytes_len).ok()?)
+                    .ok()?,
+                _ => return None,
+            };
+            let extra = u32::try_from(visits.saturating_sub(1) / 8).unwrap_or(0);
+            if extra > 0 {
+                call.charge_extra_reductions(extra);
+            }
+            Some(outcome)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn selected_list_to_binary_body<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if let Some(outcome) = try_selected_iolist_fast_path(
+        call,
+        args,
+        IolistTopForm::ListOnly,
+        IolistResultForm::Binary,
+    ) {
+        return outcome;
+    }
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_list_to_binary_selected())
+}
+
 #[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_binary", arity = 1, cost = 1)]
 pub fn bif_list_to_binary_1_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_list_to_binary_selected())
+    selected_list_to_binary_body(call, args)
 }
 
 struct ListToBinarySeed {
@@ -7342,13 +7517,7 @@ impl ListToBinaryContinuation {
                 reductions: self.charged_reductions(work.max(1)),
             });
         }
-        // Keep the completed output until publication succeeds. In particular,
-        // an allocation or destination refusal cannot consume the only copy.
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(self.output.len())
-            .map_err(|_| YieldingResumeFailure::Allocation)?;
-        bytes.extend_from_slice(&self.output);
+        let bytes = std::mem::take(&mut self.output);
         if self.result_form == IolistResultForm::Bitstring {
             let payload = dreamvm_term::OwnedBitstringBytes::try_from_vec(bytes, self.bit_size)
                 .map_err(|_| YieldingResumeFailure::BackendInvariant)?;

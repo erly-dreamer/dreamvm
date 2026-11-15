@@ -3133,8 +3133,38 @@ async fn selected_tcp_connect_attempt(
 
 /// Copy iodata under its lexical root before the host send leaves the slot.
 /// A list tail may be a binary, while byte integers are valid only as heads.
-fn selected_tcp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
+/// Reserves `header_prefix_len` zeroed leading bytes for length-prefixed framing.
+fn selected_tcp_iodata(
+    value: TermRef<'_>,
+    header_prefix_len: usize,
+) -> Result<Vec<u8>, ExceptionSpec> {
+    if let dreamvm_term::LexicalTermClass::Binary { bit_len } =
+        selected_tcp_projection(value.class())?
+    {
+        if !bit_len.is_multiple_of(8) {
+            return Err(ExceptionSpec::Badarg);
+        }
+        let copied = selected_tcp_projection(value.with_binary_bytes(|source| {
+            let total_len = header_prefix_len
+                .checked_add(source.len())
+                .ok_or(ExceptionSpec::SystemLimit)?;
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(total_len)
+                .map_err(|_| ExceptionSpec::SystemLimit)?;
+            bytes.resize(header_prefix_len, 0);
+            bytes.extend_from_slice(source);
+            Ok::<Vec<u8>, ExceptionSpec>(bytes)
+        }))?;
+        return copied.ok_or(ExceptionSpec::Badarg)?;
+    }
     let mut bytes = Vec::new();
+    if header_prefix_len > 0 {
+        bytes
+            .try_reserve(header_prefix_len)
+            .map_err(|_| ExceptionSpec::SystemLimit)?;
+        bytes.resize(header_prefix_len, 0);
+    }
     let mut failure = None;
     let walk = selected_tcp_projection(value.walk_selected(|event| match event {
         TermRefWalkEvent::Leave { .. } => RegionSetTermWalkControl::Skip,
@@ -3264,12 +3294,27 @@ pub fn bif_send_2_selected<'call>(
         Ok(Err(reason)) => return selected_tcp_raise(call, reason),
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
     };
-    let data = match args.with_term_ref(1, selected_tcp_iodata) {
-        Ok(Ok(data)) => data,
-        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
-        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
-    };
-    let Some(socket) = lookup_socket(&resource) else {
+    let socket_opt = lookup_socket(&resource);
+    let header_prefix_len = socket_opt
+        .as_ref()
+        .and_then(|socket| {
+            socket
+                .with_value(
+                    |state| match FrameMode::from_packet_mode(&state.soft_opts().packet) {
+                        Some(FrameMode::LenPrefix(n)) => usize::from(n),
+                        _ => 0,
+                    },
+                )
+                .ok()
+        })
+        .unwrap_or(0);
+    let mut data =
+        match args.with_term_ref(1, |value| selected_tcp_iodata(value, header_prefix_len)) {
+            Ok(Ok(data)) => data,
+            Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+            Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+        };
+    let Some(socket) = socket_opt else {
         if let Some(listener) = lookup_listener(&resource) {
             let Some(command_bytes) = data.len().checked_add(28) else {
                 return selected_tcp_raise(call, ExceptionSpec::SystemLimit);
@@ -3321,24 +3366,37 @@ pub fn bif_send_2_selected<'call>(
     // prim_inet:send prepends a 2-byte length and the pinned OTP ordinary
     // local reference encoding (26 bytes). Packet framing belongs to the
     // driver and is not part of port_command's accepted byte vector.
-    let Some(command_bytes) = data.len().checked_add(28) else {
+    let Some(body_len) = data.len().checked_sub(header_prefix_len) else {
         return selected_tcp_raise(call, ExceptionSpec::SystemLimit);
     };
-    let data = if let Some(FrameMode::LenPrefix(n)) = FrameMode::from_packet_mode(&packet) {
-        let len_be = (data.len() as u32).to_be_bytes();
-        let header = &len_be[len_be.len() - n as usize..];
+    let Some(command_bytes) = body_len.checked_add(28) else {
+        return selected_tcp_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let actual_header = match FrameMode::from_packet_mode(&packet) {
+        Some(FrameMode::LenPrefix(n)) => usize::from(n),
+        _ => 0,
+    };
+    let data = if actual_header == header_prefix_len {
+        if actual_header != 0 {
+            let len_be = (body_len as u32).to_be_bytes();
+            data[..actual_header].copy_from_slice(&len_be[len_be.len() - actual_header..]);
+        }
+        data
+    } else {
+        let body = &data[header_prefix_len..];
+        let Some(total_len) = actual_header.checked_add(body.len()) else {
+            return selected_tcp_raise(call, ExceptionSpec::SystemLimit);
+        };
         let mut framed = Vec::new();
-        if framed
-            .try_reserve(header.len().saturating_add(data.len()))
-            .is_err()
-        {
+        if framed.try_reserve_exact(total_len).is_err() {
             return selected_tcp_raise(call, ExceptionSpec::SystemLimit);
         }
-        framed.extend_from_slice(header);
-        framed.extend_from_slice(&data);
+        if actual_header != 0 {
+            let len_be = (body.len() as u32).to_be_bytes();
+            framed.extend_from_slice(&len_be[len_be.len() - actual_header..]);
+        }
+        framed.extend_from_slice(body);
         framed
-    } else {
-        data
     };
     let sending = crate::resource::socket_send_port_command(&inner, data, command_bytes);
     match trap_io_build(
@@ -3456,10 +3514,18 @@ impl ResumeRecipe for SelectedTcpRecvResume {
         self: Box<Self>,
         context: &mut ResumeContext<'_>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
-        context.return_term(move |builder, roots| {
-            debug_assert!(roots.is_empty());
-            build_recv_io(self.io, self.binary_mode, self.header, builder)
-        })
+        let Self {
+            io,
+            binary_mode,
+            header,
+        } = *self;
+        match io {
+            RecvIo::Data(Ok(data)) => context.return_ok_bytes(data, binary_mode, header),
+            other => context.return_term(move |builder, roots| {
+                debug_assert!(roots.is_empty());
+                build_recv_io(other, binary_mode, header, builder)
+            }),
+        }
     }
 }
 
@@ -3471,12 +3537,7 @@ fn selected_tcp_native_bytes<'build>(
     if binary {
         return builder.binary(bytes);
     }
-    let mut tail = builder.nil()?;
-    for byte in bytes.into_iter().rev() {
-        let head = builder.small(i64::from(byte))?;
-        tail = builder.cons(head, tail)?;
-    }
-    Ok(tail)
+    crate::selected_build::charlist(builder, &bytes)
 }
 
 fn selected_tcp_native_version<'build>(
@@ -3619,14 +3680,19 @@ fn selected_tcp_native_recv<'build>(
             builder.tuple(&[error, reason])?
         }
         RecvIo::Data(Ok(mut data)) => {
-            let payload = if binary_mode && header > 0 && (header as usize) <= data.len() {
-                let tail = data.split_off(header as usize);
-                let mut tail = builder.binary(tail)?;
-                for byte in data.into_iter().rev() {
-                    let head = builder.small(i64::from(byte))?;
-                    tail = builder.cons(head, tail)?;
+            let header_len = header as usize;
+            let payload = if binary_mode && header_len > 0 && header_len <= data.len() {
+                if header_len <= 16 {
+                    let mut prefix = [0_u8; 16];
+                    prefix[..header_len].copy_from_slice(&data[..header_len]);
+                    data.drain(..header_len);
+                    let tail = builder.binary(data)?;
+                    crate::selected_build::charlist_onto(builder, &prefix[..header_len], tail)?
+                } else {
+                    let tail = data.split_off(header_len);
+                    let tail = builder.binary(tail)?;
+                    crate::selected_build::charlist_onto(builder, &data, tail)?
                 }
-                tail
             } else {
                 let as_binary = binary_mode && header == 0;
                 selected_tcp_native_bytes(builder, data, as_binary)?

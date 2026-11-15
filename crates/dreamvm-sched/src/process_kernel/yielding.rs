@@ -2488,6 +2488,182 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         )
     }
 
+    fn prepend_match_pairs(
+        &mut self,
+        matches: dreamvm_error::YieldingRootId,
+        pairs: &[(u64, u64)],
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let max_small = u64::try_from(dreamvm_term::fixnum::FIXNUM_MAX).unwrap_or(0);
+        let all_small = pairs
+            .iter()
+            .all(|&(pos, len)| pos <= max_small && len <= max_small);
+        if all_small
+            && matches!(
+                self.task
+                    .interp
+                    .resident_yielding_etf_term_class(self.heap_scope, matches)?,
+                dreamvm_term::LexicalTermClass::Nil
+            )
+            && let Some(needed_words) = pairs.len().checked_mul(5)
+        {
+            let word_proof = dreamvm_term::execution_word_proof();
+            let built = self
+                .heap_scope
+                .with_young_built_term(needed_words, 0, |cursor| {
+                    let mut list = word_proof.nil();
+                    for &(pos, len) in pairs.iter().rev() {
+                        let pos_word = cursor.small(pos as i64)?;
+                        let len_word = cursor.small(len as i64)?;
+                        let tuple = cursor.alloc_tuple_from_slice(&[pos_word, len_word])?;
+                        list = cursor.alloc_cons(tuple, list)?;
+                    }
+                    Ok::<_, dreamvm_term::YoungAllocError>(list)
+                })
+                .map_err(|failure| match failure {
+                    RegionSetTermBuildRejection::Allocation => {
+                        dreamvm_error::YieldingResumeFailure::Allocation
+                    }
+                    _ => dreamvm_error::YieldingResumeFailure::Build,
+                })?;
+            if let Some(built) = built {
+                let target = self.task.interp.prepare_resident_yielding_build_target(
+                    dreamvm_error::YieldingBuildTarget::Retained(matches),
+                )?;
+                self.task
+                    .interp
+                    .resident_yielding_build_result_partition(target)
+                    .publish(built);
+                return Ok(());
+            }
+        }
+        let plan = dreamvm_error::build_prepend_match_pairs_plan(pairs)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        self.install_term_plan(
+            plan,
+            &[matches],
+            dreamvm_error::YieldingBuildTarget::Retained(matches),
+        )
+    }
+
+    fn install_return_ok_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+        binary_mode: bool,
+        header: u32,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let ok_atom = self
+            .resident
+            .context
+            .state
+            .atom_table()
+            .intern("ok")
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        let word_proof = dreamvm_term::execution_word_proof();
+        let ok_word = word_proof
+            .atom(ok_atom.index())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        let nil_word = word_proof.nil();
+        let header_len = header as usize;
+        let (payload_words, cold_slots) = if binary_mode && header_len == 0 {
+            if bytes.len() <= 64 {
+                (2 + bytes.len().div_ceil(8), 0)
+            } else {
+                (6, 1)
+            }
+        } else if binary_mode && header_len <= bytes.len() {
+            let tail_len = bytes.len() - header_len;
+            if tail_len <= 64 {
+                (
+                    (2 + tail_len.div_ceil(8)).saturating_add(header_len.saturating_mul(2)),
+                    0,
+                )
+            } else {
+                (6usize.saturating_add(header_len.saturating_mul(2)), 1)
+            }
+        } else {
+            (bytes.len().saturating_mul(2), 0)
+        };
+        let Some(needed_words) = payload_words.checked_add(3) else {
+            return Err(dreamvm_error::YieldingResumeFailure::Build);
+        };
+        let write_byte_list =
+            |cursor: &mut dreamvm_term::YoungCursor<'_>,
+             slice: &[u8],
+             mut tail: dreamvm_term::ExecutionWord|
+             -> Result<dreamvm_term::ExecutionWord, dreamvm_term::YoungAllocError> {
+                for &byte in slice.iter().rev() {
+                    let head = cursor.small(i64::from(byte))?;
+                    tail = cursor.alloc_cons(head, tail)?;
+                }
+                Ok(tail)
+            };
+        let mut bytes_slot = Some(bytes);
+        let built = self
+            .heap_scope
+            .with_young_built_term(needed_words, cold_slots, |cursor| {
+                let mut owned = bytes_slot
+                    .take()
+                    .expect("bytes available for direct young build");
+                let payload = if binary_mode && header_len == 0 {
+                    let bit_len = u64::try_from(owned.len())
+                        .ok()
+                        .and_then(|len| len.checked_mul(8))
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    cursor.alloc_owned_heap_bitstring(owned, bit_len)?
+                } else if binary_mode && header_len <= owned.len() {
+                    let tail_len = owned.len() - header_len;
+                    if tail_len > 64 {
+                        let bit_len = u64::try_from(tail_len)
+                            .ok()
+                            .and_then(|len| len.checked_mul(8))
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                        if header_len <= 16 {
+                            let mut prefix = [0u8; 16];
+                            prefix[..header_len].copy_from_slice(&owned[..header_len]);
+                            owned.drain(..header_len);
+                            let tail = cursor.alloc_owned_heap_bitstring(owned, bit_len)?;
+                            write_byte_list(cursor, &prefix[..header_len], tail)?
+                        } else {
+                            let tail_bytes = owned.split_off(header_len);
+                            let tail = cursor.alloc_owned_heap_bitstring(tail_bytes, bit_len)?;
+                            write_byte_list(cursor, &owned, tail)?
+                        }
+                    } else {
+                        let tail = cursor.alloc_heap_binary(&owned[header_len..])?;
+                        write_byte_list(cursor, &owned[..header_len], tail)?
+                    }
+                } else {
+                    write_byte_list(cursor, &owned, nil_word)?
+                };
+                cursor.alloc_tuple_from_slice(&[ok_word, payload])
+            })
+            .map_err(|failure| match failure {
+                RegionSetTermBuildRejection::Allocation => {
+                    dreamvm_error::YieldingResumeFailure::Allocation
+                }
+                _ => dreamvm_error::YieldingResumeFailure::Build,
+            })?;
+        if let Some(built) = built {
+            let target = self.task.interp.prepare_resident_yielding_build_target(
+                dreamvm_error::YieldingBuildTarget::Return,
+            )?;
+            self.task
+                .interp
+                .resident_yielding_build_result_partition(target)
+                .publish(built);
+            return Ok(());
+        }
+        let bytes = bytes_slot
+            .take()
+            .expect("capacity miss leaves bytes intact for fallback");
+        let plan = dreamvm_error::build_ok_bytes_plan(bytes, binary_mode, header)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        self.install_term_plan(plan, &[], dreamvm_error::YieldingBuildTarget::Return)
+    }
+
     fn copy_binary_window(
         &mut self,
         root: dreamvm_error::YieldingRootId,

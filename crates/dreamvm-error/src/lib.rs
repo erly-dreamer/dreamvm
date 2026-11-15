@@ -21,6 +21,83 @@ pub mod resume;
 mod stack_trace;
 mod yielding;
 
+pub(crate) fn build_term_byte_list<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    bytes: &[u8],
+    mut tail: dreamvm_term::BuiltTerm<'build>,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let mut cache = [None; 256];
+    for &byte in bytes.iter().rev() {
+        let head = match cache[usize::from(byte)] {
+            Some(cached) => cached,
+            None => {
+                let node = builder.small(i64::from(byte))?;
+                cache[usize::from(byte)] = Some(node);
+                node
+            }
+        };
+        tail = builder.cons(head, tail)?;
+    }
+    Ok(tail)
+}
+
+#[doc(hidden)]
+pub fn build_ok_bytes_plan(
+    mut bytes: Vec<u8>,
+    binary_mode: bool,
+    header: u32,
+) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection> {
+    dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+        let header = header as usize;
+        let payload = if binary_mode {
+            if header == 0 {
+                builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?
+            } else if header <= bytes.len() {
+                if header <= 16 {
+                    let mut prefix = [0u8; 16];
+                    prefix[..header].copy_from_slice(&bytes[..header]);
+                    bytes.drain(..header);
+                    let tail = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+                    build_term_byte_list(builder, &prefix[..header], tail)?
+                } else {
+                    let tail_bytes = bytes.split_off(header);
+                    let tail =
+                        builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(tail_bytes))?;
+                    build_term_byte_list(builder, &bytes, tail)?
+                }
+            } else {
+                let nil = builder.nil()?;
+                build_term_byte_list(builder, &bytes, nil)?
+            }
+        } else {
+            let nil = builder.nil()?;
+            build_term_byte_list(builder, &bytes, nil)?
+        };
+        let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+        let result = builder.tuple(&[ok, payload])?;
+        builder.select_result(result)
+    })
+}
+
+#[doc(hidden)]
+pub fn build_prepend_match_pairs_plan(
+    pairs: &[(u64, u64)],
+) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection> {
+    dreamvm_term::PreparedTermBuildPlan::build(1, move |builder, roots| {
+        let tail = roots
+            .get(0)
+            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let mut list = builder.existing(tail)?;
+        for &(position, length) in pairs.iter().rev() {
+            let position = builder.unsigned_integer(position)?;
+            let length = builder.unsigned_integer(length)?;
+            let tuple = builder.tuple(&[position, length])?;
+            list = builder.cons(tuple, list)?;
+        }
+        builder.select_result(list)
+    })
+}
+
 pub use app_env::AppEnvLookupError;
 pub use catch_frame::CatchFrame;
 pub use class::Class;
@@ -547,6 +624,18 @@ pub trait ResumeDestination {
         plan: dreamvm_term::PreparedTermBuildPlan,
     ) -> Result<(), ResumeFailure>;
 
+    /// Atomically build and install `{ok, Payload}` from owned payload bytes.
+    fn install_return_ok_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+        binary_mode: bool,
+        header: u32,
+    ) -> Result<(), ResumeFailure> {
+        let plan = build_ok_bytes_plan(bytes, binary_mode, header)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
+        self.install_return_term(plan)
+    }
+
     /// Prepare and settle `prim_file:list_dir/1` warnings with its return.
     ///
     /// A retry returns the intact rootless request. Success means the return
@@ -817,6 +906,25 @@ impl<'resume> ResumeContext<'resume> {
     #[must_use]
     pub fn into_terminal(self) -> ResumeContextTerminal {
         self.terminal
+    }
+
+    /// Build and install `{ok, Payload}` from owned payload bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed build or destination rejection. Calling a second
+    /// terminal operation rejects.
+    pub fn return_ok_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+        binary_mode: bool,
+        header: u32,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        self.destination
+            .install_return_ok_bytes(bytes, binary_mode, header)?;
+        self.terminal = ResumeContextTerminal::Returned;
+        Ok(ResumeDisposition::committed_return())
     }
 
     /// Build and install one destination-scoped result graph.
