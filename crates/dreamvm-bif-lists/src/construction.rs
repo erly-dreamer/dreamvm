@@ -34,7 +34,7 @@ pub fn bif_reverse_2_selected<'call>(
 }
 
 const REVERSE_CELLS_PER_REDUCTION: usize = 40;
-const REVERSE_FAST_MAX_CELLS: usize = REVERSE_CELLS_PER_REDUCTION - 1;
+const REVERSE_FAST_MAX_CELLS: usize = 2_048;
 const REVERSE_BATCH_CELLS: usize = 64;
 const REVERSE_REDUCTIONS_PER_SLICE: usize = 4_000;
 const REVERSE_CELLS_PER_SLICE: usize = REVERSE_CELLS_PER_REDUCTION * REVERSE_REDUCTIONS_PER_SLICE;
@@ -43,58 +43,111 @@ fn try_fast_reverse_2<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> Option<dreamvm_bif_traits::NativeOutcome<'call>> {
-    use dreamvm_bif_traits::{RegionSetListVisit, TermRefListItem};
+    use dreamvm_bif_traits::{ExceptionSpec, NativePinned, RegionSetListVisit, TermRefListItem};
+
+    let rem_cells = (call.reductions_remaining() as usize)
+        .saturating_mul(REVERSE_CELLS_PER_REDUCTION)
+        .saturating_add(REVERSE_CELLS_PER_REDUCTION - 1);
+    let max_cells = REVERSE_FAST_MAX_CELLS.min(rem_cells);
+
+    let mut first_pin: Option<NativePinned<'call>> = None;
+    let mut pins: Vec<NativePinned<'call>> = Vec::new();
+    let mut improper = false;
+    let mut pin_failed = false;
 
     let visit = args
-        .with_term_ref(0, |list| list.visit_list(REVERSE_FAST_MAX_CELLS, |_| true))
-        .ok()?
-        .ok()?;
-    let RegionSetListVisit::Proper { elements } = visit else {
-        return None;
-    };
-    if elements == 0 {
-        return call.return_argument(args, 1).ok();
-    }
-    let mut pins = Vec::new();
-    pins.try_reserve_exact(elements).ok()?;
-    let mut pin_failed = false;
-    let second_visit = args
         .with_term_ref(0, |list| {
-            list.visit_list(REVERSE_FAST_MAX_CELLS, |item| match item {
-                TermRefListItem::Element(head) => match call.pin(head) {
-                    Ok(pinned) => {
-                        pins.push(pinned);
-                        true
-                    }
-                    Err(_) => {
+            list.visit_list(max_cells, |item| match item {
+                TermRefListItem::Element(head) => {
+                    let Ok(pinned) = call.pin(head) else {
                         pin_failed = true;
-                        false
+                        return false;
+                    };
+                    if pins.is_empty() {
+                        if let Some(prev) = first_pin.take() {
+                            if pins.try_reserve(16).is_err() {
+                                pin_failed = true;
+                                return false;
+                            }
+                            pins.push(prev);
+                            pins.push(pinned);
+                        } else {
+                            first_pin = Some(pinned);
+                        }
+                    } else {
+                        if pins.try_reserve(1).is_err() {
+                            pin_failed = true;
+                            return false;
+                        }
+                        pins.push(pinned);
                     }
-                },
+                    true
+                }
                 TermRefListItem::ImproperTail(_) => {
-                    pin_failed = true;
+                    improper = true;
                     false
                 }
             })
         })
         .ok()?
         .ok()?;
-    if pin_failed
-        || second_visit != (RegionSetListVisit::Proper { elements })
-        || pins.len() != elements
-    {
+
+    if pin_failed {
         return None;
     }
-    let count = pins.len();
-    call.return_built_with_pins(args, &[1], &pins, move |builder| {
-        let mut acc = builder.argument(0)?;
-        for index in 0..count {
-            let head = builder.pinned(index)?;
-            acc = builder.cons(head, acc)?;
+    if improper {
+        let elements = match visit {
+            RegionSetListVisit::Stopped { elements } | RegionSetListVisit::Improper { elements } => {
+                elements
+            }
+            _ => return None,
+        };
+        let extra_reductions = u32::try_from(elements / REVERSE_CELLS_PER_REDUCTION).ok()?;
+        if extra_reductions > 0 {
+            call.charge_extra_reductions(extra_reductions);
         }
-        builder.select(acc)
-    })
-    .ok()
+        return call.raise(ExceptionSpec::Badarg).ok();
+    }
+
+    let RegionSetListVisit::Proper { elements } = visit else {
+        return None;
+    };
+    if elements == 0 {
+        return call.return_argument(args, 1).ok();
+    }
+
+    let extra_reductions = u32::try_from(elements / REVERSE_CELLS_PER_REDUCTION).ok()?;
+    let built = if let Some(single) = first_pin.as_ref() {
+        if elements != 1 {
+            return None;
+        }
+        call.return_built_with_pins(args, &[1], core::slice::from_ref(single), |builder| {
+            let acc = builder.argument(0)?;
+            let head = builder.pinned(0)?;
+            let cell = builder.cons(head, acc)?;
+            builder.select(cell)
+        })
+        .ok()?
+    } else {
+        let count = pins.len();
+        if count != elements {
+            return None;
+        }
+        call.return_built_with_pins(args, &[1], &pins, move |builder| {
+            let mut acc = builder.argument(0)?;
+            for index in 0..count {
+                let head = builder.pinned(index)?;
+                acc = builder.cons(head, acc)?;
+            }
+            builder.select(acc)
+        })
+        .ok()?
+    };
+
+    if extra_reductions > 0 {
+        call.charge_extra_reductions(extra_reductions);
+    }
+    Some(built)
 }
 
 fn start_reverse(list: YieldingRootSeed, acc: YieldingRootSeed) -> YieldingBifStart {
