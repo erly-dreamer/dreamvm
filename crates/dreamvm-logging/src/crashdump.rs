@@ -830,7 +830,7 @@ fn render_otp_text(dump: &CrashDump) -> String {
 
 /// Map one DREAM [`ProcessInfo`] to an erly [`ProcessEntry`]. Returns `None`
 /// when the pid string does not parse (a malformed identity is dropped rather
-/// than fabricated).
+/// than fabricated). Unknown counters stay absent so their text lines are omitted.
 fn map_process(p: &ProcessInfo) -> Option<ProcessEntry<'static>> {
     Some(ProcessEntry {
         pid: Pid::from_str(&p.pid).ok()?,
@@ -844,17 +844,16 @@ fn map_process(p: &ProcessInfo) -> Option<ProcessEntry<'static>> {
         current_call: p.current_function.as_deref().and_then(parse_mfa),
         message_queue_length: p
             .message_queue_len
-            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
-            .unwrap_or(0),
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
         heap_fragment_count: None,
         heap_fragment_data: None,
         last_calls: Vec::new(),
-        heap_total_words: p.stack_heap_words.unwrap_or(0),
+        heap_total_words: p.stack_heap_words,
         // DREAM does not distinguish heap generations; no old-heap line.
         old_heap_words: None,
         links: Vec::new(),
         monitors: Vec::new(),
-        reductions: p.reductions.unwrap_or(0),
+        reductions: p.reductions,
         memory_bytes: None,
         program_counter: None,
         spawned_by: None,
@@ -1065,6 +1064,45 @@ mod tests {
             },
         ];
         dump
+    }
+
+    #[test]
+    fn crashdump_text_preserves_unknown_zero_and_clamped_process_counters() {
+        let mut dump = representative_dump();
+        dump.processes[0].message_queue_len = Some(u64::MAX);
+        let text = crashdump_to_text(&dump);
+        let sparse_section = text
+            .split("=proc:<0.43.0>\n")
+            .nth(1)
+            .unwrap()
+            .split('=')
+            .next()
+            .unwrap();
+        for key in ["Reductions:", "Message queue length:", "Stack+heap:"] {
+            assert!(
+                !sparse_section.contains(key),
+                "invented {key}: {sparse_section}"
+            );
+        }
+        let parsed = erly_crashdump::from_bytes(text.as_bytes()).unwrap();
+        let sparse = &parsed.processes.processes[1];
+        assert_eq!(sparse.reductions, None);
+        assert_eq!(sparse.message_queue_length, None);
+        assert_eq!(sparse.heap_total_words, None);
+        assert_eq!(
+            parsed.processes.processes[0].message_queue_length,
+            Some(u32::MAX)
+        );
+
+        dump.processes[0].message_queue_len = Some(0);
+        dump.processes[0].reductions = Some(0);
+        dump.processes[0].stack_heap_words = Some(0);
+        let text = crashdump_to_text(&dump);
+        let parsed = erly_crashdump::from_bytes(text.as_bytes()).unwrap();
+        let zero = &parsed.processes.processes[0];
+        assert_eq!(zero.message_queue_length, Some(0));
+        assert_eq!(zero.reductions, Some(0));
+        assert_eq!(zero.heap_total_words, Some(0));
     }
 
     #[test]
@@ -1585,13 +1623,15 @@ mod tests {
                 "registered_name must round-trip via erly; got: {:?}",
                 proc.registered_name
             );
-            assert_eq!(proc.reductions, 1000, "reductions must round-trip");
+            assert_eq!(proc.reductions, Some(1000), "reductions must round-trip");
             assert_eq!(
-                proc.heap_total_words, 233,
+                proc.heap_total_words,
+                Some(233),
                 "heap_total_words must round-trip"
             );
             assert_eq!(
-                proc.message_queue_length, 0,
+                proc.message_queue_length,
+                Some(0),
                 "message_queue_length must round-trip"
             );
         }
@@ -1672,11 +1712,11 @@ mod tests {
             );
             assert_eq!(p0.state, ProcessState::Running);
             assert_eq!(
-                p0.message_queue_length as u64,
-                src0.message_queue_len.unwrap()
+                p0.message_queue_length.map(u64::from),
+                src0.message_queue_len
             );
-            assert_eq!(p0.reductions, src0.reductions.unwrap());
-            assert_eq!(p0.heap_total_words, src0.stack_heap_words.unwrap());
+            assert_eq!(p0.reductions, src0.reductions);
+            assert_eq!(p0.heap_total_words, src0.stack_heap_words);
             let mfa = p0.spawned_as.as_ref().expect("spawned_as survives");
             assert_eq!(mfa.module.as_str(), "acceptance");
             assert_eq!(mfa.function.as_str(), "init");
