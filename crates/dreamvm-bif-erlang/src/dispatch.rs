@@ -548,6 +548,23 @@ pub enum SelectedPackedInlineBif {
     MapGet2,
 }
 
+/// Combined single-lookup classification for packed 1-arity BIF dispatch.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedPackedBif1Kind {
+    Inline(SelectedPackedInlineBif),
+    Unary(SelectedUnaryNumericOperator),
+}
+
+/// Combined single-lookup classification for packed 2-arity BIF dispatch.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedPackedBif2Kind {
+    SmallArithmetic(SelectedSmallArithmeticOperator),
+    Shift(SelectedPackedShiftOperator),
+    Inline(SelectedPackedInlineBif),
+}
+
 /// Immutable call classifications shared by stateless and process BIF rows.
 #[derive(Clone, Copy)]
 pub(super) struct BifCallFacts {
@@ -581,6 +598,8 @@ struct BifRowFacts {
     packed_shift_operator: Option<SelectedPackedShiftOperator>,
     packed_inline_bif: Option<SelectedPackedInlineBif>,
     unary_numeric_operator: Option<SelectedUnaryNumericOperator>,
+    packed_bif1_kind: Option<SelectedPackedBif1Kind>,
+    packed_bif2_kind: Option<SelectedPackedBif2Kind>,
     inline_stateless_bif: Option<SelectedInlineStatelessBif>,
     argument_forwarding: bool,
     counters_add: bool,
@@ -604,6 +623,21 @@ impl BifRowFacts {
             selected_packed_shift_operator(entry, cost_provenance, is_inventory);
         let packed_inline_bif = selected_packed_inline_bif(entry, cost_provenance, is_inventory);
         let unary_numeric_operator = selected_unary_numeric_operator(entry, cost_provenance);
+        let packed_bif1_kind = (entry.arity == 1)
+            .then(|| {
+                packed_inline_bif
+                    .map(SelectedPackedBif1Kind::Inline)
+                    .or_else(|| unary_numeric_operator.map(SelectedPackedBif1Kind::Unary))
+            })
+            .flatten();
+        let packed_bif2_kind = (entry.arity == 2)
+            .then(|| {
+                small_arithmetic_operator
+                    .map(SelectedPackedBif2Kind::SmallArithmetic)
+                    .or_else(|| packed_shift_operator.map(SelectedPackedBif2Kind::Shift))
+                    .or_else(|| packed_inline_bif.map(SelectedPackedBif2Kind::Inline))
+            })
+            .flatten();
         let inline_stateless_bif =
             selected_inline_stateless_bif(entry, cost_provenance, is_inventory);
         let callback: dreamvm_bif_traits::BifFn = crate::stdlib::bif_append_op_selected_shim;
@@ -615,6 +649,8 @@ impl BifRowFacts {
             packed_shift_operator,
             packed_inline_bif,
             unary_numeric_operator,
+            packed_bif1_kind,
+            packed_bif2_kind,
             inline_stateless_bif,
             argument_forwarding: entry.module == "erlang"
                 && entry.function == "++"
@@ -1866,6 +1902,20 @@ impl BifTable {
     #[must_use]
     pub fn selected_packed_inline_bif(&self, bif: BifRef) -> Option<SelectedPackedInlineBif> {
         self.row_facts.get(bif.index() as usize)?.packed_inline_bif
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn selected_packed_bif1_kind(&self, bif: BifRef) -> Option<SelectedPackedBif1Kind> {
+        self.row_facts.get(bif.index() as usize)?.packed_bif1_kind
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn selected_packed_bif2_kind(&self, bif: BifRef) -> Option<SelectedPackedBif2Kind> {
+        self.row_facts.get(bif.index() as usize)?.packed_bif2_kind
     }
 
     #[doc(hidden)]

@@ -317,7 +317,7 @@ impl DirectBuffer {
         Ok(Self { words, starts })
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn word(&self, index: usize) -> Result<ObjectStorageWord, B5ProjectionRejection> {
         self.words
             .get(index)
@@ -325,7 +325,7 @@ impl DirectBuffer {
             .ok_or(B5ProjectionRejection::IndexOutOfBounds)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn pointer(
         &self,
         index: usize,
@@ -336,7 +336,7 @@ impl DirectBuffer {
             .ok_or(B5ProjectionRejection::IndexOutOfBounds)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn start(&self, index: usize) -> Result<DirectStartMetadata, B5ProjectionRejection> {
         if index >= self.words.len() {
             return Err(B5ProjectionRejection::IndexOutOfBounds);
@@ -450,7 +450,7 @@ impl DirectBuffer {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn set_start(
         &mut self,
         index: usize,
@@ -548,7 +548,7 @@ impl DirectBuffer {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn byte_offset(&self, address: usize) -> Option<usize> {
         let delta = address.checked_sub(self.words.as_ptr().addr())?;
         (delta / size_of::<ObjectStorageWord>() < self.words.len()).then_some(delta)

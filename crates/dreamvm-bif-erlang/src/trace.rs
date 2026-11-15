@@ -857,6 +857,7 @@ pub struct SelectedTracePatternPublicationConflict {
 
 /// Observe the current selected trace-pattern generation.
 #[doc(hidden)]
+#[inline]
 #[must_use]
 pub fn selected_trace_pattern_generation(vm: &crate::vm_registries::VmRegistries) -> u64 {
     vm.selected_trace_pattern_generation.load(Ordering::Acquire)

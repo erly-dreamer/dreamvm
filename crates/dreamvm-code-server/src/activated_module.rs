@@ -439,7 +439,7 @@ impl ActivatedExecutionModule {
 
     /// Borrow the compact runtime fetch stream for this exact generation.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn bytecode(&self) -> &crate::ActivatedBytecode {
         &self.bytecode
     }
@@ -503,7 +503,7 @@ impl ActivatedExecutionModule {
     }
 
     /// Report whether this module generation has coverage instrumentation active.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn is_coverage_instrumented(&self) -> bool {
         self.coverage_mode.load(Ordering::Relaxed) != 0

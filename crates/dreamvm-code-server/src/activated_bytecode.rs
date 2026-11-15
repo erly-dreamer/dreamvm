@@ -303,17 +303,67 @@ pub struct PackedMakeFun3 {
 /// An eight-byte runtime instruction. Construction stays in the compiler.
 #[doc(hidden)]
 #[derive(Clone, Copy)]
-pub struct PackedInsn(u64);
+#[repr(C, align(8))]
+pub struct PackedInsn {
+    opcode: PackedOpcode,
+    payload: [u8; 7],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<PackedInsn>() == 8);
+    assert!(core::mem::align_of::<PackedInsn>() == 8);
+};
 
 impl PackedInsn {
+    #[inline(always)]
+    const fn from_parts(opcode: PackedOpcode, high_bits: u64) -> Self {
+        let bytes = high_bits.to_le_bytes();
+        Self {
+            opcode,
+            payload: [
+                bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ],
+        }
+    }
+
+    #[inline(always)]
+    const fn cold() -> Self {
+        Self {
+            opcode: PackedOpcode::ColdIr,
+            payload: [0; 7],
+        }
+    }
+
+    #[inline(always)]
+    const fn bits(self) -> u64 {
+        u64::from_le_bytes([
+            self.opcode as u8,
+            self.payload[0],
+            self.payload[1],
+            self.payload[2],
+            self.payload[3],
+            self.payload[4],
+            self.payload[5],
+            self.payload[6],
+        ])
+    }
+
+    #[inline(always)]
+    const fn or_high_bits(self, high_bits: u64) -> Self {
+        Self::from_parts(self.opcode, self.bits() | high_bits)
+    }
+
     fn registers(opcode: PackedOpcode, source: u16, destination: u16) -> Self {
-        Self(opcode as u64 | (u64::from(source) << 16) | (u64::from(destination) << 32))
+        Self::from_parts(
+            opcode,
+            (u64::from(source) << 16) | (u64::from(destination) << 32),
+        )
     }
 
     fn fields(opcode: PackedOpcode, fields: [u16; 3], flags: u8) -> Self {
-        Self(
-            opcode as u64
-                | (u64::from(flags) << 8)
+        Self::from_parts(
+            opcode,
+            (u64::from(flags) << 8)
                 | (u64::from(fields[0]) << 16)
                 | (u64::from(fields[1]) << 32)
                 | (u64::from(fields[2]) << 48),
@@ -335,10 +385,8 @@ impl PackedInsn {
     }
 
     fn branch(opcode: PackedOpcode, source: Register, target: u32) -> Self {
-        let mut instruction =
-            Self::register_fields(opcode, [source, Register::X(0), Register::X(0)]);
-        instruction.0 |= u64::from(target) << 32;
-        instruction
+        Self::register_fields(opcode, [source, Register::X(0), Register::X(0)])
+            .or_high_bits(u64::from(target) << 32)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -410,9 +458,9 @@ impl PackedInsn {
                 }
             }
         };
-        Ok(Some(Self(
-            opcode as u64
-                | (u64::from(flags) << 8)
+        Ok(Some(Self::from_parts(
+            opcode,
+            (u64::from(flags) << 8)
                 | (u64::from(values[0]) << 16)
                 | (u64::from(values[1]) << 24)
                 | (u64::from(destination) << 32)
@@ -423,121 +471,58 @@ impl PackedInsn {
 
     /// Decode the operation without accessing the portable instruction enum.
     #[must_use]
-    #[inline]
-    pub fn opcode(self) -> PackedOpcode {
-        match self.0 as u8 {
-            1 => PackedOpcode::Label,
-            2 => PackedOpcode::Line,
-            3 => PackedOpcode::MoveXX,
-            4 => PackedOpcode::MoveXY,
-            5 => PackedOpcode::MoveYX,
-            6 => PackedOpcode::MoveYY,
-            7 => PackedOpcode::GetList,
-            8 => PackedOpcode::GetHd,
-            9 => PackedOpcode::GetTl,
-            10 => PackedOpcode::GetTupleElement,
-            11 => PackedOpcode::IsInteger,
-            12 => PackedOpcode::IsNil,
-            13 => PackedOpcode::IsAtom,
-            14 => PackedOpcode::IsTuple,
-            15 => PackedOpcode::IsNonemptyList,
-            16 => PackedOpcode::IsList,
-            17 => PackedOpcode::IsMap,
-            18 => PackedOpcode::IsBinary,
-            19 => PackedOpcode::Jump,
-            20 => PackedOpcode::Deallocate,
-            21 => PackedOpcode::Arithmetic2,
-            22 => PackedOpcode::GcArithmetic2,
-            23 => PackedOpcode::MoveImmX,
-            24 => PackedOpcode::MoveImmY,
-            25 => PackedOpcode::IsEqExact,
-            26 => PackedOpcode::IsNeExact,
-            27 => PackedOpcode::IsEqExactImm,
-            28 => PackedOpcode::IsNeExactImm,
-            29 => PackedOpcode::Call,
-            30 => PackedOpcode::CallOnly,
-            31 => PackedOpcode::Return,
-            32 => PackedOpcode::Allocate,
-            33 => PackedOpcode::AllocateHeap,
-            34 => PackedOpcode::TestHeap,
-            35 => PackedOpcode::SelectVal,
-            36 => PackedOpcode::SelectTupleArity,
-            37 => PackedOpcode::TestArity,
-            38 => PackedOpcode::Trim,
-            39 => PackedOpcode::InitYregs,
-            40 => PackedOpcode::IsBoolean,
-            41 => PackedOpcode::PutList,
-            42 => PackedOpcode::PutTuple,
-            43 => PackedOpcode::IsTaggedTuple,
-            44 => PackedOpcode::Swap,
-            45 => PackedOpcode::PutMap,
-            46 => PackedOpcode::MoveLitX,
-            47 => PackedOpcode::MoveLitY,
-            48 => PackedOpcode::Bif0,
-            49 => PackedOpcode::Bif1,
-            50 => PackedOpcode::Bif2,
-            51 => PackedOpcode::CompareBranch,
-            52 => PackedOpcode::IsLt,
-            53 => PackedOpcode::IsGe,
-            54 => PackedOpcode::IsLtImm,
-            55 => PackedOpcode::IsGeImm,
-            56 => PackedOpcode::UpdateRecord,
-            57 => PackedOpcode::MapLookup,
-            58 => PackedOpcode::CallExt,
-            59 => PackedOpcode::CallExtOnly,
-            60 => PackedOpcode::MakeFun3,
-            61 => PackedOpcode::CallFun,
-            _ => PackedOpcode::ColdIr,
-        }
+    #[inline(always)]
+    pub const fn opcode(self) -> PackedOpcode {
+        self.opcode
     }
 
     /// Source register index for a register move.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn source(self) -> usize {
-        usize::from((self.0 >> 16) as u16)
+        usize::from((self.bits() >> 16) as u16)
     }
 
     /// Destination register index for a register move.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn destination(self) -> usize {
-        usize::from((self.0 >> 32) as u16)
+        usize::from((self.bits() >> 32) as u16)
     }
 
     /// Third narrow operand, used for a register or tuple element index.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn third(self) -> usize {
-        (self.0 >> 48) as usize
+        (self.bits() >> 48) as usize
     }
 
     /// Pre-resolved branch target in canonical coordinates.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn target(self) -> usize {
-        (self.0 >> 32) as usize
+        (self.bits() >> 32) as usize
     }
 
     /// Raw flags byte (`bits 8..16`).
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn flags(self) -> u8 {
-        (self.0 >> 8) as u8
+        (self.bits() >> 8) as u8
     }
 
     /// Whether the immediate constant is the left operand in `IsLtImm` / `IsGeImm`.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn imm_is_left(self) -> bool {
-        self.0 & (2 << 8) != 0
+        self.bits() & (2 << 8) != 0
     }
 
     /// First register, qualified by its compiled X/Y flag.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn first_register(self) -> Register {
-        if self.0 & (1 << 8) == 0 {
+        if self.bits() & (1 << 8) == 0 {
             Register::X(self.source() as u16)
         } else {
             Register::Y(self.source() as u16)
@@ -546,9 +531,9 @@ impl PackedInsn {
 
     /// Second register, qualified by its compiled X/Y flag.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn second_register(self) -> Register {
-        if self.0 & (2 << 8) == 0 {
+        if self.bits() & (2 << 8) == 0 {
             Register::X(self.destination() as u16)
         } else {
             Register::Y(self.destination() as u16)
@@ -557,9 +542,9 @@ impl PackedInsn {
 
     /// Third register, qualified by its compiled X/Y flag.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn third_register(self) -> Register {
-        if self.0 & (4 << 8) == 0 {
+        if self.bits() & (4 << 8) == 0 {
             Register::X(self.third() as u16)
         } else {
             Register::Y(self.third() as u16)
@@ -568,14 +553,14 @@ impl PackedInsn {
 
     /// Decode one of a cons instruction's compiled value sources.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn cons_source(self, right: bool) -> Option<PackedValueSource> {
         let index = if right {
             self.destination()
         } else {
             self.source()
         } as u16;
-        match (self.0 >> (8 + 2 * u32::from(right))) & 3 {
+        match (self.bits() >> (8 + 2 * u32::from(right))) & 3 {
             0 => Some(PackedValueSource::X(index)),
             1 => Some(PackedValueSource::Y(index)),
             2 => Some(PackedValueSource::Immediate(index)),
@@ -586,9 +571,9 @@ impl PackedInsn {
 
     /// Destination register of a cons construction.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn cons_destination(self) -> Register {
-        if self.0 & (16 << 8) == 0 {
+        if self.bits() & (16 << 8) == 0 {
             Register::X(self.third() as u16)
         } else {
             Register::Y(self.third() as u16)
@@ -597,36 +582,36 @@ impl PackedInsn {
 
     /// Source-atomic provenance compiled for a deallocation.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn source_atomic(self) -> bool {
-        self.0 & (1 << 8) != 0
+        self.bits() & (1 << 8) != 0
     }
 
     /// An encoded small scalar literal; otherwise check [`Self::arithmetic_immediate`].
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn arithmetic_literal(self, right: bool) -> Option<i64> {
         let index = u32::from(right);
-        (self.0 & (8_u64 << (8 + index)) != 0)
-            .then_some(((self.0 >> (16 + index * 8)) as u8 as i8) as i64)
+        (self.bits() & (8_u64 << (8 + index)) != 0)
+            .then_some(((self.bits() >> (16 + index * 8)) as u8 as i8) as i64)
     }
 
     /// An encoded immediate-pool index (`0..256`) for `Arithmetic2` / `GcArithmetic2`.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn arithmetic_immediate(self, right: bool) -> Option<usize> {
         let index = u32::from(right);
-        (self.0 & (32_u64 << (8 + index)) != 0)
-            .then_some(usize::from((self.0 >> (16 + index * 8)) as u8))
+        (self.bits() & (32_u64 << (8 + index)) != 0)
+            .then_some(usize::from((self.bits() >> (16 + index * 8)) as u8))
     }
 
     /// The register source when the scalar operand is neither `i8` nor immediate-pool.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn arithmetic_register(self, right: bool) -> Register {
         let index = u32::from(right);
-        let value = u16::from((self.0 >> (16 + index * 8)) as u8);
-        if self.0 & (1_u64 << (8 + index)) == 0 {
+        let value = u16::from((self.bits() >> (16 + index * 8)) as u8);
+        if self.bits() & (1_u64 << (8 + index)) == 0 {
             Register::X(value)
         } else {
             Register::Y(value)
@@ -635,17 +620,17 @@ impl PackedInsn {
 
     /// Original immutable provider handle for a scalar candidate.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn arithmetic_bif(self) -> dreamvm_term::BifRef {
-        dreamvm_term::BifRef::new(u32::from((self.0 >> 40) as u16))
+        dreamvm_term::BifRef::new(u32::from((self.bits() >> 40) as u16))
     }
 
     /// Original destination for a scalar candidate.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn arithmetic_destination(self) -> Register {
-        let value = u16::from((self.0 >> 32) as u8);
-        if self.0 & (4 << 8) == 0 {
+        let value = u16::from((self.bits() >> 32) as u8);
+        if self.bits() & (4 << 8) == 0 {
             Register::X(value)
         } else {
             Register::Y(value)
@@ -654,29 +639,29 @@ impl PackedInsn {
 
     /// Original live X prefix for a GC-safe scalar candidate.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn arithmetic_live(self) -> u32 {
-        (self.0 >> 56) as u32
+        (self.bits() >> 56) as u32
     }
 
     /// Decode a `CallFun` instruction into `(arity, fun_reg, Option<dealloc>)`.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn call_fun_operands(self) -> (u32, Register, Option<u16>) {
         let arity = u32::from(self.source() as u16);
         let reg_idx = self.destination() as u16;
-        let fun_reg = if self.0 & (1 << 8) == 0 {
+        let fun_reg = if self.bits() & (1 << 8) == 0 {
             Register::X(reg_idx)
         } else {
             Register::Y(reg_idx)
         };
-        let dealloc = (self.0 & (2 << 8) != 0).then_some(self.third() as u16);
+        let dealloc = (self.bits() & (2 << 8) != 0).then_some(self.third() as u16);
         (arity, fun_reg, dealloc)
     }
 
-    #[inline]
+    #[inline(always)]
     fn function_index(self) -> Option<usize> {
-        let index = (self.0 >> 16) as u32;
+        let index = (self.bits() >> 16) as u32;
         (self.opcode() == PackedOpcode::Label && index != u32::MAX).then_some(index as usize)
     }
 }
@@ -791,9 +776,9 @@ impl ActivatedBytecode {
                         .then(|| heads.get(&label).copied())
                         .flatten()
                         .unwrap_or(u32::MAX);
-                    PackedInsn(PackedOpcode::Label as u64 | (u64::from(index) << 16))
+                    PackedInsn::from_parts(PackedOpcode::Label, u64::from(index) << 16)
                 }
-                Instruction::Line { .. } => PackedInsn(PackedOpcode::Line as u64),
+                Instruction::Line { .. } => PackedInsn::from_parts(PackedOpcode::Line, 0),
                 Instruction::Move {
                     src: Operand::Register(source),
                     dst,
@@ -831,7 +816,7 @@ impl ActivatedBytecode {
                                 };
                                 PackedInsn::registers(opcode, index, destination)
                             }
-                            None => PackedInsn(0),
+                            None => PackedInsn::cold(),
                         }
                     }
                     None => match intern_public_literal(
@@ -848,7 +833,7 @@ impl ActivatedBytecode {
                             };
                             PackedInsn::registers(opcode, index, destination)
                         }
-                        None => PackedInsn(0),
+                        None => PackedInsn::cold(),
                     },
                 },
                 Instruction::IsEqExact { fail, a, b } | Instruction::IsNeExact { fail, a, b } => {
@@ -856,7 +841,7 @@ impl ActivatedBytecode {
                         .then(|| target(fail))
                         .flatten();
                     match resolved {
-                        None => PackedInsn(0),
+                        None => PackedInsn::cold(),
                         Some(fail_ip) => {
                             let equal = matches!(instruction, Instruction::IsEqExact { .. });
                             let inline =
@@ -937,7 +922,7 @@ impl ActivatedBytecode {
                         .then(|| target(fail))
                         .flatten();
                     match resolved {
-                        None => PackedInsn(0),
+                        None => PackedInsn::cold(),
                         Some(fail_ip) => {
                             let is_lt = matches!(instruction, Instruction::IsLt { .. });
                             let inline =
@@ -1049,7 +1034,7 @@ impl ActivatedBytecode {
                         .then(|| target(fail))
                         .flatten();
                     match resolved {
-                        None => PackedInsn(0),
+                        None => PackedInsn::cold(),
                         Some(fail_ip) => compile_compare_branch(
                             module,
                             atoms,
@@ -1093,14 +1078,11 @@ impl ActivatedBytecode {
                     src: Operand::Register(source),
                     index,
                     dst,
-                } if u16::try_from(*index).is_ok() => {
-                    let mut packed = PackedInsn::register_fields(
-                        PackedOpcode::GetTupleElement,
-                        [*source, *dst, Register::X(0)],
-                    );
-                    packed.0 |= u64::from(*index) << 48;
-                    packed
-                }
+                } if u16::try_from(*index).is_ok() => PackedInsn::register_fields(
+                    PackedOpcode::GetTupleElement,
+                    [*source, *dst, Register::X(0)],
+                )
+                .or_high_bits(u64::from(*index) << 48),
                 Instruction::IsInteger {
                     src: Operand::Register(source),
                     fail,
@@ -1144,9 +1126,9 @@ impl ActivatedBytecode {
                         _ => PackedOpcode::IsBinary,
                     };
                     if *fail == dreamvm_ir::Label::NO_FAIL {
-                        PackedInsn(0)
+                        PackedInsn::cold()
                     } else {
-                        target(fail).map_or(PackedInsn(0), |target| {
+                        target(fail).map_or(PackedInsn::cold(), |target| {
                             PackedInsn::branch(opcode, *source, target)
                         })
                     }
@@ -1170,7 +1152,7 @@ impl ActivatedBytecode {
                             tagged_tuples.push((*arity, tag_word, fail));
                             PackedInsn::branch(PackedOpcode::IsTaggedTuple, *source, index)
                         }
-                        _ => PackedInsn(0),
+                        _ => PackedInsn::cold(),
                     }
                 }
                 Instruction::PutList { head, tail, dst } => {
@@ -1214,7 +1196,7 @@ impl ActivatedBytecode {
                                 left_kind | (right_kind << 2) | (u8::from(is_y) << 4),
                             )
                         }
-                        _ => PackedInsn(0),
+                        _ => PackedInsn::cold(),
                     }
                 }
                 Instruction::PutTuple { elements, dst } => {
@@ -1258,7 +1240,7 @@ impl ActivatedBytecode {
                             tuple_ranges.push(OperandRange { start, len });
                             PackedInsn::branch(PackedOpcode::PutTuple, *dst, index)
                         }
-                        _ => PackedInsn(0),
+                        _ => PackedInsn::cold(),
                     }
                 }
                 Instruction::UpdateRecord {
@@ -1330,7 +1312,7 @@ impl ActivatedBytecode {
                             });
                             PackedInsn::registers(PackedOpcode::UpdateRecord, index, 0)
                         }
-                        _ => PackedInsn(0),
+                        _ => PackedInsn::cold(),
                     }
                 }
                 Instruction::GetMapElements { fail, src, pairs }
@@ -1413,7 +1395,7 @@ impl ActivatedBytecode {
                             });
                             PackedInsn::registers(PackedOpcode::MapLookup, index, 0)
                         }
-                        _ => PackedInsn(0),
+                        _ => PackedInsn::cold(),
                     }
                 }
                 Instruction::HasMapFields { fail, src, keys }
@@ -1479,7 +1461,7 @@ impl ActivatedBytecode {
                             });
                             PackedInsn::registers(PackedOpcode::MapLookup, index, 0)
                         }
-                        _ => PackedInsn(0),
+                        _ => PackedInsn::cold(),
                     }
                 }
                 Instruction::SelectVal {
@@ -1501,10 +1483,10 @@ impl ActivatedBytecode {
                             Some((proof.execution_bits(word), target(label)?))
                         }),
                     )?
-                    .map_or(PackedInsn(0), |index| {
+                    .map_or(PackedInsn::cold(), |index| {
                         PackedInsn::branch(PackedOpcode::SelectVal, *source, index)
                     }),
-                    None => PackedInsn(0),
+                    None => PackedInsn::cold(),
                 },
                 Instruction::SelectTupleArity {
                     src: Operand::Register(source),
@@ -1519,10 +1501,10 @@ impl ActivatedBytecode {
                             .iter()
                             .map(|(arity, label)| Some((u64::from(*arity), target(label)?))),
                     )?
-                    .map_or(PackedInsn(0), |index| {
+                    .map_or(PackedInsn::cold(), |index| {
                         PackedInsn::branch(PackedOpcode::SelectTupleArity, *source, index)
                     }),
-                    None => PackedInsn(0),
+                    None => PackedInsn::cold(),
                 },
                 Instruction::TestArity {
                     src: Operand::Register(source),
@@ -1530,7 +1512,7 @@ impl ActivatedBytecode {
                     arity,
                 } if *fail != dreamvm_ir::Label::NO_FAIL && u16::try_from(*arity).is_ok() => {
                     target(fail).and_then(|ip| u16::try_from(ip).ok()).map_or(
-                        PackedInsn(0),
+                        PackedInsn::cold(),
                         |fail| {
                             PackedInsn::register_fields(
                                 PackedOpcode::TestArity,
@@ -1543,7 +1525,7 @@ impl ActivatedBytecode {
                     src: Operand::Register(source),
                     fail,
                 } if *fail != dreamvm_ir::Label::NO_FAIL => target(fail)
-                    .map_or(PackedInsn(0), |fail| {
+                    .map_or(PackedInsn::cold(), |fail| {
                         PackedInsn::branch(PackedOpcode::IsBoolean, *source, fail)
                     }),
                 Instruction::Trim { words, .. } => {
@@ -1562,13 +1544,13 @@ impl ActivatedBytecode {
                                 0,
                             )
                         }
-                        _ => PackedInsn(0),
+                        _ => PackedInsn::cold(),
                     }
                 }
                 Instruction::Call { arity, label } | Instruction::CallOnly { arity, label }
                     if u16::try_from(*arity).is_ok() =>
                 {
-                    target(label).map_or(PackedInsn(0), |target| {
+                    target(label).map_or(PackedInsn::cold(), |target| {
                         PackedInsn::branch(
                             if matches!(instruction, Instruction::Call { .. }) {
                                 PackedOpcode::Call
@@ -1597,7 +1579,7 @@ impl ActivatedBytecode {
                                 import_idx,
                             )
                         }
-                        _ => PackedInsn(0),
+                        _ => PackedInsn::cold(),
                     }
                 }
                 Instruction::MakeFun3(args)
@@ -1660,7 +1642,7 @@ impl ActivatedBytecode {
                             });
                             PackedInsn::registers(PackedOpcode::MakeFun3, index, 0)
                         }
-                        _ => PackedInsn(0),
+                        _ => PackedInsn::cold(),
                     }
                 }
                 Instruction::CallFun { arity } if u16::try_from(*arity).is_ok() => {
@@ -1698,9 +1680,9 @@ impl ActivatedBytecode {
                     )
                 }
                 Instruction::PutMapAssoc { .. } | Instruction::PutMapExact { .. } => {
-                    PackedInsn(PackedOpcode::PutMap as u64)
+                    PackedInsn::from_parts(PackedOpcode::PutMap, 0)
                 }
-                Instruction::Return => PackedInsn(PackedOpcode::Return as u64),
+                Instruction::Return => PackedInsn::from_parts(PackedOpcode::Return, 0),
                 Instruction::Allocate { stack_need, live } => {
                     PackedInsn::fields(PackedOpcode::Allocate, [*stack_need, *live, 0], 0)
                 }
@@ -1722,7 +1704,7 @@ impl ActivatedBytecode {
                         0,
                     )
                 }
-                Instruction::Jump { label } => target(label).map_or(PackedInsn(0), |target| {
+                Instruction::Jump { label } => target(label).map_or(PackedInsn::cold(), |target| {
                     PackedInsn::branch(PackedOpcode::Jump, Register::X(0), target)
                 }),
                 Instruction::Deallocate { n } => PackedInsn::fields(
@@ -1748,7 +1730,7 @@ impl ActivatedBytecode {
                         });
                         PackedInsn::registers(PackedOpcode::Bif0, index, 0)
                     } else {
-                        PackedInsn(0)
+                        PackedInsn::cold()
                     }
                 }
                 Instruction::Bif1 { fail, bif, a, dst }
@@ -1787,7 +1769,7 @@ impl ActivatedBytecode {
                             });
                             PackedInsn::registers(PackedOpcode::Bif1, index, 0)
                         }
-                        _ => PackedInsn(0),
+                        _ => PackedInsn::cold(),
                     }
                 }
                 Instruction::GcBif2 {
@@ -1881,7 +1863,7 @@ impl ActivatedBytecode {
                         )?,
                     }
                 }
-                _ => PackedInsn(PackedOpcode::ColdIr as u64),
+                _ => PackedInsn::cold(),
             };
             instructions.push(packed);
         }
@@ -1915,9 +1897,16 @@ impl ActivatedBytecode {
         })
     }
 
+    /// Borrow the compact instruction slice directly.
+    #[must_use]
+    #[inline(always)]
+    pub fn instructions(&self) -> &[PackedInsn] {
+        &self.instructions
+    }
+
     /// Fetch the compact instruction at an original canonical IR offset.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn instruction(&self, ir_ip: usize) -> Option<PackedInsn> {
         self.instructions.get(ir_ip).copied()
     }
@@ -1925,7 +1914,7 @@ impl ActivatedBytecode {
     /// Borrow a process-independent value qualified at this VM's activation.
     /// Compound literal coordinates never enter this pool.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn immediate(&self, index: usize) -> Option<dreamvm_term::ExecutionWord> {
         self.immediates.get(index).copied()
     }
@@ -1933,7 +1922,7 @@ impl ActivatedBytecode {
     /// Read a pre-validated public literal root coordinate in this generation's
     /// `ResidentLiteralArea`.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn literal_root(&self, index: usize) -> Option<dreamvm_term::PublicLiteralAreaRoot> {
         self.literal_roots.get(index).copied()
     }
@@ -2313,7 +2302,7 @@ fn compile_compare_branch(
             });
             Ok(PackedInsn::registers(PackedOpcode::CompareBranch, index, 0))
         }
-        _ => Ok(PackedInsn(0)),
+        _ => Ok(PackedInsn::cold()),
     }
 }
 
@@ -2377,6 +2366,6 @@ fn compile_bif2_fallback(
             });
             Ok(PackedInsn::registers(PackedOpcode::Bif2, index, 0))
         }
-        _ => Ok(PackedInsn(0)),
+        _ => Ok(PackedInsn::cold()),
     }
 }

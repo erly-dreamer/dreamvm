@@ -223,7 +223,7 @@ impl RegionSetOwner {
         self.owner_lexical_class_in(None, word)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn owner_lexical_class_in(
         &self,
         qualified_core: Option<&RegionSetCore>,
@@ -873,7 +873,7 @@ impl RegionSetOwner {
         self.project_owner_list_cell_into_in(None, source_slot, head_slot)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn project_owner_list_cell_into_in(
         &self,
         qualified_core: Option<&RegionSetCore>,
@@ -1048,7 +1048,7 @@ impl RegionSetOwner {
         self.project_owner_tuple_element_into_in(None, tuple, index, output_slot)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn project_owner_tuple_element_into_in(
         &self,
         qualified_core: Option<&RegionSetCore>,

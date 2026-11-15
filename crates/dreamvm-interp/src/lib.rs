@@ -15016,7 +15016,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .sessions_with_call_memory
                 .load(std::sync::atomic::Ordering::Relaxed)
                 != 0;
-        if !has_process_call_flag && !has_independent_patterns {
+        if !has_process_call_flag
+            && !has_independent_patterns
+            && vm
+                .sessions_with_patterns
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
+        {
             return true;
         }
         // Meta breakpoints need no tracee flags, so inspect the canonical rows.

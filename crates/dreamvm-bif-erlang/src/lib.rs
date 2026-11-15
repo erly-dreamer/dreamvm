@@ -627,6 +627,10 @@ pub use dispatch::SavedCallDispatch;
 #[doc(hidden)]
 pub use dispatch::SelectedInlineStatelessBif;
 #[doc(hidden)]
+pub use dispatch::SelectedPackedBif1Kind;
+#[doc(hidden)]
+pub use dispatch::SelectedPackedBif2Kind;
+#[doc(hidden)]
 pub use dispatch::SelectedPackedInlineBif;
 #[doc(hidden)]
 pub use dispatch::SelectedPackedShiftOperator;

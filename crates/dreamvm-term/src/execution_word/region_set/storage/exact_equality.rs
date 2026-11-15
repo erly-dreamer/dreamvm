@@ -1176,7 +1176,7 @@ fn compare_same_source_immediates(
     }
 }
 
-#[inline]
+#[inline(always)]
 fn direct_equality_value<'a>(
     source: &'a LiveB5Source<'a>,
     word: ExecutionWord,
@@ -1215,19 +1215,34 @@ fn direct_equality_value<'a>(
         ObjectStorageControl::Header(header) => header,
         _ => return Err(bad()),
     };
-    Ok(Some(match header.kind() {
-        ObjectKind::Tuple => {
-            let end = usize::try_from(
-                header
-                    .checked_end_word(start as u64, live_words.len() as u64)
-                    .map_err(|_| bad())?,
-            )
+    if header.kind() == ObjectKind::Tuple {
+        let end = usize::try_from(
+            header
+                .checked_end_word(start as u64, live_words.len() as u64)
+                .map_err(|_| bad())?,
+        )
+        .map_err(|_| bad())?;
+        direct
+            .validate_interior_range(space, start + 1, end)
             .map_err(|_| bad())?;
-            direct
-                .validate_interior_range(space, start + 1, end)
-                .map_err(|_| bad())?;
-            DirectEqualityValue::Tuple(live_words.get(start + 1..end).ok_or_else(bad)?)
-        }
+        return Ok(Some(DirectEqualityValue::Tuple(
+            live_words.get(start + 1..end).ok_or_else(bad)?,
+        )));
+    }
+    direct_other_equality_value(source, direct, space, start, header)
+}
+
+#[cold]
+#[inline(never)]
+fn direct_other_equality_value<'a>(
+    source: &'a LiveB5Source<'a>,
+    direct: &'a super::physical::DirectBuffer,
+    space: DirectSpace,
+    start: usize,
+    header: crate::execution_word::ObjectHeader,
+) -> Result<Option<DirectEqualityValue<'a>>, PersistentMapRejection> {
+    let bad = || PersistentMapRejection::InvalidFragmentProjection;
+    Ok(Some(match header.kind() {
         ObjectKind::Float => DirectEqualityValue::Float(
             source
                 .direct_float_bits(space, start, header)

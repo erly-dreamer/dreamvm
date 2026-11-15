@@ -320,7 +320,7 @@ impl ProcessTermScope<'_> {
     /// # Errors
     ///
     /// Rejects values outside the signed i60 immediate range.
-    #[inline]
+    #[inline(always)]
     pub fn small(&self, value: i64) -> Result<ExecutionWord, ExecutionWordError> {
         self.region.owner().small_word(value)
     }
@@ -354,7 +354,7 @@ impl ProcessTermScope<'_> {
 
     /// Return the cold descriptor slot already bound to `area`, if any.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn bound_literal_area_slot(&self, area: &dreamvm_term::ResidentLiteralArea) -> Option<u32> {
         self.region.bound_literal_area_slot(area)
@@ -365,7 +365,7 @@ impl ProcessTermScope<'_> {
     /// # Errors
     /// Rejects non-values, foreign words, or malformed owner storage.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn is_tagged_tuple_word(
         &self,
         word: ExecutionWord,
@@ -397,7 +397,7 @@ impl ProcessTermScope<'_> {
     /// # Errors
     ///
     /// Rejects an atom index outside the execution-word payload.
-    #[inline]
+    #[inline(always)]
     pub fn atom(&self, atom: &AtomIndex) -> Result<ExecutionWord, ExecutionWordError> {
         self.region.owner().atom_word(atom)
     }
@@ -423,7 +423,7 @@ impl ProcessTermScope<'_> {
     /// Project the existing scalar lexical class decision without lending a
     /// general term view to the caller.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn owner_lexical_class(
         &mut self,
         word: ExecutionWord,
@@ -432,6 +432,17 @@ impl ProcessTermScope<'_> {
         RegionSetTermRefRejection,
     > {
         self.region.owner_lexical_class(word)
+    }
+
+    /// Single-pass classification and optional child projection for `is_nonempty_list`.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn classify_nonempty_list(
+        &mut self,
+        word: ExecutionWord,
+        domain_qualified: &mut bool,
+    ) -> dreamvm_term::NonemptyListFastPath {
+        self.region.classify_nonempty_list(word, domain_qualified)
     }
 
     /// Project the existing resident Small ordering guard result.
@@ -485,7 +496,7 @@ impl ProcessTermScope<'_> {
     /// the exact projection rejection if storage is malformed or comparison
     /// scratch allocation is refused.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn exact_equal_words(
         &mut self,
         left: ExecutionWord,
@@ -580,7 +591,7 @@ impl ProcessTermScope<'_> {
     ///
     /// Returns a projection rejection when the source is malformed, stale, or
     /// not joined to this heap owner.
-    #[inline]
+    #[inline(always)]
     pub fn project_list_cell_into(
         &mut self,
         source_slot: &mut ExecutionWord,
@@ -598,7 +609,7 @@ impl ProcessTermScope<'_> {
     ///
     /// Returns a projection rejection when the tuple is malformed, stale, not
     /// joined to this owner, or `index` exceeds its arity.
-    #[inline]
+    #[inline(always)]
     pub fn project_tuple_element_into(
         &mut self,
         tuple: ExecutionWord,

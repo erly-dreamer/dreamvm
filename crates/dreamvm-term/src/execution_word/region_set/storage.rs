@@ -132,7 +132,8 @@ pub use young_cursor::{
 };
 mod semantic_pair;
 pub use segment::{
-    FlatMapImmediateLookup, RegionSetSegment, RegionSetSegmentMut, RegionSetSegmentState,
+    FlatMapImmediateLookup, NonemptyListFastPath, RegionSetSegment, RegionSetSegmentMut,
+    RegionSetSegmentState,
 };
 mod semantic_source;
 mod term_build_plan;
@@ -10098,7 +10099,7 @@ impl RegionSetOwner {
     ///
     /// Rejects values outside the signed i60 immediate range.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn small_word(&self, value: i64) -> Result<ExecutionWord, ExecutionWordError> {
         let _ = self;
         ExecutionWord::small(value)

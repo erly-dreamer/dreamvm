@@ -28,6 +28,24 @@ pub enum FlatMapImmediateLookup {
     Fallback,
 }
 
+/// Single-pass classification and optional child projection for `is_nonempty_list`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NonemptyListFastPath {
+    /// Confirmed non-list-cell value; `is_nonempty_list` jumps to its failure label.
+    NotListCell,
+    /// Confirmed resident `Cons` cell with validated `head` and `tail` ready for
+    /// an immediately following `get_list`, `get_hd`, or `get_tl`.
+    ConsReady {
+        head: ExecutionWord,
+        tail: ExecutionWord,
+    },
+    /// Confirmed `ListCell` for `is_nonempty_list` without pre-validated children.
+    ConsOnly,
+    /// Requires `owner_lexical_class` or canonical fallback.
+    Fallback,
+}
+
 /// Storage a segment keeps beside its owner: a cached qualification state and
 /// a strong edge to the owner's term domain, each taken at first use.
 ///
@@ -82,7 +100,7 @@ impl RegionSetOwner {
 impl<'o> RegionSetSegment<'o> {
     /// The owner, for operations that qualify their own storage.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn owner(&self) -> &RegionSetOwner {
         self.owner
@@ -309,7 +327,7 @@ impl<'o> RegionSetSegment<'o> {
     /// # Errors
     /// Returns the exact owner-root or non-value rejection.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn owner_lexical_class(
         &self,
         word: ExecutionWord,
@@ -319,12 +337,89 @@ impl<'o> RegionSetSegment<'o> {
             .owner_lexical_class_in(self.qualified_core(), word)
     }
 
+    /// Single-pass classification and optional child projection for `is_nonempty_list`.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn classify_nonempty_list(
+        &self,
+        word: ExecutionWord,
+        domain_qualified: &mut bool,
+    ) -> NonemptyListFastPath {
+        match word.decode() {
+            Err(_) | Ok(DecodedExecutionWord::NonValue) => NonemptyListFastPath::Fallback,
+            Ok(DecodedExecutionWord::Nil | DecodedExecutionWord::Small(_)) => {
+                NonemptyListFastPath::NotListCell
+            }
+            Ok(DecodedExecutionWord::Atom(index)) => {
+                if *domain_qualified {
+                    debug_assert!(crate::atom_registry::resolve(index).is_some());
+                    return NonemptyListFastPath::NotListCell;
+                }
+                if crate::atom_registry::resolve(index).is_some() && self.qualified_core().is_some()
+                {
+                    *domain_qualified = true;
+                    NonemptyListFastPath::NotListCell
+                } else {
+                    NonemptyListFastPath::Fallback
+                }
+            }
+            Ok(DecodedExecutionWord::EmptyTuple | DecodedExecutionWord::LocalPid { .. }) => {
+                if *domain_qualified {
+                    return NonemptyListFastPath::NotListCell;
+                }
+                if self.qualified_core().is_some() {
+                    *domain_qualified = true;
+                    NonemptyListFastPath::NotListCell
+                } else {
+                    NonemptyListFastPath::Fallback
+                }
+            }
+            Ok(DecodedExecutionWord::Direct(reference)) => {
+                let Some(core) = self.qualified_core() else {
+                    return NonemptyListFastPath::Fallback;
+                };
+                let Ok((space, start, kind)) =
+                    qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
+                else {
+                    return NonemptyListFastPath::Fallback;
+                };
+                if kind == DirectKind::Cons {
+                    if let Some(pair) = owner_read::direct_live_words(core, space)
+                        .and_then(|live| live.get(start..start + 2))
+                        && core
+                            .direct(space)
+                            .validate_interior_range(space, start + 1, start + 2)
+                            .is_ok()
+                        && let (Ok(head), Ok(tail)) =
+                            (pair[0].decode_execution(), pair[1].decode_execution())
+                        && owner_read::validate_child_in_core(core, head).is_ok()
+                        && owner_read::validate_child_in_core(core, tail).is_ok()
+                    {
+                        return NonemptyListFastPath::ConsReady { head, tail };
+                    }
+                    return NonemptyListFastPath::ConsOnly;
+                }
+                if let Some(ObjectStorageControl::Header(header)) =
+                    owner_read::direct_live_words(core, space)
+                        .and_then(|live| live.get(start))
+                        .and_then(|w| w.decode_control().ok())
+                    && header.kind() == ObjectKind::Tuple
+                    && usize::try_from(header.payload_words()).is_ok()
+                {
+                    return NonemptyListFastPath::NotListCell;
+                }
+                NonemptyListFastPath::Fallback
+            }
+            Ok(DecodedExecutionWord::External(_)) => NonemptyListFastPath::Fallback,
+        }
+    }
+
     /// Project a resident cons through the segment's current qualification.
     ///
     /// # Errors
     /// Rejects malformed source or child loci before either output changes.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn project_list_cell_into(
         &self,
         source_slot: &mut ExecutionWord,
@@ -339,7 +434,7 @@ impl<'o> RegionSetSegment<'o> {
     /// # Errors
     /// Rejects malformed loci or an out-of-bounds ordinal without publication.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn project_tuple_element_into(
         &self,
         tuple: ExecutionWord,
@@ -474,7 +569,7 @@ impl<'o> RegionSetSegment<'o> {
 
     /// Return the cold descriptor slot already bound to `area`, if any.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn bound_literal_area_slot(&self, area: &ResidentLiteralArea) -> Option<u32> {
         self.qualified_core()?
@@ -488,7 +583,7 @@ impl<'o> RegionSetSegment<'o> {
     /// # Errors
     /// Rejects non-values, foreign words, or malformed owner storage.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn is_tagged_tuple_word(
         &self,
         word: ExecutionWord,
@@ -511,10 +606,9 @@ impl<'o> RegionSetSegment<'o> {
             | DecodedExecutionWord::EmptyTuple
             | DecodedExecutionWord::Nil => return Ok(false),
             DecodedExecutionWord::Direct(reference) => {
-                let source = LiveB5Source::from_qualified_core(core);
-                let (space, start, kind) = source
-                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let (space, start, kind) =
+                    qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 if kind != DirectKind::Boxed {
                     return Ok(false);
                 }

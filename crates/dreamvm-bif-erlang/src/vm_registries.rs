@@ -1772,7 +1772,7 @@ impl VmRegistries {
                     sessions_with_call_memory: AtomicU64::new(0),
                     sessions_with_on_load: AtomicU64::new(0),
                     selected_trace_pattern_generation: AtomicU64::new(1),
-                    selected_empty_call_patterns_generation: AtomicU64::new(0),
+                    selected_empty_call_patterns_generation: AtomicU64::new(1),
                     system_seq_tracer: RwLock::new(None),
                     system_monitor_features: AtomicUsize::new(0),
 
