@@ -6347,7 +6347,10 @@ fn immediate_scalar_and_tuple_resident_copies_match_pricing_and_fragment_fallbac
         ExecutionWord::empty_tuple(),
         ExecutionWord::local_pid(pid.id(), pid.serial()).unwrap(),
     ];
-    let base = RegionSetFragmentInstallVHeapBase::default();
+    let base = RegionSetFragmentInstallVHeapBase {
+        young_binary_words: 128,
+        old_binary_words: 512,
+    };
     let heap_alloc = Some(RegionSetIncomingMessageAllocation::new(64));
 
     for scalar in scalars {
@@ -6368,6 +6371,8 @@ fn immediate_scalar_and_tuple_resident_copies_match_pricing_and_fragment_fallbac
                     assert_eq!(commit.allocation_words, 0);
                     assert_eq!(commit.constructed_objects, 0);
                     assert!(commit.fragment_span.is_none());
+                    assert_eq!(commit.replacement_young_binary_words, 128);
+                    assert_eq!(commit.replacement_old_binary_words, 512);
                 },
             )
             .unwrap();
@@ -6379,6 +6384,8 @@ fn immediate_scalar_and_tuple_resident_copies_match_pricing_and_fragment_fallbac
                 let commit = loan.commit().unwrap();
                 assert_eq!(commit.exported_root, scalar);
                 assert_eq!(commit.allocation_words, 0);
+                assert_eq!(commit.replacement_young_binary_words, 128);
+                assert_eq!(commit.replacement_old_binary_words, 512);
             })
             .unwrap();
     }

@@ -270,8 +270,8 @@ impl RegionSetGraphCopyCommitLoan<'_> {
                     allocation_words: 0,
                     fragment_words: 0,
                     fragment_span: None,
-                    replacement_young_binary_words: 0,
-                    replacement_old_binary_words: 0,
+                    replacement_young_binary_words: self.binary_base.young_binary_words,
+                    replacement_old_binary_words: self.binary_base.old_binary_words,
                     retirement_incident: false,
                 })
             }
