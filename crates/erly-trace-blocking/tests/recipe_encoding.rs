@@ -545,6 +545,7 @@ fn process_flags_emit_full_atom_set() {
         running: true,
         garbage_collection: true,
         timestamp: true,
+        arity: true,
     };
     let term = flags.to_term(true);
     let elements = match &term {
@@ -567,9 +568,32 @@ fn process_flags_emit_full_atom_set() {
             "p",
             "running",
             "garbage_collection",
-            "timestamp"
+            "timestamp",
+            "arity"
         ]
     );
+}
+
+#[test]
+fn process_flags_call_and_arity_encode_to_c_and_arity() {
+    let flags = ProcessFlags {
+        call: true,
+        arity: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        flags.to_term(false),
+        list(vec![atom_term("c"), atom_term("arity")])
+    );
+}
+
+#[test]
+fn process_flags_arity_only_is_not_empty_when_patterns_present() {
+    let flags = ProcessFlags {
+        arity: true,
+        ..Default::default()
+    };
+    assert_eq!(flags.to_term(true), list(vec![atom_term("arity")]));
 }
 
 #[test]

@@ -342,6 +342,7 @@ pub struct ProcessFlags {
     pub running: bool,
     pub garbage_collection: bool,
     pub timestamp: bool,
+    pub arity: bool,
 }
 
 // Limits is a small Copy struct of session bounds; standard derives apply.

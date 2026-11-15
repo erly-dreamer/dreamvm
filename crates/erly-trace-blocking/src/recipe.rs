@@ -173,6 +173,8 @@ pub struct ProcessFlags {
     pub garbage_collection: bool,
     /// `timestamp`: attach a timestamp tuple to every event.
     pub timestamp: bool,
+    /// `arity`: call events carry the arity instead of the arguments.
+    pub arity: bool,
 }
 
 impl ProcessFlags {
@@ -204,6 +206,9 @@ impl ProcessFlags {
         if self.timestamp {
             atoms.push(atom_term("timestamp"));
         }
+        if self.arity {
+            atoms.push(atom_term("arity"));
+        }
         list_or_nil(atoms)
     }
 
@@ -214,7 +219,8 @@ impl ProcessFlags {
             || self.procs
             || self.running
             || self.garbage_collection
-            || self.timestamp)
+            || self.timestamp
+            || self.arity)
     }
 }
 
