@@ -942,6 +942,55 @@ impl RegionSetOwner {
         self.project_owner_list_cell_into_slow(qualified_core, source_slot, head_slot)
     }
 
+    #[inline]
+    pub(super) fn drain_byte_list_prefix_into_in(
+        &self,
+        qualified_core: Option<&RegionSetCore>,
+        source_slot: &mut ExecutionWord,
+        buf: &mut [u8],
+    ) -> Result<usize, RegionSetTermProjectionRejection> {
+        let Some(core) = qualified_core else {
+            return Ok(0);
+        };
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut cur = *source_slot;
+        let mut n = 0usize;
+        while n < buf.len() {
+            let Ok(DecodedExecutionWord::Direct(reference)) = cur.decode() else {
+                break;
+            };
+            if reference.kind() != DirectKind::Cons {
+                break;
+            }
+            let (space, start, kind) =
+                qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if kind != DirectKind::Cons {
+                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            }
+            let pair = direct_live_words(core, space)
+                .and_then(|live| live.get(start..start + 2))
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let Some(DecodedExecutionWord::Small(byte)) = pair[0]
+                .try_decode_public_immediate()
+                .and_then(|imm| imm.decode().ok())
+            else {
+                break;
+            };
+            let Ok(byte) = u8::try_from(byte) else {
+                break;
+            };
+            let tail = decode_and_validate_child_in_core(core, pair[1])?;
+            buf[n] = byte;
+            n += 1;
+            cur = tail;
+        }
+        *source_slot = cur;
+        Ok(n)
+    }
+
     #[inline(never)]
     fn project_owner_list_cell_into_slow(
         &self,

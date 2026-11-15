@@ -892,6 +892,18 @@ pub trait YieldingResumeDestination {
         source: YieldingRootId,
     ) -> Result<YieldingListCell, YieldingResumeFailure>;
 
+    /// Drain consecutive `[Small(0..=255) | Tail]` cons cells from `list_root`
+    /// into `buf`, advancing `list_root` in place to the first unconsumed tail
+    /// (e.g. `Nil`, a nested list/binary cons cell, or an improper/out-of-range tail).
+    /// Returns `Ok(0)` by default or when the current head is not a `0..=255` small int.
+    fn drain_byte_list_prefix(
+        &mut self,
+        _list_root: YieldingRootId,
+        _buf: &mut [u8],
+    ) -> Result<usize, YieldingResumeFailure> {
+        Ok(0)
+    }
+
     /// Return the arity of a retained tuple, or `None` for a non-tuple.
     fn tuple_arity(
         &mut self,
@@ -1815,6 +1827,22 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<YieldingListCell, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.pop_list_root(source)
+    }
+
+    /// Drain consecutive `[Small(0..=255) | Tail]` cons cells from `list_root`
+    /// into `buf`, advancing `list_root` in place to the first unconsumed tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`YieldingResumeFailure`] when the context is terminal or the
+    /// destination rejects the root operation.
+    pub fn drain_byte_list_prefix(
+        &mut self,
+        list_root: YieldingRootId,
+        buf: &mut [u8],
+    ) -> Result<usize, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination.drain_byte_list_prefix(list_root, buf)
     }
 
     /// Return the arity of one retained tuple.

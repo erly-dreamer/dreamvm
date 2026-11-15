@@ -93,6 +93,18 @@ impl ResidentYieldingRootSlab {
         }
     }
 
+    pub fn drain_byte_list_prefix(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        list_root: dreamvm_error::YieldingRootId,
+        buf: &mut [u8],
+    ) -> Result<usize, dreamvm_error::YieldingResumeFailure> {
+        let source_slot = self.word_mut(list_root)?;
+        scope
+            .drain_byte_list_prefix_into(source_slot, buf)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
     pub fn tuple_arity(
         &self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,

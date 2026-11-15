@@ -1294,6 +1294,67 @@ impl ProcessHeap {
         Ok((owned, retirement_incident))
     }
 
+    /// Build one zero-root off-VM [`OwnedTerm`] directly through [`YoungCursor`]
+    /// with explicit initial young and cold capacities, bypassing
+    /// [`PreparedTermBuildPlan`].
+    ///
+    /// # Errors
+    /// Returns the owner-retirement incident flag when construction,
+    /// detachment, or cancellation fails.
+    #[doc(hidden)]
+    pub fn build_off_vm_young_term(
+        lease: &SchedulerTermLease,
+        young_capacity: usize,
+        cold_capacity: usize,
+        build: impl FnOnce(
+            &mut dreamvm_term::YoungCursor<'_>,
+        ) -> Result<ExecutionWord, dreamvm_term::YoungAllocError>,
+    ) -> Result<(OwnedTerm, bool), bool> {
+        let Ok(region_set) =
+            RegionSetOwner::new_with_capacity(lease, young_capacity, cold_capacity)
+        else {
+            return Err(false);
+        };
+        let mut heap = Self {
+            region_set,
+            policy: ProcessHeapPolicy::new(young_capacity.max(INITIAL_HEAP_SIZE), BIN_VH_MIN_SIZE),
+        };
+        let mut detach_retirement: Option<ProcessOwnedTermCohortDetachCancellation> = None;
+        let result = heap.with_term_scope(|mut scope| {
+            let root = scope
+                .with_young_cursor(build)
+                .map_err(|_| false)?
+                .ok_or(false)?;
+            let mut fragment_retirement = None;
+            let detached =
+                scope
+                    .region
+                    .owner_mut()
+                    .detach_term(lease, root, &mut fragment_retirement);
+            if let Some(detach) = fragment_retirement {
+                detach_retirement =
+                    Some(ProcessOwnedTermCohortDetachCancellation::from_fragment_detach(detach));
+            }
+            let detached = detached.result.map_err(|_| false)?;
+            let owned = detached.into_owned().map_err(|_| false)?;
+            Ok(owned)
+        });
+        let retirement_incident = if let Some(cancellation) = detach_retirement
+            && let Err(payload) = cancellation.retire()
+        {
+            core::mem::forget(payload);
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result)))
+            {
+                core::mem::forget(payload);
+            }
+            return Err(true);
+        } else {
+            false
+        };
+        result.map(|owned| (owned, retirement_incident))
+    }
+
     /// Snapshot heap-only scalar state without exposing its owner.
     ///
     /// # Panics

@@ -767,6 +767,28 @@ impl YieldingBifContinuation for ChecksumContinuation {
                 });
                 continue;
             }
+            if !nested_head {
+                if staged_len == staged.len() {
+                    self.flush_staged(&staged, &mut staged_len);
+                }
+                let cap = (staged.len() - staged_len).min(slice_bytes - processed);
+                if cap > 0 {
+                    let drained = context
+                        .drain_byte_list_prefix(root, &mut staged[staged_len..staged_len + cap])?;
+                    if drained > 0 {
+                        staged_len += drained;
+                        processed += drained;
+                        if staged_len == staged.len() {
+                            self.flush_staged(&staged, &mut staged_len);
+                        }
+                        self.work.push(ChecksumWork::Root {
+                            root,
+                            nested_head: false,
+                        });
+                        continue;
+                    }
+                }
+            }
             match context.pop_list_root(root)? {
                 YieldingListCell::Nil => {
                     if nested_head {
@@ -791,6 +813,9 @@ impl YieldingBifContinuation for ChecksumContinuation {
                     });
                 }
                 YieldingListCell::Improper => {
+                    if !nested_head {
+                        return self.badarg(context, processed);
+                    }
                     let Some(byte) = context.small_integer(root)? else {
                         return self.badarg(context, processed);
                     };
@@ -1508,5 +1533,202 @@ mod selected_checksum_tests {
         assert!(destination.released);
         assert!(destination.returned);
         assert_eq!(destination.visits, 2);
+    }
+
+    #[test]
+    fn scoped_crc32_drains_long_byte_list_in_chunks_across_slices() {
+        struct ByteListDestination {
+            bytes: Vec<u8>,
+            offset: usize,
+            drain_calls: usize,
+            pop_calls: usize,
+            released: bool,
+            returned: bool,
+        }
+
+        impl YieldingResumeDestination for ByteListDestination {
+            fn drain_byte_list_prefix(
+                &mut self,
+                candidate: YieldingRootId,
+                buf: &mut [u8],
+            ) -> Result<usize, YieldingResumeFailure> {
+                assert_eq!(candidate, root());
+                self.drain_calls += 1;
+                let available = self.bytes.len() - self.offset;
+                let take = available.min(buf.len());
+                buf[..take].copy_from_slice(&self.bytes[self.offset..self.offset + take]);
+                self.offset += take;
+                Ok(take)
+            }
+
+            fn pop_list_root(
+                &mut self,
+                candidate: YieldingRootId,
+            ) -> Result<YieldingListCell, YieldingResumeFailure> {
+                assert_eq!(candidate, root());
+                self.pop_calls += 1;
+                assert_eq!(self.offset, self.bytes.len());
+                Ok(YieldingListCell::Nil)
+            }
+
+            fn tuple_arity(
+                &mut self,
+                _tuple: YieldingRootId,
+            ) -> Result<Option<usize>, YieldingResumeFailure> {
+                unreachable!()
+            }
+
+            fn retain_tuple_element(
+                &mut self,
+                _tuple: YieldingRootId,
+                _index: usize,
+            ) -> Result<YieldingRootId, YieldingResumeFailure> {
+                unreachable!()
+            }
+
+            fn retain_root(
+                &mut self,
+                _source: YieldingRootId,
+            ) -> Result<YieldingRootId, YieldingResumeFailure> {
+                unreachable!()
+            }
+
+            fn release_root(
+                &mut self,
+                candidate: YieldingRootId,
+            ) -> Result<(), YieldingResumeFailure> {
+                assert_eq!(candidate, root());
+                self.released = true;
+                Ok(())
+            }
+
+            fn roots_equal(
+                &mut self,
+                _left: YieldingRootId,
+                _right: YieldingRootId,
+                _relation: YieldingEquality,
+            ) -> Result<bool, YieldingResumeFailure> {
+                unreachable!()
+            }
+
+            fn root_hash(&mut self, _root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
+                unreachable!()
+            }
+
+            fn binary_len(
+                &mut self,
+                candidate: YieldingRootId,
+            ) -> Result<Option<usize>, YieldingResumeFailure> {
+                assert_eq!(candidate, root());
+                Ok(None)
+            }
+
+            fn copy_binary_window(
+                &mut self,
+                _root: YieldingRootId,
+                _start: usize,
+                _destination: &mut [u8],
+            ) -> Result<bool, YieldingResumeFailure> {
+                unreachable!()
+            }
+
+            fn visit_binary_window(
+                &mut self,
+                _root: YieldingRootId,
+                _start: usize,
+                _len: usize,
+                _visitor: &mut dyn YieldingBinaryWindowVisitor,
+            ) -> Result<bool, YieldingResumeFailure> {
+                unreachable!()
+            }
+
+            fn small_integer(
+                &mut self,
+                _root: YieldingRootId,
+            ) -> Result<Option<i64>, YieldingResumeFailure> {
+                unreachable!()
+            }
+
+            fn install_map_snapshot_step(
+                &mut self,
+                _snapshot: YieldingMapSnapshotId,
+                _accumulator: YieldingRootId,
+            ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> {
+                unreachable!()
+            }
+
+            fn install_term_plan(
+                &mut self,
+                _plan: dreamvm_term::PreparedTermBuildPlan,
+                _local_roots: &[YieldingRootId],
+                target: YieldingBuildTarget,
+            ) -> Result<(), YieldingResumeFailure> {
+                assert_eq!(target, YieldingBuildTarget::Return);
+                self.returned = true;
+                Ok(())
+            }
+
+            fn install_return_root(
+                &mut self,
+                _root: YieldingRootId,
+            ) -> Result<(), YieldingResumeFailure> {
+                unreachable!()
+            }
+
+            fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
+                unreachable!()
+            }
+
+            fn install_length_badarg(
+                &mut self,
+                _original: YieldingRootId,
+            ) -> Result<(), YieldingResumeFailure> {
+                unreachable!()
+            }
+        }
+
+        let bytes: Vec<u8> = (0..(CRC32_BYTES_PER_SLICE + 137))
+            .map(|i| (i % 256) as u8)
+            .collect();
+        let expected = crc32fast::hash(&bytes);
+        let mut destination = ByteListDestination {
+            bytes,
+            offset: 0,
+            drain_calls: 0,
+            pop_calls: 0,
+            released: false,
+            returned: false,
+        };
+        let mut continuation = ChecksumContinuation {
+            checksum: SelectedChecksum::Crc32(crc32fast::Hasher::new()),
+            work: vec![ChecksumWork::Root {
+                root: root(),
+                nested_head: false,
+            }],
+            binary: None,
+        };
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Yielded { .. }
+        ));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Complete { .. }
+        ));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
+        assert_eq!(continuation.checksum.scalar_result(), Some(expected));
+        assert_eq!(destination.pop_calls, 1);
+        assert!(
+            destination.drain_calls < 64,
+            "expected bulk drains, got {}",
+            destination.drain_calls
+        );
+        assert!(destination.released);
+        assert!(destination.returned);
     }
 }

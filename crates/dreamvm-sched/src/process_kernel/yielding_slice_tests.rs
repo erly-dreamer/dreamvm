@@ -1434,3 +1434,245 @@ fn erlang_subtract_retains_low_budget_across_physical_cuts_and_retry() {
             .unwrap();
     }
 }
+
+#[test]
+fn drain_byte_list_prefix_crc32_iolist_and_matches_real_beam() {
+    use erly_etf::Term;
+    let Some(erlc) = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()
+        .and_then(|otp| otp.executable("erlc").ok())
+    else {
+        eprintln!("skipping: pinned OTP erlc not installed");
+        return;
+    };
+    let directory = std::env::temp_dir().join(format!(
+        "dreamvm-wave2-drain-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("wave2_drain_test.erl");
+    std::fs::write(
+        &source,
+        "-module(wave2_drain_test).\n\
+         -export([crc32/1, iolist_to_binary/1, list_to_binary/1, matches/2]).\n\
+         crc32(X) -> erlang:crc32(X).\n\
+         iolist_to_binary(X) -> erlang:iolist_to_binary(X).\n\
+         list_to_binary(X) -> erlang:list_to_binary(X).\n\
+         matches(S, P) -> binary:matches(S, P).\n",
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new(erlc)
+            .arg("-o")
+            .arg(&directory)
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let beam_bytes = std::fs::read(directory.join("wave2_drain_test.beam")).unwrap();
+    let _ = std::fs::remove_dir_all(&directory);
+
+    std::thread::Builder::new()
+        .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
+            let mut bifs = dreamvm_bif_erlang::BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+
+            for name in ["otp/erlang", "otp/binary"] {
+                let parsed =
+                    dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+                let lowered =
+                    dreamvm_ir::lower(&parsed, scheduler.env.bifs.bif_table.as_ref()).unwrap();
+                scheduler
+                    .activate_portable_module(Arc::new(lowered))
+                    .unwrap();
+            }
+            let test_mod = {
+                let parsed = dreamvm_loader::parse_beam(&beam_bytes).unwrap();
+                let lowered =
+                    dreamvm_ir::lower(&parsed, scheduler.env.bifs.bif_table.as_ref()).unwrap();
+                scheduler
+                    .activate_portable_module(Arc::new(lowered))
+                    .unwrap()
+            };
+
+            let run_call = |sched: &mut crate::Scheduler,
+                            module: &Arc<_>,
+                            func: &str,
+                            arg: &Term|
+             -> Option<Term> {
+                let entry = sched
+                    .prepare_selected_direct_entry(
+                        sched.atom_table().intern(func).unwrap(),
+                        std::slice::from_ref(arg),
+                    )
+                    .unwrap();
+                let pid = sched.spawn_activated_module(
+                    Arc::clone(module),
+                    entry,
+                    SpawnOpts {
+                        min_heap_size: Some(80_000),
+                        ..SpawnOpts::default()
+                    },
+                );
+                sched
+                    .run_entry(&pid)
+                    .ok()
+                    .map(|owned| dreamvm_etf::owned_to_etf(owned).unwrap())
+            };
+            let run_call2 = |sched: &mut crate::Scheduler,
+                             module: &Arc<_>,
+                             func: &str,
+                             args: &[Term]|
+             -> Option<Term> {
+                let entry = sched
+                    .prepare_selected_direct_entry(sched.atom_table().intern(func).unwrap(), args)
+                    .unwrap();
+                let pid = sched.spawn_activated_module(
+                    Arc::clone(module),
+                    entry,
+                    SpawnOpts {
+                        min_heap_size: Some(80_000),
+                        ..SpawnOpts::default()
+                    },
+                );
+                sched
+                    .run_entry(&pid)
+                    .ok()
+                    .map(|owned| dreamvm_etf::owned_to_etf(owned).unwrap())
+            };
+
+            let raw_bytes: Vec<u8> = (0..10_500).map(|i| (i % 256) as u8).collect();
+            let charlist = Term::List {
+                elements: raw_bytes.iter().map(|&b| Term::SmallInteger(b)).collect(),
+                tail: Box::new(Term::Nil),
+            };
+            let expected_crc = run_call(
+                &mut scheduler,
+                &test_mod,
+                "crc32",
+                &Term::Binary(raw_bytes.clone()),
+            )
+            .unwrap();
+
+            assert_eq!(
+                run_call(&mut scheduler, &test_mod, "crc32", &charlist).unwrap(),
+                expected_crc
+            );
+            assert_eq!(
+                run_call(&mut scheduler, &test_mod, "iolist_to_binary", &charlist).unwrap(),
+                Term::Binary(raw_bytes.clone())
+            );
+            assert_eq!(
+                run_call(&mut scheduler, &test_mod, "list_to_binary", &charlist).unwrap(),
+                Term::Binary(raw_bytes)
+            );
+
+            // Mixed iolist > 64 elements with embedded binaries and bytes.
+            let mut mixed_elems: Vec<Term> = (0..100).map(Term::SmallInteger).collect();
+            mixed_elems.push(Term::Binary(vec![201, 202, 203, 204]));
+            for b in 101..250 {
+                mixed_elems.push(Term::SmallInteger(b));
+            }
+            let mut expected_mixed: Vec<u8> = (0..100).collect();
+            expected_mixed.extend_from_slice(&[201, 202, 203, 204]);
+            expected_mixed.extend(101..250);
+            let mixed = Term::List {
+                elements: mixed_elems,
+                tail: Box::new(Term::Nil),
+            };
+            let expected_mixed_crc = run_call(
+                &mut scheduler,
+                &test_mod,
+                "crc32",
+                &Term::Binary(expected_mixed.clone()),
+            )
+            .unwrap();
+            assert_eq!(
+                run_call(&mut scheduler, &test_mod, "crc32", &mixed).unwrap(),
+                expected_mixed_crc
+            );
+            assert_eq!(
+                run_call(&mut scheduler, &test_mod, "iolist_to_binary", &mixed).unwrap(),
+                Term::Binary(expected_mixed.clone())
+            );
+            assert_eq!(
+                run_call(&mut scheduler, &test_mod, "list_to_binary", &mixed).unwrap(),
+                Term::Binary(expected_mixed)
+            );
+
+            // Ensure top_cells / singleton_binary edge cases around drained prefixes match OTP.
+            let leading_bin = Term::List {
+                elements: vec![Term::Binary(vec![201, 202]), Term::SmallInteger(65)],
+                tail: Box::new(Term::Nil),
+            };
+            assert_eq!(
+                run_call(&mut scheduler, &test_mod, "iolist_to_binary", &leading_bin).unwrap(),
+                Term::Binary(vec![201, 202, 65])
+            );
+            let mut long_leading_elems = vec![Term::Binary(vec![201, 202])];
+            long_leading_elems.extend((0..80).map(Term::SmallInteger));
+            let long_leading = Term::List {
+                elements: long_leading_elems,
+                tail: Box::new(Term::Nil),
+            };
+            let mut expected_long_leading = vec![201, 202];
+            expected_long_leading.extend(0..80);
+            assert_eq!(
+                run_call(&mut scheduler, &test_mod, "iolist_to_binary", &long_leading).unwrap(),
+                Term::Binary(expected_long_leading)
+            );
+
+            // Out-of-range byte & improper tail after a byte prefix must still raise badarg.
+            for bad_list in [
+                Term::List {
+                    elements: vec![Term::SmallInteger(65), Term::Integer(256)],
+                    tail: Box::new(Term::Nil),
+                },
+                Term::List {
+                    elements: vec![Term::SmallInteger(65), Term::Integer(-1)],
+                    tail: Box::new(Term::Nil),
+                },
+                Term::List {
+                    elements: vec![Term::SmallInteger(65), Term::SmallInteger(66)],
+                    tail: Box::new(Term::SmallInteger(67)),
+                },
+            ] {
+                assert!(run_call(&mut scheduler, &test_mod, "crc32", &bad_list).is_none());
+                assert!(
+                    run_call(&mut scheduler, &test_mod, "iolist_to_binary", &bad_list).is_none()
+                );
+                assert!(run_call(&mut scheduler, &test_mod, "list_to_binary", &bad_list).is_none());
+            }
+
+            // Multi-slice binary:matches/2 (> 2_000 matches) exercises non-Nil prepend_match_pairs.
+            let int_term = |v: i32| u8::try_from(v).map_or(Term::Integer(v), Term::SmallInteger);
+            let subject = Term::Binary(vec![b'a'; 5_000]);
+            let needle = Term::Binary(vec![b'a']);
+            let expected_matches = Term::List {
+                elements: (0..5_000)
+                    .map(|pos| Term::Tuple(vec![int_term(pos), Term::SmallInteger(1)]))
+                    .collect(),
+                tail: Box::new(Term::Nil),
+            };
+            assert_eq!(
+                run_call2(&mut scheduler, &test_mod, "matches", &[subject, needle]).unwrap(),
+                expected_matches
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

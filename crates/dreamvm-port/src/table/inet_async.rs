@@ -42,6 +42,19 @@ pub(super) enum ClassicIoOutcome {
     DatagramReceive(dreamvm_bif_inet::ClassicDatagramRecvResult),
 }
 
+/// Classification of one pending classic async IO result for direct term construction.
+#[doc(hidden)]
+pub enum ClassicAsyncIoDirectResult<'a> {
+    Ok,
+    Error(erly_symbols::Atom),
+    TcpBytes {
+        bytes: &'a [u8],
+        binary_mode: bool,
+        header: u32,
+    },
+    PlanFallback,
+}
+
 /// One accepted operation in its original descriptor seat or delivery FIFO.
 /// The future has no process terms; only the reply retains caller identity.
 #[doc(hidden)]
@@ -310,6 +323,40 @@ impl PendingClassicAsyncIo {
     #[must_use]
     pub fn status(&self) -> Option<&Result<(), erly_symbols::Atom>> {
         self.status.as_ref()
+    }
+
+    /// Classify the retained host result for direct YoungCursor construction.
+    #[doc(hidden)]
+    pub fn direct_result(&self) -> Option<ClassicAsyncIoDirectResult<'_>> {
+        match &self.outcome {
+            Some(ClassicIoOutcome::TcpReceive(result)) => {
+                return Some(match result.direct_view() {
+                    dreamvm_bif_inet::ClassicTcpRecvDirect::Data {
+                        bytes,
+                        binary_mode,
+                        header,
+                    } => ClassicAsyncIoDirectResult::TcpBytes {
+                        bytes,
+                        binary_mode,
+                        header,
+                    },
+                    dreamvm_bif_inet::ClassicTcpRecvDirect::Error(reason) => {
+                        ClassicAsyncIoDirectResult::Error(reason)
+                    }
+                    dreamvm_bif_inet::ClassicTcpRecvDirect::Http => {
+                        ClassicAsyncIoDirectResult::PlanFallback
+                    }
+                });
+            }
+            Some(ClassicIoOutcome::DatagramReceive(_)) => {
+                return Some(ClassicAsyncIoDirectResult::PlanFallback);
+            }
+            _ => {}
+        }
+        match self.status.as_ref()? {
+            Ok(()) => Some(ClassicAsyncIoDirectResult::Ok),
+            Err(reason) => Some(ClassicAsyncIoDirectResult::Error(reason.clone())),
+        }
     }
 
     /// Build the retained host result under the original destination builder.

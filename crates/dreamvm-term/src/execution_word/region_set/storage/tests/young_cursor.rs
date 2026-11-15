@@ -2334,3 +2334,78 @@ fn young_cursor_persistent_flat_immediate_tuple_fast_path() {
 
     owner.close();
 }
+
+#[test]
+fn young_cursor_alloc_byte_list_and_drain_prefix_roundtrip() {
+    let domain = Domain::new();
+    let mut owner = copy_destination(&domain, 25_000, 0);
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+
+    let payload: Vec<u8> = (0..10_000).map(|i| (i % 256) as u8).collect();
+    let (mut list_slot, mut out_of_range_slot, mut improper_slot, empty_slot) =
+        build_young(&mut segment, |cursor| {
+            let proper = cursor.alloc_byte_list(&payload, nil_word())?;
+            let tail_256 = cursor.alloc_cons(ExecutionWord::small(256).unwrap(), nil_word())?;
+            let out_of_range = cursor.alloc_byte_list(b"AB", tail_256)?;
+            let improper = cursor.alloc_byte_list(b"XY", ExecutionWord::small(99).unwrap())?;
+            let empty = cursor.alloc_byte_list(&[], nil_word())?;
+            Ok((proper, out_of_range, improper, empty))
+        })
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(empty_slot, nil_word());
+
+    let mut drained = Vec::new();
+    let mut buf = [0_u8; 512];
+    loop {
+        let count = segment
+            .drain_byte_list_prefix_into(&mut list_slot, &mut buf)
+            .unwrap();
+        if count == 0 {
+            break;
+        }
+        drained.extend_from_slice(&buf[..count]);
+    }
+    assert_eq!(drained, payload);
+    assert_eq!(list_slot, nil_word());
+
+    let mut small_buf = [0_u8; 16];
+    assert_eq!(
+        segment
+            .drain_byte_list_prefix_into(&mut out_of_range_slot, &mut small_buf)
+            .unwrap(),
+        2
+    );
+    assert_eq!(&small_buf[..2], b"AB");
+    assert_eq!(
+        segment
+            .drain_byte_list_prefix_into(&mut out_of_range_slot, &mut small_buf)
+            .unwrap(),
+        0
+    );
+    let mut head_slot = nil_word();
+    assert!(matches!(
+        segment.project_list_cell_into(&mut out_of_range_slot, &mut head_slot),
+        Ok(RegionSetResidentListCell::Cons)
+    ));
+    assert_eq!(head_slot, ExecutionWord::small(256).unwrap());
+
+    assert_eq!(
+        segment
+            .drain_byte_list_prefix_into(&mut improper_slot, &mut small_buf)
+            .unwrap(),
+        2
+    );
+    assert_eq!(&small_buf[..2], b"XY");
+    assert_eq!(
+        segment
+            .drain_byte_list_prefix_into(&mut improper_slot, &mut small_buf)
+            .unwrap(),
+        0
+    );
+    assert_eq!(improper_slot, ExecutionWord::small(99).unwrap());
+
+    owner.close();
+}

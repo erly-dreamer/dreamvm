@@ -3704,6 +3704,18 @@ fn selected_tcp_native_recv<'build>(
     builder.select(result)
 }
 
+/// Raw descriptor receive payload view for direct off-VM term assembly.
+#[doc(hidden)]
+pub enum ClassicTcpRecvDirect<'a> {
+    Data {
+        bytes: &'a [u8],
+        binary_mode: bool,
+        header: u32,
+    },
+    Error(erly_symbols::Atom),
+    Http,
+}
+
 /// Plain result of the original descriptor's accepted passive receive.
 #[doc(hidden)]
 pub struct ClassicTcpRecvResult {
@@ -3713,6 +3725,30 @@ pub struct ClassicTcpRecvResult {
 }
 
 impl ClassicTcpRecvResult {
+    /// Inspect the retained payload without constructing a [`PreparedTermBuildPlan`].
+    #[doc(hidden)]
+    pub fn direct_view(&self) -> ClassicTcpRecvDirect<'_> {
+        match &self.io {
+            RecvIo::Data(Ok(bytes)) => ClassicTcpRecvDirect::Data {
+                bytes,
+                binary_mode: self.binary_mode,
+                header: self.header,
+            },
+            RecvIo::Data(Err(error))
+            | RecvIo::Http {
+                parsed: Err(error), ..
+            } => {
+                let reason = if error.kind() == std::io::ErrorKind::TimedOut {
+                    atom_timeout()
+                } else {
+                    classic_error_atom(error)
+                };
+                ClassicTcpRecvDirect::Error(reason)
+            }
+            RecvIo::Http { parsed: Ok(_), .. } => ClassicTcpRecvDirect::Http,
+        }
+    }
+
     /// Build a retryable raw inet_async result without consuming its host data.
     #[doc(hidden)]
     pub fn build_result<'build>(

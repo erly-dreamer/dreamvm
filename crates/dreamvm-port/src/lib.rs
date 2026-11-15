@@ -142,9 +142,9 @@ pub use selected::{
 
 #[doc(hidden)]
 pub use table::{
-    ActiveInetPortActivity, DetachedPreparedPortOpenCommit, DetachedPreparedPortOpenIdentity,
-    GuardedBusyPortSuspends, GuardedPortDeliveries, GuardedPortMonitorDowns,
-    PendingClassicAsyncAccept, PendingClassicAsyncIo, PortInfoSnapshot,
+    ActiveInetPortActivity, ClassicAsyncIoDirectResult, DetachedPreparedPortOpenCommit,
+    DetachedPreparedPortOpenIdentity, GuardedBusyPortSuspends, GuardedPortDeliveries,
+    GuardedPortMonitorDowns, PendingClassicAsyncAccept, PendingClassicAsyncIo, PortInfoSnapshot,
     PreparedClassicAsyncAcceptSlot, PreparedClassicAsyncAcceptWork, PreparedClassicOperationWork,
     PreparedClassicPortAdmission, PreparedInetPortActivity, PreparedInetPortControl,
     PreparedLinkedDatagramConnect, PreparedLinkedInetControl, PreparedOwnedPortCommand,

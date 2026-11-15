@@ -1265,6 +1265,21 @@ impl ProcessImpl {
             .pop_list_root(scope, source)
     }
 
+    /// Drain consecutive byte cons cells from a retained list root into `buf`.
+    #[doc(hidden)]
+    pub fn drain_resident_yielding_byte_list_prefix(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        list_root: dreamvm_error::YieldingRootId,
+        buf: &mut [u8],
+    ) -> Result<usize, dreamvm_error::YieldingResumeFailure> {
+        self.yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .drain_byte_list_prefix(scope, list_root, buf)
+    }
+
     /// Return the arity of one retained tuple under the exact heap.
     #[doc(hidden)]
     pub fn resident_yielding_tuple_arity(
@@ -1350,6 +1365,51 @@ impl ProcessImpl {
                 let len = usize::try_from(len).map_err(|_| Rejected::InvalidBuiltTerm)?;
                 let head = cursor.alloc_sub_binary(subject_word, start, len)?;
                 list = cursor.alloc_cons(head, list)?;
+            }
+            Ok::<_, YoungAllocError>(list)
+        });
+        match built {
+            Ok(Some(built)) => {
+                self.resident_yielding_build_result_partition(target)
+                    .publish(built);
+                Ok(true)
+            }
+            Ok(None) | Err(Rejected::InvalidBuiltTerm) => Ok(false),
+            Err(Rejected::Allocation) => Err(dreamvm_error::YieldingResumeFailure::Allocation),
+            Err(_) => Err(dreamvm_error::YieldingResumeFailure::Build),
+        }
+    }
+
+    /// Prepend `{pos, len}` 2-tuple pairs in reverse order onto `matches` directly
+    /// in the young heap when capacity fits, returning `Ok(false)` on capacity miss.
+    #[doc(hidden)]
+    pub fn try_prepend_resident_yielding_match_pairs(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        matches: dreamvm_error::YieldingRootId,
+        pairs: &[(u64, u64)],
+    ) -> Result<bool, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_term::{RegionSetTermBuildRejection as Rejected, YoungAllocError};
+        let Some(needed_words) = pairs.len().checked_mul(5) else {
+            return Ok(false);
+        };
+        let target = self.prepare_resident_yielding_build_target(
+            dreamvm_error::YieldingBuildTarget::Retained(matches),
+        )?;
+        let matches_word = {
+            self.yielding_bif
+                .as_ref()
+                .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+                .roots
+                .word(matches)?
+        };
+        let built = scope.with_young_built_term(needed_words, 0, |cursor| {
+            let mut list = matches_word;
+            for &(pos, len) in pairs.iter().rev() {
+                let pos_word = cursor.small(pos as i64)?;
+                let len_word = cursor.small(len as i64)?;
+                let pair = cursor.alloc_tuple_from_slice(&[pos_word, len_word])?;
+                list = cursor.alloc_cons(pair, list)?;
             }
             Ok::<_, YoungAllocError>(list)
         });

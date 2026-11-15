@@ -258,7 +258,9 @@ pub use udp::{
 };
 
 #[doc(hidden)]
-pub use tcp::{ClassicTcpReceiveRequest, ClassicTcpRecvResult, PreparedClassicTcpReceive};
+pub use tcp::{
+    ClassicTcpReceiveRequest, ClassicTcpRecvDirect, ClassicTcpRecvResult, PreparedClassicTcpReceive,
+};
 
 #[doc(hidden)]
 pub use udp::{ClassicDatagramRecvResult, PreparedClassicDatagramReceive};

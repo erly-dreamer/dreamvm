@@ -1861,6 +1861,20 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         result
     }
 
+    fn drain_byte_list_prefix(
+        &mut self,
+        list_root: dreamvm_error::YieldingRootId,
+        buf: &mut [u8],
+    ) -> Result<usize, dreamvm_error::YieldingResumeFailure> {
+        #[cfg(all(test, feature = "beam"))]
+        if subtract_root_tests::targets_subtract(self) {
+            return Ok(0);
+        }
+        self.task
+            .interp
+            .drain_resident_yielding_byte_list_prefix(self.heap_scope, list_root, buf)
+    }
+
     fn tuple_arity(
         &mut self,
         tuple: dreamvm_error::YieldingRootId,
@@ -2497,47 +2511,16 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             return Ok(());
         }
         let max_small = u64::try_from(dreamvm_term::fixnum::FIXNUM_MAX).unwrap_or(0);
-        let all_small = pairs
+        if pairs
             .iter()
-            .all(|&(pos, len)| pos <= max_small && len <= max_small);
-        if all_small
-            && matches!(
-                self.task
-                    .interp
-                    .resident_yielding_etf_term_class(self.heap_scope, matches)?,
-                dreamvm_term::LexicalTermClass::Nil
-            )
-            && let Some(needed_words) = pairs.len().checked_mul(5)
+            .all(|&(pos, len)| pos <= max_small && len <= max_small)
+            && self.task.interp.try_prepend_resident_yielding_match_pairs(
+                self.heap_scope,
+                matches,
+                pairs,
+            )?
         {
-            let word_proof = dreamvm_term::execution_word_proof();
-            let built = self
-                .heap_scope
-                .with_young_built_term(needed_words, 0, |cursor| {
-                    let mut list = word_proof.nil();
-                    for &(pos, len) in pairs.iter().rev() {
-                        let pos_word = cursor.small(pos as i64)?;
-                        let len_word = cursor.small(len as i64)?;
-                        let tuple = cursor.alloc_tuple_from_slice(&[pos_word, len_word])?;
-                        list = cursor.alloc_cons(tuple, list)?;
-                    }
-                    Ok::<_, dreamvm_term::YoungAllocError>(list)
-                })
-                .map_err(|failure| match failure {
-                    RegionSetTermBuildRejection::Allocation => {
-                        dreamvm_error::YieldingResumeFailure::Allocation
-                    }
-                    _ => dreamvm_error::YieldingResumeFailure::Build,
-                })?;
-            if let Some(built) = built {
-                let target = self.task.interp.prepare_resident_yielding_build_target(
-                    dreamvm_error::YieldingBuildTarget::Retained(matches),
-                )?;
-                self.task
-                    .interp
-                    .resident_yielding_build_result_partition(target)
-                    .publish(built);
-                return Ok(());
-            }
+            return Ok(());
         }
         let plan = dreamvm_error::build_prepend_match_pairs_plan(pairs)
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
@@ -2589,17 +2572,6 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         let Some(needed_words) = payload_words.checked_add(3) else {
             return Err(dreamvm_error::YieldingResumeFailure::Build);
         };
-        let write_byte_list =
-            |cursor: &mut dreamvm_term::YoungCursor<'_>,
-             slice: &[u8],
-             mut tail: dreamvm_term::ExecutionWord|
-             -> Result<dreamvm_term::ExecutionWord, dreamvm_term::YoungAllocError> {
-                for &byte in slice.iter().rev() {
-                    let head = cursor.small(i64::from(byte))?;
-                    tail = cursor.alloc_cons(head, tail)?;
-                }
-                Ok(tail)
-            };
         let mut bytes_slot = Some(bytes);
         let built = self
             .heap_scope
@@ -2625,18 +2597,18 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                             prefix[..header_len].copy_from_slice(&owned[..header_len]);
                             owned.drain(..header_len);
                             let tail = cursor.alloc_owned_heap_bitstring(owned, bit_len)?;
-                            write_byte_list(cursor, &prefix[..header_len], tail)?
+                            cursor.alloc_byte_list(&prefix[..header_len], tail)?
                         } else {
                             let tail_bytes = owned.split_off(header_len);
                             let tail = cursor.alloc_owned_heap_bitstring(tail_bytes, bit_len)?;
-                            write_byte_list(cursor, &owned, tail)?
+                            cursor.alloc_byte_list(&owned, tail)?
                         }
                     } else {
                         let tail = cursor.alloc_heap_binary(&owned[header_len..])?;
-                        write_byte_list(cursor, &owned[..header_len], tail)?
+                        cursor.alloc_byte_list(&owned[..header_len], tail)?
                     }
                 } else {
-                    write_byte_list(cursor, &owned, nil_word)?
+                    cursor.alloc_byte_list(&owned, nil_word)?
                 };
                 cursor.alloc_tuple_from_slice(&[ok_word, payload])
             })

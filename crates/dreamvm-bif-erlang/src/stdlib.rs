@@ -7821,6 +7821,50 @@ impl ListToBinaryContinuation {
             self.stack
                 .try_reserve(1)
                 .map_err(|_| YieldingResumeFailure::Allocation)?;
+            if frame.position != IolistPosition::Head
+                && self.result_form != IolistResultForm::Bitstring
+                && self.result_form != IolistResultForm::Size
+            {
+                let mut staged = [0_u8; 4_096];
+                let drain_cap =
+                    ((LIST_TO_BINARY_WORK_PER_SLICE - work).div_ceil(4)).min(staged.len());
+                let drained =
+                    context.drain_byte_list_prefix(frame.root, &mut staged[..drain_cap])?;
+                if drained > 0 {
+                    if self.first_head == Some(frame.root) {
+                        self.first_head = None;
+                    }
+                    self.stack[index].position = IolistPosition::Tail;
+                    if self.phase == ListToBinaryPhase::Size {
+                        if Some(frame.root) == self.top_cursor {
+                            self.top_cells = self
+                                .top_cells
+                                .saturating_add(u8::try_from(drained.min(2)).unwrap_or(2));
+                        }
+                        let Some(size) = self.size.checked_add(drained) else {
+                            return self.system_limit(context, work);
+                        };
+                        let Some(bits) = size.checked_mul(8) else {
+                            return self.system_limit(context, work);
+                        };
+                        let Ok(bits) = u64::try_from(bits) else {
+                            return self.system_limit(context, work);
+                        };
+                        if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
+                            return self.system_limit(context, work);
+                        }
+                        self.size = size;
+                    } else {
+                        self.output
+                            .try_reserve(drained)
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                        self.output.extend_from_slice(&staged[..drained]);
+                        self.count_bytes(drained);
+                    }
+                    work += drained * 4;
+                    continue;
+                }
+            }
             if self.first_head == Some(frame.root) {
                 self.first_head = None;
             }

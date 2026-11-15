@@ -36,7 +36,9 @@ mod inet_async;
 mod linked_datagram_connect;
 pub use linked_datagram_connect::PreparedLinkedDatagramConnect;
 
-pub use inet_async::{PendingClassicAsyncIo, PreparedLinkedInetControl};
+pub use inet_async::{
+    ClassicAsyncIoDirectResult, PendingClassicAsyncIo, PreparedLinkedInetControl,
+};
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;

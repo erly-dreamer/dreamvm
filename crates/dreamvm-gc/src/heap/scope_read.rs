@@ -607,6 +607,22 @@ impl ProcessTermScope<'_> {
         self.region.project_list_cell_into(source_slot, head_slot)
     }
 
+    /// Drain up to `buf.len()` consecutive `[Small(0..=255) | Tail]` direct cons
+    /// cells from `source_slot`, updating `source_slot` to the first unconsumed tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection when cell storage is malformed or not
+    /// joined to this heap owner.
+    #[inline]
+    pub fn drain_byte_list_prefix_into(
+        &mut self,
+        source_slot: &mut ExecutionWord,
+        buf: &mut [u8],
+    ) -> Result<usize, RegionSetTermProjectionRejection> {
+        self.region.drain_byte_list_prefix_into(source_slot, buf)
+    }
+
     /// Copy one resident tuple element into a pre-reserved output slot.
     ///
     /// Returns `Ok(false)` for a non-tuple. Rejection and a non-tuple leave the

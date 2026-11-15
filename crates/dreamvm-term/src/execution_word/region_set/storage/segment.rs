@@ -389,6 +389,22 @@ impl<'o> RegionSetSegment<'o> {
             .project_owner_list_cell_into_in(self.qualified_core(), source_slot, head_slot)
     }
 
+    /// Drain up to `buf.len()` consecutive `[Small(0..=255) | Tail]` direct cons
+    /// cells from `source_slot`, updating `source_slot` to the first unconsumed tail.
+    ///
+    /// # Errors
+    /// Rejects malformed cell storage before updating `source_slot`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn drain_byte_list_prefix_into(
+        &self,
+        source_slot: &mut ExecutionWord,
+        buf: &mut [u8],
+    ) -> Result<usize, RegionSetTermProjectionRejection> {
+        self.owner
+            .drain_byte_list_prefix_into_in(self.qualified_core(), source_slot, buf)
+    }
+
     /// Project one tuple child through the segment's current qualification.
     ///
     /// # Errors

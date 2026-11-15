@@ -1279,20 +1279,6 @@ impl ProcessKernel {
             let caller = caller.clone();
             let listener = listener.clone();
             let from = dreamvm_resources::SelectedMessageFrom::Port(listener.clone());
-            let plan = match PreparedTermBuildPlan::build(0, |builder, roots| {
-                if !roots.is_empty() {
-                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                }
-                let tag = builder.atom(erly_symbols::Atom::known("inet_async"))?;
-                let listener = builder.port(listener)?;
-                let reference = builder.small(i64::from(reference))?;
-                let result = operation.build_result(builder)?;
-                let result = builder.tuple(&[tag, listener, reference, result])?;
-                builder.select_result(result)
-            }) {
-                Ok(plan) => plan,
-                Err(_) => return false,
-            };
             let Some(route) = self
                 .state
                 .prepare_resident_delivery_route(&caller)
@@ -1301,15 +1287,181 @@ impl ProcessKernel {
             else {
                 return false;
             };
-            let (payload, retirement_incident) =
-                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
-                    self.state.term_domain_lease(),
-                    plan,
-                    |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
-                ) {
-                    Ok(value) => value,
-                    Err(_) => return false,
-                };
+            let direct = operation.direct_result();
+            let (payload, retirement_incident) = match direct {
+                None => return false,
+                Some(dreamvm_port::ClassicAsyncIoDirectResult::PlanFallback) => {
+                    let plan = match PreparedTermBuildPlan::build(0, |builder, roots| {
+                        if !roots.is_empty() {
+                            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                        }
+                        let tag = builder.atom(erly_symbols::Atom::known("inet_async"))?;
+                        let listener = builder.port(listener)?;
+                        let reference = builder.small(i64::from(reference))?;
+                        let result = operation.build_result(builder)?;
+                        let result = builder.tuple(&[tag, listener, reference, result])?;
+                        builder.select_result(result)
+                    }) {
+                        Ok(plan) => plan,
+                        Err(_) => return false,
+                    };
+                    match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                        self.state.term_domain_lease(),
+                        plan,
+                        |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                    ) {
+                        Ok(value) => value,
+                        Err(_) => return false,
+                    }
+                }
+                Some(direct_kind) => {
+                    let word_proof = dreamvm_term::execution_word_proof();
+                    let Ok(inet_async_atom) = self.atom_table.intern("inet_async") else {
+                        return false;
+                    };
+                    let Ok(tag_word) = word_proof.atom(inet_async_atom.index()) else {
+                        return false;
+                    };
+                    let Ok(ref_word) = word_proof.small(i64::from(reference)) else {
+                        return false;
+                    };
+                    let built = match direct_kind {
+                        dreamvm_port::ClassicAsyncIoDirectResult::Ok => {
+                            let Ok(ok_atom) = self.atom_table.intern("ok") else {
+                                return false;
+                            };
+                            let Ok(ok_word) = word_proof.atom(ok_atom.index()) else {
+                                return false;
+                            };
+                            dreamvm_gc::ProcessHeap::build_off_vm_young_term(
+                                self.state.term_domain_lease(),
+                                16,
+                                1,
+                                |cursor| {
+                                    let port_word = cursor.alloc_port(&listener)?;
+                                    cursor.alloc_tuple_from_slice(&[
+                                        tag_word, port_word, ref_word, ok_word,
+                                    ])
+                                },
+                            )
+                        }
+                        dreamvm_port::ClassicAsyncIoDirectResult::Error(reason) => {
+                            let Ok(err_atom) = self.atom_table.intern("error") else {
+                                return false;
+                            };
+                            let Ok(reason_atom) = self.atom_table.intern(reason.as_str()) else {
+                                return false;
+                            };
+                            let (Ok(err_word), Ok(reason_word)) = (
+                                word_proof.atom(err_atom.index()),
+                                word_proof.atom(reason_atom.index()),
+                            ) else {
+                                return false;
+                            };
+                            dreamvm_gc::ProcessHeap::build_off_vm_young_term(
+                                self.state.term_domain_lease(),
+                                16,
+                                1,
+                                |cursor| {
+                                    let port_word = cursor.alloc_port(&listener)?;
+                                    let res =
+                                        cursor.alloc_tuple_from_slice(&[err_word, reason_word])?;
+                                    cursor.alloc_tuple_from_slice(&[
+                                        tag_word, port_word, ref_word, res,
+                                    ])
+                                },
+                            )
+                        }
+                        dreamvm_port::ClassicAsyncIoDirectResult::TcpBytes {
+                            bytes,
+                            binary_mode,
+                            header,
+                        } => {
+                            let Ok(ok_atom) = self.atom_table.intern("ok") else {
+                                return false;
+                            };
+                            let Ok(ok_word) = word_proof.atom(ok_atom.index()) else {
+                                return false;
+                            };
+                            let header_len = header as usize;
+                            let (payload_words, extra_cold) = if binary_mode && header_len == 0 {
+                                if bytes.len() <= 64 {
+                                    (2 + bytes.len().div_ceil(8), 0)
+                                } else {
+                                    (6, 1)
+                                }
+                            } else if binary_mode && header_len <= bytes.len() {
+                                let tail_len = bytes.len() - header_len;
+                                let (tail_words, cold) = if tail_len <= 64 {
+                                    (2 + tail_len.div_ceil(8), 0)
+                                } else {
+                                    (6, 1)
+                                };
+                                (
+                                    tail_words.saturating_add(header_len.saturating_mul(2)),
+                                    cold,
+                                )
+                            } else {
+                                (bytes.len().saturating_mul(2), 0)
+                            };
+                            let Some(young_capacity) = payload_words.checked_add(32) else {
+                                return false;
+                            };
+                            dreamvm_gc::ProcessHeap::build_off_vm_young_term(
+                                self.state.term_domain_lease(),
+                                young_capacity,
+                                1 + extra_cold,
+                                |cursor| {
+                                    let port_word = cursor.alloc_port(&listener)?;
+                                    let alloc_bin = |cursor: &mut dreamvm_term::YoungCursor<'_>,
+                                                     slice: &[u8]|
+                                     -> Result<
+                                        dreamvm_term::ExecutionWord,
+                                        dreamvm_term::YoungAllocError,
+                                    > {
+                                        if slice.len() <= 64 {
+                                            cursor.alloc_heap_binary(slice)
+                                        } else {
+                                            let mut owned = Vec::new();
+                                            owned.try_reserve_exact(slice.len()).map_err(|_| {
+                                                RegionSetTermBuildRejection::Allocation
+                                            })?;
+                                            owned.extend_from_slice(slice);
+                                            let bit_len = u64::try_from(owned.len())
+                                                .ok()
+                                                .and_then(|len| len.checked_mul(8))
+                                                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                                            cursor.alloc_owned_heap_bitstring(owned, bit_len)
+                                        }
+                                    };
+                                    let payload = if binary_mode && header_len == 0 {
+                                        alloc_bin(cursor, bytes)?
+                                    } else if binary_mode && header_len <= bytes.len() {
+                                        let tail = alloc_bin(cursor, &bytes[header_len..])?;
+                                        cursor.alloc_byte_list(&bytes[..header_len], tail)?
+                                    } else {
+                                        cursor.alloc_byte_list(bytes, word_proof.nil())?
+                                    };
+                                    let res = cursor.alloc_tuple_from_slice(&[ok_word, payload])?;
+                                    cursor.alloc_tuple_from_slice(&[
+                                        tag_word, port_word, ref_word, res,
+                                    ])
+                                },
+                            )
+                        }
+                        dreamvm_port::ClassicAsyncIoDirectResult::PlanFallback => unreachable!(),
+                    };
+                    match built {
+                        Ok(value) => value,
+                        Err(retirement_incident) => {
+                            if retirement_incident {
+                                tracing::error!(target: "dreamvm_sched::generated_message", "async accept payload build contained owner retirement panic");
+                            }
+                            return false;
+                        }
+                    }
+                }
+            };
             if retirement_incident {
                 tracing::error!(target: "dreamvm_sched::generated_message", "async accept payload build contained owner retirement panic");
             }

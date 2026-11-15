@@ -591,6 +591,55 @@ impl<'seg> YoungCursor<'seg> {
         Ok((root, start))
     }
 
+    /// Allocate a proper or improper list of byte small integers chained onto `tail`.
+    ///
+    /// # Errors
+    /// Rejects an invalid tail or insufficient vacant capacity.
+    pub fn alloc_byte_list(
+        &mut self,
+        bytes: &[u8],
+        tail: ExecutionWord,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        self.qualify(&[tail])?;
+        if bytes.is_empty() {
+            return Ok(tail);
+        }
+        let (root, start) = self.reserve_list_spine(bytes.len())?;
+        let end = start + bytes.len() * 2;
+        let words = &mut self.core_mut().young.words[start..end];
+        for (pair, &byte) in words.chunks_exact_mut(2).zip(bytes) {
+            let small = ExecutionWord::small(i64::from(byte))
+                .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+            pair[0] = ObjectStorageWord::execution(small);
+        }
+        if tail != ExecutionWord::nil() {
+            words[words.len() - 1] = ObjectStorageWord::execution(tail);
+        }
+        Ok(root)
+    }
+
+    /// Allocate one port identity record in cold storage.
+    ///
+    /// # Errors
+    /// Rejects foreign-VM ports, allocation failure, or insufficient cold slots.
+    pub fn alloc_port(&mut self, identity: &crate::Port) -> Result<ExecutionWord, YoungAllocError> {
+        if identity
+            .internal_domain()
+            .is_some_and(|vm| !self.core().marker.belongs_to_vm(vm))
+        {
+            return Err(RegionSetTermBuildRejection::PortIdentity.into());
+        }
+        let vm = self
+            .core()
+            .marker
+            .current_encode_identity_domain()
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        let identity = identity
+            .retained_in(&vm)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.alloc_cold_record(ColdRecord::Port(ResidentPortDescriptor { identity }))
+    }
+
     /// Append a finite float as a header and one raw payload word.
     ///
     /// # Errors

@@ -10077,6 +10077,34 @@ impl RegionSetOwner {
         Self::build_empty(lease)
     }
 
+    /// Build an empty owner with explicit young and cold capacities.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed term-domain, allocation, or layout rejection before
+    /// publishing an owner.
+    #[doc(hidden)]
+    pub fn new_with_capacity(
+        lease: &SchedulerTermLease,
+        young_capacity: usize,
+        cold_capacity: usize,
+    ) -> Result<Self, RegionSetOwnerBuildRejection> {
+        let marker = lease
+            .mint_publication_target_marker()
+            .map_err(RegionSetOwnerBuildRejection::TermDomain)?;
+        #[cfg(test)]
+        update_test_lifecycle(|snapshot| snapshot.allocation_attempts += 1);
+        let defaults = CanonicalDescriptor::default();
+        let descriptor = CanonicalDescriptor {
+            young_capacity: young_capacity.max(defaults.young_capacity),
+            cold_capacity: cold_capacity.max(defaults.cold_capacity),
+            ..defaults
+        };
+        let core = RegionSetCore::prepare(marker, descriptor, capture_allocator())
+            .map_err(map_empty_build_rejection)?;
+        Ok(Self { core: Some(core) })
+    }
+
     /// Mint the nil value under this exact process owner.
     ///
     /// The returned word is inert. It does not carry owner access and remains
