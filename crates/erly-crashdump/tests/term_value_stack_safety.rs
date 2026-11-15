@@ -351,6 +351,14 @@ fn deep_mixed_debug_is_safe_on_a_128_kib_stack() {
 }
 
 #[test]
+fn alternate_debug_is_deliberately_compact() {
+    let sample = golden_sample();
+    assert_eq!(format!("{sample:#?}"), format!("{sample:?}"));
+    let term = deep_mixed(TermValue::Atom("leaf".to_string()), 25);
+    assert_eq!(format!("{term:#?}"), format!("{term:?}"));
+}
+
+#[test]
 fn wide_tuple_stays_linear() {
     let term = TermValue::Tuple(
         std::iter::repeat_with(|| TermValue::Nil)

@@ -1313,11 +1313,13 @@ pub struct FunEntry {
 /// heap entries, and elsewhere. The encoding is the custom text
 /// format produced by `erts/emulator/beam/erl_process_dump.c`,
 /// distinct from ETF and from canonical Erlang source. Each variant
-/// below documents the tag that produces it. Destruction and cloning
-/// use explicit work stacks so deeply nested values do not consume
-/// the Rust call stack.
+/// below documents the tag that produces it. Clone, equality, debug
+/// formatting, and destruction use explicit work stacks so deeply
+/// nested values do not consume the Rust call stack. Debug output is
+/// always compact: `{:#?}` deliberately produces the same
+/// representation as `{:?}`. The serde derives stay recursive;
+/// stack-safety of serialisation is out of scope.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, PartialEq)]
 pub enum TermValue {
     /// Atom (`A<hex_len>:<utf8_bytes>`).
     Atom(String),

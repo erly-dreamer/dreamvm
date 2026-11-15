@@ -1,12 +1,16 @@
-//! Iterative destruction and cloning for [`TermValue`].
+//! Iterative destruction, cloning, equality and formatting for
+//! [`TermValue`].
 //!
 //! The recursive variants (`Cons`, `Tuple`, `Map`) nest through `Box`
-//! and `Vec`, so the compiler-generated drop glue, `Clone` and (in the
-//! sibling trait impls) equality and formatting recurse one Rust frame
-//! per nesting level. A crafted or genuinely deep crash dump then
-//! overflows the thread stack and aborts the process. The impls here
-//! walk the same shapes on explicit work stacks, mirroring the
-//! `erly-etf` `Term` implementation that solved this for ETF terms.
+//! and `Vec`, so the compiler-generated drop glue and the derived
+//! `Clone`, `PartialEq` and `Debug` impls recurse one Rust frame per
+//! nesting level. A crafted or genuinely deep crash dump then overflows
+//! the thread stack and aborts the process. The impls here walk the
+//! same shapes on explicit work stacks, mirroring the `erly-etf` `Term`
+//! implementation that solved this for ETF terms. Serde stays derived
+//! (recursive) and is out of scope here.
+
+use std::fmt;
 
 use crate::types::TermValue;
 
@@ -303,4 +307,415 @@ fn clone_leaf(term: &TermValue) -> Option<TermValue> {
         TermValue::InfoString(value) => TermValue::InfoString(value.clone()),
         TermValue::Cons(..) | TermValue::Tuple(_) | TermValue::Map(_) => return None,
     })
+}
+
+impl PartialEq for TermValue {
+    fn eq(&self, other: &Self) -> bool {
+        term_values_equal(self, other)
+    }
+}
+
+enum EqFrame<'a> {
+    Terms {
+        left: &'a [TermValue],
+        right: &'a [TermValue],
+        next: usize,
+    },
+    Cons {
+        left_head: &'a TermValue,
+        left_tail: &'a TermValue,
+        right_head: &'a TermValue,
+        right_tail: &'a TermValue,
+        next: usize,
+    },
+    Map {
+        left: &'a [(TermValue, TermValue)],
+        right: &'a [(TermValue, TermValue)],
+        next: usize,
+        value: bool,
+    },
+}
+
+enum EqStep<'a> {
+    Pair(&'a TermValue, &'a TermValue),
+    Done,
+}
+
+impl<'a> EqFrame<'a> {
+    fn next(&mut self) -> EqStep<'a> {
+        match self {
+            Self::Terms { left, right, next } => {
+                let Some(left) = left.get(*next) else {
+                    return EqStep::Done;
+                };
+                let right = &right[*next];
+                *next += 1;
+                EqStep::Pair(left, right)
+            }
+            Self::Cons {
+                left_head,
+                left_tail,
+                right_head,
+                right_tail,
+                next,
+            } => {
+                let (left, right) = match *next {
+                    0 => (*left_head, *right_head),
+                    1 => (*left_tail, *right_tail),
+                    _ => return EqStep::Done,
+                };
+                *next += 1;
+                EqStep::Pair(left, right)
+            }
+            Self::Map {
+                left,
+                right,
+                next,
+                value,
+            } => {
+                let Some((left_key, left_value)) = left.get(*next) else {
+                    return EqStep::Done;
+                };
+                let (right_key, right_value) = &right[*next];
+                if *value {
+                    *value = false;
+                    *next += 1;
+                    EqStep::Pair(left_value, right_value)
+                } else {
+                    *value = true;
+                    EqStep::Pair(left_key, right_key)
+                }
+            }
+        }
+    }
+}
+
+fn next_eq_pair<'a>(frames: &mut Vec<EqFrame<'a>>) -> EqStep<'a> {
+    while let Some(frame) = frames.last_mut() {
+        match frame.next() {
+            EqStep::Done => {
+                frames.pop();
+            }
+            step => return step,
+        }
+    }
+    EqStep::Done
+}
+
+fn term_values_equal(left: &TermValue, right: &TermValue) -> bool {
+    let mut frames = Vec::new();
+    let mut current = Some((left, right));
+
+    while let Some((left, right)) = current {
+        let equal = match (left, right) {
+            (TermValue::Atom(left), TermValue::Atom(right)) => left == right,
+            (TermValue::SmallInt(left), TermValue::SmallInt(right)) => left == right,
+            (TermValue::BigInt(left), TermValue::BigInt(right)) => left == right,
+            (TermValue::Float(left), TermValue::Float(right)) => left == right,
+            (TermValue::Nil, TermValue::Nil) => true,
+            (TermValue::Cons(left_head, left_tail), TermValue::Cons(right_head, right_tail)) => {
+                frames.push(EqFrame::Cons {
+                    left_head,
+                    left_tail,
+                    right_head,
+                    right_tail,
+                    next: 0,
+                });
+                true
+            }
+            (TermValue::Tuple(left), TermValue::Tuple(right)) => {
+                if left.len() != right.len() {
+                    false
+                } else {
+                    frames.push(EqFrame::Terms {
+                        left,
+                        right,
+                        next: 0,
+                    });
+                    true
+                }
+            }
+            (TermValue::Map(left), TermValue::Map(right)) => {
+                if left.len() != right.len() {
+                    false
+                } else {
+                    frames.push(EqFrame::Map {
+                        left,
+                        right,
+                        next: 0,
+                        value: false,
+                    });
+                    true
+                }
+            }
+            (
+                TermValue::Pid {
+                    node: left_node,
+                    id: left_id,
+                    serial: left_serial,
+                },
+                TermValue::Pid {
+                    node: right_node,
+                    id: right_id,
+                    serial: right_serial,
+                },
+            ) => left_node == right_node && left_id == right_id && left_serial == right_serial,
+            (
+                TermValue::Port {
+                    node: left_node,
+                    id: left_id,
+                },
+                TermValue::Port {
+                    node: right_node,
+                    id: right_id,
+                },
+            ) => left_node == right_node && left_id == right_id,
+            (TermValue::Binary(left), TermValue::Binary(right)) => left == right,
+            (TermValue::ExternalFormat(left), TermValue::ExternalFormat(right)) => left == right,
+            (TermValue::HeapPointer(left), TermValue::HeapPointer(right)) => left == right,
+            (TermValue::InfoString(left), TermValue::InfoString(right)) => left == right,
+            _ => false,
+        };
+
+        if !equal {
+            return false;
+        }
+        current = match next_eq_pair(&mut frames) {
+            EqStep::Pair(left, right) => Some((left, right)),
+            EqStep::Done => None,
+        };
+    }
+
+    true
+}
+
+impl fmt::Debug for TermValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        format_term_value(self, f)
+    }
+}
+
+enum DebugFrame<'a> {
+    Cons {
+        head: &'a TermValue,
+        tail: &'a TermValue,
+        next: usize,
+    },
+    Tuple {
+        elements: &'a [TermValue],
+        next: usize,
+    },
+    Map {
+        pairs: &'a [(TermValue, TermValue)],
+        next: usize,
+        phase: PairPhase,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum PairPhase {
+    Key,
+    Value,
+    Close,
+}
+
+impl<'a> DebugFrame<'a> {
+    fn next_child(
+        &mut self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> Result<Option<&'a TermValue>, fmt::Error> {
+        match self {
+            Self::Cons { head, tail, next } => match *next {
+                0 => {
+                    *next = 1;
+                    Ok(Some(*head))
+                }
+                1 => {
+                    *next = 2;
+                    f.write_str(", ")?;
+                    Ok(Some(*tail))
+                }
+                _ => {
+                    f.write_str(")")?;
+                    Ok(None)
+                }
+            },
+            Self::Tuple { elements, next } => {
+                if let Some(child) = elements.get(*next) {
+                    if *next != 0 {
+                        f.write_str(", ")?;
+                    }
+                    *next += 1;
+                    Ok(Some(child))
+                } else {
+                    f.write_str("])")?;
+                    Ok(None)
+                }
+            }
+            Self::Map { pairs, next, phase } => loop {
+                match phase {
+                    PairPhase::Key => {
+                        let Some((key, _)) = pairs.get(*next) else {
+                            f.write_str("])")?;
+                            return Ok(None);
+                        };
+                        if *next != 0 {
+                            f.write_str(", ")?;
+                        }
+                        f.write_str("(")?;
+                        *phase = PairPhase::Value;
+                        return Ok(Some(key));
+                    }
+                    PairPhase::Value => {
+                        f.write_str(", ")?;
+                        *phase = PairPhase::Close;
+                        return Ok(Some(&pairs[*next].1));
+                    }
+                    PairPhase::Close => {
+                        f.write_str(")")?;
+                        *next += 1;
+                        *phase = PairPhase::Key;
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn write_compact_debug<T: fmt::Debug + ?Sized>(
+    f: &mut fmt::Formatter<'_>,
+    value: &T,
+) -> fmt::Result {
+    // A nested formatting argument has its own flags. In particular, it keeps
+    // leaf carriers compact when the outer TermValue was requested with `{:#?}`.
+    write!(f, "{value:?}")
+}
+
+fn begin_debug_term<'a>(
+    term: &'a TermValue,
+    f: &mut fmt::Formatter<'_>,
+) -> Result<Option<DebugFrame<'a>>, fmt::Error> {
+    match term {
+        TermValue::Atom(value) => {
+            f.write_str("Atom(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        TermValue::SmallInt(value) => {
+            f.write_str("SmallInt(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        TermValue::BigInt(value) => {
+            f.write_str("BigInt(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        TermValue::Float(value) => {
+            f.write_str("Float(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        TermValue::Nil => {
+            f.write_str("Nil")?;
+            Ok(None)
+        }
+        TermValue::Cons(head, tail) => {
+            f.write_str("Cons(")?;
+            Ok(Some(DebugFrame::Cons {
+                head,
+                tail,
+                next: 0,
+            }))
+        }
+        TermValue::Tuple(elements) => {
+            f.write_str("Tuple([")?;
+            Ok(Some(DebugFrame::Tuple { elements, next: 0 }))
+        }
+        TermValue::Map(pairs) => {
+            f.write_str("Map([")?;
+            Ok(Some(DebugFrame::Map {
+                pairs,
+                next: 0,
+                phase: PairPhase::Key,
+            }))
+        }
+        TermValue::Pid { node, id, serial } => {
+            f.write_str("Pid { node: ")?;
+            write_compact_debug(f, node)?;
+            f.write_str(", id: ")?;
+            write_compact_debug(f, id)?;
+            f.write_str(", serial: ")?;
+            write_compact_debug(f, serial)?;
+            f.write_str(" }")?;
+            Ok(None)
+        }
+        TermValue::Port { node, id } => {
+            f.write_str("Port { node: ")?;
+            write_compact_debug(f, node)?;
+            f.write_str(", id: ")?;
+            write_compact_debug(f, id)?;
+            f.write_str(" }")?;
+            Ok(None)
+        }
+        TermValue::Binary(value) => {
+            f.write_str("Binary(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        TermValue::ExternalFormat(value) => {
+            f.write_str("ExternalFormat(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        TermValue::HeapPointer(value) => {
+            f.write_str("HeapPointer(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+        TermValue::InfoString(value) => {
+            f.write_str("InfoString(")?;
+            write_compact_debug(f, value)?;
+            f.write_str(")")?;
+            Ok(None)
+        }
+    }
+}
+
+fn format_term_value(root: &TermValue, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let mut parents = Vec::new();
+    let mut active = None;
+    let mut current = Some(root);
+
+    loop {
+        if let Some(term) = current.take()
+            && let Some(mut frame) = begin_debug_term(term, f)?
+            && let Some(child) = frame.next_child(f)?
+        {
+            if let Some(parent) = active.take() {
+                parents.push(parent);
+            }
+            active = Some(frame);
+            current = Some(child);
+            continue;
+        }
+
+        loop {
+            let Some(frame) = active.as_mut() else {
+                return Ok(());
+            };
+            if let Some(child) = frame.next_child(f)? {
+                current = Some(child);
+                break;
+            }
+            active = parents.pop();
+        }
+    }
 }
