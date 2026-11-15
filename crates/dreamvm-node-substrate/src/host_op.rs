@@ -1550,15 +1550,14 @@ impl HostOpSender {
         let wrapped = HostOp::Resident {
             subject,
             generation,
-            op: ResidentHostOp::ReplySource { target, source },
+            op: Box::new(ResidentHostOp::ReplySource { target, source }),
         };
         self.send_recover(wrapped).map_err(|rejected| {
             let rejected = rejected.into_op();
-            let HostOp::Resident {
-                op: ResidentHostOp::ReplySource { target, source },
-                ..
-            } = rejected
-            else {
+            let HostOp::Resident { op, .. } = rejected else {
+                unreachable!("the selected host reply lane returns its exact source")
+            };
+            let ResidentHostOp::ReplySource { target, source } = *op else {
                 unreachable!("the selected host reply lane returns its exact source")
             };
             (target, source)
@@ -2155,6 +2154,18 @@ pub enum SelectedNativeTimerDestination {
     Name(Atom),
 }
 
+/// Payload for a boxed [`HostOp::ClassicDriverFailed`] carrier.
+#[doc(hidden)]
+#[cfg(feature = "beam")]
+#[derive(Debug)]
+pub struct ClassicDriverFailedOp {
+    pub port: dreamvm_term::Port,
+    pub reason: Option<erly_symbols::Atom>,
+    pub emit_closed: bool,
+    pub closed_receipt: Option<dreamvm_resources::socket_delivery::ClosedSocketNoticeReceipt>,
+    pub closed_notice: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+}
+
 /// A typed effect a native host queues for the scheduler's process-runtime
 /// drain.
 ///
@@ -2162,11 +2173,10 @@ pub enum SelectedNativeTimerDestination {
 /// stays off-thread, while authoritative reads use
 /// [`SubstrateQuery`](crate::SubstrateQuery). The variants also cover public
 /// process effects, off-VM calls and eval, and native callbacks into BEAM.
-
 #[derive(Debug)]
 #[allow(
     clippy::large_enum_variant,
-    reason = "the original admitted Home source crosses the existing ingress without another allocation"
+    reason = "inline small ingress variants avoid extra heap allocation"
 )]
 pub enum HostOp {
     /// Direct Port trace mutation, ordered at the original Home head.
@@ -2178,19 +2188,19 @@ pub enum HostOp {
     /// This is driver trace output, never a port_command or SEND trace event.
     #[doc(hidden)]
     #[cfg(feature = "beam")]
-    SelectedPortTraceFrame(crate::selected_port_trace::SelectedPortTraceFrame),
+    SelectedPortTraceFrame(Box<crate::selected_port_trace::SelectedPortTraceFrame>),
 
     /// Sole prepared operation serving the original canonical Port home.
     /// The owner retains this same FIFO head while its target grant waits.
     /// The caller retains its interpreter request and argument roots.
     #[doc(hidden)]
     #[cfg(feature = "beam")]
-    SelectedPortHome(crate::selected_port_home::SelectedPortHomeRequest),
+    SelectedPortHome(Box<crate::selected_port_home::SelectedPortHomeRequest>),
 
     /// Final original-Home name publication, retaining the original transaction.
     #[doc(hidden)]
     #[cfg(feature = "beam")]
-    SelectedPortName(crate::selected_port_home::SelectedPortNameRequest),
+    SelectedPortName(Box<crate::selected_port_home::SelectedPortNameRequest>),
 
     /// Original classic driver terminal on its captured Port-table home.
     /// The original head can retain an unpublished Closed notice and its
@@ -2198,13 +2208,7 @@ pub enum HostOp {
     /// The scheduler qualifies the exact full Port before canonical close.
     #[doc(hidden)]
     #[cfg(feature = "beam")]
-    ClassicDriverFailed {
-        port: dreamvm_term::Port,
-        reason: Option<erly_symbols::Atom>,
-        emit_closed: bool,
-        closed_receipt: Option<dreamvm_resources::socket_delivery::ClosedSocketNoticeReceipt>,
-        closed_notice: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
-    },
+    ClassicDriverFailed(Box<ClassicDriverFailedOp>),
 
     /// One generation-bound resident effect awaiting owner-side validation.
     Resident {
@@ -2213,7 +2217,7 @@ pub enum HostOp {
         /// Directory generation that owns the effect authority.
         generation: DirectoryGeneration,
         /// Semantic effect whose subject cannot be supplied by the caller.
-        op: ResidentHostOp,
+        op: Box<ResidentHostOp>,
     },
 
     /// Source-free selected send from an off-VM [`EvalHandle`](crate::EvalHandle).
@@ -2676,6 +2680,8 @@ pub enum HostOp {
         ack: QuiescenceAck,
     },
 }
+
+const _: () = assert!(core::mem::size_of::<HostOp>() <= 144);
 
 /// Generation-bound effects one seated resident may issue.
 ///
@@ -3460,13 +3466,13 @@ impl ResidentLane for SubjectLane<'_> {
             .send_recover(HostOp::Resident {
                 subject: self.subject.clone(),
                 generation,
-                op,
+                op: Box::new(op),
             })
             .map_err(|rejected| {
                 let HostOp::Resident { op, .. } = rejected.into_op() else {
                     unreachable!("the resident lane returns its exact wrapper")
                 };
-                LaneRejection::Closed(Box::new(op))
+                LaneRejection::Closed(op)
             })
     }
 }
@@ -3480,13 +3486,13 @@ impl ResidentLane for ResidentHostEffects {
             .send_recover(HostOp::Resident {
                 subject: self.pid.clone(),
                 generation: self.generation,
-                op,
+                op: Box::new(op),
             })
             .map_err(|rejected| {
                 let HostOp::Resident { op, .. } = rejected.into_op() else {
                     unreachable!("the resident lane returns its exact wrapper")
                 };
-                LaneRejection::Closed(Box::new(op))
+                LaneRejection::Closed(op)
             })
     }
 }
@@ -3682,13 +3688,13 @@ impl ResidentHostEffects {
         let wrapped = HostOp::Resident {
             subject: self.pid.clone(),
             generation: self.generation,
-            op,
+            op: Box::new(op),
         };
         self.sender.send_recover(wrapped).map_err(|rejected| {
             let HostOp::Resident { op, .. } = rejected.into_op() else {
                 unreachable!("terminal recovery returns the exact resident wrapper")
             };
-            ResidentHostOpRejected(Some(Box::new(op)))
+            ResidentHostOpRejected(Some(op))
         })
     }
 
@@ -3773,14 +3779,13 @@ impl ResidentHostEffects {
             .send_recover(HostOp::Resident {
                 subject: self.pid.clone(),
                 generation: self.generation,
-                op: ResidentHostOp::HostedCallbackSendSource { dest, source },
+                op: Box::new(ResidentHostOp::HostedCallbackSendSource { dest, source }),
             })
             .map_err(|rejected| {
-                let HostOp::Resident {
-                    op: ResidentHostOp::HostedCallbackSendSource { source, .. },
-                    ..
-                } = rejected.into_op()
-                else {
+                let HostOp::Resident { op, .. } = rejected.into_op() else {
+                    unreachable!("callback send retains its exact source envelope")
+                };
+                let ResidentHostOp::HostedCallbackSendSource { source, .. } = *op else {
                     unreachable!("callback send retains its exact source envelope")
                 };
                 source
@@ -3797,7 +3802,7 @@ impl ResidentHostEffects {
             .send_recover(HostOp::Resident {
                 subject: self.pid.clone(),
                 generation: self.generation,
-                op: ResidentHostOp::HostedCallbackCancelNativeTimer { ref_ },
+                op: Box::new(ResidentHostOp::HostedCallbackCancelNativeTimer { ref_ }),
             })
             .map_err(|rejected| {
                 let HostOp::Resident { op, .. } = rejected.into_op() else {

@@ -1294,9 +1294,25 @@ impl ExactChildCleanup {
             && !self.drive_allowed()
     }
 }
+#[cfg(feature = "beam")]
+pub(crate) struct BeamBirthRequest {
+    pub(crate) source: SelectedBeamBirthSource,
+    pub(crate) reply: tokio::sync::oneshot::Sender<SelectedBeamBirthReply>,
+}
+
+pub(crate) struct AdmitChildRequest {
+    pub(crate) opts: SpawnOpts,
+    pub(crate) builder: ChildBuilder,
+    pub(crate) runtime_receiver: ResidentRuntimeReceiver,
+    pub(crate) ready_link: Option<ReadyLinkAuthority>,
+    pub(crate) ready_link_witness: Option<ProcessLinkWitness>,
+    pub(crate) requester: Option<Box<ChildRequester>>,
+    pub(crate) reply: SpawnChildReply,
+}
+
 #[allow(
     clippy::large_enum_variant,
-    reason = "the admitted move-only source stays inline without a new fallible allocation"
+    reason = "inline small ingress variants avoid extra heap allocation"
 )]
 pub(crate) enum SpawnChildRequestKind {
     #[cfg(feature = "beam")]
@@ -1307,19 +1323,8 @@ pub(crate) enum SpawnChildRequestKind {
         acknowledgement: SelectedBeamBirthAcknowledgement,
     },
     #[cfg(feature = "beam")]
-    BeamBirth {
-        source: SelectedBeamBirthSource,
-        reply: tokio::sync::oneshot::Sender<SelectedBeamBirthReply>,
-    },
-    Admit {
-        opts: SpawnOpts,
-        builder: ChildBuilder,
-        runtime_receiver: ResidentRuntimeReceiver,
-        ready_link: Option<ReadyLinkAuthority>,
-        ready_link_witness: Option<ProcessLinkWitness>,
-        requester: Option<Box<ChildRequester>>,
-        reply: SpawnChildReply,
-    },
+    BeamBirth(Box<BeamBirthRequest>),
+    Admit(Box<AdmitChildRequest>),
     Close {
         retired_release: Option<SelectedStartupRelease>,
         pid: Pid,
@@ -1364,6 +1369,8 @@ pub(crate) enum SpawnChildRequestKind {
 /// [`ChildReceipt`] cleanup owner through the initialization handshake.
 pub struct SpawnChildRequest(SpawnChildRequestKind);
 
+const _: () = assert!(core::mem::size_of::<SpawnChildRequest>() <= 208);
+
 impl SpawnChildRequest {
     pub(crate) fn from_kind(kind: SpawnChildRequestKind) -> Self {
         Self(kind)
@@ -1375,7 +1382,9 @@ impl SpawnChildRequest {
     ) -> (Self, tokio::sync::oneshot::Receiver<SelectedBeamBirthReply>) {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         (
-            Self(SpawnChildRequestKind::BeamBirth { source, reply }),
+            Self(SpawnChildRequestKind::BeamBirth(Box::new(
+                BeamBirthRequest { source, reply },
+            ))),
             receiver,
         )
     }
@@ -1393,7 +1402,7 @@ impl SpawnChildRequest {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         let acceptance = ChildRequestAcceptance::pending();
         (
-            Self(SpawnChildRequestKind::Admit {
+            Self(SpawnChildRequestKind::Admit(Box::new(AdmitChildRequest {
                 opts,
                 builder,
                 runtime_receiver,
@@ -1404,7 +1413,7 @@ impl SpawnChildRequest {
                     reply,
                     acceptance: Arc::clone(&acceptance),
                 },
-            }),
+            }))),
             ChildReplyFuture {
                 receiver,
                 acceptance,
@@ -1425,7 +1434,7 @@ impl SpawnChildRequest {
         let (reply, receiver) = std::sync::mpsc::channel();
         let acceptance = ChildRequestAcceptance::pending();
         (
-            Self(SpawnChildRequestKind::Admit {
+            Self(SpawnChildRequestKind::Admit(Box::new(AdmitChildRequest {
                 opts,
                 builder,
                 runtime_receiver,
@@ -1436,7 +1445,7 @@ impl SpawnChildRequest {
                     reply,
                     acceptance: Arc::clone(&acceptance),
                 },
-            }),
+            }))),
             ChildReplyReceiver {
                 receiver,
                 acceptance,
@@ -1468,26 +1477,25 @@ impl SpawnChildRequest {
 
     fn bind_requester(mut self, requester: ChildRequester, ready_link: bool) -> Self {
         match &mut self.0 {
-            SpawnChildRequestKind::Admit {
-                requester: slot,
-                ready_link: link,
-                ..
-            } => {
-                assert!(slot.is_none(), "one child request has one exact requester");
+            SpawnChildRequestKind::Admit(admit) => {
                 assert!(
-                    link.is_none(),
+                    admit.requester.is_none(),
+                    "one child request has one exact requester"
+                );
+                assert!(
+                    admit.ready_link.is_none(),
                     "an unbound request cannot carry a ready link"
                 );
                 if ready_link {
-                    *link = Some(ReadyLinkAuthority {
+                    admit.ready_link = Some(ReadyLinkAuthority {
                         observed: requester.observed.clone(),
                         directory: Arc::clone(&requester.directory),
                     });
                 }
-                *slot = Some(Box::new(requester));
+                admit.requester = Some(Box::new(requester));
             }
             #[cfg(feature = "beam")]
-            SpawnChildRequestKind::BeamBirth { .. }
+            SpawnChildRequestKind::BeamBirth(_)
             | SpawnChildRequestKind::BeamBirthRelease { .. } => {
                 panic!("BEAM birth already carries its exact requester route")
             }
@@ -6974,5 +6982,12 @@ mod tests {
         ));
         assert!(!built.load(Ordering::SeqCst));
         assert_eq!(destination.test_resident_count(), resident_count);
+    }
+
+    #[test]
+    fn cut1_spawn_child_request_size_bound() {
+        let bytes = core::mem::size_of::<SpawnChildRequest>();
+        println!("SpawnChildRequest={bytes}");
+        assert!(bytes <= 208);
     }
 }

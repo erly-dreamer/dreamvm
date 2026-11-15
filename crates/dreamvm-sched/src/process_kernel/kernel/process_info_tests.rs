@@ -171,8 +171,18 @@ fn take_completion(
             HostOp::Resident {
                 subject,
                 generation,
-                op: dreamvm_node_substrate::ResidentHostOp::ProcessInfoProbeCompleted(completion),
+                op,
             } if &subject == caller => {
+                let dreamvm_node_substrate::ResidentHostOp::ProcessInfoProbeCompleted(completion) =
+                    *op
+                else {
+                    other.push(HostOp::Resident {
+                        subject,
+                        generation,
+                        op,
+                    });
+                    continue;
+                };
                 assert!(selected.is_none());
                 selected = Some((generation, completion));
             }
@@ -254,8 +264,10 @@ fn moving_process_info_caller_retains_same_ready_root_and_allowance_through_refu
                 .send(HostOp::Resident {
                     subject: caller.clone(),
                     generation,
-                    op: dreamvm_node_substrate::ResidentHostOp::ProcessInfoProbeCompleted(
-                        completion
+                    op: Box::new(
+                        dreamvm_node_substrate::ResidentHostOp::ProcessInfoProbeCompleted(
+                            completion
+                        ),
                     ),
                 })
                 .is_ok()
@@ -263,10 +275,10 @@ fn moving_process_info_caller_retains_same_ready_root_and_allowance_through_refu
         let _ = schedulers[source].run_one();
         let head = schedulers[source].kernel.pending_selected_host_relationship.as_ref()
             .expect("the actual control drain must retain Ready while the caller is Moving, including on an offline physical home");
-        let Some(HostOp::Resident {
-            op: dreamvm_node_substrate::ResidentHostOp::ProcessInfoProbeCompleted(retained),
-            ..
-        }) = head.0.as_ref()
+        let Some(HostOp::Resident { op, .. }) = head.0.as_ref() else {
+            panic!("the actual original envelope must own the cutoff");
+        };
+        let dreamvm_node_substrate::ResidentHostOp::ProcessInfoProbeCompleted(retained) = &**op
         else {
             panic!("the actual original envelope must own the cutoff");
         };
@@ -302,8 +314,10 @@ fn moving_process_info_caller_retains_same_ready_root_and_allowance_through_refu
                 .send(HostOp::Resident {
                     subject: caller.clone(),
                     generation,
-                    op: dreamvm_node_substrate::ResidentHostOp::ProcessInfoProbeCompleted(
-                        completion
+                    op: Box::new(
+                        dreamvm_node_substrate::ResidentHostOp::ProcessInfoProbeCompleted(
+                            completion
+                        ),
                     ),
                 })
                 .is_ok()

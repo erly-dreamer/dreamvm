@@ -1613,7 +1613,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 SubstrateQuery::AllocatorObservation {
                     domain: domain.clone(),
                     home,
-                    delivery,
+                    delivery: Box::new(delivery),
                     reply: reply.into(),
                 },
             ));

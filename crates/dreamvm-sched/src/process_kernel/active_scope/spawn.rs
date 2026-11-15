@@ -1217,11 +1217,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         pending.phase = Phase::AwaitTarget(receiver);
                     }
                     Err(error) => {
-                        let SpawnChildRequestKind::BeamBirth { source, .. } =
+                        let SpawnChildRequestKind::BeamBirth(request) =
                             error.into_request().into_kind()
                         else {
                             unreachable!("birth enqueue returns its original request");
                         };
+                        let source = request.source;
                         // Unbounded ingress refuses only a sealed or
                         // disconnected target owner. Settle system_limit;
                         // retrying this endpoint cannot admit a child.

@@ -2122,12 +2122,15 @@ fn supervised_task_panic_with_exit_route_pushes_rust_panic_terminate() {
         HostOp::Resident {
             subject,
             generation: found_generation,
-            op:
-                ResidentHostOp::SupervisedHostTaskStopped {
-                    role: dreamvm_node_substrate::SupervisedHostTaskRole::TerminalProducer,
-                    outcome,
-                },
+            op,
         } => {
+            let ResidentHostOp::SupervisedHostTaskStopped {
+                role: dreamvm_node_substrate::SupervisedHostTaskRole::TerminalProducer,
+                outcome,
+            } = *op
+            else {
+                panic!("expected one exact supervised panic outcome, got {op:?}");
+            };
             assert_eq!(
                 subject.to_erly(),
                 host_pid.to_erly(),
@@ -2181,11 +2184,16 @@ fn supervised_task_abort_pushes_exactly_one_cancelled_outcome() {
         Ok(HostOp::Resident {
             subject,
             generation: found_generation,
-            op: ResidentHostOp::SupervisedHostTaskStopped {
-                role: dreamvm_node_substrate::SupervisedHostTaskRole::TerminalProducer,
-                outcome: SupervisedHostTaskOutcome::Cancelled,
-            },
-        }) if subject == host_pid && found_generation == generation
+            op,
+        }) if subject == host_pid
+            && found_generation == generation
+            && matches!(
+                *op,
+                ResidentHostOp::SupervisedHostTaskStopped {
+                    role: dreamvm_node_substrate::SupervisedHostTaskRole::TerminalProducer,
+                    outcome: SupervisedHostTaskOutcome::Cancelled,
+                }
+            )
     ));
     assert!(
         host_op_rx.recv_timeout(Duration::from_millis(200)).is_err(),
@@ -2283,8 +2291,12 @@ fn supervised_terminal_producer_clean_exit_reports_original_retirement() {
         HostOp::Resident {
             subject,
             generation: found_generation,
-            op: dreamvm_node_substrate::ResidentHostOp::CompleteHostedExitOwned,
-        } => {
+            op,
+        } if matches!(
+            *op,
+            dreamvm_node_substrate::ResidentHostOp::CompleteHostedExitOwned
+        ) =>
+        {
             assert_eq!(subject, host_pid);
             assert_eq!(found_generation, generation);
         }

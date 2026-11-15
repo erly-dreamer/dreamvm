@@ -161,14 +161,13 @@ impl SubstrateFixture {
     }
     fn observe_send(&self, op: HostOp) -> ObservedHostOp {
         match op {
-            HostOp::Resident {
-                subject,
-                op: ResidentHostOp::SendSource { dest, source },
-                ..
-            } => ObservedHostOp::Send {
-                from: subject,
-                dest,
-                msg: self.materialize(source),
+            HostOp::Resident { subject, op, .. } => match *op {
+                ResidentHostOp::SendSource { dest, source } => ObservedHostOp::Send {
+                    from: subject,
+                    dest,
+                    msg: self.materialize(source),
+                },
+                other => ObservedHostOp::Other(format!("{other:?}")),
             },
             other => ObservedHostOp::Other(format!("{other:?}")),
         }
@@ -224,25 +223,24 @@ fn supervised_panic_messages_keep_host_effect_fifo_order() {
             .send(HostOp::Resident {
                 subject: pid.clone(),
                 generation,
-                op: ResidentHostOp::SupervisedHostTaskStopped {
+                op: Box::new(ResidentHostOp::SupervisedHostTaskStopped {
                     role: SupervisedHostTaskRole::TerminalProducer,
                     outcome: SupervisedHostTaskOutcome::Panicked {
                         message: RustPanicMessage::new(message),
                     },
-                },
+                }),
             })
             .expect("the exact panic outcome enters the host lane");
     }
 
     let received = [rx.recv().unwrap(), rx.recv().unwrap()].map(|op| match op {
-        HostOp::Resident {
-            op:
-                ResidentHostOp::SupervisedHostTaskStopped {
-                    outcome: SupervisedHostTaskOutcome::Panicked { message },
-                    ..
-                },
-            ..
-        } => message,
+        HostOp::Resident { op, .. } => match *op {
+            ResidentHostOp::SupervisedHostTaskStopped {
+                outcome: SupervisedHostTaskOutcome::Panicked { message },
+                ..
+            } => message,
+            other => panic!("expected one supervised panic outcome, got {other:?}"),
+        },
         other => panic!("expected one supervised panic outcome, got {other:?}"),
     });
     assert_eq!(received[0].as_str(), "first panic");
@@ -828,17 +826,18 @@ fn exit_carries_the_host_self_pid_as_from() {
 
     match rx.try_recv().expect("exit pushed a HostOp") {
         HostOp::Resident {
-            subject: from,
-            op: ResidentHostOp::ExitSource { to, .. },
-            ..
-        } => {
-            assert_eq!(
-                from.to_erly(),
-                self_pid,
-                "exit signals retain their real sender"
-            );
-            assert_eq!(to.to_erly(), target);
-        }
+            subject: from, op, ..
+        } => match *op {
+            ResidentHostOp::ExitSource { to, .. } => {
+                assert_eq!(
+                    from.to_erly(),
+                    self_pid,
+                    "exit signals retain their real sender"
+                );
+                assert_eq!(to.to_erly(), target);
+            }
+            other => panic!("expected HostOp::Exit, got {other:?}"),
+        },
         other => panic!("expected HostOp::Exit, got {other:?}"),
     }
 }
@@ -959,14 +958,13 @@ fn terminate_local_drops_name_and_queues_teardown() {
     sub.terminate_local(&pid);
     assert_eq!(sub.whereis(&name), None, "name dropped from snapshot");
     match rx.try_recv().expect("pushed") {
-        HostOp::Resident {
-            subject,
-            op: ResidentHostOp::TerminateSelfSource { envelope },
-            ..
-        } => {
-            assert_eq!(subject.to_erly(), pid);
-            assert!(envelope.into_source().is_normal());
-        }
+        HostOp::Resident { subject, op, .. } => match *op {
+            ResidentHostOp::TerminateSelfSource { envelope } => {
+                assert_eq!(subject.to_erly(), pid);
+                assert!(envelope.into_source().is_normal());
+            }
+            other => panic!("expected resident normal teardown, got {other:?}"),
+        },
         other => panic!("expected resident normal teardown, got {other:?}"),
     }
 }
@@ -1273,4 +1271,13 @@ fn typed_pid_send_and_mref_reply_return_the_original_source_when_ingress_is_clos
         .reply_gen_call_source_typed(&envelope, 19_u8)
         .unwrap_err();
     assert_eq!(wire(sub.materialize(reply)), EtfTerm::SmallInteger(19));
+}
+
+#[test]
+fn cut1_boxed_variant_size_bounds() {
+    let host_op_bytes = core::mem::size_of::<HostOp>();
+    let query_bytes = core::mem::size_of::<crate::SubstrateQuery>();
+    println!("HostOp={host_op_bytes} SubstrateQuery={query_bytes}");
+    assert!(host_op_bytes <= 144);
+    assert!(query_bytes <= 192);
 }

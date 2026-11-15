@@ -971,7 +971,7 @@ impl ProcessKernel {
             PendingSelectedHostRelationship::from_operation(Some(HostOp::Resident {
                 subject,
                 generation,
-                op,
+                op: Box::new(op),
             })),
         );
         None

@@ -1419,9 +1419,9 @@ impl ProcessKernel {
             if let PreparedSelectedRelationshipTraceEvent::RoutedPort { sender, frame } =
                 &mut prepared.events[index]
             {
-                let operation = HostOp::SelectedPortTraceFrame(
+                let operation = HostOp::SelectedPortTraceFrame(Box::new(
                     frame.take().expect("one original encoded frame"),
-                );
+                ));
                 let queued = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     sender.send_recovering(operation)
                 }));
@@ -1444,7 +1444,7 @@ impl ProcessKernel {
                             prepared.cursor += 1;
                             continue;
                         }
-                        *frame = Some(source);
+                        *frame = Some(*source);
                         return Err(());
                     }
                     Err(incident) => {

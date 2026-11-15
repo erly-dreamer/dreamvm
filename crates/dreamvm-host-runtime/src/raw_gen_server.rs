@@ -1928,10 +1928,10 @@ mod context_tests {
 
     fn take_send_destination(rx: &mpsc::Receiver<HostOp>) -> SendDest {
         match rx.recv().expect("queued send") {
-            HostOp::Resident {
-                op: dreamvm_node_substrate::ResidentHostOp::SendSource { dest, .. },
-                ..
-            } => dest,
+            HostOp::Resident { op, .. } => match *op {
+                dreamvm_node_substrate::ResidentHostOp::SendSource { dest, .. } => dest,
+                other => panic!("expected selected send operation, got {other:?}"),
+            },
             other => panic!("expected selected send operation, got {other:?}"),
         }
     }
@@ -1959,10 +1959,8 @@ mod context_tests {
 
         assert!(matches!(
             rx.recv().expect("send"),
-            HostOp::Resident {
-                op: dreamvm_node_substrate::ResidentHostOp::SendSource { .. },
-                ..
-            }
+            HostOp::Resident { op, .. }
+                if matches!(*op, dreamvm_node_substrate::ResidentHostOp::SendSource { .. })
         ));
         assert!(matches!(
             rx.recv().expect("monitor"),
@@ -1979,17 +1977,28 @@ mod context_tests {
         ));
         assert!(matches!(
             rx.recv().expect("arm"),
-            HostOp::Resident { op: dreamvm_node_substrate::ResidentHostOp::ArmNativeTimerSource {
-                ref_,
-                wrapped: false,
-                deferred: false,
-                ack: None,
-                ..
-            }, .. } if ref_ == timer
+            HostOp::Resident { op, .. }
+                if matches!(
+                    *op,
+                    dreamvm_node_substrate::ResidentHostOp::ArmNativeTimerSource {
+                        ref ref_,
+                        wrapped: false,
+                        deferred: false,
+                        ack: None,
+                        ..
+                    } if *ref_ == timer
+                )
         ));
         assert!(matches!(
             rx.recv().expect("cancel"),
-            HostOp::Resident { op: dreamvm_node_substrate::ResidentHostOp::CancelNativeTimer { ref_, ack: None }, .. } if ref_ == timer
+            HostOp::Resident { op, .. }
+                if matches!(
+                    *op,
+                    dreamvm_node_substrate::ResidentHostOp::CancelNativeTimer {
+                        ref ref_,
+                        ack: None,
+                    } if *ref_ == timer
+                )
         ));
     }
 

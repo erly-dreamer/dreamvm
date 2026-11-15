@@ -56,6 +56,37 @@ use crate::handle::Fiber;
 /// overrides it.
 pub const DEFAULT_STACK_BYTES: usize = 1024 * 1024;
 
+/// Maximum number of `DEFAULT_STACK_BYTES` stacks cached per scheduler thread.
+const DEFAULT_STACK_POOL_CAP: usize = 8;
+
+thread_local! {
+    static DEFAULT_STACK_POOL: std::cell::RefCell<Vec<DefaultStack>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_or_alloc_stack(stack_bytes: usize) -> std::io::Result<DefaultStack> {
+    if stack_bytes == DEFAULT_STACK_BYTES
+        && let Some(stack) = DEFAULT_STACK_POOL.with(|pool| pool.borrow_mut().pop())
+    {
+        return Ok(stack);
+    }
+    DefaultStack::new(stack_bytes)
+}
+
+fn recycle_stack(stack_bytes: usize, stack: DefaultStack) {
+    if stack_bytes != DEFAULT_STACK_BYTES {
+        drop(stack);
+        return;
+    }
+    let _ = DEFAULT_STACK_POOL.try_with(|pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < DEFAULT_STACK_POOL_CAP
+        {
+            pool.push(stack);
+        }
+    });
+}
+
 /// Pre-initialization panic callback carrying bounded reason bytes for later
 /// destination construction.
 pub type FiberPreAckFault = Box<dyn FnOnce(Vec<u8>) + Send>;
@@ -193,6 +224,9 @@ pub struct FiberFuture {
     /// violates the runtime's thread-home lifecycle. It is `Some` for every
     /// live future and becomes `None` only during that containment path.
     coroutine: Option<FiberCoroutine>,
+    /// Requested coroutine stack byte size; only `DEFAULT_STACK_BYTES` stacks
+    /// participate in the thread-local pool.
+    stack_bytes: usize,
     /// The owning thread, recorded on first poll. An unstarted coroutine has no
     /// live user stack and may move before this value is set.
     pinned_to: Option<ThreadId>,
@@ -252,6 +286,7 @@ impl FiberFuture {
     pub fn new(coroutine: TestCoroutine, label: String) -> Self {
         Self {
             coroutine: Some(coroutine.0),
+            stack_bytes: 0,
             pinned_to: None,
             label,
             on_pre_ack_fault: None,
@@ -276,7 +311,7 @@ impl FiberFuture {
             on_init_ack,
             on_pre_ack_fault,
         } = build;
-        let stack = DefaultStack::new(stack_bytes)?;
+        let stack = take_or_alloc_stack(stack_bytes)?;
         let resource_owner = Arc::new(OnceLock::new());
         let body_resource_owner = Arc::clone(&resource_owner);
         let identity_domain = Arc::new(OnceLock::new());
@@ -293,6 +328,7 @@ impl FiberFuture {
         });
         Ok(Self {
             coroutine: Some(coroutine),
+            stack_bytes,
             pinned_to: None,
             label,
             on_pre_ack_fault,
@@ -420,12 +456,16 @@ impl Drop for FiberFuture {
         }
 
         // An unstarted coroutine has no live user stack frames to unwind.
-        // Dropping it runs `drop_initial_obj`, which frees captured resources
-        // and reclaims the unstarted stack without running user code.
-        // A coroutine that has already finished executing is likewise safe to
-        // drop immediately.
-        if !coroutine.started() || coroutine.done() {
-            drop(coroutine);
+        // Force-unwinding drops `drop_initial_obj` cleanly and marks it done
+        // so its `DefaultStack` can be recycled on the pool without allocating
+        // a fresh mapping for the next short-lived fiber.
+        if !coroutine.started() {
+            coroutine.force_unwind();
+            recycle_stack(self.stack_bytes, coroutine.into_stack());
+            return;
+        }
+        if coroutine.done() {
+            recycle_stack(self.stack_bytes, coroutine.into_stack());
             return;
         }
 
@@ -457,7 +497,7 @@ impl Drop for FiberFuture {
         if !coroutine.done() {
             std::mem::forget(coroutine);
         } else {
-            drop(coroutine);
+            recycle_stack(self.stack_bytes, coroutine.into_stack());
         }
     }
 }
@@ -745,5 +785,75 @@ mod selected_tests {
             loop_iterations.load(Ordering::SeqCst) >= 1,
             "the catch loop must have re-entered during teardown"
         );
+    }
+
+    #[test]
+    fn default_stack_pool_reuses_completed_stacks_and_caps_at_eight() {
+        // Clear any leftover stacks from other tests on this thread first.
+        DEFAULT_STACK_POOL.with(|pool| pool.borrow_mut().clear());
+
+        let domain = VmIdentityDomain::new();
+        let build = || FiberBuild {
+            label: "pooled-stack".to_owned(),
+            stack_bytes: DEFAULT_STACK_BYTES,
+            on_init_ack: None,
+            on_pre_ack_fault: None,
+        };
+
+        let mut first = FiberFuture::from_body(build(), |_fiber| selected_normal_completion())
+            .expect("stack allocates");
+        first.identity_domain_setter()(domain.clone());
+        channel::install(Resume::Start);
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(Pin::new(&mut first).poll(&mut cx).is_ready());
+        let _ = channel::take_down();
+        drop(first);
+
+        let pooled_count = DEFAULT_STACK_POOL.with(|pool| pool.borrow().len());
+        assert_eq!(
+            pooled_count, 1,
+            "completed fiber returns its stack to TLS pool"
+        );
+
+        let mut second = FiberFuture::from_body(build(), |_fiber| selected_normal_completion())
+            .expect("stack pops from pool");
+        let after_pop = DEFAULT_STACK_POOL.with(|pool| pool.borrow().len());
+        assert_eq!(after_pop, 0, "new fiber reuses the pooled DefaultStack");
+        drop(second.coroutine.take().map(|mut c| {
+            c.force_unwind();
+            c.into_stack()
+        }));
+
+        // Dropping more than DEFAULT_STACK_POOL_CAP fibers never exceeds 8 pooled stacks.
+        let mut futures = Vec::new();
+        for _ in 0..12 {
+            futures.push(
+                FiberFuture::from_body(build(), |_fiber| selected_normal_completion()).unwrap(),
+            );
+        }
+        for f in &mut futures {
+            f.identity_domain_setter()(domain.clone());
+            channel::install(Resume::Start);
+            assert!(Pin::new(f).poll(&mut cx).is_ready());
+            let _ = channel::take_down();
+        }
+        drop(futures);
+        let capped = DEFAULT_STACK_POOL.with(|pool| pool.borrow().len());
+        assert_eq!(capped, DEFAULT_STACK_POOL_CAP);
+
+        // Clean up stacks allocated with non-default sizes do not enter the pool.
+        DEFAULT_STACK_POOL.with(|pool| pool.borrow_mut().clear());
+        let custom = FiberFuture::from_body(
+            FiberBuild {
+                label: "custom-stack".to_owned(),
+                stack_bytes: DEFAULT_STACK_BYTES + 64 * 1024,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            |_fiber| selected_normal_completion(),
+        )
+        .unwrap();
+        drop(custom);
+        assert_eq!(DEFAULT_STACK_POOL.with(|pool| pool.borrow().len()), 0);
     }
 }

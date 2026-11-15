@@ -308,6 +308,7 @@ struct ChannelState {
     resume: Option<Resume>,
     desire: Option<Desire>,
     reply_scope: Option<ReplyScope>,
+    self_pid: Option<Pid>,
 }
 
 /// Poller side: install the channel with the resume payload for this poll.
@@ -320,16 +321,23 @@ struct ChannelState {
 /// Panics if a channel is already installed. Nested fiber polls cannot happen
 /// by construction: one scheduler thread polls one trap at a time.
 pub fn install(resume: Resume) {
-    install_inner(resume, None);
+    install_inner(resume, None, None);
 }
 
 /// Poller side: install a production fiber channel bound to one VM.
 #[doc(hidden)]
 pub fn install_scoped(resume: Resume, reply_scope: ReplyScope) {
-    install_inner(resume, Some(reply_scope));
+    install_inner(resume, Some(reply_scope), None);
 }
 
-fn install_inner(resume: Resume, reply_scope: Option<ReplyScope>) {
+/// Poller side: install a production fiber channel bound to one VM and fiber
+/// pid so [`Fiber::self_pid`](crate::Fiber::self_pid) resolves synchronously.
+#[doc(hidden)]
+pub fn install_scoped_with_pid(resume: Resume, reply_scope: ReplyScope, pid: Pid) {
+    install_inner(resume, Some(reply_scope), Some(pid));
+}
+
+fn install_inner(resume: Resume, reply_scope: Option<ReplyScope>, self_pid: Option<Pid>) {
     FIBER_CHANNEL.with(|c| {
         let mut slot = c.borrow_mut();
         assert!(
@@ -341,6 +349,7 @@ fn install_inner(resume: Resume, reply_scope: Option<ReplyScope>) {
             resume: Some(resume),
             desire: None,
             reply_scope,
+            self_pid,
         });
     });
 }
@@ -364,6 +373,13 @@ pub fn reply_scope() -> Option<ReplyScope> {
             .as_ref()
             .and_then(|state| state.reply_scope.clone())
     })
+}
+
+/// Verb side: clone this fiber's owning pid installed for this poll, if any.
+#[doc(hidden)]
+#[must_use]
+pub fn self_pid() -> Option<Pid> {
+    FIBER_CHANNEL.with(|c| c.borrow().as_ref().and_then(|state| state.self_pid.clone()))
 }
 
 /// Poller side: tear the channel down after the poll, returning the park

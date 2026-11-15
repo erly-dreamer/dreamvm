@@ -628,12 +628,17 @@ impl<'y> Fiber<'y> {
 
     /// This fiber's own pid.
     ///
-    /// The coroutine body has no direct process access, so the scheduler
-    /// resolves the pid and caches it. The first call parks one slot; later
-    /// calls are free.
+    /// When the scheduler installs the fiber's owning pid into the poll
+    /// channel, the first call resolves synchronously without yielding; later
+    /// calls return the cached pid directly. Callers that poll without a
+    /// pre-installed pid fall back to resolving through `Desire::SelfPid`.
     pub fn self_pid(&mut self) -> Pid {
         if let Some(pid) = &self.self_pid_cache {
             return pid.clone();
+        }
+        if let Some(pid) = channel::self_pid() {
+            self.self_pid_cache = Some(pid.clone());
+            return pid;
         }
         match self.park_or_unwind(Desire::SelfPid) {
             Resume::SelfPid(pid) => {
@@ -2128,5 +2133,32 @@ mod selected_tests {
         );
         assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
         assert!(desire.is_none());
+    }
+
+    #[test]
+    fn self_pid_resolves_synchronously_with_zero_yields_when_installed_in_channel() {
+        let domain = VmIdentityDomain::new();
+        let expected_pid = domain.mint_pid(1, 0).unwrap();
+        let mut future = FiberFuture::from_body(build("self-pid-zero-yield"), {
+            let expected = expected_pid.clone();
+            move |fiber| {
+                assert_eq!(fiber.self_pid(), expected);
+                assert_eq!(fiber.self_pid(), expected);
+                selected_normal_completion()
+            }
+        })
+        .unwrap();
+        future.identity_domain_setter()(domain.clone());
+
+        let scope = dreamvm_messaging::ReplyScope::from_domain(domain);
+        channel::install_scoped_with_pid(Resume::Start, scope, expected_pid);
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        let poll = Pin::new(&mut future).poll(&mut cx);
+        let desire = channel::take_down();
+        assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
+        assert!(
+            desire.is_none(),
+            "self_pid must not yield a Desire when installed"
+        );
     }
 }

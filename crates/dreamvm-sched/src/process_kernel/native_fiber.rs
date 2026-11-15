@@ -708,6 +708,12 @@ pub(crate) enum NativeFiberPoll {
     Closed,
 }
 
+#[cfg(not(feature = "beam"))]
+enum NativeFiberSlotOutcome {
+    Continue { resume: Resume, cost: u32 },
+    Yielded,
+}
+
 /// The fiber recipe gets one destination attempt. Its result becomes an exit
 /// reason only after the complete native process inventory admits the build.
 #[cfg(not(feature = "beam"))]
@@ -3285,256 +3291,342 @@ impl ProcessKernel {
     }
 
     #[cfg(not(feature = "beam"))]
+    const NATIVE_FIBER_SLOT_REDUCTION_BUDGET: u32 = 2_000;
+
+    #[cfg(not(feature = "beam"))]
     pub(crate) fn drive_fibers(&mut self) -> bool {
         let pids: Vec<_> = self.fibers.keys().cloned().collect();
         let mut progressed = false;
         for pid in pids {
-            let pid_key = self
-                .local_pid_key(&pid)
-                .expect("an installed native fiber belongs to this VM");
+            assert!(
+                self.local_pid_key(&pid).is_some(),
+                "an installed native fiber belongs to this VM"
+            );
             if !self.fiber_drive_allowed(&pid) {
                 continue;
             }
-            let Some(resume) = self.resolve_fiber_wake(&pid, &mut progressed) else {
+            let Some(mut next_resume) = self.resolve_fiber_wake(&pid, &mut progressed) else {
                 continue;
             };
-            let polled = self.poll_selected_native_fiber_under_exact_lease(&pid, resume);
-            match polled {
-                NativeFiberPoll::Deferred => continue,
-                NativeFiberPoll::Closed => {
-                    progressed = true;
+            let mut reductions_remaining = Self::NATIVE_FIBER_SLOT_REDUCTION_BUDGET;
+            let mut first_poll = true;
+            loop {
+                if !first_poll
+                    && (!self.fiber_drive_allowed(&pid)
+                        || self.native_fiber_slot_yield_barrier(&pid))
+                {
+                    if let Some(resume) = next_resume.take()
+                        && let Some(fiber) = self.fibers.get_mut(&pid)
+                    {
+                        fiber.resume = resume;
+                        fiber.park = NativeFiberPark::Ready;
+                    }
+                    break;
                 }
-                NativeFiberPoll::Pending(desire) => {
-                    progressed = true;
-                    let now = dreamvm_timer::now_ms();
-                    let park = match desire {
-                        Desire::SystemLimit => {
-                            self.terminate_process(&pid, ExitReason::SystemLimit);
-                            continue;
-                        }
-
-                        Desire::SleepMs(ms) => NativeFiberPark::Sleep(now.saturating_add(ms)),
-                        Desire::StartupTerminal => {
-                            #[cfg(not(feature = "beam"))]
-                            {
-                                NativeFiberPark::StartupWaiting
-                            }
-                            #[cfg(feature = "beam")]
-                            {
-                                unreachable!("BEAM fibers use the scheduler task path")
-                            }
-                        }
-
-                        Desire::DecodeYield => {
-                            self.fibers
-                                .get_mut(&pid)
-                                .expect("pending fiber exists")
-                                .resume = Resume::EffectDone;
-                            NativeFiberPark::Ready
-                        }
-                        Desire::MailboxAny { deadline_ms } => {
-                            NativeFiberPark::RecvAny(deadline_ms.map(|ms| now.saturating_add(ms)))
-                        }
-                        Desire::MailboxRefs { refs, deadline_ms } => NativeFiberPark::RecvRefs {
-                            refs,
-                            deadline: deadline_ms.map(|ms| now.saturating_add(ms)),
-                        },
-                        Desire::SelfPid => {
-                            let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
-                            fiber.resume = Resume::SelfPid(pid.clone());
-                            NativeFiberPark::Ready
-                        }
-                        Desire::ArmPgMask => {
-                            self.with_resident_mut(pid_key, |process| {
-                                process.flags.arm_kernel(dreamvm_process::KernelMask::PG);
-                            });
-                            let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
-                            fiber.resume = Resume::EffectDone;
-                            NativeFiberPark::Ready
-                        }
-                        Desire::MonitorNodes => {
-                            self.with_resident_mut(pid_key, |process| {
-                                process.flags.monitor_nodes_subscribe(
-                                    dreamvm_process::MonitorNodesOpts::NATIVE_FULL,
-                                );
-                                process.flags.arm_kernel(dreamvm_process::KernelMask::NODES);
-                            });
-                            let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
-                            fiber.resume = Resume::NodeSnapshot(Vec::new());
-                            NativeFiberPark::Ready
-                        }
-                        Desire::TrapSignal { .. } => {
-                            let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
-                            fiber.resume = Resume::EffectSignalUnsupported;
-                            NativeFiberPark::Ready
-                        }
-                        Desire::Apply { .. } => {
-                            let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
-                            fiber.resume = Resume::ApplyResult(Err(
-                                dreamvm_messaging::ProcessApplyError::Unavailable,
-                            ));
-                            NativeFiberPark::Ready
-                        }
-                        Desire::Eval { .. } => {
-                            let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
-                            fiber.resume = Resume::EvalUnavailable;
-                            NativeFiberPark::Ready
-                        }
-                        Desire::Send { dest, msg } => {
-                            NativeFiberPark::Send(PendingNativeFiberSend {
-                                dest,
-                                source: Some(PendingNativeFiberSendSource::Recipe(msg)),
-                            })
-                        }
-
-                        Desire::Link { target } => {
-                            let (ack, receiver) = ProcessEffectAck::channel();
-                            self.apply_host_op(HostOp::Link {
-                                from: pid.clone(),
-                                to: target,
-                                deferred: false,
-                                ack: Some(ack),
-                            });
-                            NativeFiberPark::RelationshipAck {
-                                effect: NativeFiberRelationshipEffect::Link,
-                                receiver,
-                            }
-                        }
-                        Desire::Unlink { target } => {
-                            let (ack, receiver) = ProcessEffectAck::channel();
-                            self.apply_host_op(HostOp::Unlink {
-                                from: pid.clone(),
-                                to: target,
-                                ack: Some(ack),
-                            });
-                            NativeFiberPark::RelationshipAck {
-                                effect: NativeFiberRelationshipEffect::Unlink,
-                                receiver,
-                            }
-                        }
-                        Desire::Exit { target, reason } => {
-                            if target.local_parts(self.state.identity_domain()).is_none() {
-                                self.fibers
-                                    .get_mut(&pid)
-                                    .expect("pending fiber exists")
-                                    .resume = Resume::EffectRemoteUnsupported;
-                                NativeFiberPark::Ready
-                            } else {
-                                NativeFiberPark::Exit(PendingNativeFiberExit {
-                                    target,
-                                    source: Some(PendingNativeFiberSendSource::Recipe(reason)),
-                                })
-                            }
-                        }
-                        Desire::Monitor { target, ref_ } => {
-                            let (ack, receiver) = ProcessEffectAck::channel();
-                            self.apply_host_op(HostOp::Monitor {
-                                from: pid.clone(),
-                                target: HostMonitorTarget::Pid(target),
-                                ref_,
-                                deferred: false,
-                                ack: Some(ack),
-                            });
-                            NativeFiberPark::RelationshipAck {
-                                effect: NativeFiberRelationshipEffect::Monitor,
-                                receiver,
-                            }
-                        }
-                        Desire::Demonitor { ref_ } => {
-                            let (ack, receiver) = ProcessEffectAck::channel();
-                            self.apply_host_op(HostOp::Demonitor {
-                                from: pid.clone(),
-                                ref_,
-                                ack: Some(ack),
-                            });
-                            NativeFiberPark::RelationshipAck {
-                                effect: NativeFiberRelationshipEffect::Demonitor,
-                                receiver,
-                            }
-                        }
-                        Desire::ArmTimer {
-                            dest,
-                            when,
-                            msg,
-                            wrapped,
-                        } => self.start_selected_native_fiber_timer_arm(
-                            &pid, now, dest, when, msg, wrapped,
-                        ),
-                        Desire::AccessTimer { ref_, cancel } => {
-                            let remaining = self.state_mut().access_native_timer(&ref_, cancel);
-
-                            if cancel && remaining.is_some() {
-                                self.forget_selected_native_timer_owner(&ref_);
-                            }
-                            self.fibers
-                                .get_mut(&pid)
-                                .expect("pending fiber exists")
-                                .resume = Resume::TimerAccess(remaining);
-                            NativeFiberPark::Ready
-                        }
-                        Desire::Request {
-                            server,
-                            req,
-                            deadline,
-                        } => {
-                            let mut destinations = Vec::new();
-                            let result = if destinations.try_reserve_exact(1).is_err() {
-                                Err(Resume::ProcessRequest(Err(
-                                    dreamvm_messaging::ProcessCallError::EncodingUnavailable,
-                                )))
-                            } else {
-                                destinations.push(server);
-                                self.start_fiber_requests(&pid, destinations, req, deadline, false)
-                            };
-                            match result {
-                                Ok(()) => NativeFiberPark::Requests,
-                                Err(resume) => {
-                                    self.fibers
-                                        .get_mut(&pid)
-                                        .expect("pending fiber exists")
-                                        .resume = resume;
-                                    NativeFiberPark::Ready
+                first_poll = false;
+                let polled =
+                    self.poll_selected_native_fiber_under_exact_lease(&pid, next_resume.take());
+                match polled {
+                    NativeFiberPoll::Deferred => break,
+                    NativeFiberPoll::Closed => {
+                        progressed = true;
+                        break;
+                    }
+                    NativeFiberPoll::Pending(desire) => {
+                        progressed = true;
+                        match self.resolve_native_fiber_desire_in_slot(
+                            &pid,
+                            desire,
+                            &mut progressed,
+                        ) {
+                            NativeFiberSlotOutcome::Continue { resume, cost } => {
+                                let charged = cost.max(1);
+                                self.with_resident_mut(&pid, |process| {
+                                    process.reductions =
+                                        process.reductions.saturating_add(u64::from(charged));
+                                });
+                                reductions_remaining = reductions_remaining.saturating_sub(charged);
+                                if reductions_remaining == 0
+                                    || self.native_fiber_slot_yield_barrier(&pid)
+                                {
+                                    if let Some(fiber) = self.fibers.get_mut(&pid) {
+                                        fiber.resume = resume;
+                                        fiber.park = NativeFiberPark::Ready;
+                                    }
+                                    break;
                                 }
+                                next_resume = Some(resume);
                             }
+                            NativeFiberSlotOutcome::Yielded => break,
                         }
-                        Desire::Requests {
-                            servers,
-                            req,
-                            deadline,
-                        } => {
-                            let mut destinations = Vec::new();
-                            let result = if destinations.try_reserve_exact(servers.len()).is_err() {
-                                Err(Resume::ProcessRequestsUnavailable)
-                            } else {
-                                destinations
-                                    .extend(servers.into_iter().map(dreamvm_messaging::Dest::Pid));
-                                self.start_fiber_requests(&pid, destinations, req, deadline, true)
-                            };
-                            match result {
-                                Ok(()) => NativeFiberPark::Requests,
-                                Err(resume) => {
-                                    self.fibers
-                                        .get_mut(&pid)
-                                        .expect("pending fiber exists")
-                                        .resume = resume;
-                                    NativeFiberPark::Ready
-                                }
-                            }
-                        }
-                        Desire::ResolveName { .. } => {
-                            let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
-                            fiber.resume = Resume::CallUnroutable;
-                            NativeFiberPark::Ready
-                        }
-                    };
-                    self.fibers
-                        .get_mut(&pid)
-                        .expect("pending fiber exists")
-                        .park = park;
+                    }
                 }
             }
         }
         progressed
+    }
+
+    #[cfg(not(feature = "beam"))]
+    fn native_fiber_slot_yield_barrier(&self, pid: &DreamPid) -> bool {
+        if self.selected_host_op_cutoff_active() {
+            return true;
+        }
+        self.with_resident(pid, |process| {
+            process.has_pending_signals()
+                || process.has_staged_arrival()
+                || process.has_deferred_message_builders()
+                || process.flags.effective_trace_flags() != 0
+        }) != Some(false)
+    }
+
+    #[cfg(not(feature = "beam"))]
+    fn resolve_native_fiber_desire_in_slot(
+        &mut self,
+        pid: &DreamPid,
+        desire: Desire,
+        progressed: &mut bool,
+    ) -> NativeFiberSlotOutcome {
+        let now = dreamvm_timer::now_ms();
+        match desire {
+            Desire::SystemLimit => {
+                self.terminate_process(pid, ExitReason::SystemLimit);
+                NativeFiberSlotOutcome::Yielded
+            }
+            Desire::SleepMs(ms) => {
+                self.restore_fiber_park(pid, NativeFiberPark::Sleep(now.saturating_add(ms)));
+                NativeFiberSlotOutcome::Yielded
+            }
+            Desire::StartupTerminal => {
+                self.restore_fiber_park(pid, NativeFiberPark::StartupWaiting);
+                NativeFiberSlotOutcome::Yielded
+            }
+            Desire::DecodeYield => NativeFiberSlotOutcome::Continue {
+                resume: Resume::EffectDone,
+                cost: 1,
+            },
+            Desire::MailboxAny { deadline_ms } => self
+                .resolve_native_fiber_recv_any(
+                    pid,
+                    deadline_ms.map(|ms| now.saturating_add(ms)),
+                    now,
+                    progressed,
+                )
+                .map_or(NativeFiberSlotOutcome::Yielded, |resume| {
+                    NativeFiberSlotOutcome::Continue { resume, cost: 1 }
+                }),
+            Desire::MailboxRefs { refs, deadline_ms } => self
+                .resolve_native_fiber_recv_refs(
+                    pid,
+                    refs,
+                    deadline_ms.map(|ms| now.saturating_add(ms)),
+                    now,
+                    progressed,
+                )
+                .map_or(NativeFiberSlotOutcome::Yielded, |resume| {
+                    NativeFiberSlotOutcome::Continue { resume, cost: 1 }
+                }),
+            Desire::SelfPid => NativeFiberSlotOutcome::Continue {
+                resume: Resume::SelfPid(pid.clone()),
+                cost: 1,
+            },
+            Desire::ArmPgMask => {
+                self.with_resident_mut(pid, |process| {
+                    process.flags.arm_kernel(dreamvm_process::KernelMask::PG);
+                });
+                NativeFiberSlotOutcome::Continue {
+                    resume: Resume::EffectDone,
+                    cost: 1,
+                }
+            }
+            Desire::MonitorNodes => {
+                self.with_resident_mut(pid, |process| {
+                    process
+                        .flags
+                        .monitor_nodes_subscribe(dreamvm_process::MonitorNodesOpts::NATIVE_FULL);
+                    process.flags.arm_kernel(dreamvm_process::KernelMask::NODES);
+                });
+                NativeFiberSlotOutcome::Continue {
+                    resume: Resume::NodeSnapshot(Vec::new()),
+                    cost: 1,
+                }
+            }
+            Desire::TrapSignal { .. } => NativeFiberSlotOutcome::Continue {
+                resume: Resume::EffectSignalUnsupported,
+                cost: 1,
+            },
+            Desire::Apply { .. } => NativeFiberSlotOutcome::Continue {
+                resume: Resume::ApplyResult(Err(dreamvm_messaging::ProcessApplyError::Unavailable)),
+                cost: 1,
+            },
+            Desire::Eval { .. } => NativeFiberSlotOutcome::Continue {
+                resume: Resume::EvalUnavailable,
+                cost: 1,
+            },
+            Desire::Send { dest, msg } => self
+                .advance_selected_native_fiber_send(
+                    pid,
+                    PendingNativeFiberSend {
+                        dest,
+                        source: Some(PendingNativeFiberSendSource::Recipe(msg)),
+                    },
+                    progressed,
+                )
+                .flatten()
+                .map_or(NativeFiberSlotOutcome::Yielded, |resume| {
+                    NativeFiberSlotOutcome::Continue { resume, cost: 1 }
+                }),
+            Desire::Link { target } => {
+                let (ack, receiver) = ProcessEffectAck::channel();
+                self.apply_host_op(HostOp::Link {
+                    from: pid.clone(),
+                    to: target,
+                    deferred: false,
+                    ack: Some(ack),
+                });
+                self.resolve_native_fiber_relationship_ack(
+                    pid,
+                    NativeFiberRelationshipEffect::Link,
+                    receiver,
+                )
+                .map_or(NativeFiberSlotOutcome::Yielded, |resume| {
+                    NativeFiberSlotOutcome::Continue { resume, cost: 1 }
+                })
+            }
+            Desire::Unlink { target } => {
+                let (ack, receiver) = ProcessEffectAck::channel();
+                self.apply_host_op(HostOp::Unlink {
+                    from: pid.clone(),
+                    to: target,
+                    ack: Some(ack),
+                });
+                self.resolve_native_fiber_relationship_ack(
+                    pid,
+                    NativeFiberRelationshipEffect::Unlink,
+                    receiver,
+                )
+                .map_or(NativeFiberSlotOutcome::Yielded, |resume| {
+                    NativeFiberSlotOutcome::Continue { resume, cost: 1 }
+                })
+            }
+            Desire::Exit { target, reason } => {
+                if target.local_parts(self.state.identity_domain()).is_none() {
+                    NativeFiberSlotOutcome::Continue {
+                        resume: Resume::EffectRemoteUnsupported,
+                        cost: 1,
+                    }
+                } else {
+                    self.restore_fiber_park(
+                        pid,
+                        NativeFiberPark::Exit(PendingNativeFiberExit {
+                            target,
+                            source: Some(PendingNativeFiberSendSource::Recipe(reason)),
+                        }),
+                    );
+                    NativeFiberSlotOutcome::Yielded
+                }
+            }
+            Desire::Monitor { target, ref_ } => {
+                let (ack, receiver) = ProcessEffectAck::channel();
+                self.apply_host_op(HostOp::Monitor {
+                    from: pid.clone(),
+                    target: HostMonitorTarget::Pid(target),
+                    ref_,
+                    deferred: false,
+                    ack: Some(ack),
+                });
+                self.resolve_native_fiber_relationship_ack(
+                    pid,
+                    NativeFiberRelationshipEffect::Monitor,
+                    receiver,
+                )
+                .map_or(NativeFiberSlotOutcome::Yielded, |resume| {
+                    NativeFiberSlotOutcome::Continue { resume, cost: 1 }
+                })
+            }
+            Desire::Demonitor { ref_ } => {
+                let (ack, receiver) = ProcessEffectAck::channel();
+                self.apply_host_op(HostOp::Demonitor {
+                    from: pid.clone(),
+                    ref_,
+                    ack: Some(ack),
+                });
+                self.resolve_native_fiber_relationship_ack(
+                    pid,
+                    NativeFiberRelationshipEffect::Demonitor,
+                    receiver,
+                )
+                .map_or(NativeFiberSlotOutcome::Yielded, |resume| {
+                    NativeFiberSlotOutcome::Continue { resume, cost: 1 }
+                })
+            }
+            Desire::ArmTimer {
+                dest,
+                when,
+                msg,
+                wrapped,
+            } => {
+                let park =
+                    self.start_selected_native_fiber_timer_arm(pid, now, dest, when, msg, wrapped);
+                self.restore_fiber_park(pid, park);
+                NativeFiberSlotOutcome::Yielded
+            }
+            Desire::AccessTimer { ref_, cancel } => {
+                let remaining = self.state_mut().access_native_timer(&ref_, cancel);
+                if cancel && remaining.is_some() {
+                    self.forget_selected_native_timer_owner(&ref_);
+                }
+                NativeFiberSlotOutcome::Continue {
+                    resume: Resume::TimerAccess(remaining),
+                    cost: 1,
+                }
+            }
+            Desire::Request {
+                server,
+                req,
+                deadline,
+            } => {
+                let mut destinations = Vec::new();
+                let result = if destinations.try_reserve_exact(1).is_err() {
+                    Err(Resume::ProcessRequest(Err(
+                        dreamvm_messaging::ProcessCallError::EncodingUnavailable,
+                    )))
+                } else {
+                    destinations.push(server);
+                    self.start_fiber_requests(pid, destinations, req, deadline, false)
+                };
+                match result {
+                    Ok(()) => {
+                        self.restore_fiber_park(pid, NativeFiberPark::Requests);
+                        NativeFiberSlotOutcome::Yielded
+                    }
+                    Err(resume) => NativeFiberSlotOutcome::Continue { resume, cost: 1 },
+                }
+            }
+            Desire::Requests {
+                servers,
+                req,
+                deadline,
+            } => {
+                let mut destinations = Vec::new();
+                let result = if destinations.try_reserve_exact(servers.len()).is_err() {
+                    Err(Resume::ProcessRequestsUnavailable)
+                } else {
+                    destinations.extend(servers.into_iter().map(dreamvm_messaging::Dest::Pid));
+                    self.start_fiber_requests(pid, destinations, req, deadline, true)
+                };
+                match result {
+                    Ok(()) => {
+                        self.restore_fiber_park(pid, NativeFiberPark::Requests);
+                        NativeFiberSlotOutcome::Yielded
+                    }
+                    Err(resume) => NativeFiberSlotOutcome::Continue { resume, cost: 1 },
+                }
+            }
+            Desire::ResolveName { .. } => NativeFiberSlotOutcome::Continue {
+                resume: Resume::CallUnroutable,
+                cost: 1,
+            },
+        }
     }
 
     /// Poll a selected native fiber and install its recipe against the exact
@@ -3574,9 +3666,10 @@ impl ProcessKernel {
             if let Some(resume) = resume {
                 fiber.resume = resume;
             }
-            dreamvm_fiber::channel::install_scoped(
+            dreamvm_fiber::channel::install_scoped_with_pid(
                 std::mem::replace(&mut fiber.resume, Resume::Start),
                 reply_scope.clone(),
+                pid.clone(),
             );
             let mut context = Context::from_waker(noop_waker_ref());
             let polled = Pin::new(&mut fiber.future).poll(&mut context);
@@ -3965,49 +4058,57 @@ impl ProcessKernel {
         progressed: &mut bool,
     ) -> Option<Option<Resume>> {
         use dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure;
-        use dreamvm_messaging::Dest;
 
         let source = pending
             .source
             .take()
             .expect("one parked fiber send retains its exact source");
-        let message = match source {
-            PendingNativeFiberSendSource::Recipe(recipe) => {
-                let (owned, plan) = recipe.into_parts();
+        let (owned, plan) = match source {
+            PendingNativeFiberSendSource::Recipe(recipe) => recipe.into_parts(),
+            PendingNativeFiberSendSource::Build { owned, plan } => (owned, plan),
+            PendingNativeFiberSendSource::Owned(message) => {
+                // Jump straight to routing when Owned was already materialized.
+                return self
+                    .finish_selected_native_fiber_send_route(pid, pending, message, progressed);
+            }
+        };
+        let message = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+            self.state.term_domain_lease(),
+            owned,
+            plan,
+            |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+        ) {
+            Ok((message, false)) => message,
+            Ok((message, true)) => {
+                if let Some(incident) = retire_selected_send_values(message) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                self.terminate_process(pid, ExitReason::SystemLimit);
+                return None;
+            }
+            Err(OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
                 pending.source = Some(PendingNativeFiberSendSource::Build { owned, plan });
                 *progressed = true;
                 self.restore_fiber_park(pid, NativeFiberPark::Send(pending));
                 return None;
             }
-            PendingNativeFiberSendSource::Build { owned, plan } => {
-                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
-                    self.state.term_domain_lease(),
-                    owned,
-                    plan,
-                    |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
-                ) {
-                    Ok((message, false)) => message,
-                    Ok((message, true)) => {
-                        if let Some(incident) = retire_selected_send_values(message) {
-                            crate::host_attachment::retire_panic_contained(incident);
-                        }
-                        self.terminate_process(pid, ExitReason::SystemLimit);
-                        return None;
-                    }
-                    Err(OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
-                        pending.source = Some(PendingNativeFiberSendSource::Build { owned, plan });
-                        *progressed = true;
-                        self.restore_fiber_park(pid, NativeFiberPark::Send(pending));
-                        return None;
-                    }
-                    Err(OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
-                        self.terminate_process(pid, ExitReason::SystemLimit);
-                        return None;
-                    }
-                }
+            Err(OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                self.terminate_process(pid, ExitReason::SystemLimit);
+                return None;
             }
-            PendingNativeFiberSendSource::Owned(message) => message,
         };
+        self.finish_selected_native_fiber_send_route(pid, pending, message, progressed)
+    }
+
+    #[cfg(not(feature = "beam"))]
+    fn finish_selected_native_fiber_send_route(
+        &mut self,
+        pid: &DreamPid,
+        pending: PendingNativeFiberSend,
+        message: OwnedTerm,
+        progressed: &mut bool,
+    ) -> Option<Option<Resume>> {
+        use dreamvm_messaging::Dest;
         let retry = |this: &mut Self,
                      mut pending: PendingNativeFiberSend,
                      message,
@@ -4209,85 +4310,13 @@ impl ProcessKernel {
                 self.restore_fiber_park(pid, NativeFiberPark::Sleep(deadline));
                 None
             }
-            NativeFiberPark::RecvAny(deadline) => {
-                let take = self.take_selected_native_fiber_message(pid);
-                *progressed |= take.work_performed != 0;
-                let message = match take.result {
-                    Ok(message) => message,
-                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending) => {
-                        *progressed = true;
-                        self.restore_fiber_park(pid, NativeFiberPark::RecvAny(deadline));
-                        return None;
-                    }
-                    Err(
-                        dreamvm_process::ResidentNativeMailboxTakeFailure::SlotOccupied
-                        | dreamvm_process::ResidentNativeMailboxTakeFailure::Detach(_)
-                        | dreamvm_process::ResidentNativeMailboxTakeFailure::ColdState(_)
-                        | dreamvm_process::ResidentNativeMailboxTakeFailure::StaleCandidate,
-                    ) => {
-                        self.restore_fiber_park(pid, NativeFiberPark::RecvAny(deadline));
-                        return None;
-                    }
-                    Err(
-                        dreamvm_process::ResidentNativeMailboxTakeFailure::Term(_)
-                        | dreamvm_process::ResidentNativeMailboxTakeFailure::Projection(_),
-                    ) => {
-                        panic!("a selected native mailbox entry retains a valid resident term");
-                    }
-                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Dictionary) => {
-                        unreachable!("ordinary native receive does not detach dictionary metadata")
-                    }
-                };
-                if let Some(message) = message {
-                    Some(Some(Resume::Message(message)))
-                } else if deadline.is_some_and(|deadline| now >= deadline) {
-                    Some(Some(Resume::TimedOut))
-                } else {
-                    self.restore_fiber_park(pid, NativeFiberPark::RecvAny(deadline));
-                    None
-                }
-            }
+            NativeFiberPark::RecvAny(deadline) => self
+                .resolve_native_fiber_recv_any(pid, deadline, now, progressed)
+                .map(Some),
 
-            NativeFiberPark::RecvRefs { refs, deadline } => {
-                let taken = self.take_selected_native_fiber_ref_message(pid, &refs);
-                *progressed |= taken.work_performed != 0;
-                match taken.result {
-                    Ok(Some((message, _watched_index, _kind))) => {
-                        Some(Some(Resume::Message(message)))
-                    }
-                    Ok(None) if deadline.is_some_and(|deadline| now >= deadline) => {
-                        self.clear_selected_native_fiber_ref_scan(pid);
-                        Some(Some(Resume::TimedOut))
-                    }
-                    Ok(None) => {
-                        self.restore_fiber_park(pid, NativeFiberPark::RecvRefs { refs, deadline });
-                        None
-                    }
-                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending) => {
-                        *progressed = true;
-                        self.restore_fiber_park(pid, NativeFiberPark::RecvRefs { refs, deadline });
-                        None
-                    }
-                    Err(
-                        dreamvm_process::ResidentNativeMailboxTakeFailure::SlotOccupied
-                        | dreamvm_process::ResidentNativeMailboxTakeFailure::Detach(_)
-                        | dreamvm_process::ResidentNativeMailboxTakeFailure::ColdState(_)
-                        | dreamvm_process::ResidentNativeMailboxTakeFailure::StaleCandidate,
-                    ) => {
-                        self.restore_fiber_park(pid, NativeFiberPark::RecvRefs { refs, deadline });
-                        None
-                    }
-                    Err(
-                        dreamvm_process::ResidentNativeMailboxTakeFailure::Term(_)
-                        | dreamvm_process::ResidentNativeMailboxTakeFailure::Projection(_),
-                    ) => {
-                        panic!("a selected native ref candidate retains a valid resident term");
-                    }
-                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Dictionary) => {
-                        unreachable!("native ref receive does not detach dictionary metadata")
-                    }
-                }
-            }
+            NativeFiberPark::RecvRefs { refs, deadline } => self
+                .resolve_native_fiber_recv_refs(pid, refs, deadline, now, progressed)
+                .map(Some),
 
             NativeFiberPark::Send(pending) => {
                 self.advance_selected_native_fiber_send(pid, pending, progressed)
@@ -4308,35 +4337,134 @@ impl ProcessKernel {
                 }
             }
 
-            NativeFiberPark::RelationshipAck {
-                effect,
-                mut receiver,
-            } => match receiver.try_recv() {
-                Ok(Ok(ProcessEffectOutcome::Demonitored(active)))
-                    if matches!(effect, NativeFiberRelationshipEffect::Demonitor) =>
-                {
-                    Some(Some(Resume::Demonitored(active)))
-                }
-                Ok(Ok(ProcessEffectOutcome::Done)) => Some(Some(Resume::EffectDone)),
-                Ok(Err(ProcessEffectError::NoProcess)) => Some(Some(Resume::EffectNoProcess)),
-                Ok(Err(ProcessEffectError::RemoteUnsupported)) => {
-                    Some(Some(Resume::EffectRemoteUnsupported))
-                }
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                    self.restore_fiber_park(
-                        pid,
-                        NativeFiberPark::RelationshipAck { effect, receiver },
-                    );
-                    None
-                }
-                Ok(Ok(_)) | Ok(Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    self.terminate_process(pid, ExitReason::SystemLimit);
-                    None
-                }
-            },
+            NativeFiberPark::RelationshipAck { effect, receiver } => self
+                .resolve_native_fiber_relationship_ack(pid, effect, receiver)
+                .map(Some),
 
             NativeFiberPark::TimerArm(pending) => {
                 self.advance_selected_native_fiber_timer_arm(pid, pending, progressed)
+            }
+        }
+    }
+
+    #[cfg(not(feature = "beam"))]
+    fn resolve_native_fiber_recv_any(
+        &mut self,
+        pid: &DreamPid,
+        deadline: Option<u64>,
+        now: u64,
+        progressed: &mut bool,
+    ) -> Option<Resume> {
+        let take = self.take_selected_native_fiber_message(pid);
+        *progressed |= take.work_performed != 0;
+        let message = match take.result {
+            Ok(message) => message,
+            Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending) => {
+                *progressed = true;
+                self.restore_fiber_park(pid, NativeFiberPark::RecvAny(deadline));
+                return None;
+            }
+            Err(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::SlotOccupied
+                | dreamvm_process::ResidentNativeMailboxTakeFailure::Detach(_)
+                | dreamvm_process::ResidentNativeMailboxTakeFailure::ColdState(_)
+                | dreamvm_process::ResidentNativeMailboxTakeFailure::StaleCandidate,
+            ) => {
+                self.restore_fiber_park(pid, NativeFiberPark::RecvAny(deadline));
+                return None;
+            }
+            Err(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Term(_)
+                | dreamvm_process::ResidentNativeMailboxTakeFailure::Projection(_),
+            ) => {
+                panic!("a selected native mailbox entry retains a valid resident term");
+            }
+            Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Dictionary) => {
+                unreachable!("ordinary native receive does not detach dictionary metadata")
+            }
+        };
+        if let Some(message) = message {
+            Some(Resume::Message(message))
+        } else if deadline.is_some_and(|deadline| now >= deadline) {
+            Some(Resume::TimedOut)
+        } else {
+            self.restore_fiber_park(pid, NativeFiberPark::RecvAny(deadline));
+            None
+        }
+    }
+
+    #[cfg(not(feature = "beam"))]
+    fn resolve_native_fiber_recv_refs(
+        &mut self,
+        pid: &DreamPid,
+        refs: Vec<DreamRef>,
+        deadline: Option<u64>,
+        now: u64,
+        progressed: &mut bool,
+    ) -> Option<Resume> {
+        let taken = self.take_selected_native_fiber_ref_message(pid, &refs);
+        *progressed |= taken.work_performed != 0;
+        match taken.result {
+            Ok(Some((message, _watched_index, _kind))) => Some(Resume::Message(message)),
+            Ok(None) if deadline.is_some_and(|deadline| now >= deadline) => {
+                self.clear_selected_native_fiber_ref_scan(pid);
+                Some(Resume::TimedOut)
+            }
+            Ok(None) => {
+                self.restore_fiber_park(pid, NativeFiberPark::RecvRefs { refs, deadline });
+                None
+            }
+            Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending) => {
+                *progressed = true;
+                self.restore_fiber_park(pid, NativeFiberPark::RecvRefs { refs, deadline });
+                None
+            }
+            Err(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::SlotOccupied
+                | dreamvm_process::ResidentNativeMailboxTakeFailure::Detach(_)
+                | dreamvm_process::ResidentNativeMailboxTakeFailure::ColdState(_)
+                | dreamvm_process::ResidentNativeMailboxTakeFailure::StaleCandidate,
+            ) => {
+                self.restore_fiber_park(pid, NativeFiberPark::RecvRefs { refs, deadline });
+                None
+            }
+            Err(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Term(_)
+                | dreamvm_process::ResidentNativeMailboxTakeFailure::Projection(_),
+            ) => {
+                panic!("a selected native ref candidate retains a valid resident term");
+            }
+            Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Dictionary) => {
+                unreachable!("native ref receive does not detach dictionary metadata")
+            }
+        }
+    }
+
+    #[cfg(not(feature = "beam"))]
+    fn resolve_native_fiber_relationship_ack(
+        &mut self,
+        pid: &DreamPid,
+        effect: NativeFiberRelationshipEffect,
+        mut receiver: tokio::sync::oneshot::Receiver<
+            Result<ProcessEffectOutcome, ProcessEffectError>,
+        >,
+    ) -> Option<Resume> {
+        match receiver.try_recv() {
+            Ok(Ok(ProcessEffectOutcome::Demonitored(active)))
+                if matches!(effect, NativeFiberRelationshipEffect::Demonitor) =>
+            {
+                Some(Resume::Demonitored(active))
+            }
+            Ok(Ok(ProcessEffectOutcome::Done)) => Some(Resume::EffectDone),
+            Ok(Err(ProcessEffectError::NoProcess)) => Some(Resume::EffectNoProcess),
+            Ok(Err(ProcessEffectError::RemoteUnsupported)) => Some(Resume::EffectRemoteUnsupported),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                self.restore_fiber_park(pid, NativeFiberPark::RelationshipAck { effect, receiver });
+                None
+            }
+            Ok(Ok(_)) | Ok(Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                self.terminate_process(pid, ExitReason::SystemLimit);
+                None
             }
         }
     }
@@ -4730,5 +4858,170 @@ impl ProcessKernel {
                 None
             }
         }
+    }
+}
+
+#[cfg(all(test, not(feature = "beam")))]
+mod cut3_tests {
+    use super::*;
+    use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, selected_normal_completion};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn cooperative_in_slot_desires_complete_without_extra_turns() {
+        let mut kernel = ProcessKernel::new();
+        kernel.claim_resident_home().expect("resident home claims");
+        let target = kernel.spawn_resident(SpawnOpts::default());
+        let target_for_body = target.clone();
+        let observed_pid = Arc::new(std::sync::Mutex::new(None));
+        let observed_pid_body = Arc::clone(&observed_pid);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_body = Arc::clone(&done);
+
+        let fiber = FiberFuture::from_body(
+            FiberBuild {
+                label: "cut3-in-slot".to_owned(),
+                stack_bytes: DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            move |fiber| {
+                let me = fiber.self_pid();
+                *observed_pid_body.lock().expect("pid mutex") = Some(me);
+                fiber
+                    .link(target_for_body.clone())
+                    .expect("link succeeds in-slot");
+                let monitor = fiber
+                    .monitor(target_for_body.clone())
+                    .expect("monitor succeeds in-slot");
+                assert!(
+                    fiber
+                        .demonitor(&monitor)
+                        .expect("demonitor succeeds in-slot")
+                );
+                fiber
+                    .unlink(target_for_body.clone())
+                    .expect("unlink succeeds in-slot");
+                fiber
+                    .send(target_for_body, 99_i64)
+                    .expect("send succeeds in-slot");
+                assert!(fiber.try_recv::<i64>().is_none());
+                done_body.store(true, Ordering::SeqCst);
+                selected_normal_completion()
+            },
+        )
+        .expect("fiber stack allocates");
+        let pid = kernel.spawn_fiber(fiber, SpawnOpts::default());
+
+        assert!(kernel.drive_fibers());
+        assert!(done.load(Ordering::SeqCst));
+        assert_eq!(observed_pid.lock().expect("pid mutex").as_ref(), Some(&pid));
+        assert!(kernel.fibers.exact_key(&pid).is_none());
+        assert_eq!(
+            kernel.with_resident(&target, |process| process.has_staged_arrival()),
+            Some(true)
+        );
+        assert!(matches!(
+            kernel.drain_native_selected_resident_staging(
+                &target,
+                ResidentStagedDrainIntent::Service
+            ),
+            ResidentStagedDrainOutcome::Drained {
+                retirement_incident: false
+            }
+        ));
+        assert_eq!(
+            kernel.with_resident(&target, |process| process.inbox.message_len()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn cooperative_in_slot_loop_yields_after_2000_reduction_budget() {
+        let mut kernel = ProcessKernel::new();
+        kernel.claim_resident_home().expect("resident home claims");
+        let target = kernel.spawn_resident(SpawnOpts::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_body = Arc::clone(&done);
+
+        let fiber = FiberFuture::from_body(
+            FiberBuild {
+                label: "cut3-budget".to_owned(),
+                stack_bytes: DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            move |fiber| {
+                for _ in 0..1_050 {
+                    let monitor = fiber.monitor(target.clone()).expect("monitor succeeds");
+                    assert!(fiber.demonitor(&monitor).expect("demonitor succeeds"));
+                }
+                done_body.store(true, Ordering::SeqCst);
+                selected_normal_completion()
+            },
+        )
+        .expect("fiber stack allocates");
+        let pid = kernel.spawn_fiber(fiber, SpawnOpts::default());
+
+        assert!(kernel.drive_fibers());
+        assert!(!done.load(Ordering::SeqCst));
+        assert_eq!(
+            kernel.with_resident(&pid, |process| process.reductions),
+            Some(u64::from(ProcessKernel::NATIVE_FIBER_SLOT_REDUCTION_BUDGET))
+        );
+
+        assert!(kernel.drive_fibers());
+        assert!(done.load(Ordering::SeqCst));
+        assert!(kernel.fibers.exact_key(&pid).is_none());
+    }
+
+    #[test]
+    fn cooperative_in_slot_loop_yields_immediately_on_empty_recv() {
+        let mut kernel = ProcessKernel::new();
+        kernel.claim_resident_home().expect("resident home claims");
+        let target = kernel.spawn_resident(SpawnOpts::default());
+        let target_for_body = target.clone();
+        let received = Arc::new(AtomicBool::new(false));
+        let received_body = Arc::clone(&received);
+
+        let fiber = FiberFuture::from_body(
+            FiberBuild {
+                label: "cut3-empty-recv".to_owned(),
+                stack_bytes: DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            move |fiber| {
+                let _me = fiber.self_pid();
+                fiber
+                    .send(target_for_body, 7_i64)
+                    .expect("send succeeds in-slot");
+                let _ = fiber.recv::<i64>();
+                received_body.store(true, Ordering::SeqCst);
+                selected_normal_completion()
+            },
+        )
+        .expect("fiber stack allocates");
+        let pid = kernel.spawn_fiber(fiber, SpawnOpts::default());
+
+        assert!(kernel.drive_fibers());
+        assert!(!received.load(Ordering::SeqCst));
+        assert_eq!(
+            kernel
+                .fibers
+                .get(&pid)
+                .map(|f| matches!(f.park, NativeFiberPark::RecvAny(None))),
+            Some(true)
+        );
+        // `self_pid` cost 0 reductions; `send` cost 1 reduction; `recv` yielded without spinning.
+        assert_eq!(
+            kernel.with_resident(&pid, |process| process.reductions),
+            Some(1)
+        );
+        assert_eq!(
+            kernel.with_resident(&target, |process| process.has_staged_arrival()),
+            Some(true)
+        );
     }
 }

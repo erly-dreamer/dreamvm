@@ -232,13 +232,13 @@ fn selected_native_host_send_retries_then_reply_delivers_to_real_resident() {
     kernel.apply_host_op(HostOp::Resident {
         subject: sender.clone(),
         generation,
-        op: dreamvm_node_substrate::ResidentHostOp::SendSource {
+        op: Box::new(dreamvm_node_substrate::ResidentHostOp::SendSource {
             dest: SendDest::LocalPid(target.clone()),
             source: SelectedHostSendSource::from_typed(RetryOnce {
                 attempts: Arc::clone(&attempts),
                 drops: Arc::clone(&drops),
             }),
-        },
+        }),
     });
     assert!(kernel.drive_selected_off_vm_send());
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
@@ -277,10 +277,10 @@ fn selected_native_host_send_retries_then_reply_delivers_to_real_resident() {
     kernel.apply_host_op(HostOp::Resident {
         subject: sender,
         generation,
-        op: dreamvm_node_substrate::ResidentHostOp::ReplySource {
+        op: Box::new(dreamvm_node_substrate::ResidentHostOp::ReplySource {
             target: target_route,
             source,
-        },
+        }),
     });
     drive_host_source(&mut kernel);
     assert!(matches!(

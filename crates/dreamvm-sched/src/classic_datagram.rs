@@ -112,15 +112,17 @@ pub(crate) fn prepare_classic_datagram_callback(
                         contained!(notice.commit_inet_reply(result));
                     }
                     if close.is_some() || emit_closed {
-                        contained!(home.send(
-                            dreamvm_node_substrate::HostOp::ClassicDriverFailed {
-                                port,
-                                reason: close,
-                                emit_closed,
-                                closed_receipt: None,
-                                closed_notice: None,
-                            }
-                        ));
+                        contained!(
+                            home.send(dreamvm_node_substrate::HostOp::ClassicDriverFailed(
+                                Box::new(dreamvm_node_substrate::ClassicDriverFailedOp {
+                                    port,
+                                    reason: close,
+                                    emit_closed,
+                                    closed_receipt: None,
+                                    closed_notice: None,
+                                })
+                            ))
+                        );
                     }
                 }
                 Ok(dreamvm_bif_inet::ClassicDriverCommandDisposition::ReplyAndContinue {
@@ -145,13 +147,15 @@ pub(crate) fn prepare_classic_datagram_callback(
                     // The table-home lane remains independent of a caller
                     // or later controlling-owner replacement.
                     contained!(
-                        home.send(dreamvm_node_substrate::HostOp::ClassicDriverFailed {
-                            port,
-                            reason: Some(erly_symbols::Atom::known("einval")),
-                            emit_closed: false,
-                            closed_receipt: None,
-                            closed_notice: None,
-                        })
+                        home.send(dreamvm_node_substrate::HostOp::ClassicDriverFailed(
+                            Box::new(dreamvm_node_substrate::ClassicDriverFailedOp {
+                                port,
+                                reason: Some(erly_symbols::Atom::known("einval")),
+                                emit_closed: false,
+                                closed_receipt: None,
+                                closed_notice: None,
+                            })
+                        ))
                     );
                 }
                 Err(payload) => {

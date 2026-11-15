@@ -480,7 +480,7 @@ impl ProcessKernel {
         request: dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest,
     ) -> Result<(), dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest> {
         let request = request.qualify()?;
-        let operation = HostOp::SelectedPortHome(request);
+        let operation = HostOp::SelectedPortHome(Box::new(request));
         let result = match &self.host_op_router {
             Some(router) => router
                 .senders
@@ -497,7 +497,7 @@ impl ProcessKernel {
                 let HostOp::SelectedPortHome(request) = rejected.into_op() else {
                     unreachable!("original Port home refusal returns the same operation")
                 };
-                Err(request)
+                Err(*request)
             }
         }
     }
@@ -589,7 +589,7 @@ impl ProcessKernel {
         assert!(self.pending_selected_host_relationship.is_none());
         self.pending_selected_host_relationship =
             Some(PendingSelectedHostRelationship::from_operation(Some(
-                HostOp::SelectedPortName(request),
+                HostOp::SelectedPortName(Box::new(request)),
             )));
     }
 
@@ -1233,7 +1233,7 @@ impl ProcessKernel {
         assert!(self.pending_selected_host_relationship.is_none());
         self.pending_selected_host_relationship =
             Some(PendingSelectedHostRelationship::from_operation(Some(
-                HostOp::SelectedPortTraceFrame(frame),
+                HostOp::SelectedPortTraceFrame(Box::new(frame)),
             )));
     }
 
@@ -2080,7 +2080,7 @@ impl ProcessKernel {
         assert!(self.pending_selected_host_relationship.is_none());
         trace.storage[0].input = Some((request.port.clone(), false));
         self.pending_selected_host_relationship = Some(PendingSelectedHostRelationship(
-            Some(HostOp::SelectedPortHome(request)),
+            Some(HostOp::SelectedPortHome(Box::new(request))),
             Some(trace),
             Vec::new(),
         ));
@@ -2467,13 +2467,13 @@ impl ProcessKernel {
             assert!(
                 &request.port == port && prepared.port() == port && prepared.target() == target
             );
-            head.0 = Some(HostOp::SelectedPortHome(request));
+            head.0 = Some(HostOp::SelectedPortHome(Box::new(request)));
             return;
         }
         assert!(self.pending_selected_host_relationship.is_none());
         self.pending_selected_host_relationship =
             Some(PendingSelectedHostRelationship::from_operation(Some(
-                HostOp::SelectedPortHome(request),
+                HostOp::SelectedPortHome(Box::new(request)),
             )));
     }
 
@@ -3306,12 +3306,12 @@ impl ProcessKernel {
                 .clone(),
             None => self.captured_host_op_sender(),
         };
-        let sent = sender.send_recovering(HostOp::SelectedPortName(source));
+        let sent = sender.send_recovering(HostOp::SelectedPortName(Box::new(source)));
         if let Err(rejected) = sent {
             let HostOp::SelectedPortName(source) = rejected.into_op() else {
                 unreachable!("same rejected name source");
             };
-            let mut source = Some(source);
+            let mut source = Some(*source);
             self.with_beam_task_mut(pid, |task| {
                 if let Some(Purpose::NameRegistry(pending)) =
                     task.pending_resident_materialization.as_mut()

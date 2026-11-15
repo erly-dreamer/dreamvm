@@ -449,7 +449,7 @@ fn accepted_request_trace_prefix_finishes_before_cancel_or_timeout_cleanup() {
                 .send(HostOp::Resident {
                     subject: caller.clone(),
                     generation: directory,
-                    op,
+                    op: Box::new(op),
                 })
                 .unwrap_or_else(|_| panic!("the subscription enters the existing FIFO"));
         }

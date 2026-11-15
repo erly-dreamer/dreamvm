@@ -165,7 +165,7 @@ pub use host_op::{
 
 #[cfg(feature = "beam")]
 #[doc(hidden)]
-pub use host_op::retire_classic_birth_result;
+pub use host_op::{ClassicDriverFailedOp, retire_classic_birth_result};
 #[doc(hidden)]
 pub use host_op::{
     SelectedBoundedHostOpSender, SelectedBoundedHostOpTryError, SelectedHostOpRejected,

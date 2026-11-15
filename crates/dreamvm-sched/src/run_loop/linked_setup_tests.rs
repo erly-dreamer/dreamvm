@@ -153,7 +153,7 @@ fn selected_linked_setup_retains_reply_until_backing_or_close() {
             let original_reply = result.clone();
             // Retrying the original head cannot replay the setup syscall, even if
             // its backing remains refused. Its stored reply is unchanged.
-            scheduler.apply_original_home_port_request_after_input(request, &mut input);
+            scheduler.apply_original_home_port_request_after_input(*request, &mut input);
             assert!(scheduler.kernel.take_one_trusted_host_op().is_none());
             if close {
                 let reason = OwnedTerm::portable_atom(Atom::known("normal"));
@@ -175,13 +175,13 @@ fn selected_linked_setup_retains_reply_until_backing_or_close() {
             else {
                 panic!("the same Home head survives refusal");
             };
-            scheduler.apply_original_home_port_request_after_input(request, &mut input);
-            let Some(HostOp::Resident {
-                subject,
-                op: ResidentHostOp::PortHomeCompleted(completed),
-                ..
-            }) = scheduler.kernel.take_one_trusted_host_op()
+            scheduler.apply_original_home_port_request_after_input(*request, &mut input);
+            let Some(HostOp::Resident { subject, op, .. }) =
+                scheduler.kernel.take_one_trusted_host_op()
             else {
+                panic!("one original completion");
+            };
+            let ResidentHostOp::PortHomeCompleted(completed) = *op else {
                 panic!("one original completion");
             };
             assert_eq!(subject, caller);

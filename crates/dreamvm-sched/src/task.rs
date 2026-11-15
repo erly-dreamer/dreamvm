@@ -2652,7 +2652,7 @@ impl PendingRoutedPortTrace {
             let queued = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.sender
                     .send_recovering(dreamvm_node_substrate::HostOp::SelectedPortTraceFrame(
-                        frame,
+                        Box::new(frame),
                     ))
             }));
             match queued {
@@ -2669,7 +2669,7 @@ impl PendingRoutedPortTrace {
                         .flatten()
                         .is_some()
                     {
-                        self.frame = Some(frame);
+                        self.frame = Some(*frame);
                         return false;
                     }
                     if let Err(incident) = frame.retire(false) {

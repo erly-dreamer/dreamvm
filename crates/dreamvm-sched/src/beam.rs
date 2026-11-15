@@ -8534,7 +8534,7 @@ mod tests {
         .unwrap();
         sched
             .raw_host_op_sender()
-            .send_recovering(dreamvm_node_substrate::HostOp::SelectedPortHome(
+            .send_recovering(dreamvm_node_substrate::HostOp::SelectedPortHome(Box::new(
                 dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
                     command_execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued,
                     port: port.clone(),
@@ -8547,7 +8547,7 @@ mod tests {
                     ),
                     completion: connect_caller.into(),
                 },
-            ))
+            )))
             .expect("original non-bang connect Home ingress");
         {
             use erly_etf::Term;
@@ -8614,12 +8614,12 @@ mod tests {
                 observed, expected,
                 "connect preserves SCHEDULE/RECEIVE order"
             );
-            let dreamvm_node_substrate::HostOp::Resident {
-                subject,
-                op: dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(completion),
-                ..
-            } = completion.expect("original non-bang connect completion")
+            let dreamvm_node_substrate::HostOp::Resident { subject, op, .. } =
+                completion.expect("original non-bang connect completion")
             else {
+                panic!("the original caller receives its connect completion");
+            };
+            let dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(completion) = *op else {
                 panic!("the original caller receives its connect completion");
             };
             assert_eq!(subject, tracer);
@@ -8689,7 +8689,7 @@ mod tests {
         )
         .unwrap();
         sched.raw_host_op_sender().send_recovering(
-            dreamvm_node_substrate::HostOp::SelectedPortHome(
+            dreamvm_node_substrate::HostOp::SelectedPortHome(Box::new(
                 dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
             command_execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued,
                     port: port.clone(), resume_ip: 17,
@@ -8700,7 +8700,7 @@ mod tests {
                     },
                     completion: caller.into(),
                 },
-            ),
+            )),
         ).expect("original flat command Home ingress");
         let mut completion = None;
         for _ in 0..64 {
@@ -8710,12 +8710,12 @@ mod tests {
                 break;
             }
         }
-        let dreamvm_node_substrate::HostOp::Resident {
-            subject,
-            op: dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(mut completion),
-            ..
-        } = completion.expect("actual original caller completion")
+        let dreamvm_node_substrate::HostOp::Resident { subject, op, .. } =
+            completion.expect("actual original caller completion")
         else {
+            panic!("the original command returns only its resident Home completion");
+        };
+        let dreamvm_node_substrate::ResidentHostOp::PortHomeCompleted(mut completion) = *op else {
             panic!("the original command returns only its resident Home completion");
         };
         assert_eq!(subject, tracer);
@@ -8936,7 +8936,7 @@ mod tests {
         let receipt =
             dreamvm_port::PortOwnerExitReceipt::new(Arc::clone(sched.io.port_table.data_notify()));
         sched.raw_host_op_sender().send_recovering(
-            dreamvm_node_substrate::HostOp::SelectedPortHome(
+            dreamvm_node_substrate::HostOp::SelectedPortHome(Box::new(
                 dreamvm_node_substrate::selected_port_home::SelectedPortHomeRequest {
             command_execution: dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued,
                     port: port.clone(),
@@ -8950,7 +8950,7 @@ mod tests {
                         receipt: dreamvm_node_substrate::selected_port_home::SelectedPortOwnerExitCompletion(receipt.clone()),
                     },
                 },
-            ),
+            )),
         ).expect("original close ingress");
         let mut observed_input_before_close = false;
         for _ in 0..64 {
@@ -17317,11 +17317,10 @@ mod tests {
         value: i64,
     ) -> dreamvm_node_substrate::HostOp {
         let mut op = selected_bounded_test_send(sched, sender, value);
-        let dreamvm_node_substrate::HostOp::Resident {
-            op: dreamvm_node_substrate::ResidentHostOp::SendSource { dest, .. },
-            ..
-        } = &mut op
-        else {
+        let dreamvm_node_substrate::HostOp::Resident { op: inner_op, .. } = &mut op else {
+            unreachable!("the fixture retains its original selected send envelope");
+        };
+        let dreamvm_node_substrate::ResidentHostOp::SendSource { dest, .. } = &mut **inner_op else {
             unreachable!("the fixture retains its original selected send envelope");
         };
         *dest = dreamvm_node_substrate::SendDest::LocalPid(target.clone());
@@ -18024,10 +18023,10 @@ mod tests {
         dreamvm_node_substrate::HostOp::Resident {
             subject: pid.clone(),
             generation,
-            op: dreamvm_node_substrate::ResidentHostOp::SendSource {
+            op: Box::new(dreamvm_node_substrate::ResidentHostOp::SendSource {
                 dest: dreamvm_node_substrate::SendDest::LocalPid(pid.clone()),
                 source: dreamvm_node_substrate::SelectedHostSendSource::from_typed(value),
-            },
+            }),
         }
     }
 

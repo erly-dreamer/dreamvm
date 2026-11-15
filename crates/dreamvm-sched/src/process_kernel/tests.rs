@@ -11535,7 +11535,7 @@ fn stale_resident_effects_are_inert_and_complete_owned_terminals() {
             .send(HostOp::Resident {
                 subject: replacement.clone(),
                 generation: retired_generation,
-                op,
+                op: Box::new(op),
             })
             .expect("the stale envelope reaches owner validation");
     }
@@ -11664,11 +11664,11 @@ fn deferred_link_commit_does_not_overtake_an_older_fatal_exit() {
             .pid_directory_handle()
             .directory_generation(&source_pid)
             .unwrap(),
-        op: ResidentHostOp::ExitSource {
+        op: Box::new(ResidentHostOp::ExitSource {
             to: target_pid.clone(),
             source: SelectedHostSendSource::from_typed(erly_symbols::Atom::known("boom")),
             ack: None,
-        },
+        }),
     });
     assert!(kernel.drain_host_ops());
     for _ in 0..4 {
@@ -11751,11 +11751,11 @@ fn deferred_link_rejects_a_pending_fatal_exit_at_prepare() {
             .pid_directory_handle()
             .directory_generation(&source_pid)
             .unwrap(),
-        op: ResidentHostOp::ExitSource {
+        op: Box::new(ResidentHostOp::ExitSource {
             to: target_pid.clone(),
             source: SelectedHostSendSource::from_typed(erly_symbols::Atom::known("boom")),
             ack: None,
-        },
+        }),
     });
     assert!(kernel.drain_host_ops());
     for _ in 0..4 {
@@ -11839,11 +11839,11 @@ fn fire_and_forget_exit_remains_available_during_source_termination() {
     kernel.apply_host_op(HostOp::Resident {
         subject: source_pid,
         generation,
-        op: ResidentHostOp::ExitSource {
+        op: Box::new(ResidentHostOp::ExitSource {
             to: target_pid,
             source: SelectedHostSendSource::from_typed(erly_symbols::Atom::known("cleanup")),
             ack: None,
-        },
+        }),
     });
     assert!(kernel.drain_host_ops());
     for _ in 0..64 {

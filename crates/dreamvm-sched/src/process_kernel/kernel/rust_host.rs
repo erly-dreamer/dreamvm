@@ -1380,7 +1380,10 @@ impl ProcessKernel {
                 Some(generation) => HostOp::Resident {
                     subject: from,
                     generation,
-                    op: dreamvm_node_substrate::ResidentHostOp::SendSource { dest, source },
+                    op: Box::new(dreamvm_node_substrate::ResidentHostOp::SendSource {
+                        dest,
+                        source,
+                    }),
                 },
                 None => HostOp::OffVmSendSource { from, dest, source },
             };

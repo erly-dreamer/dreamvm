@@ -3685,13 +3685,15 @@ impl ProcessKernel {
     ) {
         assert!(self.pending_selected_host_relationship.is_none());
         self.pending_selected_host_relationship = Some(
-            PendingSelectedHostRelationship::from_operation(Some(HostOp::ClassicDriverFailed {
-                port,
-                reason,
-                emit_closed,
-                closed_receipt,
-                closed_notice,
-            })),
+            PendingSelectedHostRelationship::from_operation(Some(HostOp::ClassicDriverFailed(
+                Box::new(dreamvm_node_substrate::ClassicDriverFailedOp {
+                    port,
+                    reason,
+                    emit_closed,
+                    closed_receipt,
+                    closed_notice,
+                }),
+            ))),
         );
     }
 

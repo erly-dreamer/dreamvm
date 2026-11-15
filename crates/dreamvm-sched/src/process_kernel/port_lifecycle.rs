@@ -1152,7 +1152,7 @@ impl Drop for PendingSelectedHostRelationship {
             | HostOp::CommitMonitor { .. }
             | HostOp::CommitLink { .. } => {}
             #[cfg(feature = "beam")]
-            HostOp::ClassicDriverFailed { .. } => {}
+            HostOp::ClassicDriverFailed(_) => {}
             #[cfg(feature = "beam")]
             HostOp::SelectedPortHome(request) => {
                 if let Err(incident) = request.retire() {

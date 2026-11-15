@@ -4544,7 +4544,8 @@ impl Scheduler {
                     // Stale/missing target sources retire here, outside a lease.
                     drop(acknowledgement);
                 }
-                crate::spawn_child::SpawnChildRequestKind::BeamBirth { source, reply } => {
+                crate::spawn_child::SpawnChildRequestKind::BeamBirth(request) => {
+                    let crate::spawn_child::BeamBirthRequest { source, reply } = *request;
                     if reply.is_closed() {
                         // No target process exists yet. The detached source
                         // cohort is withdrawn without a resident lease.
@@ -4558,15 +4559,16 @@ impl Scheduler {
                     // child through the existing startup cleanup lane.
                     let _ = reply.send(result);
                 }
-                crate::spawn_child::SpawnChildRequestKind::Admit {
-                    opts,
-                    builder,
-                    runtime_receiver,
-                    ready_link,
-                    ready_link_witness,
-                    requester,
-                    reply,
-                } => {
+                crate::spawn_child::SpawnChildRequestKind::Admit(admit) => {
+                    let crate::spawn_child::AdmitChildRequest {
+                        opts,
+                        builder,
+                        runtime_receiver,
+                        ready_link,
+                        ready_link_witness,
+                        requester,
+                        reply,
+                    } = *admit;
                     let Ok(reply) = reply.try_accept() else {
                         continue;
                     };
@@ -5055,7 +5057,7 @@ impl Scheduler {
             } => {
                 let _ = reply.send(
                     self.kernel
-                        .service_selected_allocator_observation(domain, home, delivery),
+                        .service_selected_allocator_observation(domain, home, *delivery),
                 );
             }
             SubstrateQuery::SystemInfoPart { aggregation } => {
@@ -8969,7 +8971,7 @@ impl Scheduler {
             } => {
                 let Some(op) =
                     self.kernel
-                        .defer_resident_effect_until_idle(subject.clone(), generation, op)
+                        .defer_resident_effect_until_idle(subject.clone(), generation, *op)
                 else {
                     return;
                 };
@@ -9158,24 +9160,18 @@ impl Scheduler {
             return;
         };
         match op {
-            HostOp::SelectedPortName(request) => self.apply_original_home_port_name(request),
-            HostOp::SelectedPortHome(request) => self.apply_original_home_port_request(request),
+            HostOp::SelectedPortName(request) => self.apply_original_home_port_name(*request),
+            HostOp::SelectedPortHome(request) => self.apply_original_home_port_request(*request),
             HostOp::SelectedPortTraceMutation(source) => {
                 self.apply_original_home_port_trace_mutation(source)
             }
-            HostOp::SelectedPortTraceFrame(frame) => self.apply_original_home_port_trace(frame),
-            HostOp::ClassicDriverFailed {
-                port,
-                reason,
-                emit_closed,
-                closed_receipt,
-                closed_notice,
-            } => self.apply_classic_driver_failure(
-                port,
-                reason,
-                emit_closed,
-                closed_receipt,
-                closed_notice,
+            HostOp::SelectedPortTraceFrame(frame) => self.apply_original_home_port_trace(*frame),
+            HostOp::ClassicDriverFailed(failed) => self.apply_classic_driver_failure(
+                failed.port,
+                failed.reason,
+                failed.emit_closed,
+                failed.closed_receipt,
+                failed.closed_notice,
             ),
             // Fire-and-forget send (OTP `!`). Local targets land in a mailbox +
             // wakeup; remote targets route onto the existing `pending_dist_sends`
@@ -21095,7 +21091,7 @@ mod resident_locality_tests {
             scheduler.apply_host_op(HostOp::Resident {
                 subject: replacement.clone(),
                 generation: retired_generation,
-                op,
+                op: Box::new(op),
             });
         }
 

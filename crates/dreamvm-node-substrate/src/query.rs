@@ -1048,7 +1048,7 @@ pub enum SubstrateQuery {
         /// Zero-based normal scheduler home whose ingress must service this.
         home: usize,
         /// Existing canonical mailbox publication with its retained source.
-        delivery: dreamvm_process::PreparedResidentSignalDelivery,
+        delivery: Box<dreamvm_process::PreparedResidentSignalDelivery>,
         /// Completion after this home's sole publication attempt.
         reply: QueryReply<Result<usize, AllocatorObservationFailure>>,
     },
@@ -1082,6 +1082,8 @@ pub enum SubstrateQuery {
         aggregation: Arc<MemoryQueryAggregation>,
     },
 }
+
+const _: () = assert!(core::mem::size_of::<SubstrateQuery>() <= 192);
 
 impl SubstrateQuery {
     /// Return the local-process target whose resident scheduler must answer.

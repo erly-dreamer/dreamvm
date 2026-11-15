@@ -814,15 +814,16 @@ impl ProcessKernel {
                 request
             };
             match request.into_kind() {
-                crate::spawn_child::SpawnChildRequestKind::Admit {
-                    opts,
-                    builder,
-                    runtime_receiver,
-                    ready_link,
-                    ready_link_witness,
-                    requester,
-                    reply,
-                } => {
+                crate::spawn_child::SpawnChildRequestKind::Admit(admit) => {
+                    let crate::spawn_child::AdmitChildRequest {
+                        opts,
+                        builder,
+                        runtime_receiver,
+                        ready_link,
+                        ready_link_witness,
+                        requester,
+                        reply,
+                    } = *admit;
                     let Ok(reply) = reply.try_accept() else {
                         continue;
                     };

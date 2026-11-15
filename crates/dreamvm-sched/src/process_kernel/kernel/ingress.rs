@@ -2312,7 +2312,7 @@ impl ProcessKernel {
             } => {
                 self.release_runtime_host_gate_for_effect(&subject, generation);
                 let Some(op) =
-                    self.defer_resident_effect_until_idle(subject.clone(), generation, op)
+                    self.defer_resident_effect_until_idle(subject.clone(), generation, *op)
                 else {
                     return;
                 };
@@ -2851,7 +2851,7 @@ impl ProcessKernel {
                     reply,
                 } => {
                     let _ = reply
-                        .send(self.service_selected_allocator_observation(domain, home, delivery));
+                        .send(self.service_selected_allocator_observation(domain, home, *delivery));
                 }
                 SubstrateQuery::LargestProcessMemory { reply } => {
                     #[cfg(feature = "beam")]

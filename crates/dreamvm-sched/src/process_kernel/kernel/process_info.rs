@@ -587,8 +587,10 @@ impl ProcessKernel {
                 let operation = HostOp::Resident {
                     subject: caller,
                     generation,
-                    op: dreamvm_node_substrate::ResidentHostOp::ProcessInfoProbeCompleted(
-                        completion,
+                    op: Box::new(
+                        dreamvm_node_substrate::ResidentHostOp::ProcessInfoProbeCompleted(
+                            completion,
+                        ),
                     ),
                 };
                 let refused = match router.senders.get(home) {
@@ -692,7 +694,9 @@ impl ProcessKernel {
             PendingSelectedHostRelationship::from_operation(Some(HostOp::Resident {
                 subject: caller,
                 generation,
-                op: dreamvm_node_substrate::ResidentHostOp::ProcessInfoProbeCompleted(completion),
+                op: Box::new(
+                    dreamvm_node_substrate::ResidentHostOp::ProcessInfoProbeCompleted(completion),
+                ),
             })),
         );
     }
