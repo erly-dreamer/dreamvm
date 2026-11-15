@@ -452,6 +452,54 @@ fn selected_md5_return_binary<'call>(
 // BIF: erlang:crc32/1 and erlang:crc32/2
 // ---------------------------------------------------------------------------
 
+/// Maximum flat byte-aligned binary length handled synchronously by
+/// `erlang:crc32/1,2` and `erlang:adler32/1,2`.
+const FAST_CHECKSUM_BINARY_MAX_BYTES: usize = 32_768;
+
+fn crc32_bytes(initial: u32, bytes: &[u8]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new_with_initial(initial);
+    hasher.update(bytes);
+    hasher.finalize()
+}
+
+/// Synchronously compute a CRC-32 or Adler-32 checksum when `data_index` is a
+/// flat byte-aligned binary within [`FAST_CHECKSUM_BINARY_MAX_BYTES`] and the
+/// current reduction budget covers `bytes.len() / CRC32_BYTES_PER_REDUCTION`.
+fn try_fast_checksum_binary<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    data_index: usize,
+    compute: impl FnOnce(&[u8]) -> u32,
+) -> Option<dreamvm_bif_traits::NativeOutcome<'call>> {
+    let Ok(Ok(Some(bit_len))) = args.with_term_ref(data_index, |term| term.bitstring_bit_len())
+    else {
+        return None;
+    };
+    if bit_len % 8 != 0 {
+        return None;
+    }
+    let Ok(byte_len) = usize::try_from(bit_len / 8) else {
+        return None;
+    };
+    if byte_len > FAST_CHECKSUM_BINARY_MAX_BYTES {
+        return None;
+    }
+    let reductions = u32::try_from(byte_len / CRC32_BYTES_PER_REDUCTION).unwrap_or(u32::MAX);
+    if reductions > 0 && reductions >= call.reductions_remaining() {
+        return None;
+    }
+    let Ok(Ok(Some(checksum))) =
+        args.with_term_ref(data_index, |term| term.with_binary_bytes(compute))
+    else {
+        return None;
+    };
+    let outcome = call.return_small(args, i64::from(checksum)).ok()?;
+    if reductions > 0 {
+        call.charge_extra_reductions(reductions);
+    }
+    Some(outcome)
+}
+
 /// `erlang:crc32(IoData) -> integer()`
 ///
 /// CRC32 (zlib/ISO 3309) of iodata, starting from the initial value 0.
@@ -468,9 +516,12 @@ fn selected_md5_return_binary<'call>(
     charge_owner = "continuation"
 )]
 pub fn bif_crc32_1_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if let Some(outcome) = try_fast_checksum_binary(call, args, 0, |bytes| crc32_bytes(0, bytes)) {
+        return outcome;
+    }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_crc32(crc32fast::Hasher::new(), 0))
 }
 
@@ -492,26 +543,19 @@ pub fn bif_crc32_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let previous = match args.with_term_ref(0, |value| value.as_small()) {
-        Ok(Some(previous)) => match u32::try_from(previous) {
-            Ok(previous) => previous,
-            Err(_) => {
-                return call
-                    .raise(ExceptionSpec::Badarg)
-                    .expect("an invalid prior CRC leaves the exception terminal available");
-            }
-        },
-        Ok(None) => {
+    let previous = match selected_u32_argument(args, 0) {
+        Ok(previous) => previous,
+        Err(exception) => {
             return call
-                .raise(ExceptionSpec::Badarg)
-                .expect("a non-integer prior CRC leaves the exception terminal available");
-        }
-        Err(_) => {
-            return call
-                .raise(ExceptionSpec::RustPanic)
-                .expect("a rejected prior-CRC projection leaves the exception terminal available");
+                .raise(exception)
+                .expect("invalid prior CRC leaves the exception terminal available");
         }
     };
+    if let Some(outcome) =
+        try_fast_checksum_binary(call, args, 1, |bytes| crc32_bytes(previous, bytes))
+    {
+        return outcome;
+    }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_crc32(
         crc32fast::Hasher::new_with_initial(previous),
         1,
@@ -1007,9 +1051,13 @@ fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
     charge_owner = "continuation"
 )]
 pub fn bif_adler32_1_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if let Some(outcome) = try_fast_checksum_binary(call, args, 0, |bytes| adler32_update(1, bytes))
+    {
+        return outcome;
+    }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_checksum(
         SelectedChecksum::Adler(1),
         0,
@@ -1037,6 +1085,11 @@ pub fn bif_adler32_2_selected<'call>(
                 .expect("invalid prior Adler-32 leaves the exception terminal available");
         }
     };
+    if let Some(outcome) =
+        try_fast_checksum_binary(call, args, 1, |bytes| adler32_update(previous, bytes))
+    {
+        return outcome;
+    }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_checksum(
         SelectedChecksum::Adler(previous),
         1,
@@ -1730,5 +1783,307 @@ mod selected_checksum_tests {
         );
         assert!(destination.released);
         assert!(destination.returned);
+    }
+
+    #[test]
+    fn fast_checksum_binary_handles_sync_and_fallback_boundaries() {
+        use super::{
+            CRC32_BYTES_PER_REDUCTION, bif_adler32_1_selected_inner, bif_adler32_2_selected_inner,
+            bif_crc32_1_selected_inner, bif_crc32_2_selected_inner,
+        };
+        use dreamvm_bif_traits::{
+            BifArgs, ExceptionSpec, NativeCall, NativeCallBackend, NativeCallBackendRejection,
+            NativeCallBrand, NativeOutcome, RegionTermRefPairVisitor, RegionTermRefVisitor,
+            TermScope, TermScopeBackend,
+        };
+        use dreamvm_term::{
+            BuiltTerm, ExecutionWord, OwnedBinaryBytes, OwnedBitstringBytes, PreparedTermBuildPlan,
+            RegionSetFragmentInstallVHeapBase, RegionSetOwner, RegionSetPinnedTerm,
+            RegionSetTermBuildRejection, SchedulerTermLease, TermBuildRootMap, VmIdentityDomain,
+            VmIdentityRuntimeOwner, atom_registry,
+        };
+
+        struct ResidentArgs {
+            _runtime: VmIdentityRuntimeOwner,
+            owner: RegionSetOwner,
+            lease: SchedulerTermLease,
+            words: Vec<ExecutionWord>,
+        }
+
+        impl ResidentArgs {
+            fn new() -> Self {
+                let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+                let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+                let owner = RegionSetOwner::new_empty(&lease).unwrap();
+                Self {
+                    _runtime: runtime,
+                    owner,
+                    lease,
+                    words: Vec::new(),
+                }
+            }
+
+            fn with_arg(
+                mut self,
+                build: impl for<'b> FnOnce(
+                    &mut dreamvm_term::TermBuilder<'b>,
+                )
+                    -> Result<BuiltTerm<'b>, RegionSetTermBuildRejection>,
+            ) -> Self {
+                let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                    let value = build(builder)?;
+                    builder.select_result(value)
+                })
+                .unwrap()
+                .prepare_same_vm_process_term_build(
+                    |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                )
+                .unwrap();
+                let word = self
+                    .owner
+                    .install_prepared_term_build(
+                        &self.lease,
+                        Box::new([]),
+                        RegionSetFragmentInstallVHeapBase::default(),
+                        plan,
+                    )
+                    .unwrap()
+                    .exported_root;
+                self.words.push(word);
+                self
+            }
+        }
+
+        impl TermScopeBackend for ResidentArgs {
+            fn argument_count(&self) -> usize {
+                self.words.len()
+            }
+
+            fn with_argument(
+                &self,
+                index: usize,
+                visitor: &mut dyn RegionTermRefVisitor,
+            ) -> Result<(), dreamvm_bif_traits::BifArgAccessRejection> {
+                let Some(&word) = self.words.get(index) else {
+                    return Err(dreamvm_bif_traits::BifArgAccessRejection::OutOfRange {
+                        index,
+                        len: self.words.len(),
+                    });
+                };
+                self.owner
+                    .with_term_ref(&self.lease, word, |value| visitor.visit(value))
+                    .map_err(dreamvm_bif_traits::BifArgAccessRejection::Resident)
+            }
+
+            fn with_argument_pair(
+                &self,
+                _left: usize,
+                _right: usize,
+                _visitor: &mut dyn RegionTermRefPairVisitor,
+            ) -> Result<(), dreamvm_bif_traits::BifArgAccessRejection> {
+                Err(dreamvm_bif_traits::BifArgAccessRejection::BackendInvariant)
+            }
+
+            fn argument_structural_len(
+                &self,
+                _index: usize,
+            ) -> Result<u32, dreamvm_bif_traits::BifArgAccessRejection> {
+                Ok(1)
+            }
+        }
+
+        struct CallBackend {
+            reductions_remaining: u32,
+            small: Option<i64>,
+            exception: Option<ExceptionSpec>,
+        }
+
+        impl NativeCallBackend for CallBackend {
+            fn retain_pin(
+                &mut self,
+                _value: RegionSetPinnedTerm,
+            ) -> Result<usize, NativeCallBackendRejection> {
+                Err(NativeCallBackendRejection::Invariant)
+            }
+
+            fn install_return_argument(&mut self, _index: usize) -> bool {
+                false
+            }
+
+            fn install_return_term(&mut self, _value: RegionSetPinnedTerm) -> bool {
+                false
+            }
+
+            fn install_return_small(&mut self, value: i64) -> bool {
+                self.small = Some(value);
+                true
+            }
+
+            fn install_return_build(
+                &mut self,
+                _arguments: &[usize],
+                _pins: Vec<usize>,
+                _plan: PreparedTermBuildPlan,
+            ) -> Result<(), NativeCallBackendRejection> {
+                Err(NativeCallBackendRejection::Invariant)
+            }
+
+            fn install_exception(
+                &mut self,
+                exception: ExceptionSpec,
+                _value: Option<RegionSetPinnedTerm>,
+            ) -> bool {
+                self.exception = Some(exception);
+                true
+            }
+
+            fn reductions_remaining(&self) -> u32 {
+                self.reductions_remaining
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum OutcomeKind {
+            Small { value: i64, extra_reds: u32 },
+            Yielding,
+            Exception(ExceptionSpec),
+        }
+
+        fn invoke(
+            args_holder: &ResidentArgs,
+            reductions_remaining: u32,
+            bif: for<'call> fn(&mut NativeCall<'call>, BifArgs<'call>) -> NativeOutcome<'call>,
+        ) -> OutcomeKind {
+            let brand = NativeCallBrand::new();
+            let scope = TermScope::from_backend(&brand, args_holder);
+            let args = BifArgs::from_scope(scope);
+            let mut backend = CallBackend {
+                reductions_remaining,
+                small: None,
+                exception: None,
+            };
+            let mut call = NativeCall::from_backend(&brand, &mut backend);
+            let outcome = bif(&mut call, args);
+            let extra_reds = call.take_extra_reductions();
+            match outcome {
+                NativeOutcome::Return(_) => OutcomeKind::Small {
+                    value: backend.small.expect("small return installed"),
+                    extra_reds,
+                },
+                NativeOutcome::YieldingBifStart(_) => {
+                    assert_eq!(extra_reds, 0);
+                    OutcomeKind::Yielding
+                }
+                NativeOutcome::Except(_) => {
+                    assert_eq!(extra_reds, 0);
+                    OutcomeKind::Exception(backend.exception.expect("exception installed"))
+                }
+                _ => panic!("unexpected NativeOutcome"),
+            }
+        }
+
+        for len in [0_usize, 3, 9, 10, 255, 32_768] {
+            let payload: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+                .collect();
+            let expected_crc = super::crc32_bytes(0, &payload);
+            let expected_adler = super::adler32_update(1, &payload);
+            let expected_reds = (len / CRC32_BYTES_PER_REDUCTION) as u32;
+
+            let p1 = payload.clone();
+            let args1 = ResidentArgs::new().with_arg(|b| b.binary(OwnedBinaryBytes::from_vec(p1)));
+            assert_eq!(
+                invoke(&args1, 4_000, bif_crc32_1_selected_inner),
+                OutcomeKind::Small {
+                    value: i64::from(expected_crc),
+                    extra_reds: expected_reds,
+                }
+            );
+            assert_eq!(
+                invoke(&args1, 4_000, bif_adler32_1_selected_inner),
+                OutcomeKind::Small {
+                    value: i64::from(expected_adler),
+                    extra_reds: expected_reds,
+                }
+            );
+
+            let seed = 0x1234_5678_u32;
+            let p2 = payload.clone();
+            let args2 = ResidentArgs::new()
+                .with_arg(|b| b.small(i64::from(seed)))
+                .with_arg(|b| b.binary(OwnedBinaryBytes::from_vec(p2)));
+            assert_eq!(
+                invoke(&args2, 4_000, bif_crc32_2_selected_inner),
+                OutcomeKind::Small {
+                    value: i64::from(super::crc32_bytes(seed, &payload)),
+                    extra_reds: expected_reds,
+                }
+            );
+            assert_eq!(
+                invoke(&args2, 4_000, bif_adler32_2_selected_inner),
+                OutcomeKind::Small {
+                    value: i64::from(super::adler32_update(seed, &payload)),
+                    extra_reds: expected_reds,
+                }
+            );
+        }
+
+        // Fallback: binary above 32_768 bytes.
+        let large = ResidentArgs::new()
+            .with_arg(|b| b.binary(OwnedBinaryBytes::from_vec(vec![0xaa; 32_769])));
+        assert_eq!(
+            invoke(&large, 4_000, bif_crc32_1_selected_inner),
+            OutcomeKind::Yielding
+        );
+        assert_eq!(
+            invoke(&large, 4_000, bif_adler32_1_selected_inner),
+            OutcomeKind::Yielding
+        );
+
+        // Fallback: insufficient reduction budget.
+        let medium =
+            ResidentArgs::new().with_arg(|b| b.binary(OwnedBinaryBytes::from_vec(vec![1_u8; 200])));
+        assert_eq!(
+            invoke(&medium, 20, bif_crc32_1_selected_inner),
+            OutcomeKind::Yielding
+        );
+        assert_eq!(
+            invoke(&medium, 20, bif_adler32_1_selected_inner),
+            OutcomeKind::Yielding
+        );
+
+        // Fallback: sub-byte bitstring.
+        let bitstring = ResidentArgs::new().with_arg(|b| {
+            b.bitstring(OwnedBitstringBytes::try_from_vec(vec![0b1010_1010], 7).unwrap())
+        });
+        assert_eq!(
+            invoke(&bitstring, 4_000, bif_crc32_1_selected_inner),
+            OutcomeKind::Yielding
+        );
+
+        // Fallback: iolist (non-binary root).
+        let iolist = ResidentArgs::new().with_arg(|b| {
+            let bin = b.binary(OwnedBinaryBytes::from_vec(b"abc".to_vec()))?;
+            let nil = b.nil()?;
+            b.cons(bin, nil)
+        });
+        assert_eq!(
+            invoke(&iolist, 4_000, bif_adler32_1_selected_inner),
+            OutcomeKind::Yielding
+        );
+
+        // Badarg on out-of-range prior seed for /2.
+        let bad_seed = ResidentArgs::new()
+            .with_arg(|b| b.small(-1))
+            .with_arg(|b| b.binary(OwnedBinaryBytes::from_vec(b"abc".to_vec())));
+        assert_eq!(
+            invoke(&bad_seed, 4_000, bif_crc32_2_selected_inner),
+            OutcomeKind::Exception(ExceptionSpec::Badarg)
+        );
+        assert_eq!(
+            invoke(&bad_seed, 4_000, bif_adler32_2_selected_inner),
+            OutcomeKind::Exception(ExceptionSpec::Badarg)
+        );
     }
 }

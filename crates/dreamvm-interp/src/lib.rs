@@ -23215,26 +23215,32 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             }
             (Inline::ListsReverse2, &[list_word, tail_word]) => {
                 // The existing reverse continuation charges per forty cells.
-                // Keep this one-body-debit admission below that boundary; the
-                // storage cursor itself has no fixed list-length cap.
-                let Some(_) = with_selected_resident_term(terms, list_word, |term| {
-                    term.proper_list_len_bounded(39).map_err(|_| ())
-                })
-                .ok()
-                .flatten() else {
-                    return Ok(None);
-                };
+                // Collect at most 39 head words in one pass into a stack
+                // buffer and confirm proper Nil termination before allocating
+                // the reversed spine on the young cursor.
                 let Some(word) = terms
                     .with_young_cursor(|cursor| {
                         cursor.with_term_ref(tail_word, |_| ())?;
+                        let mut heads = [self.process.nil_word; 40];
+                        let mut len = 0_usize;
                         let mut list = list_word;
-                        let mut acc = tail_word;
                         while list != self.process.nil_word {
+                            if len == 39 {
+                                return Err(
+                                    dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm
+                                        .into(),
+                                );
+                            }
                             let (head, tail) = cursor.cons_fields(list)?.ok_or(
                                 dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
                             )?;
-                            acc = cursor.alloc_cons(head, acc)?;
+                            heads[len] = head;
+                            len += 1;
                             list = tail;
+                        }
+                        let mut acc = tail_word;
+                        for &head in &heads[..len] {
+                            acc = cursor.alloc_cons(head, acc)?;
                         }
                         Ok(acc)
                     })

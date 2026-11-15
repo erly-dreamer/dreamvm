@@ -12967,3 +12967,256 @@ fn test_tail_called_erlang_send_in_turn_completion() {
         assert!(!dispatcher.process.direct_tail_return_pending);
     });
 }
+
+#[test]
+fn inline_lists_reverse_2_handles_single_pass_bounds_and_fallbacks() {
+    struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+    impl Drop for RegistryRestore {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                dreamvm_bif_erlang::set_current_vm(prev);
+            }
+        }
+    }
+
+    let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+    let atoms = Arc::new(make_atom_table());
+    let bifs = BifTable::new();
+    let bif_ref = bifs.lookup("lists", "reverse", 2).expect("lists:reverse/2");
+    let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+    let domain = activation
+        .server
+        .lock()
+        .unwrap()
+        .vm_identity_domain()
+        .clone();
+    let vm = Arc::new(
+        dreamvm_bif_erlang::VmRegistries::with_spawn_defaults_environment_and_identity(
+            Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+            Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+            domain.clone(),
+        )
+        .expect("qualified test VM registry"),
+    );
+    dreamvm_bif_erlang::set_current_vm(Arc::clone(&vm));
+
+    let portable = lower_test_module(
+        dreamvm_test_fixtures::fixture_bytes("bif_reduction_cost"),
+        &bifs,
+    );
+    let name = portable.module_name().clone();
+    let module = activation.publish(
+        Arc::new(portable),
+        dreamvm_loader::LoadedModuleInfo {
+            name,
+            md5: [0; 16],
+            on_load: None,
+        },
+        None,
+    );
+    let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+        Arc::clone(&atoms),
+        Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+        Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+        dreamvm_process::ProcessLimit::DEFAULT,
+        domain.clone(),
+        activation._term_owner.acquire_scheduler_lease().unwrap(),
+    );
+    let providers = ProcessBifTable::new();
+
+    let mut run_reverse = |elements: &[i64],
+                           source_improper_tail: Option<i64>,
+                           raw_non_list: Option<i64>,
+                           tail_small: i64|
+     -> (Option<DispatchStep>, Vec<i64>, Option<i64>) {
+        let mut heap =
+            dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 512).unwrap();
+        let mut process = heap.with_term_scope(|scope| {
+            Process::new_in_term_scope(domain.mint_pid(1, 0).unwrap(), scope)
+        });
+        process.seed_activated_dispatch_module(&module);
+        process.fcalls = 4_000;
+        process.push_return_frame(ReturnFrame {
+            return_ip: 77,
+            return_module: None,
+            caller_y_top: 0,
+            caller_stack_words: 0,
+            return_attachment: None,
+            retained_y_ceiling: 0,
+            native_caller: None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_caller: false,
+        });
+
+        let list_word = if let Some(raw) = raw_non_list {
+            heap.with_term_scope(|scope| scope.small(raw).unwrap())
+        } else {
+            let elems = elements.to_vec();
+            let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+                let mut list = match source_improper_tail {
+                    Some(tail) => builder.small(tail)?,
+                    None => builder.nil()?,
+                };
+                for value in elems.into_iter().rev() {
+                    let head = builder.small(value)?;
+                    list = builder.cons(head, list)?;
+                }
+                builder.select_result(list)
+            })
+            .unwrap();
+            let mut out = process.nil_word;
+            heap.with_term_scope(|mut scope| {
+                let built = scope
+                    .prepare_term_build(
+                        &activation.lease,
+                        plan,
+                        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                            0,
+                            Box::new([]),
+                        )
+                        .unwrap(),
+                        |atom: erly_symbols::Atom| {
+                            Ok::<_, core::convert::Infallible>(atoms.intern(atom.as_str()).unwrap())
+                        },
+                        |_| {
+                            Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(
+                                0,
+                            ))
+                        },
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .into_parts()
+                    .0;
+                built.publish_into(&mut out);
+            });
+            out
+        };
+        process.x_regs[0] = list_word;
+        process.x_regs[1] = heap.with_term_scope(|scope| scope.small(tail_small).unwrap());
+        let lifecycle = InterpreterExecutionRootLifecycle::Running {
+            x_extent: 2,
+            y_extent: process.y_stack.len(),
+        };
+        let root_count: usize = process
+            .execution_root_counts(lifecycle, false)
+            .counts
+            .iter()
+            .sum();
+        heap.collect_with_region_root_inventory(
+            &activation.lease,
+            dreamvm_term::RegionSetCollectionKind::Full,
+            |admission| {
+                let mut roots = dreamvm_gc::Rootset::with_capacity(root_count);
+                process.visit_execution_roots_mut(
+                    lifecycle,
+                    |_, root| {
+                        admission.admit(*root).unwrap();
+                        roots.push(root);
+                    },
+                    |_, _, _, _, _| unreachable!(),
+                    |_, _, _, _| unreachable!(),
+                    |_, _, _, _| unreachable!(),
+                    |_, _, _, _, _| unreachable!(),
+                    |_, _, _, _, _, _| unreachable!(),
+                );
+                Ok::<_, core::convert::Infallible>((
+                    roots,
+                    dreamvm_gc::ProcessRegionPostCollection::none(),
+                ))
+            },
+        )
+        .unwrap();
+
+        heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let bif_services = crate::resident::lexical::TestBifServices::new();
+            let mut context =
+                ProcessBifCtx::for_test(&mut table, &providers, &atoms, &bif_services);
+            context.term_context = Some(&terms);
+            context.vm_registries = Some(&vm);
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context))
+                .with_preemptible(false);
+            let step = dispatcher
+                .try_dispatch_inline_static_bif_call(
+                    bif_ref,
+                    dreamvm_bif_erlang::SelectedInlineStatelessBif::ListsReverse2,
+                    2,
+                    ResidentStatelessBifSite::CallExtOnly,
+                    true,
+                )
+                .expect("inline lists:reverse/2 should not trap error");
+
+            let mut out_elems = Vec::new();
+            let mut out_tail = None;
+            if step.is_some() {
+                let mut cursor = dispatcher.process.x_regs[0];
+                loop {
+                    let mut done = None;
+                    terms
+                        .with_term_ref(cursor, &mut |term| {
+                            if term.is_nil() {
+                                done = Some(None);
+                            } else if let Some(small) = term.as_small() {
+                                done = Some(Some(small));
+                            }
+                        })
+                        .unwrap();
+                    if let Some(maybe_tail) = done {
+                        out_tail = maybe_tail;
+                        break;
+                    }
+                    let mut head_slot = dispatcher.process.nil_word;
+                    match terms
+                        .project_list_cell_into(&mut cursor, &mut head_slot)
+                        .unwrap()
+                    {
+                        dreamvm_term::RegionSetResidentListCell::Cons => {
+                            terms
+                                .with_term_ref(head_slot, &mut |h| {
+                                    out_elems.push(h.as_small().unwrap());
+                                })
+                                .unwrap();
+                        }
+                        dreamvm_term::RegionSetResidentListCell::Nil
+                        | dreamvm_term::RegionSetResidentListCell::Improper => break,
+                    }
+                }
+            }
+            (step, out_elems, out_tail)
+        })
+    };
+
+    // Empty list returns tail directly.
+    let (step, elems, tail) = run_reverse(&[], None, None, 99);
+    assert!(matches!(step, Some(DispatchStep::Continue)));
+    assert!(elems.is_empty());
+    assert_eq!(tail, Some(99));
+
+    // Short proper list with non-nil tail.
+    let (step, elems, tail) = run_reverse(&[1, 2, 3], None, None, 99);
+    assert!(matches!(step, Some(DispatchStep::Continue)));
+    assert_eq!(elems, vec![3, 2, 1]);
+    assert_eq!(tail, Some(99));
+
+    // Boundary: 39 cells executes synchronously via inline path.
+    let bound39: Vec<i64> = (0..39).collect();
+    let (step, elems, tail) = run_reverse(&bound39, None, None, 777);
+    assert!(matches!(step, Some(DispatchStep::Continue)));
+    assert_eq!(elems, (0..39).rev().collect::<Vec<_>>());
+    assert_eq!(tail, Some(777));
+
+    // Fallback: 40 cells declines cleanly to standard yielding BIF dispatch.
+    let over40: Vec<i64> = (0..40).collect();
+    let (step, _, _) = run_reverse(&over40, None, None, 777);
+    assert!(step.is_none());
+
+    // Fallback: improper list declines cleanly so standard BIF raises badarg.
+    let (step, _, _) = run_reverse(&[1, 2], Some(3), None, 777);
+    assert!(step.is_none());
+
+    // Fallback: non-list declines cleanly so standard BIF raises badarg.
+    let (step, _, _) = run_reverse(&[], None, Some(42), 777);
+    assert!(step.is_none());
+}
