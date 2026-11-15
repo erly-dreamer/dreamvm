@@ -6492,6 +6492,16 @@ impl ProcessImpl {
     }
 
     #[inline]
+    pub(crate) fn restore_stack_words_with_slot(
+        &mut self,
+        slot: dreamvm_gc::YoungAllocSlot<'_>,
+        words: usize,
+    ) {
+        self.stack_words = words;
+        slot.set_stack_words(words);
+    }
+
+    #[inline]
     fn open_y_frame(&mut self, need: usize) {
         let new_top = self.y_top.saturating_add(need);
         let nil = self.nil_value();
@@ -6504,6 +6514,55 @@ impl ProcessImpl {
         }
         self.y_top = new_top;
         self.grow_stack_words(need.saturating_add(1));
+    }
+
+    #[inline]
+    pub(crate) fn open_y_frame_with_slot(
+        &mut self,
+        slot: dreamvm_gc::YoungAllocSlot<'_>,
+        need: usize,
+    ) {
+        let new_top = self.y_top.saturating_add(need);
+        let nil = self.nil_value();
+        if self.y_stack.len() < new_top {
+            self.y_stack.resize(new_top, nil);
+        } else {
+            self.y_stack[self.y_top..new_top].fill(nil);
+        }
+        self.y_top = new_top;
+        self.stack_words = self.stack_words.saturating_add(need.saturating_add(1));
+        slot.set_stack_words(self.stack_words);
+    }
+
+    #[inline]
+    pub(crate) fn trim_frame_with_slot(
+        &mut self,
+        slot: dreamvm_gc::YoungAllocSlot<'_>,
+        words: usize,
+    ) {
+        let old_top = self.y_top;
+        let new_top = old_top.saturating_sub(words);
+        self.y_stack[new_top..old_top].fill(self.nil_word);
+        self.y_top = new_top;
+        self.stack_words = self.stack_words.saturating_sub(words);
+        slot.set_stack_words(self.stack_words);
+    }
+
+    #[inline]
+    pub(crate) fn deallocate_frame_with_slot(
+        &mut self,
+        slot: dreamvm_gc::YoungAllocSlot<'_>,
+        words: usize,
+        source_atomic: bool,
+        y_scrub_pending: &mut bool,
+    ) {
+        if source_atomic {
+            self.retire_atomic_tail_y_slots(words);
+        }
+        self.y_top = self.y_top.saturating_sub(words);
+        *y_scrub_pending = true;
+        self.stack_words = self.stack_words.saturating_sub(words.saturating_add(1));
+        slot.set_stack_words(self.stack_words);
     }
 
     /// Retire Y slots consumed by one source-atomic tail call.
@@ -6602,6 +6661,7 @@ impl ProcessImpl {
         self.y_stack.truncate(retained_y_ceiling);
     }
 
+    #[inline]
     fn push_return_frame(&mut self, mut frame: ReturnFrame) {
         if frame
             .native_caller
@@ -6634,6 +6694,7 @@ impl ProcessImpl {
         self.call_stack.push(frame);
     }
 
+    #[inline]
     fn pop_return_frame(&mut self) -> Option<ReturnFrame> {
         let frame = self.call_stack.pop()?;
         if frame
@@ -10696,7 +10757,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             {
                 return Err(self.record_stop(InterpError::NativeLocalCallEntryRequested(request)));
             }
-            if !gated && self.run_turn(&module_arc, &mut ip, &mut fcalls, &mut steps)? {
+            if !gated && self.run_turn(&mut module_arc, &mut ip, &mut fcalls, &mut steps)? {
                 // Refresh all original obligations at the first non-interior
                 // source after a compact burst. No source was debited there.
                 continue;
@@ -11622,12 +11683,31 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         ip: &mut usize,
         fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
+        let mut no_scrub_pending = false;
+        self.finish_successful_instruction_postlude_fast_with_scrub(
+            ip,
+            fcalls,
+            &mut no_scrub_pending,
+        )
+    }
+
+    #[inline(always)]
+    fn finish_successful_instruction_postlude_fast_with_scrub(
+        &mut self,
+        ip: &mut usize,
+        fcalls: &mut i32,
+        y_scrub_pending: &mut bool,
+    ) -> Result<(), DispatchStop> {
         let action = self.proc_ctx.as_deref_mut().map_or(
             dreamvm_process::ResidentInstructionAction::Continue,
             |ctx| ctx.resident_ops.take_instruction_action(self.preemptible),
         );
         if action == dreamvm_process::ResidentInstructionAction::Continue {
             return Ok(());
+        }
+        if *y_scrub_pending {
+            *y_scrub_pending = false;
+            self.process.scrub_unrestorable_y_tail();
         }
         Err(self.finish_successful_instruction_postlude_slow(*ip, *fcalls, action))
     }
@@ -17632,15 +17712,20 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let import = module.activated_module().call_import(dest)?;
         let observed = self.process.code_load_epoch().load();
         let export = import.export();
-        let (owner, entry_ip) = if (dest.module == self.cur_module.name
+        let same_owner_ip = if (dest.module == self.cur_module.name
             || module.atom(dest.module).atom() == self.cur_module.module_name())
             && let Some(lease) = self.cur_module.owner().callable_lease()
-            && let Some(ip) = export.entry_for_current(lease)
         {
-            (self.cur_module.owner().shared_execution_handle(), ip)
+            export.entry_for_current(lease)
         } else {
-            let (lease, ip) = export.admit()?;
-            (ExecutionModuleOwner::callable(lease), ip)
+            None
+        };
+        let (peer_owner, entry_ip) = match same_owner_ip {
+            Some(ip) => (None, ip),
+            None => {
+                let (lease, ip) = export.admit()?;
+                (Some(ExecutionModuleOwner::callable(lease)), ip)
+            }
         };
         if let Some(server) = self.proc_ctx.as_ref().and_then(|ctx| ctx.code_server) {
             remember_native_import_resolution(
@@ -17650,15 +17735,19 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 observed,
             );
         }
-        trace_dispatch(
-            site.trace_label(),
-            module.atom(dest.module).atom().as_str(),
-            module.atom(dest.function).atom().as_str(),
-            dest.arity,
-            DispatchOutcome::UserModule,
-        );
+        if tracing::enabled!(target: "dreamvm_interp::dispatch", tracing::Level::TRACE) {
+            trace_dispatch(
+                site.trace_label(),
+                module.atom(dest.module).atom().as_str(),
+                module.atom(dest.function).atom().as_str(),
+                dest.arity,
+                DispatchOutcome::UserModule,
+            );
+        }
         if tail {
-            self.enter_tail_module(owner);
+            if let Some(owner) = peer_owner {
+                self.enter_tail_module(owner);
+            }
             self.process.x_regs[dest.arity as usize..].fill(self.process.nil_word);
             self.process.ip = entry_ip;
             Some(self.finish_resolved_beam_entry(
@@ -17667,13 +17756,20 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Some(NativeLocalCallKind::Only),
             ))
         } else {
-            Some(self.commit_resolved_user_module_call(
-                owner,
-                entry_ip,
-                dest.arity,
-                Some(NativeLocalCallKind::Call),
-                None,
-            ))
+            match peer_owner {
+                Some(owner) => Some(self.commit_resolved_user_module_call(
+                    owner,
+                    entry_ip,
+                    dest.arity,
+                    Some(NativeLocalCallKind::Call),
+                    None,
+                )),
+                None => Some(self.commit_resolved_same_owner_module_call(
+                    entry_ip,
+                    dest.arity,
+                    Some(NativeLocalCallKind::Call),
+                )),
+            }
         }
     }
 
@@ -18162,7 +18258,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         if site.is_tail() {
             self.enter_tail_module(target_owner);
         } else {
-            let return_module = Some(self.cur_module.replace(target_owner));
+            let return_module = if self.cur_module.owner().record.ptr_eq(&target_owner.record) {
+                None
+            } else {
+                Some(self.cur_module.replace(target_owner))
+            };
             self.process.push_return_frame(ReturnFrame {
                 return_ip: self.process.ip + 1,
                 return_module,
@@ -21240,6 +21340,60 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         } else {
             self.finish_resolved_beam_entry(arity, entry_ip, native)
         }
+    }
+
+    fn commit_resolved_same_owner_module_call(
+        &mut self,
+        entry_ip: usize,
+        arity: u32,
+        native: Option<NativeLocalCallKind>,
+    ) -> Result<DispatchStep, InterpError> {
+        let return_trace = if self.selected_call_trace_is_idle() {
+            None
+        } else {
+            let owner = self.cur_module.owner().shared_execution_handle();
+            self.selected_owner_call_trace_preflight(&owner, entry_ip, false)?
+        };
+        #[cfg(feature = "test-observability")]
+        if return_trace.is_none() && selected_native_entry::call_trace_frontier_armed() {
+            let owner = self.cur_module.owner().dispatch_borrow();
+            if let Some(function) = owner.function_at_ip(self.process.ip) {
+                selected_native_entry::observe_native_call_trace_frontier(
+                    dreamvm_ir::InstructionSource {
+                        function: dreamvm_ir::FunctionSourceIdentity {
+                            module: owner.module().semantic_identity(),
+                            entry: function.entry,
+                        },
+                        offset: dreamvm_ir::InstructionOffset::new(self.process.ip),
+                    },
+                    &mut self
+                        .proc_ctx
+                        .as_deref_mut()
+                        .expect("qualified call context")
+                        .resident_ops,
+                );
+            }
+        }
+        let native_caller = native.and_then(|_| {
+            self.process.commit_native_external_caller(
+                self.cur_module.owner(),
+                self.process.ip,
+                false,
+            )
+        });
+        self.process.push_return_frame(ReturnFrame {
+            return_ip: self.process.ip + 1,
+            return_module: None,
+            caller_y_top: self.process.y_top,
+            caller_stack_words: self.process.stack_words,
+            return_attachment: return_trace,
+            retained_y_ceiling: 0,
+            native_caller,
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_caller: false,
+        });
+        self.process.ip = entry_ip;
+        self.finish_resolved_beam_entry(arity, entry_ip, native)
     }
 
     /// CallExt user-module / autoload tail (Fallback 3), reached when
@@ -24472,7 +24626,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     }
                     self.enter_tail_module(target_owner);
                 } else {
-                    let return_module = Some(self.cur_module.replace(target_owner));
+                    let return_module =
+                        if self.cur_module.owner().record.ptr_eq(&target_owner.record) {
+                            None
+                        } else {
+                            Some(self.cur_module.replace(target_owner))
+                        };
                     self.process.push_return_frame(ReturnFrame {
                         return_ip: self.process.ip + 1,
                         return_module,
@@ -24664,7 +24823,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             self.enter_tail_module(target_owner);
             self.push_tail_trace_return_frame(return_trace_mark);
         } else {
-            let return_module = Some(self.cur_module.replace(target_owner));
+            let return_module = if self.cur_module.owner().record.ptr_eq(&target_owner.record) {
+                None
+            } else {
+                Some(self.cur_module.replace(target_owner))
+            };
             self.process.push_return_frame(ReturnFrame {
                 return_ip: self.process.ip + 1,
                 return_module,

@@ -66,6 +66,16 @@ pub fn test_take_selected_map_size_invocations() -> usize {
     TEST_SELECTED_MAP_SIZE_INVOCATIONS.with(|invocations| invocations.replace(0))
 }
 
+/// Record one inline `erlang:map_size/1` invocation when test observability is enabled.
+#[doc(hidden)]
+#[inline]
+pub fn note_selected_map_size_invocation() {
+    #[cfg(feature = "test-observability")]
+    TEST_SELECTED_MAP_SIZE_INVOCATIONS.with(|invocations| {
+        invocations.set(invocations.get().saturating_add(1));
+    });
+}
+
 // ---------------------------------------------------------------------------
 // erlang:hd/1
 // ---------------------------------------------------------------------------
@@ -11970,7 +11980,7 @@ mod length_fast_tests {
             small: None,
         };
         let mut call = NativeCall::from_backend(&brand, &mut backend);
-        let outcome = bif_length_selected_shim(&mut call, args);
+        let outcome = bif_length_selected_inner(&mut call, args);
         let extra_reds = call.take_extra_reductions();
         match outcome {
             NativeOutcome::Return(_) => LengthOutcome::Small {

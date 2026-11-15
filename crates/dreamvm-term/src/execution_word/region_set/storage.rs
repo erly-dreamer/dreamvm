@@ -127,8 +127,8 @@ pub use process_dictionary::{
 mod segment;
 mod young_cursor;
 pub use young_cursor::{
-    YoungAllocError, YoungBuildEvent, YoungBuildIdentity, YoungBuildLayout, YoungBuildSource,
-    YoungCursor, YoungCursorCommit,
+    LocalFunAllocationInput, YoungAllocError, YoungBuildEvent, YoungBuildIdentity,
+    YoungBuildLayout, YoungBuildSource, YoungCursor, YoungCursorCommit,
 };
 mod semantic_pair;
 pub use segment::{

@@ -74,6 +74,21 @@ struct CursorBinaryMatchWindow {
     end: u64,
 }
 
+/// Parameters for in-scope `MakeFun3` local closure allocation.
+#[doc(hidden)]
+pub struct LocalFunAllocationInput<'a> {
+    pub module: crate::AtomIndex,
+    pub function: crate::AtomIndex,
+    pub creator: crate::Pid,
+    pub env: &'a [ExecutionWord],
+    pub new_uniq: Option<[u8; 16]>,
+    pub arity: u32,
+    pub fun_label: u32,
+    pub index: u32,
+    pub old_index: i32,
+    pub old_uniq: u32,
+}
+
 impl<'seg> YoungCursor<'seg> {
     #[inline]
     pub(super) fn open(
@@ -593,6 +608,57 @@ impl<'seg> YoungCursor<'seg> {
         self.account(FLOAT_HEAP_WORDS)?;
         self.incomplete -= 1;
         Ok(word)
+    }
+
+    /// Allocate one local `MakeFun3` closure directly into a reserved cold slot.
+    ///
+    /// # Errors
+    /// Returns [`YoungAllocError::OutOfSpace`] when cold or young capacity is
+    /// exhausted, or [`YoungAllocError::Rejected`] if any captured environment
+    /// word or descriptor metadata is invalid.
+    #[doc(hidden)]
+    pub fn alloc_local_fun(
+        &mut self,
+        input: LocalFunAllocationInput<'_>,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        if self.compound_incomplete {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        if input.arity > u32::from(u8::MAX) || input.env.len() > usize::from(u8::MAX) {
+            return Err(RegionSetTermBuildRejection::Capacity.into());
+        }
+        self.owner.qualify_holders_in(self.core(), input.env)?;
+        self.next_cold_slot()?;
+        let mut children = Vec::new();
+        children
+            .try_reserve_exact(input.env.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for &word in input.env {
+            children.push(word);
+        }
+        let children = finish_exact_box(children, input.env.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let fun = ResidentFunDescriptor {
+            module: input.module,
+            function: input.function,
+            creator: Some(input.creator),
+            children: ResidentChildren::new(children),
+            new_uniq: input.new_uniq,
+            arity: input.arity,
+            fun_label: input.fun_label,
+            index: input.index,
+            old_index: input.old_index,
+            old_uniq: input.old_uniq,
+            carrier: FunCarrier::Local,
+        };
+        fun.validate_marker(&self.core().marker)
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        let record = ColdRecord::prepare(
+            ResidentDescriptorInput::Fun(fun),
+            self.core().cold.allocator(),
+        )
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.alloc_cold_record(record)
     }
 
     fn alloc_binary_lease(

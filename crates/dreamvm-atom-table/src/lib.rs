@@ -623,6 +623,30 @@ impl AtomTable {
         self.shards[shard_id].read().by_name.contains_key(name)
     }
 
+    /// Borrow the cached `true` atom index if already admitted in this VM.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn cached_true(&self) -> Option<&AtomIndex> {
+        self.cached_true.get()
+    }
+
+    /// Borrow the cached `false` atom index if already admitted in this VM.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn cached_false(&self) -> Option<&AtomIndex> {
+        self.cached_false.get()
+    }
+
+    /// Borrow the cached `undefined` atom index if already admitted in this VM.
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn cached_undefined(&self) -> Option<&AtomIndex> {
+        self.cached_undefined.get()
+    }
+
     /// Latin-1 existence predicate -- the [`existing`](Self::existing)
     /// counterpart to [`intern_latin1`](Self::intern_latin1).
     ///

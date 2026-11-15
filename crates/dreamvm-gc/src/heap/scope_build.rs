@@ -981,6 +981,25 @@ impl ProcessTermScope<'_> {
         Ok(Some(word))
     }
 
+    /// Allocate one local `MakeFun3` closure directly in this open heap scope
+    /// when a cold descriptor slot and young capacity fit.
+    ///
+    /// # Errors
+    /// Rejects encode fencing, invalid operands, or owner storage failure.
+    #[doc(hidden)]
+    pub fn try_alloc_local_fun(
+        &mut self,
+        input: dreamvm_term::LocalFunAllocationInput<'_>,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
+        if !self.region.reserve_cold_slots(1)? {
+            return Ok(None);
+        }
+        self.with_young_cursor(|cursor| cursor.alloc_local_fun(input))
+    }
+
     /// Build one nonmoving result with the ordinary publication custody.
     ///
     /// The measured direct-word lower bound is checked before reserving cold

@@ -195,10 +195,11 @@ pub use persistent_term_store::{
 };
 pub use region_set::{
     ActivatedInlineMapQuery, ActivatedInlineMapValue, BuiltTerm, CanonicalMapBuildBudget,
-    FlatMapImmediateLookup, ModuleLiteralTermBuildPreparationRejection, OwnedBinaryBytes,
-    OwnedBitstringBytes, OwnedTermTermBuildPreparationRejection, PreparedDirectHamtInsertRoute,
-    PreparedDirectHamtPointCandidates, PreparedDirectHamtPointTerminal,
-    PreparedGetMapElementsSelectionBatch, PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
+    FlatMapImmediateLookup, LocalFunAllocationInput, ModuleLiteralTermBuildPreparationRejection,
+    OwnedBinaryBytes, OwnedBitstringBytes, OwnedTermTermBuildPreparationRejection,
+    PreparedDirectHamtInsertRoute, PreparedDirectHamtPointCandidates,
+    PreparedDirectHamtPointTerminal, PreparedGetMapElementsSelectionBatch,
+    PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
     PreparedGetMapElementsSelectionBatchOwnerTransferStorage,
     PreparedGetMapElementsSelectionBatchTransfer, PreparedLexicalSemanticOperandRef,
     PreparedLexicalSemanticPurpose, PreparedLexicalSemanticResult,
@@ -294,9 +295,10 @@ pub use term_domain::{
     ActivatedModuleLiteralSemanticCapability, ActivatedModuleLiteralTermRef,
     ModuleLiteralActivationIdentity, ModuleLiteralActivationRejection, ModuleLiteralInput,
     ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
-    PreparedModuleLiteralValueBatch, RegionOwnerGeneration, RustPanicReasonBuildRejection,
-    SchedulerTermLease, SchedulerTermLeaseRejection, TermDomainClockRejection,
-    TermDomainLifecycleSnapshot, TermDomainOwner, TermPublicationPhase, TermScopeEpoch,
+    PreparedModuleLiteralValueBatch, PublicLiteralAreaRoot, RegionOwnerGeneration,
+    RustPanicReasonBuildRejection, SchedulerTermLease, SchedulerTermLeaseRejection,
+    TermDomainClockRejection, TermDomainLifecycleSnapshot, TermDomainOwner, TermPublicationPhase,
+    TermScopeEpoch,
 };
 
 const TAG_BITS: u32 = 3;

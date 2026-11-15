@@ -36,6 +36,22 @@ impl ProcessTermScope<'_> {
         dictionary.try_visit_bucket_entries(self.region.owner(), bucket, visit)
     }
 
+    /// Look up one qualified immediate key (`Small`, `Atom`, `Nil`, or `LocalPid`)
+    /// directly without heap allocations.
+    #[doc(hidden)]
+    #[inline]
+    pub fn lookup_process_dictionary_immediate(
+        &self,
+        dictionary: &dreamvm_term::ResidentProcessDictionary,
+        key: ExecutionWord,
+        undefined_word: ExecutionWord,
+    ) -> Result<
+        ExecutionWord,
+        dreamvm_term::ResidentProcessDictionaryReadError<core::convert::Infallible>,
+    > {
+        dictionary.lookup_immediate_in_segment(&self.region, key, undefined_word)
+    }
+
     /// Compute the dictionary's equality-compatible internal bucket route.
     #[doc(hidden)]
     pub fn process_dictionary_key_hash(

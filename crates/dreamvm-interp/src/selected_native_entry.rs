@@ -72,6 +72,12 @@ pub fn with_native_call_trace_frontier<R>(
 }
 
 #[cfg(feature = "test-observability")]
+#[inline]
+pub(super) fn call_trace_frontier_armed() -> bool {
+    CALL_TRACE_FRONTIER.with_borrow(|frontier| frontier.is_some())
+}
+
+#[cfg(feature = "test-observability")]
 pub(super) fn observe_native_call_trace_frontier(
     source: InstructionSource,
     resident_ops: &mut dreamvm_process::ResidentOps<'_, '_>,

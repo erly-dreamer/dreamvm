@@ -211,6 +211,7 @@ impl<'o> RegionSetSegment<'o> {
     /// Returns the exact owner-root or non-value rejection before the
     /// callback runs.
     #[doc(hidden)]
+    #[inline]
     pub fn with_term_ref<R>(
         &self,
         word: ExecutionWord,
@@ -226,6 +227,7 @@ impl<'o> RegionSetSegment<'o> {
     /// Returns the exact owner-root or non-value rejection before the
     /// callback runs.
     #[doc(hidden)]
+    #[inline]
     pub fn with_term_ref_pair<R>(
         &self,
         left: ExecutionWord,

@@ -168,12 +168,76 @@ pub struct ActivatedModuleLiteralCohort {
     state: Arc<ActivatedModuleLiteralState>,
 }
 
+/// Validated public root coordinate inside an activated `ResidentLiteralArea`.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicLiteralAreaRoot {
+    kind: super::super::ExternalKind,
+    word_offset: u32,
+}
+
+impl PublicLiteralAreaRoot {
+    /// Mint the owner-relative execution word for `one_based_binding_slot`.
+    #[inline]
+    #[must_use]
+    pub fn external_word(self, one_based_binding_slot: u32) -> Option<super::super::ExecutionWord> {
+        super::super::ExecutionWord::external(
+            self.kind,
+            one_based_binding_slot,
+            u64::from(self.word_offset),
+        )
+        .ok()
+    }
+}
+
 impl ActivatedModuleLiteralCohort {
     /// Borrow the immutable source area retained for runtime literal sharing.
     #[doc(hidden)]
     #[must_use]
     pub fn resident_literal_area(&self) -> Option<&ResidentLiteralArea> {
         self.state.area.as_ref()
+    }
+
+    /// Resolve one role to a borrowable public root in [`Self::resident_literal_area`],
+    /// rejecting inline roles, private map allocations, and copy-only descriptors.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn public_literal_area_root(
+        &self,
+        role: &ActivatedModuleLiteralRole,
+    ) -> Option<PublicLiteralAreaRoot> {
+        let area = self.state.area.as_ref()?;
+        let selection = self.select_role(role)?;
+        let mut out = None;
+        let ok = selection
+            .qualify_reused_roots_in_vm(
+                true,
+                |qualification, selection_vm, fragment, root| {
+                    if let Some(candidate) = qualification.resident_area()
+                        && candidate.same_source(area)
+                        && candidate.belongs_to_vm(selection_vm)
+                        && candidate.fragment_identity() == fragment
+                        && candidate.contains_public_root(root)
+                        && let Ok(word_offset) = u32::try_from(root.word_offset())
+                    {
+                        let kind = match root.root_shape() {
+                            super::super::FragmentRootShape::Boxed => {
+                                super::super::ExternalKind::Boxed
+                            }
+                            super::super::FragmentRootShape::Cons => {
+                                super::super::ExternalKind::Cons
+                            }
+                        };
+                        out = Some(PublicLiteralAreaRoot { kind, word_offset });
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                },
+                |_| {},
+            )
+            .ok()?;
+        ok.then_some(out).flatten()
     }
 
     /// Borrow the nonforgable semantic authority of this exact activation.

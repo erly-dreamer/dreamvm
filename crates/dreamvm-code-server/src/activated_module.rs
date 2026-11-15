@@ -93,6 +93,8 @@ pub struct ActivatedExecutionModule {
     line_breakpoint_instrumented: AtomicBool,
     /// Active coverage mode for this generation (CoverageMode as u8).
     coverage_mode: AtomicU8,
+    /// Cached `plain_local_entries` flag (`0 = uncached`, `1 = false`, `2 = true`).
+    plain_local_entries_cache: AtomicU8,
     /// Function-level coverage hit flags or invocation counters.
     function_coverage: OnceLock<Box<[AtomicU64]>>,
     /// Line-level coverage hit flags or execution counters.
@@ -110,11 +112,22 @@ pub struct ActivatedImport {
 }
 
 impl ActivatedImport {
+    /// Borrow the exact lowered target coordinate for this import slot.
+    #[inline]
+    #[must_use]
+    pub fn import_target(&self) -> &dreamvm_ir::ExtFunc {
+        &self.target
+    }
+
     /// Borrow the canonical per-MFA export link.
+    #[inline]
+    #[must_use]
     pub fn export(&self) -> &crate::ExportLinkCell {
         &self.export
     }
     /// Read the interpreter's immutable classification; zero is unclassified.
+    #[inline]
+    #[must_use]
     pub fn route(&self) -> u64 {
         self.route.load(Ordering::Relaxed)
     }
@@ -126,6 +139,8 @@ impl ActivatedImport {
 
     /// Whether this import resolved ordinarily under the observed native epoch.
     /// A warm shared export alone does not establish this source's eligibility.
+    #[inline]
+    #[must_use]
     pub fn native_resolution_is_warm(&self, epoch: u64) -> bool {
         self.native_resolved.load(Ordering::Acquire)
             && self.native_epoch.load(Ordering::Acquire) == epoch
@@ -416,6 +431,7 @@ impl ActivatedExecutionModule {
             site_facts: OnceLock::new(),
             line_breakpoint_instrumented: AtomicBool::new(true),
             coverage_mode: AtomicU8::new(initial_coverage_mode as u8),
+            plain_local_entries_cache: AtomicU8::new(0),
             function_coverage: OnceLock::new(),
             line_coverage,
         }))
@@ -793,6 +809,8 @@ impl ActivatedExecutionModule {
 
     /// Qualify an import slot against this module's exact target loci.
     #[doc(hidden)]
+    #[inline]
+    #[must_use]
     pub fn call_import(&self, target: &dreamvm_ir::ExtFunc) -> Option<&ActivatedImport> {
         let index = target.import_index? as usize;
         let import = self.imports.get(index)?.as_ref()?;
@@ -813,20 +831,50 @@ impl ActivatedExecutionModule {
         Some(import)
     }
 
+    /// Borrow a pre-validated import slot by its dense index.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn call_import_by_index(&self, index: usize) -> Option<&ActivatedImport> {
+        self.imports.get(index)?.as_ref()
+    }
+
+    /// Read or memoize whether this generation's local entries are free of
+    /// module/NIF intercepts for `packed.rs` dispatch.
+    #[doc(hidden)]
+    #[inline]
+    pub fn plain_local_entries(&self, compute: impl FnOnce(&str) -> bool) -> bool {
+        match self.plain_local_entries_cache.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let ok = compute(self.module.module_name().as_str());
+                self.plain_local_entries_cache
+                    .store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
+        }
+    }
+
     /// Borrow this module's permanent current-generation cell.
     /// Matching an already active lease does not mint a new code owner.
     #[doc(hidden)]
+    #[inline]
+    #[must_use]
     pub fn module_link(&self) -> &crate::ModuleLinkCell {
         &self.module_link
     }
 
     /// Borrow the exact code server's permanent link directory.
     #[doc(hidden)]
+    #[inline]
+    #[must_use]
     pub fn link_directory(&self) -> &crate::CodeServerLinkDirectory {
         &self.links
     }
 
     /// Borrow the portable executable IR without recovering its owning Arc.
+    #[inline]
     #[must_use]
     pub fn module(&self) -> &DreamModule {
         &self.module
@@ -834,12 +882,14 @@ impl ActivatedExecutionModule {
 
     /// Select one packed destination identity through this module's exact
     /// portable atom locus.
+    #[inline]
     #[must_use]
     pub fn atom(&self, index: ModuleAtomIndex) -> Option<&AtomIndex> {
         self.module.atom_image.project_dense(index, &self.atoms)
     }
 
     /// Whether this executable generation belongs to the exact VM domain.
+    #[inline]
     #[must_use]
     pub fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
         self.vm.same_vm(vm)
@@ -887,7 +937,10 @@ impl ActivatedExecutionModule {
         self.literals.lexical_semantic_capability()
     }
 
-    pub(crate) fn resident_literal_area(&self) -> Option<&dreamvm_term::ResidentLiteralArea> {
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn resident_literal_area(&self) -> Option<&dreamvm_term::ResidentLiteralArea> {
         self.literals.resident_literal_area()
     }
 

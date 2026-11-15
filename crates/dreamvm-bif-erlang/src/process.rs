@@ -6600,6 +6600,7 @@ struct ProcessBifSlot {
     cost_model: SelectedBifCostModel,
     /// Immutable call classification derived from this resolved row.
     call_facts: crate::dispatch::BifCallFacts,
+    is_canonical_self_0: bool,
     body: ProcessBifBody,
 }
 
@@ -6728,6 +6729,7 @@ impl ProcessBifTable {
                 native_impl: reg.native_impl,
                 origin: reg.origin,
             });
+            let self_callback: SelectedProcessBifFn = bif_self_selected_shim;
             table.slots.push(ProcessBifSlot {
                 rustler_call: reg.rustler_call,
                 cost_model: resolved.model,
@@ -6738,6 +6740,12 @@ impl ProcessBifTable {
                     reg.native_impl,
                     resolved.model,
                 ),
+                is_canonical_self_0: reg.module == "erlang"
+                    && reg.function == "self"
+                    && reg.arity == 0
+                    && resolved.provenance == ResolvedBifCostProvenance::SourceExplicit
+                    && resolved.model.constant() == Some(1)
+                    && std::ptr::fn_addr_eq(reg.func, self_callback),
                 body: ProcessBifBody::Selected(reg.func),
             });
         }
@@ -6785,6 +6793,16 @@ impl ProcessBifTable {
     pub fn selected_index(&self, idx: usize) -> Option<ProcessBifIndex> {
         matches!(self.slots.get(idx)?.body, ProcessBifBody::Selected(_))
             .then(|| ProcessBifIndex::from_validated_slot(idx))
+    }
+
+    /// Return `true` when `idx` resolves to the unmodified `erlang:self/0` provider.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn is_canonical_self_0(&self, idx: usize) -> bool {
+        self.slots
+            .get(idx)
+            .is_some_and(|slot| slot.is_canonical_self_0)
     }
 
     /// Look up a process BIF by MFA. Returns `Some(index)` on match.

@@ -46,36 +46,43 @@ retain the original rooted yielding route; no decoder state machine is copied.
 
 Read-mostly service handles borrow their existing VM owners for one dispatcher
 entry. Only an escaping trap, code request or retained operation clones its
-required handle. The module snapshot is immutable for that entry, then is
-reacquired after scheduler settlement, including re-entry within one logical
-turn. Process-owned module and epoch caches retain their existing owners and
-clone only when their pointers change. Code deletion publishes through the
-code service before the caller resumes; it does not rewrite the entry snapshot.
+required handle. The module snapshot updates in place across plain same-owner
+and cross-module calls within an entry, then is reacquired after scheduler
+settlement, including re-entry within one logical turn. Process-owned module
+and epoch caches retain their existing owners and clone only when their
+pointers change. Code deletion publishes through the code service before the
+caller resumes; it does not rewrite the entry snapshot.
 
-Compact activated register moves, inactive markers, resident projections,
-class guards, resolved branches, frame retirement and fitting scalar arithmetic
-execute in a pinned interior loop. Resident reads use the existing purpose
-helpers and publish only completed successful projections. Failed reads keep
+Compact activated register and bound public-literal moves, inactive markers,
+resident projections, class and comparison guards, resolved branches, frame
+management, selected BIFs, immediate-keyed flat-map lookups, and plain calls
+execute in a pinned interior loop. Resident reads use direct segment-backed
+projections and publish only completed successful results. Failed reads keep
 canonical error distinctions, including empty tuple projection. Scalar
-arithmetic shares the original checked evaluator and exact provider proof.
-One typed loan of the existing process scope spans each interior burst.
-Register and VM-qualified immediate list/tuple construction uses that scope's
-original YoungCursor transaction and accounting. Destinations exist before
-building, and only committed results publish; misses return to canonical
-construction after the loan closes. Heap-capable operations recheck pressure.
-Fitting map opcodes borrow their variable operand payload from the original
-IR and invoke the same scoped writer as canonical and native consumers.
-That writer owns operand and destination admission, cursor accounting and
-map generation changes. A typed successor publishes only after commitment;
-capacity, unsupported inputs and owning badkey handling remain canonical.
-The loop retains canonical IR positions, exact immediate equality and the
-original step limit. Bursts check pressure on entry and after stack-capable
-operations, and settle resident requests after their first operation. Their
-admitted handlers invoke no resident request setters or user callbacks.
-Fitting frame checks use the shared immutable capacity predicate. Misses
-leave original live-root capture and GC requests to canonical dispatch.
-Ordinary same-module calls and returns execute inside budget only while
-live trace/debugger controls, saved-call work and native obligations permit.
+arithmetic and selected unary, binary, and comparison BIFs share exact provider
+identity and canonical overflow or fault fallback.
+One typed loan of the existing process scope and its young-allocation slot
+spans each interior burst, keeping stack-word and capacity accounting in frame
+locals and deferring unrestorable Y-tail scrubbing until an observational or
+burst exit boundary. Register, VM-qualified immediate, and bound public-literal
+list, tuple, record-update, and local-closure builders write directly into the
+young tail when capacity permits; destinations exist before building, only
+committed results publish, and misses return to canonical construction after
+the loan closes. Heap-capable operations recheck pressure.
+Fitting map update opcodes borrow their variable operand payload from the
+original IR and invoke the same scoped writer as canonical and native
+consumers; immediate-keyed flat-map lookups scan sorted resident entries
+directly before falling back to canonical map settlement.
+The loop retains canonical IR positions, exact immediate and structural
+comparisons, and the original step limit. Bursts check pressure on entry and
+after stack-capable operations, and settle resident requests after their first
+operation. Their admitted handlers invoke no resident request setters or user
+callbacks. Fitting frame checks use the shared immutable capacity predicate.
+Misses leave original live-root capture and GC requests to canonical dispatch.
+Ordinary same-module calls, epoch-qualified cross-module export calls,
+current-generation local closure calls, and returns execute inside budget only
+while live trace/debugger controls, saved-call work, code-publication
+suspension, and native obligations permit.
 The selected native probe owns terminal nomination proof; custom probes
 keep canonical qualification unless they explicitly supply that proof. Coverage remains a live check at every marker.
 Immediate class reuse follows an actual domain-qualified class read and

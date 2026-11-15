@@ -618,12 +618,18 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
 pub use stdlib::test_take_selected_map_size_invocations;
 
 #[doc(hidden)]
-pub use stdlib::{SelectedRaise3Decision, selected_raise_3_decision};
+pub use stdlib::{
+    SelectedRaise3Decision, note_selected_map_size_invocation, selected_raise_3_decision,
+};
 
 #[doc(hidden)]
 pub use dispatch::SavedCallDispatch;
 #[doc(hidden)]
 pub use dispatch::SelectedInlineStatelessBif;
+#[doc(hidden)]
+pub use dispatch::SelectedPackedInlineBif;
+#[doc(hidden)]
+pub use dispatch::SelectedPackedShiftOperator;
 #[doc(hidden)]
 pub use dispatch::SelectedSmallArithmeticOperator;
 #[doc(hidden)]

@@ -411,6 +411,7 @@ impl ProcessTermScope<'_> {
     ///
     /// Returns the exact term-domain, owner-root, or non-value rejection
     /// before the callback runs.
+    #[inline]
     pub fn with_term_ref<R>(
         &mut self,
         word: ExecutionWord,
@@ -464,6 +465,7 @@ impl ProcessTermScope<'_> {
     ///
     /// Returns the exact term-domain, owner-root, or non-value rejection
     /// before the callback runs.
+    #[inline]
     pub fn with_term_ref_pair<R>(
         &mut self,
         left: ExecutionWord,

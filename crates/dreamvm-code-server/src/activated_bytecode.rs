@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use dreamvm_ir::{DreamModule, Instruction, ModuleValue, Operand, Register};
+use dreamvm_ir::{DreamModule, Instruction, ModuleAtomIndex, ModuleValue, Operand, Register};
 use dreamvm_native_code::NativeExecutionProduct;
 
 use crate::activated_module::ActivatedExecutionModuleBuildRejection;
@@ -55,27 +55,27 @@ pub enum PackedOpcode {
     Jump = 19,
     /// Retire a frame under precompiled source-atomic provenance.
     Deallocate = 20,
-    /// A bounded binary scalar candidate for an ordinary BIF opcode.
+    /// A bounded binary scalar or inline BIF2 candidate for an ordinary BIF opcode.
     Arithmetic2 = 21,
-    /// A bounded binary scalar candidate with its original live-root hint.
+    /// A bounded binary scalar or inline BIF2 candidate with its original live-root hint.
     GcArithmetic2 = 22,
     /// Publish a VM-qualified immediate into an X register.
     MoveImmX = 23,
     /// Publish a VM-qualified immediate into a Y register.
     MoveImmY = 24,
-    /// Compare two resident immediate registers exactly.
+    /// Compare two resident registers for exact equality.
     IsEqExact = 25,
-    /// Compare two resident immediate registers for exact inequality.
+    /// Compare two resident registers for exact inequality.
     IsNeExact = 26,
-    /// Compare a resident immediate with one qualified module constant.
+    /// Compare a resident register with one qualified module constant.
     IsEqExactImm = 27,
-    /// Compare a resident immediate with a module constant for inequality.
+    /// Compare a resident register with a module constant for inequality.
     IsNeExactImm = 28,
     /// Enter an unintercepted local callee with an ordinary return frame.
     Call = 29,
     /// Enter an unintercepted local tail callee.
     CallOnly = 30,
-    /// Restore an ordinary same-module return continuation.
+    /// Restore an ordinary return continuation.
     Return = 31,
     /// Open a fitting Y frame under the original capacity predicate.
     Allocate = 32,
@@ -95,21 +95,53 @@ pub enum PackedOpcode {
     InitYregs = 39,
     /// Test an immediate Boolean under ordinary lexical read admission.
     IsBoolean = 40,
-    /// Build a fitting cons from register or qualified immediate operands.
+    /// Build a fitting cons from register, immediate, or public literal operands.
     PutList = 41,
     /// Build a fitting tuple from a flat compiled operand slice.
     PutTuple = 42,
-    /// Test a tuple tag with its original qualified projection.
+    /// Test a tuple tag against a pre-minted atom word.
     IsTaggedTuple = 43,
     /// Swap two already allocated registers.
     Swap = 44,
     /// Attempt the original fitting map writer using its IR operand payload.
     PutMap = 45,
+    /// Publish a bound public compound literal root into an X register.
+    MoveLitX = 46,
+    /// Publish a bound public compound literal root into a Y register.
+    MoveLitY = 47,
+    /// Execute a 0-arity BIF (`erlang:self/0`) in scope.
+    Bif0 = 48,
+    /// Execute a selected 1-arity BIF (`Bif1` / `GcBif1`) in scope.
+    Bif1 = 49,
+    /// Execute a selected 2-arity BIF (`Bif2` / `GcBif2`) with side-table operands/fail.
+    Bif2 = 50,
+    /// Relational or structural comparison branch backed by side-table operands.
+    CompareBranch = 51,
+    /// Compare two resident registers with BEAM `<`.
+    IsLt = 52,
+    /// Compare two resident registers with BEAM `>=`.
+    IsGe = 53,
+    /// Compare a resident register and an immediate constant with BEAM `<`.
+    IsLtImm = 54,
+    /// Compare a resident register and an immediate constant with BEAM `>=`.
+    IsGeImm = 55,
+    /// Copy-update selected fields of a tuple (`UpdateRecord`) directly into Young.
+    UpdateRecord = 56,
+    /// Lookup or test immediate keys in a resident or literal `FlatMap`.
+    MapLookup = 57,
+    /// Direct non-tail external call (`CallExt`) through an `ActivatedImport` slot.
+    CallExt = 58,
+    /// Direct tail external call (`CallExtOnly`) through an `ActivatedImport` slot.
+    CallExtOnly = 59,
+    /// Allocate a local closure (`MakeFun3`) directly in scope when capacity fits.
+    MakeFun3 = 60,
+    /// Invoke a same-module local closure (`CallFun*`) in scope when plain.
+    CallFun = 61,
 }
 
-/// One process-independent source for a compact construction operand.
+/// One process-independent source for a compact operand.
 #[doc(hidden)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackedValueSource {
     /// Read one current X register.
     X(u16),
@@ -117,6 +149,155 @@ pub enum PackedValueSource {
     Y(u16),
     /// Read the generation's qualified immediate pool.
     Immediate(u16),
+    /// Read a borrowable public root in the generation's `ResidentLiteralArea`.
+    Literal(u16),
+}
+
+/// Relational or equality predicate for [`PackedOpcode::CompareBranch`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackedCompareOp {
+    /// BEAM `=:=`.
+    EqExact,
+    /// BEAM `=/=`.
+    NeExact,
+    /// BEAM `==`.
+    Eq,
+    /// BEAM `/=`.
+    Ne,
+    /// BEAM `<`.
+    Lt,
+    /// BEAM `>=`.
+    Ge,
+}
+
+/// Side-table payload for [`PackedOpcode::Bif0`].
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct PackedBif0 {
+    /// Lowered `ProcessBifTable` slot, or `u32::MAX` if unset.
+    pub process_bif_hint: u32,
+    /// Whether `(module, function)` spells `erlang:self/0`.
+    pub is_erlang_self: bool,
+    /// Destination register.
+    pub dst: Register,
+}
+
+/// Side-table payload for [`PackedOpcode::Bif1`].
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct PackedBif1 {
+    /// Lowered BIF handle.
+    pub bif: dreamvm_term::BifRef,
+    /// Source operand.
+    pub src: PackedValueSource,
+    /// Destination register.
+    pub dst: Register,
+    /// Failure branch IP, or `u32::MAX` when `fail == Label::NO_FAIL`.
+    pub fail: u32,
+    /// Live X-register count for `GcBif1`.
+    pub live: u32,
+    /// Whether the source instruction was `GcBif1`.
+    pub gc_aware: bool,
+}
+
+/// Side-table payload for [`PackedOpcode::Bif2`].
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct PackedBif2 {
+    /// Lowered BIF handle.
+    pub bif: dreamvm_term::BifRef,
+    /// Left operand.
+    pub left: PackedValueSource,
+    /// Right operand.
+    pub right: PackedValueSource,
+    /// Destination register.
+    pub dst: Register,
+    /// Failure branch IP, or `u32::MAX` when `fail == Label::NO_FAIL`.
+    pub fail: u32,
+    /// Live X-register count for `GcBif2`.
+    pub live: u32,
+    /// Whether the source instruction was `GcBif2`.
+    pub gc_aware: bool,
+}
+
+/// Side-table payload for [`PackedOpcode::CompareBranch`].
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct PackedCompareBranch {
+    /// Comparison operator.
+    pub op: PackedCompareOp,
+    /// Left operand.
+    pub left: PackedValueSource,
+    /// Right operand.
+    pub right: PackedValueSource,
+    /// Failure target IP.
+    pub fail: u32,
+}
+
+/// Side-table payload for [`PackedOpcode::UpdateRecord`].
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct PackedRecordUpdate {
+    /// Expected source and destination tuple arity.
+    pub size: u32,
+    /// Source tuple operand.
+    pub src: PackedValueSource,
+    /// Destination register.
+    pub dst: Register,
+    updates_start: u32,
+    updates_len: u16,
+}
+
+/// Side-table payload for [`PackedOpcode::MapLookup`].
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct PackedMapLookup {
+    /// Source map operand.
+    pub src: PackedValueSource,
+    /// Failure target IP, or `u32::MAX` when `fail == Label::NO_FAIL`.
+    pub fail: u32,
+    keys_start: u32,
+    dsts_start: u32,
+    len: u8,
+}
+
+/// Borrowed view of a compiled [`PackedOpcode::MapLookup`] operation.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct PackedMapLookupView<'a> {
+    /// Lookup descriptor.
+    pub desc: PackedMapLookup,
+    /// Pre-minted immediate keys.
+    pub keys: &'a [dreamvm_term::ExecutionWord],
+    /// Destination registers (`None` for `HasMapFields`).
+    pub dsts: Option<&'a [Register]>,
+}
+
+/// Side-table payload for [`PackedOpcode::MakeFun3`].
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct PackedMakeFun3 {
+    /// Defining module atom locus.
+    pub module: ModuleAtomIndex,
+    /// Generated closure function atom locus.
+    pub function: ModuleAtomIndex,
+    /// User-visible closure arity.
+    pub arity: u32,
+    /// Resolved target entry IP in this module.
+    pub entry_ip: u32,
+    /// Original `fun_label`.
+    pub fun_label: u32,
+    /// FunT `index`.
+    pub index: u32,
+    /// FunT `old_index`.
+    pub old_index: i32,
+    /// Compiler `old_uniq`.
+    pub old_uniq: u32,
+    /// Destination register.
+    pub dst: Register,
+    env_start: u32,
+    env_len: u16,
 }
 
 /// An eight-byte runtime instruction. Construction stays in the compiler.
@@ -160,41 +341,76 @@ impl PackedInsn {
         instruction
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn arithmetic(
         opcode: PackedOpcode,
         bif: dreamvm_term::BifRef,
         operands: [&Operand; 2],
         destination: Register,
         live: u32,
-    ) -> Option<Self> {
-        let bif = u16::try_from(bif.index()).ok()?;
-        let live = u8::try_from(live).ok()?;
+        module: &DreamModule,
+        atoms: &[dreamvm_term::AtomIndex],
+        literals: &dreamvm_term::ActivatedModuleLiteralCohort,
+        immediates: &mut Vec<dreamvm_term::ExecutionWord>,
+        immediate_indices: &mut HashMap<u64, u16>,
+    ) -> Result<Option<Self>, ActivatedExecutionModuleBuildRejection> {
+        let Ok(bif) = u16::try_from(bif.index()) else {
+            return Ok(None);
+        };
+        let Ok(live) = u8::try_from(live) else {
+            return Ok(None);
+        };
         let mut flags = 0_u8;
         let mut values = [0_u8; 2];
         for (index, operand) in operands.into_iter().enumerate() {
             values[index] = match operand {
-                Operand::Register(Register::X(value)) => u8::try_from(*value).ok()?,
+                Operand::Register(Register::X(value)) => match u8::try_from(*value) {
+                    Ok(v) => v,
+                    Err(_) => return Ok(None),
+                },
                 Operand::Register(Register::Y(value)) => {
                     flags |= 1 << index;
-                    u8::try_from(*value).ok()?
+                    match u8::try_from(*value) {
+                        Ok(v) => v,
+                        Err(_) => return Ok(None),
+                    }
                 }
                 Operand::Literal(value) => match value.as_ref() {
-                    ModuleValue::Small(value) => {
+                    ModuleValue::Small(small) if i8::try_from(*small).is_ok() => {
                         flags |= 8 << index;
-                        i8::try_from(*value).ok()? as u8
+                        (*small as i8) as u8
                     }
-                    _ => return None,
+                    other => {
+                        let Some(word) = immediate_value(module, atoms, literals, other) else {
+                            return Ok(None);
+                        };
+                        let Some(imm_idx) = intern_immediate(immediates, immediate_indices, word)?
+                        else {
+                            return Ok(None);
+                        };
+                        let Ok(imm_u8) = u8::try_from(imm_idx) else {
+                            return Ok(None);
+                        };
+                        flags |= 32 << index;
+                        imm_u8
+                    }
                 },
             };
         }
         let destination = match destination {
-            Register::X(value) => u8::try_from(value).ok()?,
+            Register::X(value) => match u8::try_from(value) {
+                Ok(v) => v,
+                Err(_) => return Ok(None),
+            },
             Register::Y(value) => {
                 flags |= 4;
-                u8::try_from(value).ok()?
+                match u8::try_from(value) {
+                    Ok(v) => v,
+                    Err(_) => return Ok(None),
+                }
             }
         };
-        Some(Self(
+        Ok(Some(Self(
             opcode as u64
                 | (u64::from(flags) << 8)
                 | (u64::from(values[0]) << 16)
@@ -202,7 +418,7 @@ impl PackedInsn {
                 | (u64::from(destination) << 32)
                 | (u64::from(bif) << 40)
                 | (u64::from(live) << 56),
-        ))
+        )))
     }
 
     /// Decode the operation without accessing the portable instruction enum.
@@ -255,6 +471,22 @@ impl PackedInsn {
             43 => PackedOpcode::IsTaggedTuple,
             44 => PackedOpcode::Swap,
             45 => PackedOpcode::PutMap,
+            46 => PackedOpcode::MoveLitX,
+            47 => PackedOpcode::MoveLitY,
+            48 => PackedOpcode::Bif0,
+            49 => PackedOpcode::Bif1,
+            50 => PackedOpcode::Bif2,
+            51 => PackedOpcode::CompareBranch,
+            52 => PackedOpcode::IsLt,
+            53 => PackedOpcode::IsGe,
+            54 => PackedOpcode::IsLtImm,
+            55 => PackedOpcode::IsGeImm,
+            56 => PackedOpcode::UpdateRecord,
+            57 => PackedOpcode::MapLookup,
+            58 => PackedOpcode::CallExt,
+            59 => PackedOpcode::CallExtOnly,
+            60 => PackedOpcode::MakeFun3,
+            61 => PackedOpcode::CallFun,
             _ => PackedOpcode::ColdIr,
         }
     }
@@ -285,6 +517,20 @@ impl PackedInsn {
     #[inline]
     pub fn target(self) -> usize {
         (self.0 >> 32) as usize
+    }
+
+    /// Raw flags byte (`bits 8..16`).
+    #[must_use]
+    #[inline]
+    pub fn flags(self) -> u8 {
+        (self.0 >> 8) as u8
+    }
+
+    /// Whether the immediate constant is the left operand in `IsLtImm` / `IsGeImm`.
+    #[must_use]
+    #[inline]
+    pub fn imm_is_left(self) -> bool {
+        self.0 & (2 << 8) != 0
     }
 
     /// First register, qualified by its compiled X/Y flag.
@@ -333,6 +579,7 @@ impl PackedInsn {
             0 => Some(PackedValueSource::X(index)),
             1 => Some(PackedValueSource::Y(index)),
             2 => Some(PackedValueSource::Immediate(index)),
+            3 => Some(PackedValueSource::Literal(index)),
             _ => None,
         }
     }
@@ -355,7 +602,7 @@ impl PackedInsn {
         self.0 & (1 << 8) != 0
     }
 
-    /// An encoded small scalar literal; otherwise the operand is a register.
+    /// An encoded small scalar literal; otherwise check [`Self::arithmetic_immediate`].
     #[must_use]
     #[inline]
     pub fn arithmetic_literal(self, right: bool) -> Option<i64> {
@@ -364,7 +611,16 @@ impl PackedInsn {
             .then_some(((self.0 >> (16 + index * 8)) as u8 as i8) as i64)
     }
 
-    /// The register source when the scalar operand is not a literal.
+    /// An encoded immediate-pool index (`0..256`) for `Arithmetic2` / `GcArithmetic2`.
+    #[must_use]
+    #[inline]
+    pub fn arithmetic_immediate(self, right: bool) -> Option<usize> {
+        let index = u32::from(right);
+        (self.0 & (32_u64 << (8 + index)) != 0)
+            .then_some(usize::from((self.0 >> (16 + index * 8)) as u8))
+    }
+
+    /// The register source when the scalar operand is neither `i8` nor immediate-pool.
     #[must_use]
     #[inline]
     pub fn arithmetic_register(self, right: bool) -> Register {
@@ -403,6 +659,21 @@ impl PackedInsn {
         (self.0 >> 56) as u32
     }
 
+    /// Decode a `CallFun` instruction into `(arity, fun_reg, Option<dealloc>)`.
+    #[must_use]
+    #[inline]
+    pub fn call_fun_operands(self) -> (u32, Register, Option<u16>) {
+        let arity = u32::from(self.source() as u16);
+        let reg_idx = self.destination() as u16;
+        let fun_reg = if self.0 & (1 << 8) == 0 {
+            Register::X(reg_idx)
+        } else {
+            Register::Y(reg_idx)
+        };
+        let dealloc = (self.0 & (2 << 8) != 0).then_some(self.third() as u16);
+        (arity, fun_reg, dealloc)
+    }
+
     #[inline]
     fn function_index(self) -> Option<usize> {
         let index = (self.0 >> 16) as u32;
@@ -421,12 +692,24 @@ pub struct ActivatedBytecode {
     instructions: Box<[PackedInsn]>,
     nomination_refusals: Box<[AtomicU8]>,
     immediates: Box<[dreamvm_term::ExecutionWord]>,
+    literal_roots: Box<[dreamvm_term::PublicLiteralAreaRoot]>,
     select_ranges: Box<[SelectRange]>,
     select_cases: Box<[(u64, u32)]>,
     init_y_regs: Box<[u16]>,
     tuple_ranges: Box<[OperandRange]>,
     tuple_operands: Box<[PackedValueSource]>,
-    tagged_tuples: Box<[(u32, dreamvm_ir::ModuleAtomIndex, u32)]>,
+    tagged_tuples: Box<[(u32, dreamvm_term::ExecutionWord, u32)]>,
+    bif0_ops: Box<[PackedBif0]>,
+    bif1_ops: Box<[PackedBif1]>,
+    bif2_ops: Box<[PackedBif2]>,
+    compare_branches: Box<[PackedCompareBranch]>,
+    record_updates: Box<[PackedRecordUpdate]>,
+    record_update_fields: Box<[(u32, PackedValueSource)]>,
+    map_lookups: Box<[PackedMapLookup]>,
+    map_lookup_keys: Box<[dreamvm_term::ExecutionWord]>,
+    map_lookup_dsts: Box<[Register]>,
+    make_funs: Box<[PackedMakeFun3]>,
+    fun_env_operands: Box<[PackedValueSource]>,
 }
 
 struct OperandRange {
@@ -457,6 +740,7 @@ impl ActivatedBytecode {
         literals: &dreamvm_term::ActivatedModuleLiteralCohort,
     ) -> Result<Self, ActivatedExecutionModuleBuildRejection> {
         let allocation = || ActivatedExecutionModuleBuildRejection::Allocation;
+        let proof = dreamvm_term::execution_word_proof();
         let mut heads = HashMap::new();
         heads
             .try_reserve(module.functions.len())
@@ -470,12 +754,25 @@ impl ActivatedBytecode {
         }
         let mut immediates = Vec::new();
         let mut immediate_indices = HashMap::new();
+        let mut literal_roots = Vec::new();
+        let mut literal_root_indices: HashMap<dreamvm_ir::ModuleTermIndex, u16> = HashMap::new();
         let mut select_ranges = Vec::new();
         let mut select_cases = Vec::new();
         let mut init_y_regs = Vec::new();
         let mut tuple_ranges = Vec::new();
         let mut tuple_operands = Vec::new();
         let mut tagged_tuples = Vec::new();
+        let mut bif0_ops = Vec::new();
+        let mut bif1_ops = Vec::new();
+        let mut bif2_ops = Vec::new();
+        let mut compare_branches = Vec::new();
+        let mut record_updates = Vec::new();
+        let mut record_update_fields = Vec::new();
+        let mut map_lookups = Vec::new();
+        let mut map_lookup_keys = Vec::new();
+        let mut map_lookup_dsts = Vec::new();
+        let mut make_funs = Vec::new();
+        let mut fun_env_operands = Vec::new();
         let mut instructions = Vec::new();
         instructions
             .try_reserve_exact(module.instructions.len())
@@ -537,52 +834,240 @@ impl ActivatedBytecode {
                             None => PackedInsn(0),
                         }
                     }
-                    None => PackedInsn(0),
+                    None => match intern_public_literal(
+                        module,
+                        literals,
+                        &mut literal_roots,
+                        &mut literal_root_indices,
+                        value.as_ref(),
+                    )? {
+                        Some(index) => {
+                            let (opcode, destination) = match *dst {
+                                Register::X(destination) => (PackedOpcode::MoveLitX, destination),
+                                Register::Y(destination) => (PackedOpcode::MoveLitY, destination),
+                            };
+                            PackedInsn::registers(opcode, index, destination)
+                        }
+                        None => PackedInsn(0),
+                    },
                 },
                 Instruction::IsEqExact { fail, a, b } | Instruction::IsNeExact { fail, a, b } => {
-                    let target = (*fail != dreamvm_ir::Label::NO_FAIL)
+                    let resolved = (*fail != dreamvm_ir::Label::NO_FAIL)
                         .then(|| target(fail))
-                        .flatten()
-                        .and_then(|target| u16::try_from(target).ok());
-                    match target {
+                        .flatten();
+                    match resolved {
                         None => PackedInsn(0),
-                        Some(target) => {
+                        Some(fail_ip) => {
                             let equal = matches!(instruction, Instruction::IsEqExact { .. });
-                            match (a, b) {
-                                (Operand::Register(left), Operand::Register(right)) => {
-                                    PackedInsn::register_fields(
-                                        if equal {
-                                            PackedOpcode::IsEqExact
-                                        } else {
-                                            PackedOpcode::IsNeExact
-                                        },
-                                        [*left, *right, Register::X(target)],
-                                    )
-                                }
-                                (Operand::Register(source), Operand::Literal(value))
-                                | (Operand::Literal(value), Operand::Register(source)) => {
-                                    match immediate_value(module, atoms, literals, value.as_ref()) {
-                                        Some(word) => match intern_immediate(
-                                            &mut immediates,
-                                            &mut immediate_indices,
-                                            word,
-                                        )? {
-                                            Some(index) => PackedInsn::register_fields(
+                            let inline =
+                                u16::try_from(fail_ip)
+                                    .ok()
+                                    .and_then(|short_fail| match (a, b) {
+                                        (Operand::Register(left), Operand::Register(right)) => {
+                                            Some(Ok(Some(PackedInsn::register_fields(
                                                 if equal {
-                                                    PackedOpcode::IsEqExactImm
+                                                    PackedOpcode::IsEqExact
                                                 } else {
-                                                    PackedOpcode::IsNeExactImm
+                                                    PackedOpcode::IsNeExact
                                                 },
-                                                [*source, Register::X(index), Register::X(target)],
-                                            ),
-                                            None => PackedInsn(0),
-                                        },
-                                        None => PackedInsn(0),
-                                    }
-                                }
-                                _ => PackedInsn(0),
+                                                [*left, *right, Register::X(short_fail)],
+                                            ))))
+                                        }
+                                        (Operand::Register(source), Operand::Literal(value))
+                                        | (Operand::Literal(value), Operand::Register(source)) => {
+                                            let word = immediate_value(
+                                                module,
+                                                atoms,
+                                                literals,
+                                                value.as_ref(),
+                                            )?;
+                                            Some(
+                                                intern_immediate(
+                                                    &mut immediates,
+                                                    &mut immediate_indices,
+                                                    word,
+                                                )
+                                                .map(|opt| {
+                                                    opt.map(|index| {
+                                                        PackedInsn::register_fields(
+                                                            if equal {
+                                                                PackedOpcode::IsEqExactImm
+                                                            } else {
+                                                                PackedOpcode::IsNeExactImm
+                                                            },
+                                                            [
+                                                                *source,
+                                                                Register::X(index),
+                                                                Register::X(short_fail),
+                                                            ],
+                                                        )
+                                                    })
+                                                }),
+                                            )
+                                        }
+                                        _ => None,
+                                    });
+                            match inline {
+                                Some(Ok(Some(insn))) => insn,
+                                Some(Err(err)) => return Err(err),
+                                _ => compile_compare_branch(
+                                    module,
+                                    atoms,
+                                    literals,
+                                    &mut immediates,
+                                    &mut immediate_indices,
+                                    &mut literal_roots,
+                                    &mut literal_root_indices,
+                                    &mut compare_branches,
+                                    if equal {
+                                        PackedCompareOp::EqExact
+                                    } else {
+                                        PackedCompareOp::NeExact
+                                    },
+                                    a,
+                                    b,
+                                    fail_ip,
+                                )?,
                             }
                         }
+                    }
+                }
+                Instruction::IsLt { fail, a, b } | Instruction::IsGe { fail, a, b } => {
+                    let resolved = (*fail != dreamvm_ir::Label::NO_FAIL)
+                        .then(|| target(fail))
+                        .flatten();
+                    match resolved {
+                        None => PackedInsn(0),
+                        Some(fail_ip) => {
+                            let is_lt = matches!(instruction, Instruction::IsLt { .. });
+                            let inline =
+                                u16::try_from(fail_ip).ok().and_then(|short_fail| {
+                                    match (a, b) {
+                                        (Operand::Register(left), Operand::Register(right)) => {
+                                            Some(Ok(Some(PackedInsn::register_fields(
+                                                if is_lt {
+                                                    PackedOpcode::IsLt
+                                                } else {
+                                                    PackedOpcode::IsGe
+                                                },
+                                                [*left, *right, Register::X(short_fail)],
+                                            ))))
+                                        }
+                                        (Operand::Register(source), Operand::Literal(value)) => {
+                                            let word = immediate_value(
+                                                module,
+                                                atoms,
+                                                literals,
+                                                value.as_ref(),
+                                            )?;
+                                            Some(
+                                                intern_immediate(
+                                                    &mut immediates,
+                                                    &mut immediate_indices,
+                                                    word,
+                                                )
+                                                .map(|opt| {
+                                                    opt.map(|index| {
+                                                        PackedInsn::register_fields(
+                                                            if is_lt {
+                                                                PackedOpcode::IsLtImm
+                                                            } else {
+                                                                PackedOpcode::IsGeImm
+                                                            },
+                                                            [
+                                                                *source,
+                                                                Register::X(index),
+                                                                Register::X(short_fail),
+                                                            ],
+                                                        )
+                                                    })
+                                                }),
+                                            )
+                                        }
+                                        (Operand::Literal(value), Operand::Register(source)) => {
+                                            let word = immediate_value(
+                                                module,
+                                                atoms,
+                                                literals,
+                                                value.as_ref(),
+                                            )?;
+                                            Some(
+                                                intern_immediate(
+                                                    &mut immediates,
+                                                    &mut immediate_indices,
+                                                    word,
+                                                )
+                                                .map(|opt| {
+                                                    opt.map(|index| {
+                                                        // Register::Y on slot 1 sets bit 9 (`imm_is_left`).
+                                                        PackedInsn::register_fields(
+                                                            if is_lt {
+                                                                PackedOpcode::IsLtImm
+                                                            } else {
+                                                                PackedOpcode::IsGeImm
+                                                            },
+                                                            [
+                                                                *source,
+                                                                Register::Y(index),
+                                                                Register::X(short_fail),
+                                                            ],
+                                                        )
+                                                    })
+                                                }),
+                                            )
+                                        }
+                                        _ => None,
+                                    }
+                                });
+                            match inline {
+                                Some(Ok(Some(insn))) => insn,
+                                Some(Err(err)) => return Err(err),
+                                _ => compile_compare_branch(
+                                    module,
+                                    atoms,
+                                    literals,
+                                    &mut immediates,
+                                    &mut immediate_indices,
+                                    &mut literal_roots,
+                                    &mut literal_root_indices,
+                                    &mut compare_branches,
+                                    if is_lt {
+                                        PackedCompareOp::Lt
+                                    } else {
+                                        PackedCompareOp::Ge
+                                    },
+                                    a,
+                                    b,
+                                    fail_ip,
+                                )?,
+                            }
+                        }
+                    }
+                }
+                Instruction::IsEq { fail, a, b } | Instruction::IsNe { fail, a, b } => {
+                    let resolved = (*fail != dreamvm_ir::Label::NO_FAIL)
+                        .then(|| target(fail))
+                        .flatten();
+                    match resolved {
+                        None => PackedInsn(0),
+                        Some(fail_ip) => compile_compare_branch(
+                            module,
+                            atoms,
+                            literals,
+                            &mut immediates,
+                            &mut immediate_indices,
+                            &mut literal_roots,
+                            &mut literal_root_indices,
+                            &mut compare_branches,
+                            if matches!(instruction, Instruction::IsEq { .. }) {
+                                PackedCompareOp::Eq
+                            } else {
+                                PackedCompareOp::Ne
+                            },
+                            a,
+                            b,
+                            fail_ip,
+                        )?,
                     }
                 }
                 Instruction::GetList {
@@ -675,10 +1160,14 @@ impl ActivatedBytecode {
                     arity,
                     tag,
                 } if *fail != dreamvm_ir::Label::NO_FAIL => {
-                    match (u32::try_from(tagged_tuples.len()), target(fail)) {
-                        (Ok(index), Some(fail)) => {
+                    let tag_word = module
+                        .atom_image
+                        .project_dense(*tag, atoms)
+                        .and_then(|atom| proof.atom(atom.index()).ok());
+                    match (u32::try_from(tagged_tuples.len()), target(fail), tag_word) {
+                        (Ok(index), Some(fail), Some(tag_word)) => {
                             tagged_tuples.try_reserve(1).map_err(|_| allocation())?;
-                            tagged_tuples.push((*arity, *tag, fail));
+                            tagged_tuples.push((*arity, tag_word, fail));
                             PackedInsn::branch(PackedOpcode::IsTaggedTuple, *source, index)
                         }
                         _ => PackedInsn(0),
@@ -691,6 +1180,8 @@ impl ActivatedBytecode {
                         literals,
                         &mut immediates,
                         &mut immediate_indices,
+                        &mut literal_roots,
+                        &mut literal_root_indices,
                         head,
                     )?;
                     let right = compile_value_source(
@@ -699,6 +1190,8 @@ impl ActivatedBytecode {
                         literals,
                         &mut immediates,
                         &mut immediate_indices,
+                        &mut literal_roots,
+                        &mut literal_root_indices,
                         tail,
                     )?;
                     match (left, right) {
@@ -707,6 +1200,7 @@ impl ActivatedBytecode {
                                 PackedValueSource::X(index) => (index, 0_u8),
                                 PackedValueSource::Y(index) => (index, 1_u8),
                                 PackedValueSource::Immediate(index) => (index, 2_u8),
+                                PackedValueSource::Literal(index) => (index, 3_u8),
                             };
                             let (left, left_kind) = encode(left);
                             let (right, right_kind) = encode(right);
@@ -736,6 +1230,8 @@ impl ActivatedBytecode {
                             literals,
                             &mut immediates,
                             &mut immediate_indices,
+                            &mut literal_roots,
+                            &mut literal_root_indices,
                             value,
                         )? {
                             Some(source) => selected.push(source),
@@ -765,6 +1261,227 @@ impl ActivatedBytecode {
                         _ => PackedInsn(0),
                     }
                 }
+                Instruction::UpdateRecord {
+                    size,
+                    src,
+                    dst,
+                    updates,
+                } if *size > 0 && !updates.is_empty() => {
+                    let src_source = compile_value_source(
+                        module,
+                        atoms,
+                        literals,
+                        &mut immediates,
+                        &mut immediate_indices,
+                        &mut literal_roots,
+                        &mut literal_root_indices,
+                        src,
+                    )?;
+                    let mut compiled_updates = Vec::new();
+                    compiled_updates
+                        .try_reserve_exact(updates.len())
+                        .map_err(|_| allocation())?;
+                    let mut eligible = src_source.is_some();
+                    if eligible {
+                        for (one_based, value) in updates {
+                            if *one_based == 0 || *one_based > *size {
+                                eligible = false;
+                                break;
+                            }
+                            match compile_value_source(
+                                module,
+                                atoms,
+                                literals,
+                                &mut immediates,
+                                &mut immediate_indices,
+                                &mut literal_roots,
+                                &mut literal_root_indices,
+                                value,
+                            )? {
+                                Some(val_src) => compiled_updates.push((*one_based - 1, val_src)),
+                                None => {
+                                    eligible = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    match (
+                        eligible,
+                        src_source,
+                        u16::try_from(record_updates.len()),
+                        u32::try_from(record_update_fields.len()),
+                        u16::try_from(compiled_updates.len()),
+                    ) {
+                        (true, Some(src), Ok(index), Ok(start), Ok(len))
+                            if start.checked_add(u32::from(len)).is_some() =>
+                        {
+                            record_updates.try_reserve(1).map_err(|_| allocation())?;
+                            record_update_fields
+                                .try_reserve(compiled_updates.len())
+                                .map_err(|_| allocation())?;
+                            record_update_fields.extend_from_slice(&compiled_updates);
+                            record_updates.push(PackedRecordUpdate {
+                                size: *size,
+                                src,
+                                dst: *dst,
+                                updates_start: start,
+                                updates_len: len,
+                            });
+                            PackedInsn::registers(PackedOpcode::UpdateRecord, index, 0)
+                        }
+                        _ => PackedInsn(0),
+                    }
+                }
+                Instruction::GetMapElements { fail, src, pairs }
+                    if !pairs.is_empty() && pairs.len() <= 32 =>
+                {
+                    let fail_ip = if *fail == dreamvm_ir::Label::NO_FAIL {
+                        Some(u32::MAX)
+                    } else {
+                        target(fail).filter(|ip| *ip != u32::MAX)
+                    };
+                    let src_source = compile_value_source(
+                        module,
+                        atoms,
+                        literals,
+                        &mut immediates,
+                        &mut immediate_indices,
+                        &mut literal_roots,
+                        &mut literal_root_indices,
+                        src,
+                    )?;
+                    let mut keys = Vec::new();
+                    keys.try_reserve_exact(pairs.len())
+                        .map_err(|_| allocation())?;
+                    let mut dsts = Vec::new();
+                    dsts.try_reserve_exact(pairs.len())
+                        .map_err(|_| allocation())?;
+                    let mut eligible = fail_ip.is_some() && src_source.is_some();
+                    if eligible {
+                        for (key_op, dst_reg) in pairs {
+                            let Operand::Literal(key_val) = key_op else {
+                                eligible = false;
+                                break;
+                            };
+                            let Some(key_word) =
+                                immediate_value(module, atoms, literals, key_val.as_ref())
+                            else {
+                                eligible = false;
+                                break;
+                            };
+                            keys.push(key_word);
+                            dsts.push(*dst_reg);
+                        }
+                    }
+                    match (
+                        eligible,
+                        fail_ip,
+                        src_source,
+                        u16::try_from(map_lookups.len()),
+                        u32::try_from(map_lookup_keys.len()),
+                        u32::try_from(map_lookup_dsts.len()),
+                        u8::try_from(pairs.len()),
+                    ) {
+                        (
+                            true,
+                            Some(fail),
+                            Some(src),
+                            Ok(index),
+                            Ok(keys_start),
+                            Ok(dsts_start),
+                            Ok(len),
+                        ) if dsts_start != u32::MAX
+                            && keys_start.checked_add(u32::from(len)).is_some()
+                            && dsts_start.checked_add(u32::from(len)).is_some() =>
+                        {
+                            map_lookups.try_reserve(1).map_err(|_| allocation())?;
+                            map_lookup_keys
+                                .try_reserve(keys.len())
+                                .map_err(|_| allocation())?;
+                            map_lookup_dsts
+                                .try_reserve(dsts.len())
+                                .map_err(|_| allocation())?;
+                            map_lookup_keys.extend_from_slice(&keys);
+                            map_lookup_dsts.extend_from_slice(&dsts);
+                            map_lookups.push(PackedMapLookup {
+                                src,
+                                fail,
+                                keys_start,
+                                dsts_start,
+                                len,
+                            });
+                            PackedInsn::registers(PackedOpcode::MapLookup, index, 0)
+                        }
+                        _ => PackedInsn(0),
+                    }
+                }
+                Instruction::HasMapFields { fail, src, keys }
+                    if !keys.is_empty() && keys.len() <= 32 =>
+                {
+                    let fail_ip = if *fail == dreamvm_ir::Label::NO_FAIL {
+                        Some(u32::MAX)
+                    } else {
+                        target(fail).filter(|ip| *ip != u32::MAX)
+                    };
+                    let src_source = compile_value_source(
+                        module,
+                        atoms,
+                        literals,
+                        &mut immediates,
+                        &mut immediate_indices,
+                        &mut literal_roots,
+                        &mut literal_root_indices,
+                        src,
+                    )?;
+                    let mut compiled_keys = Vec::new();
+                    compiled_keys
+                        .try_reserve_exact(keys.len())
+                        .map_err(|_| allocation())?;
+                    let mut eligible = fail_ip.is_some() && src_source.is_some();
+                    if eligible {
+                        for key_op in keys {
+                            let Operand::Literal(key_val) = key_op else {
+                                eligible = false;
+                                break;
+                            };
+                            let Some(key_word) =
+                                immediate_value(module, atoms, literals, key_val.as_ref())
+                            else {
+                                eligible = false;
+                                break;
+                            };
+                            compiled_keys.push(key_word);
+                        }
+                    }
+                    match (
+                        eligible,
+                        fail_ip,
+                        src_source,
+                        u16::try_from(map_lookups.len()),
+                        u32::try_from(map_lookup_keys.len()),
+                        u8::try_from(keys.len()),
+                    ) {
+                        (true, Some(fail), Some(src), Ok(index), Ok(keys_start), Ok(len))
+                            if keys_start.checked_add(u32::from(len)).is_some() =>
+                        {
+                            map_lookups.try_reserve(1).map_err(|_| allocation())?;
+                            map_lookup_keys
+                                .try_reserve(compiled_keys.len())
+                                .map_err(|_| allocation())?;
+                            map_lookup_keys.extend_from_slice(&compiled_keys);
+                            map_lookups.push(PackedMapLookup {
+                                src,
+                                fail,
+                                keys_start,
+                                dsts_start: u32::MAX,
+                                len,
+                            });
+                            PackedInsn::registers(PackedOpcode::MapLookup, index, 0)
+                        }
+                        _ => PackedInsn(0),
+                    }
+                }
                 Instruction::SelectVal {
                     src: Operand::Register(source),
                     fail,
@@ -781,10 +1498,7 @@ impl ActivatedBytecode {
                                 return None;
                             }
                             let word = immediate_value(module, atoms, literals, value)?;
-                            Some((
-                                dreamvm_term::execution_word_proof().execution_bits(word),
-                                target(label)?,
-                            ))
+                            Some((proof.execution_bits(word), target(label)?))
                         }),
                     )?
                     .map_or(PackedInsn(0), |index| {
@@ -866,6 +1580,123 @@ impl ActivatedBytecode {
                         )
                     })
                 }
+                Instruction::CallExt { arity, dest } | Instruction::CallExtOnly { arity, dest }
+                    if u16::try_from(*arity).is_ok()
+                        && *arity == dest.arity
+                        && dest.bif_slot.is_none() =>
+                {
+                    match dest.import_index {
+                        Some(import_idx) if (import_idx as usize) < module.instructions.len() => {
+                            PackedInsn::branch(
+                                if matches!(instruction, Instruction::CallExt { .. }) {
+                                    PackedOpcode::CallExt
+                                } else {
+                                    PackedOpcode::CallExtOnly
+                                },
+                                Register::X(*arity as u16),
+                                import_idx,
+                            )
+                        }
+                        _ => PackedInsn(0),
+                    }
+                }
+                Instruction::MakeFun3(args)
+                    if args.arity <= u32::from(u8::MAX)
+                        && usize::try_from(args.num_free).ok() == Some(args.env.len()) =>
+                {
+                    let entry_ip = target(&dreamvm_ir::Label(args.fun_label));
+                    let mut compiled_env = Vec::new();
+                    compiled_env
+                        .try_reserve_exact(args.env.len())
+                        .map_err(|_| allocation())?;
+                    let mut eligible = entry_ip.is_some();
+                    if eligible {
+                        for op in &args.env {
+                            match compile_value_source(
+                                module,
+                                atoms,
+                                literals,
+                                &mut immediates,
+                                &mut immediate_indices,
+                                &mut literal_roots,
+                                &mut literal_root_indices,
+                                op,
+                            )? {
+                                Some(src) => compiled_env.push(src),
+                                None => {
+                                    eligible = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    match (
+                        eligible,
+                        entry_ip,
+                        u16::try_from(make_funs.len()),
+                        u32::try_from(fun_env_operands.len()),
+                        u16::try_from(compiled_env.len()),
+                    ) {
+                        (true, Some(entry_ip), Ok(index), Ok(env_start), Ok(env_len))
+                            if env_start.checked_add(u32::from(env_len)).is_some() =>
+                        {
+                            make_funs.try_reserve(1).map_err(|_| allocation())?;
+                            fun_env_operands
+                                .try_reserve(compiled_env.len())
+                                .map_err(|_| allocation())?;
+                            fun_env_operands.extend_from_slice(&compiled_env);
+                            make_funs.push(PackedMakeFun3 {
+                                module: args.module,
+                                function: args.function,
+                                arity: args.arity,
+                                entry_ip,
+                                fun_label: args.fun_label,
+                                index: args.index,
+                                old_index: args.old_index,
+                                old_uniq: args.old_uniq,
+                                dst: args.dst,
+                                env_start,
+                                env_len,
+                            });
+                            PackedInsn::registers(PackedOpcode::MakeFun3, index, 0)
+                        }
+                        _ => PackedInsn(0),
+                    }
+                }
+                Instruction::CallFun { arity } if u16::try_from(*arity).is_ok() => {
+                    let arity_u16 = *arity as u16;
+                    PackedInsn::fields(PackedOpcode::CallFun, [arity_u16, arity_u16, 0], 0)
+                }
+                Instruction::CallFunLast { arity, dealloc } if u16::try_from(*arity).is_ok() => {
+                    let arity_u16 = *arity as u16;
+                    PackedInsn::fields(PackedOpcode::CallFun, [arity_u16, arity_u16, *dealloc], 2)
+                }
+                Instruction::CallFun2 { arity, fun_reg } if u16::try_from(*arity).is_ok() => {
+                    let (reg_idx, is_y) = match *fun_reg {
+                        Register::X(idx) => (idx, false),
+                        Register::Y(idx) => (idx, true),
+                    };
+                    PackedInsn::fields(
+                        PackedOpcode::CallFun,
+                        [*arity as u16, reg_idx, 0],
+                        u8::from(is_y),
+                    )
+                }
+                Instruction::CallFun2Last {
+                    arity,
+                    fun_reg,
+                    dealloc,
+                } if u16::try_from(*arity).is_ok() => {
+                    let (reg_idx, is_y) = match *fun_reg {
+                        Register::X(idx) => (idx, false),
+                        Register::Y(idx) => (idx, true),
+                    };
+                    PackedInsn::fields(
+                        PackedOpcode::CallFun,
+                        [*arity as u16, reg_idx, *dealloc],
+                        u8::from(is_y) | 2,
+                    )
+                }
                 Instruction::PutMapAssoc { .. } | Instruction::PutMapExact { .. } => {
                     PackedInsn(PackedOpcode::PutMap as u64)
                 }
@@ -899,18 +1730,156 @@ impl ActivatedBytecode {
                     [*n, 0, 0],
                     u8::from(module.is_source_atomic_tail_call_deallocation(ir_ip)),
                 ),
+                Instruction::Bif0 { dest, dst } if dest.arity == 0 && dest.bif_ref().is_none() => {
+                    let is_erlang_self = module
+                        .atom_image
+                        .get(dest.module)
+                        .is_some_and(|m| m.as_str() == "erlang")
+                        && module
+                            .atom_image
+                            .get(dest.function)
+                            .is_some_and(|f| f.as_str() == "self");
+                    if is_erlang_self && let Ok(index) = u16::try_from(bif0_ops.len()) {
+                        bif0_ops.try_reserve(1).map_err(|_| allocation())?;
+                        bif0_ops.push(PackedBif0 {
+                            process_bif_hint: dest.process_bif_index().unwrap_or(u32::MAX),
+                            is_erlang_self,
+                            dst: *dst,
+                        });
+                        PackedInsn::registers(PackedOpcode::Bif0, index, 0)
+                    } else {
+                        PackedInsn(0)
+                    }
+                }
+                Instruction::Bif1 { fail, bif, a, dst }
+                | Instruction::GcBif1 {
+                    fail, bif, a, dst, ..
+                } => {
+                    let (gc_aware, live) = match instruction {
+                        Instruction::GcBif1 { live, .. } => (true, *live),
+                        _ => (false, 0),
+                    };
+                    let fail_ip = if *fail == dreamvm_ir::Label::NO_FAIL {
+                        Some(u32::MAX)
+                    } else {
+                        target(fail).filter(|ip| *ip != u32::MAX)
+                    };
+                    let src = compile_value_source(
+                        module,
+                        atoms,
+                        literals,
+                        &mut immediates,
+                        &mut immediate_indices,
+                        &mut literal_roots,
+                        &mut literal_root_indices,
+                        a,
+                    )?;
+                    match (fail_ip, src, u16::try_from(bif1_ops.len())) {
+                        (Some(fail), Some(src), Ok(index)) => {
+                            bif1_ops.try_reserve(1).map_err(|_| allocation())?;
+                            bif1_ops.push(PackedBif1 {
+                                bif: *bif,
+                                src,
+                                dst: *dst,
+                                fail,
+                                live,
+                                gc_aware,
+                            });
+                            PackedInsn::registers(PackedOpcode::Bif1, index, 0)
+                        }
+                        _ => PackedInsn(0),
+                    }
+                }
                 Instruction::GcBif2 {
+                    fail,
                     bif,
                     a,
                     b,
                     dst,
                     live,
-                    ..
-                } => PackedInsn::arithmetic(PackedOpcode::GcArithmetic2, *bif, [a, b], *dst, *live)
-                    .unwrap_or(PackedInsn(0)),
-                Instruction::Bif2 { bif, a, b, dst, .. } => {
-                    PackedInsn::arithmetic(PackedOpcode::Arithmetic2, *bif, [a, b], *dst, 0)
-                        .unwrap_or(PackedInsn(0))
+                } => {
+                    let inline = if *fail == dreamvm_ir::Label::NO_FAIL {
+                        PackedInsn::arithmetic(
+                            PackedOpcode::GcArithmetic2,
+                            *bif,
+                            [a, b],
+                            *dst,
+                            *live,
+                            module,
+                            atoms,
+                            literals,
+                            &mut immediates,
+                            &mut immediate_indices,
+                        )?
+                    } else {
+                        None
+                    };
+                    match inline {
+                        Some(insn) => insn,
+                        None => compile_bif2_fallback(
+                            module,
+                            atoms,
+                            literals,
+                            &mut immediates,
+                            &mut immediate_indices,
+                            &mut literal_roots,
+                            &mut literal_root_indices,
+                            &mut bif2_ops,
+                            *bif,
+                            a,
+                            b,
+                            *dst,
+                            *fail,
+                            *live,
+                            true,
+                            &target,
+                        )?,
+                    }
+                }
+                Instruction::Bif2 {
+                    fail,
+                    bif,
+                    a,
+                    b,
+                    dst,
+                } => {
+                    let inline = if *fail == dreamvm_ir::Label::NO_FAIL {
+                        PackedInsn::arithmetic(
+                            PackedOpcode::Arithmetic2,
+                            *bif,
+                            [a, b],
+                            *dst,
+                            0,
+                            module,
+                            atoms,
+                            literals,
+                            &mut immediates,
+                            &mut immediate_indices,
+                        )?
+                    } else {
+                        None
+                    };
+                    match inline {
+                        Some(insn) => insn,
+                        None => compile_bif2_fallback(
+                            module,
+                            atoms,
+                            literals,
+                            &mut immediates,
+                            &mut immediate_indices,
+                            &mut literal_roots,
+                            &mut literal_root_indices,
+                            &mut bif2_ops,
+                            *bif,
+                            a,
+                            b,
+                            *dst,
+                            *fail,
+                            0,
+                            false,
+                            &target,
+                        )?,
+                    }
                 }
                 _ => PackedInsn(PackedOpcode::ColdIr as u64),
             };
@@ -925,12 +1894,24 @@ impl ActivatedBytecode {
             instructions: instructions.into_boxed_slice(),
             nomination_refusals: nomination_refusals.into_boxed_slice(),
             immediates: immediates.into_boxed_slice(),
+            literal_roots: literal_roots.into_boxed_slice(),
             select_ranges: select_ranges.into_boxed_slice(),
             select_cases: select_cases.into_boxed_slice(),
             init_y_regs: init_y_regs.into_boxed_slice(),
             tuple_ranges: tuple_ranges.into_boxed_slice(),
             tuple_operands: tuple_operands.into_boxed_slice(),
             tagged_tuples: tagged_tuples.into_boxed_slice(),
+            bif0_ops: bif0_ops.into_boxed_slice(),
+            bif1_ops: bif1_ops.into_boxed_slice(),
+            bif2_ops: bif2_ops.into_boxed_slice(),
+            compare_branches: compare_branches.into_boxed_slice(),
+            record_updates: record_updates.into_boxed_slice(),
+            record_update_fields: record_update_fields.into_boxed_slice(),
+            map_lookups: map_lookups.into_boxed_slice(),
+            map_lookup_keys: map_lookup_keys.into_boxed_slice(),
+            map_lookup_dsts: map_lookup_dsts.into_boxed_slice(),
+            make_funs: make_funs.into_boxed_slice(),
+            fun_env_operands: fun_env_operands.into_boxed_slice(),
         })
     }
 
@@ -947,6 +1928,14 @@ impl ActivatedBytecode {
     #[inline]
     pub fn immediate(&self, index: usize) -> Option<dreamvm_term::ExecutionWord> {
         self.immediates.get(index).copied()
+    }
+
+    /// Read a pre-validated public literal root coordinate in this generation's
+    /// `ResidentLiteralArea`.
+    #[must_use]
+    #[inline]
+    pub fn literal_root(&self, index: usize) -> Option<dreamvm_term::PublicLiteralAreaRoot> {
+        self.literal_roots.get(index).copied()
     }
 
     /// Resolve a compiled case key, including its authored default target.
@@ -975,13 +1964,13 @@ impl ActivatedBytecode {
             .get(start..start.checked_add(range.len as usize)?)
     }
 
-    /// Read a compiled tuple guard's arity, opaque atom locus and failure IP.
+    /// Read a compiled tuple guard's arity, pre-minted tag word, and failure IP.
     #[must_use]
     #[inline]
     pub fn tagged_tuple_guard(
         &self,
         index: usize,
-    ) -> Option<(u32, dreamvm_ir::ModuleAtomIndex, u32)> {
+    ) -> Option<(u32, dreamvm_term::ExecutionWord, u32)> {
         self.tagged_tuples.get(index).copied()
     }
 
@@ -990,6 +1979,83 @@ impl ActivatedBytecode {
     #[inline]
     pub fn init_y_regs(&self, start: usize, len: usize) -> Option<&[u16]> {
         self.init_y_regs.get(start..start.checked_add(len)?)
+    }
+
+    /// Read a compiled `Bif0` side-table entry.
+    #[must_use]
+    #[inline]
+    pub fn bif0(&self, index: usize) -> Option<PackedBif0> {
+        self.bif0_ops.get(index).copied()
+    }
+
+    /// Read a compiled `Bif1` / `GcBif1` side-table entry.
+    #[must_use]
+    #[inline]
+    pub fn bif1(&self, index: usize) -> Option<PackedBif1> {
+        self.bif1_ops.get(index).copied()
+    }
+
+    /// Read a compiled `Bif2` / `GcBif2` side-table entry.
+    #[must_use]
+    #[inline]
+    pub fn bif2(&self, index: usize) -> Option<PackedBif2> {
+        self.bif2_ops.get(index).copied()
+    }
+
+    /// Read a compiled `CompareBranch` side-table entry.
+    #[must_use]
+    #[inline]
+    pub fn compare_branch(&self, index: usize) -> Option<PackedCompareBranch> {
+        self.compare_branches.get(index).copied()
+    }
+
+    /// Borrow a compiled `UpdateRecord` descriptor and its `(0-based index, value)` slice.
+    #[must_use]
+    #[inline]
+    pub fn record_update(
+        &self,
+        index: usize,
+    ) -> Option<(PackedRecordUpdate, &[(u32, PackedValueSource)])> {
+        let desc = *self.record_updates.get(index)?;
+        let start = desc.updates_start as usize;
+        let fields = self
+            .record_update_fields
+            .get(start..start.checked_add(usize::from(desc.updates_len))?)?;
+        Some((desc, fields))
+    }
+
+    /// Borrow a compiled `MapLookup` descriptor, immediate key slice, and optional destination slice.
+    #[must_use]
+    #[inline]
+    pub fn map_lookup(&self, index: usize) -> Option<PackedMapLookupView<'_>> {
+        let desc = *self.map_lookups.get(index)?;
+        let len = usize::from(desc.len);
+        let keys_start = desc.keys_start as usize;
+        let keys = self
+            .map_lookup_keys
+            .get(keys_start..keys_start.checked_add(len)?)?;
+        let dsts = if desc.dsts_start == u32::MAX {
+            None
+        } else {
+            let dsts_start = desc.dsts_start as usize;
+            Some(
+                self.map_lookup_dsts
+                    .get(dsts_start..dsts_start.checked_add(len)?)?,
+            )
+        };
+        Some(PackedMapLookupView { desc, keys, dsts })
+    }
+
+    /// Borrow a compiled `MakeFun3` descriptor and its captured environment sources.
+    #[must_use]
+    #[inline]
+    pub fn make_fun3(&self, index: usize) -> Option<(PackedMakeFun3, &[PackedValueSource])> {
+        let desc = *self.make_funs.get(index)?;
+        let start = desc.env_start as usize;
+        let env = self
+            .fun_env_operands
+            .get(start..start.checked_add(usize::from(desc.env_len))?)?;
+        Some((desc, env))
     }
 
     #[inline]
@@ -1077,6 +2143,39 @@ fn immediate_value(
     }
 }
 
+fn intern_public_literal(
+    module: &DreamModule,
+    literals: &dreamvm_term::ActivatedModuleLiteralCohort,
+    roots: &mut Vec<dreamvm_term::PublicLiteralAreaRoot>,
+    indices: &mut HashMap<dreamvm_ir::ModuleTermIndex, u16>,
+    value: &ModuleValue,
+) -> Result<Option<u16>, ActivatedExecutionModuleBuildRejection> {
+    let ModuleValue::Image(index) = value else {
+        return Ok(None);
+    };
+    if let Some(&existing) = indices.get(index) {
+        return Ok(Some(existing));
+    }
+    let Some(role) = module.literal_image.project_dense(*index, literals.roles()) else {
+        return Ok(None);
+    };
+    let Some(root) = literals.public_literal_area_root(role) else {
+        return Ok(None);
+    };
+    let Ok(slot) = u16::try_from(roots.len()) else {
+        return Ok(None);
+    };
+    roots
+        .try_reserve(1)
+        .map_err(|_| ActivatedExecutionModuleBuildRejection::Allocation)?;
+    indices
+        .try_reserve(1)
+        .map_err(|_| ActivatedExecutionModuleBuildRejection::Allocation)?;
+    roots.push(root);
+    indices.insert(*index, slot);
+    Ok(Some(slot))
+}
+
 fn intern_immediate(
     values: &mut Vec<dreamvm_term::ExecutionWord>,
     indices: &mut HashMap<u64, u16>,
@@ -1141,22 +2240,143 @@ fn append_select_range(
     Ok(Some(index))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_value_source(
     module: &DreamModule,
     atoms: &[dreamvm_term::AtomIndex],
     literals: &dreamvm_term::ActivatedModuleLiteralCohort,
     immediates: &mut Vec<dreamvm_term::ExecutionWord>,
-    indices: &mut HashMap<u64, u16>,
+    immediate_indices: &mut HashMap<u64, u16>,
+    literal_roots: &mut Vec<dreamvm_term::PublicLiteralAreaRoot>,
+    literal_root_indices: &mut HashMap<dreamvm_ir::ModuleTermIndex, u16>,
     operand: &Operand,
 ) -> Result<Option<PackedValueSource>, ActivatedExecutionModuleBuildRejection> {
     Ok(match operand {
         Operand::Register(Register::X(index)) => Some(PackedValueSource::X(*index)),
         Operand::Register(Register::Y(index)) => Some(PackedValueSource::Y(*index)),
         Operand::Literal(value) => match immediate_value(module, atoms, literals, value) {
-            Some(word) => {
-                intern_immediate(immediates, indices, word)?.map(PackedValueSource::Immediate)
+            Some(word) => intern_immediate(immediates, immediate_indices, word)?
+                .map(PackedValueSource::Immediate),
+            None => {
+                intern_public_literal(module, literals, literal_roots, literal_root_indices, value)?
+                    .map(PackedValueSource::Literal)
             }
-            None => None,
         },
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_compare_branch(
+    module: &DreamModule,
+    atoms: &[dreamvm_term::AtomIndex],
+    literals: &dreamvm_term::ActivatedModuleLiteralCohort,
+    immediates: &mut Vec<dreamvm_term::ExecutionWord>,
+    immediate_indices: &mut HashMap<u64, u16>,
+    literal_roots: &mut Vec<dreamvm_term::PublicLiteralAreaRoot>,
+    literal_root_indices: &mut HashMap<dreamvm_ir::ModuleTermIndex, u16>,
+    compare_branches: &mut Vec<PackedCompareBranch>,
+    op: PackedCompareOp,
+    a: &Operand,
+    b: &Operand,
+    fail: u32,
+) -> Result<PackedInsn, ActivatedExecutionModuleBuildRejection> {
+    let left = compile_value_source(
+        module,
+        atoms,
+        literals,
+        immediates,
+        immediate_indices,
+        literal_roots,
+        literal_root_indices,
+        a,
+    )?;
+    let right = compile_value_source(
+        module,
+        atoms,
+        literals,
+        immediates,
+        immediate_indices,
+        literal_roots,
+        literal_root_indices,
+        b,
+    )?;
+    match (left, right, u16::try_from(compare_branches.len())) {
+        (Some(left), Some(right), Ok(index)) => {
+            compare_branches
+                .try_reserve(1)
+                .map_err(|_| ActivatedExecutionModuleBuildRejection::Allocation)?;
+            compare_branches.push(PackedCompareBranch {
+                op,
+                left,
+                right,
+                fail,
+            });
+            Ok(PackedInsn::registers(PackedOpcode::CompareBranch, index, 0))
+        }
+        _ => Ok(PackedInsn(0)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_bif2_fallback(
+    module: &DreamModule,
+    atoms: &[dreamvm_term::AtomIndex],
+    literals: &dreamvm_term::ActivatedModuleLiteralCohort,
+    immediates: &mut Vec<dreamvm_term::ExecutionWord>,
+    immediate_indices: &mut HashMap<u64, u16>,
+    literal_roots: &mut Vec<dreamvm_term::PublicLiteralAreaRoot>,
+    literal_root_indices: &mut HashMap<dreamvm_ir::ModuleTermIndex, u16>,
+    bif2_ops: &mut Vec<PackedBif2>,
+    bif: dreamvm_term::BifRef,
+    a: &Operand,
+    b: &Operand,
+    dst: Register,
+    fail: dreamvm_ir::Label,
+    live: u32,
+    gc_aware: bool,
+    target: &impl Fn(&dreamvm_ir::Label) -> Option<u32>,
+) -> Result<PackedInsn, ActivatedExecutionModuleBuildRejection> {
+    let fail_ip = if fail == dreamvm_ir::Label::NO_FAIL {
+        Some(u32::MAX)
+    } else {
+        target(&fail).filter(|ip| *ip != u32::MAX)
+    };
+    let left = compile_value_source(
+        module,
+        atoms,
+        literals,
+        immediates,
+        immediate_indices,
+        literal_roots,
+        literal_root_indices,
+        a,
+    )?;
+    let right = compile_value_source(
+        module,
+        atoms,
+        literals,
+        immediates,
+        immediate_indices,
+        literal_roots,
+        literal_root_indices,
+        b,
+    )?;
+    match (fail_ip, left, right, u16::try_from(bif2_ops.len())) {
+        (Some(fail), Some(left), Some(right), Ok(index)) => {
+            bif2_ops
+                .try_reserve(1)
+                .map_err(|_| ActivatedExecutionModuleBuildRejection::Allocation)?;
+            bif2_ops.push(PackedBif2 {
+                bif,
+                left,
+                right,
+                dst,
+                fail,
+                live,
+                gc_aware,
+            });
+            Ok(PackedInsn::registers(PackedOpcode::Bif2, index, 0))
+        }
+        _ => Ok(PackedInsn(0)),
+    }
 }

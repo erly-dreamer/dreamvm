@@ -19,7 +19,7 @@ pub use module_literal::{
     ActivatedModuleLiteralSemanticCapability, ActivatedModuleLiteralTermRef,
     ModuleLiteralActivationIdentity, ModuleLiteralActivationRejection, ModuleLiteralInput,
     ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
-    PreparedModuleLiteralValueBatch,
+    PreparedModuleLiteralValueBatch, PublicLiteralAreaRoot,
 };
 pub(in crate::execution_word) use module_literal::{
     ActivatedModuleLiteralHamtCohort, ActivatedModuleLiteralInline,

@@ -224,7 +224,7 @@ impl RegionSetOwner {
                     .direct_coordinate(reference, RelocationWordLocation::Root(0))
                     .map_err(map_root_storage_rejection)
                     .map_err(RegionSetTermRefRejection::Root)?;
-                if source.ensure_domain_live().is_err() {
+                if qualified_core.is_none() && source.ensure_domain_live().is_err() {
                     return Ok(Err(map_live_semantic_rejection(
                         PersistentMapRejection::InvalidFragmentProjection,
                     )));
@@ -277,6 +277,34 @@ impl RegionSetOwner {
                             } else {
                                 Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
                             });
+                        }
+                        ObjectKind::HamtMap => {
+                            let pairs = DirectMapAllocationView::at(&source, space, start)
+                                .ok()
+                                .flatten()
+                                .and_then(|view| match view.kind() {
+                                    DirectMapAllocationKind::HamtHead { map_size, .. }
+                                        if !view.is_private() =>
+                                    {
+                                        Some(map_size)
+                                    }
+                                    _ => None,
+                                });
+                            return Ok(if let Some(pairs) = pairs {
+                                Ok(LexicalTermClass::Map { pairs })
+                            } else {
+                                Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                            });
+                        }
+                        ObjectKind::Binary | ObjectKind::BitBinary => {
+                            return Ok(source
+                                .validate_binary_window(space, start, header)
+                                .map(|window| LexicalTermClass::Binary {
+                                    bit_len: window.bit_len,
+                                })
+                                .map_err(|_| {
+                                    RegionSetTermProjectionRejection::OwnerStorageMalformed
+                                }));
                         }
                         _ => {}
                     }

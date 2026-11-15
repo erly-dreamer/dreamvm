@@ -45,6 +45,13 @@ impl Drop for CallLinkPublicationGuard {
 }
 
 impl CodeServerLinkDirectory {
+    /// Observe whether a joined code publication is currently in progress.
+    #[inline]
+    #[must_use]
+    pub fn is_admission_suspended(&self) -> bool {
+        self.publications.load(Ordering::Acquire) != 0
+    }
+
     pub(super) fn suspend_admission(&self) -> CallLinkPublicationGuard {
         self.publications
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |depth| {
@@ -141,6 +148,7 @@ impl ModuleLinkCell {
     }
 
     /// Qualify an already active owner against the current publication.
+    #[inline]
     #[must_use]
     pub fn matches(&self, lease: &CallableGenerationLease) -> bool {
         self.current
@@ -174,6 +182,7 @@ struct ResolvedExport {
 
 impl ExportLinkCell {
     /// Reuse an active owner only when it remains the linked current target.
+    #[inline]
     #[must_use]
     pub fn entry_for_current(&self, lease: &CallableGenerationLease) -> Option<usize> {
         if !self.module.matches(lease) {
@@ -181,6 +190,13 @@ impl ExportLinkCell {
         }
         let entry_ip = self.entry_for_admitted(lease)?;
         self.module.matches(lease).then_some(entry_ip)
+    }
+
+    /// Qualify an already admitted lease against this export's module cell.
+    #[inline]
+    #[must_use]
+    pub fn matches_current(&self, lease: &CallableGenerationLease) -> bool {
+        self.module.matches(lease)
     }
 
     fn entry_for_admitted(&self, lease: &CallableGenerationLease) -> Option<usize> {

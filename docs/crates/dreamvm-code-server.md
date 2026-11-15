@@ -199,16 +199,21 @@ IR, source coordinates or compiler input. Each supported interior operation
 has an eight-byte word. Explicit labels and lines keep exact resume and
 coverage positions; unsupported operations retain canonical IR dispatch.
 Small integers, activated atoms, nil and the empty tuple share a deduplicated
-VM-bound immediate pool. Compound literals retain their original process
-admission and never enter that pool. Immediate selectors and tuple arity
+VM-bound immediate pool. Public `ResidentLiteralArea` roots use flat activated
+coordinates that runtime consumers resolve only after the executing process has
+bound that literal area's cold slot; unshared or process-prepared literals
+remain under ordinary runtime preparation. Immediate selectors and tuple arity
 selectors use flat sorted case storage with resolved targets; duplicate or
 unsupported authored cases retain canonical dispatch. Image-valued case tables
 keep the original selector transaction, even for an image of the empty tuple.
 Y-register clear lists and tuple-tag guard coordinates
-likewise use flat activated side storage. Tuple tags keep their opaque module
-atom loci and use the original qualified runtime projection. Construction operands name current
-registers or qualified immediate-pool entries; compound process-specific
-coordinates remain under ordinary runtime preparation.
+likewise use flat activated side storage. Tuple-tag guards carry pre-minted VM
+atom words alongside their module atom loci and require qualified runtime
+projection. Compact side tables also describe selected BIF invocations,
+comparison branches, record updates, immediate-keyed flat-map lookups, local
+closure headers, and import indices without changing portable IR or callable
+authority. Construction operands name current registers, qualified
+immediate-pool entries, or bound public literal roots.
 Fitting map words select the original IR operand payload rather than
 replicating its variable pair storage. Their compact execution changes the
 loop ceremony while keeping map preparation and publication with the existing

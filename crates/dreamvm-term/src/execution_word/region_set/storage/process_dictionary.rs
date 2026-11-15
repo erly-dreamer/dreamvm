@@ -265,6 +265,47 @@ impl ResidentProcessDictionary {
         Ok(())
     }
 
+    /// Look up one qualified immediate key (`Small`, `Atom`, `Nil`, or `LocalPid`)
+    /// directly inside an open [`RegionSetSegment`] without heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Malformed` if key hashing or bucket storage validation fails.
+    #[doc(hidden)]
+    #[inline]
+    pub fn lookup_immediate_in_segment(
+        &self,
+        segment: &RegionSetSegment<'_>,
+        key: ExecutionWord,
+        undefined_word: ExecutionWord,
+    ) -> Result<ExecutionWord, ResidentProcessDictionaryReadError<core::convert::Infallible>> {
+        if self.used_slots() == 0 {
+            return Ok(undefined_word);
+        }
+        let owner = segment.owner();
+        let hash = owner.process_dictionary_key_hash(key)?;
+        let Some(bucket) = self.bucket_index(hash) else {
+            return Ok(undefined_word);
+        };
+        let root = *self
+            .buckets
+            .get(bucket)
+            .ok_or(ResidentProcessDictionaryReadError::Malformed)?;
+        if root == owner.nil_word() {
+            return Ok(undefined_word);
+        }
+        let source = LiveB5Source::open_detach_in(owner, segment.qualified_core())
+            .map_err(|_| ResidentProcessDictionaryReadError::Malformed)?;
+        let mut found = None;
+        self.visit_bucket_in_source(owner, &source, bucket, root, 0, &mut |entry| {
+            if found.is_none() && entry.key == key {
+                found = Some(entry.value);
+            }
+            Ok(())
+        })?;
+        Ok(found.unwrap_or(undefined_word))
+    }
+
     fn visit_bucket_in_source<E>(
         &self,
         owner: &RegionSetOwner,

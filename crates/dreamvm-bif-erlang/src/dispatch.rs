@@ -483,6 +483,71 @@ pub enum SelectedInlineStatelessBif {
     Setelement3,
 }
 
+/// Bitwise shift operator proved by one immutable `erlang` inventory row for
+/// bounded `packed.rs` execution. Kept separate from
+/// [`SelectedSmallArithmeticOperator`] so Cranelift's ABI stays unchanged.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedPackedShiftOperator {
+    /// `erlang:bsl/2`.
+    ShiftLeft,
+    /// `erlang:bsr/2`.
+    ShiftRight,
+}
+
+/// Value-producing `Bif1` / `GcBif1` / `Bif2` / `GcBif2` provider proved by
+/// one immutable `erlang` inventory row for in-scope `packed.rs` execution.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedPackedInlineBif {
+    /// `erlang:not/1`.
+    Not1,
+    /// `erlang:tuple_size/1`.
+    TupleSize1,
+    /// `erlang:byte_size/1`.
+    ByteSize1,
+    /// `erlang:bit_size/1`.
+    BitSize1,
+    /// `erlang:map_size/1`.
+    MapSize1,
+    /// `erlang:hd/1`.
+    Hd1,
+    /// `erlang:tl/1`.
+    Tl1,
+    /// `erlang:get/1`.
+    Get1,
+    /// `erlang:length/1`.
+    Length1,
+    /// `erlang:'=:='/2`.
+    EqExact2,
+    /// `erlang:'=/='/2`.
+    NeExact2,
+    /// `erlang:'=='/2`.
+    Eq2,
+    /// `erlang:'/='/2`.
+    Ne2,
+    /// `erlang:'<'/2`.
+    Lt2,
+    /// `erlang:'=<'/2`.
+    Le2,
+    /// `erlang:'>'/2`.
+    Gt2,
+    /// `erlang:'>='/2`.
+    Ge2,
+    /// `erlang:'and'/2`.
+    And2,
+    /// `erlang:'or'/2`.
+    Or2,
+    /// `erlang:'xor'/2`.
+    Xor2,
+    /// `erlang:element/2`.
+    Element2,
+    /// `erlang:is_map_key/2`.
+    IsMapKey2,
+    /// `erlang:map_get/2`.
+    MapGet2,
+}
+
 /// Immutable call classifications shared by stateless and process BIF rows.
 #[derive(Clone, Copy)]
 pub(super) struct BifCallFacts {
@@ -513,6 +578,8 @@ impl BifCallFacts {
 struct BifRowFacts {
     call: BifCallFacts,
     small_arithmetic_operator: Option<SelectedSmallArithmeticOperator>,
+    packed_shift_operator: Option<SelectedPackedShiftOperator>,
+    packed_inline_bif: Option<SelectedPackedInlineBif>,
     unary_numeric_operator: Option<SelectedUnaryNumericOperator>,
     inline_stateless_bif: Option<SelectedInlineStatelessBif>,
     argument_forwarding: bool,
@@ -533,6 +600,9 @@ impl BifRowFacts {
             entry.cost_model,
         );
         let small_arithmetic_operator = selected_small_arithmetic_operator(entry, cost_provenance);
+        let packed_shift_operator =
+            selected_packed_shift_operator(entry, cost_provenance, is_inventory);
+        let packed_inline_bif = selected_packed_inline_bif(entry, cost_provenance, is_inventory);
         let unary_numeric_operator = selected_unary_numeric_operator(entry, cost_provenance);
         let inline_stateless_bif =
             selected_inline_stateless_bif(entry, cost_provenance, is_inventory);
@@ -542,6 +612,8 @@ impl BifRowFacts {
         Self {
             call,
             small_arithmetic_operator,
+            packed_shift_operator,
+            packed_inline_bif,
             unary_numeric_operator,
             inline_stateless_bif,
             argument_forwarding: entry.module == "erlang"
@@ -554,6 +626,172 @@ impl BifRowFacts {
                 && std::ptr::fn_addr_eq(entry.func, counters_add_callback),
         }
     }
+}
+
+fn selected_packed_shift_operator(
+    entry: &BifRegistration,
+    cost_provenance: ResolvedBifCostProvenance,
+    is_inventory: bool,
+) -> Option<SelectedPackedShiftOperator> {
+    if !is_inventory
+        || entry.module != "erlang"
+        || entry.arity != 2
+        || cost_provenance != ResolvedBifCostProvenance::SourceExplicit
+        || entry.cost_model.constant() != Some(1)
+    {
+        return None;
+    }
+    let (op, callback): (SelectedPackedShiftOperator, dreamvm_bif_traits::BifFn) =
+        match entry.function {
+            "bsl" => (
+                SelectedPackedShiftOperator::ShiftLeft,
+                crate::bitwise::bif_bsl_selected_shim,
+            ),
+            "bsr" => (
+                SelectedPackedShiftOperator::ShiftRight,
+                crate::bitwise::bif_bsr_selected_shim,
+            ),
+            _ => return None,
+        };
+    std::ptr::fn_addr_eq(entry.func, callback).then_some(op)
+}
+
+fn selected_packed_inline_bif(
+    entry: &BifRegistration,
+    cost_provenance: ResolvedBifCostProvenance,
+    is_inventory: bool,
+) -> Option<SelectedPackedInlineBif> {
+    if !is_inventory
+        || entry.module != "erlang"
+        || cost_provenance != ResolvedBifCostProvenance::SourceExplicit
+    {
+        return None;
+    }
+    let (candidate, expected_cost, callback): (
+        SelectedPackedInlineBif,
+        u32,
+        dreamvm_bif_traits::BifFn,
+    ) = match (entry.function, entry.arity) {
+        ("not", 1) => (
+            SelectedPackedInlineBif::Not1,
+            1,
+            crate::stdlib::bif_not_selected_shim,
+        ),
+        ("tuple_size", 1) => (
+            SelectedPackedInlineBif::TupleSize1,
+            1,
+            crate::stdlib::bif_tuple_size_selected_shim,
+        ),
+        ("byte_size", 1) => (
+            SelectedPackedInlineBif::ByteSize1,
+            1,
+            crate::stdlib::bif_byte_size_selected_shim,
+        ),
+        ("bit_size", 1) => (
+            SelectedPackedInlineBif::BitSize1,
+            1,
+            crate::stdlib::bif_bit_size_selected_shim,
+        ),
+        ("map_size", 1) => (
+            SelectedPackedInlineBif::MapSize1,
+            1,
+            crate::stdlib::bif_map_size_selected_shim,
+        ),
+        ("hd", 1) => (
+            SelectedPackedInlineBif::Hd1,
+            1,
+            crate::stdlib::bif_hd_selected_shim,
+        ),
+        ("tl", 1) => (
+            SelectedPackedInlineBif::Tl1,
+            1,
+            crate::stdlib::bif_tl_selected_shim,
+        ),
+        ("get", 1) => (
+            SelectedPackedInlineBif::Get1,
+            0,
+            crate::stdlib::bif_get_1_selected_shim,
+        ),
+        ("length", 1) => (
+            SelectedPackedInlineBif::Length1,
+            0,
+            crate::stdlib::bif_length_selected_shim,
+        ),
+        ("=:=", 2) => (
+            SelectedPackedInlineBif::EqExact2,
+            1,
+            crate::cmp::bif_exact_eq_selected_shim,
+        ),
+        ("=/=", 2) => (
+            SelectedPackedInlineBif::NeExact2,
+            1,
+            crate::cmp::bif_exact_ne_selected_shim,
+        ),
+        ("==", 2) => (
+            SelectedPackedInlineBif::Eq2,
+            1,
+            crate::cmp::bif_eq_selected_shim,
+        ),
+        ("/=", 2) => (
+            SelectedPackedInlineBif::Ne2,
+            1,
+            crate::cmp::bif_ne_selected_shim,
+        ),
+        ("<", 2) => (
+            SelectedPackedInlineBif::Lt2,
+            1,
+            crate::cmp::bif_lt_selected_shim,
+        ),
+        ("=<", 2) => (
+            SelectedPackedInlineBif::Le2,
+            1,
+            crate::cmp::bif_lte_selected_shim,
+        ),
+        (">", 2) => (
+            SelectedPackedInlineBif::Gt2,
+            1,
+            crate::cmp::bif_gt_selected_shim,
+        ),
+        (">=", 2) => (
+            SelectedPackedInlineBif::Ge2,
+            1,
+            crate::cmp::bif_gte_selected_shim,
+        ),
+        ("and", 2) => (
+            SelectedPackedInlineBif::And2,
+            1,
+            crate::stdlib::bif_and_selected_shim,
+        ),
+        ("or", 2) => (
+            SelectedPackedInlineBif::Or2,
+            1,
+            crate::stdlib::bif_or_selected_shim,
+        ),
+        ("xor", 2) => (
+            SelectedPackedInlineBif::Xor2,
+            1,
+            crate::stdlib::bif_xor_selected_shim,
+        ),
+        ("element", 2) => (
+            SelectedPackedInlineBif::Element2,
+            1,
+            crate::stdlib::bif_element_selected_shim,
+        ),
+        ("is_map_key", 2) => (
+            SelectedPackedInlineBif::IsMapKey2,
+            1,
+            crate::stdlib::bif_is_map_key_selected_shim,
+        ),
+        ("map_get", 2) => (
+            SelectedPackedInlineBif::MapGet2,
+            1,
+            crate::stdlib::bif_map_get_selected_shim,
+        ),
+        _ => return None,
+    };
+    (entry.cost_model.constant() == Some(expected_cost)
+        && std::ptr::fn_addr_eq(entry.func, callback))
+    .then_some(candidate)
 }
 
 fn selected_inline_stateless_bif(
@@ -1600,6 +1838,7 @@ impl BifTable {
     /// Only the original arithmetic callbacks qualify. This does not admit an
     /// operand or apply to external calls.
     #[doc(hidden)]
+    #[inline]
     #[must_use]
     pub fn selected_small_arithmetic_operator(
         &self,
@@ -1608,6 +1847,25 @@ impl BifTable {
         self.row_facts
             .get(bif.index() as usize)?
             .small_arithmetic_operator
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn selected_packed_shift_operator(
+        &self,
+        bif: BifRef,
+    ) -> Option<SelectedPackedShiftOperator> {
+        self.row_facts
+            .get(bif.index() as usize)?
+            .packed_shift_operator
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn selected_packed_inline_bif(&self, bif: BifRef) -> Option<SelectedPackedInlineBif> {
+        self.row_facts.get(bif.index() as usize)?.packed_inline_bif
     }
 
     #[doc(hidden)]
