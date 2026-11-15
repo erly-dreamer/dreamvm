@@ -70,36 +70,6 @@ impl TaskTerminalCleanupSpare {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct PreparedCloseStateHolder(Option<Box<PreparedSelectedResidentCloseState>>);
-
-impl PreparedCloseStateHolder {
-    #[inline]
-    pub(crate) fn new(state: PreparedSelectedResidentCloseState) -> Self {
-        Self(Some(Box::new(state)))
-    }
-
-    #[inline]
-    pub(crate) fn is_none(&self) -> bool {
-        self.0.is_none()
-    }
-
-    #[inline]
-    pub(crate) fn as_ref(&self) -> Option<&PreparedSelectedResidentCloseState> {
-        self.0.as_deref()
-    }
-
-    #[inline]
-    pub(crate) fn as_mut(&mut self) -> Option<&mut PreparedSelectedResidentCloseState> {
-        self.0.as_deref_mut()
-    }
-
-    #[inline]
-    pub(crate) fn take(&mut self) -> Option<PreparedSelectedResidentCloseState> {
-        self.0.take().map(|b| *b)
-    }
-}
-
 macro_rules! declare_terminal_cleanup {
     (
         common: {
@@ -162,8 +132,8 @@ macro_rules! declare_terminal_cleanup {
 
         #[cfg(feature = "beam")]
         const _: () = assert!(
-            std::mem::size_of::<PreparedResidentTerminalCleanup>() <= 384
-                && std::mem::size_of::<PreparedTerminalCleanupFlight>() <= 384
+            std::mem::size_of::<PreparedResidentTerminalCleanup>() <= 640
+                && std::mem::size_of::<PreparedTerminalCleanupFlight>() <= 640
         );
 
         impl PreparedResidentTerminalCleanup {
@@ -465,10 +435,10 @@ macro_rules! declare_terminal_cleanup {
                 let _: &$trace_res_ty = $trace_callback;
                 $(#[$active_meta])*
                 let _: &$active_res_ty = $active_completion;
-                let _: fn(&Option<Box<PreparedResidentTerminalRecord>>) =
-                    |r| { if let Some(r) = r { PreparedResidentTerminalRecord::assert_detached_terminal_field_contract(r); } };
-                let _: fn(&PreparedCloseStateHolder) =
-                    |c| { if let Some(c) = c.as_ref() { PreparedSelectedResidentCloseState::assert_detached_terminal_field_contract(c); } };
+                let _: fn(&PreparedResidentTerminalRecord) =
+                    PreparedResidentTerminalRecord::assert_detached_terminal_field_contract;
+                let _: fn(&PreparedSelectedResidentCloseState) =
+                    PreparedSelectedResidentCloseState::assert_detached_terminal_field_contract;
                 // The Process retains live owner-exit reasons in its ordinary root
                 // inventory. These original cleanup fields own detached fanout values
                 // or cancellation-only lower retirement custody, not resumable roots.
@@ -484,9 +454,9 @@ declare_terminal_cleanup!(
         #[cfg(feature = "beam")]
         pub(crate) classic_exit: PreparedClassicPortExitProgress = PreparedClassicPortExitProgress::default();
         pub(crate) trace_lifecycle: Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit> = None;
-        record: Option<Box<PreparedResidentTerminalRecord>> = None;
+        record: Option<PreparedResidentTerminalRecord> = None;
         halted_reason_retirement: Option<ExitReason> = None;
-        pub(crate) close_state: PreparedCloseStateHolder = PreparedCloseStateHolder(None);
+        pub(crate) close_state: Option<PreparedSelectedResidentCloseState> = None;
         owner_exit: Option<dreamvm_process::PreparedSelectedOwnerExit> = None;
         live_panic_retirement: Option<LivePanicOwnerExitPayload> = None;
         #[cfg(not(feature = "beam"))]
@@ -5032,7 +5002,7 @@ impl PreparedSelectedResidentTerminal {
             prepared.cleanup.close_state.is_none(),
             "prepared close state enters its admitted cohort once"
         );
-        prepared.cleanup.close_state = PreparedCloseStateHolder::new(close_state);
+        prepared.cleanup.close_state = Some(close_state);
         Self { prepared }
     }
 
@@ -6003,7 +5973,7 @@ impl PreparedResidentTerminal {
         record: PreparedResidentTerminalRecord,
     ) -> Self {
         assert!(cleanup.record.is_none());
-        cleanup.record = Some(Box::new(record));
+        cleanup.record = Some(record);
         Self { cleanup }
     }
 
@@ -6023,7 +5993,7 @@ impl PreparedResidentTerminal {
     }
 
     pub(crate) fn into_halt(mut self) -> SelectedResidentHalt {
-        let record = *self
+        let record = self
             .cleanup
             .record
             .take()
@@ -6036,7 +6006,7 @@ impl PreparedResidentTerminal {
 
     fn into_close(self) -> PreparedResidentTerminalClose {
         let mut cleanup = self.cleanup.into_cleanup();
-        let record = *cleanup
+        let record = cleanup
             .record
             .take()
             .expect("ordinary close consumes exact metadata once");

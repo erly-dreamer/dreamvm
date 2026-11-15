@@ -287,7 +287,13 @@ from a handle.
 ## Detached values and external resources
 
 `OwnedTerm`, Fragment roots and owned cohorts retain complete values across
-process, table, literal and Rust boundaries. They never borrow a process heap
+process, table, literal and Rust boundaries. Bounded small compound messages
+whose nodes contain only immediates, floats, internal PIDs, and local
+references may also cross scheduler boundaries in a single compact
+`PortableSmallMessage` allocation, installing directly into the destination
+scope without Fragment manifest tables; graphs that exceed those bounds or
+carry resources, binaries, maps, or external identities use the ordinary
+Fragment session. Detached carriers never borrow a process heap
 or running execution word. Cohorts preserve the relationship among payload,
 trace label and other semantic roles during import, cancellation and final
 release.

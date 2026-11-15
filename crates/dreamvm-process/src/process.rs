@@ -2419,11 +2419,12 @@ pub struct ProcessFlags {
     /// overhead on the non-fiber trap path.
     pub is_fiber: bool,
 
-    /// Rare flags boxed to keep `ProcessFlags` compact (`<= 32 B`).
-    pub(crate) rare_flags: Box<ProcessRareFlags>,
+    /// Rare flags lazily allocated to keep `ProcessFlags` compact (`<= 32 B`)
+    /// and zero-allocation on ordinary spawns.
+    pub(crate) rare_flags: Option<Box<ProcessRareFlags>>,
 }
 
-/// Rare process flags allocated in an out-of-line box.
+/// Rare process flags allocated in an out-of-line box on first non-default write.
 #[derive(Debug)]
 pub struct ProcessRareFlags {
     /// Minimum heap size in term slots (BEAM `min_heap_size` process flag).
@@ -2473,6 +2474,23 @@ pub struct ProcessRareFlags {
     /// word visited only through the process root authority.
     pub(crate) seq_trace_token: Option<ResidentSeqTraceToken>,
 }
+
+static DEFAULT_RARE_FLAGS: ProcessRareFlags = ProcessRareFlags {
+    min_heap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
+    max_heap_size: None,
+    max_heap_size_kill: true,
+    max_heap_size_error_logger: true,
+    max_heap_size_include_shared_binaries: false,
+    fullsweep_after: None,
+    gc_request: None,
+    monitor_nodes: Vec::new(),
+    monitor_nodes_refcounts: Vec::new(),
+    system_monitor_msgq_low: Vec::new(),
+    tracer: None,
+    save_calls_depth: None,
+    error_handler: None,
+    seq_trace_token: None,
+};
 
 impl Default for ProcessRareFlags {
     fn default() -> Self {
@@ -2537,14 +2555,15 @@ impl std::ops::Deref for ProcessFlags {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.rare_flags
+        self.rare_flags.as_deref().unwrap_or(&DEFAULT_RARE_FLAGS)
     }
 }
 
 impl std::ops::DerefMut for ProcessFlags {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.rare_flags
+        self.rare_flags
+            .get_or_insert_with(|| Box::new(ProcessRareFlags::default()))
     }
 }
 
@@ -2657,7 +2676,7 @@ impl Default for ProcessFlags {
             trace_flags: 0,
             system_process: false,
             is_fiber: false,
-            rare_flags: Box::new(ProcessRareFlags::default()),
+            rare_flags: None,
         }
     }
 }
@@ -2695,7 +2714,9 @@ impl ProcessFlags {
         let _: &bool = system_process;
         let _: &bool = is_fiber;
         let _: fn(&ProcessPriority) = ProcessPriority::assert_gc_field_contract;
-        rare_flags.assert_gc_field_contract();
+        if let Some(rare_flags) = rare_flags {
+            rare_flags.assert_gc_field_contract();
+        }
     }
 
     /// The trace flags in effect after honoring the `sensitive` process flag.
@@ -7383,7 +7404,9 @@ impl Process {
     /// Clear only the active token, preserving the stamped process counters.
     #[doc(hidden)]
     pub fn clear_selected_seq_trace_token(&mut self) {
-        self.flags.seq_trace_token = None;
+        if let Some(rare) = self.flags.rare_flags.as_deref_mut() {
+            rare.seq_trace_token = None;
+        }
     }
 
     /// Snapshot one selected send token without committing its clock.
@@ -9018,7 +9041,11 @@ impl Process {
         let expected = self.execution_root_counts();
         let pending_fragment_spans = self.pending_signal_fold_fragment_span_count();
         let inbox = &mut self.inbox;
-        let active_seq_trace_token = &mut self.flags.seq_trace_token;
+        let active_seq_trace_token = self
+            .flags
+            .rare_flags
+            .as_deref_mut()
+            .and_then(|rare| rare.seq_trace_token.as_mut());
         let rare = &mut self.rare;
         let pending_owner_exit_reason = &mut self.pending_owner_exit_reason;
         let mut visited = ProcessExecutionRootCounts::zero();
@@ -9242,8 +9269,9 @@ impl Process {
             .seq_trace_token
             .as_ref()
             .is_some_and(|token| !token.is_current())
+            && let Some(rare) = self.flags.rare_flags.as_deref_mut()
         {
-            self.flags.seq_trace_token = None;
+            rare.seq_trace_token = None;
         }
         if let Some(rare) = self.rare.as_deref_mut()
             && rare
@@ -9263,7 +9291,9 @@ impl Process {
     /// This is the process-local part of VM-wide reset; the table owner
     /// separately scrubs tokens already queued on mailbox entries.
     pub fn reset_seq_trace_state(&mut self) {
-        self.flags.seq_trace_token = None;
+        if let Some(rare) = self.flags.rare_flags.as_deref_mut() {
+            rare.seq_trace_token = None;
+        }
         if let Some(rare) = self.rare.as_deref_mut() {
             rare.seq_trace_clock = 0;
             rare.seq_trace_lastcnt = 0;
@@ -9457,28 +9487,41 @@ impl Process {
                         async_dist: opts.async_dist.unwrap_or(false),
                         ..Default::default()
                     };
-                    flags.min_heap_size = initial_heap;
-                    flags.fullsweep_after = effective_fsa;
                     // Per-spawn max_heap_size takes precedence; otherwise fall back
                     // to the VM-wide default written by
                     // `erlang:system_flag(max_heap_size, V)`. A `0` VM-wide default
                     // means "no limit" -> `None`, matching OTP's `H_MAX_SIZE`
                     // applied to newly spawned processes (`erl_process.c` spawn init).
-                    flags.max_heap_size = opts.max_heap_size.or_else(|| {
+                    let max_heap_size = opts.max_heap_size.or_else(|| {
                         (defaults.max_heap_size != 0).then_some(defaults.max_heap_size)
                     });
                     // kill/error_logger flags: per-spawn opt wins, else the VM-wide
                     // default (which itself defaults to true, so behaviour is
                     // unchanged unless system_flag(max_heap_size, #{...}) altered it).
-                    flags.max_heap_size_kill = opts
+                    let max_heap_size_kill = opts
                         .max_heap_size_kill
                         .unwrap_or(defaults.max_heap_size_kill);
-                    flags.max_heap_size_error_logger = opts
+                    let max_heap_size_error_logger = opts
                         .max_heap_size_error_logger
                         .unwrap_or(defaults.max_heap_size_error_logger);
-                    flags.max_heap_size_include_shared_binaries = opts
+                    let max_heap_size_include_shared_binaries = opts
                         .max_heap_size_include_shared_binaries
                         .unwrap_or(defaults.max_heap_size_include_shared_binaries);
+                    if initial_heap != dreamvm_gc::INITIAL_HEAP_SIZE
+                        || effective_fsa.is_some()
+                        || max_heap_size.is_some()
+                        || !max_heap_size_kill
+                        || !max_heap_size_error_logger
+                        || max_heap_size_include_shared_binaries
+                    {
+                        flags.min_heap_size = initial_heap;
+                        flags.fullsweep_after = effective_fsa;
+                        flags.max_heap_size = max_heap_size;
+                        flags.max_heap_size_kill = max_heap_size_kill;
+                        flags.max_heap_size_error_logger = max_heap_size_error_logger;
+                        flags.max_heap_size_include_shared_binaries =
+                            max_heap_size_include_shared_binaries;
+                    }
                     flags
                 },
                 status: ProcessStatus::Created,
@@ -11966,7 +12009,10 @@ impl Process {
 
     /// Consume the collection request at the scheduler-owned GC boundary.
     pub fn take_gc_request(&mut self) -> Option<GcRequest> {
-        self.flags.gc_request.take()
+        self.flags
+            .rare_flags
+            .as_deref_mut()
+            .and_then(|rare| rare.gc_request.take())
     }
 
     #[doc(hidden)]
@@ -14298,7 +14344,9 @@ impl Process {
     /// `SEQ_TRACE_TOKEN(c_p) = NIL`). DREAM represents the empty token as
     /// `None`. Applied by the receive path on a message with no trace token.
     pub fn reset_seq_trace_token(&mut self) {
-        self.flags.seq_trace_token = None;
+        if let Some(rare) = self.flags.rare_flags.as_deref_mut() {
+            rare.seq_trace_token = None;
+        }
     }
 
     /// Clear the armed receive-after bookkeeping and return the wheel ref (if

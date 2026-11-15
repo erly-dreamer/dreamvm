@@ -22,9 +22,11 @@ shard or an alternative runtime authority.
 `ProcessState` owns VM-shared identities and directory access, names, aliases,
 spawn/pending-work defaults, timers, outbound distribution work, routing and
 typed higher-layer capabilities. Its methods cannot seat, visit, close or
-publish residents. `Process` owns lifecycle status, flags, inbox, relationships,
-receive metadata, dictionary custody and cold trap, native, tracing and deferred
-message state. The sole `ProcessHeap` is co-seated with that record, not a
+publish residents. `Process` owns lifecycle status, hot flags (with rare flags
+lazily boxed on first non-default mutation), inbox, receive metadata,
+dictionary custody, and optional rare state (with common links, monitors, and
+sequential-trace counters separated from ultra-cold system, introspection, and
+suspend holders). The sole `ProcessHeap` is co-seated with that record, not a
 field of `Process`, rare state, a PID side table or the term domain.
 
 `ProcessAdmission` retains the still-private lifecycle record and its exact

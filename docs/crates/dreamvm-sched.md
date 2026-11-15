@@ -136,8 +136,10 @@ incident and preserves the chronologically first panic for late reporting.
 VM-wide publication and process-limit release still complete.
 
 Panic containment travels with its exact retained retry payload while cold
-terminal cleanup, match-spec, ETS, and process holders stay boxed off the inline
-resident task path, keeping `Task` within its compile-time size bound.
+match-spec, ETS, process, and owner-exit holders stay boxed off the inline
+resident task path, and pre-admitted terminal cleanup occupies one compact
+allocation per task, keeping `Task` and `ResidentBodyContents` within their
+compile-time size bounds.
 This structural bound does not by itself qualify whole-process density or PSS.
 
 ## Process admission and state
@@ -148,7 +150,10 @@ one run-lane entry and its Task in the same Store body. Running and parked
 BEAM residents retain that Task. Exit removes stale membership and execution.
 
 `PendingSpawn` is the public pre-task BEAM state. It owns a detached intent
-and can receive suspend/resume before activation. Activation installs the Task
+and can receive suspend/resume before activation. Untraced local spawns whose
+arguments are inline immediates or empty tuples load child registers directly
+at activation without detaching an initial child heap or build plan; compound
+arguments and inherited startup roots use the prepared build plan. Activation installs the Task
 and queue membership atomically: Created/Runnable become runnable, while
 Suspended remains parked. A wake cannot fabricate a queue seat before a Task
 exists. Introspection that requires a BEAM task waits for intent service

@@ -343,12 +343,15 @@ daemon entry points, `DaemonError`, `run_inner` and `run_node`):
 - `code_path.rs`: code path assembly and OTP source discovery.
 - `init_args.rs`: boot flags, host qualification, deferred remote shells and
   init arguments.
-- `shim.rs`: the `-s/-run/-S/-eval` shim and dynamic-distribution worker lane.
+- `shim.rs`: the `-s/-run/-S/-eval` shim and dynamic-distribution worker lane,
+  retaining a scoped `Scheduler::drive_context()` across multi-slot loops so VM
+  globals are installed once per drive span rather than per slot.
 - `boot.rs`: environment seeding, the boot executor, boot scripts and start
   apps.
 - `kernel_io.rs`: kernel I/O processes and custom `-user` starts.
 - `hosts.rs`: native file, io, code, global and net_kernel host installs.
-- `serve.rs`: the serve loops, signal-driven drain and halt settlement.
+- `serve.rs`: the serve loops, signal-driven drain and halt settlement under
+  the same scoped `drive_context()`.
 - `on_demand.rs`: on-demand `net_kernel:start` distribution.
 - `signals.rs`: shutdown signals, the break menu, OOM and crash dumps, and
   `sd_notify`.

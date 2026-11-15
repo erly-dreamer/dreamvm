@@ -2236,8 +2236,10 @@ node-name shape. A completed on-demand stop clears the live name, creation,
 peer view, pending control requests, and connect incarnation through the same
 VM-owned registry.
 
-The scheduler installs the owning `Arc<VmRegistries>` in a slot-scoped
-thread-local while it dispatches synchronous BIFs. Off-slot and asynchronous
+The scheduler installs the owning `Arc<VmRegistries>` in a slot-scoped or
+drive-scoped thread-local while it dispatches synchronous BIFs, and maintains
+atomic active-session counters on `VmRegistries` so untraced message and spawn
+fast paths skip global session locks. Off-slot and asynchronous
 work must capture an explicit `Arc`; it must not rely on scheduler-thread
 context. Independent `Vm` instances therefore receive independent mutable
 BIF state even when they share one OS process.
