@@ -297,14 +297,32 @@ fn deep_mixed_equality_is_safe_on_a_128_kib_stack() {
     );
 }
 
-fn debug_on_128_kib(name: &str, term: TermValue, prefix: &'static str) {
+/// Expected renderings at depth 3, written out by hand from the format
+/// rules; a wrong closer count or separator at any level fails here.
+#[test]
+fn deep_debug_renders_hand_written_strings_at_depth_3() {
+    assert_eq!(
+        format!("{:?}", deep_cons(TermValue::Nil, 3)),
+        "Cons(SmallInt(1), Cons(SmallInt(1), Cons(SmallInt(1), Nil)))"
+    );
+    assert_eq!(
+        format!("{:?}", deep_tuple(TermValue::Nil, 3)),
+        "Tuple([Tuple([Tuple([Nil])])])"
+    );
+    assert_eq!(
+        format!("{:?}", deep_map(TermValue::Nil, 3)),
+        "Map([(Atom(\"k\"), Map([(Atom(\"k\"), Map([(Atom(\"k\"), Nil)]))]))])"
+    );
+}
+
+fn debug_on_128_kib(name: &str, term: TermValue, prefix: &'static str, tail: String) {
     std::thread::Builder::new()
         .name(name.into())
         .stack_size(128 * 1024)
         .spawn(move || {
             let rendered = format!("{term:?}");
             assert!(rendered.starts_with(prefix));
-            assert!(rendered.contains("Nil"));
+            assert!(rendered.ends_with(&tail));
             assert!(!rendered.contains('\n'));
             drop(rendered);
             drop(term);
@@ -320,6 +338,7 @@ fn deep_cons_debug_is_safe_on_a_128_kib_stack() {
         "deep-cons-debug",
         deep_cons(TermValue::Nil, DEPTH),
         "Cons(SmallInt(1), Cons(SmallInt(1), ",
+        format!("Nil{}", ")".repeat(DEPTH)),
     );
 }
 
@@ -329,6 +348,7 @@ fn deep_tuple_debug_is_safe_on_a_128_kib_stack() {
         "deep-tuple-debug",
         deep_tuple(TermValue::Nil, DEPTH),
         "Tuple([Tuple([",
+        format!("Nil{}", "])".repeat(DEPTH)),
     );
 }
 
@@ -338,6 +358,7 @@ fn deep_map_debug_is_safe_on_a_128_kib_stack() {
         "deep-map-debug",
         deep_map(TermValue::Nil, DEPTH),
         "Map([(Atom(\"k\"), Map([(Atom(\"k\"), ",
+        format!("Nil{}", ")])".repeat(DEPTH)),
     );
 }
 
@@ -347,6 +368,9 @@ fn deep_mixed_debug_is_safe_on_a_128_kib_stack() {
         "deep-mixed-debug",
         deep_mixed(TermValue::Nil, DEPTH),
         "Cons(SmallInt(1), ",
+        // Outermost closers of the mixed chain, inner to outer: tuple
+        // "])", map pair-list-map ")])", cons ")".
+        "]))]))".to_string(),
     );
 }
 
