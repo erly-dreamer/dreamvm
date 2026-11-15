@@ -239,7 +239,9 @@ fn dispatch_with_exception_value(
     function: &str,
     args: &[Term],
 ) -> (Resident, Dispatch, Option<Term>) {
-    dispatch_from_resident(table, module, function, Resident::new(args))
+    let (resident, dispatch, exception_value, _) =
+        dispatch_from_resident(table, module, function, Resident::new(args));
+    (resident, dispatch, exception_value)
 }
 
 fn dispatch_from_resident(
@@ -247,7 +249,7 @@ fn dispatch_from_resident(
     module: &str,
     function: &str,
     resident: Resident,
-) -> (Resident, Dispatch, Option<Term>) {
+) -> (Resident, Dispatch, Option<Term>, u64) {
     let arity = resident.words.len();
     let resident = RefCell::new(resident);
     let brand = NativeCallBrand::new();
@@ -257,19 +259,25 @@ fn dispatch_from_resident(
         build_rejection: None,
         build_attempts: 0,
     };
-    let outcome = {
+    let (outcome, sync_reductions) = {
         let backend = Arguments(&resident);
         let mut call = NativeCall::from_backend(&brand, &mut terminal);
         let arguments = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
         let bif = table
             .lookup(module, function, arity as u32)
             .expect("registered BIF");
+        let base_cost = table
+            .entry_view(bif)
+            .map_or(1, |view| view.cost_model.evaluate(arguments));
         match table
             .dispatch(bif, &mut call, arguments)
             .expect("selected BIF dispatch")
         {
-            NativeOutcome::Return(_) | NativeOutcome::Except(_) => None,
-            NativeOutcome::YieldingBifStart(start) => Some(start),
+            NativeOutcome::Return(_) | NativeOutcome::Except(_) => (
+                None,
+                u64::from(base_cost).saturating_add(u64::from(call.take_extra_reductions())),
+            ),
+            NativeOutcome::YieldingBifStart(start) => (Some(start), 0),
             other => panic!("unexpected selected terminal: {other:?}"),
         }
     };
@@ -284,7 +292,7 @@ fn dispatch_from_resident(
             (Dispatch::Complete(result), value)
         }
     };
-    (resident, result, exception_value)
+    (resident, result, exception_value, sync_reductions)
 }
 
 /// Preserve the selected exception's qualified offending value after the loan ends.
@@ -326,7 +334,7 @@ pub fn call_small_prefix(
     words.append(&mut resident.words);
     resident.words = words;
 
-    let (resident, dispatch, _) = dispatch_from_resident(table, module, function, resident);
+    let (resident, dispatch, _, _) = dispatch_from_resident(table, module, function, resident);
     match dispatch {
         Dispatch::Complete(result) => result,
         Dispatch::Yielding(start) => drive_unsigned(resident, start),
@@ -660,9 +668,10 @@ pub fn call_with_reductions(
     function: &str,
     args: &[Term],
 ) -> (Result<Term, ExceptionSpec>, u64) {
-    let (resident, dispatch) = dispatch(table, module, function, args);
+    let (resident, dispatch, _, sync_reductions) =
+        dispatch_from_resident(table, module, function, Resident::new(args));
     match dispatch {
-        Dispatch::Complete(result) => (result, 0),
+        Dispatch::Complete(result) => (result, sync_reductions),
         Dispatch::Yielding(start) => drive_with_reductions(resident, start),
     }
 }

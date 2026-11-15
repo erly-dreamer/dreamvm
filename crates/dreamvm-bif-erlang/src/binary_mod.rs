@@ -4395,3 +4395,101 @@ pub fn bif_binary_referenced_byte_size_1_selected<'call>(
             .expect("rejected binary size return leaves the exception terminal available"),
     }
 }
+
+#[cfg(test)]
+mod stage15_fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn scan_match_window_collects_multiple_matches_in_single_borrow() {
+        for (patterns, expected_matches) in [
+            (vec![b",".as_slice()], vec![(1, 1), (3, 1), (5, 1), (7, 1)]),
+            (vec![b"ab".as_slice()], vec![(0, 2), (2, 2), (4, 2)]),
+            (
+                vec![b"a".as_slice(), b"ab".as_slice()],
+                vec![(0, 2), (2, 2), (4, 2), (6, 1)],
+            ),
+        ] {
+            let haystack = match expected_matches.len() {
+                4 if patterns[0] == b"," => b"x,y,z,w,q".as_slice(),
+                3 => b"abababx".as_slice(),
+                _ => b"abababa".as_slice(),
+            };
+            let tag = if patterns.len() > 1 { "ac" } else { "bm" };
+            let compiled = CompiledPattern::build(patterns, tag).unwrap();
+            let mut scanner = BilledMatchScanner::new(compiled).unwrap();
+            let mut cursor = 0_usize;
+            let mut mode = MatchScanMode::Continue;
+            let mut found = Vec::new();
+            let (_, finished) = scan_match_window(
+                haystack,
+                MatchWindowBounds {
+                    start: 0,
+                    hi: haystack.len(),
+                    global: true,
+                },
+                &mut cursor,
+                &mut mode,
+                &mut scanner,
+                &mut found,
+            )
+            .unwrap();
+            assert!(finished);
+            assert_eq!(found, expected_matches);
+        }
+    }
+
+    #[test]
+    fn scan_match_window_matches_across_sliced_windows() {
+        let haystack = b"xxabxxabxabxx";
+        let compiled_full =
+            CompiledPattern::build([b"a".as_slice(), b"ab".as_slice()], "ac").unwrap();
+        let compiled_split =
+            CompiledPattern::build([b"a".as_slice(), b"ab".as_slice()], "ac").unwrap();
+
+        let mut full_scanner = BilledMatchScanner::new(compiled_full).unwrap();
+        let mut full_cursor = 0;
+        let mut full_mode = MatchScanMode::Continue;
+        let mut full_found = Vec::new();
+        let (_, finished) = scan_match_window(
+            haystack,
+            MatchWindowBounds {
+                start: 0,
+                hi: haystack.len(),
+                global: true,
+            },
+            &mut full_cursor,
+            &mut full_mode,
+            &mut full_scanner,
+            &mut full_found,
+        )
+        .unwrap();
+        assert!(finished);
+
+        let mut split_scanner = BilledMatchScanner::new(compiled_split).unwrap();
+        let mut split_cursor = 0;
+        let mut split_mode = MatchScanMode::Continue;
+        let mut split_found = Vec::new();
+        while split_cursor < haystack.len() {
+            let start = split_cursor;
+            let end = (start + 3).min(haystack.len());
+            let (_, done) = scan_match_window(
+                &haystack[start..end],
+                MatchWindowBounds {
+                    start,
+                    hi: haystack.len(),
+                    global: true,
+                },
+                &mut split_cursor,
+                &mut split_mode,
+                &mut split_scanner,
+                &mut split_found,
+            )
+            .unwrap();
+            if done {
+                break;
+            }
+        }
+        assert_eq!(split_found, full_found);
+    }
+}
