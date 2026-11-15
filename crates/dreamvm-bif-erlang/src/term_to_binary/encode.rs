@@ -765,6 +765,34 @@ pub(super) fn advance(
     deterministic: bool,
     units: &mut i64,
 ) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
+    let mut steps_used = 1usize;
+    advance_bounded(
+        reader,
+        stream,
+        frames,
+        scattered,
+        size_only,
+        deterministic,
+        units,
+        64,
+        &mut steps_used,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn advance_bounded(
+    reader: &Reader<'_>,
+    stream: &mut SelectedEtfEncodeStream,
+    frames: &mut Vec<Frame>,
+    scattered: &mut Vec<SelectedEtfIovecSource>,
+    size_only: bool,
+    deterministic: bool,
+    units: &mut i64,
+    max_batch: usize,
+    steps_used: &mut usize,
+) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
+    *steps_used = 1;
+    let batch_limit = max_batch.clamp(1, 64);
     if frames.capacity() - frames.len() < 2 && frames.try_reserve(2).is_err() {
         return Ok(SelectedEtfEncodeAdvance::Retry);
     }
@@ -857,7 +885,7 @@ pub(super) fn advance(
             mut next,
         } => {
             let mut batched = 0usize;
-            while next < arity && *units > 1 && batched < 64 {
+            while next < arity && *units > 1 && batched < batch_limit {
                 let child = project(reader.etf_encode_tuple_child_fast(&source, next))?;
                 let result = match project(reader.etf_encode_step(&child))? {
                     Step::Small(value) => push(stream, Event::Small(value)),
@@ -877,6 +905,7 @@ pub(super) fn advance(
                             let copy = bit_len.div_ceil(8)
                                 > ((*units - 1).max(0) as u64).saturating_mul(8);
                             if copy {
+                                *steps_used = batched + 1;
                                 frames.push(Frame::Tuple {
                                     source,
                                     arity,
@@ -891,6 +920,7 @@ pub(super) fn advance(
                                 }),
                             )?
                             else {
+                                *steps_used = batched + 1;
                                 frames.push(Frame::Tuple {
                                     source,
                                     arity,
@@ -903,6 +933,7 @@ pub(super) fn advance(
                         }
                     }
                     _ => {
+                        *steps_used = batched + 1;
                         frames.push(Frame::Tuple {
                             source,
                             arity,
@@ -913,6 +944,7 @@ pub(super) fn advance(
                     }
                 };
                 if retry(&result) {
+                    *steps_used = batched.max(1);
                     frames.push(Frame::Tuple {
                         source,
                         arity,
@@ -921,6 +953,7 @@ pub(super) fn advance(
                     return Ok(result);
                 }
                 if !matches!(result, SelectedEtfEncodeAdvance::Advanced) {
+                    *steps_used = batched.max(1);
                     return Ok(result);
                 }
                 *units -= 1;
@@ -928,6 +961,7 @@ pub(super) fn advance(
                 batched += 1;
             }
             if next == arity {
+                *steps_used = batched.max(1);
                 let result = push(stream, Event::End);
                 if retry(&result) {
                     frames.push(Frame::Tuple {
@@ -939,6 +973,7 @@ pub(super) fn advance(
                 return Ok(result);
             }
             if batched > 0 {
+                *steps_used = batched;
                 frames.push(Frame::Tuple {
                     source,
                     arity,
@@ -1046,9 +1081,10 @@ pub(super) fn advance(
             mut count,
         } => {
             let mut batched = 0usize;
-            while batched < 64 && *units > 1 {
+            while batched < batch_limit && *units > 1 {
                 let Some((head, tail, _)) = project(reader.etf_encode_list_cell(&cursor, false))?
                 else {
+                    *steps_used = batched + 1;
                     frames.push(Frame::ListEnd { count });
                     frames.push(Frame::Value(cursor));
                     return Ok(SelectedEtfEncodeAdvance::Advanced);
@@ -1062,6 +1098,7 @@ pub(super) fn advance(
                     Step::Atom(atom) => Event::Atom(atom),
                     Step::Nil => Event::Nil,
                     Step::Tuple { arity } => {
+                        *steps_used = batched + 1;
                         let result = push(stream, Event::BeginTuple { arity });
                         if retry(&result) {
                             frames.push(Frame::ListStream {
@@ -1084,6 +1121,7 @@ pub(super) fn advance(
                         return Ok(result);
                     }
                     _ => {
+                        *steps_used = batched + 1;
                         frames.push(Frame::ListStream {
                             cursor: tail,
                             count: next_count,
@@ -1094,10 +1132,12 @@ pub(super) fn advance(
                 };
                 let result = push(stream, event);
                 if retry(&result) {
+                    *steps_used = batched.max(1);
                     frames.push(Frame::ListStream { cursor, count });
                     return Ok(result);
                 }
                 if !matches!(result, SelectedEtfEncodeAdvance::Advanced) {
+                    *steps_used = batched.max(1);
                     return Ok(result);
                 }
                 *units -= 1;
@@ -1106,6 +1146,7 @@ pub(super) fn advance(
                 batched += 1;
             }
             if batched > 0 {
+                *steps_used = batched;
                 frames.push(Frame::ListStream { cursor, count });
                 return Ok(SelectedEtfEncodeAdvance::Advanced);
             }
@@ -1140,6 +1181,7 @@ pub(super) fn advance(
 
 /// Drain the existing semantic writer within one caller-derived allowance.
 /// No recovery association or heap mutation publishes on refusal.
+#[cfg(test)]
 pub(super) fn synchronous(
     reader: &Reader<'_>,
     source: Value,
@@ -1147,6 +1189,29 @@ pub(super) fn synchronous(
     options: dreamvm_etf::SelectedEtfEncodeOptions,
     deterministic: bool,
     remaining: u32,
+) -> Option<(Vec<u8>, u32)> {
+    synchronous_bounded(
+        reader,
+        source,
+        sizing_options,
+        options,
+        deterministic,
+        remaining,
+        usize::MAX,
+    )
+}
+
+/// Drain the existing semantic writer within one caller-derived allowance and
+/// host-step bound. No recovery association or heap mutation publishes on
+/// refusal.
+pub(super) fn synchronous_bounded(
+    reader: &Reader<'_>,
+    source: Value,
+    sizing_options: dreamvm_etf::SelectedEtfEncodeOptions,
+    options: dreamvm_etf::SelectedEtfEncodeOptions,
+    deterministic: bool,
+    remaining: u32,
+    max_steps: usize,
 ) -> Option<(Vec<u8>, u32)> {
     use dreamvm_etf::{SelectedEtfEncodeFinishWork as Work, SelectedEtfEncodedBytes};
     let after_base = remaining.saturating_sub(1);
@@ -1166,11 +1231,17 @@ pub(super) fn synchronous(
     let mut scattered = Vec::new();
     let mut entry_paid = false;
     let mut sizing = SelectedEtfEncodeStream::new_external_size(sizing_options);
+    let mut sizing_steps = 0usize;
     loop {
+        if sizing_steps >= max_steps && !frames.is_empty() {
+            return None;
+        }
         if !admit_entry(&frames, true, &mut entry_paid, &mut units) {
             return None;
         }
-        match advance(
+        let max_batch = max_steps.saturating_sub(sizing_steps).clamp(1, 64);
+        let mut step_work = 1usize;
+        match advance_bounded(
             reader,
             &mut sizing,
             &mut frames,
@@ -1178,10 +1249,14 @@ pub(super) fn synchronous(
             true,
             deterministic,
             &mut units,
+            max_batch,
+            &mut step_work,
         )
         .ok()?
         {
-            SelectedEtfEncodeAdvance::Advanced if units >= 0 => {}
+            SelectedEtfEncodeAdvance::Advanced if units >= 0 => {
+                sizing_steps = sizing_steps.saturating_add(step_work);
+            }
             SelectedEtfEncodeAdvance::Complete => break,
             _ => return None,
         }

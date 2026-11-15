@@ -966,6 +966,33 @@ impl ProcessTermScope<'_> {
     }
 
     /// Update selected 0-based tuple fields directly into the vacant young
+    /// tail without opening a cursor.
+    ///
+    /// # Errors
+    /// Rejects encode fencing, invalid operands, or owner storage failure.
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_alloc_tuple_update_direct(
+        &mut self,
+        source_tuple: ExecutionWord,
+        expected_arity: usize,
+        updates: &[(usize, ExecutionWord)],
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
+        let Some((word, words)) =
+            self.region
+                .try_alloc_tuple_update_direct(source_tuple, expected_arity, updates)?
+        else {
+            return Ok(None);
+        };
+        self.policy.account_constructed_words(words);
+        dreamvm_term::commit_young_alloc_words(words);
+        Ok(Some(word))
+    }
+
+    /// Update selected 0-based tuple fields directly into the vacant young
     /// tail using an already-borrowed [`dreamvm_term::YoungAllocSlot`].
     ///
     /// # Errors

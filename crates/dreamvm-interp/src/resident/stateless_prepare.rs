@@ -915,6 +915,112 @@ impl ProcessImpl {
         Ok(true)
     }
 
+    fn existing_destination_ready(&self, destination: Register) -> bool {
+        match destination {
+            Register::X(index) => usize::from(index) < self.x_regs.len(),
+            Register::Y(index) => usize::from(index) < self.y_top,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn make_fun3_in_place(
+        &mut self,
+        owner: &ActivatedExecutionModule,
+        heap: &dreamvm_process::ProcessTermContext<'_>,
+        mod_idx: ModuleAtomIndex,
+        fun_idx: ModuleAtomIndex,
+        arity: u32,
+        fun_label: u32,
+        destination: Register,
+        env: &[Operand],
+        index: u32,
+        old_index: i32,
+        old_uniq: u32,
+    ) -> Result<bool, InterpError> {
+        if !self.existing_destination_ready(destination)
+            || env.len() > 32
+            || self.ip.checked_add(1).is_none()
+        {
+            return Ok(false);
+        }
+        let (Some(mod_atom), Some(fun_atom)) = (owner.atom(mod_idx), owner.atom(fun_idx)) else {
+            return Ok(false);
+        };
+        let mut env_buf = [self.nil_word; 32];
+        for (slot, operand) in env_buf.iter_mut().zip(env.iter()) {
+            let Ok(Some(word)) = self.construction_word(owner, heap, operand) else {
+                return Ok(false);
+            };
+            *slot = word;
+        }
+        let ir = owner.module();
+        let new_uniq = match ir.metadata.source_identity {
+            dreamvm_loader::BeamSourceIdentity::RawBeam(_) => Some(ir.metadata.md5),
+            dreamvm_loader::BeamSourceIdentity::Synthetic => None,
+        };
+        let input = dreamvm_term::LocalFunAllocationInput {
+            module: mod_atom.clone(),
+            function: fun_atom.clone(),
+            creator: self.pid.fun_creator_anchor(),
+            env: &env_buf[..env.len()],
+            new_uniq,
+            arity,
+            fun_label,
+            index,
+            old_index,
+            old_uniq,
+        };
+        let Ok(Some(word)) = heap.with_current_scope(|scope| scope.try_alloc_local_fun(input))
+        else {
+            return Ok(false);
+        };
+        self.write_process_word(destination, word)?;
+        self.ip += 1;
+        Ok(true)
+    }
+
+    pub(crate) fn update_record_in_place(
+        &mut self,
+        owner: &ActivatedExecutionModule,
+        heap: &dreamvm_process::ProcessTermContext<'_>,
+        arity: usize,
+        source: &Operand,
+        destination: Register,
+        updates: &[(u32, Operand)],
+    ) -> Result<bool, InterpError> {
+        if !self.existing_destination_ready(destination)
+            || updates.len() > 16
+            || self.ip.checked_add(1).is_none()
+        {
+            return Ok(false);
+        }
+        let Ok(Some(src_word)) = self.construction_word(owner, heap, source) else {
+            return Ok(false);
+        };
+        let mut resolved = [(0_usize, self.nil_word); 16];
+        for (slot, (offset, operand)) in resolved.iter_mut().zip(updates.iter()) {
+            let Some(field) = usize::try_from(*offset)
+                .ok()
+                .and_then(|offset| offset.checked_sub(1))
+                .filter(|field| *field < arity)
+            else {
+                return Ok(false);
+            };
+            let Ok(Some(word)) = self.construction_word(owner, heap, operand) else {
+                return Ok(false);
+            };
+            *slot = (field, word);
+        }
+        let Ok(Some(word)) = heap.with_current_scope(|scope| {
+            scope.try_alloc_tuple_update_direct(src_word, arity, &resolved[..updates.len()])
+        }) else {
+            return Ok(false);
+        };
+        self.write_process_word(destination, word)?;
+        self.ip += 1;
+        Ok(true)
+    }
+
     /// Complete a fitting original Cons, or promote into its canonical holder.
     ///
     /// The saved dispatch owner and original registers remain the only sources.

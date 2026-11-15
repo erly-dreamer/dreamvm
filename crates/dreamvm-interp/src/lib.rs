@@ -22516,8 +22516,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 if self.process.yielding_bif.is_some() {
                     return Ok(None);
                 }
+                let max_raw = u32::try_from((self.process.fcalls - 2).max(0))
+                    .ok()
+                    .and_then(|budget| {
+                        budget
+                            .saturating_mul(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
+                            .checked_div(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+                    })
+                    .unwrap_or(0)
+                    .min(64);
+                let max_cells = ((max_raw as usize) * 16).max(15);
                 let len = with_lexical_operand(operand, self.process, module, terms, |term| {
-                    term.proper_list_len_bounded(63)
+                    term.proper_list_len_bounded(max_cells)
                         .map_err(|_| InterpError::MalformedLexicalOperand)
                 })?;
                 if let Some(len) = len
@@ -23151,8 +23161,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 
         let (result_word, raw_reds, check_yield_gate) = match (inline_bif, args) {
             (Inline::Length1, &[list_word]) => {
+                let max_raw = u32::try_from((self.process.fcalls - 2).max(0))
+                    .ok()
+                    .and_then(|budget| {
+                        budget
+                            .saturating_mul(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
+                            .checked_div(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)
+                    })
+                    .unwrap_or(0)
+                    .min(64);
+                let max_cells = ((max_raw as usize) * 16).max(15);
                 let len = with_selected_resident_term(terms, list_word, |t| {
-                    t.proper_list_len_bounded(63).map_err(|_| ())
+                    t.proper_list_len_bounded(max_cells).map_err(|_| ())
                 })
                 .ok()
                 .flatten();
@@ -24735,6 +24755,29 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     Ok(()) => self.finish_resident_stateless_bif_replay(),
                     Err(error) => Err(error),
                 };
+            }
+            if let Some(context) = self.proc_ctx.as_deref()
+                && let Some(terms) = context.term_context
+                && module
+                    .activated_module()
+                    .belongs_to_vm(context.services.identity_domain())
+                && self.process.resident_operand.is_none()
+                && self.process.resident_writable_construction.is_none()
+                && self.process.make_fun3_in_place(
+                    module.activated_module(),
+                    terms,
+                    *mod_idx,
+                    *fun_idx,
+                    *arity,
+                    *fun_label,
+                    *dst,
+                    env,
+                    *index,
+                    *old_index,
+                    *old_uniq,
+                )?
+            {
+                return Ok(DispatchStep::Continue);
             }
             let new_uniq = match module.metadata.source_identity {
                 dreamvm_loader::BeamSourceIdentity::RawBeam(_) => Some(module.metadata.md5),

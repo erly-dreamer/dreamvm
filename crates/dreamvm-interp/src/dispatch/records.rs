@@ -842,6 +842,24 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .and_then(|context| context.term_context)
                 .ok_or(InterpError::MissingLexicalTermLender)?;
             let owner = self.cur_module.owner().dispatch_borrow();
+            if let Some(context) = self.proc_ctx.as_deref()
+                && owner
+                    .activated_module()
+                    .belongs_to_vm(context.services.identity_domain())
+                && self.process.gates.resident_stateless_bif().is_none()
+                && self.process.resident_operand.is_none()
+                && self.process.resident_writable_construction.is_none()
+                && self.process.update_record_in_place(
+                    owner.activated_module(),
+                    terms,
+                    *size as usize,
+                    src,
+                    *dst,
+                    updates,
+                )?
+            {
+                return Ok(DispatchStep::Continue);
+            }
             self.process.selected_update_record_materialization(
                 terms,
                 owner,

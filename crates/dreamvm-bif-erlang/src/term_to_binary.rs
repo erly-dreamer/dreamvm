@@ -935,12 +935,12 @@ impl SelectedEtfContinuation {
                                         .map_err(|_| YieldingResumeFailure::Projection)?,
                                 ));
                             }
-                            let mut host_steps = 0;
+                            let mut host_steps = 0usize;
                             loop {
                                 // An empty traversal still needs its constant-time
                                 // Complete step before another reader can seed a root.
                                 // Sizing can then seed output at this same boundary.
-                                if host_steps >= 4096 && !frames.is_empty() {
+                                if host_steps >= 256 && !frames.is_empty() {
                                     budget = Some(SelectedEtfEncodeBudget::Active {
                                         initial,
                                         remaining: units,
@@ -948,7 +948,6 @@ impl SelectedEtfContinuation {
                                     });
                                     return Ok(true);
                                 }
-                                host_steps += 1;
                                 let sizing = output.is_some();
                                 if !encode::admit_entry(
                                     &frames,
@@ -959,7 +958,9 @@ impl SelectedEtfContinuation {
                                     reductions = trap_reductions;
                                     return Ok(true);
                                 }
-                                match encode::advance(
+                                let max_batch = 256usize.saturating_sub(host_steps).clamp(1, 64);
+                                let mut step_work = 1usize;
+                                match encode::advance_bounded(
                                     reader,
                                     stream
                                         .as_mut()
@@ -969,8 +970,12 @@ impl SelectedEtfContinuation {
                                     sizing,
                                     self.encode.deterministic,
                                     &mut units,
+                                    max_batch,
+                                    &mut step_work,
                                 ) {
-                                    Ok(SelectedEtfEncodeAdvance::Advanced) => {}
+                                    Ok(SelectedEtfEncodeAdvance::Advanced) => {
+                                        host_steps = host_steps.saturating_add(step_work);
+                                    }
                                     Ok(SelectedEtfEncodeAdvance::Trapped) => {
                                         reductions = trap_reductions;
                                         return Ok(true);
@@ -2470,13 +2475,14 @@ fn synchronous_term_to_binary<'call>(
                 )
                 .ok()
             };
-            encode::synchronous(
+            encode::synchronous_bounded(
                 reader,
                 source,
                 normalized()?,
                 normalized()?,
                 options.deterministic,
                 remaining,
+                256,
             )
         })
     });

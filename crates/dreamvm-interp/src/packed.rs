@@ -2395,7 +2395,12 @@ impl Dispatcher<'_, '_, '_> {
                         dreamvm_bif_erlang::note_selected_map_size_invocation();
                         Some(Ok(word))
                     }
-                    _ => fail_jump(),
+                    _ => {
+                        if fail != u32::MAX {
+                            dreamvm_bif_erlang::note_selected_map_size_invocation();
+                        }
+                        fail_jump()
+                    }
                 },
                 Inline::ByteSize1 | Inline::BitSize1 => {
                     match Self::packed_class(src_word, scope, domain_qualified)? {
@@ -2441,7 +2446,7 @@ impl Dispatcher<'_, '_, '_> {
                         .saturating_mul(LatencyPolicy::COST_MULTIPLIER_DENOMINATOR)
                         .checked_div(LatencyPolicy::COST_MULTIPLIER_NUMERATOR)?
                         .min(64);
-                    let max_cells = (max_raw as usize) * 16;
+                    let max_cells = ((max_raw as usize) * 16).max(15);
                     let len = scope
                         .with_term_ref(src_word, |term| term.proper_list_len_bounded(max_cells))
                         .ok()?
