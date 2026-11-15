@@ -909,7 +909,7 @@ opportunity, but per the trust model that is out of scope.
   `parse_listen_port_reply_*`, configured socket read
   timeouts, remaining-duration tightening, idle polling through
   `MaxDuration`, partial-header and partial-body recovery using
-  captured frames over local TCP sockets, and truncated-socket errors.
+  captured frames over local TCP sockets, and truncated-socket errors before and after the duration cap.
   `src/limits.rs` covers `Limits` enforcement for
   max_events, max_duration, effective read timeouts, and
   unbounded sessions. `src/error.rs` covers

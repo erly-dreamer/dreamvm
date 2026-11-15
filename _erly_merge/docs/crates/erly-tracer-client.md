@@ -93,7 +93,7 @@ impl<R: Read> TracerClient<R> {
 
     /// Pull an event, preserving partial frames on WouldBlock or
     /// TimedOut so the caller can check its limits and retry.
-    pub fn poll_event(&mut self) -> Result<Option<TraceEvent>, TracerError>;
+    pub fn next_event_resumable(&mut self) -> Result<Option<TraceEvent>, TracerError>;
 }
 
 impl<R: Read> Iterator for TracerClient<R> {
@@ -105,6 +105,9 @@ impl<R: Read> Iterator for TracerClient<R> {
 /// `dbg:trace_port(ip, Port)`) and return a TracerClient
 /// reading from the resulting TcpStream.
 pub fn connect<A: ToSocketAddrs>(addr: A) -> Result<TracerClient<TcpStream>, TracerError>;
+
+/// Identify WouldBlock and TimedOut as idle read timeouts.
+pub fn is_idle_timeout(error: &io::Error) -> bool;
 
 /// Builder for TracerClient<TcpStream> with per-operation timeout control.
 /// Obtain via TracerClient::builder().
@@ -136,7 +139,7 @@ part of a header or body, and a decode error has consumed the
 whole invalid frame, so a later call returns `Ok(None)` rather
 than guessing at a recovery boundary.
 
-`poll_event` retains header and body progress across `WouldBlock`
+`next_event_resumable` retains header and body progress across `WouldBlock`
 and `TimedOut` errors. Callers can re-check session limits before
 resuming the frame; other errors and clean EOF remain terminal.
 

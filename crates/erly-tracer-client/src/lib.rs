@@ -52,6 +52,9 @@
 //!   underlying reader.
 //! - [`TracerClient::next_event`] - blocking pull of the next decoded event;
 //!   the [`Iterator`] impl drives the same loop.
+//! - [`TracerClient::next_event_resumable`] - blocking event read that
+//!   retains partial frames across idle timeouts, identified by
+//!   [`is_idle_timeout`].
 //! - The event and payload types ([`TraceEvent`], [`TraceEventKind`], [`Mfa`],
 //!   ...) are re-exported from `erly-trace-events` so you do not need a second
 //!   dependency to match on results.
@@ -84,7 +87,7 @@
 mod client;
 mod error;
 
-pub use client::{TracerClient, TracerClientBuilder, connect};
+pub use client::{TracerClient, TracerClientBuilder, connect, is_idle_timeout};
 pub use error::TracerError;
 
 // Re-export the event types from erly-trace-events so callers do not need

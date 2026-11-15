@@ -10,7 +10,7 @@ use erly_etf::Term;
 use erly_rpc::{LocalCaller, PendingId, Rpc, is_badrpc, take_badrpc_reason};
 use erly_rpc_blocking::DEFAULT_RPC_TIMEOUT;
 use erly_symbols::{Atom, NodeName};
-use erly_tracer_client::{TraceEvent, TracerClient, TracerError};
+use erly_tracer_client::{TraceEvent, TracerClient, TracerError, is_idle_timeout};
 
 use erly_erldist_blocking::Adapter;
 
@@ -395,7 +395,7 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
                 return Err(TraceClientError::TraceStream(TracerError::Io(error)));
             }
 
-            match tracer.poll_event() {
+            match tracer.next_event_resumable() {
                 Ok(Some(event)) => {
                     let decision = self.limits.record_event();
                     let result = Ok(Some(event));
@@ -417,11 +417,7 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
                     self.stop_reason = StopReason::RemoteClosed;
                     return Ok(None);
                 }
-                Err(TracerError::Io(error))
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) => {}
+                Err(TracerError::Io(error)) if is_idle_timeout(&error) => {}
                 Err(e) => {
                     self.stopped = true;
                     self.stop_reason = StopReason::Error;
@@ -1001,6 +997,54 @@ mod tests {
 
         assert!(matches!(
             session.next_event(),
+            Err(TraceClientError::TraceStream(TracerError::Io(error)))
+                if error.kind() == ErrorKind::UnexpectedEof
+        ));
+        assert_eq!(session.stop_reason, StopReason::Error);
+        assert!(session.next_event().unwrap().is_none());
+    }
+
+    #[test]
+    fn truncated_socket_frame_after_max_duration_is_still_an_error() {
+        use erly_otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+        use std::io::{ErrorKind, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(&[0, 0, 0, 0, 20]).unwrap();
+        let (start, wait_for_start) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            wait_for_start.recv().unwrap();
+            // Each byte arrives within the initial socket timeout, while
+            // the incomplete frame spans the session's duration cap.
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(50));
+                peer.write_all(&[131])?;
+            }
+            peer.shutdown(std::net::Shutdown::Write)
+        });
+        let (adapter, _sent) = MockAdapter::new(vec![]);
+        let mut parent = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let mut session = TraceSession {
+            parent: &mut parent,
+            tracer: Some(TracerClient::new(BufReader::new(stream))),
+            limits: LimitTracker::new(crate::Limits {
+                max_events: None,
+                max_duration: Some(Duration::from_millis(200)),
+                read_timeout: None,
+            }),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: true,
+        };
+
+        start.send(()).unwrap();
+        let result = session.next_event();
+        server.join().unwrap().unwrap();
+        assert!(session.limits.duration() >= Duration::from_millis(200));
+        assert!(matches!(
+            result,
             Err(TraceClientError::TraceStream(TracerError::Io(error)))
                 if error.kind() == ErrorKind::UnexpectedEof
         ));

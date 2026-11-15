@@ -71,7 +71,7 @@ impl<R: Read> TracerClient<R> {
     /// `Ok(None)` the client sets an internal `finished` flag; subsequent
     /// calls return `Ok(None)` immediately.
     pub fn next_event(&mut self) -> Result<Option<TraceEvent>, TracerError> {
-        let result = self.poll_event();
+        let result = self.next_event_resumable();
         if result.is_err() {
             self.finished = true;
         }
@@ -84,7 +84,7 @@ impl<R: Read> TracerClient<R> {
     /// `Ok(None)` on clean EOF. An I/O error of kind `WouldBlock` or
     /// `TimedOut` preserves the bytes already read; call again to resume
     /// the same frame. All other errors finish the client.
-    pub fn poll_event(&mut self) -> Result<Option<TraceEvent>, TracerError> {
+    pub fn next_event_resumable(&mut self) -> Result<Option<TraceEvent>, TracerError> {
         if self.finished {
             return Ok(None);
         }
@@ -94,10 +94,7 @@ impl<R: Read> TracerClient<R> {
         let n = match read_full(&mut self.reader, &mut self.header, &mut self.header_read) {
             Ok(n) => n,
             Err(e) => {
-                self.finished = !matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                );
+                self.finished = !is_idle_timeout(&e);
                 return Err(TracerError::Io(e));
             }
         };
@@ -144,10 +141,7 @@ impl<R: Read> TracerClient<R> {
                 let n = match read_full(&mut self.reader, body, &mut self.body_read) {
                     Ok(n) => n,
                     Err(e) => {
-                        self.finished = !matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                        );
+                        self.finished = !is_idle_timeout(&e);
                         return Err(TracerError::Io(e));
                     }
                 };
@@ -339,4 +333,15 @@ fn read_full(r: &mut impl Read, buf: &mut [u8], total: &mut usize) -> Result<usi
         }
     }
     Ok(*total)
+}
+
+/// Whether an I/O error represents an idle read timeout.
+///
+/// Socket read timeouts use `WouldBlock` on some platforms and `TimedOut`
+/// on others. Neither kind means the trace transport has closed.
+pub fn is_idle_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
 }
