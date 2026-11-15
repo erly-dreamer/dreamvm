@@ -39,15 +39,15 @@ fn sample_process() -> ProcessEntry<'static> {
         }),
         last_scheduled_in_for: None,
         current_call: None,
-        message_queue_length: 3,
+        message_queue_length: Some(3),
         heap_fragment_count: None,
         heap_fragment_data: None,
         last_calls: Vec::new(),
-        heap_total_words: 2584,
+        heap_total_words: Some(2584),
         old_heap_words: Some(6772),
         links: vec![pid(41, 0)],
         monitors: Vec::new(),
-        reductions: 987654,
+        reductions: Some(987654),
         memory_bytes: Some(21000),
         program_counter: None,
         spawned_by: Some("<0.41.0>"),
@@ -133,9 +133,9 @@ fn builder_dump_encodes_and_reparses() {
         p.registered_name.as_ref().map(|a| a.as_str()),
         Some("my_server")
     );
-    assert_eq!(p.message_queue_length, 3);
-    assert_eq!(p.reductions, 987654);
-    assert_eq!(p.heap_total_words, 2584);
+    assert_eq!(p.message_queue_length, Some(3));
+    assert_eq!(p.reductions, Some(987654));
+    assert_eq!(p.heap_total_words, Some(2584));
     assert_eq!(p.old_heap_words, Some(6772));
     assert_eq!(p.memory_bytes, Some(21000));
     assert_eq!(p.spawned_by, Some("<0.41.0>"));
@@ -203,4 +203,52 @@ fn builder_minimal_dump_reparses() {
     assert!(reparsed.schedulers.is_empty());
     assert!(reparsed.atoms.atoms.is_empty());
     assert!(!reparsed.is_truncated());
+}
+
+#[test]
+fn builder_absent_process_counters_round_trip_without_lines() {
+    let mut process = sample_process();
+    // Dump pid syntax carries no creation; the reader uses creation 1.
+    process.pid = Pid::new(local_node(), 42, 0, 1);
+    process.links = vec![Pid::new(local_node(), 41, 0, 1)];
+    process.message_queue_length = None;
+    process.heap_total_words = None;
+    process.reductions = None;
+    let dump = CrashDump::builder(header())
+        .processes(vec![process])
+        .build();
+    let text = encode(&dump);
+    for key in ["Message queue length:", "Stack+heap:", "Reductions:"] {
+        assert!(!text.contains(key), "invented {key} in {text}");
+    }
+    let reparsed = from_bytes(text.as_bytes()).unwrap();
+    assert_eq!(
+        format!("{:?}", reparsed.processes.processes),
+        format!("{:?}", dump.processes.processes),
+    );
+}
+
+#[test]
+fn builder_zero_process_counters_round_trip_with_lines() {
+    let mut process = sample_process();
+    process.message_queue_length = Some(0);
+    process.heap_total_words = Some(0);
+    process.reductions = Some(0);
+    let dump = CrashDump::builder(header())
+        .processes(vec![process])
+        .build();
+    let text = encode(&dump);
+    for key in ["Message queue length", "Stack+heap", "Reductions"] {
+        assert!(
+            text.contains(&format!("{key}: 0\n")),
+            "missing {key} in {text}"
+        );
+    }
+    let reparsed = from_bytes(text.as_bytes()).unwrap();
+    assert_eq!(
+        reparsed.processes.processes[0].message_queue_length,
+        Some(0)
+    );
+    assert_eq!(reparsed.processes.processes[0].heap_total_words, Some(0));
+    assert_eq!(reparsed.processes.processes[0].reductions, Some(0));
 }

@@ -237,7 +237,9 @@ fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
     if let Some(spawned_by) = &proc.spawned_by {
         let _ = writeln!(out, "Spawned by: {spawned_by}");
     }
-    let _ = writeln!(out, "Message queue length: {}", proc.message_queue_length);
+    if let Some(value) = proc.message_queue_length {
+        let _ = writeln!(out, "Message queue length: {value}");
+    }
     if let Some(count) = proc.heap_fragment_count {
         let _ = writeln!(out, "Number of heap fragments: {count}");
     }
@@ -255,8 +257,12 @@ fn encode_process(out: &mut String, proc: &ProcessEntry<'_>) {
         out.push('\n');
     }
     encode_link_list(out, &proc.links, &proc.monitors);
-    let _ = writeln!(out, "Reductions: {}", proc.reductions);
-    let _ = writeln!(out, "Stack+heap: {}", proc.heap_total_words);
+    if let Some(value) = proc.reductions {
+        let _ = writeln!(out, "Reductions: {value}");
+    }
+    if let Some(value) = proc.heap_total_words {
+        let _ = writeln!(out, "Stack+heap: {value}");
+    }
     if let Some(old) = proc.old_heap_words {
         let _ = writeln!(out, "OldHeap: {old}");
     }
