@@ -31,13 +31,15 @@ impl TermValue {
     /// Take the elements out of a tuple term without copying the
     /// subtrees.
     ///
-    /// Consuming counterpart to matching `TermValue::Tuple`. Because
-    /// this type implements [`Drop`] for iterative destruction, moving
-    /// fields out of an owned value does not compile; callers that hold
-    /// an owned term and need its payload by value use this instead,
-    /// the same role `into_tuple` plays for `erly_etf::Term`. On a
-    /// shape mismatch the original term is handed back, so fallthrough
-    /// control flow keeps ownership without cloning.
+    /// Return the tuple's elements, or hand the term back unchanged
+    /// when it is not a `Tuple`.
+    ///
+    /// Because this type implements [`Drop`] for iterative destruction,
+    /// moving fields out of an owned value does not compile; this
+    /// method empties the elements out in place, so a caller holding an
+    /// owned term gets them by value without a copy. The `Err` side
+    /// carries the original term so fallthrough control flow keeps
+    /// ownership without cloning.
     pub fn into_tuple(mut self) -> Result<Vec<TermValue>, TermValue> {
         match take_tuple(&mut self) {
             Some(elements) => Ok(elements),
