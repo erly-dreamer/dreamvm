@@ -1975,9 +1975,18 @@ fn flat_map_lookup_immediates_and_tagged_tuple_helpers() {
         segment
             .flat_map_lookup_immediates(flat_map, &[key_missing], Some(&mut untouched))
             .unwrap(),
-        FlatMapImmediateLookup::Absent
+        FlatMapImmediateLookup::Absent { matched_prefix: 0 }
     );
     assert_eq!(untouched, [sentinel]);
+
+    let mut partial = [sentinel, sentinel];
+    assert_eq!(
+        segment
+            .flat_map_lookup_immediates(flat_map, &[key_a, key_missing], Some(&mut partial))
+            .unwrap(),
+        FlatMapImmediateLookup::Absent { matched_prefix: 1 }
+    );
+    assert_eq!(partial, [val_a, sentinel]);
 
     assert_eq!(
         segment

@@ -24,7 +24,7 @@ const CORE_QUALIFIED: u8 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlatMapImmediateLookup {
     Matched,
-    Absent,
+    Absent { matched_prefix: usize },
     Fallback,
 }
 
@@ -102,10 +102,13 @@ impl<'o> RegionSetSegment<'o> {
     #[must_use]
     pub fn has_young_cursor_capacity(&self, words: usize) -> bool {
         self.qualified_core().is_some_and(|core| {
-            let descriptor = core.descriptor;
-            descriptor.young_len.checked_add(words).is_some_and(|end| {
-                end <= descriptor.young_capacity && collection::direct_tail_fits(descriptor, end)
-            })
+            core.descriptor
+                .young_len
+                .checked_add(words)
+                .is_some_and(|end| {
+                    end <= core.descriptor.young_capacity
+                        && collection::direct_tail_fits_ref(&core.descriptor, end)
+                })
         })
     }
 
@@ -140,6 +143,7 @@ impl<'o> RegionSetSegment<'o> {
     /// The nested segment ends before this one is used again, and it shares
     /// this one's state, so a mutation through either re-qualifies both.
     #[doc(hidden)]
+    #[inline]
     pub fn reborrow(&mut self) -> RegionSetSegment<'_> {
         RegionSetSegment {
             owner: &mut *self.owner,
@@ -150,6 +154,7 @@ impl<'o> RegionSetSegment<'o> {
 
     /// Forget the qualification state: the owner may have changed. The next
     /// read qualifies it again.
+    #[inline]
     fn invalidate(&mut self) {
         self.state.core_qualified.set(CORE_UNCHECKED);
     }
@@ -157,9 +162,22 @@ impl<'o> RegionSetSegment<'o> {
     /// The qualified core for source construction and direct reads, checked at
     /// first use after opening or after a mutation. `None` when the owner did
     /// not open.
-    #[inline]
+    #[inline(always)]
     pub(super) fn qualified_core(&self) -> Option<&RegionSetCore> {
-        self.state
+        if self.state.core_qualified.get() == CORE_QUALIFIED {
+            return self.owner.core.as_deref();
+        }
+        self.qualified_core_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn qualified_core_slow(&self) -> Option<&RegionSetCore> {
+        if self.state.core_qualified.get() == CORE_INVALID {
+            return None;
+        }
+        if self
+            .state
             .domain
             .get_or_init(|| {
                 self.owner
@@ -167,17 +185,11 @@ impl<'o> RegionSetSegment<'o> {
                     .ok()
                     .and_then(|marker| marker.pin_domain().ok())
             })
-            .as_ref()?;
-        match self.state.core_qualified.get() {
-            CORE_QUALIFIED => self.owner.core.as_deref(),
-            CORE_INVALID => None,
-            _ => self.qualify_core_cold(),
+            .is_none()
+        {
+            self.state.core_qualified.set(CORE_INVALID);
+            return None;
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn qualify_core_cold(&self) -> Option<&RegionSetCore> {
         #[cfg(feature = "test-observability")]
         crate::storage_access_observation::note_source_opening();
         if let Ok(core) = self.owner.live_header()
@@ -236,6 +248,60 @@ impl<'o> RegionSetSegment<'o> {
     ) -> Result<R, RegionSetTermRefRejection> {
         self.owner
             .with_owner_term_ref_pair_in(self.qualified_core(), left, right, read)
+    }
+
+    /// Compare two resident operand words using BEAM `=:=` directly against
+    /// this segment's qualified core without constructing `RegionSetTermRef`
+    /// wrappers.
+    ///
+    /// # Errors
+    /// Returns the exact owner-root or non-value rejection before comparing, or
+    /// the exact projection rejection if storage is malformed or comparison
+    /// scratch allocation is refused.
+    #[doc(hidden)]
+    #[inline]
+    pub fn exact_equal_words(
+        &self,
+        left: ExecutionWord,
+        right: ExecutionWord,
+    ) -> Result<Result<bool, RegionSetTermProjectionRejection>, RegionSetTermRefRejection> {
+        let Some(core) = self.qualified_core() else {
+            return self.with_term_ref_pair(left, right, |l, r| l.exact_equal(&r));
+        };
+        for word in [left, right] {
+            let decoded = word.decode().map_err(|error| {
+                RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+            })?;
+            match decoded {
+                DecodedExecutionWord::NonValue => {
+                    return Err(RegionSetTermRefRejection::NonValue);
+                }
+                DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::LocalPid { .. }
+                | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::EmptyTuple
+                | DecodedExecutionWord::Nil => {}
+                DecodedExecutionWord::Direct(reference) => {
+                    qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
+                        .map_err(map_root_storage_rejection)
+                        .map_err(RegionSetTermRefRejection::Root)?;
+                }
+                DecodedExecutionWord::External(reference) => {
+                    LiveB5Source::from_qualified_core(core)
+                        .validate_external(reference, RelocationWordLocation::Root(0))
+                        .map_err(map_root_storage_rejection)
+                        .map_err(RegionSetTermRefRejection::Root)?;
+                }
+            }
+        }
+        if left == right {
+            return Ok(Ok(true));
+        }
+        let source = LiveB5Source::from_qualified_core(core);
+        Ok(
+            exact_equality::equal_resident_direct(self.owner, &source, left, right)
+                .map_err(term_ref::map_live_semantic_rejection),
+        )
     }
 
     /// Project the scalar lexical class of one resident operand.
@@ -590,7 +656,7 @@ impl<'o> RegionSetSegment<'o> {
                     return Ok(if keys.is_empty() {
                         FlatMapImmediateLookup::Matched
                     } else {
-                        FlatMapImmediateLookup::Absent
+                        FlatMapImmediateLookup::Absent { matched_prefix: 0 }
                     });
                 }
                 let Ok(keys_tuple) = map_words[2].decode_execution() else {
@@ -701,7 +767,7 @@ impl<'o> RegionSetSegment<'o> {
                     return Ok(if keys.is_empty() {
                         FlatMapImmediateLookup::Matched
                     } else {
-                        FlatMapImmediateLookup::Absent
+                        FlatMapImmediateLookup::Absent { matched_prefix: 0 }
                     });
                 }
                 if pair_count > 32 {
@@ -774,7 +840,7 @@ impl<'o> RegionSetSegment<'o> {
     /// Rejects invalid operands or an owner invariant failure before mutating
     /// the heap.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn try_alloc_cons_direct(
         &mut self,
         head: ExecutionWord,
@@ -790,7 +856,7 @@ impl<'o> RegionSetSegment<'o> {
             .checked_add(2)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         if end > core.descriptor.young_capacity
-            || !collection::direct_tail_fits(core.descriptor, end)
+            || !collection::direct_tail_fits_ref(&core.descriptor, end)
         {
             return Ok(None);
         }
@@ -814,7 +880,7 @@ impl<'o> RegionSetSegment<'o> {
     /// Rejects invalid element words or an owner invariant failure before
     /// mutating the heap.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn try_alloc_tuple_direct(
         &mut self,
         elements: &[ExecutionWord],
@@ -842,7 +908,7 @@ impl<'o> RegionSetSegment<'o> {
             .checked_add(words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         if end > core.descriptor.young_capacity
-            || !collection::direct_tail_fits(core.descriptor, end)
+            || !collection::direct_tail_fits_ref(&core.descriptor, end)
         {
             return Ok(None);
         }
@@ -972,7 +1038,7 @@ impl<'o> RegionSetSegment<'o> {
             .checked_add(words)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         if end > core.descriptor.young_capacity
-            || !collection::direct_tail_fits(core.descriptor, end)
+            || !collection::direct_tail_fits_ref(&core.descriptor, end)
         {
             return Ok(None);
         }
@@ -1159,41 +1225,32 @@ fn match_flat_map_slices(
 ) -> Result<FlatMapImmediateLookup, RegionSetTermProjectionRejection> {
     let find_key = |key: ExecutionWord| (0..pair_count).find(|&i| key_eq(i, key));
     let Some(out) = values_out else {
-        for &key in keys {
+        for (idx, &key) in keys.iter().enumerate() {
             if find_key(key).is_none() {
-                return Ok(FlatMapImmediateLookup::Absent);
+                return Ok(FlatMapImmediateLookup::Absent {
+                    matched_prefix: idx,
+                });
             }
         }
         return Ok(FlatMapImmediateLookup::Matched);
     };
-    if keys.len() <= 16 {
-        let mut staged = [ExecutionWord::nil(); 16];
-        for (idx, &key) in keys.iter().enumerate() {
-            let Some(pair_idx) = find_key(key) else {
-                return Ok(FlatMapImmediateLookup::Absent);
-            };
-            let value = read_value(pair_idx)?;
-            validate_resident_child_word(source, value)?;
-            staged[idx] = value;
-        }
-        out[..keys.len()].copy_from_slice(&staged[..keys.len()]);
-        return Ok(FlatMapImmediateLookup::Matched);
+    if out.len() < keys.len() {
+        return Ok(FlatMapImmediateLookup::Fallback);
     }
-    for &key in keys {
+    for (idx, &key) in keys.iter().enumerate() {
         let Some(pair_idx) = find_key(key) else {
-            return Ok(FlatMapImmediateLookup::Absent);
+            return Ok(FlatMapImmediateLookup::Absent {
+                matched_prefix: idx,
+            });
         };
         let value = read_value(pair_idx)?;
         validate_resident_child_word(source, value)?;
-    }
-    for (dst, &key) in out[..keys.len()].iter_mut().zip(keys.iter()) {
-        let pair_idx = find_key(key).expect("verified present in pass one");
-        *dst = read_value(pair_idx)?;
+        out[idx] = value;
     }
     Ok(FlatMapImmediateLookup::Matched)
 }
 
-#[inline]
+#[inline(always)]
 fn qualify_word_in_core(
     owner: &RegionSetOwner,
     core: &RegionSetCore,
@@ -1208,8 +1265,8 @@ fn qualify_word_in_core(
             | DecodedExecutionWord::Nil,
         ) => Ok(()),
         Ok(DecodedExecutionWord::Direct(reference)) => {
-            if let Err(rejection) = LiveB5Source::from_qualified_core(core)
-                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            if let Err(rejection) =
+                qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
             {
                 return Err(RegionSetTermBuildRejection::Root {
                     index: 0,
@@ -1233,7 +1290,7 @@ fn qualify_word_slow(
     owner.qualify_holders_in(core, &[word])
 }
 
-#[inline]
+#[inline(always)]
 fn finish_young_direct_object(
     core: &mut RegionSetCore,
     start: usize,
@@ -1248,19 +1305,41 @@ fn finish_young_direct_object(
     let word = ExecutionWord::direct(pointer, kind)
         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
     let end = start + words;
-    core.young
-        .set_start(
-            start,
-            DirectStartMetadata::allocated(shape, HeapObjectPlacement::Heap),
-        )
-        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-    core.young
-        .fill_starts(
-            start + 1,
-            end,
-            DirectStartMetadata::heap(DirectStartShape::Interior),
-        )
-        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    if end > core.young.words.len() {
+        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+    }
+    let start_bits = DirectStartMetadata::allocated(shape, HeapObjectPlacement::Heap).bits();
+    let byte_idx = start / 2;
+    if words == 2 {
+        if start.is_multiple_of(2) {
+            core.young.starts[byte_idx] = 0x10 | start_bits;
+        } else {
+            core.young.starts[byte_idx] = (core.young.starts[byte_idx] & 0x0f) | (start_bits << 4);
+            core.young.starts[byte_idx + 1] = (core.young.starts[byte_idx + 1] & 0xf0) | 0x01;
+        }
+    } else if words == 3 {
+        if start.is_multiple_of(2) {
+            core.young.starts[byte_idx] = 0x10 | start_bits;
+            core.young.starts[byte_idx + 1] = (core.young.starts[byte_idx + 1] & 0xf0) | 0x01;
+        } else {
+            core.young.starts[byte_idx] = (core.young.starts[byte_idx] & 0x0f) | (start_bits << 4);
+            core.young.starts[byte_idx + 1] = 0x11;
+        }
+    } else {
+        core.young
+            .set_start(
+                start,
+                DirectStartMetadata::allocated(shape, HeapObjectPlacement::Heap),
+            )
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+        core.young
+            .fill_starts(
+                start + 1,
+                end,
+                DirectStartMetadata::heap(DirectStartShape::Interior),
+            )
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+    }
     core.descriptor.young_len = end;
     core.add_heap_word_stock(RegionSetHeapWordObservation {
         young_words: words,

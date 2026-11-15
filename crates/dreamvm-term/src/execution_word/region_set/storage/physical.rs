@@ -325,6 +325,7 @@ impl DirectBuffer {
             .ok_or(B5ProjectionRejection::IndexOutOfBounds)
     }
 
+    #[inline]
     pub(super) fn pointer(
         &self,
         index: usize,
@@ -345,7 +346,7 @@ impl DirectBuffer {
         DirectStartMetadata::from_bits((packed >> shift) & 0b1111)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn validate_interior_range(
         &self,
         space: DirectSpace,
@@ -373,6 +374,29 @@ impl DirectBuffer {
                     index: start,
                     observed,
                 });
+            }
+            return Ok(());
+        }
+        if end - start == 2 {
+            let byte_idx = start / STARTS_PER_BYTE;
+            let ok = if start.is_multiple_of(STARTS_PER_BYTE) {
+                self.starts[byte_idx] == 0x11
+            } else {
+                (self.starts[byte_idx] >> START_BITS) == 0x01
+                    && (self.starts[byte_idx + 1] & 0b1111) == 0x01
+            };
+            if ok {
+                return Ok(());
+            }
+            for interior in [start, start + 1] {
+                let observed = self.start(interior)?.shape;
+                if observed != DirectStartShape::Interior {
+                    return Err(B5RelocationRejection::InvalidDirectStart {
+                        space,
+                        index: interior,
+                        observed,
+                    });
+                }
             }
             return Ok(());
         }
@@ -426,6 +450,7 @@ impl DirectBuffer {
         Ok(())
     }
 
+    #[inline]
     pub(super) fn set_start(
         &mut self,
         index: usize,
@@ -523,6 +548,7 @@ impl DirectBuffer {
         Ok(())
     }
 
+    #[inline]
     pub(super) fn byte_offset(&self, address: usize) -> Option<usize> {
         let delta = address.checked_sub(self.words.as_ptr().addr())?;
         (delta / size_of::<ObjectStorageWord>() < self.words.len()).then_some(delta)
@@ -645,6 +671,7 @@ impl RegionSetCore {
         Ok(())
     }
 
+    #[inline]
     pub(super) fn direct(&self, space: DirectSpace) -> &DirectBuffer {
         match space {
             DirectSpace::Young => &self.young,
@@ -652,6 +679,7 @@ impl RegionSetCore {
         }
     }
 
+    #[inline]
     pub(super) fn direct_mut(&mut self, space: DirectSpace) -> &mut DirectBuffer {
         match space {
             DirectSpace::Young => &mut self.young,
@@ -659,10 +687,12 @@ impl RegionSetCore {
         }
     }
 
+    #[inline]
     pub(super) fn boxed_record_bytes(&self) -> usize {
         self.boxed_record_bytes
     }
 
+    #[inline]
     pub(super) fn add_heap_word_stock(&mut self, delta: RegionSetHeapWordObservation) {
         self.heap_word_stock = self
             .heap_word_stock

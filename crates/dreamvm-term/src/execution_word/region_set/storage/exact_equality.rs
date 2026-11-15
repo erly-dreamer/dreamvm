@@ -1143,6 +1143,40 @@ enum DirectEqualityValue<'a> {
     },
 }
 
+#[inline(always)]
+fn compare_same_source_immediates(
+    left: ExecutionWord,
+    right: ExecutionWord,
+) -> Result<Option<bool>, PersistentMapRejection> {
+    if left == right {
+        return match left
+            .decode()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+        {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::LocalPid { .. }
+            | DecodedExecutionWord::Nil
+            | DecodedExecutionWord::EmptyTuple => Ok(Some(true)),
+            DecodedExecutionWord::Atom(index) => {
+                if crate::atom_registry::resolve(index).is_none() {
+                    return Err(PersistentMapRejection::UnknownCanonicalAtom { index });
+                }
+                Ok(Some(true))
+            }
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => Ok(None),
+            DecodedExecutionWord::NonValue => Err(PersistentMapRejection::InvalidFragmentWord),
+        };
+    }
+    let left_imm = is_validated_same_source_immediate(left)?;
+    let right_imm = is_validated_same_source_immediate(right)?;
+    if left_imm && right_imm {
+        Ok(Some(false))
+    } else {
+        Ok(None)
+    }
+}
+
+#[inline]
 fn direct_equality_value<'a>(
     source: &'a LiveB5Source<'a>,
     word: ExecutionWord,
@@ -1154,21 +1188,45 @@ fn direct_equality_value<'a>(
     else {
         return Ok(None);
     };
-    let (space, start, kind) = source
-        .direct_coordinate(reference, RelocationWordLocation::Root(0))
-        .map_err(|_| bad())?;
+    let (space, start, kind) =
+        qualified_direct_coord(source.core, reference, RelocationWordLocation::Root(0))
+            .map_err(|_| bad())?;
     let direct = source.core.direct(space);
+    let live_words = owner_read::direct_live_words(source.core, space).ok_or_else(bad)?;
     if kind == DirectKind::Cons {
-        let end = collection::direct_object_end(source, space, start).map_err(|_| bad())?;
+        let end = start
+            .checked_add(2)
+            .filter(|&end| end <= live_words.len())
+            .ok_or_else(bad)?;
+        direct
+            .validate_interior_range(space, start + 1, end)
+            .map_err(|_| bad())?;
         return Ok(Some(DirectEqualityValue::Cons(
-            direct.words.get(start..end).ok_or_else(bad)?,
+            live_words.get(start..end).ok_or_else(bad)?,
         )));
     }
-    let header = LiveRegionSemanticSource::direct_header(source, space, start)?;
+    let header = match live_words
+        .get(start)
+        .copied()
+        .ok_or_else(bad)?
+        .decode_control()
+        .map_err(|_| bad())?
+    {
+        ObjectStorageControl::Header(header) => header,
+        _ => return Err(bad()),
+    };
     Ok(Some(match header.kind() {
         ObjectKind::Tuple => {
-            let end = collection::direct_object_end(source, space, start).map_err(|_| bad())?;
-            DirectEqualityValue::Tuple(direct.words.get(start + 1..end).ok_or_else(bad)?)
+            let end = usize::try_from(
+                header
+                    .checked_end_word(start as u64, live_words.len() as u64)
+                    .map_err(|_| bad())?,
+            )
+            .map_err(|_| bad())?;
+            direct
+                .validate_interior_range(space, start + 1, end)
+                .map_err(|_| bad())?;
+            DirectEqualityValue::Tuple(live_words.get(start + 1..end).ok_or_else(bad)?)
         }
         ObjectKind::Float => DirectEqualityValue::Float(
             source
@@ -1216,7 +1274,7 @@ fn equal_resident_pair<'a>(
     )
 }
 
-fn equal_resident_direct<'a>(
+pub(super) fn equal_resident_direct<'a>(
     owner: &'a RegionSetOwner,
     source: &'a LiveB5Source<'a>,
     mut left: ExecutionWord,
@@ -1229,16 +1287,13 @@ fn equal_resident_direct<'a>(
         .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
     // A frame borrows the remaining fields, so even wide tuples need only one
     // continuation. Decode each field when reached, preserving rejection order.
-    let mut fields =
-        smallvec::SmallVec::<[(&[ObjectStorageWord], &[ObjectStorageWord], usize); 8]>::new();
-    loop {
+    let mut fields = smallvec::SmallVec::<[(&[ObjectStorageWord], &[ObjectStorageWord]); 8]>::new();
+    'outer: loop {
         #[cfg(feature = "test-observability")]
         crate::storage_access_observation::note_exact_pair();
-        let left_immediate = is_validated_same_source_immediate(left)?;
-        let right_immediate = is_validated_same_source_immediate(right)?;
         let mut children = None;
-        let same = if left_immediate && right_immediate {
-            left == right
+        let same = if let Some(eq) = compare_same_source_immediates(left, right)? {
+            eq
         } else {
             match (
                 direct_equality_value(source, left)?,
@@ -1288,42 +1343,55 @@ fn equal_resident_direct<'a>(
         if !same {
             return Ok(false);
         }
-        if let Some((a, b)) = children {
-            if a.len() > 1 {
-                #[cfg(test)]
-                if fields.len() == fields.capacity() && REFUSE_STACK_RESERVATION.with(Cell::get) {
-                    return Err(PersistentMapRejection::Storage {
-                        stage: "direct exact equality continuations",
-                    });
-                }
-                fields
-                    .try_reserve(1)
-                    .map_err(|_| PersistentMapRejection::Storage {
-                        stage: "direct exact equality continuations",
-                    })?;
-                fields.push((&a[1..], &b[1..], 0));
-            }
-            left = a[0]
-                .decode_execution()
-                .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
-            right = b[0]
-                .decode_execution()
-                .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
-            continue;
-        }
-        let Some((a, b, next)) = fields.last_mut() else {
-            return Ok(true);
+        let mut active = match children {
+            Some(pair) => pair,
+            None => match fields.pop() {
+                Some(pair) => pair,
+                None => return Ok(true),
+            },
         };
-        let index = *next;
-        left = a[index]
-            .decode_execution()
-            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
-        right = b[index]
-            .decode_execution()
-            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
-        *next += 1;
-        if *next == a.len() {
-            fields.pop();
+        loop {
+            let (a, b) = active;
+            let mut idx = 0;
+            while idx < a.len() {
+                let la = a[idx]
+                    .decode_execution()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
+                let rb = b[idx]
+                    .decode_execution()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
+                if let Some(eq) = compare_same_source_immediates(la, rb)? {
+                    #[cfg(feature = "test-observability")]
+                    crate::storage_access_observation::note_exact_pair();
+                    if !eq {
+                        return Ok(false);
+                    }
+                    idx += 1;
+                    continue;
+                }
+                if idx + 1 < a.len() {
+                    #[cfg(test)]
+                    if fields.len() == fields.capacity() && REFUSE_STACK_RESERVATION.with(Cell::get)
+                    {
+                        return Err(PersistentMapRejection::Storage {
+                            stage: "direct exact equality continuations",
+                        });
+                    }
+                    fields
+                        .try_reserve(1)
+                        .map_err(|_| PersistentMapRejection::Storage {
+                            stage: "direct exact equality continuations",
+                        })?;
+                    fields.push((&a[idx + 1..], &b[idx + 1..]));
+                }
+                left = la;
+                right = rb;
+                continue 'outer;
+            }
+            match fields.pop() {
+                Some(pair) => active = pair,
+                None => return Ok(true),
+            }
         }
     }
 }

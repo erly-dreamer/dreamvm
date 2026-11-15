@@ -866,20 +866,32 @@ impl ProcessTermScope<'_> {
     /// # Errors
     /// Rejects encode fencing, invalid operands, or owner storage failure.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn alloc_cons_with_slot(
         &mut self,
         slot: dreamvm_term::YoungAllocSlot<'_>,
         head: ExecutionWord,
         tail: ExecutionWord,
     ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
-        if self.is_encode_fenced() {
-            return Err(RegionSetTermBuildRejection::EncodeFenced);
-        }
-        if let Some(word) = self.region.try_alloc_cons_direct(head, tail)? {
+        if !self.is_encode_fenced()
+            && let Some(word) = self.region.try_alloc_cons_direct(head, tail)?
+        {
             self.policy.account_constructed_words(2);
             slot.commit_words(2);
             return Ok(Some(word));
+        }
+        self.alloc_cons_slow(head, tail)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_cons_slow(
+        &mut self,
+        head: ExecutionWord,
+        tail: ExecutionWord,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
         }
         if !self.region.has_young_cursor_capacity(2) {
             return Ok(None);
@@ -906,18 +918,7 @@ impl ProcessTermScope<'_> {
             dreamvm_term::commit_young_alloc_words(words);
             return Ok(Some(word));
         }
-        let needed = if elements.is_empty() {
-            0
-        } else {
-            elements
-                .len()
-                .checked_add(1)
-                .ok_or(RegionSetTermBuildRejection::Capacity)?
-        };
-        if !self.region.has_young_cursor_capacity(needed) {
-            return Ok(None);
-        }
-        self.with_young_cursor(|cursor| cursor.alloc_tuple_from_slice(elements))
+        self.alloc_tuple_slow(elements)
     }
 
     /// Allocate a tuple using an already-borrowed [`dreamvm_term::YoungAllocSlot`].
@@ -925,19 +926,30 @@ impl ProcessTermScope<'_> {
     /// # Errors
     /// Rejects encode fencing, invalid operands, or owner storage failure.
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     pub fn alloc_tuple_with_slot(
         &mut self,
         slot: dreamvm_term::YoungAllocSlot<'_>,
         elements: &[ExecutionWord],
     ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
-        if self.is_encode_fenced() {
-            return Err(RegionSetTermBuildRejection::EncodeFenced);
-        }
-        if let Some((word, words)) = self.region.try_alloc_tuple_direct(elements)? {
+        if !self.is_encode_fenced()
+            && let Some((word, words)) = self.region.try_alloc_tuple_direct(elements)?
+        {
             self.policy.account_constructed_words(words);
             slot.commit_words(words);
             return Ok(Some(word));
+        }
+        self.alloc_tuple_slow(elements)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_tuple_slow(
+        &mut self,
+        elements: &[ExecutionWord],
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
         }
         let needed = if elements.is_empty() {
             0

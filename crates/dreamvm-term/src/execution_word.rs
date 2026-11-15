@@ -575,6 +575,7 @@ impl ExecutionWord {
     ///
     /// Returns [`ExecutionWordError::AtomIndexOutOfRange`] above the 24-bit
     /// registry ceiling.
+    #[inline]
     fn atom(index: u32) -> Result<Self, ExecutionWordError> {
         if index > MAX_ATOM_INDEX {
             return Err(ExecutionWordError::AtomIndexOutOfRange(u64::from(index)));
@@ -585,6 +586,7 @@ impl ExecutionWord {
     }
 
     /// Pack internal fields after the caller proves their VM provenance.
+    #[inline]
     fn local_pid(id: u32, serial: u32) -> Result<Self, ExecutionWordError> {
         if id >= LOCAL_PID_ID_LIMIT {
             return Err(ExecutionWordError::LocalPidIdOutOfRange(id));
@@ -619,12 +621,14 @@ impl ExecutionWord {
     /// # Errors
     ///
     /// Rejects a null or non-eight-aligned pointer.
+    #[inline]
     fn direct<T>(pointer: NonNull<T>, kind: DirectKind) -> Result<Self, ExecutionWordError> {
         let address = u64::try_from(pointer.as_ptr().addr())
             .map_err(|_| ExecutionWordError::UnsupportedPointerWidth)?;
         Self::direct_address(address, kind)
     }
 
+    #[inline]
     fn direct_address(address: u64, kind: DirectKind) -> Result<Self, ExecutionWordError> {
         if address == 0 {
             return Err(ExecutionWordError::NullDirectAddress);
@@ -641,6 +645,7 @@ impl ExecutionWord {
     ///
     /// Rejects slot zero, a slot above the 28-bit ceiling, or an offset above
     /// the 33-bit ceiling.
+    #[inline]
     fn external(
         kind: ExternalKind,
         owner_slot: u32,
@@ -737,6 +742,7 @@ impl ExecutionWord {
     ///
     /// Rejects every malformed form and the interpreter-private non-value
     /// sentinel.
+    #[inline]
     fn decode_public(self) -> Result<DecodedExecutionWord, ExecutionWordError> {
         match self.decode()? {
             DecodedExecutionWord::NonValue => Err(ExecutionWordError::InternalNonValueEscaped),
@@ -789,6 +795,7 @@ impl ExecutionWordProof {
     ///
     /// Returns [`ExecutionWordError::AtomIndexOutOfRange`] when `index` uses
     /// reserved upper payload bits.
+    #[inline]
     pub fn atom(&self, index: u32) -> Result<ExecutionWord, ExecutionWordError> {
         ExecutionWord::atom(index)
     }
@@ -816,6 +823,7 @@ impl ExecutionWordProof {
     /// # Errors
     ///
     /// Rejects an unsupported pointer width or a null or unaligned address.
+    #[inline]
     pub fn direct<T>(
         &self,
         pointer: NonNull<T>,
@@ -829,6 +837,7 @@ impl ExecutionWordProof {
     /// # Errors
     ///
     /// Rejects slot zero or a slot or word offset outside its selected field.
+    #[inline]
     pub fn external(
         &self,
         kind: ExternalKind,
@@ -843,6 +852,7 @@ impl ExecutionWordProof {
     /// # Errors
     ///
     /// Returns the exact malformed, reserved, or heap-private classification.
+    #[inline]
     pub fn classify_raw(&self, raw: u64) -> Result<DecodedExecutionWord, ExecutionWordError> {
         ExecutionWord::decode_raw(raw)
     }
@@ -852,6 +862,7 @@ impl ExecutionWordProof {
     /// # Errors
     ///
     /// Returns the exact malformed or heap-private classification.
+    #[inline]
     pub fn classify(
         &self,
         word: ExecutionWord,
@@ -897,6 +908,7 @@ impl ExecutionWordProof {
     ///
     /// Returns [`ExecutionWordError::HeaderPayloadOutOfRange`] when the payload
     /// exceeds the selected 50-bit field.
+    #[inline]
     pub fn object_header(
         &self,
         kind: ObjectKind,
@@ -941,6 +953,7 @@ impl ExecutionWordProof {
     /// # Errors
     ///
     /// Returns the exact non-control, malformed, or reserved classification.
+    #[inline]
     pub fn classify_control(
         &self,
         word: ObjectStorageWord,
@@ -964,6 +977,7 @@ impl ExecutionWordProof {
 
 const _: () = assert!(size_of::<ExecutionWordProof>() == 0);
 
+#[inline]
 fn decode_execution_word(raw: u64) -> Result<DecodedExecutionWord, ExecutionWordError> {
     match raw & TAG_MASK {
         tag if tag == ExecutionPrimaryTag::DirectBoxed.bits()
@@ -1103,11 +1117,26 @@ impl ObjectKind {
         self as u8
     }
 
+    #[inline]
     fn from_code(code: u64) -> Result<Self, ExecutionWordError> {
-        Self::ALL
-            .into_iter()
-            .find(|kind| u64::from(kind.code()) == code)
-            .ok_or(ExecutionWordError::UnknownObjectKind(code))
+        match code {
+            0x01 => Ok(Self::Tuple),
+            0x02 => Ok(Self::Float),
+            0x03 => Ok(Self::BigInt),
+            0x04 => Ok(Self::Ref),
+            0x05 => Ok(Self::MagicRef),
+            0x06 => Ok(Self::Fun),
+            0x07 => Ok(Self::Port),
+            0x08 => Ok(Self::Resource),
+            0x09 => Ok(Self::Pid),
+            0x0a => Ok(Self::FlatMap),
+            0x0b => Ok(Self::HamtMap),
+            0x0c => Ok(Self::Binary),
+            0x0d => Ok(Self::BitBinary),
+            0x0e => Ok(Self::MatchContext),
+            0x0f => Ok(Self::NativeRecord),
+            _ => Err(ExecutionWordError::UnknownObjectKind(code)),
+        }
     }
 }
 
@@ -1120,6 +1149,7 @@ pub struct ObjectHeader {
 }
 
 impl ObjectHeader {
+    #[inline]
     fn new(kind: ObjectKind, payload_words: u64) -> Result<Self, ExecutionWordError> {
         if payload_words > MAX_OBJECT_HEADER_PAYLOAD_WORDS {
             return Err(ExecutionWordError::HeaderPayloadOutOfRange(payload_words));
@@ -1147,6 +1177,7 @@ impl ObjectHeader {
     /// # Errors
     ///
     /// Rejects arithmetic overflow.
+    #[inline]
     pub fn total_words(self) -> Result<u64, ExecutionWordError> {
         self.payload_words
             .checked_add(1)
@@ -1158,6 +1189,7 @@ impl ObjectHeader {
     /// # Errors
     ///
     /// Rejects arithmetic overflow.
+    #[inline]
     pub fn total_bytes(self) -> Result<u64, ExecutionWordError> {
         self.total_words()?
             .checked_mul(WORD_BYTES)
@@ -1169,6 +1201,7 @@ impl ObjectHeader {
     /// # Errors
     ///
     /// Rejects arithmetic overflow or an end beyond `owner_words`.
+    #[inline]
     pub fn checked_end_word(
         self,
         start_word: u64,
@@ -1246,6 +1279,7 @@ impl ObjectStorageWord {
     /// # Errors
     ///
     /// Rejects an oversized payload.
+    #[inline]
     fn header(kind: ObjectKind, payload_words: u64) -> Result<Self, ExecutionWordError> {
         let header = ObjectHeader::new(kind, payload_words)?;
         Ok(Self::from_bits(
@@ -1303,6 +1337,7 @@ impl ObjectStorageWord {
     ///
     /// Rejects execution values, unknown kinds, reserved classes, dirty
     /// allocator sentinels, and oversized forwarding offsets.
+    #[inline]
     fn decode_control(self) -> Result<ObjectStorageControl, ExecutionWordError> {
         decode_heap_control(self.raw)
     }
@@ -1318,6 +1353,7 @@ impl ObjectStorageWord {
     }
 }
 
+#[inline]
 fn decode_heap_control(raw: u64) -> Result<ObjectStorageControl, ExecutionWordError> {
     if raw & TAG_MASK != ExecutionPrimaryTag::HeapControl.bits() {
         return Err(ExecutionWordError::NotHeapControl);

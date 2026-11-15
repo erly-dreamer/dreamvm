@@ -6491,7 +6491,7 @@ impl ProcessImpl {
         dreamvm_gc::set_stack_words(words);
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn restore_stack_words_with_slot(
         &mut self,
         slot: dreamvm_gc::YoungAllocSlot<'_>,
@@ -6516,18 +6516,33 @@ impl ProcessImpl {
         self.grow_stack_words(need.saturating_add(1));
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn grow_y_stack_cold(&mut self, new_top: usize) {
+        self.y_stack.resize(new_top, self.nil_word);
+    }
+
+    #[inline(always)]
     pub(crate) fn open_y_frame_with_slot(
         &mut self,
         slot: dreamvm_gc::YoungAllocSlot<'_>,
         need: usize,
     ) {
-        let new_top = self.y_top.saturating_add(need);
-        let nil = self.nil_value();
-        if self.y_stack.len() < new_top {
-            self.y_stack.resize(new_top, nil);
+        let old_top = self.y_top;
+        let new_top = old_top.saturating_add(need);
+        let nil = self.nil_word;
+        if new_top <= self.y_stack.len() {
+            match need {
+                0 => {}
+                1 => self.y_stack[old_top] = nil,
+                2 => {
+                    self.y_stack[old_top] = nil;
+                    self.y_stack[old_top + 1] = nil;
+                }
+                _ => self.y_stack[old_top..new_top].fill(nil),
+            }
         } else {
-            self.y_stack[self.y_top..new_top].fill(nil);
+            self.grow_y_stack_cold(new_top);
         }
         self.y_top = new_top;
         self.stack_words = self.stack_words.saturating_add(need.saturating_add(1));
@@ -6548,7 +6563,7 @@ impl ProcessImpl {
         slot.set_stack_words(self.stack_words);
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn deallocate_frame_with_slot(
         &mut self,
         slot: dreamvm_gc::YoungAllocSlot<'_>,
@@ -6724,6 +6739,58 @@ impl ProcessImpl {
             self.release_native_caller_reservation(attachment);
         }
         Some(frame)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_call_stack_cold(&mut self) {
+        self.call_stack.reserve(
+            self.native_local_call
+                .retained_call_frames
+                .saturating_add(1),
+        );
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_plain_return_frame(
+        &mut self,
+        return_ip: usize,
+        return_module: Option<ExecutionModuleOwner>,
+    ) {
+        let needed = self
+            .call_stack
+            .len()
+            .saturating_add(self.native_local_call.retained_call_frames)
+            .saturating_add(1);
+        if needed > self.call_stack.capacity() {
+            self.reserve_call_stack_cold();
+        }
+        let previous = self
+            .call_stack
+            .last()
+            .map_or(0, |frame| frame.retained_y_ceiling);
+        let caller_y_top = self.y_top;
+        self.call_stack.push(ReturnFrame {
+            return_ip,
+            return_module,
+            caller_y_top,
+            caller_stack_words: self.stack_words,
+            retained_y_ceiling: previous.max(caller_y_top),
+            return_attachment: None,
+            native_caller: None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_caller: false,
+        });
+    }
+
+    #[inline(always)]
+    pub(crate) fn pop_plain_return_frame(&mut self) -> ReturnFrame {
+        let frame = self
+            .call_stack
+            .pop()
+            .expect("qualified ordinary return frame");
+        debug_assert!(frame.native_caller.is_none() && frame.return_attachment.is_none());
+        frame
     }
 
     fn truncate_return_frames(&mut self, len: usize) {
@@ -9647,6 +9714,11 @@ pub struct Dispatcher<'a, 'ctx, 'term_scope> {
     /// Cold scratch slot for `ConsumedNativeInstructionDebit`, avoiding two
     /// 184-byte `Option` `memcpy`s per dispatched instruction in `run_slot`.
     consumed_native_debit: Option<selected_native_entry::ConsumedNativeInstructionDebit>,
+    /// Slot-scoped cross-module export cache shared across `packed` bursts and
+    /// `try_direct_import_call` within this `Dispatcher` entry.
+    packed_peer_import_cache: Option<packed::PackedPeerImportCache>,
+    packed_peer_owner_slot: Option<(usize, ExecutionModuleOwner)>,
+    cold_admitted_peer_import: Option<(usize, u64, usize, ExecutionModuleOwner)>,
     #[cfg(test)]
     test_inline_stateless_bif_invocations: usize,
     #[cfg(test)]
@@ -9932,6 +10004,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             persistent_term_release_dependency: None,
             stop_error: None,
             consumed_native_debit: None,
+            packed_peer_import_cache: None,
+            packed_peer_owner_slot: None,
+            cold_admitted_peer_import: None,
             #[cfg(test)]
             test_inline_stateless_bif_invocations: 0,
             #[cfg(test)]
@@ -14478,7 +14553,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 let native_caller = frame.native_caller.take();
                 // Cross-module return: switch self.cur_module back to the caller's module.
                 if let Some(caller_module) = frame.return_module {
-                    drop(self.cur_module.replace(caller_module));
+                    let callee_owner = self.cur_module.replace(caller_module);
+                    let callee_ptr = core::ptr::from_ref(callee_owner.activated_module()) as usize;
+                    if self.packed_peer_owner_slot.is_none()
+                        || self
+                            .packed_peer_import_cache
+                            .as_ref()
+                            .is_some_and(|c| c.target_mod_ptr == callee_ptr)
+                    {
+                        self.packed_peer_owner_slot = Some((callee_ptr, callee_owner));
+                    }
                 }
 
                 // Chain B: emit `return_to` ONLY when the frame just popped was
@@ -17710,6 +17794,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             });
         }
         let import = module.activated_module().call_import(dest)?;
+        let import_ptr = core::ptr::from_ref(import) as usize;
         let observed = self.process.code_load_epoch().load();
         let export = import.export();
         let same_owner_ip = if (dest.module == self.cur_module.name
@@ -17720,14 +17805,43 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         } else {
             None
         };
+        let mut already_warm = false;
         let (peer_owner, entry_ip) = match same_owner_ip {
-            Some(ip) => (None, ip),
+            Some(ip) => {
+                already_warm = import.native_resolution_is_warm(observed);
+                (None, ip)
+            }
             None => {
-                let (lease, ip) = export.admit()?;
-                (Some(ExecutionModuleOwner::callable(lease)), ip)
+                if let Some((_, _, ip, owner)) = self
+                    .cold_admitted_peer_import
+                    .take_if(|(ptr, ep, _, _)| *ptr == import_ptr && *ep == observed)
+                {
+                    already_warm = import.native_resolution_is_warm(observed);
+                    (Some(owner), ip)
+                } else if let Some(cached_ip) = self
+                    .packed_peer_import_cache
+                    .as_ref()
+                    .filter(|c| c.import_ptr == import_ptr && c.epoch == observed)
+                    .map(|c| c.entry_ip)
+                    && let Some((_, owner)) = self.packed_peer_owner_slot.take_if(|(ptr, _)| {
+                        Some(*ptr)
+                            == self
+                                .packed_peer_import_cache
+                                .as_ref()
+                                .map(|c| c.target_mod_ptr)
+                    })
+                {
+                    already_warm = true;
+                    (Some(owner), cached_ip)
+                } else {
+                    let (lease, ip) = export.admit()?;
+                    (Some(ExecutionModuleOwner::callable(lease)), ip)
+                }
             }
         };
-        if let Some(server) = self.proc_ctx.as_ref().and_then(|ctx| ctx.code_server) {
+        if !already_warm
+            && let Some(server) = self.proc_ctx.as_ref().and_then(|ctx| ctx.code_server)
+        {
             remember_native_import_resolution(
                 import,
                 server.as_ref(),

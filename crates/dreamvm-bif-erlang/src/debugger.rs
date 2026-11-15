@@ -80,6 +80,15 @@ pub fn attached() -> bool {
     with_current_or_fallback(|vm| vm.debugger_attached.load(Ordering::Relaxed))
 }
 
+/// True when a debugger is currently registered in `vm`, avoiding thread-local
+/// lookup when the caller already holds `&VmRegistries`.
+#[doc(hidden)]
+#[inline]
+#[must_use]
+pub fn attached_in(vm: &crate::vm_registries::VmRegistries) -> bool {
+    vm.debugger_attached.load(Ordering::Relaxed)
+}
+
 /// Register `pid` as the node debugger, returning its freshly minted session
 /// token, or `None` if the registry is occupied.
 ///

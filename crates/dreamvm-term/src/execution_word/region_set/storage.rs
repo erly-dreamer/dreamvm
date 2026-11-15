@@ -6924,6 +6924,7 @@ struct DirectCollectionPlan {
     source_end: usize,
     destination_by_source_start: Vec<usize>,
     destination_starts: Vec<DirectStartMetadata>,
+    live_spans: Vec<(usize, usize)>,
     destination_space: DirectSpace,
     destination_offset: usize,
     live_words: usize,
@@ -7000,6 +7001,7 @@ enum DirectStartShape {
 }
 
 impl DirectStartShape {
+    #[inline]
     fn from_bits(bits: u8) -> Result<Self, B5ProjectionRejection> {
         match bits {
             0 => Ok(Self::Vacant),
@@ -7022,11 +7024,11 @@ struct DirectStartMetadata {
 struct DirectAllocationCoordinate {
     space: DirectSpace,
     index: usize,
-    kind: DirectKind,
     metadata: DirectStartMetadata,
 }
 
 impl DirectStartMetadata {
+    #[inline]
     fn allocated(shape: DirectStartShape, placement: HeapObjectPlacement) -> Self {
         Self {
             shape,
@@ -7039,6 +7041,7 @@ impl DirectStartMetadata {
         }
     }
 
+    #[inline]
     fn heap(shape: DirectStartShape) -> Self {
         Self {
             shape,
@@ -7047,6 +7050,7 @@ impl DirectStartMetadata {
         }
     }
 
+    #[inline]
     fn private_map_allocation(shape: DirectStartShape, placement: HeapObjectPlacement) -> Self {
         Self {
             shape,
@@ -7055,12 +7059,14 @@ impl DirectStartMetadata {
         }
     }
 
+    #[inline]
     fn bits(self) -> u8 {
         self.shape as u8
             | ((self.placement == HeapObjectPlacement::Fragment) as u8) << 2
             | (self.private_map_allocation as u8) << 3
     }
 
+    #[inline]
     fn from_bits(bits: u8) -> Result<Self, B5ProjectionRejection> {
         let shape = DirectStartShape::from_bits(bits & 0b11)?;
         let private_map_allocation = bits & 0b1000 != 0;
@@ -7277,6 +7283,43 @@ impl B5LayoutPlan {
                 .map_err(|_| B5BuildRejection::AllocationFailure)?,
         })
     }
+}
+
+#[inline(always)]
+fn qualified_direct_coord(
+    core: &RegionSetCore,
+    reference: DirectReference,
+    location: RelocationWordLocation,
+) -> Result<(DirectSpace, usize, DirectKind), B5RelocationRejection> {
+    let address = usize::try_from(reference.address())
+        .map_err(|_| B5RelocationRejection::DirectOutsideOwner { location })?;
+    let expected = match reference.kind() {
+        DirectKind::Boxed => DirectStartShape::Boxed,
+        DirectKind::Cons => DirectStartShape::Cons,
+    };
+    for space in [DirectSpace::Young, DirectSpace::Old] {
+        let direct = core.direct(space);
+        let Some(delta) = direct.byte_offset(address) else {
+            continue;
+        };
+        if !delta.is_multiple_of(size_of::<ObjectStorageWord>()) {
+            return Err(B5RelocationRejection::DirectNotExactStart { location });
+        }
+        let index = delta / size_of::<ObjectStorageWord>();
+        let metadata = direct.start(index)?;
+        let observed = metadata.shape;
+        if observed != expected {
+            if observed == DirectStartShape::Interior || observed == DirectStartShape::Vacant {
+                return Err(B5RelocationRejection::DirectNotExactStart { location });
+            }
+            return Err(B5RelocationRejection::DirectShapeMismatch { location });
+        }
+        if metadata.private_map_allocation {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        }
+        return Ok((space, index, reference.kind()));
+    }
+    Err(B5RelocationRejection::DirectOutsideOwner { location })
 }
 
 struct LiveB5Source<'owner> {
@@ -7620,6 +7663,7 @@ impl<'owner> LiveB5Source<'owner> {
         }
     }
 
+    #[inline]
     fn word(
         &self,
         space: DirectSpace,
@@ -7628,6 +7672,7 @@ impl<'owner> LiveB5Source<'owner> {
         self.core.direct(space).word(index).map_err(Into::into)
     }
 
+    #[inline]
     fn start_metadata(
         &self,
         space: DirectSpace,
@@ -7636,6 +7681,7 @@ impl<'owner> LiveB5Source<'owner> {
         self.core.direct(space).start(index).map_err(Into::into)
     }
 
+    #[inline]
     fn start(
         &self,
         space: DirectSpace,
@@ -7734,18 +7780,16 @@ impl<'owner> LiveB5Source<'owner> {
         Ok(true)
     }
 
+    #[inline]
     fn direct_coordinate(
         &self,
         reference: DirectReference,
         location: RelocationWordLocation,
     ) -> Result<(DirectSpace, usize, DirectKind), B5RelocationRejection> {
-        let coordinate = self.direct_allocation_coordinate(reference, location)?;
-        if coordinate.metadata.private_map_allocation {
-            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
-        }
-        Ok((coordinate.space, coordinate.index, coordinate.kind))
+        qualified_direct_coord(self.core, reference, location)
     }
 
+    #[inline]
     fn direct_allocation_coordinate(
         &self,
         reference: DirectReference,
@@ -7776,7 +7820,6 @@ impl<'owner> LiveB5Source<'owner> {
             return Ok(DirectAllocationCoordinate {
                 space,
                 index,
-                kind: reference.kind(),
                 metadata,
             });
         }
@@ -10055,6 +10098,7 @@ impl RegionSetOwner {
     ///
     /// Rejects values outside the signed i60 immediate range.
     #[doc(hidden)]
+    #[inline]
     pub fn small_word(&self, value: i64) -> Result<ExecutionWord, ExecutionWordError> {
         let _ = self;
         ExecutionWord::small(value)
@@ -10068,6 +10112,7 @@ impl RegionSetOwner {
     /// # Errors
     /// Rejects a closed owner, foreign or External identity, or invalid ID.
     #[doc(hidden)]
+    #[inline]
     pub fn local_pid_word(
         &self,
         identity: &Pid,
@@ -10088,6 +10133,7 @@ impl RegionSetOwner {
     ///
     /// Rejects an atom index outside the execution-word payload.
     #[doc(hidden)]
+    #[inline]
     pub fn atom_word(&self, atom: &crate::AtomIndex) -> Result<ExecutionWord, ExecutionWordError> {
         let _ = self;
         ExecutionWord::atom(atom.index())
@@ -15784,15 +15830,9 @@ fn initialize_collected_direct_space(
     work: &mut B5RelocationWork,
 ) -> Result<(), B5RelocationRejection> {
     let space = direct.source_space;
-    let mut source_index = direct.source_start;
     let mut destination_index = direct.destination_offset;
-    while source_index < direct.source_end {
-        let end = direct_object_end(source, space, source_index)?;
+    for &(source_index, end) in &direct.live_spans {
         let mapped = direct.destination_by_source_start[source_index - direct.source_start];
-        if mapped == COLLECTION_UNMAPPED {
-            source_index = end;
-            continue;
-        }
         if mapped != destination_index {
             return Err(B5RelocationRejection::CandidateReachabilityMismatch);
         }
@@ -15814,7 +15854,6 @@ fn initialize_collected_direct_space(
             destination_index = destination_index
                 .checked_add(map_end - source_index)
                 .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
-            source_index = map_end;
             continue;
         }
         match source.start(space, source_index)? {
@@ -15975,7 +16014,6 @@ fn initialize_collected_direct_space(
                 return Err(B5RelocationRejection::CandidateReachabilityMismatch);
             }
         }
-        source_index = end;
     }
     if destination_index
         != direct

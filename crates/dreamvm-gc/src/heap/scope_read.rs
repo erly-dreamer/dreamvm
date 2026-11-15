@@ -475,6 +475,25 @@ impl ProcessTermScope<'_> {
         self.region.with_term_ref_pair(left, right, read)
     }
 
+    /// Compare two resident operand words using BEAM `=:=` directly against
+    /// this heap scope's qualified core without constructing `RegionSetTermRef`
+    /// wrappers.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact owner-root or non-value rejection before comparing, or
+    /// the exact projection rejection if storage is malformed or comparison
+    /// scratch allocation is refused.
+    #[doc(hidden)]
+    #[inline]
+    pub fn exact_equal_words(
+        &mut self,
+        left: ExecutionWord,
+        right: ExecutionWord,
+    ) -> Result<Result<bool, RegionSetTermProjectionRejection>, RegionSetTermRefRejection> {
+        self.region.exact_equal_words(left, right)
+    }
+
     /// Lend one retained build pin beside one current-process word.
     ///
     /// The pin stays opaque and remains available for the eventual atomic

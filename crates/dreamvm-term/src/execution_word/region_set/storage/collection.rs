@@ -251,17 +251,20 @@ impl GcBuffer for DirectBuffer {
 struct DirectPlanBuffers {
     destinations: Vec<usize>,
     starts: Vec<DirectStartMetadata>,
+    spans: Vec<(usize, usize)>,
 }
 
 impl GcBuffer for DirectPlanBuffers {
     fn clear(&mut self) {
         self.destinations.clear();
         self.starts.clear();
+        self.spans.clear();
     }
     fn backing_bytes(&self) -> usize {
         self.destinations
             .backing_bytes()
             .saturating_add(self.starts.backing_bytes())
+            .saturating_add(self.spans.backing_bytes())
     }
 }
 
@@ -486,6 +489,7 @@ impl RegionSetGcScratch {
         let buffers = |plan: DirectCollectionPlan| DirectPlanBuffers {
             destinations: plan.destination_by_source_start,
             starts: plan.destination_starts,
+            spans: plan.live_spans,
         };
         self.survivors.recycle(
             &mut self.retained_bytes,
@@ -606,6 +610,7 @@ impl B5CollectionPlan {
             source_end: 0,
             destination_by_source_start: Vec::new(),
             destination_starts: Vec::new(),
+            live_spans: Vec::new(),
             destination_space: DirectSpace::Old,
             destination_offset: 0,
             live_words: source.descriptor.old_len,
@@ -845,12 +850,18 @@ pub(super) fn physical_old_capacity(
     Ok(required.max(current.saturating_mul(2)))
 }
 
-pub(super) fn direct_tail_fits(descriptor: CanonicalDescriptor, young_end: usize) -> bool {
+#[inline(always)]
+pub(super) fn direct_tail_fits_ref(descriptor: &CanonicalDescriptor, young_end: usize) -> bool {
     descriptor.old_capacity == 0
         || descriptor
             .old_len
             .checked_add(young_end)
             .is_some_and(|physical_len| physical_len <= descriptor.old_capacity)
+}
+
+#[inline(always)]
+pub(super) fn direct_tail_fits(descriptor: CanonicalDescriptor, young_end: usize) -> bool {
+    direct_tail_fits_ref(&descriptor, young_end)
 }
 
 impl RegionSetOwner {
@@ -2867,20 +2878,17 @@ impl RegionSetOwner {
         mut write: impl FnMut(usize, ObjectStorageWord) -> Result<(), B5RelocationRejection>,
     ) -> Result<(), B5RelocationRejection> {
         let space = direct.source_space;
-        let mut source_index = direct.source_start;
         let mut destination_index = direct.destination_offset;
-        while source_index < direct.source_end {
-            let end = direct_object_end(source, space, source_index)?;
+        for &(source_index, end) in &direct.live_spans {
             let mapped = direct.destination_by_source_start[source_index - direct.source_start];
-            if mapped == COLLECTION_UNMAPPED {
-                source_index = end;
-                continue;
-            }
             if mapped != destination_index {
                 return Err(B5RelocationRejection::CandidateReachabilityMismatch);
             }
             if let Some(view) = DirectMapAllocationView::at(source, space, source_index)? {
                 let map_end = view.end();
+                if map_end != end {
+                    return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+                }
                 let mut destination = destination;
                 let next_source_index = rewrite_direct_map_allocation_fields(
                     source,
@@ -2914,7 +2922,6 @@ impl RegionSetOwner {
                 destination_index = destination_index
                     .checked_add(map_end - source_index)
                     .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
-                source_index = map_end;
                 continue;
             }
             match source.start(space, source_index)? {
@@ -3097,7 +3104,6 @@ impl RegionSetOwner {
                     return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                 }
             }
-            source_index = end;
         }
         if destination_index
             != direct
@@ -7865,6 +7871,7 @@ impl DirectCollectionPlan {
         let DirectPlanBuffers {
             destinations: mut destination_by_source_start,
             starts: mut destination_starts,
+            spans: mut live_spans,
         } = buffers;
         reserve_gc_buffer(&mut destination_by_source_start, source_range.len())?;
         destination_by_source_start.resize(source_range.len(), COLLECTION_UNMAPPED);
@@ -7897,6 +7904,8 @@ impl DirectCollectionPlan {
                     .checked_add(destination_starts.len())
                     .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
                 destination_by_source_start[source_index - source_range.start] = destination_index;
+                grow_gc_buffer(&mut live_spans)?;
+                live_spans.push((source_index, end));
                 if start.placement == HeapObjectPlacement::Fragment {
                     fragment_words = fragment_words
                         .checked_add(span)
@@ -7920,6 +7929,7 @@ impl DirectCollectionPlan {
             source_end: source_range.end,
             destination_by_source_start,
             destination_starts,
+            live_spans,
             destination_space,
             destination_offset,
             live_words,
@@ -7929,6 +7939,7 @@ impl DirectCollectionPlan {
     }
 }
 
+#[inline(always)]
 pub(super) fn direct_live_len(source: &LiveB5Source<'_>, space: DirectSpace) -> usize {
     match space {
         DirectSpace::Young => source.descriptor.young_len,
@@ -7964,7 +7975,7 @@ impl LiveB5Source<'_> {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn direct_object_end(
     source: &LiveB5Source<'_>,
     space: DirectSpace,

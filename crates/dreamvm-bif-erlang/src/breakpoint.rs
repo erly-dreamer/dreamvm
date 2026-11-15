@@ -53,6 +53,15 @@ pub fn any_breakpoint_active() -> bool {
     with_current_or_fallback(|vm| vm.interpreted_count.load(Ordering::Relaxed) != 0)
 }
 
+/// True when at least one module is marked interpreted in `vm`, avoiding
+/// thread-local lookup when the caller already holds `&VmRegistries`.
+#[doc(hidden)]
+#[inline]
+#[must_use]
+pub fn any_breakpoint_active_in(vm: &crate::vm_registries::VmRegistries) -> bool {
+    vm.interpreted_count.load(Ordering::Relaxed) != 0
+}
+
 /// True when calls into `module` should reroute to
 /// `error_handler:breakpoint/3`.
 ///
