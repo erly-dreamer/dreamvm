@@ -1926,13 +1926,11 @@ fn read_iodata(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, CipherFailure
     args.with_term_ref(index, crate::iodata::copy_iodata::<CipherFailure>)?
 }
 
-#[cfg(feature = "borrow-direct-binary-data")]
 enum CipherInputData {
     DirectBinary { len: usize },
     Owned(Vec<u8>),
 }
 
-#[cfg(feature = "borrow-direct-binary-data")]
 impl CipherInputData {
     fn len(&self) -> usize {
         match self {
@@ -1942,21 +1940,97 @@ impl CipherInputData {
     }
 }
 
-#[cfg(feature = "borrow-direct-binary-data")]
-fn read_cipher_data(args: BifArgs<'_>, index: usize) -> Result<CipherInputData, CipherFailure> {
+enum SmallCipherBytes<const N: usize> {
+    Inline { buf: [u8; N], len: usize },
+    Owned(Vec<u8>),
+}
+
+impl<const N: usize> SmallCipherBytes<N> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Owned(bytes) => bytes.as_slice(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Owned(bytes) => bytes.len(),
+        }
+    }
+}
+
+fn read_small_cipher_bytes<const N: usize>(
+    args: BifArgs<'_>,
+    index: usize,
+) -> Result<SmallCipherBytes<N>, CipherFailure> {
+    let copied = args.with_term_ref(index, |value| {
+        if !matches!(value.class()?, LexicalTermClass::Binary { .. }) {
+            return Ok(None);
+        }
+        value.with_binary_bytes(|bytes| {
+            if bytes.len() <= N {
+                let mut buf = [0u8; N];
+                buf[..bytes.len()].copy_from_slice(bytes);
+                SmallCipherBytes::Inline {
+                    buf,
+                    len: bytes.len(),
+                }
+            } else {
+                SmallCipherBytes::Owned(bytes.to_vec())
+            }
+        })
+    })??;
+    match copied {
+        Some(bytes) => Ok(bytes),
+        None => read_iodata(args, index).map(SmallCipherBytes::Owned),
+    }
+}
+
+fn read_cipher_data_with_limit(
+    args: BifArgs<'_>,
+    index: usize,
+    direct_max: usize,
+) -> Result<CipherInputData, CipherFailure> {
     let binary_len = args.with_term_ref(index, |value| {
         if !matches!(value.class()?, LexicalTermClass::Binary { .. }) {
             return Ok(None);
         }
         value.with_binary_bytes(<[u8]>::len)
-    })???;
+    })??;
     match binary_len {
-        Some(len) if len <= DIRECT_CIPHER_BYTES_MAX => Ok(CipherInputData::DirectBinary { len }),
+        Some(len) if len <= direct_max => Ok(CipherInputData::DirectBinary { len }),
         _ => read_iodata(args, index).map(CipherInputData::Owned),
     }
 }
 
-#[cfg(feature = "borrow-direct-binary-data")]
+fn read_cipher_data(args: BifArgs<'_>, index: usize) -> Result<CipherInputData, CipherFailure> {
+    read_cipher_data_with_limit(args, index, DIRECT_CIPHER_BYTES_MAX)
+}
+
+fn with_cipher_data_result<T>(
+    args: BifArgs<'_>,
+    index: usize,
+    data: &CipherInputData,
+    read: impl FnOnce(&[u8]) -> Result<T, CipherFailure>,
+    bad_data: impl FnOnce() -> CipherFailure,
+) -> Result<T, CipherFailure> {
+    match data {
+        CipherInputData::Owned(bytes) => read(bytes),
+        // Original branded arguments remain immutable through projection and
+        // owned state preparation. Re-lend only after those validations.
+        CipherInputData::DirectBinary { .. } => {
+            match args.with_term_ref(index, |value| value.with_binary_bytes(read))?? {
+                Some(result) => result,
+                None => Err(bad_data()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 fn with_cipher_data(
     args: BifArgs<'_>,
     index: usize,
@@ -1964,14 +2038,7 @@ fn with_cipher_data(
     read: impl FnOnce(&[u8]) -> Result<Vec<u8>, CipherFailure>,
     bad_data: impl FnOnce() -> CipherFailure,
 ) -> Result<Vec<u8>, CipherFailure> {
-    match data {
-        CipherInputData::Owned(bytes) => read(bytes),
-        // Original branded arguments remain immutable through projection and
-        // owned state preparation. Re-lend only after those validations.
-        CipherInputData::DirectBinary { .. } => args
-            .with_term_ref(index, |value| value.with_binary_bytes(read))??
-            .ok_or_else(bad_data)?,
-    }
+    with_cipher_data_result(args, index, data, read, bad_data)
 }
 
 #[cfg(all(test, feature = "borrow-direct-binary-data"))]
@@ -2157,7 +2224,7 @@ fn init_stream_state_from_args(
     option_index: usize,
 ) -> Result<StreamState, CipherFailure> {
     let options = options_at(args, option_index)?;
-    let key = match read_iodata(args, 1) {
+    let key = match read_small_cipher_bytes::<64>(args, 1) {
         Ok(key) => key,
         Err(CipherFailure::Badarg) => return Err(api_badarg(230, 1, "Bad key")),
         Err(failure) => return Err(failure),
@@ -2192,16 +2259,16 @@ fn init_stream_state_from_args(
     }
     let expected_iv_len = desc.iv_len;
     let iv = if expected_iv_len == 0 {
-        Vec::new()
+        SmallCipherBytes::Owned(Vec::new())
     } else {
-        match read_iodata(args, 2) {
+        match read_small_cipher_bytes::<64>(args, 2) {
             Ok(iv) if iv.len() == expected_iv_len => iv,
             Ok(_) => return Err(api_badarg(309, 2, "Bad iv size")),
             Err(CipherFailure::Badarg) => return Err(api_badarg(303, 2, "Bad iv type")),
             Err(failure) => return Err(failure),
         }
     };
-    let inner = match build_cipher_state(kind, &key, &iv, options.encrypt) {
+    let inner = match build_cipher_state(kind, key.as_slice(), iv.as_slice(), options.encrypt) {
         Ok(inner) => inner,
         Err(_) => {
             return Err(crypto_api_error(
@@ -2313,14 +2380,6 @@ pub fn bif_ng_crypto_update_nif_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    #[cfg(not(feature = "borrow-direct-binary-data"))]
-    let data = match read_iodata(args, 1) {
-        Ok(data) if data.len() <= i32::MAX as usize => data,
-        Ok(_) => return raise(call, api_badarg(745, 1, "too long data")),
-        Err(CipherFailure::Badarg) => return raise(call, api_badarg(745, 1, "expected binary")),
-        Err(failure) => return raise(call, failure),
-    };
-    #[cfg(feature = "borrow-direct-binary-data")]
     let data = match read_cipher_data(args, 1) {
         Ok(data) if data.len() <= i32::MAX as usize => data,
         Ok(_) => return raise(call, api_badarg(745, 1, "too long data")),
@@ -2344,13 +2403,7 @@ pub fn bif_ng_crypto_update_nif_2_selected<'call>(
         return raise(call, api_badarg(729, 0, "Bad State"));
     };
     let mut next = current.clone();
-    #[cfg(not(feature = "borrow-direct-binary-data"))]
-    let output = match next.update(&data) {
-        Ok(output) => output,
-        Err(failure) => return raise(call, failure),
-    };
-    #[cfg(feature = "borrow-direct-binary-data")]
-    let output = match with_cipher_data(
+    let output = match with_cipher_data_result(
         args,
         1,
         &data,
@@ -2483,16 +2536,6 @@ pub fn bif_ng_crypto_one_time_nif_5_selected<'call>(
 ) -> NativeOutcome<'call> {
     // The NIF's small-input path inspects Data before get_init_args reads
     // options, key, cipher, or IV. Large input uses OTP's dirty CPU route.
-    #[cfg(not(feature = "borrow-direct-binary-data"))]
-    let data = match read_iodata(args, 3) {
-        Ok(data) if data.len() <= i32::MAX as usize => data,
-        Ok(_) => return raise(call, api_badarg(854, 3, "too long data")),
-        Err(CipherFailure::Badarg) => {
-            return raise(call, api_badarg(851, 3, "expected binary as data"));
-        }
-        Err(failure) => return raise(call, failure),
-    };
-    #[cfg(feature = "borrow-direct-binary-data")]
     let data = match read_cipher_data(args, 3) {
         Ok(data) if data.len() <= i32::MAX as usize => data,
         Ok(_) => return raise(call, api_badarg(854, 3, "too long data")),
@@ -2506,7 +2549,6 @@ pub fn bif_ng_crypto_one_time_nif_5_selected<'call>(
         Err(failure) => return raise(call, failure),
     };
     if data.len() > DIRECT_CIPHER_BYTES_MAX {
-        #[cfg(feature = "borrow-direct-binary-data")]
         let CipherInputData::Owned(data) = data else {
             unreachable!("direct binary is bounded by the direct threshold")
         };
@@ -2534,13 +2576,7 @@ pub fn bif_ng_crypto_one_time_nif_5_selected<'call>(
             Err(_) => raise(call, CipherFailure::Allocation),
         };
     }
-    #[cfg(not(feature = "borrow-direct-binary-data"))]
-    let output = match run_one_time_cipher(state, &data) {
-        Ok(output) => output,
-        Err(failure) => return raise(call, failure),
-    };
-    #[cfg(feature = "borrow-direct-binary-data")]
-    let output = match with_cipher_data(
+    let output = match with_cipher_data_result(
         args,
         3,
         &data,
@@ -2553,9 +2589,9 @@ pub fn bif_ng_crypto_one_time_nif_5_selected<'call>(
     return_binary(call, args, output)
 }
 
-enum AeadTag {
+enum AeadTag<'a> {
     Length(usize),
-    Bytes(Vec<u8>),
+    Bytes(&'a [u8]),
 }
 
 enum AeadOutput {
@@ -2576,7 +2612,7 @@ fn gcm_op_raw<F>(
     iv: &[u8],
     data: &[u8],
     aad: &[u8],
-    tag: &AeadTag,
+    tag: &AeadTag<'_>,
 ) -> Result<AeadOutput, CipherFailure>
 where
     F: Fn(&[u8; 16]) -> [u8; 16],
@@ -2675,7 +2711,7 @@ fn gcm_op<C>(
     iv: &[u8],
     data: &[u8],
     aad: &[u8],
-    tag: &AeadTag,
+    tag: &AeadTag<'_>,
 ) -> Result<AeadOutput, CipherFailure>
 where
     C: aes::cipher::BlockEncrypt + aes::cipher::KeyInit,
@@ -2716,7 +2752,7 @@ fn chacha20_poly1305_op(
     iv: &[u8],
     data: &[u8],
     aad: &[u8],
-    tag: &AeadTag,
+    tag: &AeadTag<'_>,
 ) -> Result<AeadOutput, CipherFailure> {
     use chacha20::cipher::{KeyIvInit as _, StreamCipher as _, StreamCipherSeek as _};
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -2799,7 +2835,7 @@ fn ccm_op<C>(
     nonce: &[u8],
     data: &[u8],
     aad: &[u8],
-    tag: &AeadTag,
+    tag: &AeadTag<'_>,
 ) -> Result<AeadOutput, CipherFailure>
 where
     C: aes::cipher::BlockEncrypt + aes::cipher::KeyInit + Clone,
@@ -2817,7 +2853,7 @@ where
 
     let (tag_len, tag_input) = match tag {
         AeadTag::Length(length) => (*length, None),
-        AeadTag::Bytes(bytes) => (bytes.len(), Some(bytes)),
+        AeadTag::Bytes(bytes) => (bytes.len(), Some(*bytes)),
     };
 
     // Validate tag_len: CCM requires even values 4, 6, 8, 10, 12, 14, 16.
@@ -3014,7 +3050,7 @@ fn aead_run(
     iv: &[u8],
     data: &[u8],
     aad: &[u8],
-    tag: &AeadTag,
+    tag: &AeadTag<'_>,
 ) -> Result<AeadOutput, CipherFailure> {
     let invalid = || aead_badarg(218, 0, "Unknown cipher or invalid key size");
     let desc = lookup_cipher_descriptor(name).ok_or_else(invalid)?;
@@ -3187,40 +3223,53 @@ pub fn bif_aead_cipher_nif_7_selected<'call>(
         Ok(None) => return raise(call, aead_badarg(187, 0, "non-atom cipher type")),
         Err(failure) => return raise(call, failure),
     };
-    let key = match read_iodata(args, 1) {
+    let key = match read_small_cipher_bytes::<64>(args, 1) {
         Ok(key) => key,
         Err(CipherFailure::Badarg) => return raise(call, aead_badarg(189, 1, "non-binary key")),
         Err(failure) => return raise(call, failure),
     };
-    let iv = match read_iodata(args, 2) {
+    let iv = match read_small_cipher_bytes::<64>(args, 2) {
         Ok(iv) => iv,
         Err(CipherFailure::Badarg) => return raise(call, aead_badarg(191, 2, "non-binary iv")),
         Err(failure) => return raise(call, failure),
     };
-    let data = match read_iodata(args, 3) {
+    let data = match read_cipher_data_with_limit(args, 3, i32::MAX as usize) {
         Ok(data) => data,
         Err(CipherFailure::Badarg) => return raise(call, aead_badarg(193, 3, "non-binary text")),
         Err(failure) => return raise(call, failure),
     };
-    let aad = match read_iodata(args, 4) {
+    let aad = match read_small_cipher_bytes::<64>(args, 4) {
         Ok(aad) => aad,
         Err(CipherFailure::Badarg) => return raise(call, aead_badarg(197, 4, "non-binary AAD")),
         Err(failure) => return raise(call, failure),
     };
-    let tag = if encrypt {
+    let tag_storage: Option<SmallCipherBytes<64>>;
+    let tag_length: Option<usize>;
+    if encrypt {
         match read_unsigned(args, 5) {
-            Ok(Some(length)) => AeadTag::Length(length as usize),
+            Ok(Some(length)) => {
+                tag_length = Some(length as usize);
+                tag_storage = None;
+            }
             Ok(None) => return raise(call, aead_badarg(201, 5, "Bad Tag length")),
             Err(failure) => return raise(call, failure),
         }
     } else {
-        match read_iodata(args, 5) {
-            Ok(tag) => AeadTag::Bytes(tag),
+        match read_small_cipher_bytes::<64>(args, 5) {
+            Ok(tag) => {
+                tag_length = None;
+                tag_storage = Some(tag);
+            }
             Err(CipherFailure::Badarg) => {
                 return raise(call, aead_badarg(205, 5, "non-binary Tag"));
             }
             Err(failure) => return raise(call, failure),
         }
+    }
+    let tag = match (&tag_length, &tag_storage) {
+        (Some(length), None) => AeadTag::Length(*length),
+        (None, Some(bytes)) => AeadTag::Bytes(bytes.as_slice()),
+        _ => unreachable!(),
     };
     let tag_len = match &tag {
         AeadTag::Length(length) => *length,
@@ -3235,7 +3284,22 @@ pub fn bif_aead_cipher_nif_7_selected<'call>(
     if let Err(failure) = aead_cipher_valid(cipher.as_str(), key.len(), false) {
         return raise(call, failure);
     }
-    match aead_run(cipher.as_str(), &key, &iv, &data, &aad, &tag) {
+    match with_cipher_data_result(
+        args,
+        3,
+        &data,
+        |data_bytes| {
+            aead_run(
+                cipher.as_str(),
+                key.as_slice(),
+                iv.as_slice(),
+                data_bytes,
+                aad.as_slice(),
+                &tag,
+            )
+        },
+        || aead_badarg(193, 3, "non-binary text"),
+    ) {
         Ok(output) => return_aead(call, args, output, false),
         Err(failure) => raise(call, failure),
     }
@@ -3325,30 +3389,52 @@ pub fn bif_aead_cipher_nif_4_selected<'call>(
     let Some(state) = guard.as_ref() else {
         return raise(call, aead_badarg(244, 0, "Bad State"));
     };
-    let iv = match read_iodata(args, 1) {
+    let iv = match read_small_cipher_bytes::<64>(args, 1) {
         Ok(iv) => iv,
         Err(CipherFailure::Badarg) => return raise(call, aead_badarg(249, 1, "non-binary iv")),
         Err(failure) => return raise(call, failure),
     };
-    let data = match read_iodata(args, 2) {
+    let data = match read_cipher_data_with_limit(args, 2, i32::MAX as usize) {
         Ok(data) => data,
         Err(CipherFailure::Badarg) => return raise(call, aead_badarg(251, 2, "non-binary text")),
         Err(failure) => return raise(call, failure),
     };
-    let aad = match read_iodata(args, 3) {
+    let aad = match read_small_cipher_bytes::<64>(args, 3) {
         Ok(aad) => aad,
         Err(CipherFailure::Badarg) => return raise(call, aead_badarg(256, 3, "non-binary AAD")),
         Err(failure) => return raise(call, failure),
     };
-    let (data, tag) = if state.encrypt {
-        (data.as_slice(), AeadTag::Length(state.tag_len))
+    let split = if state.encrypt {
+        None
     } else {
         let Some(split) = data.len().checked_sub(state.tag_len) else {
             return raise(call, aead_error(270, "Bad in data"));
         };
-        (&data[..split], AeadTag::Bytes(data[split..].to_vec()))
+        Some(split)
     };
-    match aead_run(&state.name, &state.key, &iv, data, &aad, &tag) {
+    match with_cipher_data_result(
+        args,
+        2,
+        &data,
+        |data_bytes| {
+            let (payload, tag) = match split {
+                None => (data_bytes, AeadTag::Length(state.tag_len)),
+                Some(split) => (
+                    &data_bytes[..split],
+                    AeadTag::Bytes(&data_bytes[split..]),
+                ),
+            };
+            aead_run(
+                &state.name,
+                &state.key,
+                iv.as_slice(),
+                payload,
+                aad.as_slice(),
+                &tag,
+            )
+        },
+        || aead_badarg(251, 2, "non-binary text"),
+    ) {
         Ok(output) => return_aead(call, args, output, true),
         Err(failure) => raise(call, failure),
     }
@@ -3395,7 +3481,7 @@ mod chacha_decrypt_tests {
                     &iv,
                     &ciphertext,
                     &aad,
-                    &AeadTag::Bytes(tag[..length].to_vec()),
+                    &AeadTag::Bytes(&tag[..length]),
                 )
                 .unwrap(),
                 expected,
@@ -3403,7 +3489,7 @@ mod chacha_decrypt_tests {
             let mut bad_tag = tag[..length].to_vec();
             bad_tag[length - 1] ^= 1;
             assert!(matches!(
-                chacha20_poly1305_op(&key, &iv, &ciphertext, &aad, &AeadTag::Bytes(bad_tag))
+                chacha20_poly1305_op(&key, &iv, &ciphertext, &aad, &AeadTag::Bytes(&bad_tag))
                     .unwrap(),
                 AeadOutput::AuthenticationFailed
             ));
@@ -3413,7 +3499,7 @@ mod chacha_decrypt_tests {
             let mut bad_tag = tag.clone();
             bad_tag[index] ^= 1;
             assert!(matches!(
-                chacha20_poly1305_op(&key, &iv, &ciphertext, &aad, &AeadTag::Bytes(bad_tag))
+                chacha20_poly1305_op(&key, &iv, &ciphertext, &aad, &AeadTag::Bytes(&bad_tag))
                     .unwrap(),
                 AeadOutput::AuthenticationFailed
             ));
@@ -3426,7 +3512,7 @@ mod chacha_decrypt_tests {
                 &iv,
                 &bad_ciphertext,
                 &aad,
-                &AeadTag::Bytes(tag.clone())
+                &AeadTag::Bytes(&tag)
             )
             .unwrap(),
             AeadOutput::AuthenticationFailed
@@ -3434,7 +3520,7 @@ mod chacha_decrypt_tests {
         let mut bad_aad = aad.clone();
         bad_aad[0] ^= 1;
         assert!(matches!(
-            chacha20_poly1305_op(&key, &iv, &ciphertext, &bad_aad, &AeadTag::Bytes(tag)).unwrap(),
+            chacha20_poly1305_op(&key, &iv, &ciphertext, &bad_aad, &AeadTag::Bytes(&tag)).unwrap(),
             AeadOutput::AuthenticationFailed
         ));
     }
@@ -3450,11 +3536,12 @@ mod chacha_decrypt_tests {
         };
         assert!(ciphertext.is_empty());
         plain(
-            chacha20_poly1305_op(&key, &iv, &ciphertext, &[], &AeadTag::Bytes(tag)).unwrap(),
+            chacha20_poly1305_op(&key, &iv, &ciphertext, &[], &AeadTag::Bytes(&tag)).unwrap(),
             &[],
         );
         for length in [0, 17] {
-            let tag = AeadTag::Bytes(vec![0; length]);
+            let tag_bytes = vec![0; length];
+            let tag = AeadTag::Bytes(&tag_bytes);
             assert!(matches!(
                 chacha20_poly1305_op(&key, &iv, &[], &[], &tag).unwrap(),
                 AeadOutput::AuthenticationFailed

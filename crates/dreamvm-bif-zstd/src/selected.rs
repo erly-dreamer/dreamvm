@@ -216,7 +216,7 @@ impl ByteCollector {
     ) -> Result<(), YieldingResumeFailure> {
         let copy = len.min(*budget);
         self.bytes
-            .try_reserve_exact(copy)
+            .try_reserve(copy)
             .map_err(|_| YieldingResumeFailure::Allocation)?;
         let start = self.bytes.len();
         self.bytes.resize(start + copy, 0);
@@ -249,6 +249,9 @@ impl ByteCollector {
                 let Some(len) = context.binary_len(root)? else {
                     return Ok(ByteCollection::Invalid);
                 };
+                self.bytes
+                    .try_reserve_exact(len)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
                 self.stack[0] = BytePiece::Binary {
                     root,
                     offset: 0,
