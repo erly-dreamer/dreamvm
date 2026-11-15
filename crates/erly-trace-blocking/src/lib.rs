@@ -87,6 +87,8 @@
 //! - [`TraceSession::next_event`] - blocking pull of the next typed
 //!   event; honours the recipe's `max_events`, `max_duration`, and
 //!   `read_timeout` limits.
+//! - [`TraceSession::poll_event`] - returns [`SessionPoll::Idle`] on an
+//!   idle read timeout so the caller can handle controls between reads.
 //! - [`TraceSession::stop`] - explicit early stop with a typed
 //!   [`TraceSummary`].
 //! - [`Recipe`], [`Pattern`], [`ProcessSelector`], [`ProcessFlags`],
@@ -106,8 +108,9 @@
 //! Blocking. The client owns a TCP connection thread for the dist
 //! control plane and a second TCP connection for the trace data
 //! stream. Each [`TraceSession::next_event`] call blocks until an
-//! event arrives, the read timeout fires, or the wall-clock cap is
-//! reached. [`TraceClient`] is not `Clone`; share it via `Arc<Mutex<>>`
+//! event arrives or the session stops. [`TraceSession::poll_event`] also
+//! returns on an idle read timeout. [`TraceClient`] is not `Clone`; share
+//! it via `Arc<Mutex<>>`
 //! if multiple callers need access.
 //!
 //! At most one [`TraceSession`] may be alive per `TraceClient` at a
@@ -129,7 +132,7 @@ pub use error::TraceClientError;
 pub use recipe::{
     Limits, Pattern, PatternAction, PatternScope, ProcessFlags, ProcessSelector, Recipe,
 };
-pub use session::{StopReason, TraceClient, TraceSession, TraceSummary};
+pub use session::{SessionPoll, StopReason, TraceClient, TraceSession, TraceSummary};
 
 /// Internal recipe-encoding helpers and the session limit tracker,
 /// exposed for tests and the `erly-trace-tokio` sibling only.

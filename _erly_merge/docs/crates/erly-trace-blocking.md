@@ -146,6 +146,12 @@ impl<A: Adapter> TraceClient<A> {
 
 pub struct TraceSession<'a, A: Adapter = DistConnection> { /* private; borrows TraceClient */ }
 
+pub enum SessionPoll {
+    Event(Box<TraceEvent>),
+    Idle,
+    Stopped,
+}
+
 impl<'a> TraceSession<'a> {
     /// Pull the next typed event. Each trace-stream read is
     /// bounded by the shorter of `read_timeout` and the
@@ -155,6 +161,12 @@ impl<'a> TraceSession<'a> {
     /// up, or remote tracer closed); `Err(_)` on framing,
     /// transport, or RPC failure.
     pub fn next_event(&mut self) -> Result<Option<TraceEvent>, TraceClientError>;
+
+    /// Read until an event, idle timeout, or clean stop. Retain partial
+    /// frames on Idle so the caller can handle controls before retrying.
+    /// This is a blocking read, bounded per read by the recipe's timeout
+    /// and remaining duration. A timeout at the duration cap is Stopped.
+    pub fn poll_event(&mut self) -> Result<SessionPoll, TraceClientError>;
 
     /// Stop early. Issues the cleanup RPC immediately;
     /// subsequent `next_event()` returns `Ok(None)`.
@@ -539,8 +551,13 @@ disambiguation).
    read the socket timeout is tightened to the remaining
    `max_duration`, including when `read_timeout` is `None`,
    so a quiet stream stops at the wall-clock cap.
-   Idle read timeouts re-check the limits and continue reading,
-   preserving partial frame headers and bodies.
+   `poll_event` returns `SessionPoll::Idle` on an idle read timeout
+   while the duration budget remains. The caller can handle controls
+   before reading again, including when only `max_events` is set.
+   Partial frame headers and bodies are retained. `next_event` loops
+   over idle ticks for callers that want to wait for an event or stop.
+   `SessionPoll::Event` boxes the event to keep idle and stopped results
+   small; `next_event` returns the unboxed event as before.
 5. **Iterator is fused.** After `Iterator::next` yields
    `None` or `Some(Err(_))`, subsequent `.next()` calls
    return `None` (matching `erly-tracer-client`).
@@ -762,10 +779,10 @@ them with a concrete engineering blocker.
 - `TraceClient::connect`, `TraceClient::trace`, `TraceClient::peer`,
   `TraceClient::close`, `TraceClient::rpc_timeout`, and
   `TraceClient::set_rpc_timeout` implemented as documented.
-- `TraceSession` with `next_event`, `stop`, `Iterator`, and
+- `TraceSession` with `next_event`, `poll_event`, `stop`, `Iterator`, and
   `Drop` impls; `Drop` issues best-effort cleanup RPC.
 - `Recipe`, `Pattern`, `PatternAction`, `ProcessSelector`,
-  `ProcessFlags`, `Limits`, `TraceSummary`, `StopReason`,
+  `ProcessFlags`, `Limits`, `SessionPoll`, `TraceSummary`, `StopReason`,
   `TraceClientError` defined.
 - Layer 5 entry in `crates/xtask/src/main.rs::layer_map`,
   with explicit edges to `erly-rpc` (4),
@@ -909,7 +926,10 @@ opportunity, but per the trust model that is out of scope.
   `parse_listen_port_reply_*`, configured socket read
   timeouts, remaining-duration tightening, idle polling through
   `MaxDuration`, partial-header and partial-body recovery using
-  captured frames over local TCP sockets, and truncated-socket errors before and after the duration cap.
+  captured frames over local TCP sockets, and truncated-socket errors
+  before and after the duration cap.
+  Polling tests cover idle ticks without a duration limit, whole events
+  after partial-frame idle ticks, and `Stopped` at the duration cap.
   `src/limits.rs` covers `Limits` enforcement for
   max_events, max_duration, effective read timeouts, and
   unbounded sessions. `src/error.rs` covers
