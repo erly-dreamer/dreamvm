@@ -588,12 +588,40 @@ fn process_flags_call_and_arity_encode_to_c_and_arity() {
 }
 
 #[test]
-fn process_flags_arity_only_is_not_empty_when_patterns_present() {
+fn process_flags_arity_only_defaults_to_c_when_patterns_present() {
     let flags = ProcessFlags {
         arity: true,
         ..Default::default()
     };
-    assert_eq!(flags.to_term(true), list(vec![atom_term("arity")]));
+    assert_eq!(
+        flags.to_term(true),
+        list(vec![atom_term("c"), atom_term("arity")])
+    );
+}
+
+#[test]
+fn process_flags_timestamp_only_defaults_to_c_when_patterns_present() {
+    let flags = ProcessFlags {
+        timestamp: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        flags.to_term(true),
+        list(vec![atom_term("c"), atom_term("timestamp")])
+    );
+}
+
+#[test]
+fn process_flags_send_and_arity_omits_c_when_patterns_present() {
+    let flags = ProcessFlags {
+        send: true,
+        arity: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        flags.to_term(true),
+        list(vec![atom_term("s"), atom_term("arity")])
+    );
 }
 
 #[test]

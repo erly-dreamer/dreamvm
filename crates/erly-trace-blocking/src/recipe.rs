@@ -30,8 +30,9 @@ pub struct Recipe {
     pub processes: ProcessSelector,
 
     /// Per-process trace flags (call, send, receive, procs, running,
-    /// garbage_collection, ...). An empty `flags` paired with a
-    /// non-empty `patterns` defaults to `[call]` at encode time.
+    /// garbage_collection, ...). When no event flag is set (ignoring
+    /// modifiers `timestamp` and `arity`) and `patterns` is
+    /// non-empty, `c` (`call`) is included at encode time.
     pub flags: ProcessFlags,
 
     /// Hard limits. Enforced client-side: the session stops on the
@@ -155,8 +156,10 @@ pub enum ProcessSelector {
 }
 
 /// Per-process trace flag set; maps to the second argument of
-/// `dbg:p/2`. Empty plus non-empty `Recipe::patterns` defaults to
-/// `[call]` at encode time.
+/// `dbg:p/2`. When no event flag (`call`, `send`, `recv`, `procs`,
+/// `running`, `garbage_collection`) is set and `Recipe::patterns` is
+/// non-empty, `c` (`call`) is included at encode time; `timestamp` and
+/// `arity` are modifiers and do not suppress this default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProcessFlags {
     /// `c`: enable call tracing for the selected processes.
@@ -183,9 +186,9 @@ impl ProcessFlags {
         let mut atoms: Vec<Term> = Vec::new();
         if self.call {
             atoms.push(atom_term("c"));
-        } else if patterns_present && self.is_empty() {
-            // Empty + non-empty patterns defaults to [call] per
-            // scope-doc behaviour.
+        } else if patterns_present && !self.has_event_flags() {
+            // No event flag set + non-empty patterns defaults to including
+            // `c` (`timestamp` and `arity` are modifiers only).
             atoms.push(atom_term("c"));
         }
         if self.send {
@@ -212,15 +215,8 @@ impl ProcessFlags {
         list_or_nil(atoms)
     }
 
-    fn is_empty(self) -> bool {
-        !(self.call
-            || self.send
-            || self.recv
-            || self.procs
-            || self.running
-            || self.garbage_collection
-            || self.timestamp
-            || self.arity)
+    fn has_event_flags(self) -> bool {
+        self.call || self.send || self.recv || self.procs || self.running || self.garbage_collection
     }
 }
 

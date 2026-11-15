@@ -277,8 +277,10 @@ pub struct Recipe {
     pub processes: ProcessSelector,
 
     /// Per-process trace flags (call, send, receive, procs,
-    /// running, garbage_collection, ...). Empty + non-empty
-    /// `patterns` defaults to `[call]`; documented behaviour.
+    /// running, garbage_collection, ...). When no event flag is
+    /// set (ignoring modifiers `timestamp` and `arity`) and
+    /// `patterns` is non-empty, `c` (`call`) is included at encode
+    /// time; documented behaviour.
     pub flags: ProcessFlags,
 
     /// Hard limits. v0.1 enforces these client-side: the
