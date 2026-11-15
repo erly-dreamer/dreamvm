@@ -231,15 +231,20 @@ empty tuples remain one-role outputs, and an empty cohort remains distinct
 from an ordinary single-result transaction. Consuming traversal uses that
 carrier directly while retaining its original admission and Fragment custody.
 
-Fused owned-result builds admit imported and generated cold records as one
+Fused owned-result builds, incoming owned-message batches, and
+`ExportSelectedRoots` Fragment copies admit imported and generated cold records,
+including qualified immutable leased binaries and shared binary carriers, as one
 cohort before preparing their shared tail. Vacant directory seats retain their
-current generations, and generated logical ordinals map to the remaining
-admitted seats. Every generated cold edge, including FlatMap keys and values,
-uses that mapping before publication. Fitting ETS row/list results preserve
-the owner and existing roots after collection creates vacancies, including
-when they contain imported floats and boxed integers. Shape and capacity
-misses retain the complete-root replacement path and its original binary
-accounting and source retirement.
+current generations, shared binary carriers initialize once across windows, and
+generated logical ordinals map to the remaining admitted seats. Nonmoving
+binary-tail commits precompute exact new young binary virtual-heap credit and
+refuse accounting overflow before mutating the published owner. Every generated
+cold edge, including FlatMap keys and values, uses that mapping before
+publication. Fitting ETS row/list results and off-VM binary message/reply
+installs preserve the owner and existing roots after collection creates
+vacancies, including when they contain imported floats, boxed integers, and
+leased binaries. Shape and capacity misses retain the complete-root replacement
+path and its original binary accounting and source retirement.
 
 Source-free single scalar and cold-leaf builds retain a compact semantic
 recipe through resolution, refusal and transfer. They do not allocate graph
