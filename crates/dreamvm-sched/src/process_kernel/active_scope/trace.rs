@@ -2175,11 +2175,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if pending.relationship_call.is_some() && !pending.relationship_settled {
             let observer = self.process().pid.clone();
             let vm = self.vm_registries;
-            let mut sessions = vm.map(|vm| {
-                vm.trace
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            });
+            let mut sessions = vm.map(|vm| vm.trace_write());
             let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.commit_running_selected_relationship_with_call(
                     task,
@@ -2221,11 +2217,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if let Some(relationship) = pending.relationship.take() {
             let observer = self.process().pid.clone();
             let vm = self.vm_registries;
-            let mut sessions = vm.map(|vm| {
-                vm.trace
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            });
+            let mut sessions = vm.map(|vm| vm.trace_write());
             let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.commit_running_selected_relationship(
                     relationship,

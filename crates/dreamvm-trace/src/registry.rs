@@ -2018,9 +2018,6 @@ impl SessionMap {
         flag: u32,
     ) -> Result<Vec<SelectedProcTraceRoute>, SelectedProcTraceSnapshotRejection> {
         let mut routes = Vec::new();
-        routes
-            .try_reserve_exact(self.sessions.len())
-            .map_err(|_| SelectedProcTraceSnapshotRejection::Allocation)?;
         for (&session_id, registry) in &self.sessions {
             let Some((flags, association, registration_order)) =
                 registry.selected_tracees.get(tracee)
@@ -2036,6 +2033,11 @@ impl SessionMap {
             if matches!(&destination, SelectedTraceDestination::Process(tracer) if tracer == tracee)
             {
                 continue;
+            }
+            if routes.is_empty() {
+                routes
+                    .try_reserve_exact(self.sessions.len())
+                    .map_err(|_| SelectedProcTraceSnapshotRejection::Allocation)?;
             }
             routes.push(SelectedProcTraceRoute {
                 session_id,
@@ -2326,7 +2328,6 @@ impl SessionMap {
             SelectedMessageTraceClass::Receive => crate::flags::TRACE_RECEIVE,
         };
         let mut routes = Vec::new();
-        routes.try_reserve_exact(self.sessions.len())?;
         for (session_id, registry) in &self.sessions {
             let (flags, association) = match registry.selected_tracees.get(tracee) {
                 Some((flags, association, _)) if flags & flag != 0 => (*flags, association),
@@ -2347,6 +2348,9 @@ impl SessionMap {
             {
                 continue;
             }
+            if routes.is_empty() {
+                routes.try_reserve_exact(self.sessions.len())?;
+            }
             routes.push(SelectedMessageTraceRoute {
                 session_id: *session_id,
                 generation: 0,
@@ -2362,6 +2366,42 @@ impl SessionMap {
             )
         });
         Ok(routes)
+    }
+
+    /// Count active sessions for the scheduler/messaging lock-free fast-outs:
+    /// `(message_trace_sessions, proc_trace_sessions, port_control_trace_sessions, sysmon_msgq_sessions)`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn active_fast_out_session_counts(&self) -> (usize, usize, usize, usize) {
+        let mut message = 0usize;
+        let mut proc_trace = 0usize;
+        let mut port_control = 0usize;
+        let mut sysmon_msgq = 0usize;
+        for session in self.sessions.values() {
+            if (session.send_tracing.on || session.recv_tracing.on)
+                && session.selected_tracees.values().any(|(flags, assoc, _)| {
+                    ((session.send_tracing.on && (*flags & crate::flags::TRACE_SEND != 0))
+                        || (session.recv_tracing.on && (*flags & crate::flags::TRACE_RECEIVE != 0)))
+                        && assoc.destination().is_some()
+                })
+            {
+                message += 1;
+            }
+            if session.selected_tracees.values().any(|(flags, assoc, _)| {
+                (*flags & crate::flags::TRACE_PROCS != 0) && assoc.destination().is_some()
+            }) {
+                proc_trace += 1;
+            }
+            if session.selected_port_tracees.values().any(|(flags, _, _)| {
+                (*flags & (crate::flags::TRACE_RECEIVE | crate::flags::TRACE_SCHED_PORTS)) != 0
+            }) {
+                port_control += 1;
+            }
+            if session.system_monitor.long_msgq_on > 0 {
+                sysmon_msgq += 1;
+            }
+        }
+        (message, proc_trace, port_control, sysmon_msgq)
     }
 }
 

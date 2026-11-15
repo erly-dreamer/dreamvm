@@ -206,6 +206,7 @@ pub(crate) fn current_home_for(domain: &dreamvm_term::VmIdentityDomain) -> Optio
 pub struct HomePhaseScope {
     scope_id: u64,
     previous: Option<HomePhase>,
+    reentrant_previous: Option<(u64, MsaccState)>,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -216,14 +217,10 @@ impl HomePhaseScope {
     ///
     /// Panics if a microstate owner lock is poisoned.
     pub fn enter(
-        vm: std::sync::Arc<crate::vm_registries::VmRegistries>,
+        vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
         id: u32,
         state: MsaccState,
     ) -> Self {
-        let previous = CURRENT_HOME_PHASE.with(|slot| slot.borrow_mut().take());
-        if let Some(previous) = &previous {
-            transition_home_phase(&previous.vm, previous.id, None);
-        }
         let scope_id = NEXT_HOME_SCOPE.with(|next| {
             let id = next
                 .get()
@@ -232,10 +229,38 @@ impl HomePhaseScope {
             next.set(id);
             id
         });
-        transition_home_phase(&vm, id, Some(state));
+        let reentrant_previous = CURRENT_HOME_PHASE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let current = slot.as_mut()?;
+            if std::sync::Arc::ptr_eq(&current.vm, vm) && current.id == id {
+                let outer_scope_id = current.scope_id;
+                let outer_state = current.state;
+                current.scope_id = scope_id;
+                if outer_state != state {
+                    transition_home_phase(&current.vm, id, Some(state));
+                    current.state = state;
+                }
+                Some((outer_scope_id, outer_state))
+            } else {
+                None
+            }
+        });
+        if reentrant_previous.is_some() {
+            return Self {
+                scope_id,
+                previous: None,
+                reentrant_previous,
+                _thread: std::marker::PhantomData,
+            };
+        }
+        let previous = CURRENT_HOME_PHASE.with(|slot| slot.borrow_mut().take());
+        if let Some(previous) = &previous {
+            transition_home_phase(&previous.vm, previous.id, None);
+        }
+        transition_home_phase(vm, id, Some(state));
         CURRENT_HOME_PHASE.with(|slot| {
             *slot.borrow_mut() = Some(HomePhase {
-                vm,
+                vm: std::sync::Arc::clone(vm),
                 id,
                 state,
                 scope_id,
@@ -244,8 +269,30 @@ impl HomePhaseScope {
         Self {
             scope_id,
             previous,
+            reentrant_previous: None,
             _thread: std::marker::PhantomData,
         }
+    }
+
+    /// Move the active normal home in thread-local storage to its next phase.
+    ///
+    /// A move to the phase already held changes nothing, so it publishes
+    /// nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics on a poisoned owner lock or when no active home phase is installed.
+    #[inline]
+    pub fn set_current_phase(state: MsaccState) {
+        CURRENT_HOME_PHASE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let current = slot.as_mut().expect("an active home phase");
+            if current.state == state {
+                return;
+            }
+            transition_home_phase(&current.vm, current.id, Some(state));
+            current.state = state;
+        });
     }
 
     /// Move this executing home to its next actual phase.
@@ -276,6 +323,22 @@ impl HomePhaseScope {
 
 impl Drop for HomePhaseScope {
     fn drop(&mut self) {
+        if let Some((outer_scope_id, outer_state)) = self.reentrant_previous {
+            CURRENT_HOME_PHASE.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let current = slot.as_mut().expect("an active home phase");
+                assert_eq!(
+                    current.scope_id, self.scope_id,
+                    "normal-home scopes retire in invocation order"
+                );
+                if current.state != outer_state {
+                    transition_home_phase(&current.vm, current.id, Some(outer_state));
+                    current.state = outer_state;
+                }
+                current.scope_id = outer_scope_id;
+            });
+            return;
+        }
         let home = CURRENT_HOME_PHASE.with(|slot| slot.borrow_mut().take());
         let home = home.expect("an active home phase");
         assert_eq!(
@@ -743,7 +806,7 @@ mod tests {
         let vm = std::sync::Arc::new(
             crate::vm_registries::VmRegistries::new().expect("qualified test VM clock"),
         );
-        let home = HomePhaseScope::enter(std::sync::Arc::clone(&vm), 1, MsaccState::Emulator);
+        let home = HomePhaseScope::enter(&vm, 1, MsaccState::Emulator);
         assert!(!set_enabled_on(&vm, Some(true)));
         drop(settle_live_home_prefixes(&vm));
         let before_noop = vm.msacc_counters.lock().unwrap()[&1];
@@ -774,7 +837,7 @@ mod tests {
             crate::vm_registries::VmRegistries::new().expect("qualified test VM clock"),
         );
         {
-            let inner = HomePhaseScope::enter(std::sync::Arc::clone(&inner_vm), 2, MsaccState::Aux);
+            let inner = HomePhaseScope::enter(&inner_vm, 2, MsaccState::Aux);
             assert!(vm.msacc_counters.lock().unwrap()[&1].live_span.is_none());
             let paused_wall = vm.msacc_counters.lock().unwrap()[&1].wall_active_ns;
             let rows = normal_wall_time_snapshot(&vm).unwrap().unwrap();
@@ -796,8 +859,7 @@ mod tests {
         );
 
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _inner =
-                HomePhaseScope::enter(std::sync::Arc::clone(&inner_vm), 2, MsaccState::Sleep);
+            let _inner = HomePhaseScope::enter(&inner_vm, 2, MsaccState::Sleep);
             panic!("exercise nested normal-home unwind");
         }));
         assert!(unwind.is_err());
@@ -812,7 +874,7 @@ mod tests {
         // Same-home reentry must restore its outer phase, not leave a closed
         // row or confuse the two lexical scopes with one scheduler identity.
         {
-            let inner = HomePhaseScope::enter(std::sync::Arc::clone(&vm), 1, MsaccState::Aux);
+            let inner = HomePhaseScope::enter(&vm, 1, MsaccState::Aux);
             inner.set_phase(MsaccState::Other);
         }
         assert_eq!(

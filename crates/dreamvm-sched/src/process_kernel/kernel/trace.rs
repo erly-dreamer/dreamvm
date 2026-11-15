@@ -2714,10 +2714,7 @@ impl ProcessKernel {
         let mut displaced_ports = None;
         let mut port_retirement = None;
         let committed = {
-            let mut sessions = vm
-                .trace
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut sessions = vm.trace_write();
             reservation = Some(if operation.is_none() && includes_ports {
                 match sessions.prepare_selected_port_trace_disable_all(session_id) {
                     Ok(reservation) => reservation,
@@ -3196,10 +3193,7 @@ impl ProcessKernel {
             let mut displaced = None;
             let mut publication_pid = Some(pid.clone());
             let applied = {
-                let mut sessions = vm
-                    .trace
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut sessions = vm.trace_write();
                 reservation = Some(
                     match sessions.reserve_selected_tracee(visit.session_id, 0) {
                         Ok(reservation) => reservation,
@@ -3291,10 +3285,7 @@ impl ProcessKernel {
         };
         let vm = self.vm_registries.as_ref().ok_or(Outcome::Retired)?;
         let mut session_pin = None;
-        let mut sessions = vm
-            .trace
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut sessions = vm.trace_write();
         let port_identity = match &request.target {
             dreamvm_error::YieldingTraceTarget::Port(port) => Some(
                 dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(
@@ -3703,10 +3694,7 @@ impl ProcessKernel {
         let mut first = None;
         let outcome = {
             let mut transaction = || {
-                let mut sessions = vm
-                    .trace
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut sessions = vm.trace_write();
                 let reservation = match sessions.reserve_selected_tracee(request.session_id, 1) {
                     Ok(reservation) => reservation,
                     Err(PublicationError::MissingSession) => return Some(Outcome::MissingSession),

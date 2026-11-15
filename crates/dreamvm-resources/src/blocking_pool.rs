@@ -474,7 +474,7 @@ fn run_tracked_counter<T>(
     in_flight.fetch_add(1, Ordering::Relaxed);
     let _guard = InFlightGuard(in_flight);
     let _cpu_guard = cpu_observer.map(|observer| {
-        crate::runtime_metrics::UserCpuScope::enter(Arc::clone(&observer.metrics), observer.sample)
+        crate::runtime_metrics::UserCpuScope::enter(&observer.metrics, observer.sample)
     });
     work()
 }

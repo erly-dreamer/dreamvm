@@ -57,7 +57,7 @@ fn generation_conflict_returns_exact_program_before_atomic_retry() {
     .unwrap_or_else(|_| panic!("initial publication"));
     // This is registry publication evidence; it does not mutate a live PCB.
     {
-        let mut sessions = vm.trace.write().unwrap();
+        let mut sessions = vm.trace_write();
         let reservation = sessions
             .reserve_selected_tracee(SESSION_DEFAULT, 1)
             .expect("reserve exact fixture trace row");

@@ -161,7 +161,7 @@ fn run_scenario(fixture: &str, extra_flag: u32) -> Vec<Term> {
         .expect("root exists");
     {
         let vm = sched.vm_registries();
-        let mut registries = vm.trace.write().expect("trace registry");
+        let mut registries = vm.trace_write();
         publish_tracee(&mut registries, &root_pid, &tracer_pid, flags);
     }
 

@@ -89,44 +89,108 @@ macro_rules! declare_terminal_cleanup {
             $active_vis:vis $active_completion:ident: ($active_res_ty:ty => $active_flight_ty:ty);
         }
     ) => {
-        pub(crate) struct PreparedResidentTerminalCleanup {
+        pub(crate) struct PreparedResidentTerminalCleanupCold {
             $(
                 $(#[$c_meta])*
                 $c_vis $c_field: $c_ty,
             )*
-            $(#[$nif_meta])*
-            $nif_vis $nif_init: $nif_res_ty,
-            $(#[$ets_meta])*
-            $ets_vis $ets_clear: $ets_res_ty,
-            $(#[$trace_meta])*
-            $trace_vis $trace_callback: $trace_res_ty,
-            $(#[$active_meta])*
-            $active_vis $active_completion: $active_res_ty,
         }
 
-        #[cfg(feature = "beam")]
-        pub(crate) struct PreparedTerminalCleanupFlight {
-            $(
-                $(#[$c_meta])*
-                $c_field: $c_ty,
-            )*
-            $(#[$nif_meta])*
-            $nif_init: $nif_flight_ty,
-            $(#[$ets_meta])*
-            $ets_clear: $ets_flight_ty,
-            $(#[$trace_meta])*
-            $trace_callback: $trace_flight_ty,
-            $(#[$active_meta])*
-            $active_completion: $active_flight_ty,
-        }
-
-        impl PreparedResidentTerminalCleanup {
+        impl PreparedResidentTerminalCleanupCold {
             fn empty() -> Self {
                 Self {
                     $(
                         $(#[$c_meta])*
                         $c_field: $c_init,
                     )*
+                }
+            }
+
+            #[cfg(feature = "beam")]
+            fn is_empty_except_record(&self) -> bool {
+                self.classic_exit.is_empty()
+                    && self.trace_lifecycle.is_none()
+                    && self.record.is_some()
+                    && self.halted_reason_retirement.is_none()
+                    && self.close_state.is_none()
+                    && self.owner_exit.is_none()
+                    && self.live_panic_retirement.is_none()
+                    && self.birth_plan_retirement.is_none()
+                    && self.ets_fixation_exit.is_empty()
+                    && self.native_apply_ack.is_none()
+                    && self.native_apply_incident.is_none()
+                    && self.active_reason_replacement.is_none()
+                    && self.active_reason_retirement.is_none()
+                    && self.active_status_replacement.is_none()
+                    && self.exit_traces.is_empty()
+            }
+        }
+
+        pub(crate) struct PreparedResidentTerminalCleanup {
+            cold: Option<
+                allocator_api2::boxed::Box<
+                    [PreparedResidentTerminalCleanupCold; 1],
+                    dreamvm_alloc::OriginAllocator,
+                >,
+            >,
+            $(#[$nif_meta])*
+            $nif_init: Option<
+                allocator_api2::boxed::Box<
+                    [$nif_res_ty; 1],
+                    dreamvm_alloc::OriginAllocator,
+                >,
+            >,
+            $(#[$ets_meta])*
+            $ets_vis $ets_clear: $ets_res_ty,
+            $(#[$trace_meta])*
+            $trace_vis $trace_callback: $trace_res_ty,
+            $(#[$active_meta])*
+            $active_completion: Option<
+                allocator_api2::boxed::Box<
+                    [$active_res_ty; 1],
+                    dreamvm_alloc::OriginAllocator,
+                >,
+            >,
+        }
+
+        #[cfg(feature = "beam")]
+        pub(crate) struct PreparedTerminalCleanupFlight {
+            cold: Option<
+                allocator_api2::boxed::Box<
+                    [PreparedResidentTerminalCleanupCold; 1],
+                    dreamvm_alloc::OriginAllocator,
+                >,
+            >,
+            $(#[$nif_meta])*
+            $nif_init: Option<
+                allocator_api2::boxed::Box<
+                    [$nif_flight_ty; 1],
+                    dreamvm_alloc::OriginAllocator,
+                >,
+            >,
+            $(#[$ets_meta])*
+            $ets_clear: $ets_flight_ty,
+            $(#[$trace_meta])*
+            $trace_callback: $trace_flight_ty,
+            $(#[$active_meta])*
+            $active_completion: Option<
+                allocator_api2::boxed::Box<
+                    [$active_flight_ty; 1],
+                    dreamvm_alloc::OriginAllocator,
+                >,
+            >,
+        }
+
+        #[cfg(feature = "beam")]
+        const _: () = assert!(
+            std::mem::size_of::<PreparedResidentTerminalCleanup>() <= 384
+                && std::mem::size_of::<PreparedTerminalCleanupFlight>() <= 384
+        );
+
+        impl PreparedResidentTerminalCleanup {
+            fn empty() -> Self {
+                Self {
+                    cold: None,
                     $(#[$nif_meta])*
                     $nif_init: None,
                     $(#[$ets_meta])*
@@ -136,6 +200,59 @@ macro_rules! declare_terminal_cleanup {
                     $(#[$active_meta])*
                     $active_completion: None,
                 }
+            }
+
+            fn try_new_owned() -> Result<Self, ResidentTerminalPrepareError> {
+                let cold = allocator_api2::boxed::Box::try_new_in(
+                    [PreparedResidentTerminalCleanupCold::empty()],
+                    dreamvm_alloc::capture_allocator(),
+                )
+                .map_err(|_| ResidentTerminalPrepareError::CleanupAllocation)?;
+                #[cfg(feature = "beam")]
+                let $nif_init = allocator_api2::boxed::Box::try_new_in(
+                    [None],
+                    dreamvm_alloc::capture_allocator(),
+                )
+                .map_err(|_| ResidentTerminalPrepareError::CleanupAllocation)?;
+                #[cfg(feature = "beam")]
+                let $active_completion = allocator_api2::boxed::Box::try_new_in(
+                    [None],
+                    dreamvm_alloc::capture_allocator(),
+                )
+                .map_err(|_| ResidentTerminalPrepareError::CleanupAllocation)?;
+                Ok(Self {
+                    cold: Some(cold),
+                    $(#[$nif_meta])*
+                    $nif_init: Some($nif_init),
+                    $(#[$ets_meta])*
+                    $ets_clear: None,
+                    $(#[$trace_meta])*
+                    $trace_callback: None,
+                    $(#[$active_meta])*
+                    $active_completion: Some($active_completion),
+                })
+            }
+        }
+
+        impl std::ops::Deref for PreparedResidentTerminalCleanup {
+            type Target = PreparedResidentTerminalCleanupCold;
+
+            fn deref(&self) -> &Self::Target {
+                let [cold] = self
+                    .cold
+                    .as_deref()
+                    .expect("owned terminal cleanup retains cold storage");
+                cold
+            }
+        }
+
+        impl std::ops::DerefMut for PreparedResidentTerminalCleanup {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                let [cold] = self
+                    .cold
+                    .as_deref_mut()
+                    .expect("owned terminal cleanup retains cold storage");
+                cold
             }
         }
 
@@ -147,10 +264,7 @@ macro_rules! declare_terminal_cleanup {
                 inverse: &mut PreparedTerminalStateInverse,
             ) -> PreparedTerminalCleanupFlight {
                 let Self {
-                    $(
-                        $(#[$c_meta])*
-                        $c_field,
-                    )*
+                    cold,
                     $(#[$nif_meta])*
                     $nif_init,
                     $(#[$ets_meta])*
@@ -162,14 +276,26 @@ macro_rules! declare_terminal_cleanup {
                 } = self;
                 let PreparedTerminalStateForward {
                     code,
+                    code_box,
                     ets,
                     materialization,
+                    active_completion_box,
                 } = storage;
-                let $nif_init = match ($nif_init, code) {
-                    (Some(owner), Some(storage)) => {
-                        Some(owner.into_prepared_owner_transfer(storage))
+                let $nif_init = match ($nif_init, code, code_box) {
+                    (Some(mut owner_box), Some(storage), Some(mut flight_box)) => {
+                        let owner = owner_box[0]
+                            .take()
+                            .expect("code retirement box retains its admitted owner");
+                        inverse.code_box = Some(owner_box);
+                        flight_box[0] = Some(owner.into_prepared_owner_transfer(storage));
+                        Some(flight_box)
                     }
-                    (None, None) => None,
+                    (Some(owner_box), None, None) => {
+                        debug_assert!(owner_box[0].is_none());
+                        inverse.code_box = Some(owner_box);
+                        None
+                    }
+                    (None, None, None) => None,
                     _ => panic!("original code retirement and admitted forward must match"),
                 };
                 let $ets_clear = match ($ets_clear, ets) {
@@ -189,13 +315,25 @@ macro_rules! declare_terminal_cleanup {
                     (None, None) => None,
                     _ => panic!("original materialization and admitted forward must match"),
                 };
-                let $active_completion = $active_completion
-                    .map(crate::run_loop::PendingActiveBeamCompletion::into_owner_transfer);
+                let $active_completion = match ($active_completion, active_completion_box) {
+                    (Some(mut completion_box), Some(mut flight_box)) => {
+                        let completion = completion_box[0]
+                            .take()
+                            .expect("active completion box retains its completion");
+                        inverse.active_completion_box = Some(completion_box);
+                        flight_box[0] = Some(completion.into_owner_transfer());
+                        Some(flight_box)
+                    }
+                    (Some(completion_box), None) => {
+                        debug_assert!(completion_box[0].is_none());
+                        inverse.active_completion_box = Some(completion_box);
+                        None
+                    }
+                    (None, None) => None,
+                    _ => panic!("original active completion and admitted forward must match"),
+                };
                 PreparedTerminalCleanupFlight {
-                    $(
-                        $(#[$c_meta])*
-                        $c_field,
-                    )*
+                    cold,
                     $(#[$nif_meta])*
                     $nif_init,
                     $(#[$ets_meta])*
@@ -215,10 +353,7 @@ macro_rules! declare_terminal_cleanup {
                 storage: PreparedTerminalStateInverse,
             ) -> PreparedResidentTerminalCleanup {
                 let Self {
-                    $(
-                        $(#[$c_meta])*
-                        $c_field,
-                    )*
+                    cold,
                     $(#[$nif_meta])*
                     $nif_init,
                     $(#[$ets_meta])*
@@ -230,14 +365,20 @@ macro_rules! declare_terminal_cleanup {
                 } = self;
                 let PreparedTerminalStateInverse {
                     code,
+                    code_box,
                     ets,
                     materialization,
+                    active_completion_box,
                 } = storage;
-                let $nif_init = match ($nif_init, code) {
-                    (Some(owner), Some(storage)) => {
-                        Some(owner.into_prepared_owner_restore(storage))
+                let $nif_init = match ($nif_init, code, code_box) {
+                    (Some(mut flight_box), Some(storage), Some(mut restore_box)) => {
+                        let owner = flight_box[0]
+                            .take()
+                            .expect("transferred code retirement retains its payload");
+                        restore_box[0] = Some(owner.into_prepared_owner_restore(storage));
+                        Some(restore_box)
                     }
-                    (None, None) => None,
+                    (None, None, restore_box) => restore_box,
                     _ => panic!("original code retirement and admitted inverse must match"),
                 };
                 let $ets_clear = match ($ets_clear, ets) {
@@ -254,13 +395,19 @@ macro_rules! declare_terminal_cleanup {
                     (None, None) => None,
                     _ => panic!("original materialization and admitted inverse must match"),
                 };
-                let $active_completion = $active_completion
-                    .map(crate::run_loop::PendingActiveBeamCompletionFlight::restore);
+                let $active_completion = match ($active_completion, active_completion_box) {
+                    (Some(mut flight_box), Some(mut restore_box)) => {
+                        let completion = flight_box[0]
+                            .take()
+                            .expect("transferred active completion retains its payload");
+                        restore_box[0] = Some(completion.restore());
+                        Some(restore_box)
+                    }
+                    (None, restore_box) => restore_box,
+                    _ => panic!("original active completion and admitted inverse must match"),
+                };
                 PreparedResidentTerminalCleanup {
-                    $(
-                        $(#[$c_meta])*
-                        $c_field,
-                    )*
+                    cold,
                     $(#[$nif_meta])*
                     $nif_init,
                     $(#[$ets_meta])*
@@ -277,10 +424,7 @@ macro_rules! declare_terminal_cleanup {
         impl PreparedResidentTerminalCleanup {
             fn assert_detached_terminal_field_contract(&self) {
                 let Self {
-                    $(
-                        $(#[$c_meta])*
-                        $c_field,
-                    )*
+                    cold,
                     $(#[$nif_meta])*
                     $nif_init,
                     $(#[$ets_meta])*
@@ -290,18 +434,26 @@ macro_rules! declare_terminal_cleanup {
                     $(#[$active_meta])*
                     $active_completion,
                 } = self;
-                $(
-                    $(#[$c_meta])*
-                    let _: &$c_ty = $c_field;
-                )*
+                if let Some(cold_box) = cold {
+                    let PreparedResidentTerminalCleanupCold {
+                        $(
+                            $(#[$c_meta])*
+                            $c_field,
+                        )*
+                    } = &cold_box[0];
+                    $(
+                        $(#[$c_meta])*
+                        let _: &$c_ty = $c_field;
+                    )*
+                }
                 $(#[$nif_meta])*
-                let _: &$nif_res_ty = $nif_init;
+                let _: &Option<allocator_api2::boxed::Box<[$nif_res_ty; 1], dreamvm_alloc::OriginAllocator>> = $nif_init;
                 $(#[$ets_meta])*
                 let _: &$ets_res_ty = $ets_clear;
                 $(#[$trace_meta])*
                 let _: &$trace_res_ty = $trace_callback;
                 $(#[$active_meta])*
-                let _: &$active_res_ty = $active_completion;
+                let _: &Option<allocator_api2::boxed::Box<[$active_res_ty; 1], dreamvm_alloc::OriginAllocator>> = $active_completion;
                 let _: fn(&PreparedResidentTerminalRecord) =
                     PreparedResidentTerminalRecord::assert_detached_terminal_field_contract;
                 let _: fn(&PreparedSelectedResidentCloseState) =
@@ -387,7 +539,7 @@ impl PreparedResidentTerminalCleanupOwner {
             return Err(ResidentTerminalPrepareError::CleanupAllocation);
         }
         let storage = allocator_api2::boxed::Box::try_new_in(
-            [PreparedResidentTerminalCleanup::empty()],
+            [PreparedResidentTerminalCleanup::try_new_owned()?],
             dreamvm_alloc::capture_allocator(),
         )
         .map_err(|_| ResidentTerminalPrepareError::CleanupAllocation)?;
@@ -411,26 +563,77 @@ impl std::ops::DerefMut for PreparedResidentTerminalCleanupOwner {
 
 impl PreparedResidentTerminalCleanup {
     #[cfg(feature = "beam")]
+    pub(crate) fn has_active_completion(&self) -> bool {
+        self.active_completion
+            .as_deref()
+            .is_some_and(|[slot]| slot.is_some())
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn active_completion(
+        &self,
+    ) -> Option<&crate::run_loop::PendingActiveBeamCompletion> {
+        self.active_completion
+            .as_deref()
+            .and_then(|[slot]| slot.as_ref())
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn set_active_completion(
+        &mut self,
+        completion: crate::run_loop::PendingActiveBeamCompletion,
+    ) {
+        let [slot] = self
+            .active_completion
+            .as_deref_mut()
+            .expect("owned terminal cleanup preallocates active completion custody");
+        assert!(slot.is_none(), "active completion is installed once");
+        *slot = Some(completion);
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_active_completion(
+        &mut self,
+    ) -> Option<crate::run_loop::PendingActiveBeamCompletion> {
+        self.active_completion
+            .as_deref_mut()
+            .and_then(|[slot]| slot.take())
+    }
+
+    #[cfg(feature = "beam")]
+    fn set_nif_init_retirement(
+        &mut self,
+        retirement: dreamvm_interp::ResidentCodeMutationRetirement,
+    ) {
+        let [slot] = self
+            .nif_init_retirement
+            .as_deref_mut()
+            .expect("owned terminal cleanup preallocates nif init custody");
+        assert!(slot.is_none());
+        *slot = Some(retirement);
+    }
+
+    #[cfg(feature = "beam")]
+    fn take_nif_init_retirement(
+        &mut self,
+    ) -> Option<dreamvm_interp::ResidentCodeMutationRetirement> {
+        self.nif_init_retirement
+            .as_deref_mut()
+            .and_then(|[slot]| slot.take())
+    }
+
+    #[cfg(feature = "beam")]
     fn is_empty_except_record(&self) -> bool {
-        self.classic_exit.is_empty()
-            && self.trace_lifecycle.is_none()
-            && self.record.is_some()
-            && self.halted_reason_retirement.is_none()
-            && self.close_state.is_none()
-            && self.owner_exit.is_none()
-            && self.live_panic_retirement.is_none()
-            && self.birth_plan_retirement.is_none()
-            && self.ets_fixation_exit.is_empty()
-            && self.native_apply_ack.is_none()
-            && self.native_apply_incident.is_none()
-            && self.active_reason_replacement.is_none()
-            && self.active_reason_retirement.is_none()
-            && self.active_status_replacement.is_none()
-            && self.exit_traces.is_empty()
-            && self.nif_init_retirement.is_none()
+        self.cold
+            .as_deref()
+            .is_none_or(|[cold]| cold.is_empty_except_record())
+            && self
+                .nif_init_retirement
+                .as_deref()
+                .is_none_or(|[slot]| slot.is_none())
             && self.ets_clear_retirement.is_none()
             && self.trace_callback_retirement.is_none()
-            && self.active_completion.is_none()
+            && !self.has_active_completion()
     }
 
     pub(crate) fn owner_exit(&self) -> &dreamvm_process::PreparedSelectedOwnerExit {
@@ -2747,7 +2950,7 @@ pub(crate) fn advance_claimed_selected_owner_exit(
                         PreparedTerminalAttachment::RustHost(host) if host.is_live()
                     ),
                 );
-                let cleanup = &mut *prepared.cleanup;
+                let cleanup = &mut **prepared.cleanup;
                 prepare_selected_owner_exit_close_on_lease(
                     state,
                     lease,
@@ -2808,7 +3011,7 @@ pub(crate) fn advance_claimed_selected_owner_exit(
                 );
                 let pid = selected.prepared.pid.clone();
                 let directory = selected.prepared.directory;
-                let cleanup = &mut *selected.prepared.cleanup;
+                let cleanup = &mut **selected.prepared.cleanup;
                 prepare_selected_owner_exit_close_on_lease(
                     state,
                     lease,
@@ -2862,7 +3065,7 @@ pub(crate) fn advance_claimed_selected_owner_exit(
                 );
                 let pid = selected.prepared.pid.clone();
                 let directory = selected.prepared.directory;
-                let cleanup = &mut *selected.prepared.cleanup;
+                let cleanup = &mut **selected.prepared.cleanup;
                 prepare_selected_owner_exit_close_on_lease(
                     state,
                     lease,
@@ -3053,14 +3256,13 @@ pub(crate) fn advance_claimed_selected_owner_exit(
         if preserve_beam {
             #[cfg(feature = "beam")]
             if prepared.prepared.port_signal_terminal
-                && prepared.prepared.cleanup.active_completion.is_none()
+                && !prepared.prepared.cleanup.has_active_completion()
             {
-                prepared.prepared.cleanup.active_completion = Some(
-                    crate::run_loop::PendingActiveBeamCompletion::port_signal_exit(
-                        prepared.pid().clone(),
-                        prepared.reason().clone(),
-                    ),
+                let completion = crate::run_loop::PendingActiveBeamCompletion::port_signal_exit(
+                    prepared.pid().clone(),
+                    prepared.reason().clone(),
                 );
+                prepared.prepared.cleanup.set_active_completion(completion);
             }
             // A BEAM terminal keeps its Task and roots until physical close.
             // Only external execution attachments need taskless reprojection.
@@ -3595,15 +3797,39 @@ pub(crate) struct PreparedSelectedResidentCloseState {
 #[cfg(feature = "beam")]
 pub(crate) struct PreparedTerminalStateForward {
     code: Option<dreamvm_interp::ResidentCodeMutationRetirementForward>,
+    code_box: Option<
+        allocator_api2::boxed::Box<
+            [Option<dreamvm_interp::ResidentCodeMutationRetirementTransfer>; 1],
+            dreamvm_alloc::OriginAllocator,
+        >,
+    >,
     ets: Option<dreamvm_interp::ResidentEtsClearRetirementOwnerForward>,
     materialization: Option<crate::task::ResidentMaterializationSeatForward>,
+    active_completion_box: Option<
+        allocator_api2::boxed::Box<
+            [Option<crate::run_loop::PendingActiveBeamCompletionFlight>; 1],
+            dreamvm_alloc::OriginAllocator,
+        >,
+    >,
 }
 
 #[cfg(feature = "beam")]
 pub(crate) struct PreparedTerminalStateInverse {
     code: Option<dreamvm_interp::ResidentCodeMutationRetirementInverse>,
+    code_box: Option<
+        allocator_api2::boxed::Box<
+            [Option<dreamvm_interp::ResidentCodeMutationRetirement>; 1],
+            dreamvm_alloc::OriginAllocator,
+        >,
+    >,
     ets: Option<dreamvm_interp::ResidentEtsClearRetirementOwnerInverse>,
     materialization: Option<crate::task::ResidentMaterializationSeatInverse>,
+    active_completion_box: Option<
+        allocator_api2::boxed::Box<
+            [Option<crate::run_loop::PendingActiveBeamCompletion>; 1],
+            dreamvm_alloc::OriginAllocator,
+        >,
+    >,
 }
 
 #[cfg(feature = "beam")]
@@ -3648,14 +3874,27 @@ impl PreparedResidentTerminalCleanupOwner {
             .try_reserve_exact(self.storage.len())
             .map_err(|_| TerminalTransferRefusal::Allocation)?;
         for value in self.storage.iter() {
-            let code = value
+            let code_owner = value
                 .nif_init_retirement
-                .as_ref()
+                .as_deref()
+                .and_then(|[slot]| slot.as_ref());
+            let code = code_owner
                 .map(|owner| owner.prepare_owner_transfer_storage(scope, lease))
                 .transpose()?;
             let (code, code_inverse) = match code {
                 Some((forward, inverse)) => (Some(forward), Some(inverse)),
                 None => (None, None),
+            };
+            let code_box = if code_owner.is_some() {
+                Some(
+                    allocator_api2::boxed::Box::try_new_in(
+                        [None],
+                        dreamvm_alloc::capture_allocator(),
+                    )
+                    .map_err(|_| TerminalTransferRefusal::Allocation)?,
+                )
+            } else {
+                None
             };
             let ets = value
                 .ets_clear_retirement
@@ -3671,15 +3910,30 @@ impl PreparedResidentTerminalCleanupOwner {
                 .as_ref()
                 .map(|owner| owner.prepare_owner_transfer_storage(scope, lease))
                 .transpose()?;
+            let active_completion_box = if value.has_active_completion() {
+                Some(
+                    allocator_api2::boxed::Box::try_new_in(
+                        [None],
+                        dreamvm_alloc::capture_allocator(),
+                    )
+                    .map_err(|_| TerminalTransferRefusal::Allocation)?,
+                )
+            } else {
+                None
+            };
             forward.push(PreparedTerminalStateForward {
                 code,
+                code_box,
                 ets,
                 materialization,
+                active_completion_box,
             });
             inverse.push(PreparedTerminalStateInverse {
                 code: code_inverse,
+                code_box: None,
                 ets: ets_inverse,
                 materialization: None,
+                active_completion_box: None,
             });
         }
         Ok(PreparedTerminalOwnerForward {
@@ -3726,9 +3980,14 @@ impl PreparedTerminalCleanupFlight {
     ) -> Result<PreparedTerminalStateInverse, TerminalTransferRefusal> {
         let code = self
             .nif_init_retirement
-            .as_ref()
+            .as_deref()
+            .and_then(|[slot]| slot.as_ref())
             .map(|owner| owner.prepare_owner_restore_storage(scope, lease))
             .transpose()?;
+        let code_box = Some(
+            allocator_api2::boxed::Box::try_new_in([None], dreamvm_alloc::capture_allocator())
+                .map_err(|_| TerminalTransferRefusal::Allocation)?,
+        );
         let ets = self
             .ets_clear_retirement
             .as_ref()
@@ -3739,10 +3998,16 @@ impl PreparedTerminalCleanupFlight {
             .as_ref()
             .map(|owner| owner.prepare_owner_restore_storage(scope, lease))
             .transpose()?;
+        let active_completion_box = Some(
+            allocator_api2::boxed::Box::try_new_in([None], dreamvm_alloc::capture_allocator())
+                .map_err(|_| TerminalTransferRefusal::Allocation)?,
+        );
         Ok(PreparedTerminalStateInverse {
             code,
+            code_box,
             ets,
             materialization,
+            active_completion_box,
         })
     }
 
@@ -3751,7 +4016,11 @@ impl PreparedTerminalCleanupFlight {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), TerminalTransferRefusal> {
-        if let Some(owner) = &self.nif_init_retirement {
+        if let Some(owner) = self
+            .nif_init_retirement
+            .as_deref()
+            .and_then(|[slot]| slot.as_ref())
+        {
             owner.validate_owner_restore(scope, lease)?;
         }
         if let Some(owner) = &self.ets_clear_retirement {
@@ -5125,15 +5394,14 @@ impl PreparedSelectedResidentTerminal {
     pub(crate) fn take_active_completion(
         &mut self,
     ) -> Option<crate::run_loop::PendingActiveBeamCompletion> {
-        self.prepared.cleanup.active_completion.take()
+        self.prepared.cleanup.take_active_completion()
     }
 
     #[cfg(feature = "beam")]
     pub(crate) fn active_completion_preserves_transient_route(&self) -> bool {
         self.prepared
             .cleanup
-            .active_completion
-            .as_ref()
+            .active_completion()
             .is_some_and(|completion| completion.preserves_transient_route())
     }
 
@@ -5258,9 +5526,9 @@ impl PreparedSelectedResidentTerminal {
             return Ok(ResidentTerminalSelection::Continue);
         }
 
-        let PreparedResidentTerminalCleanup {
+        let PreparedResidentTerminalCleanupCold {
             record, owner_exit, ..
-        } = &mut *self.prepared.cleanup;
+        } = &mut **self.prepared.cleanup;
         let record = record
             .as_ref()
             .expect("ordinary terminal retains its admitted metadata");
@@ -5937,8 +6205,7 @@ impl PreparedResidentTerminal {
             })
             .expect("a BEAM terminal retains its exact Task");
         if let Some(retirement) = retirement {
-            assert!(self.cleanup.nif_init_retirement.is_none());
-            self.cleanup.nif_init_retirement = Some(retirement);
+            self.cleanup.set_nif_init_retirement(retirement);
         }
     }
 
@@ -6196,9 +6463,10 @@ pub(crate) fn finish_prepared_resident_close(
         PreparedResidentTerminalCleanup::empty(),
     );
     #[cfg(feature = "beam")]
-    if let Some(retirement) = close.take_nif_init_retirement() {
-        assert!(cleanup.nif_init_retirement.is_none());
-        cleanup.nif_init_retirement = Some(retirement);
+    let close_nif_init = close.take_nif_init_retirement();
+    #[cfg(feature = "beam")]
+    if close_nif_init.is_some() {
+        assert!(cleanup.take_nif_init_retirement().is_none());
     }
 
     #[cfg(feature = "beam")]
@@ -6253,7 +6521,11 @@ pub(crate) fn finish_prepared_resident_close(
         Err(payload) => retain_first_panic(Err(payload), &mut first),
     }
     #[cfg(not(feature = "beam"))]
-    if let Some(fiber) = cleanup.native_fiber_retirement.take() {
+    if let Some(fiber) = cleanup
+        .cold
+        .as_deref_mut()
+        .and_then(|[cold]| cold.native_fiber_retirement.take())
+    {
         retain_first_panic(drop_native_fiber_result(fiber), &mut first);
     }
     if let Some(cleanup) = startup_cleanup.as_mut() {
@@ -6273,15 +6545,27 @@ pub(crate) fn finish_prepared_resident_close(
     }
 
     #[cfg(feature = "beam")]
-    if let Some((_, request)) = cleanup.classic_exit.pending.take() {
+    if let Some((_, request)) = cleanup
+        .cold
+        .as_deref_mut()
+        .and_then(|[cold]| cold.classic_exit.pending.take())
+    {
         retain_first_panic(request.retire(), &mut first);
     }
     #[cfg(feature = "beam")]
-    if let Some(receipt) = cleanup.classic_exit.awaiting.take() {
+    if let Some(receipt) = cleanup
+        .cold
+        .as_deref_mut()
+        .and_then(|[cold]| cold.classic_exit.awaiting.take())
+    {
         retain_first_panic(receipt.take_wake_incident(), &mut first);
     }
     #[cfg(feature = "beam")]
-    if let Some(ports) = cleanup.classic_exit.ports.take() {
+    if let Some(ports) = cleanup
+        .cold
+        .as_deref_mut()
+        .and_then(|[cold]| cold.classic_exit.ports.take())
+    {
         // Ordinary fanout paths withdrew these gates before physical close.
         // Shutdown/adopted close consumes any remaining source only here,
         // after the resident seat and all lexical loans have been restored.
@@ -6302,18 +6586,19 @@ pub(crate) fn finish_prepared_resident_close(
         retain_first_panic(retirement.retire(), &mut first);
     }
     #[cfg(feature = "beam")]
-    for retirement in cleanup.ets_fixation_exit.drain(..) {
-        retain_first_panic(retirement.retire(), &mut first);
+    if let Some([cold]) = cleanup.cold.as_deref_mut() {
+        for retirement in cold.ets_fixation_exit.drain(..) {
+            retain_first_panic(retirement.retire(), &mut first);
+        }
+        if let Some(plan) = cold.birth_plan_retirement.take() {
+            retain_first_panic(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan))),
+                &mut first,
+            );
+        }
     }
     #[cfg(feature = "beam")]
-    if let Some(plan) = cleanup.birth_plan_retirement.take() {
-        retain_first_panic(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(plan))),
-            &mut first,
-        );
-    }
-    #[cfg(feature = "beam")]
-    if let Some(retirement) = cleanup.nif_init_retirement.take() {
+    if let Some(retirement) = cleanup.take_nif_init_retirement().or(close_nif_init) {
         retain_first_panic(retirement.retire(), &mut first);
     }
     #[cfg(feature = "beam")]
@@ -6357,38 +6642,44 @@ pub(crate) fn finish_prepared_resident_close(
     #[cfg(feature = "beam")]
     {
         retain_first_panic(
-            retire_selected_send_values(cleanup.active_completion.take()).map_or(Ok(()), Err),
+            retire_selected_send_values(cleanup.take_active_completion()).map_or(Ok(()), Err),
             &mut first,
         );
-        retain_first_panic(
-            retire_selected_send_values(cleanup.active_reason_replacement.take())
-                .map_or(Ok(()), Err),
-            &mut first,
-        );
-        retain_first_panic(
-            retire_selected_send_values(cleanup.active_reason_retirement.take())
-                .map_or(Ok(()), Err),
-            &mut first,
-        );
-        for route in cleanup.exit_traces.drain(..) {
+        if let Some([cold]) = cleanup.cold.as_deref_mut() {
             retain_first_panic(
-                retire_selected_send_values(route).map_or(Ok(()), Err),
+                retire_selected_send_values(cold.active_reason_replacement.take())
+                    .map_or(Ok(()), Err),
                 &mut first,
             );
+            retain_first_panic(
+                retire_selected_send_values(cold.active_reason_retirement.take())
+                    .map_or(Ok(()), Err),
+                &mut first,
+            );
+            for route in cold.exit_traces.drain(..) {
+                retain_first_panic(
+                    retire_selected_send_values(route).map_or(Ok(()), Err),
+                    &mut first,
+                );
+            }
         }
     }
-    retain_first_panic(
-        retire_selected_send_values(cleanup.halted_reason_retirement.take()).map_or(Ok(()), Err),
-        &mut first,
-    );
-    if let Some(payload) = cleanup.live_panic_retirement.take() {
-        let incident = match payload {
-            LivePanicOwnerExitPayload::Rootless { message, .. } => {
-                retire_selected_send_values(message)
-            }
-            LivePanicOwnerExitPayload::Owned { reason, .. } => retire_selected_send_values(reason),
-        };
-        retain_first_panic(incident.map_or(Ok(()), Err), &mut first);
+    if let Some([cold]) = cleanup.cold.as_deref_mut() {
+        retain_first_panic(
+            retire_selected_send_values(cold.halted_reason_retirement.take()).map_or(Ok(()), Err),
+            &mut first,
+        );
+        if let Some(payload) = cold.live_panic_retirement.take() {
+            let incident = match payload {
+                LivePanicOwnerExitPayload::Rootless { message, .. } => {
+                    retire_selected_send_values(message)
+                }
+                LivePanicOwnerExitPayload::Owned { reason, .. } => {
+                    retire_selected_send_values(reason)
+                }
+            };
+            retain_first_panic(incident.map_or(Ok(()), Err), &mut first);
+        }
     }
     if let Some(cleanup) = startup_cleanup {
         cleanup.complete();
@@ -6447,11 +6738,15 @@ impl PreparedTerminalOwnerFlight {
         for value in &self.values {
             if let Some(seat) = &value.trace_callback_retirement {
                 seat.visit_pending_reservations(&mut |ticket| {
-                    let provenance = match &value.close_state {
+                    let cold = value
+                        .cold
+                        .as_deref()
+                        .map(|[cold]| cold)
+                        .expect("flight cleanup retains cold storage");
+                    let provenance = match &cold.close_state {
                         Some(close) => PendingReservationProvenance::Closing(
                             &close.closing,
-                            value
-                                .owner_exit
+                            cold.owner_exit
                                 .as_ref()
                                 .ok_or(ResidentSeatError::AdmissionMismatch)?,
                         ),

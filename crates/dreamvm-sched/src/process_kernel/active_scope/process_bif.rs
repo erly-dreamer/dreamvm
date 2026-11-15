@@ -831,11 +831,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .cloned()
             .unwrap_or_else(|| observer.clone());
         let vm = self.vm_registries;
-        let mut sessions = vm.map(|vm| {
-            vm.trace
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
+        let mut sessions = vm.map(|vm| vm.trace_write());
         let mut routes = match sessions.as_ref() {
             Some(sessions) => sessions
                 .selected_proc_routes(&observer)
@@ -1060,7 +1056,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         prepared: &mut PreparedSelectedCallerRelationship,
         observer: &DreamPid,
-        sessions: &mut Option<std::sync::RwLockWriteGuard<'_, dreamvm_trace::registry::SessionMap>>,
+        sessions: &mut Option<dreamvm_bif_erlang::vm_registries::TraceSessionWriteGuard<'_>>,
         permit: Option<&dreamvm_resources::trace_lifecycle::TraceLifecyclePermit>,
         call: &mut Option<dreamvm_interp::ResidentProcessBifCall>,
         result: &dreamvm_term::AtomIndex,
@@ -4624,7 +4620,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
         };
-        terminal.cleanup.active_completion = Some(completion);
+        terminal.cleanup.set_active_completion(completion);
         terminal.cleanup.active_reason_replacement = None;
         terminal.cleanup.active_status_replacement = Some(ExitStatusReason { is_normal: false });
         terminal.selected_prefix_drained = false;

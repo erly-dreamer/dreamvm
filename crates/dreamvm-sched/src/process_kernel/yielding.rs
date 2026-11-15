@@ -1402,10 +1402,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             let mut built = Some(built);
             let mut displaced = None;
             let mut displaced_ports = None;
-            let mut sessions = vm
-                .trace
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut sessions = vm.trace_write();
             let reservation = match sessions.reserve_selected_tracee(request.session_id, 0) {
                 Ok(reservation) => reservation,
                 Err(Rejection::Allocation) => return Err(YieldingResumeFailure::Allocation),

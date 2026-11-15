@@ -90,6 +90,17 @@ impl Drop for SelectedPortLiveReservation {
     }
 }
 
+#[repr(align(64))]
+struct CacheAligned<T>(T);
+
+impl<T> std::ops::Deref for CacheAligned<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Generator for local numeric port identifiers.
 ///
 /// Clones share one atomic sequence, so every scheduler in a VM can allocate
@@ -99,7 +110,7 @@ impl Drop for SelectedPortLiveReservation {
 /// counter in `erl_port.c`. DREAM mirrors this with a simple `AtomicU64`.
 #[derive(Clone)]
 pub struct PortIdGenerator {
-    next_id: Arc<AtomicU64>,
+    next_id: Arc<CacheAligned<AtomicU64>>,
 
     live: Arc<Mutex<SelectedLivePorts>>,
 }
@@ -108,7 +119,7 @@ impl PortIdGenerator {
     /// Create a generator whose first issued ID is one.
     pub fn new() -> Self {
         Self {
-            next_id: Arc::new(AtomicU64::new(1)),
+            next_id: Arc::new(CacheAligned(AtomicU64::new(1))),
 
             live: Arc::new(Mutex::new(SelectedLivePorts::default())),
         }

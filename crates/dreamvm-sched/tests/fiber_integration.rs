@@ -171,7 +171,7 @@ fn install_receive_trace(
         })
         .expect("receive tracee is resident");
     let vm = sched.vm_registries();
-    let mut trace = vm.trace.write().expect("canonical trace registry");
+    let mut trace = vm.trace_write();
     let reservation = trace
         .reserve_selected_tracee(0, 1)
         .expect("admit receive association");

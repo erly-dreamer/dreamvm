@@ -322,7 +322,7 @@ impl Scenario {
             })
             .expect("send tracee is resident");
         let vm = self.scheduler.vm_registries();
-        let mut trace = vm.trace.write().expect("trace registry");
+        let mut trace = vm.trace_write();
         let reservation = trace
             .reserve_selected_tracee(0, 1)
             .expect("reserve selected tracee");

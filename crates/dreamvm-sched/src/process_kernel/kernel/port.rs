@@ -697,10 +697,7 @@ impl ProcessKernel {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 match prepared.prepare_host(handle) {
                     Ok(completed) => {
-                        let sessions = vm
-                            .trace
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let sessions = vm.trace_write();
                         // Inheritance was published under its original guard,
                         // before callbacks. This guard fences only actual Live.
                         let port = completed.commit();
@@ -763,10 +760,7 @@ impl ProcessKernel {
             let start = source.port_start.as_ref().expect("same completed start");
             if start.error.is_some() || start.host_panicked {
                 let vm = self.vm_registries.as_ref().expect("same birth VM");
-                let mut sessions = vm
-                    .trace
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut sessions = vm.trace_write();
                 sessions.retire_failed_selected_port_trace_birth(
                     source.port_birth.as_mut().expect("same failed birth"),
                     table.identity_domain(),
@@ -4078,10 +4072,7 @@ impl ProcessKernel {
         let mut first = None;
         let mut accepted = false;
         let outcome = {
-            let mut sessions = vm
-                .trace
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut sessions = vm.trace_write();
             let mut prepare = || {
                 // Activation requires every canonical withdrawal to hold this
                 // same guard. The Live observation cannot escape that fence.

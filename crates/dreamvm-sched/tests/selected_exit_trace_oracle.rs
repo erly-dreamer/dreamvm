@@ -114,10 +114,7 @@ fn run_fixture_exit(
         .expect("tracee remains resident before its first slot");
     {
         let registries = scheduler.vm_registries();
-        let mut trace = registries
-            .trace
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut trace = registries.trace_write();
         let reservation = trace
             .reserve_selected_tracee(0, 1)
             .expect("reserve selected tracee");

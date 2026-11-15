@@ -924,7 +924,7 @@ fn taskless_system_gc_publishes_trace_and_reply() {
         })
         .expect("taskless tracee remains present");
     let vm = sched.vm_registries();
-    let mut sessions = vm.trace.write().expect("trace sessions");
+    let mut sessions = vm.trace_write();
     let reservation = sessions
         .reserve_selected_tracee(0, 1)
         .expect("reserve tracee");

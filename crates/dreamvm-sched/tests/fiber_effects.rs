@@ -235,10 +235,7 @@ fn take_call_server_message(messages: &CallServerMessages) -> Option<dreamvm_ter
 fn install_send_trace(sched: &mut Scheduler, tracee: &DreamPid, tracer: &DreamPid) {
     let flags = dreamvm_trace::flags::TRACE_SEND;
     let vm = sched.vm_registries();
-    let mut sessions = vm
-        .trace
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sessions = vm.trace_write();
     let reservation = sessions
         .reserve_selected_tracee(0, 1)
         .expect("reserve send tracee");

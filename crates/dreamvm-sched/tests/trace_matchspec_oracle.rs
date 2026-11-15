@@ -159,7 +159,7 @@ fn run_scenario_with_flags(ms_term: Term, flags: u32) -> Vec<Term> {
     // walk resolves the per-session tracer (mirrors erlang:trace/3).
     {
         let vm = sched.vm_registries();
-        let mut map = vm.trace.write().unwrap();
+        let mut map = vm.trace_write();
         publish_tracee(&mut map, &tracee_pid, &tracer_pid, flags);
     }
 
@@ -652,7 +652,7 @@ fn oracle_enable_trace_cross_process_sets_target_flags() {
         .expect("tracee exists");
     {
         let vm = sched.vm_registries();
-        let mut map = vm.trace.write().unwrap();
+        let mut map = vm.trace_write();
         publish_tracee(
             &mut map,
             &tracee_pid,
@@ -940,7 +940,7 @@ fn run_boom(entry_fn: &str) -> Vec<Term> {
         .expect("tracee exists");
     {
         let vm = sched.vm_registries();
-        let mut map = vm.trace.write().unwrap();
+        let mut map = vm.trace_write();
         publish_tracee(
             &mut map,
             &tracee_pid,

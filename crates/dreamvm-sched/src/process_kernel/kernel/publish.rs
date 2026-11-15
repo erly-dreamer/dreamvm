@@ -1463,11 +1463,7 @@ impl ProcessKernel {
             *operation.delivery_mut() = Some(delivery);
         }
         let vm = self.vm_registries.as_ref().map(Arc::clone);
-        let mut sessions = vm.as_ref().map(|vm| {
-            vm.trace
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
+        let mut sessions = vm.as_ref().map(|vm| vm.trace_write());
         let mut birth = None;
         if let Some(Ok(port)) = operation.result_identity()
             && sessions

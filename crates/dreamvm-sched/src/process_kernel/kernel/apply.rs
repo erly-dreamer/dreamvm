@@ -1015,7 +1015,7 @@ impl ProcessKernel {
                     completion,
                     incident,
                 }) => {
-                    cleanup.active_completion = Some(completion);
+                    cleanup.set_active_completion(completion);
                     (
                         Some(reason),
                         force_immediate,

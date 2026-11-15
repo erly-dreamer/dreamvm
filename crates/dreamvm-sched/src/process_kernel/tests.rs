@@ -837,7 +837,7 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
 
             let tracer = scheduler.kernel.spawn_resident(SpawnOpts::default());
             let vm = scheduler.vm_registries();
-            let mut sessions = vm.trace.write().expect("test trace registry");
+            let mut sessions = vm.trace_write();
             let reservation = sessions
                 .reserve_selected_tracee(SESSION_DEFAULT, 1)
                 .expect("test receive membership reserves");
@@ -2511,7 +2511,7 @@ fn receive_trace_batch_settles_before_bound_owner_migration() {
     let tracer = scheduler.kernel.spawn_resident(SpawnOpts::default());
     {
         let vm = scheduler.vm_registries();
-        let mut sessions = vm.trace.write().unwrap();
+        let mut sessions = vm.trace_write();
         let reservation = sessions
             .reserve_selected_tracee(SESSION_DEFAULT, 1)
             .unwrap();
@@ -2799,7 +2799,7 @@ fn selected_native_receive_trace_settles_before_next_arrival() {
         .expect("qualified original test VM clock"),
     );
     {
-        let mut sessions = vm.trace.write().expect("test trace registry");
+        let mut sessions = vm.trace_write();
         for target in [&taskless, &host] {
             let reservation = sessions
                 .reserve_selected_tracee(SESSION_DEFAULT, 1)
@@ -9285,7 +9285,7 @@ fn native_literal_release_keeps_major_progress_and_complete_dictionary_roots() {
             use dreamvm_trace::registry::{
                 SESSION_DEFAULT, SelectedTraceDestination, SelectedTraceeAssociation,
             };
-            let mut sessions = vm.trace.write().unwrap();
+            let mut sessions = vm.trace_write();
             let reservation = sessions
                 .reserve_selected_tracee(SESSION_DEFAULT, 1)
                 .unwrap();

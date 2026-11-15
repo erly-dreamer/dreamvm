@@ -4098,11 +4098,7 @@ impl ProcessKernel {
                 None
             };
             #[cfg(feature = "beam")]
-            let mut trace_sessions = trace_vm.as_ref().map(|vm| {
-                vm.trace
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            });
+            let mut trace_sessions = trace_vm.as_ref().map(|vm| vm.trace_write());
             #[cfg(feature = "beam")]
             let prepared_inheritance = if let Some(inheritance) = link_snapshot
                 .as_ref()

@@ -5190,9 +5190,7 @@ impl Scheduler {
         let mut sessions = self
             .env
             .vm_registries
-            .trace
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .trace_write();
         let mut trace =
             {
                 let (table, reason) = prepared.trace_source();
@@ -5641,9 +5639,7 @@ impl Scheduler {
         let sessions = self
             .env
             .vm_registries
-            .trace
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .trace_write();
         let registry = self.kernel.state().name_registry_handle();
         let mut registry = registry
             .write()
@@ -5843,9 +5839,7 @@ impl Scheduler {
                 let sessions = self
                     .env
                     .vm_registries
-                    .trace
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .trace_write();
                 let domain = self.io.port_table.identity_domain().clone();
                 let identity =
                     dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&original, &domain)
@@ -5974,9 +5968,7 @@ impl Scheduler {
                 let sessions = self
                     .env
                     .vm_registries
-                    .trace
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .trace_write();
                 let domain = self.io.port_table.identity_domain().clone();
                 let identity =
                     dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
@@ -6098,19 +6090,7 @@ impl Scheduler {
             }
         }
         if outcome.is_none() {
-            struct HomeConnectWake(Arc<tokio::sync::Notify>);
-            impl std::task::Wake for HomeConnectWake {
-                fn wake(self: Arc<Self>) {
-                    self.0.notify_one();
-                }
-                fn wake_by_ref(self: &Arc<Self>) {
-                    self.0.notify_one();
-                }
-            }
-            let waker = std::task::Waker::from(Arc::new(HomeConnectWake(Arc::clone(
-                &self.io.sched_inbox_notify,
-            ))));
-            let mut context = std::task::Context::from_waker(&waker);
+            let mut context = std::task::Context::from_waker(&self.io.sched_inbox_waker);
             match std::pin::Pin::new(&mut wait).poll(&mut context) {
                 std::task::Poll::Pending => {
                     return Err(Call::ConnectAwait {
@@ -6849,9 +6829,7 @@ impl Scheduler {
                 let mut sessions = self
                     .env
                     .vm_registries
-                    .trace
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    .trace_write();
                 let domain = prepared.table_for_traces().identity_domain().clone();
                 let identity =
                     dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
@@ -7393,8 +7371,14 @@ impl Scheduler {
                         // its caller envelope, including truncated commands.
                         // Restore this exact prepared source to the Home head
                         // so queued In and input callbacks complete before driver entry.
-                        let needs_input = (preparation.flat_receive_command_bytes().is_some()
-                            || preparation.outputv_receive_command().is_some())
+                        let needs_input = self
+                            .env
+                            .vm_registries
+                            .active_port_trace_sessions
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            != 0
+                            && (preparation.flat_receive_command_bytes().is_some()
+                                || preparation.outputv_receive_command().is_some())
                             && {
                                 let sessions = self
                                     .env
@@ -7615,9 +7599,7 @@ impl Scheduler {
             let sessions = self
                 .env
                 .vm_registries
-                .trace
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .trace_write();
             // Prepare before commit, but use the actual insertion outcome:
             // another original producer may already hold its own graph credit.
             let mut trace = match self.kernel.prepare_port_process_trace(
@@ -7684,9 +7666,7 @@ impl Scheduler {
             let sessions = self
                 .env
                 .vm_registries
-                .trace
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .trace_write();
             let domain = prepared.table_for_traces().identity_domain().clone();
             let identity =
                 dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(port, &domain)
@@ -8106,7 +8086,15 @@ impl Scheduler {
             self.io.port_table.identity_domain(),
         )
         .ok_or(None)?;
-        let has_trace = {
+        let has_trace = if self
+            .env
+            .vm_registries
+            .active_port_trace_sessions
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+        {
+            false
+        } else {
             let sessions = self
                 .env
                 .vm_registries
@@ -16197,9 +16185,7 @@ impl Scheduler {
         let mut sessions = self
             .env
             .vm_registries
-            .trace
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .trace_write();
         let mut trace = match self.kernel.prepare_port_close_trace(
             &mut self.io.port_table,
             &mut sessions,
@@ -16495,9 +16481,6 @@ impl Scheduler {
             return;
         }
 
-        let wake = self.io.trap_completion_waker.clone();
-        let mut context = std::task::Context::from_waker(&wake);
-
         for pid in self.kernel.pids_with_pending_traps() {
             // Terminal custody owns cancellation of this same pending future.
             // A retained Closing body must not enter an ordinary BEAM loan or
@@ -16563,8 +16546,10 @@ impl Scheduler {
 
             // Poll under one scoped resident visit. The future stages effects;
             // the scheduler applies them after the visit returns.
+            let trap_waker = &self.io.trap_completion_waker;
             let polled = self.kernel.with_resident_mut(&pid, |proc| {
                 let fut = proc.pending_trap.as_mut()?;
+                let mut context = std::task::Context::from_waker(trap_waker);
                 // `TrapFuture = Pin<Box<dyn Future>>`. `as_mut()` gives
                 // `Pin<&mut dyn Future>`, which implements `Future::poll`.
                 Some(fut.as_mut().poll(&mut context))
@@ -18187,9 +18172,6 @@ impl Scheduler {
             return;
         }
 
-        let wake = self.io.trap_completion_waker.clone();
-        let mut context = std::task::Context::from_waker(&wake);
-
         // A mailbox-awaiting process (`TrapWaiting` plus `mailbox_await`,
         // no `pending_trap`) interrupted by an exit signal. Poll-once analog of
         // the trap path: scan the inbox once. A queued match delivers
@@ -18204,8 +18186,10 @@ impl Scheduler {
         // `resume_completed_traps` (#47): a completed future's outer body
         // builds its result term during this poll, so it must allocate
         // into the resuming process's young region, not off-slot.
+        let trap_waker = &self.io.trap_completion_waker;
         let Some(polled) = self.kernel.with_resident_mut(pid, |proc| {
             if let Some(fut) = proc.pending_trap.as_mut() {
+                let mut context = std::task::Context::from_waker(trap_waker);
                 fut.as_mut().poll(&mut context)
             } else {
                 // No trap installed (a `TrapWaiting` park owned by the

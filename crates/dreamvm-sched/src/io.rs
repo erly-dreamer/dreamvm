@@ -771,6 +771,10 @@ pub struct SchedulerIo {
     pub socket_delivery_notify: Arc<tokio::sync::Notify>,
     /// One stable rootless waker for this home's original trap notification.
     pub trap_completion_waker: std::task::Waker,
+    /// Cached waker notifying this scheduler's inbox wait handle.
+    pub sched_inbox_waker: std::task::Waker,
+    /// Cached waker ringing this scheduler's doorbell and notifying its inbox.
+    pub autoload_retry_waker: std::task::Waker,
 
     /// Pending halt code from `init:stop/{0,1}` or `init:reboot/0`.
     ///
@@ -1176,6 +1180,18 @@ impl std::task::Wake for TrapCompletionWake {
     }
 }
 
+struct SchedInboxWake(Arc<tokio::sync::Notify>);
+
+impl std::task::Wake for SchedInboxWake {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
 impl SchedulerIo {
     /// Lend the two BIF-owned mutable fields alongside the remaining actual
     /// pending stages for a pure native quiet poll.
@@ -1238,6 +1254,12 @@ impl SchedulerIo {
         let socket_delivery_notify = Arc::new(tokio::sync::Notify::new());
         let trap_completion_waker = std::task::Waker::from(Arc::new(TrapCompletionWake {
             notify: Arc::clone(&socket_delivery_notify),
+            doorbell: Arc::clone(&doorbell),
+        }));
+        let sched_inbox_waker =
+            std::task::Waker::from(Arc::new(SchedInboxWake(Arc::clone(&sched_inbox_notify))));
+        let autoload_retry_waker = std::task::Waker::from(Arc::new(TrapCompletionWake {
+            notify: Arc::clone(&sched_inbox_notify),
             doorbell: Arc::clone(&doorbell),
         }));
 
@@ -1322,6 +1344,8 @@ impl SchedulerIo {
             pending_inet_control_quiescence: None,
             socket_delivery_notify,
             trap_completion_waker,
+            sched_inbox_waker,
+            autoload_retry_waker,
             pending_halt: None,
             pending_node_termination: None,
             halt_drain: None,

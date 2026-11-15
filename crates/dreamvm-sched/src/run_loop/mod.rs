@@ -180,9 +180,7 @@ fn shutdown_retire_ports(
         .expect("shutdown retains its original local owner")
     {
         let mut sessions = vm
-            .trace
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .trace_write();
         let identity = dreamvm_trace::registry::SelectedPortTraceIdentity::qualify(&port, &domain)
             .expect("shutdown retains the original full Port domain");
         let mut retirement = if sessions.has_selected_port_trace(&identity, &domain) {
@@ -1137,7 +1135,12 @@ fn clear_consumed_gc_seat(seat: &mut GcRetrySeat) {
 
 // Original post-dispatch outcome custody; the GC phase and snapshot stay intact.
 pub(crate) struct GcRetrySeatFlight {
-    pending: Option<PendingGcFlight>,
+    pending: Option<
+        allocator_api2::boxed::Box<
+            [Option<PendingGcFlight>; 1],
+            dreamvm_alloc::OriginAllocator,
+        >,
+    >,
 }
 #[allow(
     clippy::large_enum_variant,
@@ -1169,6 +1172,12 @@ pub(crate) struct GcRetrySeatForward {
         dreamvm_interp::InterpErrorForward,
         dreamvm_interp::InterpErrorInverse,
     )>,
+    flight_box: Option<
+        allocator_api2::boxed::Box<
+            [Option<PendingGcFlight>; 1],
+            dreamvm_alloc::OriginAllocator,
+        >,
+    >,
 }
 pub(crate) struct GcRetrySeatInverse {
     original: GcRetrySeat,
@@ -1188,14 +1197,24 @@ impl GcRetrySeatForward {
             Some(Err(error)) => Some(error.prepare_owner_transfer_storage(scope, lease)?),
             _ => None,
         };
-        Ok(Self { error })
+        let flight_box = if original[0].is_some() {
+            Some(
+                allocator_api2::boxed::Box::try_new_in([None], dreamvm_alloc::capture_allocator())
+                    .map_err(|_| {
+                        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation
+                    })?,
+            )
+        } else {
+            None
+        };
+        Ok(Self { error, flight_box })
     }
     pub(crate) fn withdraw(
         self,
         mut original: GcRetrySeat,
     ) -> (GcRetrySeatFlight, GcRetrySeatInverse) {
         let mut inverse = None;
-        let pending = original[0].take().map(|pending| {
+        let pending_value = original[0].take().map(|pending| {
             let pending = match pending {
                 PendingGc::PostDispatch(pending) => pending,
                 PendingGc::SystemTask(pending) => return PendingGcFlight::SystemTask(pending),
@@ -1228,6 +1247,14 @@ impl GcRetrySeatForward {
                 state,
             })
         });
+        let pending = match (pending_value, self.flight_box) {
+            (Some(value), Some(mut flight_box)) => {
+                flight_box[0] = Some(value);
+                Some(flight_box)
+            }
+            (None, None) => None,
+            _ => panic!("original GC outcome and preadmitted flight storage must match"),
+        };
         (
             GcRetrySeatFlight { pending },
             GcRetrySeatInverse {
@@ -1257,7 +1284,8 @@ impl GcRetrySeatFlight {
         };
         let error = match self
             .pending
-            .as_ref()
+            .as_deref()
+            .and_then(|[slot]| slot.as_ref())
             .and_then(PendingGcFlight::post_dispatch)
             .and_then(|pending| pending.result.as_ref())
         {
@@ -1273,7 +1301,8 @@ impl GcRetrySeatFlight {
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         if let Some(Err(error)) = self
             .pending
-            .as_ref()
+            .as_deref()
+            .and_then(|[slot]| slot.as_ref())
             .and_then(PendingGcFlight::post_dispatch)
             .and_then(|pending| pending.result.as_ref())
         {
@@ -1287,7 +1316,8 @@ impl GcRetrySeatFlight {
             error,
         } = storage;
         assert!(original[0].is_none());
-        original[0] = self.pending.map(|pending| {
+        let pending_value = self.pending.and_then(|mut flight_box| flight_box[0].take());
+        original[0] = pending_value.map(|pending| {
             let pending = match pending {
                 PendingGcFlight::PostDispatch(pending) => pending,
                 PendingGcFlight::SystemTask(pending) => return PendingGc::SystemTask(pending),
@@ -4432,6 +4462,9 @@ fn plan_running_gc_roots(
 /// They contain no resident word or lease and stay on the calling thread.
 struct VmGlobalGuard {
     _accounting: dreamvm_alloc::AccountingScopeGuard,
+    trace_lifecycle: Arc<dreamvm_resources::trace_lifecycle::TraceLifecycleControl>,
+    msacc_phase: Option<dreamvm_bif_erlang::msacc::HomePhaseScope>,
+    cpu_guard: Option<dreamvm_resources::runtime_metrics::UserCpuScope>,
     vm: Option<Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>>,
     clock: Option<Arc<dreamvm_timer::VirtualClock>>,
     vm_clock: Option<Arc<dreamvm_timer::VmClock>>,
@@ -4518,11 +4551,18 @@ impl std::ops::DerefMut for SchedulerDriveContext<'_> {
 }
 
 impl VmGlobalGuard {
-    fn snapshot(accounting: &dreamvm_alloc::VmAccounting) -> Self {
+    fn snapshot(
+        accounting: &dreamvm_alloc::VmAccounting,
+        trace_lifecycle: Arc<dreamvm_resources::trace_lifecycle::TraceLifecycleControl>,
+    ) -> Self {
+        let accounting_guard = accounting
+            .context(dreamvm_alloc::AllocationCategory::Other)
+            .enter();
         Self {
-            _accounting: accounting
-                .context(dreamvm_alloc::AllocationCategory::Other)
-                .enter(),
+            _accounting: accounting_guard,
+            trace_lifecycle,
+            msacc_phase: None,
+            cpu_guard: None,
             vm: dreamvm_bif_erlang::vm_registries::snapshot_current_vm(),
             clock: dreamvm_timer::snapshot_virtual_clock(),
             vm_clock: dreamvm_timer::snapshot_vm_clock(),
@@ -4543,6 +4583,9 @@ impl VmGlobalGuard {
 
 impl Drop for VmGlobalGuard {
     fn drop(&mut self) {
+        self.trace_lifecycle.flush_wake_after_restore();
+        drop(self.cpu_guard.take());
+        drop(self.msacc_phase.take());
         dreamvm_bif_erlang::vm_registries::restore_current_vm(self.vm.take());
         dreamvm_timer::restore_vm_clock(self.vm_clock.take());
         match self.clock.take() {
@@ -5908,7 +5951,10 @@ impl Scheduler {
     /// registry set/clear cycle on every process slot. The test path
     /// (`run_one`) installs its own guard internally.
     fn install_vm_globals(&self) -> VmGlobalGuard {
-        let guard = VmGlobalGuard::snapshot(&self.env.vm_registries.memory_accounting);
+        let mut guard = VmGlobalGuard::snapshot(
+            &self.env.vm_registries.memory_accounting,
+            Arc::clone(&self.env.trace_lifecycle),
+        );
         dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
         dreamvm_timer::set_vm_clock(Arc::clone(&self.env.vm_registries.clock));
         // Pillar-3 virtual clock: only a test-capability VM installs one, so a
@@ -5948,6 +5994,15 @@ impl Scheduler {
             &self.env.vm_registries.blocking_pool,
         ));
         async_bif::set_current_vm_state(Arc::clone(&self.async_bif_vm_state));
+        guard.msacc_phase = Some(dreamvm_bif_erlang::msacc::HomePhaseScope::enter(
+            &self.env.vm_registries,
+            self.id.get(),
+            dreamvm_bif_erlang::msacc::MsaccState::Other,
+        ));
+        guard.cpu_guard = Some(dreamvm_resources::runtime_metrics::UserCpuScope::enter(
+            &self.env.vm_registries.runtime_metrics,
+            thread_user_cpu_us,
+        ));
         guard
     }
 
@@ -6281,40 +6336,40 @@ impl Scheduler {
     }
 
     fn run_one_slot(&mut self, outer_drive_loop: bool) -> RunResult {
-        let msacc_phase = dreamvm_bif_erlang::msacc::HomePhaseScope::enter(
-            Arc::clone(&self.env.vm_registries),
-            self.id.get(),
-            dreamvm_bif_erlang::msacc::MsaccState::Other,
-        );
-        let _cpu_guard = dreamvm_resources::runtime_metrics::UserCpuScope::enter(
-            Arc::clone(&self.env.vm_registries.runtime_metrics),
-            thread_user_cpu_us,
-        );
-        let _capacity_release_wake_guard = self.process_capacity_release_wake_guard();
-        // This guard is declared before every slot loan, so all leases and
-        // source retirement restore before a notification invokes a waker.
-        struct RestoredLifecycleWake(
-            std::sync::Arc<dreamvm_resources::trace_lifecycle::TraceLifecycleControl>,
-        );
-        impl Drop for RestoredLifecycleWake {
+        struct ResetHomePhaseOnExit;
+        impl Drop for ResetHomePhaseOnExit {
             fn drop(&mut self) {
-                self.0.flush_wake_after_restore();
+                dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(
+                    dreamvm_bif_erlang::msacc::MsaccState::Other,
+                );
             }
         }
-        let _trace_lifecycle_wake =
-            RestoredLifecycleWake(std::sync::Arc::clone(&self.env.trace_lifecycle));
         let _vm_global_guard = if !outer_drive_loop {
             Some(self.install_vm_globals())
         } else {
             None
         };
+        let _reset_msacc_phase = ResetHomePhaseOnExit;
+        let _capacity_release_wake_guard = self.process_capacity_release_wake_guard();
+        let result = self.run_one_slot_body(outer_drive_loop);
+        self.env.trace_lifecycle.flush_wake_after_restore();
+        result
+    }
+
+    fn run_one_slot_body(&mut self, outer_drive_loop: bool) -> RunResult {
         self.kernel
             .claim_resident_home()
             .expect("a scheduler run entry keeps its fixed Store home");
 
         // A refused correction leaves the original offset unchanged. Its due
-        // owner remains eligible on the next scheduler turn.
-        let _ = self.kernel.service_vm_clock_correction();
+        // owner remains eligible on the next scheduler turn. Batch host-clock
+        // polling across 64 outer-loop fast slots so steady message turns skip
+        // the RwLock read + clock_gettime syscall.
+        if (!outer_drive_loop || (self.logical_slot_clock & 63) == 0)
+            && !self.env.vm_registries.virtual_clock.is_enabled()
+        {
+            let _ = self.kernel.service_vm_clock_correction();
+        }
 
         // A retry restored during this external scheduler call must cross a
         // real scheduling boundary before it is polled again. Retain only its
@@ -6432,7 +6487,7 @@ impl Scheduler {
                 // A plain increment on this scheduler's own thread; no atomics.
                 self.logical_slot_clock = self.logical_slot_clock.wrapping_add(1);
 
-                msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Aux);
+                dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(dreamvm_bif_erlang::msacc::MsaccState::Aux);
 
                 {
                     // Crashdump requests originate off-thread, but every local
@@ -6707,7 +6762,7 @@ impl Scheduler {
                     // and active BEAM execution together. A stale token is therefore
                     // rejected at the authority boundary instead of becoming a
                     // separate ghost-pid recovery path.
-                    msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
+                    dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
                     if let Some(reason) = self.io.pending_node_termination.take() {
                         return RunResult::NodeTerminated(reason);
                     }
@@ -6834,9 +6889,9 @@ impl Scheduler {
                     task.interp.ip = timeout_ip;
                 }
                 let erl_pid = active_kernel.process().pid.clone();
-                let _call_time_slot = dreamvm_bif_erlang::trace::SelectedCallTimeSlot::enter(
-                    std::sync::Arc::clone(&slot.env.vm_registries),
-                    erl_pid.clone(),
+                let _call_time_slot = dreamvm_bif_erlang::trace::SelectedCallTimeSlot::try_enter(
+                    &slot.env.vm_registries,
+                    &erl_pid,
                 );
                 let long_schedule_timing_on =
                     dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(
@@ -7920,7 +7975,7 @@ impl Scheduler {
                             );
                         }
 
-                        msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Emulator);
+                        dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(dreamvm_bif_erlang::msacc::MsaccState::Emulator);
                         slot_timing_on = long_schedule_timing_on;
 
                         if let Some(pending) = task.pending_fiber_relationship.take() {
@@ -11382,7 +11437,7 @@ impl Scheduler {
                             .unwrap_or(task.module.as_ref());
                         selected_system_monitor_mfa_at_ip(module, post_slot_ip)
                     });
-                    msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
+                    dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
 
                     // Fold the original interpreter's visible slot receipt once.
                     // Virtual send work shortens the slot but is excluded from
@@ -11996,7 +12051,7 @@ impl Scheduler {
                         && dreamvm_bif_erlang::trace::system_monitor_gc_on(&slot.env.vm_registries);
                     let gc_start = gc_timing_on.then(std::time::Instant::now);
                     if will_gc {
-                        msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Gc);
+                        dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(dreamvm_bif_erlang::msacc::MsaccState::Gc);
                     }
 
                     // Updated inside the `proc` borrow via a Cell so the `emit_gc_event`
@@ -12272,7 +12327,7 @@ impl Scheduler {
                             gc_elapsed = start.elapsed();
                         }
                         gc_did_run = did_gc_cell.get();
-                        msacc_phase.set_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
+                        dreamvm_bif_erlang::msacc::HomePhaseScope::set_current_phase(dreamvm_bif_erlang::msacc::MsaccState::Other);
                     }
 
                     {
@@ -13099,7 +13154,10 @@ impl Scheduler {
                 if let Some(request) = native_step.borrow_mut().take() {
                     assert!(matches!(&driven, Ok(Some(_))));
                     let scope = process_accounting.enter();
-                    let started = std::time::Instant::now();
+                    let timing_on = dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(
+                        &query_environment.vm_registries,
+                    );
+                    let started = timing_on.then(std::time::Instant::now);
                     continuation.4 = request.slot_steps();
                     let outcome = kernel
                         .drive_native_local_call(
@@ -13111,7 +13169,9 @@ impl Scheduler {
                         )
                         .expect("a native boundary retains its exact selected resident");
                     drop(scope);
-                    continuation.3 += started.elapsed();
+                    if let Some(started) = started {
+                        continuation.3 += started.elapsed();
+                    }
                     same_slot_native_settlement = settle_restored_native_outcome(
                         outcome,
                         &continuation.0,
@@ -13528,6 +13588,25 @@ impl Scheduler {
             self.on_load_terminal_effects.push_back(effect);
             self.drive_runnable_on_load_terminal_effect();
         }
+        if !matches!(&post_effect, PostBeamSlotEffect::None) {
+            self.finish_selected_system_slot_post_effect(post_effect, &mut slot_result);
+        }
+        self.drain_spawn_intents();
+        // Slot-local signal producers can nominate a lifecycle-only peer
+        // while the running BEAM resident is withdrawn. Service those
+        // nominations only after `drive_next_beam` has consumed that lease,
+        // so taskless and Rust-host work remains off every BEAM run lane.
+        self.drain_resident_signal_wakeups();
+        slot_result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_selected_system_slot_post_effect(
+        &mut self,
+        post_effect: PostBeamSlotEffect,
+        slot_result: &mut RunResult,
+    ) {
         match post_effect {
             PostBeamSlotEffect::None => {}
             PostBeamSlotEffect::ApplyResult { pid, result } => {
@@ -13570,7 +13649,7 @@ impl Scheduler {
                         self.kernel
                             .resume_beam_after_autoload(&pid, None)
                             .expect("autoload completion retains Store identity");
-                        slot_result = RunResult::Yielded(pid);
+                        *slot_result = RunResult::Yielded(pid);
                     }
 
                     AutoloadRequest::Failed(AutoloadFailure::Failed(detail)) => {
@@ -13583,7 +13662,7 @@ impl Scheduler {
                         self.kernel
                             .resume_beam_after_autoload(&pid, Some(module))
                             .expect("autoload failure retains Store identity");
-                        slot_result = RunResult::Yielded(pid);
+                        *slot_result = RunResult::Yielded(pid);
                     }
                 }
             }
@@ -13600,13 +13679,6 @@ impl Scheduler {
                 self.start_selected_fiber_resolver(fiber, request);
             }
         }
-        self.drain_spawn_intents();
-        // Slot-local signal producers can nominate a lifecycle-only peer
-        // while the running BEAM resident is withdrawn. Service those
-        // nominations only after `drive_next_beam` has consumed that lease,
-        // so taskless and Rust-host work remains off every BEAM run lane.
-        self.drain_resident_signal_wakeups();
-        slot_result
     }
 
     /// Whether selected callback or trace-barrier work requires another pass.
@@ -13684,7 +13756,7 @@ impl Scheduler {
         #[cfg(feature = "test-observability")]
         self.work_observation.record_park_attempt();
         let _msacc_phase = dreamvm_bif_erlang::msacc::HomePhaseScope::enter(
-            Arc::clone(&self.env.vm_registries),
+            &self.env.vm_registries,
             self.id.get(),
             dreamvm_bif_erlang::msacc::MsaccState::Sleep,
         );
@@ -13865,7 +13937,7 @@ impl Scheduler {
         }
 
         let _msacc_phase = dreamvm_bif_erlang::msacc::HomePhaseScope::enter(
-            Arc::clone(&self.env.vm_registries),
+            &self.env.vm_registries,
             self.id.get(),
             dreamvm_bif_erlang::msacc::MsaccState::Sleep,
         );
@@ -13911,7 +13983,7 @@ impl Scheduler {
         #[cfg(feature = "test-observability")]
         self.work_observation.record_park_attempt();
         let _msacc_phase = dreamvm_bif_erlang::msacc::HomePhaseScope::enter(
-            Arc::clone(&self.env.vm_registries),
+            &self.env.vm_registries,
             self.id.get(),
             dreamvm_bif_erlang::msacc::MsaccState::Sleep,
         );

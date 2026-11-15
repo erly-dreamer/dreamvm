@@ -146,7 +146,7 @@ fn run_spawn_link_scenario() -> Vec<Term> {
 
     {
         let vm = sched.vm_registries();
-        let mut registries = vm.trace.write().expect("trace registry");
+        let mut registries = vm.trace_write();
         publish_tracee(
             &mut registries,
             &root_pid,

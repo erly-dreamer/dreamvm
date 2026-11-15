@@ -54,11 +54,23 @@ use dreamvm_fiber::FiberFuture;
 thread_local! {
     // ThreadId is an immutable, destructor-free observation. The store still
     // compares it with its separately bound home on every checked access.
-    static CURRENT_THREAD_ID: ThreadId = std::thread::current().id();
+    static CURRENT_THREAD_ID: std::cell::Cell<Option<ThreadId>> = const { std::cell::Cell::new(None) };
 }
 
+#[inline]
 fn current_thread_id() -> ThreadId {
-    CURRENT_THREAD_ID.with(|id| *id)
+    CURRENT_THREAD_ID.with(|cell| match cell.get() {
+        Some(id) => id,
+        None => init_current_thread_id(cell),
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn init_current_thread_id(cell: &std::cell::Cell<Option<ThreadId>>) -> ThreadId {
+    let id = std::thread::current().id();
+    cell.set(Some(id));
+    id
 }
 
 const RESCHEDULE_LOW: u8 = 8;
@@ -1795,6 +1807,12 @@ pub(crate) struct ResidentBodyOwnerMetadata {
 }
 
 #[cfg(feature = "beam")]
+const _: () = assert!(
+    std::mem::size_of::<ResidentBodyOwnerMetadata>()
+        <= 512 + std::mem::size_of::<dreamvm_process::ProcessOwnerTransfer>()
+);
+
+#[cfg(feature = "beam")]
 impl ResidentBodyOwnerOriginalMetadata {
     fn into_contents(
         self,
@@ -2492,7 +2510,7 @@ impl ResidentStore {
         let _: &Vec<ResidentSlot> = arena;
         let _: &SlotId = free_head;
         let _: &[Lane; 3] = lanes;
-        let _: &Arc<AtomicUsize> = queued_depth;
+        let _: &Arc<CacheAligned<AtomicUsize>> = queued_depth;
         let _: &LeaseGeneration = next_lease_generation;
         let _: &ResidentGeneration = next_resident_generation;
         let _: &Option<RecoveryMarker> = recovery;
@@ -3697,12 +3715,23 @@ impl PreparedResidentSeat<'_> {
 
 /// Synchronized read-only projection of one Store's queued membership.
 ///
+#[repr(align(64))]
+pub(crate) struct CacheAligned<T>(pub(crate) T);
+
+impl<T> std::ops::Deref for CacheAligned<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Sibling schedulers may sample this count for VM statistics, but only the
 /// Store home mutates lane links or the corresponding counter.
 #[derive(Clone)]
 #[cfg(any(test, feature = "beam"))]
 pub(crate) struct ResidentRunQueueObserver {
-    depth: Arc<AtomicUsize>,
+    depth: Arc<CacheAligned<AtomicUsize>>,
 }
 
 #[cfg(any(test, feature = "beam"))]
@@ -3723,7 +3752,7 @@ pub(crate) struct ResidentStore {
     arena: Vec<ResidentSlot>,
     free_head: SlotId,
     lanes: [Lane; 3],
-    queued_depth: Arc<AtomicUsize>,
+    queued_depth: Arc<CacheAligned<AtomicUsize>>,
     next_lease_generation: LeaseGeneration,
     next_resident_generation: ResidentGeneration,
     recovery: Option<RecoveryMarker>,
@@ -4564,6 +4593,7 @@ impl ResidentStore {
             free_next: self.free_head,
         };
         self.free_head = source.address.slot;
+        self.maybe_trim_vacant_tail();
         Ok(())
     }
 
@@ -4612,7 +4642,7 @@ impl ResidentStore {
             arena: Vec::new(),
             free_head: SlotId::NONE,
             lanes: [Lane::EMPTY; 3],
-            queued_depth: Arc::new(AtomicUsize::new(0)),
+            queued_depth: Arc::new(CacheAligned(AtomicUsize::new(0))),
             next_lease_generation: LeaseGeneration(1),
             next_resident_generation: ResidentGeneration::INITIAL,
             recovery: None,
@@ -7909,6 +7939,57 @@ impl ResidentStore {
             free_next: self.free_head,
         };
         self.free_head = address.slot;
+        self.maybe_trim_vacant_tail();
+    }
+
+    /// Reclaim trailing vacant arena slots after burst retirements while
+    /// keeping small steady-state free-list churn allocation-free.
+    fn maybe_trim_vacant_tail(&mut self) {
+        const MIN_RETAINED_SLOTS: usize = 64;
+        if self.arena.len() <= MIN_RETAINED_SLOTS {
+            return;
+        }
+        let occupied = self.index.len();
+        if self.arena.len() <= occupied.saturating_mul(2).max(MIN_RETAINED_SLOTS) {
+            return;
+        }
+        let mut new_len = self.arena.len();
+        while new_len > 0
+            && matches!(
+                self.arena[new_len - 1].membership,
+                Membership::Vacant { .. }
+            )
+        {
+            new_len -= 1;
+        }
+        let popped = self.arena.len() - new_len;
+        if popped == 0 {
+            return;
+        }
+        if new_len > 0
+            && popped < MIN_RETAINED_SLOTS
+            && self.arena.len() < occupied.saturating_mul(4).max(MIN_RETAINED_SLOTS * 2)
+        {
+            return;
+        }
+        self.arena.truncate(new_len);
+        self.free_head = SlotId::NONE;
+        for index in (0..new_len).rev() {
+            if matches!(self.arena[index].membership, Membership::Vacant { .. }) {
+                let slot_id =
+                    SlotId(u32::try_from(index).expect("surviving arena slot index fits"));
+                self.arena[index].membership = Membership::Vacant {
+                    free_next: self.free_head,
+                };
+                self.free_head = slot_id;
+            }
+        }
+        let target_capacity = new_len.saturating_mul(2).max(MIN_RETAINED_SLOTS);
+        if new_len == 0 {
+            self.arena.shrink_to_fit();
+        } else if self.arena.capacity() > target_capacity.saturating_mul(2) {
+            self.arena.shrink_to(target_capacity);
+        }
     }
 
     #[cfg(any(test, feature = "beam"))]

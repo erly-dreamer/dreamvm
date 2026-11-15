@@ -173,72 +173,100 @@ const fn selected_root_category_disposition(category: RootCategory) -> RootCateg
 }
 
 /// Exact category counts produced by one schema traversal.
+const _: () = assert!(RootCategory::COUNT <= 64);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RootCategoryCounts {
-    slots: [usize; RootCategory::COUNT],
-    zero_contracts: [bool; RootCategory::COUNT],
-    classified: [bool; RootCategory::COUNT],
+    slots: [u32; RootCategory::COUNT],
+    zero_contracts: u64,
+    classified: u64,
 }
 
 impl Default for RootCategoryCounts {
+    #[inline]
     fn default() -> Self {
         Self {
             slots: [0; RootCategory::COUNT],
-            zero_contracts: [false; RootCategory::COUNT],
-            classified: [false; RootCategory::COUNT],
+            zero_contracts: 0,
+            classified: 0,
         }
     }
 }
 
 impl RootCategoryCounts {
-    fn classify_slots(&mut self, category: RootCategory) {
-        let index = category.index();
-        assert!(
-            !self.classified[index],
-            "process GC root category classified more than once"
-        );
-        self.classified[index] = true;
+    #[inline]
+    const fn bit(category: RootCategory) -> u64 {
+        1u64 << category.index()
     }
 
+    #[inline]
+    const fn is_classified(self, category: RootCategory) -> bool {
+        (self.classified & Self::bit(category)) != 0
+    }
+
+    #[inline]
+    const fn is_zero_contract(self, category: RootCategory) -> bool {
+        (self.zero_contracts & Self::bit(category)) != 0
+    }
+
+    #[inline]
+    fn classify_slots(&mut self, category: RootCategory) {
+        let bit = Self::bit(category);
+        assert!(
+            (self.classified & bit) == 0,
+            "process GC root category classified more than once"
+        );
+        self.classified |= bit;
+    }
+
+    #[inline]
     fn record_n(&mut self, category: RootCategory, amount: usize) {
         let index = category.index();
+        let bit = Self::bit(category);
         assert!(
-            self.classified[index] && !self.zero_contracts[index],
+            (self.classified & bit) != 0 && (self.zero_contracts & bit) == 0,
             "mutable root count requires a classified slot category"
         );
+        let amount = u32::try_from(amount).expect("process GC root category count overflow");
         let count = &mut self.slots[index];
         *count = count
             .checked_add(amount)
             .expect("process GC root category count overflow");
     }
 
+    #[inline]
     fn classify_zero(&mut self, category: RootCategory) {
-        let index = category.index();
+        let bit = Self::bit(category);
         assert!(
-            !self.classified[index],
+            (self.classified & bit) == 0,
             "process GC root category classified more than once"
         );
-        self.classified[index] = true;
-        self.zero_contracts[index] = true;
+        self.classified |= bit;
+        self.zero_contracts |= bit;
     }
 
+    #[inline]
     fn set_slot_count(&mut self, category: RootCategory, amount: usize) {
         let index = category.index();
+        let bit = Self::bit(category);
         assert!(
-            self.classified[index] && !self.zero_contracts[index],
+            (self.classified & bit) != 0 && (self.zero_contracts & bit) == 0,
             "mutable root count requires a classified slot category"
         );
-        self.slots[index] = amount;
+        self.slots[index] =
+            u32::try_from(amount).expect("process GC root category count overflow");
     }
 
+    #[inline]
     pub(crate) const fn get(self, category: RootCategory) -> usize {
-        self.slots[category.index()]
+        self.slots[category.index()] as usize
     }
 
+    #[inline]
     pub(crate) fn total(self) -> usize {
         self.slots.iter().copied().fold(0usize, |total, count| {
             total
-                .checked_add(count)
+                .checked_add(count as usize)
                 .expect("process GC total root count overflow")
         })
     }
@@ -247,8 +275,20 @@ impl RootCategoryCounts {
 /// Exact category-major subrange in one verified mutable-slot seal.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RootCategoryRange {
-    start: usize,
-    len: usize,
+    start: u32,
+    len: u32,
+}
+
+impl RootCategoryRange {
+    #[inline]
+    const fn start_usize(self) -> usize {
+        self.start as usize
+    }
+
+    #[inline]
+    const fn len_usize(self) -> usize {
+        self.len as usize
+    }
 }
 
 /// Verified category-major ranges for one root enumeration.
@@ -318,10 +358,10 @@ trait RootSink<'roots, Word> {
 struct RootCategorySeal<'roots, Word> {
     plan: RootCountPlan,
     slots: RootSlotBuffer<'roots, Word>,
-    starts: [usize; RootCategory::COUNT],
-    observed: [usize; RootCategory::COUNT],
-    inbox_start: usize,
-    inbox_end: usize,
+    starts: [u32; RootCategory::COUNT],
+    observed: [u32; RootCategory::COUNT],
+    inbox_start: u32,
+    inbox_end: u32,
     error: Option<RootInventoryError>,
 }
 
@@ -611,28 +651,33 @@ pub(crate) struct RetainedZeroRoots<'roots> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RootZeroCategorySet {
-    categories: [bool; RootCategory::COUNT],
+    categories: u64,
 }
 
 impl RootZeroCategorySet {
-    fn empty() -> Self {
-        Self {
-            categories: [false; RootCategory::COUNT],
-        }
+    #[inline]
+    const fn empty() -> Self {
+        Self { categories: 0 }
     }
 
+    #[inline]
     fn insert(&mut self, category: RootCategory) {
-        let present = &mut self.categories[category.index()];
-        assert!(!*present, "zero-root category classified more than once");
-        *present = true;
+        let bit = 1u64 << category.index();
+        assert!(
+            (self.categories & bit) == 0,
+            "zero-root category classified more than once"
+        );
+        self.categories |= bit;
     }
 
+    #[inline]
     const fn contains(self, category: RootCategory) -> bool {
-        self.categories[category.index()]
+        (self.categories & (1u64 << category.index())) != 0
     }
 
-    fn len(self) -> usize {
-        self.categories.iter().filter(|present| **present).count()
+    #[inline]
+    const fn len(self) -> usize {
+        self.categories.count_ones() as usize
     }
 
     #[cfg(test)]
@@ -1770,6 +1815,7 @@ impl RootCountPlan {
         Some(start)
     }
 
+    #[inline]
     fn new(lifecycle: RootLifecycle, x_extent: usize, y_extent: usize) -> Self {
         let mut counts = RootCategoryCounts::default();
         for category in RootCategory::ALL {
@@ -1781,7 +1827,7 @@ impl RootCountPlan {
         assert!(
             RootCategory::ALL
                 .iter()
-                .all(|category| counts.classified[category.index()]),
+                .all(|category| counts.is_classified(*category)),
             "every root category must have an explicit slot or zero disposition"
         );
         Self {
@@ -2062,7 +2108,7 @@ impl RootCountPlan {
             });
         }
         for category in RootCategory::ALL {
-            if !self.counts.classified[category.index()] {
+            if !self.counts.is_classified(category) {
                 return Err(RootInventoryError {
                     segment: RootCountSegment::Unclassified(category),
                     declared: 1,
@@ -2114,15 +2160,17 @@ impl RootCountPlan {
 }
 
 impl<'roots, Word> RootCategorySeal<'roots, Word> {
+    #[inline]
     fn new(plan: RootCountPlan) -> Result<Self, RootInventoryAdmissionError> {
         let capacity = plan.capacity();
-        let mut starts = [0usize; RootCategory::COUNT];
+        let mut starts = [0u32; RootCategory::COUNT];
         let mut next = 0usize;
         let mut inbox_start = 0usize;
         let mut inbox_end = 0usize;
 
         for category in RootCategory::ALL {
-            starts[category.index()] = next;
+            starts[category.index()] =
+                u32::try_from(next).expect("process GC root range overflowed");
             match category {
                 RootCategory::InboxMessage => {
                     inbox_start = next;
@@ -2157,8 +2205,8 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
             slots,
             starts,
             observed: [0; RootCategory::COUNT],
-            inbox_start,
-            inbox_end,
+            inbox_start: u32::try_from(inbox_start).expect("process GC root range overflowed"),
+            inbox_end: u32::try_from(inbox_end).expect("process GC root range overflowed"),
             error: None,
         })
     }
@@ -2169,17 +2217,19 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
         }
     }
 
+    #[inline]
     fn place(&mut self, category: RootCategory, slot: &'roots mut Word) {
         let category_index = category.index();
-        let observed = self.observed[category_index]
+        let observed = (self.observed[category_index] as usize)
             .checked_add(1)
             .expect("process GC root category count overflow");
-        self.observed[category_index] = observed;
+        self.observed[category_index] =
+            u32::try_from(observed).expect("process GC root category count overflow");
 
         let target = match category {
             RootCategory::InboxMessage | RootCategory::InboxSeqTraceLabel => {
-                let observed_inbox = self.observed[RootCategory::InboxMessage.index()]
-                    .checked_add(self.observed[RootCategory::InboxSeqTraceLabel.index()])
+                let observed_inbox = (self.observed[RootCategory::InboxMessage.index()] as usize)
+                    .checked_add(self.observed[RootCategory::InboxSeqTraceLabel.index()] as usize)
                     .expect("inbox root count overflowed");
                 if observed_inbox > self.plan.inbox_roots {
                     self.record_error(RootInventoryError {
@@ -2190,12 +2240,10 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
                     return;
                 }
                 match category {
-                    RootCategory::InboxMessage => self
-                        .inbox_start
+                    RootCategory::InboxMessage => (self.inbox_start as usize)
                         .checked_add(observed - 1)
                         .expect("inbox message root range overflowed"),
-                    RootCategory::InboxSeqTraceLabel => self
-                        .inbox_end
+                    RootCategory::InboxSeqTraceLabel => (self.inbox_end as usize)
                         .checked_sub(observed)
                         .expect("inbox label root range underflowed"),
                     _ => unreachable!(),
@@ -2203,7 +2251,7 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
             }
             _ => {
                 let declared = self.plan.counts.get(category);
-                if self.plan.counts.zero_contracts[category_index] || observed > declared {
+                if self.plan.counts.is_zero_contract(category) || observed > declared {
                     self.record_error(RootInventoryError {
                         segment: RootCountSegment::Category(category),
                         declared,
@@ -2211,7 +2259,7 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
                     });
                     return;
                 }
-                self.starts[category_index]
+                (self.starts[category_index] as usize)
                     .checked_add(observed - 1)
                     .expect("process GC root range overflowed")
             }
@@ -2244,7 +2292,7 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
         if let Some(category) = RootCategory::ALL
             .iter()
             .copied()
-            .find(|category| !self.plan.counts.classified[category.index()])
+            .find(|category| !self.plan.counts.is_classified(*category))
         {
             return Err(RootInventoryError {
                 segment: RootCountSegment::Unclassified(category),
@@ -2253,7 +2301,7 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
             });
         }
         for category in RootCategory::ALL.iter().copied() {
-            let declared_zero = self.plan.counts.zero_contracts[category.index()];
+            let declared_zero = self.plan.counts.is_zero_contract(category);
             let retained_zero = zero_categories.contains(category);
             if declared_zero != retained_zero {
                 self.record_error(RootInventoryError {
@@ -2271,7 +2319,7 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
         for category in RootCategory::ALL.iter().copied() {
             if selected_root_category_disposition(category) == RootCategoryDisposition::MutableSlots
             {
-                counts.set_slot_count(category, self.observed[category.index()]);
+                counts.set_slot_count(category, self.observed[category.index()] as usize);
             }
         }
         let seal = RootSealObservation {
@@ -2280,11 +2328,11 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
                 .observed
                 .iter()
                 .copied()
-                .try_fold(0usize, |total, count| total.checked_add(count))
+                .try_fold(0usize, |total, count| total.checked_add(count as usize))
                 .expect("process GC total root count overflow"),
             retained_zero_categories: zero_categories.len(),
-            inbox_front_slots: self.observed[RootCategory::InboxMessage.index()],
-            inbox_back_slots: self.observed[RootCategory::InboxSeqTraceLabel.index()],
+            inbox_front_slots: self.observed[RootCategory::InboxMessage.index()] as usize,
+            inbox_back_slots: self.observed[RootCategory::InboxSeqTraceLabel.index()] as usize,
         };
         let report = RootReport {
             lifecycle,
@@ -2302,7 +2350,7 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
             .checked_add(message_count)
             .expect("inbox label root range overflowed");
         debug_assert_eq!(label_start.checked_add(label_count), Some(self.inbox_end));
-        self.slots[label_start..self.inbox_end].reverse();
+        self.slots[label_start as usize..self.inbox_end as usize].reverse();
 
         let mut ranges = [RootCategoryRange::default(); RootCategory::COUNT];
         for category in RootCategory::ALL.iter().copied() {
@@ -2326,13 +2374,14 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
                 .copied()
                 .find(|category| {
                     let range = ranges[category.index()];
-                    hole >= range.start && hole < range.start.saturating_add(range.len)
+                    hole >= range.start_usize()
+                        && hole < range.start_usize().saturating_add(range.len_usize())
                 })
                 .expect("every reserved root slot belongs to one category range");
             return Err(RootInventoryError {
                 segment: RootCountSegment::Category(category),
                 declared: self.plan.counts.get(category),
-                observed: self.observed[category.index()],
+                observed: self.observed[category.index()] as usize,
             });
         }
 
@@ -2345,6 +2394,7 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
 }
 
 impl<'roots, Word> RootSink<'roots, Word> for RootCategorySeal<'roots, Word> {
+    #[inline]
     fn root(&mut self, category: RootCategory, slot: &'roots mut Word) {
         self.place(category, slot);
     }
@@ -2358,6 +2408,7 @@ struct ExecutionWordAdmissionSink<'sink, 'roots, 'scan> {
 }
 
 impl<'roots> RootSink<'roots, RootWord> for ExecutionWordAdmissionSink<'_, 'roots, '_> {
+    #[inline]
     fn root(&mut self, category: RootCategory, slot: &'roots mut RootWord) {
         let index = category.index();
         let ordinal = self.ordinals[index];
@@ -2405,9 +2456,11 @@ fn argument_register_span_words(
     prefix: usize,
     additional: Option<usize>,
 ) -> Option<usize> {
-    if registers.start.checked_add(registers.len)? > root_extent
-        || prefix > registers.len
-        || additional.is_some_and(|register| register < prefix || register >= registers.len)
+    let range_start = registers.start_usize();
+    let range_len = registers.len_usize();
+    if range_start.checked_add(range_len)? > root_extent
+        || prefix > range_len
+        || additional.is_some_and(|register| register < prefix || register >= range_len)
     {
         return None;
     }
@@ -2423,9 +2476,10 @@ fn inspect_argument_register_span(
 ) -> Option<u64> {
     let semantic_words =
         argument_register_span_words(registers, roots.len(), prefix, additional)?;
+    let range_start = registers.start_usize();
     let mut needs_collection = false;
     for index in 0..prefix {
-        let word = roots.copied_word(registers.start.checked_add(index)?)?;
+        let word = roots.copied_word(range_start.checked_add(index)?)?;
         if is_area_reference(word) {
             needs_collection = true;
             break;
@@ -2434,7 +2488,7 @@ fn inspect_argument_register_span(
     if !needs_collection
         && let Some(register) = additional
     {
-        let word = roots.copied_word(registers.start.checked_add(register)?)?;
+        let word = roots.copied_word(range_start.checked_add(register)?)?;
         let _ = is_area_reference(word);
     }
     u64::try_from(semantic_words).ok()
@@ -2491,8 +2545,8 @@ impl RegionSetLiteralAreaGcNeedRootSource for RootInventory<'_> {
         match span {
             RegionSetLiteralAreaGcNeedRootSpan::Fvalue => {
                 let exception = self.ranges.ranges[RootCategory::Exception.index()];
-                if exception.len != 0 {
-                    let value = self.adapter.roots.copied_word(exception.start)?;
+                if exception.len_usize() != 0 {
+                    let value = self.adapter.roots.copied_word(exception.start_usize())?;
                     let _ = is_area_reference(value);
                 }
                 Some(1)
@@ -2500,8 +2554,8 @@ impl RegionSetLiteralAreaGcNeedRootSource for RootInventory<'_> {
             RegionSetLiteralAreaGcNeedRootSpan::Stack => {
                 let stack = self.ranges.ranges[RootCategory::YStack.index()];
                 checked_words(
-                    stack.start,
-                    stack.len,
+                    stack.start_usize(),
+                    stack.len_usize(),
                     self.stack_semantic_words,
                     is_area_reference,
                 )
@@ -2509,7 +2563,12 @@ impl RegionSetLiteralAreaGcNeedRootSource for RootInventory<'_> {
             RegionSetLiteralAreaGcNeedRootSpan::AbandonedHeap => Some(0),
             RegionSetLiteralAreaGcNeedRootSpan::Dictionary => {
                 let buckets = self.ranges.ranges[RootCategory::ProcessDictionaryBucket.index()];
-                checked_words(buckets.start, buckets.len, buckets.len, is_area_reference)
+                checked_words(
+                    buckets.start_usize(),
+                    buckets.len_usize(),
+                    buckets.len_usize(),
+                    is_area_reference,
+                )
             }
             RegionSetLiteralAreaGcNeedRootSpan::ArgumentRegisters => inspect_argument_register_span(
                 &self.adapter.roots,
@@ -3840,7 +3899,7 @@ impl<'roots> RunningRootInventory<'roots> {
                             declared: category_ordinal,
                             observed: inventory.ranges.ranges
                                 [RootCategory::ResidentMapUpdate.index()]
-                            .len,
+                            .len_usize(),
                         }))
                 };
                 let current = translate(current_map_category_ordinal)?;
@@ -5730,9 +5789,10 @@ impl<'roots> RunningRootInventory<'roots> {
 }
 
 impl<'roots> RootInventory<'roots> {
+    #[inline]
     fn category_global_ordinal(&self, category: RootCategory, ordinal: usize) -> Option<usize> {
         let range = self.ranges.ranges[category.index()];
-        (ordinal < range.len).then(|| range.start + ordinal)
+        (ordinal < range.len_usize()).then(|| range.start_usize() + ordinal)
     }
 
     /// Admit and seal one selected inventory through the heap's narrow
@@ -5832,12 +5892,12 @@ impl<'roots> RootInventory<'roots> {
                 ),
             };
             let payloads = ranges.ranges[payload_category.index()];
-            assert!(fragment.payload_root_ordinal < payloads.len);
-            fragment.payload_root_ordinal += payloads.start;
+            assert!(fragment.payload_root_ordinal < payloads.len_usize());
+            fragment.payload_root_ordinal += payloads.start_usize();
             if let Some(label) = &mut fragment.label_root_ordinal {
                 let labels = ranges.ranges[label_category.index()];
-                assert!(*label < labels.len);
-                *label += labels.start;
+                assert!(*label < labels.len_usize());
+                *label += labels.start_usize();
             }
             let retained = fragment.kind != dreamvm_gc::ProcessRegionQueuedFragmentKind::Message
                 || (retain_off_heap_messages && fragment.off_heap);
@@ -5896,7 +5956,7 @@ impl<'roots> RootInventory<'roots> {
         let labels = self.ranges.ranges[RootCategory::InboxSeqTraceLabel.index()];
         assert_eq!(
             cohorts.len(),
-            messages.len,
+            messages.len_usize(),
             "the original message traversal covers its verified category"
         );
         let mut label_count = 0usize;
@@ -5920,7 +5980,8 @@ impl<'roots> RootInventory<'roots> {
             }
         }
         assert_eq!(
-            label_count, labels.len,
+            label_count,
+            labels.len_usize(),
             "the original message traversal covers every verified live label"
         );
     }
@@ -6026,26 +6087,27 @@ impl<'roots> RootInventory<'roots> {
         let messages = self.ranges.ranges[RootCategory::InboxMessage.index()];
         let labels = self.ranges.ranges[RootCategory::InboxSeqTraceLabel.index()];
         let message_end = messages
-            .start
-            .checked_add(messages.len)
+            .start_usize()
+            .checked_add(messages.len_usize())
             .expect("verified inbox message range cannot overflow");
         assert_eq!(
-            message_end, labels.start,
+            message_end,
+            labels.start_usize(),
             "verified inbox message and label ranges remain contiguous"
         );
         let len = messages
-            .len
-            .checked_add(labels.len)
+            .len_usize()
+            .checked_add(labels.len_usize())
             .expect("verified inbox aggregate range cannot overflow");
         let end = messages
-            .start
+            .start_usize()
             .checked_add(len)
             .expect("verified inbox aggregate range cannot overflow");
         assert!(
             end <= self.adapter.roots.len(),
             "verified inbox aggregate range fits the complete root view"
         );
-        dreamvm_term::RegionSetCollectionRootRange::new(messages.start, len)
+        dreamvm_term::RegionSetCollectionRootRange::new(messages.start_usize(), len)
     }
 
     /// Consume the verified mutable slots while retaining every zero owner.
@@ -6091,8 +6153,8 @@ impl<'roots> RootInventory<'roots> {
         let mut post_collection = match _zero_roots.map_update_post_collection.take() {
             Some(authority) => ProcessRegionPostCollection::map_update_with_pending_point_roots(
                 authority.update_generation,
-                map_update_range.start,
-                map_update_range.len,
+                map_update_range.start_usize(),
+                map_update_range.len_usize(),
                 authority.roots_len,
                 authority.semantic_roots_len,
                 authority.pending_point_roots_len,
@@ -6100,7 +6162,7 @@ impl<'roots> RootInventory<'roots> {
             ),
             None => {
                 assert_eq!(
-                    map_update_range.len, 0,
+                    map_update_range.len_usize(), 0,
                     "a nonempty map-update category retains postcollection authority"
                 );
                 ProcessRegionPostCollection::none()
@@ -6111,15 +6173,15 @@ impl<'roots> RootInventory<'roots> {
             Some(authority) => {
                 post_collection = post_collection.with_map_query(
                     authority.update_generation,
-                    map_query_range.start,
-                    map_query_range.len,
+                    map_query_range.start_usize(),
+                    map_query_range.len_usize(),
                     authority.roots_len,
                     authority.semantic_roots_len,
                     authority.workspace,
                 );
             }
             None => assert_eq!(
-                map_query_range.len, 0,
+                map_query_range.len_usize(), 0,
                 "a nonempty map-query category retains postcollection authority"
             ),
         }
@@ -6128,27 +6190,27 @@ impl<'roots> RootInventory<'roots> {
             Some(authority) => {
                 post_collection = post_collection.with_lexical_semantic(
                     authority.update_generation,
-                    lexical_semantic_range.start,
-                    lexical_semantic_range.len,
+                    lexical_semantic_range.start_usize(),
+                    lexical_semantic_range.len_usize(),
                     authority.roots_len,
                     authority.semantic_roots_len,
                     authority.workspace,
                 );
             }
             None => assert_eq!(
-                lexical_semantic_range.len, 0,
+                lexical_semantic_range.len_usize(), 0,
                 "a nonempty lexical semantic category retains postcollection authority"
             ),
         }
         let yielding_bif_range = ranges.ranges[RootCategory::YieldingBif.index()];
         post_collection = post_collection.with_yielding_map_snapshots(
-            yielding_bif_range.start,
-            yielding_bif_range.len,
+            yielding_bif_range.start_usize(),
+            yielding_bif_range.len_usize(),
             core::mem::take(&mut _zero_roots.yielding_map_snapshot_post_collection),
         );
         post_collection = post_collection.with_yielding_semantic_pair(
-            yielding_bif_range.start,
-            yielding_bif_range.len,
+            yielding_bif_range.start_usize(),
+            yielding_bif_range.len_usize(),
             _zero_roots.yielding_semantic_pair_post_collection.take(),
         );
         let send_range = ranges.ranges[RootCategory::SelectedSendTrace.index()];
@@ -6158,12 +6220,12 @@ impl<'roots> RootInventory<'roots> {
                 .process
                 .send_pair
                 .take()
-                .map(|pair| (send_range.start, send_range.len, pair)),
+                .map(|pair| (send_range.start_usize(), send_range.len_usize(), pair)),
             _zero_roots
                 .process
                 .receive_pair
                 .take()
-                .map(|pair| (receive_range.start, receive_range.len, pair)),
+                .map(|pair| (receive_range.start_usize(), receive_range.len_usize(), pair)),
         );
         let payload_range = ranges.ranges[RootCategory::InboxMessage.index()];
         if let Some(fragments) = literal_area_fragment_roots.mbuf {
@@ -6180,7 +6242,8 @@ impl<'roots> RootInventory<'roots> {
                     .process
                     .complete
                     .take_literal_message_fragment_accounting(),
-                payload_range.start..payload_range.start + payload_range.len,
+                payload_range.start_usize()
+                    ..payload_range.start_usize() + payload_range.len_usize(),
             );
         }
         (adapter.into_rootset(), _zero_roots, post_collection)

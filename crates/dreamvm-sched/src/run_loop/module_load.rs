@@ -20,7 +20,6 @@ use crate::autoload::{
 };
 use crate::code_service::AutoloadActivationAttempt;
 use crate::io::{PendingHostApply, PendingModuleLoadOperation};
-use futures_util::task::{ArcWake, waker_ref};
 
 pub(super) enum AutoloadRequest {
     Ready,
@@ -44,18 +43,6 @@ impl From<AutoloadFailure> for AutoloadCompletion {
     fn from(failure: AutoloadFailure) -> Self {
         let AutoloadFailure::Failed(detail) = failure;
         Self::Failed(detail)
-    }
-}
-
-struct AutoloadRetryWake {
-    doorbell: Arc<dreamvm_resources::scheduler_doorbell::SchedulerDoorbell>,
-    notify: Arc<tokio::sync::Notify>,
-}
-
-impl ArcWake for AutoloadRetryWake {
-    fn wake_by_ref(wake: &Arc<Self>) {
-        wake.doorbell.ring();
-        wake.notify.notify_one();
     }
 }
 
@@ -473,17 +460,15 @@ impl Scheduler {
             // The outer caller still drains admissions and completed intents.
             return;
         }
-        let wake = Arc::new(AutoloadRetryWake {
-            doorbell: Arc::clone(&self.io.doorbell),
-            notify: Arc::clone(&self.io.sched_inbox_notify),
-        });
-        let waker = waker_ref(&wake);
-        let mut context = Context::from_waker(&waker);
-        let ready = coordinator.poll_activation_retries(&mut context);
+        let ready = {
+            let mut context = Context::from_waker(&self.io.autoload_retry_waker);
+            coordinator.poll_activation_retries(&mut context)
+        };
         drop(coordinator);
         for (module, flight, prepared) in ready {
             self.install_prepared_autoload(module, flight, prepared);
         }
+        let mut context = Context::from_waker(&self.io.autoload_retry_waker);
         let publications = self
             .env
             .autoload

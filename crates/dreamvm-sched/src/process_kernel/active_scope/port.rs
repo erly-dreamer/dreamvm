@@ -1769,11 +1769,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 Err(_) => return RunningResidentMaterialization::Retry(pending),
             };
-        let mut trace_sessions = self.vm_registries.map(|vm| {
-            vm.trace
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
+        let mut trace_sessions = self.vm_registries.map(|vm| vm.trace_write());
         let mut trace_birth = None;
         let mut trace_header = None;
         let mut link_header = None;
@@ -2623,11 +2619,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .current_process()
                     .expect("an active BEAM scope owns its current process")
                     .pid;
-                let mut trace_sessions = Some(
-                    vm.trace
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
+                let mut trace_sessions = Some(vm.trace_write());
                 let mut birth = if trace_sessions
                     .as_ref()
                     .expect("original trace guard")

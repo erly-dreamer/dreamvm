@@ -1069,7 +1069,7 @@ fn return_to_trace_event_emitted_on_beam_stack() {
     // breakpoints, so this belongs solely to the distinct local surface.
     {
         let vm = sched.vm_registries();
-        let mut map = vm.trace.write().unwrap();
+        let mut map = vm.trace_write();
         let reg = map.get_or_default_mut(0 /* SESSION_DEFAULT */);
         let key = MfaKey {
             module: "trace_events".to_string(),
@@ -1105,7 +1105,7 @@ fn return_to_trace_event_emitted_on_beam_stack() {
     // walk resolves the per-session tracer (mirrors erlang:trace/3).
     {
         let vm = sched.vm_registries();
-        let mut map = vm.trace.write().unwrap();
+        let mut map = vm.trace_write();
         let reservation = map
             .reserve_selected_tracee(0, 1)
             .expect("reserve selected tracee");
@@ -1242,7 +1242,7 @@ fn stacked_tail_return_to_collapses_to_one_on_beam_stack() {
     // local surface must carry each key.
     {
         let vm = sched.vm_registries();
-        let mut map = vm.trace.write().unwrap();
+        let mut map = vm.trace_write();
         let reg = map.get_or_default_mut(0 /* SESSION_DEFAULT */);
         for func in ["chain_f", "chain_g", "chain_h"] {
             let key = MfaKey {
@@ -1275,7 +1275,7 @@ fn stacked_tail_return_to_collapses_to_one_on_beam_stack() {
         .expect("exists");
     {
         let vm = sched.vm_registries();
-        let mut map = vm.trace.write().unwrap();
+        let mut map = vm.trace_write();
         let reservation = map
             .reserve_selected_tracee(0, 1)
             .expect("reserve selected tracee");
@@ -1503,7 +1503,7 @@ fn register_tracee(
     flags: u32,
 ) {
     let vm = scheduler.vm_registries();
-    let mut sessions = vm.trace.write().expect("trace sessions");
+    let mut sessions = vm.trace_write();
     let reservation = sessions
         .reserve_selected_tracee(0, 1)
         .expect("reserve selected tracee");

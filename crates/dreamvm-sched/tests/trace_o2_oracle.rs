@@ -161,7 +161,7 @@ fn run_scenario_with_exit_retry(extra_flags: u32, refuse_exit_preparation: bool)
     // walk resolves the per-session tracer (mirrors erlang:trace/3).
     {
         let vm = sched.vm_registries();
-        let mut map = vm.trace.write().unwrap();
+        let mut map = vm.trace_write();
         let reservation = map
             .reserve_selected_tracee(0, 1)
             .expect("reserve selected tracee");

@@ -262,7 +262,7 @@ fn install_tracee(sched: &mut Scheduler, tracee: &DreamPid, flags: u32, tracer: 
         })
         .expect("tracee exists");
     let vm = sched.vm_registries();
-    let mut map = vm.trace.write().unwrap();
+    let mut map = vm.trace_write();
     let reservation = map
         .reserve_selected_tracee(0, 1)
         .expect("reserve selected tracee");

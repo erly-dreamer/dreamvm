@@ -35,7 +35,6 @@ use dreamvm_term::OwnedTerm;
 use dreamvm_term::{AtomIndex, Pid as DreamPid};
 
 use erly_symbols::Atom;
-use futures_util::task::{ArcWake, waker_ref};
 
 use crate::{DirectSpawnError, EntryPoint, Scheduler, SchedulerId};
 
@@ -521,14 +520,6 @@ struct ActivatedOnLoadHook {
 }
 
 pub(super) type ModuleActivationRetryFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
-
-struct CodeOperationWake(Arc<tokio::sync::Notify>);
-
-impl ArcWake for CodeOperationWake {
-    fn wake_by_ref(wake: &Arc<Self>) {
-        wake.0.notify_one();
-    }
-}
 
 pub(crate) enum SingleLoadKind {
     Ensure,
@@ -3185,9 +3176,7 @@ impl Scheduler {
             let ActivePhase::AwaitingModuleActivation { retry, .. } = &mut active.phase else {
                 return;
             };
-            let wake = Arc::new(CodeOperationWake(Arc::clone(&self.io.sched_inbox_notify)));
-            let waker = waker_ref(&wake);
-            let mut context = Context::from_waker(&waker);
+            let mut context = Context::from_waker(&self.io.sched_inbox_waker);
             matches!(retry.as_mut().poll(&mut context), Poll::Ready(()))
         };
         if !ready {

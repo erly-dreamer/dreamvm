@@ -150,6 +150,18 @@ enum SelectedPortSlotKind {
     Tracer,
 }
 
+#[derive(Debug)]
+#[repr(align(64))]
+pub(super) struct CacheAligned<T>(pub(super) T);
+
+impl<T> std::ops::Deref for CacheAligned<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Per-scheduler registry of all open ports.
 ///
 /// The table maps each validated local port's compact numeric ID to the
@@ -178,7 +190,7 @@ pub struct PortTable {
     io_accounting: Arc<IoAccounting>,
     ports: HashMap<u64, Port>,
     // Capacity credits belong to the original detached reservations.
-    open_slot_credits: Arc<[AtomicUsize; 4]>,
+    open_slot_credits: Arc<[CacheAligned<AtomicUsize>; 4]>,
     /// IP-tracer ports keyed by numeric port ID.
     ///
     /// These are `dbg:trace_port(ip, ...)` tracer ports: a process traced with
@@ -526,7 +538,7 @@ impl PortTable {
             environment,
             io_accounting,
             ports: HashMap::new(),
-            open_slot_credits: Arc::new(std::array::from_fn(|_| AtomicUsize::new(0))),
+            open_slot_credits: Arc::new(std::array::from_fn(|_| CacheAligned(AtomicUsize::new(0)))),
             ip_tracers: HashMap::new(),
             ram_files: HashMap::new(),
 

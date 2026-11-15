@@ -306,7 +306,7 @@ fn busy_dist_port_delivers_to_custom_trace_session() {
     // with `busy_dist_port` enabled.
     {
         let registries = sched.vm_registries();
-        let mut sessions = registries.trace.write().expect("trace registry");
+        let mut sessions = registries.trace_write();
         let default_session = sessions.get_or_default_mut(0);
         default_session.system_monitor.pid = Some(default_mon_pid.clone());
         default_session.system_monitor.busy_port = true;

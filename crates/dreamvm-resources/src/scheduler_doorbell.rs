@@ -14,6 +14,7 @@ use loom::sync::atomic::{AtomicBool, Ordering};
 /// The first production cut uses one shared notice for all external sources. A
 /// clear notice therefore means every such source is empty or has already been
 /// drained into scheduler-local work that the slot checks separately.
+#[repr(align(64))]
 #[derive(Debug)]
 pub struct SchedulerDoorbell(AtomicBool);
 

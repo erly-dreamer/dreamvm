@@ -59,6 +59,7 @@ pub struct UserCpuScope {
     id: u64,
     sample: fn() -> Option<u64>,
     previous: Option<UserCpuSeat>,
+    reentrant_same_seat: Option<u64>,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -69,15 +70,7 @@ impl UserCpuScope {
     ///
     /// Panics if nested scopes use different sampling coordinates or the
     /// thread exhausts its scope identities. Scopes must close in stack order.
-    pub fn enter(metrics: Arc<RuntimeMetrics>, sample: fn() -> Option<u64>) -> Self {
-        CURRENT_USER_CPU.with(|current| {
-            if let Some(outer) = current.borrow().as_ref() {
-                assert!(
-                    std::ptr::fn_addr_eq(outer.sample, sample),
-                    "nested CPU scopes keep one current-thread sampling coordinate"
-                );
-            }
-        });
+    pub fn enter(metrics: &Arc<RuntimeMetrics>, sample: fn() -> Option<u64>) -> Self {
         let id = NEXT_USER_CPU_SCOPE.with(|next| {
             let id = next
                 .get()
@@ -86,6 +79,30 @@ impl UserCpuScope {
             next.set(id);
             id
         });
+        let reentrant_outer_id = CURRENT_USER_CPU.with(|current| {
+            let mut slot = current.borrow_mut();
+            let outer = slot.as_mut()?;
+            assert!(
+                std::ptr::fn_addr_eq(outer.sample, sample),
+                "nested CPU scopes keep one current-thread sampling coordinate"
+            );
+            if Arc::ptr_eq(&outer.metrics, metrics) {
+                let outer_id = outer.id;
+                outer.id = id;
+                Some(outer_id)
+            } else {
+                None
+            }
+        });
+        if let Some(outer_id) = reentrant_outer_id {
+            return Self {
+                id,
+                sample,
+                previous: None,
+                reentrant_same_seat: Some(outer_id),
+                _thread: std::marker::PhantomData,
+            };
+        }
         let sampled = sample();
         let previous = CURRENT_USER_CPU.with(|current| {
             let mut slot = current.borrow_mut();
@@ -99,7 +116,7 @@ impl UserCpuScope {
             }
             *slot = Some(UserCpuSeat {
                 id,
-                metrics,
+                metrics: Arc::clone(metrics),
                 sample,
                 start_us: sampled,
             });
@@ -109,6 +126,7 @@ impl UserCpuScope {
             id,
             sample,
             previous,
+            reentrant_same_seat: None,
             _thread: std::marker::PhantomData,
         }
     }
@@ -144,6 +162,15 @@ impl UserCpuScope {
 
 impl Drop for UserCpuScope {
     fn drop(&mut self) {
+        if let Some(outer_id) = self.reentrant_same_seat {
+            CURRENT_USER_CPU.with(|current| {
+                let mut slot = current.borrow_mut();
+                let seat = slot.as_mut().expect("a CPU scope retains its current seat");
+                assert_eq!(seat.id, self.id, "CPU scopes close in calling-stack order");
+                seat.id = outer_id;
+            });
+            return;
+        }
         let sampled = (self.sample)();
         CURRENT_USER_CPU.with(|current| {
             let mut slot = current.borrow_mut();
@@ -977,7 +1004,7 @@ mod tests {
             assert_eq!(parent.observe_runtime(Ok::<_, ()>, Ok).unwrap(), (10, 10));
             SCRIPTED_CPU_US.with(|clock| clock.set(20_000));
             {
-                let _nested = UserCpuScope::enter(Arc::clone(&child), sample_scripted_cpu);
+                let _nested = UserCpuScope::enter(&child, sample_scripted_cpu);
                 SCRIPTED_CPU_US.with(|clock| clock.set(30_000));
                 assert!(UserCpuScope::charge_current_prefix(&child));
                 assert_eq!(child.observe_runtime(Ok::<_, ()>, Ok).unwrap(), (10, 10));
@@ -994,7 +1021,7 @@ mod tests {
             );
             SCRIPTED_CPU_US.with(|clock| clock.set(70_000));
             let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _nested = UserCpuScope::enter(Arc::clone(&child), sample_scripted_cpu);
+                let _nested = UserCpuScope::enter(&child, sample_scripted_cpu);
                 SCRIPTED_CPU_US.with(|clock| clock.set(80_000));
                 panic!("injected nested VM unwind within blocking work");
             }));

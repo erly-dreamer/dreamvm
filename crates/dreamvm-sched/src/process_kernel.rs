@@ -2785,7 +2785,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
             prepared.select_active_exit_selected(resident, reason, status)?
         };
-        prepared.cleanup.active_completion = Some(completion);
+        prepared.cleanup.set_active_completion(completion);
         prepared.cleanup.active_reason_replacement = replacement;
         prepared.cleanup.active_status_replacement = status_replacement;
         prepared.selected_prefix_drained = false;

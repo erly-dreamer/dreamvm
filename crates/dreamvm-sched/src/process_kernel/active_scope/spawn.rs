@@ -1414,11 +1414,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let monitor_ref = monitor.and_then(|_| request_ref.clone());
         let observer = self.process().pid.clone();
-        let mut trace_sessions = self.vm_registries.map(|vm| {
-            vm.trace
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
+        let mut trace_sessions = self.vm_registries.map(|vm| vm.trace_write());
         let routes = if let Some(receipt) = remote.as_ref() {
             let source = receipt
                 .source

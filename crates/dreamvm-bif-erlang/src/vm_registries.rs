@@ -898,8 +898,18 @@ pub struct VmRegistries {
     /// selected trace-pattern generation. Pattern and module publishers already
     /// advance that authority; routing flags alone cannot emit a call event.
     /// Zero means no qualified observation. This retains no route or program.
+    /// Negative observation cache bit, invalidated by pattern/module publication.
     #[doc(hidden)]
     pub selected_empty_call_patterns_generation: AtomicU64,
+
+    /// Count of sessions in `trace` that can yield a route in `selected_message_routes`.
+    pub active_message_trace_sessions: AtomicUsize,
+    /// Count of sessions in `trace` that can yield a route in `selected_proc_routes`.
+    pub active_proc_trace_sessions: AtomicUsize,
+    /// Count of sessions in `trace` that can match `has_selected_port_control_trace`.
+    pub active_port_trace_sessions: AtomicUsize,
+    /// Count of sessions in `trace` with `system_monitor.long_msgq_on > 0`.
+    pub active_sysmon_msgq_sessions: AtomicUsize,
 
     /// The node-global sequential-trace system tracer.
     ///
@@ -1035,6 +1045,33 @@ pub type RunQueueObserver = Arc<dyn Fn() -> Vec<(u64, bool)> + Send + Sync>;
 
 type SystemMonitorReceiverLiveness = Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Send + Sync>;
 type SystemProfilePortLiveness = Arc<dyn Fn(&dreamvm_term::Port) -> bool + Send + Sync>;
+
+/// Exclusive write guard over `VmRegistries::trace` that recomputes the
+/// lock-free idle fast-out session counters when dropped.
+pub struct TraceSessionWriteGuard<'a> {
+    vm: &'a VmRegistries,
+    guard: std::sync::RwLockWriteGuard<'a, SessionMap>,
+}
+
+impl std::ops::Deref for TraceSessionWriteGuard<'_> {
+    type Target = SessionMap;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for TraceSessionWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for TraceSessionWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.vm.refresh_active_trace_counters(&self.guard);
+    }
+}
 
 impl VmRegistries {
     /// Capture the complete memory record after allocating-context qualification.
@@ -1427,11 +1464,29 @@ impl VmRegistries {
     }
 
     /// Acquire the trace registry write lock, recovering from poison if another
-    /// scheduler thread panicked while holding it.
-    pub fn trace_write(&self) -> std::sync::RwLockWriteGuard<'_, SessionMap> {
-        self.trace
+    /// scheduler thread panicked while holding it, and refresh the lock-free
+    /// idle fast-out session counters when the write guard drops.
+    pub fn trace_write(&self) -> TraceSessionWriteGuard<'_> {
+        let guard = self
+            .trace
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        TraceSessionWriteGuard { vm: self, guard }
+    }
+
+    /// Recompute and publish the lock-free idle fast-out session counters from
+    /// an authoritative `SessionMap` lock holder.
+    pub fn refresh_active_trace_counters(&self, sessions: &SessionMap) {
+        let (message, proc_trace, port_control, sysmon_msgq) =
+            sessions.active_fast_out_session_counts();
+        self.active_message_trace_sessions
+            .store(message, Ordering::Release);
+        self.active_proc_trace_sessions
+            .store(proc_trace, Ordering::Release);
+        self.active_port_trace_sessions
+            .store(port_control, Ordering::Release);
+        self.active_sysmon_msgq_sessions
+            .store(sysmon_msgq, Ordering::Release);
     }
 
     /// Observe the registered live PID under the sole registry read lock.
@@ -1773,6 +1828,10 @@ impl VmRegistries {
                     sessions_with_on_load: AtomicU64::new(0),
                     selected_trace_pattern_generation: AtomicU64::new(1),
                     selected_empty_call_patterns_generation: AtomicU64::new(1),
+                    active_message_trace_sessions: AtomicUsize::new(0),
+                    active_proc_trace_sessions: AtomicUsize::new(0),
+                    active_port_trace_sessions: AtomicUsize::new(0),
+                    active_sysmon_msgq_sessions: AtomicUsize::new(0),
                     system_seq_tracer: RwLock::new(None),
                     system_monitor_features: AtomicUsize::new(0),
 

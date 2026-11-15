@@ -48,7 +48,7 @@ enum PreparedPortOpenSlot {
 }
 
 pub(super) struct SelectedPortOpenSlotCredit {
-    counts: Arc<[AtomicUsize; 4]>,
+    counts: Arc<[CacheAligned<AtomicUsize>; 4]>,
     kind: SelectedPortSlotKind,
 }
 

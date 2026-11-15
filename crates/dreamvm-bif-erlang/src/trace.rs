@@ -781,7 +781,7 @@ fn trace_vm() -> std::sync::Arc<crate::vm_registries::VmRegistries> {
 
 fn trace_sessions_write(
     vm: &crate::vm_registries::VmRegistries,
-) -> std::sync::RwLockWriteGuard<'_, SessionMap> {
+) -> crate::vm_registries::TraceSessionWriteGuard<'_> {
     vm.trace_write()
 }
 
@@ -1097,10 +1097,7 @@ pub fn publish_selected_on_load_pattern_if_generation(
         !options.meta || meta_tracer.is_some(),
         "meta publication retains its selected tracer"
     );
-    let mut sessions = vm
-        .trace
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sessions = vm.trace_write();
     let generation = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
     let missing_session = session_id != SESSION_DEFAULT && sessions.get(session_id).is_none();
     if missing_session || generation != expected_generation {
@@ -1359,7 +1356,7 @@ pub struct PreparedSelectedModuleTracePublication<'a> {
     retired_meta: Vec<MetaPattern>,
     // Field order keeps the canonical deferred source locked while aborted
     // replay clones drop. No clone can become its program's final owner.
-    sessions: std::sync::RwLockWriteGuard<'a, SessionMap>,
+    sessions: crate::vm_registries::TraceSessionWriteGuard<'a>,
 }
 
 /// Displaced source owners, retired after code and trace publication guards.
@@ -1555,10 +1552,7 @@ pub fn prepare_selected_module_trace_publication<'a>(
             arity,
         })
     }
-    let mut sessions = vm
-        .trace
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sessions = vm.trace_write();
     // Admit generation space before any row can be displaced. The retained
     // trace guard keeps this exact successor current through commit.
     let next_generation = vm
@@ -1791,10 +1785,7 @@ pub fn publish_selected_call_pattern_options_if_generation(
     ) -> Option<&'patterns T> {
         covering.iter().find_map(|key| patterns.get(key))
     }
-    let mut sessions = vm
-        .trace
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sessions = vm.trace_write();
     let current_generation = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
     let missing_session = session_id != SESSION_DEFAULT && sessions.get(session_id).is_none();
     if missing_session || current_generation != expected_generation {
@@ -2111,10 +2102,7 @@ pub fn publish_selected_call_pattern_if_generation(
     local: bool,
     publication: SelectedTracePatternPublication,
 ) -> Result<u64, SelectedTracePatternPublicationConflict> {
-    let mut sessions = vm
-        .trace
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sessions = vm.trace_write();
     let current_generation = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
     if session_id != SESSION_DEFAULT && sessions.get(session_id).is_none() {
         return Err(SelectedTracePatternPublicationConflict {
@@ -2181,10 +2169,7 @@ pub fn publish_selected_message_pattern_if_generation(
     class: SelectedMessageTraceClass,
     publication: SelectedTracePatternPublication,
 ) -> Result<u64, SelectedTracePatternPublicationConflict> {
-    let mut sessions = vm
-        .trace
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sessions = vm.trace_write();
     let current_generation = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
     if session_id != SESSION_DEFAULT && sessions.get(session_id).is_none() {
         return Err(SelectedTracePatternPublicationConflict {
@@ -2227,10 +2212,7 @@ pub fn remove_selected_meta_pattern_if_generation(
     session_id: u64,
     key: &MfaKey,
 ) -> Option<(u64, MetaTracer)> {
-    let mut sessions = vm
-        .trace
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sessions = vm.trace_write();
     let current = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
     let registry = sessions.sessions.get_mut(&session_id)?;
     if registry.meta_patterns.get(key)?.revision != expected_revision {
@@ -2296,6 +2278,9 @@ pub fn snapshot_selected_message_routes(
     tracee: &DreamPid,
     class: SelectedMessageTraceClass,
 ) -> Result<Vec<SelectedMessageTraceRoute>, std::collections::TryReserveError> {
+    if vm.active_message_trace_sessions.load(Ordering::Acquire) == 0 {
+        return Ok(Vec::new());
+    }
     let sessions = vm
         .trace
         .read()
@@ -2315,6 +2300,9 @@ pub fn snapshot_selected_proc_routes(
     vm: &crate::vm_registries::VmRegistries,
     tracee: &DreamPid,
 ) -> Result<Vec<SelectedProcTraceRoute>, SelectedProcTraceSnapshotRejection> {
+    if vm.active_proc_trace_sessions.load(Ordering::Acquire) == 0 {
+        return Ok(Vec::new());
+    }
     vm.trace
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3640,10 +3628,7 @@ pub fn forget_module_breakpoints(module: &str) {
 ///
 /// Panics if the selected trace-pattern publication generation is exhausted.
 pub fn forget_module_breakpoints_on(vm: &crate::vm_registries::VmRegistries, module: &str) {
-    let mut sessions = vm
-        .trace
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sessions = vm.trace_write();
     for registry in sessions.sessions.values_mut() {
         let before = ordinary_patterns_active(registry);
         let count_before = profile_patterns_have_active(&registry.call_count_patterns);
@@ -6302,6 +6287,9 @@ pub struct SystemMonitorSnapshotAllocationFailure;
 /// Whether any trace session has a live message-queue watermark, including a
 /// session whose receiver has exited. The latter still owns its edge state.
 pub fn system_monitor_msgq_edges_on(vm: &crate::vm_registries::VmRegistries) -> bool {
+    if vm.active_sysmon_msgq_sessions.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     trace_sessions_read(vm)
         .sessions
         .values()
@@ -6598,10 +6586,7 @@ pub fn admit_selected_call_profiles(
         return Ok(marks);
     }
     let concrete = key(module, function, arity)?;
-    let mut sessions = vm
-        .trace
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sessions = vm.trace_write();
     let mut rows = Vec::new();
     rows.try_reserve_exact(sessions.sessions.len())?;
     for (session, registry) in &mut sessions.sessions {
@@ -6764,10 +6749,7 @@ pub fn restore_selected_call_profiles(
         return;
     }
     let now = monotonic_micros();
-    let mut sessions = vm
-        .trace
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sessions = vm.trace_write();
     for mark in marks.drain(..).rev() {
         let Some(registry) = sessions.sessions.get_mut(&mark.session_id) else {
             continue;
@@ -6868,14 +6850,29 @@ pub struct SelectedCallTimeSlot {
 }
 
 impl SelectedCallTimeSlot {
+    /// Begin accounting only when call-time tracing is enabled on the VM.
+    #[inline]
+    pub fn try_enter(
+        vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
+        pid: &DreamPid,
+    ) -> Option<Self> {
+        if vm.sessions_with_call_time.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        Some(Self::enter_slow(vm, pid))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn enter_slow(vm: &std::sync::Arc<crate::vm_registries::VmRegistries>, pid: &DreamPid) -> Self {
+        Self::enter(std::sync::Arc::clone(vm), pid.clone())
+    }
+
     /// Begin accounting for the exact VM and process admitted to this slot.
     pub fn enter(vm: std::sync::Arc<crate::vm_registries::VmRegistries>, pid: DreamPid) -> Self {
         if vm.sessions_with_call_time.load(Ordering::Relaxed) != 0 {
             let now = monotonic_micros();
-            let mut sessions = vm
-                .trace
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut sessions = vm.trace_write();
             for registry in sessions.sessions.values_mut() {
                 if let Some(frame) = registry.call_time_cursors.get_mut(&pid) {
                     frame.entered_us = now;
@@ -6892,11 +6889,7 @@ impl Drop for SelectedCallTimeSlot {
             return;
         }
         let now = monotonic_micros();
-        let mut sessions = self
-            .vm
-            .trace
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut sessions = self.vm.trace_write();
         for registry in sessions.sessions.values_mut() {
             call_time_flush_cursor(registry, &self.pid, now);
             if let Some(frame) = registry.call_time_cursors.get_mut(&self.pid) {
@@ -7048,7 +7041,7 @@ mod selected_profile_tests {
         )
         .expect("qualified test VM clock");
         {
-            let mut sessions = vm.trace.write().expect("fresh trace registry");
+            let mut sessions = vm.trace_write();
             let reservation = sessions
                 .reserve_selected_tracee(SESSION_DEFAULT, 1)
                 .expect("tracee reservation");

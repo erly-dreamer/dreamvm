@@ -210,15 +210,11 @@ fn trace_registry_isolates_per_vm() {
     };
 
     // Insert patterns via the default session in each VM's SessionMap.
-    vm_a.trace
-        .write()
-        .unwrap()
+    vm_a.trace_write()
         .get_or_default_mut(SESSION_DEFAULT)
         .patterns
         .insert(key_a.clone(), MatchSpecValue::Enable);
-    vm_b.trace
-        .write()
-        .unwrap()
+    vm_b.trace_write()
         .get_or_default_mut(SESSION_DEFAULT)
         .patterns
         .insert(key_b.clone(), MatchSpecValue::Enable);
