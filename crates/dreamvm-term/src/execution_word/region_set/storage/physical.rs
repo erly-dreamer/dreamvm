@@ -361,6 +361,22 @@ impl DirectBuffer {
                 B5ProjectionRejection::IndexOutOfBounds,
             ));
         }
+        let span = end - start;
+        if span <= 15 {
+            let byte_idx = start / STARTS_PER_BYTE;
+            if let Some(bytes) = self.starts.get(byte_idx..byte_idx + 8) {
+                let raw = u64::from_le_bytes(
+                    bytes
+                        .try_into()
+                        .expect("eight packed start bytes sliced above"),
+                );
+                let bit_shift = (start % STARTS_PER_BYTE) * START_BITS;
+                let mask = (1_u64 << (span * START_BITS)) - 1;
+                if ((raw >> bit_shift) & mask) == (0x1111_1111_1111_1111_u64 & mask) {
+                    return Ok(());
+                }
+            }
+        }
         if end - start == 1 {
             let packed = self.starts[start / STARTS_PER_BYTE];
             let shift = (start % STARTS_PER_BYTE) * START_BITS;

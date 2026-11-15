@@ -1482,6 +1482,21 @@ impl ObjectStorageWord {
         None
     }
 
+    /// Fast-path decode when this storage word is a `Tuple` object header,
+    /// returning its arity in `O(1)` without multi-way header dispatch.
+    #[inline(always)]
+    pub(crate) fn try_tuple_arity(self) -> Option<usize> {
+        const TUPLE_HEADER_TAG: u64 = ((ObjectKind::Tuple as u64) << HEADER_KIND_SHIFT)
+            | (CONTROL_HEADER << CONTROL_CLASS_SHIFT)
+            | ExecutionPrimaryTag::HeapControl.bits();
+        const HEADER_LOW_MASK: u64 = (1_u64 << HEADER_PAYLOAD_SHIFT) - 1;
+        if self.raw & HEADER_LOW_MASK == TUPLE_HEADER_TAG {
+            usize::try_from(self.raw >> HEADER_PAYLOAD_SHIFT).ok()
+        } else {
+            None
+        }
+    }
+
     /// Fast-path decode when this storage word encodes a public immediate
     /// (`Small`, `Atom`, `Nil`, `EmptyTuple`, or `LocalPid`), rejecting
     /// `NonValue` and malformed encodings.

@@ -130,6 +130,8 @@ impl Dispatcher<'_, '_, '_> {
         let mut cur_ip = *ip;
         let mut cur_fcalls = *fcalls;
         let mut cur_steps = *steps;
+        let mut cur_y_scrub = *y_scrub_pending;
+        let mut top_intra_frame: Option<(usize, usize, usize)> = None;
         let mut peer_import_cache = self.packed_peer_import_cache.take();
         let mut peer_owner_slot = self.packed_peer_owner_slot.take();
         let result = self.run_turn_in_scope_inner(
@@ -138,14 +140,20 @@ impl Dispatcher<'_, '_, '_> {
             &mut cur_fcalls,
             &mut cur_steps,
             alloc_slot,
-            y_scrub_pending,
+            &mut cur_y_scrub,
+            &mut top_intra_frame,
             terms,
             &mut peer_import_cache,
             &mut peer_owner_slot,
         );
+        if let Some((ret_ip, caller_y_top, caller_stack_words)) = top_intra_frame {
+            self.process
+                .push_intra_return_frame_values(ret_ip, caller_y_top, caller_stack_words);
+        }
         *ip = cur_ip;
         *fcalls = cur_fcalls;
         *steps = cur_steps;
+        *y_scrub_pending = cur_y_scrub;
         self.packed_peer_import_cache = peer_import_cache;
         self.packed_peer_owner_slot = peer_owner_slot;
         result
@@ -161,6 +169,7 @@ impl Dispatcher<'_, '_, '_> {
         steps: &mut u32,
         alloc_slot: dreamvm_gc::YoungAllocSlot<'_>,
         y_scrub_pending: &mut bool,
+        top_intra_frame: &mut Option<(usize, usize, usize)>,
         mut terms: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
         peer_import_cache: &mut Option<PackedPeerImportCache>,
         peer_owner_slot: &mut Option<(usize, ExecutionModuleOwner)>,
@@ -221,6 +230,10 @@ impl Dispatcher<'_, '_, '_> {
             .and_then(|ctx| ctx.code_server)
             .is_some();
 
+        let burst_call_idle = self.packed_call_observers_idle_cached(proc_call_idle, vm_registries);
+        let mut last_arith_bif = dreamvm_term::BifRef(u32::MAX);
+        let mut last_arith_kind: Option<dreamvm_bif_erlang::SelectedPackedBif2Kind> = None;
+
         let mut bool_words: Option<(ExecutionWord, ExecutionWord)> = None;
         let mut undefined_word: Option<ExecutionWord> = None;
         let mut self_pid_word: Option<ExecutionWord> = None;
@@ -250,24 +263,25 @@ impl Dispatcher<'_, '_, '_> {
             };
             let mut instruction = instruction_ref;
             let mut opcode = instruction.opcode();
-            if executed && !coverage_instrumented && !debugger_entry_pending {
-                while matches!(opcode, PackedOpcode::Label | PackedOpcode::Line) {
-                    *ip += 1;
-                    *steps += 1;
-                    #[cfg(feature = "test-observability")]
-                    {
-                        dispatch_observation::note_instruction();
-                        dispatch_observation::note_packed_instruction();
-                    }
-                    if *steps >= SLOT_STEP_CAP - 1 {
-                        return Ok(true);
-                    }
-                    let Some(&next) = insns.get(*ip) else {
-                        return Ok(true);
-                    };
-                    instruction = next;
-                    opcode = instruction.opcode();
+            while (opcode as u8).wrapping_sub(PackedOpcode::Label as u8) <= 1 {
+                if !executed || coverage_instrumented || debugger_entry_pending {
+                    break;
                 }
+                *ip += 1;
+                *steps += 1;
+                #[cfg(feature = "test-observability")]
+                {
+                    dispatch_observation::note_instruction();
+                    dispatch_observation::note_packed_instruction();
+                }
+                if *steps >= SLOT_STEP_CAP - 1 {
+                    return Ok(true);
+                }
+                let Some(&next) = insns.get(*ip) else {
+                    return Ok(true);
+                };
+                instruction = next;
+                opcode = instruction.opcode();
             }
             let mut next_ip = *ip + 1;
             let mut check_pressure = false;
@@ -319,35 +333,44 @@ impl Dispatcher<'_, '_, '_> {
                     {
                         return Ok(executed);
                     }
-                    let destination = if opcode == PackedOpcode::MoveImmX {
-                        Register::X(instruction.destination() as u16)
+                    let dest = instruction.destination();
+                    if opcode == PackedOpcode::MoveImmX {
+                        let (Some(word), Some(slot)) = (
+                            bytecode.immediate(instruction.source()),
+                            self.process.x_regs.get_mut(dest),
+                        ) else {
+                            return Ok(executed);
+                        };
+                        *slot = word;
+                        if dest >= non_nil_x_bound {
+                            non_nil_x_bound = dest + 1;
+                        }
                     } else {
-                        Register::Y(instruction.destination() as u16)
-                    };
-                    if !self.packed_destination_exists(destination) {
-                        return Ok(executed);
+                        if dest >= self.process.y_top {
+                            return Ok(executed);
+                        }
+                        let Some(word) = bytecode.immediate(instruction.source()) else {
+                            return Ok(executed);
+                        };
+                        self.process.y_stack[self.process.y_top - 1 - dest] = word;
                     }
-                    let Some(word) = bytecode.immediate(instruction.source()) else {
-                        return Ok(executed);
-                    };
-                    self.publish_packed_register_tracked(destination, word, &mut non_nil_x_bound);
                 }
                 PackedOpcode::MoveLitX | PackedOpcode::MoveLitY => {
                     if !mod_state.literal_vm_matches || self.process.resident_operand.is_some() {
                         return Ok(executed);
                     }
-                    let destination = if opcode == PackedOpcode::MoveLitX {
-                        Register::X(instruction.destination() as u16)
-                    } else {
-                        Register::Y(instruction.destination() as u16)
-                    };
-                    if !self.packed_destination_exists(destination) {
+                    let dest = instruction.destination();
+                    if opcode == PackedOpcode::MoveLitX {
+                        if dest >= self.process.x_regs.len() {
+                            return Ok(executed);
+                        }
+                    } else if dest >= self.process.y_top {
                         return Ok(executed);
                     }
                     let Some(scope) = terms.as_deref() else {
                         return Ok(executed);
                     };
-                    let Some(slot) = Self::resolve_packed_literal_slot(
+                    let Some(slot_id) = Self::resolve_packed_literal_slot(
                         active_mod,
                         scope,
                         &mut mod_state.literal_slot,
@@ -356,11 +379,18 @@ impl Dispatcher<'_, '_, '_> {
                     };
                     let Some(word) = bytecode
                         .literal_root(instruction.source())
-                        .and_then(|root| root.external_word(slot))
+                        .and_then(|root| root.external_word(slot_id))
                     else {
                         return Ok(executed);
                     };
-                    self.publish_packed_register_tracked(destination, word, &mut non_nil_x_bound);
+                    if opcode == PackedOpcode::MoveLitX {
+                        self.process.x_regs[dest] = word;
+                        if dest >= non_nil_x_bound {
+                            non_nil_x_bound = dest + 1;
+                        }
+                    } else {
+                        self.process.y_stack[self.process.y_top - 1 - dest] = word;
+                    }
                 }
                 PackedOpcode::GetList | PackedOpcode::GetHd | PackedOpcode::GetTl => {
                     let first = instruction.second_register();
@@ -991,9 +1021,8 @@ impl Dispatcher<'_, '_, '_> {
                     let arity = u32::from(arity_u16);
                     let target = instruction.target();
                     if !mod_state.plain_local_entries
-                        || !self.packed_owner_call_is_plain_cached(
-                            proc_call_idle,
-                            vm_registries,
+                        || !burst_call_idle
+                        || !Self::packed_target_is_terminal_cached(
                             native_probe,
                             self.cur_module.owner(),
                             target,
@@ -1004,7 +1033,16 @@ impl Dispatcher<'_, '_, '_> {
                         return Ok(executed);
                     }
                     if opcode == PackedOpcode::Call {
-                        self.process.push_intra_return_frame(next_ip);
+                        let new_frame = (next_ip, self.process.y_top, self.process.stack_words);
+                        if let Some((prev_ip, prev_y_top, prev_stack_words)) =
+                            top_intra_frame.replace(new_frame)
+                        {
+                            self.process.push_intra_return_frame_values(
+                                prev_ip,
+                                prev_y_top,
+                                prev_stack_words,
+                            );
+                        }
                     } else {
                         self.clear_packed_tail_x_regs(usize::from(arity_u16), &mut non_nil_x_bound);
                     }
@@ -1020,7 +1058,7 @@ impl Dispatcher<'_, '_, '_> {
                     if dispatch_trace_enabled
                         || call_trace_frontier_armed
                         || !has_code_server
-                        || !self.packed_call_observers_idle_cached(proc_call_idle, vm_registries)
+                        || !burst_call_idle
                     {
                         return Ok(executed);
                     }
@@ -1045,7 +1083,16 @@ impl Dispatcher<'_, '_, '_> {
                         && self.process.code_load_epoch().load() == epoch_before
                     {
                         if !is_tail {
-                            self.process.push_intra_return_frame(next_ip);
+                            let new_frame = (next_ip, self.process.y_top, self.process.stack_words);
+                            if let Some((prev_ip, prev_y_top, prev_stack_words)) =
+                                top_intra_frame.replace(new_frame)
+                            {
+                                self.process.push_intra_return_frame_values(
+                                    prev_ip,
+                                    prev_y_top,
+                                    prev_stack_words,
+                                );
+                            }
                         } else {
                             self.clear_packed_tail_x_regs(
                                 usize::from(arity_u16),
@@ -1064,6 +1111,15 @@ impl Dispatcher<'_, '_, '_> {
                         })
                         && self.process.code_load_epoch().load() == epoch_before
                     {
+                        if let Some((prev_ip, prev_y_top, prev_stack_words)) =
+                            top_intra_frame.take()
+                        {
+                            self.process.push_intra_return_frame_values(
+                                prev_ip,
+                                prev_y_top,
+                                prev_stack_words,
+                            );
+                        }
                         let (_, target_owner) = peer_owner_slot
                             .take()
                             .expect("verified peer owner slot above");
@@ -1101,6 +1157,15 @@ impl Dispatcher<'_, '_, '_> {
                         *fcalls -= 1;
                         next_ip = peer_hit_ip;
                     } else {
+                        if let Some((prev_ip, prev_y_top, prev_stack_words)) =
+                            top_intra_frame.take()
+                        {
+                            self.process.push_intra_return_frame_values(
+                                prev_ip,
+                                prev_y_top,
+                                prev_stack_words,
+                            );
+                        }
                         let Some(resolved_ip) = self.try_cold_packed_call_ext(
                             proc_call_idle,
                             import_index,
@@ -1149,6 +1214,15 @@ impl Dispatcher<'_, '_, '_> {
                         return Ok(executed);
                     };
                     if *y_scrub_pending {
+                        if let Some((prev_ip, prev_y_top, prev_stack_words)) =
+                            top_intra_frame.take()
+                        {
+                            self.process.push_intra_return_frame_values(
+                                prev_ip,
+                                prev_y_top,
+                                prev_stack_words,
+                            );
+                        }
                         *y_scrub_pending = false;
                         self.process.scrub_unrestorable_y_tail();
                     }
@@ -1169,7 +1243,7 @@ impl Dispatcher<'_, '_, '_> {
                     if !mod_state.plain_local_entries
                         || dispatch_trace_enabled
                         || !has_code_server
-                        || !self.packed_call_observers_idle_cached(proc_call_idle, vm_registries)
+                        || !burst_call_idle
                         || self.process.pending_callable_admission.is_some()
                         || self
                             .process
@@ -1181,6 +1255,13 @@ impl Dispatcher<'_, '_, '_> {
                     let Some(scope) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
+                    if let Some((prev_ip, prev_y_top, prev_stack_words)) = top_intra_frame.take() {
+                        self.process.push_intra_return_frame_values(
+                            prev_ip,
+                            prev_y_top,
+                            prev_stack_words,
+                        );
+                    }
                     let Some(entry_ip) = self.try_packed_call_fun(
                         active_mod,
                         scope,
@@ -1189,73 +1270,92 @@ impl Dispatcher<'_, '_, '_> {
                         fun_reg,
                         dealloc,
                         next_ip,
-                        y_scrub_pending,
                         &mut non_nil_x_bound,
                     ) else {
                         return Ok(executed);
                     };
+                    if dealloc.is_some() {
+                        *y_scrub_pending = true;
+                    }
                     *fcalls -= 1;
                     next_ip = entry_ip;
                 }
                 PackedOpcode::Return => {
-                    let len = self.process.call_stack.len();
-                    if len == 0 || !proc_call_idle || return_trace_enabled {
+                    if !proc_call_idle || return_trace_enabled {
                         return Ok(executed);
                     }
-                    let frame = &self.process.call_stack[len - 1];
-                    if frame.return_attachment.is_some()
-                        || frame.native_caller.is_some()
-                        || matches!(
-                            frame.return_ip,
-                            APPLY_FUN_RETURN_SENTINEL | TAIL_TRACE_RETURN_SENTINEL
-                        )
+                    if let Some((return_ip, caller_y_top, caller_stack_words)) =
+                        top_intra_frame.take()
                     {
-                        return Ok(executed);
-                    }
-                    #[cfg(feature = "scoped-transaction-jit")]
-                    if frame.transaction_caller {
-                        return Ok(executed);
-                    }
-                    let return_ip = frame.return_ip;
-                    let caller_y_top = frame.caller_y_top;
-                    let caller_stack_words = frame.caller_stack_words;
-                    if frame.return_module.is_none() {
-                        self.process.call_stack.truncate(len - 1);
+                        next_ip = return_ip;
+                        self.process.y_top = caller_y_top;
+                        self.process
+                            .restore_stack_words_with_slot(alloc_slot, caller_stack_words);
+                        *y_scrub_pending = true;
+                        *fcalls -= 1;
+                        check_pressure = true;
                     } else {
-                        self.finish_cross_module_packed_return(
-                            initial_module,
-                            initial_plain,
-                            initial_lit_vm,
-                            initial_small_ready,
-                            &mut mod_state,
-                            saved_initial_lit_slot,
-                            peer_import_cache,
-                            peer_owner_slot,
-                            &mut other_borrow,
-                        );
-                        active_borrow = match mod_state.selection {
-                            PackedModuleSelection::Initial => initial_module,
-                            PackedModuleSelection::PeerCache => match peer_import_cache.as_ref() {
-                                Some(entry) => &entry.dispatch_borrow,
-                                None => return Ok(executed),
-                            },
-                            PackedModuleSelection::Other => match other_borrow.as_ref() {
-                                Some(borrow) => borrow,
-                                None => return Ok(executed),
-                            },
-                        };
-                        active_mod = active_borrow.activated_module();
-                        coverage_instrumented = active_mod.is_coverage_instrumented();
-                        bytecode = active_mod.bytecode();
-                        insns = bytecode.instructions();
+                        let len = self.process.call_stack.len();
+                        if len == 0 {
+                            return Ok(executed);
+                        }
+                        let frame = &self.process.call_stack[len - 1];
+                        if frame.return_attachment.is_some()
+                            || frame.native_caller.is_some()
+                            || matches!(
+                                frame.return_ip,
+                                APPLY_FUN_RETURN_SENTINEL | TAIL_TRACE_RETURN_SENTINEL
+                            )
+                        {
+                            return Ok(executed);
+                        }
+                        #[cfg(feature = "scoped-transaction-jit")]
+                        if frame.transaction_caller {
+                            return Ok(executed);
+                        }
+                        let return_ip = frame.return_ip;
+                        let caller_y_top = frame.caller_y_top;
+                        let caller_stack_words = frame.caller_stack_words;
+                        if frame.return_module.is_none() {
+                            self.process.call_stack.truncate(len - 1);
+                        } else {
+                            self.finish_cross_module_packed_return(
+                                initial_module,
+                                initial_plain,
+                                initial_lit_vm,
+                                initial_small_ready,
+                                &mut mod_state,
+                                saved_initial_lit_slot,
+                                peer_import_cache,
+                                peer_owner_slot,
+                                &mut other_borrow,
+                            );
+                            active_borrow = match mod_state.selection {
+                                PackedModuleSelection::Initial => initial_module,
+                                PackedModuleSelection::PeerCache => {
+                                    match peer_import_cache.as_ref() {
+                                        Some(entry) => &entry.dispatch_borrow,
+                                        None => return Ok(executed),
+                                    }
+                                }
+                                PackedModuleSelection::Other => match other_borrow.as_ref() {
+                                    Some(borrow) => borrow,
+                                    None => return Ok(executed),
+                                },
+                            };
+                            active_mod = active_borrow.activated_module();
+                            coverage_instrumented = active_mod.is_coverage_instrumented();
+                            bytecode = active_mod.bytecode();
+                            insns = bytecode.instructions();
+                        }
+                        next_ip = return_ip;
+                        self.process.y_top = caller_y_top;
+                        self.process
+                            .restore_stack_words_with_slot(alloc_slot, caller_stack_words);
+                        *y_scrub_pending = true;
+                        *fcalls -= 1;
+                        check_pressure = true;
                     }
-                    next_ip = return_ip;
-                    self.process.y_top = caller_y_top;
-                    self.process
-                        .restore_stack_words_with_slot(alloc_slot, caller_stack_words);
-                    *y_scrub_pending = true;
-                    *fcalls -= 1;
-                    check_pressure = true;
                 }
                 PackedOpcode::Allocate | PackedOpcode::AllocateHeap | PackedOpcode::TestHeap => {
                     let (stack, heap, live) = match opcode {
@@ -1299,15 +1399,14 @@ impl Dispatcher<'_, '_, '_> {
                         && !coverage_instrumented
                         && *steps + 1 < SLOT_STEP_CAP - 1
                         && mod_state.plain_local_entries
+                        && burst_call_idle
                         && let Some(&next_insn) = insns.get(next_ip)
                         && next_insn.opcode() == PackedOpcode::CallOnly
                     {
                         let arity_u16 = next_insn.source() as u16;
                         let arity = u32::from(arity_u16);
                         let target = next_insn.target();
-                        if self.packed_owner_call_is_plain_cached(
-                            proc_call_idle,
-                            vm_registries,
+                        if Self::packed_target_is_terminal_cached(
                             native_probe,
                             self.cur_module.owner(),
                             target,
@@ -1365,15 +1464,18 @@ impl Dispatcher<'_, '_, '_> {
                         scope,
                         mod_state.literal_vm_matches,
                         &mut mod_state.literal_slot,
-                        fcalls,
+                        *fcalls,
                         &mut immediate_domain_qualified,
                         &mut bool_words,
                         &mut undefined_word,
                         &mut non_nil_x_bound,
                         instruction.source(),
                     ) {
-                        Some(None) => {}
-                        Some(Some(fail_ip)) => next_ip = fail_ip,
+                        Some((None, next_fcalls)) => *fcalls = next_fcalls,
+                        Some((Some(fail_ip), next_fcalls)) => {
+                            *fcalls = next_fcalls;
+                            next_ip = fail_ip;
+                        }
                         None => return Ok(executed),
                     }
                 }
@@ -1390,7 +1492,15 @@ impl Dispatcher<'_, '_, '_> {
                     let Some(scope) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
-                    match self.bif_table.selected_packed_bif2_kind(bif) {
+                    let kind = if bif == last_arith_bif {
+                        last_arith_kind
+                    } else {
+                        let resolved = self.bif_table.selected_packed_bif2_kind(bif);
+                        last_arith_bif = bif;
+                        last_arith_kind = resolved;
+                        resolved
+                    };
+                    match kind {
                         Some(dreamvm_bif_erlang::SelectedPackedBif2Kind::SmallArithmetic(
                             operator,
                         )) => {
@@ -1471,6 +1581,69 @@ impl Dispatcher<'_, '_, '_> {
                                 &mut non_nil_x_bound,
                             );
                         }
+                        Some(dreamvm_bif_erlang::SelectedPackedBif2Kind::Inline(
+                            inline_eq @ (dreamvm_bif_erlang::SelectedPackedInlineBif::EqExact2
+                            | dreamvm_bif_erlang::SelectedPackedInlineBif::NeExact2),
+                        )) => {
+                            let (Some(left_word), Some(right_word)) = (
+                                self.packed_arithmetic_word(
+                                    scope,
+                                    bytecode,
+                                    mod_state.literal_vm_matches,
+                                    instruction,
+                                    false,
+                                ),
+                                self.packed_arithmetic_word(
+                                    scope,
+                                    bytecode,
+                                    mod_state.literal_vm_matches,
+                                    instruction,
+                                    true,
+                                ),
+                            ) else {
+                                return Ok(executed);
+                            };
+                            let Some((t_word, f_word)) =
+                                self.resolve_packed_bool_words(scope, &mut bool_words)
+                            else {
+                                return Ok(executed);
+                            };
+                            let eq = if Self::packed_exact_immediate(
+                                left_word,
+                                false,
+                                scope,
+                                &mut immediate_domain_qualified,
+                            ) && Self::packed_exact_immediate(
+                                right_word,
+                                false,
+                                scope,
+                                &mut immediate_domain_qualified,
+                            ) {
+                                left_word == right_word
+                            } else {
+                                let Ok(Ok(res)) = scope.exact_equal_words(left_word, right_word)
+                                else {
+                                    return Ok(executed);
+                                };
+                                immediate_domain_qualified = true;
+                                res
+                            };
+                            let passed = if inline_eq
+                                == dreamvm_bif_erlang::SelectedPackedInlineBif::EqExact2
+                            {
+                                eq
+                            } else {
+                                !eq
+                            };
+                            if opcode == PackedOpcode::GcArithmetic2 {
+                                self.process.record_gc_live(instruction.arithmetic_live());
+                            }
+                            self.publish_packed_register_tracked(
+                                destination,
+                                if passed { t_word } else { f_word },
+                                &mut non_nil_x_bound,
+                            );
+                        }
                         Some(other_kind) => {
                             if !self.try_packed_arithmetic2_other(
                                 &proof,
@@ -1529,10 +1702,11 @@ impl Dispatcher<'_, '_, '_> {
             }
             if !executed {
                 executed = true;
-                self.finish_successful_instruction_postlude_fast_with_scrub(
-                    ip,
-                    fcalls,
+                self.finish_successful_instruction_postlude_packed(
+                    *ip,
+                    *fcalls,
                     y_scrub_pending,
+                    top_intra_frame,
                 )?;
             }
             if check_pressure && alloc_slot.pressure() {
@@ -1909,7 +2083,6 @@ impl Dispatcher<'_, '_, '_> {
         fun_reg: Register,
         dealloc: Option<u16>,
         return_ip: usize,
-        y_scrub_pending: &mut bool,
         non_nil_x_bound: &mut usize,
     ) -> Option<usize> {
         let fun_word = self.packed_register_word(fun_reg)?;
@@ -1955,7 +2128,6 @@ impl Dispatcher<'_, '_, '_> {
             let words = usize::from(words);
             self.process.retire_atomic_tail_y_slots(words);
             self.process.y_top = self.process.y_top.saturating_sub(words);
-            *y_scrub_pending = true;
             self.process.stack_words = self.process.stack_words.saturating_sub(words + 1);
             alloc_slot.set_stack_words(self.process.stack_words);
         } else {
@@ -2562,7 +2734,7 @@ impl Dispatcher<'_, '_, '_> {
         Some((!passed).then_some(branch.fail as usize))
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn try_packed_swap(
         &mut self,
         left: Register,
@@ -2657,13 +2829,13 @@ impl Dispatcher<'_, '_, '_> {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         literal_vm_matches: bool,
         literal_slot: &mut Option<Option<u32>>,
-        fcalls: &mut i32,
+        mut fcalls: i32,
         domain_qualified: &mut bool,
         bool_words: &mut Option<(ExecutionWord, ExecutionWord)>,
         undefined_word: &mut Option<ExecutionWord>,
         non_nil_x_bound: &mut usize,
         index: usize,
-    ) -> Option<Option<usize>> {
+    ) -> Option<(Option<usize>, i32)> {
         let op = bytecode.bif1(index)?;
         if !self.packed_destination_exists(op.dst) {
             return None;
@@ -2680,7 +2852,7 @@ impl Dispatcher<'_, '_, '_> {
         match self.evaluate_packed_bif1(
             proof,
             scope,
-            fcalls,
+            &mut fcalls,
             domain_qualified,
             bool_words,
             undefined_word,
@@ -2693,13 +2865,13 @@ impl Dispatcher<'_, '_, '_> {
                     self.process.record_gc_live(op.live);
                 }
                 self.publish_packed_register_tracked(op.dst, result_word, non_nil_x_bound);
-                Some(None)
+                Some((None, fcalls))
             }
             Err(fail_ip) => {
                 if op.gc_aware {
                     self.process.record_gc_live(op.live);
                 }
-                Some(Some(fail_ip))
+                Some((Some(fail_ip), fcalls))
             }
         }
     }
@@ -2940,6 +3112,29 @@ impl Dispatcher<'_, '_, '_> {
     }
 
     #[inline(always)]
+    fn packed_target_is_terminal_cached(
+        native_probe: Option<&dyn NativeLocalCallEntryProbe>,
+        owner: &ExecutionModuleOwner,
+        target: usize,
+        arity: u32,
+        terminal_cache: &mut [(usize, u32); 2],
+    ) -> bool {
+        if terminal_cache[0] == (target, arity) || terminal_cache[1] == (target, arity) {
+            return true;
+        }
+        let ExecutionModuleOwnerKind::Callable(callable) = owner.record.kind() else {
+            return true;
+        };
+        let terminal =
+            native_probe.is_none_or(|probe| probe.nomination_is_terminal(callable, target, arity));
+        if terminal {
+            terminal_cache[1] = terminal_cache[0];
+            terminal_cache[0] = (target, arity);
+        }
+        terminal
+    }
+
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn packed_owner_call_is_plain_cached(
         &self,
@@ -2954,19 +3149,7 @@ impl Dispatcher<'_, '_, '_> {
         if !self.packed_call_observers_idle_cached(proc_call_idle, vm_registries) {
             return false;
         }
-        if terminal_cache[0] == (target, arity) || terminal_cache[1] == (target, arity) {
-            return true;
-        }
-        let ExecutionModuleOwnerKind::Callable(callable) = owner.record.kind() else {
-            return true;
-        };
-        let terminal =
-            native_probe.is_none_or(|probe| probe.nomination_is_terminal(callable, target, arity));
-        if terminal {
-            terminal_cache[1] = terminal_cache[0];
-            terminal_cache[0] = (target, arity);
-        }
-        terminal
+        Self::packed_target_is_terminal_cached(native_probe, owner, target, arity, terminal_cache)
     }
 
     #[inline(always)]

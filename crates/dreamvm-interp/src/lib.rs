@@ -1369,7 +1369,7 @@ impl StandardCost {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn evaluate_selected_small_arithmetic(
     operator: dreamvm_bif_erlang::SelectedSmallArithmeticOperator,
     left: i64,
@@ -6760,7 +6760,12 @@ impl ProcessImpl {
     }
 
     #[inline(always)]
-    pub(crate) fn push_intra_return_frame(&mut self, return_ip: usize) {
+    pub(crate) fn push_intra_return_frame_values(
+        &mut self,
+        return_ip: usize,
+        caller_y_top: usize,
+        caller_stack_words: usize,
+    ) {
         let len = self.call_stack.len();
         let extra = self
             .native_local_call
@@ -6777,12 +6782,11 @@ impl ProcessImpl {
             .call_stack
             .last()
             .map_or(0, |frame| frame.retained_y_ceiling);
-        let caller_y_top = self.y_top;
         self.call_stack.push(ReturnFrame {
             return_ip,
             return_module: None,
             caller_y_top,
-            caller_stack_words: self.stack_words,
+            caller_stack_words,
             retained_y_ceiling: previous.max(caller_y_top),
             return_attachment: None,
             native_caller: None,
@@ -11817,6 +11821,32 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             fcalls,
             &mut no_scrub_pending,
         )
+    }
+
+    #[inline(always)]
+    fn finish_successful_instruction_postlude_packed(
+        &mut self,
+        ip: usize,
+        fcalls: i32,
+        y_scrub_pending: &mut bool,
+        top_intra_frame: &mut Option<(usize, usize, usize)>,
+    ) -> Result<(), DispatchStop> {
+        let action = self.proc_ctx.as_deref_mut().map_or(
+            dreamvm_process::ResidentInstructionAction::Continue,
+            |ctx| ctx.resident_ops.take_instruction_action(self.preemptible),
+        );
+        if action == dreamvm_process::ResidentInstructionAction::Continue {
+            return Ok(());
+        }
+        if let Some((ret_ip, caller_y_top, caller_stack_words)) = top_intra_frame.take() {
+            self.process
+                .push_intra_return_frame_values(ret_ip, caller_y_top, caller_stack_words);
+        }
+        if *y_scrub_pending {
+            *y_scrub_pending = false;
+            self.process.scrub_unrestorable_y_tail();
+        }
+        Err(self.finish_successful_instruction_postlude_slow(ip, fcalls, action))
     }
 
     #[inline(always)]
