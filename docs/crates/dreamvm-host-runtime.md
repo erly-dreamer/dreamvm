@@ -196,7 +196,10 @@ unsubscription forms (`{subscribe, scope}`, `{subscribe, {group, Group}}`, and
 `{unsubscribe, Ref}`) used by `Fiber::pg_monitor` and OTP `pg`. It admits only a
 live resident subscriber in this VM, monitors the subscriber process directly in
 the scope registry, replies with the subscription `Ref` and membership snapshot,
-and removes the subscription automatically on subscriber DOWN. Foreign, dead, or
+and removes the subscription automatically on subscriber DOWN. Outbound host
+membership notifications maintain a shared atomic count probe (`PgHostEventsProbe`)
+conserved across enqueue and drain so idle scheduler polls avoid locking the
+notification queue. Foreign, dead, or
 malformed subscription requests are refused with `{error, {pg_error, host}}` when
 the original gen-call route can still deliver it; this managed-host error is not
 OTP's lexical `pg:monitor/2` error.

@@ -293,7 +293,10 @@ references may also cross scheduler boundaries in a single compact
 `PortableSmallMessage` allocation, installing directly into the destination
 scope without Fragment manifest tables; graphs that exceed those bounds or
 carry resources, binaries, maps, or external identities use the ordinary
-Fragment session. Detached carriers never borrow a process heap
+Fragment session. Under a live `YoungCursor`, persistent and owned Fragment
+tuples whose elements are all immediates copy in one flat pass without frame
+allocation, and immediate `LocalPid` projections read the owner's validated VM
+domain without opening a full segment source. Detached carriers never borrow a process heap
 or running execution word. Cohorts preserve the relationship among payload,
 trace label and other semantic roles during import, cancellation and final
 release.

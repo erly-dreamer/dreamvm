@@ -19,7 +19,9 @@ routes membership deltas through the existing host event path.
 A distributed VM installs one `SelectedPgService` through its single-assignment
 `VmServices` slot after the final node identity is established. The service
 retains the real supervised `PgHostHandle`, its exact identity domain, and the
-membership-event FIFO. Providers borrow the installed VM service. Without a
+membership-event FIFO. An atomic event-availability probe lets scheduler slot
+drains skip acquiring the service mutex while both the host queue and local
+retry buffer are empty. Providers borrow the installed VM service. Without a
 host they return `NotHandled` before reading arguments, leaving the bytecode
 implementation authoritative on standalone VMs.
 

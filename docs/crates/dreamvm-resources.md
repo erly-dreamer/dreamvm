@@ -669,7 +669,10 @@ Independent or recreated VMs receive independent instances:
   memsup/disksup configuration;
 - `io_accounting`: monotone host-I/O byte counts;
 - `runtime_metrics`: reductions, VM epoch, attributed user CPU, opened process
-  slots, and independent destructive statistics baselines. Scheduler steps
+  slots, and independent destructive statistics baselines. Reductions, context
+  switches, and opened-slot counters use 128-byte-aligned thread-striped slots
+  summed on observation so multi-scheduler updates do not bounce a single shared
+  cache line. Scheduler steps
   and blocking callbacks share one thread-bound CPU scope. Nested entry pauses
   the outer interval and resumes it after inner return or unwind. The same VM
   metrics owner counts declared dirty CPU and IO native calls separately.
@@ -917,7 +920,10 @@ scheduling are different responsibilities.
 the process currently executing a BIF. Socket constructors capture that pid so
 scheduler cleanup can find handles owned by a dying process. Generic native
 resources pair the slot pid with the current owner registry in a
-`ResourceOwner`, avoiding independent ambient lookups.
+`ResourceOwner`, avoiding independent ambient lookups. Both thread-local slot
+cells retain one cached `Pid` while a scheduler context is installed and rebind
+same-domain `(id, serial)` coordinates in place across slots; uninstalling or
+restoring the outer VM context drops the cached identity.
 
 The actual async BIF future lives on the process and is driven by the scheduler.
 There is no global trap registry in this crate. Off-slot unit tests use a
