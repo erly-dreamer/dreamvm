@@ -288,6 +288,8 @@ pub enum OwnedMessageBuildRecipe {
         tty: ResourceRef,
         reader_token: OwnedTerm,
     },
+    /// Small tree-shaped local message retained for deferred materialization.
+    PortableSmall(Arc<dreamvm_term::PortableSmallMessage>),
 }
 
 // Source protocol names contain no VM-local indices or destination authority.
@@ -446,6 +448,7 @@ impl OwnedMessageBuildRecipe {
                 Self::PrimTtySelect { .. } => {
                     return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                 }
+                Self::PortableSmall(small) => small.build_into(builder)?,
             };
             let result = if deferred {
                 builder.tuple(&[result])?

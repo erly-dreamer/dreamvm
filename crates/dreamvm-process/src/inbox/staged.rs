@@ -23,17 +23,17 @@ pub enum StagedEntry {
     /// metadata, and priority intent have one move-only owner.
     ResidentMessage(ResidentStagedMessage),
     /// One destination-built system-task reply message.
-    ResidentSystemTaskReply(ResidentSystemTaskReplyRecipe),
+    ResidentSystemTaskReply(Box<ResidentSystemTaskReplyRecipe>),
     /// One destination-built selected call-trace message.
-    ResidentCallTrace(ResidentCallTraceRecipe),
+    ResidentCallTrace(Box<ResidentCallTraceRecipe>),
     /// One destination-built selected ordinary send-trace message.
-    ResidentSendTrace(ResidentSendTraceRecipe),
+    ResidentSendTrace(Box<ResidentSendTraceRecipe>),
     /// One destination-built selected sequential SEND event.
-    ResidentSeqTraceSend(ResidentSeqTraceSendRecipe),
+    ResidentSeqTraceSend(Box<ResidentSeqTraceSendRecipe>),
     /// One destination-built selected process-exit trace message.
-    ResidentExitTrace(ResidentExitTraceRecipe),
+    ResidentExitTrace(Box<ResidentExitTraceRecipe>),
     /// One destination-built sequential-trace receive event.
-    ResidentSeqTraceReceive(ResidentSeqTraceReceiveRecipe),
+    ResidentSeqTraceReceive(Box<ResidentSeqTraceReceiveRecipe>),
     /// One selected request and its allocation-complete false reply.
     ///
     /// The fallback remains paired with the admitted stable entry until the
@@ -48,6 +48,11 @@ pub enum StagedEntry {
     /// A staged control signal (folds verbatim, arrival-ordered).
     Signal(Box<StagedSignal>),
 }
+
+const _: () = assert!(
+    core::mem::size_of::<StagedEntry>() <= 136,
+    "StagedEntry must remain compact on the cross-scheduler message path"
+);
 
 /// One selected request retired before resident-inbox installation.
 #[doc(hidden)]

@@ -3,13 +3,18 @@
 use super::*;
 use crate::vm_identity::ValidatedLocalIdentityPayload;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct LocalRefPayload {
     ids: [u32; erly_symbols::REF_MAX_IDS],
     len: u8,
 }
 
 impl LocalRefPayload {
+    pub(super) const EMPTY: Self = Self {
+        ids: [0; erly_symbols::REF_MAX_IDS],
+        len: 0,
+    };
+
     pub(super) fn for_owner(
         identity: &Ref,
         vm: &VmIdentityDomain,

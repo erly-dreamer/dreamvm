@@ -197,7 +197,7 @@ pub use region_set::{
     ActivatedInlineMapQuery, ActivatedInlineMapValue, BuiltTerm, CanonicalMapBuildBudget,
     FlatMapImmediateLookup, LocalFunAllocationInput, ModuleLiteralTermBuildPreparationRejection,
     NonemptyListFastPath, OwnedBinaryBytes, OwnedBitstringBytes,
-    OwnedTermTermBuildPreparationRejection, PreparedDirectHamtInsertRoute,
+    OwnedTermTermBuildPreparationRejection, PortableSmallMessage, PreparedDirectHamtInsertRoute,
     PreparedDirectHamtPointCandidates, PreparedDirectHamtPointTerminal,
     PreparedGetMapElementsSelectionBatch, PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
     PreparedGetMapElementsSelectionBatchOwnerTransferStorage,

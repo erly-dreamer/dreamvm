@@ -608,6 +608,11 @@ pub(super) struct RegionSetCore {
     pub(super) old_direct_object_count: usize,
 }
 
+const _: () = assert!(
+    size_of::<RegionSetCore>() <= 640,
+    "RegionSetCore must remain <= 640 bytes for per-process density"
+);
+
 impl RegionSetCore {
     pub(super) fn prepare(
         marker: PublicationTargetMarker,

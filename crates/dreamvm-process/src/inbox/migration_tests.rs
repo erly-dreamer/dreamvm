@@ -905,7 +905,7 @@ fn system_task_reply_parts(entry: StagedEntry) -> (String, String, bool) {
     let StagedEntry::ResidentSystemTaskReply(recipe) = entry else {
         panic!("the fixture stages only system-task replies")
     };
-    let (mut request_ids, _plan, tag, result) = match recipe.into_prepared_parts() {
+    let (mut request_ids, _plan, tag, result) = match (*recipe).into_prepared_parts() {
         Ok(parts) => parts,
         Err(_) => panic!("the fixed reply plan prepares"),
     };
@@ -946,7 +946,7 @@ fn exit_trace_parts(
     let StagedEntry::ResidentExitTrace(recipe) = entry else {
         panic!("the fixture stages only exit traces")
     };
-    let (mut reasons, _plan, tracee, timestamp) = match recipe.into_prepared_parts() {
+    let (mut reasons, _plan, tracee, timestamp) = match (*recipe).into_prepared_parts() {
         Ok(parts) => parts,
         Err(_) => panic!("the fixed exit-trace plan prepares"),
     };

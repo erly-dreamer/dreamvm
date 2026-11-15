@@ -3559,6 +3559,15 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
     ///
     /// Returns a destination-install rejection before publishing the result.
     pub fn install(self) -> Result<ProcessRegionTermBuildCommit, RegionSetFragmentInstallFailure> {
+        self.into_installer().install()
+    }
+}
+
+impl<'heap, 'roots> ProcessRegionRecoverableOwnedTermTermBuildInstaller<'heap, 'roots> {
+    /// Drop the retry recipe copies and expose the underlying term-build installer.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn into_installer(self) -> ProcessRegionOwnedTermTermBuildInstaller<'heap, 'roots> {
         let Self {
             heap,
             lease,
@@ -3578,7 +3587,6 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
             prepared,
             _thread_bound: core::marker::PhantomData,
         }
-        .install()
     }
 }
 

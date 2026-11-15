@@ -1488,7 +1488,7 @@ impl PreparedResidentCallTraceBatch {
             Err(_) => return Err(ResidentCallTraceRecipeFailure { recipe }),
         };
         Ok(Self {
-            entry: Some(StagedEntry::ResidentCallTrace(recipe)),
+            entry: Some(StagedEntry::ResidentCallTrace(Box::new(recipe))),
             batch,
         })
     }
@@ -1524,7 +1524,7 @@ impl PreparedResidentSendTraceBatch {
             Err(_) => return Err(ResidentSendTraceRecipeFailure { recipe }),
         };
         Ok(Self {
-            entry: Some(StagedEntry::ResidentSendTrace(recipe)),
+            entry: Some(StagedEntry::ResidentSendTrace(Box::new(recipe))),
             batch,
         })
     }
@@ -1560,7 +1560,7 @@ impl PreparedResidentSeqTraceSendBatch {
             Err(_) => return Err(ResidentSeqTraceSendRecipeFailure { recipe }),
         };
         Ok(Self {
-            entry: Some(StagedEntry::ResidentSeqTraceSend(recipe)),
+            entry: Some(StagedEntry::ResidentSeqTraceSend(Box::new(recipe))),
             batch,
         })
     }
@@ -1598,7 +1598,7 @@ impl PreparedResidentSeqTraceReceiveBatch {
             }
         };
         Ok(Self {
-            entry: Some(StagedEntry::ResidentSeqTraceReceive(recipe)),
+            entry: Some(StagedEntry::ResidentSeqTraceReceive(Box::new(recipe))),
             batch,
         })
     }
@@ -1636,7 +1636,7 @@ impl PreparedResidentExitTraceBatch {
             }
         };
         Ok(Self {
-            entry: Some(StagedEntry::ResidentExitTrace(recipe)),
+            entry: Some(StagedEntry::ResidentExitTrace(Box::new(recipe))),
             batch,
         })
     }
@@ -1685,7 +1685,7 @@ impl PreparedResidentSystemTaskReplyBatch {
             }
         };
         Ok(Self {
-            entry: Some(StagedEntry::ResidentSystemTaskReply(recipe)),
+            entry: Some(StagedEntry::ResidentSystemTaskReply(Box::new(recipe))),
             batch,
             owner_local_storage: None,
         })
@@ -1709,7 +1709,7 @@ impl PreparedResidentSystemTaskReplyBatch {
             }
         };
         Ok(Self {
-            entry: Some(StagedEntry::ResidentSystemTaskReply(recipe)),
+            entry: Some(StagedEntry::ResidentSystemTaskReply(Box::new(recipe))),
             batch,
             owner_local_storage: None,
         })
@@ -1721,7 +1721,7 @@ impl PreparedResidentSystemTaskReplyBatch {
         };
         let ResidentSystemTaskReplyRecipe::SuspensionTag {
             status: current, ..
-        } = recipe
+        } = recipe.as_mut()
         else {
             unreachable!("a suspension reply retains its tag purpose")
         };
@@ -1736,7 +1736,7 @@ impl PreparedResidentSystemTaskReplyBatch {
         };
         let batch = PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?;
         Ok(Self {
-            entry: Some(StagedEntry::ResidentSystemTaskReply(recipe)),
+            entry: Some(StagedEntry::ResidentSystemTaskReply(Box::new(recipe))),
             batch,
             owner_local_storage: None,
         })
@@ -1746,12 +1746,12 @@ impl PreparedResidentSystemTaskReplyBatch {
         let batch = PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?;
         let storage = PreparedOwnerLocalArrivalStorage::try_new().map_err(|_| ())?;
         Ok(Self {
-            entry: Some(StagedEntry::ResidentSystemTaskReply(
+            entry: Some(StagedEntry::ResidentSystemTaskReply(Box::new(
                 ResidentSystemTaskReplyRecipe::ProcessInfo {
                     reference,
                     value: None,
                 },
-            )),
+            ))),
             batch,
             owner_local_storage: Some(storage),
         })
@@ -1760,17 +1760,16 @@ impl PreparedResidentSystemTaskReplyBatch {
     pub(crate) fn is_process_info(&self) -> bool {
         matches!(
             self.entry.as_ref(),
-            Some(StagedEntry::ResidentSystemTaskReply(
-                ResidentSystemTaskReplyRecipe::ProcessInfo { .. }
-            ))
+            Some(StagedEntry::ResidentSystemTaskReply(recipe))
+                if matches!(recipe.as_ref(), ResidentSystemTaskReplyRecipe::ProcessInfo { .. })
         )
     }
 
     pub(crate) fn select_process_info_result(&mut self, result: OwnedTerm) {
-        let Some(StagedEntry::ResidentSystemTaskReply(
-            ResidentSystemTaskReplyRecipe::ProcessInfo { value, .. },
-        )) = self.entry.as_mut()
-        else {
+        let Some(StagedEntry::ResidentSystemTaskReply(recipe)) = self.entry.as_mut() else {
+            unreachable!("a process-info reply retains its original ordinary message purpose")
+        };
+        let ResidentSystemTaskReplyRecipe::ProcessInfo { value, .. } = recipe.as_mut() else {
             unreachable!("a process-info reply retains its original ordinary message purpose")
         };
         assert!(value.is_none());
@@ -1785,10 +1784,10 @@ impl PreparedResidentSystemTaskReplyBatch {
         &mut self,
         source: std::sync::Arc<dreamvm_term::OwnedTermCohort>,
     ) {
-        let Some(StagedEntry::ResidentSystemTaskReply(
-            ResidentSystemTaskReplyRecipe::ProcessFlag { inputs, .. },
-        )) = self.entry.as_mut()
-        else {
+        let Some(StagedEntry::ResidentSystemTaskReply(recipe)) = self.entry.as_mut() else {
+            unreachable!("flag inputs follow their original reply recipe")
+        };
+        let ResidentSystemTaskReplyRecipe::ProcessFlag { inputs, .. } = recipe.as_mut() else {
             unreachable!("flag inputs follow their original reply recipe")
         };
         assert!(inputs.is_none());
@@ -1799,19 +1798,21 @@ impl PreparedResidentSystemTaskReplyBatch {
         &mut self,
     ) -> Option<std::sync::Arc<dreamvm_term::OwnedTermCohort>> {
         match self.entry.as_mut() {
-            Some(StagedEntry::ResidentSystemTaskReply(
-                ResidentSystemTaskReplyRecipe::ProcessFlag { inputs, .. },
-            )) => inputs.take(),
+            Some(StagedEntry::ResidentSystemTaskReply(recipe)) => match recipe.as_mut() {
+                ResidentSystemTaskReplyRecipe::ProcessFlag { inputs, .. } => inputs.take(),
+                _ => None,
+            },
             _ => None,
         }
     }
 
     pub(crate) fn select_process_flag_previous(&mut self, previous: usize) {
-        let Some(StagedEntry::ResidentSystemTaskReply(
-            ResidentSystemTaskReplyRecipe::ProcessFlag {
-                previous: current, ..
-            },
-        )) = self.entry.as_mut()
+        let Some(StagedEntry::ResidentSystemTaskReply(recipe)) = self.entry.as_mut() else {
+            unreachable!("a flag reply retains its scalar purpose")
+        };
+        let ResidentSystemTaskReplyRecipe::ProcessFlag {
+            previous: current, ..
+        } = recipe.as_mut()
         else {
             unreachable!("a flag reply retains its scalar purpose")
         };
@@ -2615,7 +2616,9 @@ impl GuardedResidentStagedFront<'_> {
         };
         matches!(
             message.source,
-            ResidentStagedMessageSource::Owned(_) | ResidentStagedMessageSource::NativeRecipe(_)
+            ResidentStagedMessageSource::Owned(_)
+                | ResidentStagedMessageSource::PortableSmall(_)
+                | ResidentStagedMessageSource::NativeRecipe(_)
         )
         .then_some((
             message.priority,

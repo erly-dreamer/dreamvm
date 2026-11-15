@@ -1478,24 +1478,24 @@ impl PrevalidatedResidentStagedPublication {
                     restore_identity_signal(credit, roots, target),
                 )))
             }
-            Self::SystemTaskReply(publication) => StagedEntry::ResidentSystemTaskReply(
+            Self::SystemTaskReply(publication) => StagedEntry::ResidentSystemTaskReply(Box::new(
                 restore_prevalidated_system_task_reply(publication),
-            ),
-            Self::CallTrace(publication) => {
-                StagedEntry::ResidentCallTrace(restore_prevalidated_call_trace(publication))
-            }
-            Self::SendTrace(publication) => {
-                StagedEntry::ResidentSendTrace(restore_prevalidated_send_trace(publication))
-            }
-            Self::SeqTraceSend(publication) => {
-                StagedEntry::ResidentSeqTraceSend(restore_prevalidated_seq_trace_send(publication))
-            }
-            Self::ExitTrace(publication) => {
-                StagedEntry::ResidentExitTrace(restore_prevalidated_exit_trace(publication))
-            }
-            Self::SeqTraceReceive(publication) => StagedEntry::ResidentSeqTraceReceive(
+            )),
+            Self::CallTrace(publication) => StagedEntry::ResidentCallTrace(Box::new(
+                restore_prevalidated_call_trace(publication),
+            )),
+            Self::SendTrace(publication) => StagedEntry::ResidentSendTrace(Box::new(
+                restore_prevalidated_send_trace(publication),
+            )),
+            Self::SeqTraceSend(publication) => StagedEntry::ResidentSeqTraceSend(Box::new(
+                restore_prevalidated_seq_trace_send(publication),
+            )),
+            Self::ExitTrace(publication) => StagedEntry::ResidentExitTrace(Box::new(
+                restore_prevalidated_exit_trace(publication),
+            )),
+            Self::SeqTraceReceive(publication) => StagedEntry::ResidentSeqTraceReceive(Box::new(
                 restore_prevalidated_seq_trace_receive(publication),
-            ),
+            )),
             Self::SystemTaskRequest {
                 publication,
                 failure,
@@ -1639,9 +1639,162 @@ impl PrevalidatedResidentInboxPublication {
         let mut literal_area_admissions = dreamvm_gc::ProcessLiteralAreaAdmissionCustody::default();
         let mut marker_scan = credit.priority_marker_scan;
         let retirement_incident = match source {
+            ResidentStagedMessageSource::PortableSmall(small) => {
+                if !matches!(token, ResidentInboxMsgToken::Nil) {
+                    return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
+                }
+                let fast_install = {
+                    let mut ref_event = |reference| {
+                        if let Some(scan) = &mut marker_scan {
+                            scan.observe_internal_reference(reference);
+                        }
+                    };
+                    heap.try_install_portable_small_message(
+                        lease,
+                        &small,
+                        incoming_message_allocation,
+                        priority.then_some(&mut ref_event as &mut dyn FnMut([u32; 3])),
+                    )
+                };
+                match fast_install {
+                    Ok(Some(word)) => {
+                        payload = word;
+                        credit.priority_marker_scan = marker_scan;
+                        false
+                    }
+                    Ok(None) => {
+                        let prepared_plan = match small.prepare_plan() {
+                            Ok(plan) => plan,
+                            Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                                return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                                    failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                                    message: restore_prevalidated_message(
+                                        credit,
+                                        ResidentStagedMessageSource::PortableSmall(small),
+                                        token,
+                                        priority,
+                                        from,
+                                    ),
+                                });
+                            }
+                            Err(_) => {
+                                return Err(
+                                    ResidentInboxPublicationInstallFailure::MessagePreparation,
+                                );
+                            }
+                        };
+                        let mut roots = Some(Vec::new());
+                        let mut plan = Some(prepared_plan);
+                        let installer = match heap.prepare_guarded_owned_term_term_build(
+                            lease,
+                            &mut roots,
+                            &mut plan,
+                            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                            admit,
+                        ) {
+                            Ok(installer) => installer,
+                            Err(ProcessRegionOwnedTermTermBuildPreparationFailure::Inventory(
+                                failure,
+                            )) => {
+                                return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                                    failure: ResidentInboxPublicationRetry::Inventory(failure),
+                                    message: restore_prevalidated_message(
+                                        credit,
+                                        ResidentStagedMessageSource::PortableSmall(small),
+                                        token,
+                                        priority,
+                                        from,
+                                    ),
+                                });
+                            }
+                            Err(
+                                refusal @ (ProcessRegionOwnedTermTermBuildPreparationFailure::RootScratchAllocationFailure
+                                | ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced),
+                            ) => {
+                                return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                                    failure: if matches!(
+                                        refusal,
+                                        ProcessRegionOwnedTermTermBuildPreparationFailure::EncodeFenced
+                                    ) {
+                                        ResidentInboxPublicationRetry::EncodeFenced
+                                    } else {
+                                        ResidentInboxPublicationRetry::RootScratchAllocation
+                                    },
+                                    message: restore_prevalidated_message(
+                                        credit,
+                                        ResidentStagedMessageSource::PortableSmall(small),
+                                        token,
+                                        priority,
+                                        from,
+                                    ),
+                                });
+                            }
+                            Err(_) => {
+                                return Err(
+                                    ResidentInboxPublicationInstallFailure::MessagePreparation,
+                                );
+                            }
+                        };
+                        marker_scan = credit.priority_marker_scan;
+                        let guarded_install = {
+                            let mut ref_event = |reference| {
+                                if let Some(scan) = &mut marker_scan {
+                                    scan.observe_internal_reference(reference);
+                                }
+                            };
+                            installer
+                                .into_installer()
+                                .with_incoming_message_allocation(incoming_message_allocation)
+                                .install_message_with_fragment_slot_and_ref_events(
+                                    &mut reserve_fragment_slot,
+                                    priority.then_some(&mut ref_event as &mut dyn FnMut([u32; 3])),
+                                )
+                        };
+                        let commit = match guarded_install {
+                            Ok(commit) => commit,
+                            Err(failure) => {
+                                if fragment_slot_reservation_refused.get()
+                                    && !failure.retirement_incident
+                                {
+                                    return Err(
+                                        ResidentInboxPublicationInstallFailure::RetryMessage {
+                                            failure:
+                                                ResidentInboxPublicationRetry::RootScratchAllocation,
+                                            message: restore_prevalidated_message(
+                                                credit,
+                                                ResidentStagedMessageSource::PortableSmall(small),
+                                                token,
+                                                priority,
+                                                from,
+                                            ),
+                                        },
+                                    );
+                                }
+                                return Err(ResidentInboxPublicationInstallFailure::Install(
+                                    failure,
+                                ));
+                            }
+                        };
+                        let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                        let built = built.into_single_publication().map_err(|_| {
+                            ResidentInboxPublicationInstallFailure::MessagePreparation
+                        })?;
+                        fragment_words = built.fragment_words();
+                        let (span, admissions) =
+                            built.publish_into_with_fragment_span(&mut payload);
+                        fragment_span = span;
+                        literal_area_admissions = admissions;
+                        credit.priority_marker_scan = marker_scan;
+                        retirement_incident
+                    }
+                    Err(failure) => {
+                        return Err(ResidentInboxPublicationInstallFailure::Install(failure));
+                    }
+                }
+            }
             ResidentStagedMessageSource::NativeRecipe(recipe) => {
                 let source = ResidentStagedMessageSource::NativeRecipe(recipe.clone());
-                let prepared_plan = match recipe.prepare_plan() {
+                let prepared_plan = match (*recipe).prepare_plan() {
                     Ok(plan) => plan,
                     Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
                         return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
@@ -4423,29 +4576,43 @@ impl Inbox {
                 ))
             }
             StagedEntry::ResidentSystemTaskReply(recipe) => self
-                .prepare_resident_system_task_reply_publication(placeholder, recipe, data_mode)
+                .prepare_resident_system_task_reply_publication(placeholder, *recipe, data_mode)
                 .map(PrevalidatedResidentStagedPublication::SystemTaskReply)
-                .map_err(|failure| failure.map_entry(StagedEntry::ResidentSystemTaskReply)),
+                .map_err(|failure| {
+                    failure
+                        .map_entry(|recipe| StagedEntry::ResidentSystemTaskReply(Box::new(recipe)))
+                }),
             StagedEntry::ResidentCallTrace(recipe) => self
-                .prepare_resident_call_trace_publication(placeholder, recipe, data_mode)
+                .prepare_resident_call_trace_publication(placeholder, *recipe, data_mode)
                 .map(PrevalidatedResidentStagedPublication::CallTrace)
-                .map_err(|failure| failure.map_entry(StagedEntry::ResidentCallTrace)),
+                .map_err(|failure| {
+                    failure.map_entry(|recipe| StagedEntry::ResidentCallTrace(Box::new(recipe)))
+                }),
             StagedEntry::ResidentSendTrace(recipe) => self
-                .prepare_resident_send_trace_publication(placeholder, recipe, data_mode)
+                .prepare_resident_send_trace_publication(placeholder, *recipe, data_mode)
                 .map(PrevalidatedResidentStagedPublication::SendTrace)
-                .map_err(|failure| failure.map_entry(StagedEntry::ResidentSendTrace)),
+                .map_err(|failure| {
+                    failure.map_entry(|recipe| StagedEntry::ResidentSendTrace(Box::new(recipe)))
+                }),
             StagedEntry::ResidentSeqTraceSend(recipe) => self
-                .prepare_resident_seq_trace_send_publication(placeholder, recipe, data_mode)
+                .prepare_resident_seq_trace_send_publication(placeholder, *recipe, data_mode)
                 .map(PrevalidatedResidentStagedPublication::SeqTraceSend)
-                .map_err(|failure| failure.map_entry(StagedEntry::ResidentSeqTraceSend)),
+                .map_err(|failure| {
+                    failure.map_entry(|recipe| StagedEntry::ResidentSeqTraceSend(Box::new(recipe)))
+                }),
             StagedEntry::ResidentExitTrace(recipe) => self
-                .prepare_resident_exit_trace_publication(placeholder, recipe, data_mode)
+                .prepare_resident_exit_trace_publication(placeholder, *recipe, data_mode)
                 .map(PrevalidatedResidentStagedPublication::ExitTrace)
-                .map_err(|failure| failure.map_entry(StagedEntry::ResidentExitTrace)),
+                .map_err(|failure| {
+                    failure.map_entry(|recipe| StagedEntry::ResidentExitTrace(Box::new(recipe)))
+                }),
             StagedEntry::ResidentSeqTraceReceive(recipe) => self
-                .prepare_resident_seq_trace_receive_publication(placeholder, recipe, data_mode)
+                .prepare_resident_seq_trace_receive_publication(placeholder, *recipe, data_mode)
                 .map(PrevalidatedResidentStagedPublication::SeqTraceReceive)
-                .map_err(|failure| failure.map_entry(StagedEntry::ResidentSeqTraceReceive)),
+                .map_err(|failure| {
+                    failure
+                        .map_entry(|recipe| StagedEntry::ResidentSeqTraceReceive(Box::new(recipe)))
+                }),
             StagedEntry::ResidentSystemTaskRequest { signal, failure } => {
                 let ResidentStagedSignal::Recipe(recipe) = signal.into_resident_signal() else {
                     unreachable!("a selected system-task request retains one rooted recipe")

@@ -757,103 +757,14 @@ fn try_dispatcher_routed_send(
     let mut pending_monitor = None;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let lease = context.state.term_domain_lease();
-        if matches!(
-            dreamvm_term::execution_word_proof().classify_public(message),
-            Ok(DecodedExecutionWord::Small(_)
-                | DecodedExecutionWord::Atom(_)
-                | DecodedExecutionWord::Nil
-                | DecodedExecutionWord::EmptyTuple)
-        ) {
-            if held.roles.try_reserve_exact(1).is_err() {
-                return false;
-            }
-            let detached = source.detach_owned_term(lease, message, &mut held.cancellation);
-            let Ok(payload) = detached.result else {
-                return false;
-            };
-            held.payload =
-                Some(dreamvm_process::ResidentOwnedSendPayload::from_owned_message(payload));
-            words = Some(0);
-        } else {
-            let mut roots = Vec::new();
-            let mut purposes = Vec::new();
-            if roots.try_reserve_exact(1).is_err() || purposes.try_reserve_exact(1).is_err() {
-                return false;
-            }
-            roots.push(message);
-            purposes.push(dreamvm_term::SelectedSendCopyRole::PayloadLitopt);
-            held.active = match source.start_selected_send_cohort_detach(lease, roots, purposes) {
-                Ok(active) => Some(active),
-                Err(_) => return false,
-            };
-            let active = held.active.as_mut().expect("one bounded detach is current");
-            // Detach work includes discovery, validation and output passes;
-            // it is distinct from the exact semantic copy-word limit below.
-            let step = source.advance_owned_term_cohort_detach_with_budget(
-                lease,
-                active,
-                DETACH_WORK_LIMIT,
-            );
-            if !matches!(
-                step.result,
-                Ok(dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready)
-            ) {
-                return false;
-            }
-            held.cohort = match source.finish_owned_term_cohort_detach(lease, active).result {
-                Ok(cohort) => Some(cohort),
-                Err(_) => return false,
-            };
-            held.observation = active.take_selected_send_copy_observation();
-            // Successful finish moves every owned output out of the session.
-            // Its exhausted iterators and placeholders are ordinary scratch.
-            drop(held.active.take());
-            let Some(observation) = held.observation.take() else {
-                return false;
-            };
-            let price = match observation.try_into_unretained_copy_words() {
-                Ok((price, None)) => price,
-                Ok(_) => unreachable!("one tokenless source has only its payload fee"),
-                Err(observation) => {
-                    held.observation = Some(observation);
-                    return false;
-                }
-            };
-            if price > COPY_WORD_LIMIT {
-                return false;
-            }
-            words = Some(price);
-            assert_eq!(held.cohort.as_ref().unwrap().len(), 1);
-            held.roles = held.cohort.take().unwrap().into_exact_terms();
-            held.payload = Some(
-                dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
-                    held.roles.pop().expect("one payload role is complete"),
-                ),
-            );
-        }
-        let from = dreamvm_resources::SelectedMessageFrom::Process(sender.clone());
-        let roles = std::mem::take(&mut held.roles);
-        if let Some(alias) = alias {
-            held.recipe = Some(held.payload.take().unwrap().into_alias_signal_with_storage(
-                alias.clone(),
-                from,
-                priority,
-                roles,
+        if alias.is_none()
+            && let Some(small) = source.try_detach_portable_small_message(lease, message)
+        {
+            words = Some(small.copy_words());
+            let from = dreamvm_resources::SelectedMessageFrom::Process(sender.clone());
+            held.message = Some(dreamvm_process::ResidentStagedMessage::from_portable_small(
+                small, priority, from,
             ));
-            held.delivery = match route.prepare_signal_recipe_recover(held.recipe.take().unwrap()) {
-                Ok(delivery) => Some(delivery),
-                Err((_route, recipe)) => {
-                    held.recipe = Some(recipe);
-                    return false;
-                }
-            };
-        } else {
-            held.message = Some(
-                held.payload
-                    .take()
-                    .unwrap()
-                    .into_local_message_with_storage(priority, from, roles),
-            );
             held.delivery = match route.prepare_user_message_recover(held.message.take().unwrap()) {
                 Ok(delivery) => Some(delivery),
                 Err((_route, message)) => {
@@ -861,6 +772,115 @@ fn try_dispatcher_routed_send(
                     return false;
                 }
             };
+        } else {
+            if matches!(
+                dreamvm_term::execution_word_proof().classify_public(message),
+                Ok(DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::Nil
+                    | DecodedExecutionWord::EmptyTuple)
+            ) {
+                if held.roles.try_reserve_exact(1).is_err() {
+                    return false;
+                }
+                let detached = source.detach_owned_term(lease, message, &mut held.cancellation);
+                let Ok(payload) = detached.result else {
+                    return false;
+                };
+                held.payload =
+                    Some(dreamvm_process::ResidentOwnedSendPayload::from_owned_message(payload));
+                words = Some(0);
+            } else {
+                let mut roots = Vec::new();
+                let mut purposes = Vec::new();
+                if roots.try_reserve_exact(1).is_err() || purposes.try_reserve_exact(1).is_err() {
+                    return false;
+                }
+                roots.push(message);
+                purposes.push(dreamvm_term::SelectedSendCopyRole::PayloadLitopt);
+                held.active = match source.start_selected_send_cohort_detach(lease, roots, purposes)
+                {
+                    Ok(active) => Some(active),
+                    Err(_) => return false,
+                };
+                let active = held.active.as_mut().expect("one bounded detach is current");
+                // Detach work includes discovery, validation and output passes;
+                // it is distinct from the exact semantic copy-word limit below.
+                let step = source.advance_owned_term_cohort_detach_with_budget(
+                    lease,
+                    active,
+                    DETACH_WORK_LIMIT,
+                );
+                if !matches!(
+                    step.result,
+                    Ok(dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready)
+                ) {
+                    return false;
+                }
+                held.cohort = match source.finish_owned_term_cohort_detach(lease, active).result {
+                    Ok(cohort) => Some(cohort),
+                    Err(_) => return false,
+                };
+                held.observation = active.take_selected_send_copy_observation();
+                // Successful finish moves every owned output out of the session.
+                // Its exhausted iterators and placeholders are ordinary scratch.
+                drop(held.active.take());
+                let Some(observation) = held.observation.take() else {
+                    return false;
+                };
+                let price = match observation.try_into_unretained_copy_words() {
+                    Ok((price, None)) => price,
+                    Ok(_) => unreachable!("one tokenless source has only its payload fee"),
+                    Err(observation) => {
+                        held.observation = Some(observation);
+                        return false;
+                    }
+                };
+                if price > COPY_WORD_LIMIT {
+                    return false;
+                }
+                words = Some(price);
+                assert_eq!(held.cohort.as_ref().unwrap().len(), 1);
+                held.roles = held.cohort.take().unwrap().into_exact_terms();
+                held.payload = Some(
+                    dreamvm_process::ResidentOwnedSendPayload::from_owned_message(
+                        held.roles.pop().expect("one payload role is complete"),
+                    ),
+                );
+            }
+            let from = dreamvm_resources::SelectedMessageFrom::Process(sender.clone());
+            let roles = std::mem::take(&mut held.roles);
+            if let Some(alias) = alias {
+                held.recipe = Some(held.payload.take().unwrap().into_alias_signal_with_storage(
+                    alias.clone(),
+                    from,
+                    priority,
+                    roles,
+                ));
+                held.delivery =
+                    match route.prepare_signal_recipe_recover(held.recipe.take().unwrap()) {
+                        Ok(delivery) => Some(delivery),
+                        Err((_route, recipe)) => {
+                            held.recipe = Some(recipe);
+                            return false;
+                        }
+                    };
+            } else {
+                held.message = Some(
+                    held.payload
+                        .take()
+                        .unwrap()
+                        .into_local_message_with_storage(priority, from, roles),
+                );
+                held.delivery =
+                    match route.prepare_user_message_recover(held.message.take().unwrap()) {
+                        Ok(delivery) => Some(delivery),
+                        Err((_route, message)) => {
+                            held.message = Some(message);
+                            return false;
+                        }
+                    };
+            }
         }
         pending_monitor =
             match context.prepare_message_pending_monitor(held.delivery.as_mut().unwrap()) {

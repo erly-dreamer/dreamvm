@@ -1738,22 +1738,22 @@ pub(crate) fn recover_running_resident_inbox_front<InventoryError>(
             )))
         }
         ResidentInboxPublicationInstallFailure::RetrySystemTaskReply { recipe, .. } => {
-            Ok(StagedEntry::ResidentSystemTaskReply(recipe))
+            Ok(StagedEntry::ResidentSystemTaskReply(Box::new(recipe)))
         }
         ResidentInboxPublicationInstallFailure::RetryCallTrace { recipe, .. } => {
-            Ok(StagedEntry::ResidentCallTrace(recipe))
+            Ok(StagedEntry::ResidentCallTrace(Box::new(recipe)))
         }
         ResidentInboxPublicationInstallFailure::RetrySendTrace { recipe, .. } => {
-            Ok(StagedEntry::ResidentSendTrace(recipe))
+            Ok(StagedEntry::ResidentSendTrace(Box::new(recipe)))
         }
         ResidentInboxPublicationInstallFailure::RetrySeqTraceSend { recipe, .. } => {
-            Ok(StagedEntry::ResidentSeqTraceSend(recipe))
+            Ok(StagedEntry::ResidentSeqTraceSend(Box::new(recipe)))
         }
         ResidentInboxPublicationInstallFailure::RetryExitTrace { recipe, .. } => {
-            Ok(StagedEntry::ResidentExitTrace(recipe))
+            Ok(StagedEntry::ResidentExitTrace(Box::new(recipe)))
         }
         ResidentInboxPublicationInstallFailure::RetrySeqTraceReceive { recipe, .. } => {
-            Ok(StagedEntry::ResidentSeqTraceReceive(recipe))
+            Ok(StagedEntry::ResidentSeqTraceReceive(Box::new(recipe)))
         }
         ResidentInboxPublicationInstallFailure::MessagePreparation
         | ResidentInboxPublicationInstallFailure::SignalPreparation

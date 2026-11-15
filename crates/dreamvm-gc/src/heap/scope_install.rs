@@ -169,6 +169,44 @@ impl ProcessTermScope<'_> {
             })
     }
 
+    /// Detach a small tree-shaped message into one `OriginAllocator`-attributed box.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn try_detach_portable_small_message(
+        &self,
+        lease: &SchedulerTermLease,
+        root: ExecutionWord,
+    ) -> Option<dreamvm_term::PortableSmallMessage> {
+        self.region
+            .owner()
+            .try_detach_portable_small_message(lease, root)
+    }
+
+    /// Install a `PortableSmallMessage` directly into the vacant Young tail when
+    /// no encode fence is active and the receiver accepts Heap placement.
+    #[doc(hidden)]
+    pub fn try_install_portable_small_message(
+        &mut self,
+        lease: &SchedulerTermLease,
+        message: &dreamvm_term::PortableSmallMessage,
+        allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
+    ) -> Result<Option<ExecutionWord>, RegionSetFragmentInstallFailure> {
+        if self.is_encode_fenced() {
+            return Ok(None);
+        }
+        let base = self.policy.region_set_binary_vheap_base();
+        let installed = self
+            .region
+            .owner_mut()
+            .try_install_portable_small_message(lease, message, allocation, base, ref_events)?;
+        if let Some((word, report)) = installed {
+            self.policy.settle_region_set_install_report(&report);
+            return Ok(Some(word));
+        }
+        Ok(None)
+    }
+
     /// Install a fitting tuple/cons and empty-map literal cohort without moving roots.
     ///
     /// The exact prepared batch is returned on a shape or capacity miss. Only

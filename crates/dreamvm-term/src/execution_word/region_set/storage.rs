@@ -45,6 +45,8 @@ mod flat_merge;
 use flat_merge::FlatMergeProgress;
 pub use flat_merge::{RegionSetFlatMapMergeReuseStep, RegionSetFlatMergeCollectionRefresh};
 mod fragment_copy;
+mod portable_small_message;
+pub use portable_small_message::PortableSmallMessage;
 mod selected_send_copy;
 mod shared_copy_size;
 pub use selected_send_copy::{

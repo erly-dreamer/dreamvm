@@ -1186,8 +1186,9 @@ pub struct ResidentStagedMessage {
 #[derive(Debug)]
 enum ResidentStagedMessageSource {
     Owned(Vec<dreamvm_term::OwnedTerm>),
+    PortableSmall(dreamvm_term::PortableSmallMessage),
     SameOwner(SameOwnerInboxArrival),
-    NativeRecipe(dreamvm_resources::OwnedMessageBuildRecipe),
+    NativeRecipe(Box<dreamvm_resources::OwnedMessageBuildRecipe>),
 }
 
 #[derive(Debug)]
@@ -1237,7 +1238,7 @@ impl ResidentStagedMessage {
         from: dreamvm_resources::SelectedMessageFrom,
     ) -> Self {
         Self {
-            source: ResidentStagedMessageSource::NativeRecipe(
+            source: ResidentStagedMessageSource::NativeRecipe(Box::new(
                 dreamvm_resources::OwnedMessageBuildRecipe::SocketRegistry {
                     action: if add {
                         dreamvm_resources::SocketRegistryAction::Add
@@ -1246,7 +1247,7 @@ impl ResidentStagedMessage {
                     },
                     socket,
                 },
-            ),
+            )),
             token: ResidentStagedSeqTrace::Preserve,
             priority: false,
             from,
@@ -1294,6 +1295,22 @@ impl ResidentStagedMessage {
         )
     }
 
+    /// Couple one compact portable small message to tokenless local-send delivery.
+    #[doc(hidden)]
+    pub fn from_portable_small(
+        small: dreamvm_term::PortableSmallMessage,
+        priority: bool,
+        from: dreamvm_resources::SelectedMessageFrom,
+    ) -> Self {
+        Self {
+            source: ResidentStagedMessageSource::PortableSmall(small),
+            token: ResidentStagedSeqTrace::Reset,
+            priority,
+            from,
+            accepted_placement: None,
+        }
+    }
+
     /// Couple one immutable owned source to its exact mailbox token state.
     ///
     /// Roles are payload first and, for a live token, label second. The source
@@ -1327,7 +1344,13 @@ impl ResidentStagedMessage {
     ) {
         let (roles, registry) = match self.source {
             ResidentStagedMessageSource::Owned(roles) => (roles, None),
-            ResidentStagedMessageSource::NativeRecipe(recipe) => (Vec::new(), Some(recipe)),
+            ResidentStagedMessageSource::PortableSmall(small) => (
+                Vec::new(),
+                Some(dreamvm_resources::OwnedMessageBuildRecipe::PortableSmall(
+                    std::sync::Arc::new(small),
+                )),
+            ),
+            ResidentStagedMessageSource::NativeRecipe(recipe) => (Vec::new(), Some(*recipe)),
             ResidentStagedMessageSource::SameOwner(_) => {
                 unreachable!("a deferred arrival owns its original input")
             }
