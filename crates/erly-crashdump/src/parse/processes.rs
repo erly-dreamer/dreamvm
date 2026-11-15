@@ -4,8 +4,8 @@ use std::str::FromStr;
 
 use erly_symbols::{Atom, MonitorTarget};
 
-use super::parse_num_or_warn;
 use super::pid_port::{parse_link_list, parse_mfa, parse_pid};
+use super::{parse_num_or_warn, parse_optional_num_or_warn};
 use crate::types::{
     ParseWarning, ProcessEntry, ProcessState, ProcessSummary, SavedCall, VHeapUnused, WarningTag,
 };
@@ -14,7 +14,8 @@ use crate::types::{
 ///
 /// A `=proc:Pid` section whose id is not a valid pid is skipped (and
 /// recorded as a [`ParseWarning`]). Per-field malformed values inside
-/// the body fall back to defaults rather than rejecting the section.
+/// the body leave optional counters absent, or fall back to the field's
+/// documented default, rather than rejecting the section.
 pub fn parse_processes<'a>(
     sections: &[crate::index::SectionRef],
     source: &'a [u8],
@@ -61,15 +62,15 @@ fn parse_proc_body<'a>(
     let mut spawned_as: Option<crate::types::MfaArgs<'a>> = None;
     let mut last_scheduled_in_for: Option<crate::types::MfaArgs<'a>> = None;
     let mut current_call: Option<crate::types::MfaArgs<'a>> = None;
-    let mut message_queue_length: u32 = 0;
+    let mut message_queue_length: Option<u32> = None;
     let mut heap_fragment_count: Option<u64> = None;
     let mut heap_fragment_data: Option<u64> = None;
     let mut last_calls: Vec<SavedCall<'a>> = Vec::new();
-    let mut heap_total_words: u64 = 0;
+    let mut heap_total_words: Option<u64> = None;
     let mut old_heap_words: Option<u64> = None;
     let mut links: Vec<erly_symbols::Pid> = Vec::new();
     let mut monitors: Vec<MonitorTarget> = Vec::new();
-    let mut reductions: u64 = 0;
+    let mut reductions: Option<u64> = None;
     let mut memory_bytes: Option<u64> = None;
     let mut program_counter: Option<&'a str> = None;
     let mut spawned_by: Option<&'a str> = None;
@@ -120,7 +121,7 @@ fn parse_proc_body<'a>(
             "Last scheduled in for" => last_scheduled_in_for = parse_mfa(val.trim_end()),
             "Current call" => current_call = parse_mfa(val.trim_end()),
             "Message queue length" => {
-                message_queue_length = parse_num_or_warn(
+                message_queue_length = parse_optional_num_or_warn(
                     val.trim_end(),
                     WarningTag::Process,
                     line_idx,
@@ -147,7 +148,7 @@ fn parse_proc_body<'a>(
                 ));
             }
             "Stack+heap" => {
-                heap_total_words = parse_num_or_warn(
+                heap_total_words = parse_optional_num_or_warn(
                     val.trim_end(),
                     WarningTag::Process,
                     line_idx,
@@ -157,7 +158,7 @@ fn parse_proc_body<'a>(
             }
             "OldHeap" => old_heap_words = val.trim_end().parse().ok(),
             "Reductions" => {
-                reductions = parse_num_or_warn(
+                reductions = parse_optional_num_or_warn(
                     val.trim_end(),
                     WarningTag::Process,
                     line_idx,

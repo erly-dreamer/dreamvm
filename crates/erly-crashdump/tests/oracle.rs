@@ -531,7 +531,8 @@ fn check_entry(entry: &OracleEntry) {
         }
         if entry.first_process_heap_total_words >= 0 {
             assert_eq!(
-                first_proc.heap_total_words as i64, entry.first_process_heap_total_words,
+                first_proc.heap_total_words.map(|n| n as i64),
+                Some(entry.first_process_heap_total_words),
                 "fixture {:?}: first_process_heap_total_words mismatch",
                 entry.fixture
             );

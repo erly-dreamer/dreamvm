@@ -297,7 +297,7 @@ pub struct ProcessEntry<'a> {
     pub last_scheduled_in_for: Option<MfaArgs<'a>>,
     /// Current function when OTP emits `Current call:`.
     pub current_call: Option<MfaArgs<'a>>,
-    pub message_queue_length: u32,
+    pub message_queue_length: Option<u32>,
     /// Number of heap fragments from `Number of heap fragments:`.
     pub heap_fragment_count: Option<u64>,
     /// Total heap-fragment data words from `Heap fragment data:`.
@@ -305,14 +305,14 @@ pub struct ProcessEntry<'a> {
     /// Saved calls from `Last calls:`, in the order OTP emitted them.
     pub last_calls: Vec<SavedCall<'a>>,
     /// Total heap words (stack + heap combined; OTP emits `Stack+heap`).
-    pub heap_total_words: u64,
+    pub heap_total_words: Option<u64>,
     pub old_heap_words: Option<u64>,
     /// Pids this process is linked to.
     pub links: Vec<erly_symbols::Pid>,
     /// Targets this process monitors, extracted from the `Link list` field.
     pub monitors: Vec<MonitorTarget>,
     /// The process's reduction count at crash time.
-    pub reductions: u64,
+    pub reductions: Option<u64>,
     /// Memory consumed by this process in bytes (the emulator's `Memory:`
     /// line). `None` when the line is absent.
     pub memory_bytes: Option<u64>,
@@ -661,7 +661,9 @@ Surfaced via `CrashDump::parse_warnings()`. Crash dumps in the
 wild are unregenerable; rejecting the whole dump because one
 line's value will not parse is the wrong default. Each of the
 soft-failing per-section parsers pushes a `ParseWarning` and
-continues; callers who care can inspect the slice.
+continues; callers who care can inspect the slice. Process queue length,
+stack-plus-heap words and reductions are `None` when their line is
+missing or malformed, and `Some(0)` when it explicitly says zero.
 
 ### Truncation handling
 

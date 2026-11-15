@@ -27,15 +27,26 @@ pub(crate) fn parse_num_or_warn<T>(
 where
     T: FromStr + Default,
 {
+    parse_optional_num_or_warn(val, tag, line, key, warnings).unwrap_or_default()
+}
+
+/// Parse a numeric field, warning and leaving it absent when malformed.
+pub(crate) fn parse_optional_num_or_warn<T: FromStr>(
+    val: &str,
+    tag: WarningTag,
+    line: u32,
+    key: &str,
+    warnings: &mut Vec<ParseWarning>,
+) -> Option<T> {
     match val.parse::<T>() {
-        Ok(v) => v,
+        Ok(v) => Some(v),
         Err(_) => {
             warnings.push(ParseWarning {
                 tag,
                 line,
                 detail: format!("value {val:?} is not a valid number for field {key:?}"),
             });
-            T::default()
+            None
         }
     }
 }

@@ -744,10 +744,10 @@ fn single_process_parses() {
         proc.registered_name.as_ref().map(|a| a.as_str()),
         Some("init")
     );
-    assert_eq!(proc.reductions, 1234);
-    assert_eq!(proc.heap_total_words, 987);
+    assert_eq!(proc.reductions, Some(1234));
+    assert_eq!(proc.heap_total_words, Some(987));
     assert_eq!(proc.old_heap_words, Some(233));
-    assert_eq!(proc.message_queue_length, 0);
+    assert_eq!(proc.message_queue_length, Some(0));
     assert_eq!(proc.state, ProcessState::Waiting);
     let scheduled = proc
         .last_scheduled_in_for
@@ -1373,4 +1373,39 @@ fn iter_binaries_warns_on_malformed_section() {
         seen_warning,
         "malformed binary section should yield a warning"
     );
+}
+
+#[test]
+fn process_counters_distinguish_absent_malformed_and_zero() {
+    for (body, expected, warning_count) in [
+        ("", None, 0),
+        (
+            "Reductions: 0\nMessage queue length: 0\nStack+heap: 0\n",
+            Some(0),
+            0,
+        ),
+        (
+            "Reductions: invalid\nMessage queue length: invalid\nStack+heap: invalid\n",
+            None,
+            3,
+        ),
+    ] {
+        let text = format!(
+            "=erl_crash_dump:0.5\nnow\nSlogan: test\nSystem version: test\nAtoms: 0\nCalling Thread: test\n=proc:<0.1.0>\nState: Waiting\n{body}=end\n"
+        );
+        let dump = from_bytes(text.as_bytes()).unwrap();
+        let process = &dump.processes.processes[0];
+        assert_eq!(process.reductions, expected, "{body:?}");
+        assert_eq!(process.heap_total_words, expected, "{body:?}");
+        assert_eq!(
+            process.message_queue_length,
+            expected.map(|n| n as u32),
+            "{body:?}"
+        );
+        assert_eq!(dump.parse_warnings().len(), warning_count, "{body:?}");
+        for warning in dump.parse_warnings() {
+            assert_eq!(warning.tag, erly_crashdump::WarningTag::Process);
+            assert!(warning.detail.contains("invalid"));
+        }
+    }
 }

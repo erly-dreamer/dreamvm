@@ -808,24 +808,24 @@ pub struct ProcessEntry<'a> {
     pub last_scheduled_in_for: Option<MfaArgs<'a>>,
     /// Current function when OTP emits `Current call:`.
     pub current_call: Option<MfaArgs<'a>>,
-    /// Length of the process message queue at crash time.
-    pub message_queue_length: u32,
+    /// Length of the process message queue at crash time. `None` if absent or malformed.
+    pub message_queue_length: Option<u32>,
     /// Number of heap fragments from `Number of heap fragments:`.
     pub heap_fragment_count: Option<u64>,
     /// Total heap-fragment data words from `Heap fragment data:`.
     pub heap_fragment_data: Option<u64>,
     /// Saved calls from `Last calls:`, in the order OTP emitted them.
     pub last_calls: Vec<SavedCall<'a>>,
-    /// Total heap words (stack + heap combined) at crash time.
-    pub heap_total_words: u64,
+    /// Total heap words (stack + heap combined) at crash time. `None` if absent or malformed.
+    pub heap_total_words: Option<u64>,
     /// Old heap words, when the process had an old heap.
     pub old_heap_words: Option<u64>,
     /// Pids this process is linked to.
     pub links: Vec<erly_symbols::Pid>,
     /// Targets this process monitors, extracted from the `Link list` field.
     pub monitors: Vec<MonitorTarget>,
-    /// Reduction count at crash time.
-    pub reductions: u64,
+    /// Reduction count at crash time. `None` if absent or malformed.
+    pub reductions: Option<u64>,
     /// Memory consumed by this process in bytes (the emulator's `Memory:`
     /// line). `None` when the line is absent.
     pub memory_bytes: Option<u64>,
