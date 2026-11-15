@@ -14695,12 +14695,16 @@ impl RegionSetOwner {
         });
     }
 
-    fn live_header(&self) -> Result<&RegionSetCore, B5ProjectionRejection> {
+    pub(in crate::execution_word::region_set::storage) fn live_header(
+        &self,
+    ) -> Result<&RegionSetCore, B5ProjectionRejection> {
         self.core.as_deref().ok_or(B5ProjectionRejection::Closed)
     }
 
     #[cfg(test)]
-    fn live_core_mut(&mut self) -> Result<&mut RegionSetCore, B5ProjectionRejection> {
+    pub(in crate::execution_word::region_set::storage) fn live_core_mut(
+        &mut self,
+    ) -> Result<&mut RegionSetCore, B5ProjectionRejection> {
         self.core
             .as_deref_mut()
             .ok_or(B5ProjectionRejection::Closed)

@@ -763,3 +763,32 @@ fn moving_scalar_leaf_preserves_existing_root_rewrite_receipt() {
         owner.close();
     }
 }
+
+#[test]
+fn region_set_term_ref_with_pid_fast_path_and_malformed_rejection() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let pid = domain.vm.mint_pid(42, 100).unwrap();
+    let word = owner.local_pid_word(&pid).unwrap();
+
+    // Normal projection through with_owner_term_ref (exercises with_pid fast path without LiveB5Source)
+    let projected_pid = owner
+        .with_owner_term_ref(word, |term| term.with_pid(Clone::clone))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(projected_pid, pid);
+
+    // Malformed geometry rejection
+    {
+        let core = owner.live_core_mut().unwrap();
+        core.descriptor.young_len = 999_999;
+    }
+    let res = owner.with_owner_term_ref(word, |term| term.with_pid(Clone::clone));
+    assert!(matches!(
+        res,
+        Ok(Err(RegionSetTermProjectionRejection::OwnerStorageMalformed))
+    ));
+
+    owner.close();
+}

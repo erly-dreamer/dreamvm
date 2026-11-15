@@ -721,6 +721,48 @@ impl HamtFragmentDomain {
         (root, weak)
     }
 
+    fn fragment_tuple_from_words(
+        &self,
+        words: Vec<FragmentStorageWord>,
+        shapes: Vec<(WordOffset, FragmentObjectShape)>,
+    ) -> (PersistentRoot, Weak<()>) {
+        let proof = execution_word_proof();
+        let segment = SegmentId::new(1).unwrap();
+        let extent = WordCount::new(u64::try_from(words.len()).unwrap()).unwrap();
+        let structural = proof.structural_fragment_segment(
+            segment,
+            extent,
+            words,
+            shapes
+                .into_iter()
+                .map(|(offset, shape)| proof.fragment_object_start(offset, shape))
+                .collect(),
+        );
+        let root = proof.fragment_root_location(
+            FragmentRootShape::Boxed,
+            segment,
+            WordOffset::new(0).unwrap(),
+        );
+        let mut candidate = proof.fragment_storage_seal_candidate(vec![structural], vec![root]);
+        let drop_probe = Arc::new(());
+        let weak = Arc::downgrade(&drop_probe);
+        candidate.install_drop_probe(drop_probe);
+        let (storage, _) = candidate.seal().unwrap().into_parts();
+        let manifest = self.fragment_domain.empty_local_manifest().unwrap();
+        let shared = self
+            .fragment_domain
+            .begin_local(storage, manifest)
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_shared()
+            .unwrap();
+        let group = shared.publish_roots().unwrap();
+        drop(shared);
+        let root = PersistentRoot::from_fragment_group(group, 0).unwrap();
+        (root, weak)
+    }
+
     fn leased_binary_root(
         &self,
         storage: BinaryStorage,

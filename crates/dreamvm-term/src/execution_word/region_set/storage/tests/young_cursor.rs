@@ -2167,3 +2167,170 @@ fn young_cursor_list_spine_and_tuple_builds_preserve_odd_offsets_fragment_placem
             .is_ok()
     );
 }
+
+#[test]
+fn young_cursor_persistent_flat_immediate_tuple_fast_path() {
+    let domain = Domain::new();
+    let fragments = HamtFragmentDomain::new(&domain.vm);
+    let proof = execution_word_proof();
+
+    // 1. Flat immediate tuple: {42, atom, nil, {}}
+    let atom_idx = atom_registry::intern_atom(&Atom::known("flat_fast_path_test_atom"));
+    let words = vec![
+        proof.fragment_header(ObjectKind::Tuple, 4).unwrap(),
+        proof.fragment_small(42).unwrap(),
+        proof.fragment_atom(atom_idx.index()).unwrap(),
+        proof.fragment_nil(),
+        proof.fragment_empty_tuple(),
+    ];
+    let (flat_tuple_root, _weak) = fragments.fragment_tuple_from_words(
+        words,
+        vec![(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple)],
+    );
+
+    let mut owner = copy_destination(&domain, 128, 0);
+    let mut state = RegionSetSegmentState::default();
+    let copied = {
+        let mut segment = owner.open_segment(&mut state);
+        build_young(&mut segment, |cursor| {
+            cursor.copy_persistent_root(&flat_tuple_root)
+        })
+        .unwrap()
+        .unwrap()
+    };
+    owner
+        .with_owner_term_ref(copied, |term| {
+            assert_eq!(term.tuple_arity().unwrap(), Some(4));
+            assert_eq!(
+                term.tuple_element_word(0).unwrap(),
+                Some(ExecutionWord::small(42).unwrap())
+            );
+            assert_eq!(
+                term.tuple_element_word(1).unwrap(),
+                Some(ExecutionWord::atom(atom_idx.index()).unwrap())
+            );
+            assert_eq!(
+                term.tuple_element_word(2).unwrap(),
+                Some(ExecutionWord::nil())
+            );
+            assert_eq!(
+                term.tuple_element_word(3).unwrap(),
+                Some(ExecutionWord::empty_tuple())
+            );
+        })
+        .unwrap();
+
+    // Also test copy_owned_term on the flat tuple
+    let owned = flat_tuple_root
+        .clone()
+        .into_persistent_term_owned()
+        .unwrap();
+    let copied_owned = {
+        let mut segment = owner.open_segment(&mut state);
+        build_young(&mut segment, |cursor| cursor.copy_owned_term(&owned))
+            .unwrap()
+            .unwrap()
+    };
+    owner
+        .with_owner_term_ref(copied_owned, |term| {
+            assert_eq!(term.tuple_arity().unwrap(), Some(4));
+            assert_eq!(
+                term.tuple_element_word(0).unwrap(),
+                Some(ExecutionWord::small(42).unwrap())
+            );
+        })
+        .unwrap();
+
+    // 2. Fragment empty tuple: {}
+    let empty_words = vec![proof.fragment_header(ObjectKind::Tuple, 0).unwrap()];
+    let (empty_tuple_root, _weak) = fragments.fragment_tuple_from_words(
+        empty_words,
+        vec![(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple)],
+    );
+    let copied_empty = {
+        let mut segment = owner.open_segment(&mut state);
+        build_young(&mut segment, |cursor| {
+            cursor.copy_persistent_root(&empty_tuple_root)
+        })
+        .unwrap()
+        .unwrap()
+    };
+    assert_eq!(copied_empty, ExecutionWord::empty_tuple());
+
+    let empty_owned = empty_tuple_root.into_persistent_term_owned().unwrap();
+    let copied_empty_owned = {
+        let mut segment = owner.open_segment(&mut state);
+        build_young(&mut segment, |cursor| cursor.copy_owned_term(&empty_owned))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(copied_empty_owned, ExecutionWord::empty_tuple());
+
+    // 3. Nested tuple (fallback to copy_cursor_value): {100, {200}}
+    let segment_id = SegmentId::new(1).unwrap();
+    let nested_words = vec![
+        proof.fragment_header(ObjectKind::Tuple, 2).unwrap(),
+        proof.fragment_small(100).unwrap(),
+        proof.fragment_local(
+            FragmentReferenceKind::Boxed,
+            segment_id,
+            WordOffset::new(3).unwrap(),
+        ),
+        proof.fragment_header(ObjectKind::Tuple, 1).unwrap(),
+        proof.fragment_small(200).unwrap(),
+    ];
+    let (nested_root, _weak) = fragments.fragment_tuple_from_words(
+        nested_words,
+        vec![
+            (WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
+            (WordOffset::new(3).unwrap(), FragmentObjectShape::Tuple),
+        ],
+    );
+    let copied_nested = {
+        let mut segment = owner.open_segment(&mut state);
+        build_young(&mut segment, |cursor| {
+            cursor.copy_persistent_root(&nested_root)
+        })
+        .unwrap()
+        .unwrap()
+    };
+    owner
+        .with_owner_term_ref(copied_nested, |outer| {
+            assert_eq!(outer.tuple_arity().unwrap(), Some(2));
+            assert_eq!(
+                outer.tuple_element_word(0).unwrap(),
+                Some(ExecutionWord::small(100).unwrap())
+            );
+            let inner_word = outer.tuple_element_word(1).unwrap().unwrap();
+            owner
+                .with_owner_term_ref(inner_word, |inner| {
+                    assert_eq!(inner.tuple_arity().unwrap(), Some(1));
+                    assert_eq!(
+                        inner.tuple_element_word(0).unwrap(),
+                        Some(ExecutionWord::small(200).unwrap())
+                    );
+                })
+                .unwrap();
+        })
+        .unwrap();
+
+    // 4. Cross-VM rejection
+    let foreign_domain = Domain::new();
+    let foreign_fragments = HamtFragmentDomain::new(&foreign_domain.vm);
+    let (foreign_root, _weak) = foreign_fragments.tuple_root(&[1, 2, 3]);
+    let foreign_owned = foreign_root.clone().into_persistent_term_owned().unwrap();
+
+    let mut segment = owner.open_segment(&mut state);
+    assert!(matches!(
+        build_young(&mut segment, |cursor| cursor
+            .copy_persistent_root(&foreign_root)),
+        Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+    ));
+    assert!(matches!(
+        build_young(&mut segment, |cursor| cursor
+            .copy_owned_term(&foreign_owned)),
+        Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+    ));
+
+    owner.close();
+}

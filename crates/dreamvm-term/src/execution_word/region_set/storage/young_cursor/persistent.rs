@@ -13,8 +13,8 @@ use crate::execution_word::fragment_lifecycle::{
 use crate::execution_word::persistent_map::{PersistentRoot, PersistentRootProjection};
 use crate::execution_word::persistent_map_store::PersistentMapStore;
 use crate::execution_word::structural_fragment::{
-    FragmentBigIntSign, FragmentNumericProjection, FragmentStructuralHamtNodeKind,
-    FragmentStructuralMapProjection, ResolvedFragmentRoot,
+    FragmentBackingV1, FragmentBigIntSign, FragmentNumericProjection,
+    FragmentStructuralHamtNodeKind, FragmentStructuralMapProjection, ResolvedFragmentRoot,
 };
 use crate::otp_hamt::{Entry, OtpHamtHashChild, OtpHamtHashNode, OtpHamtHashNodeTag};
 use crate::vm_identity::LocalIdentityMaterialization;
@@ -187,11 +187,90 @@ impl<'a> CopyFrame<'a> {
 }
 
 impl YoungCursor<'_> {
+    fn try_copy_flat_fragment_tuple(
+        &mut self,
+        backing: &FragmentBackingV1,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<Option<ExecutionWord>, YoungAllocError> {
+        if resolved.shape() != FragmentObjectShape::Tuple {
+            return Ok(None);
+        }
+        let fields = backing.object_fields(resolved).map_err(invalid)?;
+        if fields.is_empty() {
+            return Ok(Some(ExecutionWord::empty_tuple()));
+        }
+        let mut elements: SmallVec<[ExecutionWord; 16]> = SmallVec::new();
+        if elements.try_reserve(fields.len()).is_err() {
+            return Err(RegionSetTermBuildRejection::Capacity.into());
+        }
+        for &field in fields {
+            match field.decode().map_err(invalid)? {
+                DecodedFragmentStorageWord::Small(value) => {
+                    elements.push(self.small(value)?);
+                }
+                DecodedFragmentStorageWord::Atom(index) => {
+                    elements.push(ExecutionWord::atom(index).map_err(invalid)?);
+                }
+                DecodedFragmentStorageWord::Nil => {
+                    elements.push(ExecutionWord::nil());
+                }
+                DecodedFragmentStorageWord::EmptyTuple => {
+                    elements.push(ExecutionWord::empty_tuple());
+                }
+                DecodedFragmentStorageWord::Local(_) => {
+                    return Ok(None);
+                }
+                DecodedFragmentStorageWord::Header(_) => {
+                    return Err(invalid(()));
+                }
+            }
+        }
+        let tuple = self.alloc_tuple_with(elements.len(), |_, index| Ok(elements[index]))?;
+        Ok(Some(tuple))
+    }
+
     pub(in crate::execution_word) fn copy_persistent_root(
         &mut self,
         root: &PersistentRoot,
     ) -> Result<ExecutionWord, YoungAllocError> {
-        self.copy_cursor_value(CopyValue::Root(root))
+        let vm = self
+            .core()
+            .marker
+            .current_encode_identity_domain()
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        if !root.belongs_to_vm(&vm) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        match root.project().map_err(invalid)? {
+            PersistentRootProjection::Inline(immediate) => {
+                if let Some(value) = immediate.as_small() {
+                    self.small(value)
+                } else if let Some(atom) = immediate.as_atom() {
+                    ExecutionWord::atom(crate::atom_registry::intern(atom.as_str()).index())
+                        .map_err(invalid)
+                } else if immediate.is_nil() {
+                    Ok(ExecutionWord::nil())
+                } else if immediate.is_empty_tuple() {
+                    Ok(ExecutionWord::empty_tuple())
+                } else {
+                    Err(invalid(()))
+                }
+            }
+            PersistentRootProjection::Fragment { backing, resolved } => {
+                if let Some(word) = self.try_copy_flat_fragment_tuple(backing, resolved)? {
+                    return Ok(word);
+                }
+                let source = root.fragment_root().ok_or_else(|| invalid(()))?;
+                self.copy_cursor_value(CopyValue::Fragment {
+                    source,
+                    root: resolved,
+                })
+            }
+            PersistentRootProjection::NestedMap => {
+                let edge = root.nested_store_edge().ok_or_else(|| invalid(()))?;
+                self.copy_cursor_value(CopyValue::Map(edge.store()))
+            }
+        }
     }
 
     pub(in crate::execution_word) fn copy_fragment_word(
@@ -202,7 +281,7 @@ impl YoungCursor<'_> {
         self.copy_cursor_value(CopyValue::Word { source, word })
     }
 
-    fn copy_owned_term(
+    pub(in crate::execution_word) fn copy_owned_term(
         &mut self,
         term: &crate::OwnedTerm,
     ) -> Result<ExecutionWord, YoungAllocError> {
@@ -223,11 +302,33 @@ impl YoungCursor<'_> {
                 }
             }
             OwnedTermStorage::FragmentRoot(source) => {
-                let (_, root) = source.projection().map_err(invalid)?;
+                let vm = self
+                    .core()
+                    .marker
+                    .current_encode_identity_domain()
+                    .map_err(RegionSetTermBuildRejection::TermDomain)?;
+                if !source.belongs_to_vm(&vm) {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                }
+                let (backing, root) = source.projection().map_err(invalid)?;
+                if let Some(word) = self.try_copy_flat_fragment_tuple(backing, root)? {
+                    return Ok(word);
+                }
                 self.copy_cursor_value(CopyValue::Fragment { source, root })
             }
             OwnedTermStorage::PersistentTermValue(source) => {
-                let (_, root) = source.root.projection().map_err(invalid)?;
+                let vm = self
+                    .core()
+                    .marker
+                    .current_encode_identity_domain()
+                    .map_err(RegionSetTermBuildRejection::TermDomain)?;
+                if !source.root.belongs_to_vm(&vm) {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                }
+                let (backing, root) = source.root.projection().map_err(invalid)?;
+                if let Some(word) = self.try_copy_flat_fragment_tuple(backing, root)? {
+                    return Ok(word);
+                }
                 self.copy_cursor_value(CopyValue::Fragment {
                     source: &source.root,
                     root,
@@ -448,7 +549,12 @@ impl YoungCursor<'_> {
                             };
                             return Ok(CopyStep::Value(word));
                         }
-                        PersistentRootProjection::Fragment { resolved, .. } => {
+                        PersistentRootProjection::Fragment { backing, resolved } => {
+                            if let Some(word) =
+                                self.try_copy_flat_fragment_tuple(backing, resolved)?
+                            {
+                                return Ok(CopyStep::Value(word));
+                            }
                             value = CopyValue::Fragment {
                                 source: root.fragment_root().ok_or_else(|| invalid(()))?,
                                 root: resolved,
@@ -487,6 +593,9 @@ impl YoungCursor<'_> {
                 },
                 CopyValue::Fragment { source, root } => {
                     let (backing, _) = source.projection().map_err(invalid)?;
+                    if let Some(word) = self.try_copy_flat_fragment_tuple(backing, root)? {
+                        return Ok(CopyStep::Value(word));
+                    }
                     let (children, destination, count) = match root.shape() {
                         FragmentObjectShape::Tuple | FragmentObjectShape::Cons => {
                             let fields = backing.object_fields(root).map_err(invalid)?;

@@ -6845,10 +6845,20 @@ impl<'owner> RegionSetTermRef<'owner> {
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
         {
-            return self.with_published_source(|source| {
-                let identity = Pid::from_internal(source.core.vm.clone(), id, serial);
-                Ok(Some(read(&identity)))
-            });
+            let vm = match self.source {
+                Some(source) => source.core.vm.clone(),
+                None => {
+                    let core = self
+                        .owner
+                        .live_header()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    core.validate_geometry()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    core.vm.clone()
+                }
+            };
+            let identity = Pid::from_internal(vm, id, serial);
+            return Ok(Some(read(&identity)));
         }
         let mut read = Some(read);
         if let Some(result) = self.with_literal_area_object(|view| {
