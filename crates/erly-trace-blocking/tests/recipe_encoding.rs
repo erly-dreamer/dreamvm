@@ -575,53 +575,92 @@ fn process_flags_emit_full_atom_set() {
 }
 
 #[test]
-fn process_flags_call_and_arity_encode_to_c_and_arity() {
-    let flags = ProcessFlags {
-        call: true,
-        arity: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        flags.to_term(false),
-        list(vec![atom_term("c"), atom_term("arity")])
-    );
-}
+fn process_flags_to_term_defaults_c_only_when_patterns_present_and_no_event_flag() {
+    let event_cases = [
+        ("none", ProcessFlags::default(), None),
+        (
+            "call",
+            ProcessFlags {
+                call: true,
+                ..Default::default()
+            },
+            Some("c"),
+        ),
+        (
+            "send",
+            ProcessFlags {
+                send: true,
+                ..Default::default()
+            },
+            Some("s"),
+        ),
+        (
+            "recv",
+            ProcessFlags {
+                recv: true,
+                ..Default::default()
+            },
+            Some("r"),
+        ),
+        (
+            "procs",
+            ProcessFlags {
+                procs: true,
+                ..Default::default()
+            },
+            Some("p"),
+        ),
+        (
+            "running",
+            ProcessFlags {
+                running: true,
+                ..Default::default()
+            },
+            Some("running"),
+        ),
+        (
+            "garbage_collection",
+            ProcessFlags {
+                garbage_collection: true,
+                ..Default::default()
+            },
+            Some("garbage_collection"),
+        ),
+    ];
 
-#[test]
-fn process_flags_arity_only_defaults_to_c_when_patterns_present() {
-    let flags = ProcessFlags {
-        arity: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        flags.to_term(true),
-        list(vec![atom_term("c"), atom_term("arity")])
-    );
-}
-
-#[test]
-fn process_flags_timestamp_only_defaults_to_c_when_patterns_present() {
-    let flags = ProcessFlags {
-        timestamp: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        flags.to_term(true),
-        list(vec![atom_term("c"), atom_term("timestamp")])
-    );
-}
-
-#[test]
-fn process_flags_send_and_arity_omits_c_when_patterns_present() {
-    let flags = ProcessFlags {
-        send: true,
-        arity: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        flags.to_term(true),
-        list(vec![atom_term("s"), atom_term("arity")])
-    );
+    for (name, base, event_atom) in event_cases {
+        for (timestamp, arity) in [(false, false), (true, false), (false, true), (true, true)] {
+            for patterns_present in [false, true] {
+                let flags = ProcessFlags {
+                    timestamp,
+                    arity,
+                    ..base
+                };
+                let mut expected: Vec<&str> = Vec::new();
+                if let Some(atom) = event_atom {
+                    expected.push(atom);
+                } else if patterns_present {
+                    expected.push("c");
+                }
+                if timestamp {
+                    expected.push("timestamp");
+                }
+                if arity {
+                    expected.push("arity");
+                }
+                let expected_term = if expected.is_empty() {
+                    Term::Nil
+                } else {
+                    list(expected.into_iter().map(atom_term).collect())
+                };
+                assert_eq!(
+                    flags.to_term(patterns_present),
+                    expected_term,
+                    "flag={name} timestamp={timestamp} arity={arity} patterns_present={patterns_present}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
