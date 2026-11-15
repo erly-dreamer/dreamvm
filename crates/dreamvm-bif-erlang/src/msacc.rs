@@ -374,12 +374,29 @@ pub fn transition_home_phase(
     // cells under the counter lock, so either it sees this phase or this
     // transition sees the flag and takes the locked path below.
     if let Some(cell) = vm.msacc_phases.get(sched_id as usize) {
-        cell.store(encode_phase(state), Ordering::SeqCst);
+        cell.0.store(encode_phase(state), Ordering::SeqCst);
         if !vm.msacc_active.load(Ordering::SeqCst) {
             return;
         }
     }
     transition_home_phase_accounted(vm, sched_id, state);
+}
+
+/// Cache-line-isolated lock-free phase cell for one normal scheduler home.
+///
+/// Aligning each cell to 128 bytes (two x86-64 / Zen 5 cache lines, avoiding
+/// adjacent-line hardware prefetcher false sharing) ensures `SeqCst` phase
+/// transitions across sibling schedulers never contend on a shared cache line.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+pub struct CacheAlignedPhaseCell(pub std::sync::atomic::AtomicU8);
+
+impl CacheAlignedPhaseCell {
+    /// Construct a cleared phase cell.
+    #[must_use]
+    pub const fn new(initial: u8) -> Self {
+        Self(std::sync::atomic::AtomicU8::new(initial))
+    }
 }
 
 #[inline(never)]
@@ -409,14 +426,25 @@ fn transition_home_phase_accounted(
 /// published under the counter lock.
 pub const MAX_PHASE_HOMES: usize = 1024;
 
-fn encode_phase(state: Option<MsaccState>) -> u8 {
-    state.map_or(0, |state| {
-        1 + MsaccState::ALL
-            .iter()
-            .position(|candidate| *candidate == state)
-            .expect("every state is listed") as u8
-    })
+#[inline]
+const fn encode_phase(state: Option<MsaccState>) -> u8 {
+    match state {
+        None => 0,
+        Some(MsaccState::Aux) => 1,
+        Some(MsaccState::Emulator) => 2,
+        Some(MsaccState::Gc) => 3,
+        Some(MsaccState::Other) => 4,
+        Some(MsaccState::Sleep) => 5,
+    }
 }
+
+const _: () = {
+    let mut i = 0;
+    while i < MsaccState::ALL.len() {
+        assert!(encode_phase(Some(MsaccState::ALL[i])) as usize == i + 1);
+        i += 1;
+    }
+};
 
 fn decode_phase(code: u8) -> Option<MsaccState> {
     usize::from(code)
@@ -437,7 +465,7 @@ fn seed_live_spans(
 ) {
     use std::sync::atomic::Ordering;
     for (id, cell) in vm.msacc_phases.iter().enumerate() {
-        let state = decode_phase(cell.load(Ordering::SeqCst));
+        let state = decode_phase(cell.0.load(Ordering::SeqCst));
         let id = u32::try_from(id).expect("phase home identity fits u32");
         match (state, counters.get_mut(&id)) {
             (Some(state), _) => {
@@ -700,7 +728,11 @@ mod tests {
                 .get(&id)
                 .and_then(|home| home.live_span.map(|span| span.state))
         } else {
-            decode_phase(vm.msacc_phases[id as usize].load(std::sync::atomic::Ordering::SeqCst))
+            decode_phase(
+                vm.msacc_phases[id as usize]
+                    .0
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
         }
     }
 

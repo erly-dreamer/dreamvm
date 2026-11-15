@@ -323,6 +323,7 @@ impl TraceLifecycleControl {
 
     /// Observe the exact pause request at an owner control boundary.
     /// This coordinate authorizes neither lifecycle publication nor trace mutation.
+    #[inline]
     pub fn request(self: &Arc<Self>) -> Option<TraceLifecycleRequest> {
         // This is the original phase, not notification debt or an admission
         // receipt. A concurrent Open observation grants no owner ACK, so a
@@ -331,6 +332,12 @@ impl TraceLifecycleControl {
         if matches!(self.phase(), Phase::Open | Phase::Terminal) {
             return None;
         }
+        self.request_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn request_slow(self: &Arc<Self>) -> Option<TraceLifecycleRequest> {
         let state = self
             .state
             .lock()

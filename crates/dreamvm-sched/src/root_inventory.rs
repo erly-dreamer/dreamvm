@@ -200,12 +200,12 @@ impl RootCategoryCounts {
     }
 
     #[inline]
-    const fn is_classified(self, category: RootCategory) -> bool {
+    const fn is_classified(&self, category: RootCategory) -> bool {
         (self.classified & Self::bit(category)) != 0
     }
 
     #[inline]
-    const fn is_zero_contract(self, category: RootCategory) -> bool {
+    const fn is_zero_contract(&self, category: RootCategory) -> bool {
         (self.zero_contracts & Self::bit(category)) != 0
     }
 
@@ -258,12 +258,12 @@ impl RootCategoryCounts {
     }
 
     #[inline]
-    pub(crate) const fn get(self, category: RootCategory) -> usize {
+    pub(crate) const fn get(&self, category: RootCategory) -> usize {
         self.slots[category.index()] as usize
     }
 
     #[inline]
-    pub(crate) fn total(self) -> usize {
+    pub(crate) fn total(&self) -> usize {
         self.slots.iter().copied().fold(0usize, |total, count| {
             total
                 .checked_add(count as usize)
@@ -2084,14 +2084,15 @@ impl RootCountPlan {
         }
     }
 
-    pub(crate) fn capacity(self) -> usize {
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
         self.counts
             .total()
             .checked_add(self.inbox_roots)
             .expect("process GC total root count overflowed")
     }
 
-    fn verify(self, report: RootReport) -> Result<(), RootInventoryError> {
+    fn verify(&self, report: &RootReport) -> Result<(), RootInventoryError> {
         let lifecycle = |value| match value {
             RootLifecycle::Running => 0,
             RootLifecycle::Hibernate0 => 1,
@@ -2341,7 +2342,7 @@ impl<'roots, Word> RootCategorySeal<'roots, Word> {
             y_extent,
             seal,
         };
-        self.plan.verify(report)?;
+        self.plan.verify(&report)?;
 
         let message_count = self.observed[RootCategory::InboxMessage.index()];
         let label_count = self.observed[RootCategory::InboxSeqTraceLabel.index()];

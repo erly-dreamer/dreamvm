@@ -414,14 +414,47 @@ impl Drop for DirtyWorkScope {
     }
 }
 
+const METRIC_STRIPES: usize = 64;
+
+#[repr(align(128))]
+#[derive(Debug, Default)]
+struct MetricStripe {
+    reductions: AtomicU64,
+    context_switches: AtomicU64,
+}
+
+static NEXT_METRIC_STRIPE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_METRIC_STRIPE: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(usize::MAX) };
+}
+
+#[cold]
+#[inline(never)]
+fn assign_thread_metric_stripe() -> usize {
+    let idx = NEXT_METRIC_STRIPE.fetch_add(1, Ordering::Relaxed) & (METRIC_STRIPES - 1);
+    THREAD_METRIC_STRIPE.set(idx);
+    idx
+}
+
+#[inline]
+fn metric_stripe_index() -> usize {
+    let idx = THREAD_METRIC_STRIPE.get();
+    if idx < METRIC_STRIPES {
+        idx
+    } else {
+        assign_thread_metric_stripe()
+    }
+}
+
 /// VM-lifetime runtime statistics.
 #[derive(Debug)]
 pub struct RuntimeMetrics {
     started_at: Instant,
-    reductions: AtomicU64,
+    stripes: Box<[MetricStripe; METRIC_STRIPES]>,
     user_cpu_us: AtomicU64,
     user_cpu_available: AtomicBool,
-    context_switches: AtomicU64,
     last: Mutex<LastCalls>,
     dirty_work: Mutex<DirtyWorkOwner>,
     dirty_notify: Arc<tokio::sync::Notify>,
@@ -432,10 +465,9 @@ impl RuntimeMetrics {
     pub fn new() -> Self {
         Self {
             started_at: Instant::now(),
-            reductions: AtomicU64::new(0),
+            stripes: Box::new(std::array::from_fn(|_| MetricStripe::default())),
             user_cpu_us: AtomicU64::new(0),
             user_cpu_available: AtomicBool::new(true),
-            context_switches: AtomicU64::new(0),
             last: Mutex::new(LastCalls::default()),
             dirty_work: Mutex::new(DirtyWorkOwner::default()),
             dirty_notify: Arc::new(tokio::sync::Notify::new()),
@@ -610,7 +642,9 @@ impl RuntimeMetrics {
     #[inline]
     pub fn add_reductions(&self, reductions: u64) {
         if reductions != 0 {
-            self.reductions.fetch_add(reductions, Ordering::Relaxed);
+            self.stripes[metric_stripe_index()]
+                .reductions
+                .fetch_add(reductions, Ordering::Relaxed);
         }
     }
 
@@ -631,14 +665,19 @@ impl RuntimeMetrics {
     }
 
     /// Count one actual opened scheduling slot.
+    #[inline]
     pub fn add_context_switch(&self) {
-        self.context_switches.fetch_add(1, Ordering::Relaxed);
+        self.stripes[metric_stripe_index()]
+            .context_switches
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Actual opened scheduling slots across this VM's scheduler homes.
     #[must_use]
     pub fn context_switches(&self) -> u64 {
-        self.context_switches.load(Ordering::Relaxed)
+        self.stripes.iter().fold(0u64, |total, stripe| {
+            total.wrapping_add(stripe.context_switches.load(Ordering::Relaxed))
+        })
     }
 
     /// Prepare sampled VM user CPU milliseconds, then commit its baseline.
@@ -657,7 +696,9 @@ impl RuntimeMetrics {
     /// Reductions folded into the VM total at completed accounting boundaries.
     #[inline]
     pub fn reductions_total(&self) -> u64 {
-        self.reductions.load(Ordering::Relaxed)
+        self.stripes.iter().fold(0u64, |total, stripe| {
+            total.wrapping_add(stripe.reductions.load(Ordering::Relaxed))
+        })
     }
 
     /// `{Total, SinceLastCall}` for the schedule-out-based counter.

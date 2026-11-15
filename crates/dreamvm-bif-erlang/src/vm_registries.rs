@@ -993,7 +993,7 @@ pub struct VmRegistries {
     /// The actual phase of each normal home below
     /// [`crate::msacc::MAX_PHASE_HOMES`]: `0` for none, else the state's
     /// index plus one. The sole phase authority while accounting is off.
-    pub msacc_phases: Box<[std::sync::atomic::AtomicU8]>,
+    pub msacc_phases: Box<[crate::msacc::CacheAlignedPhaseCell]>,
     /// Per-scheduler-id microstate counters, keyed by `SchedulerId` (`1..=N`).
     /// Phase boundaries settle current spans while `msacc_enabled` is set.
     /// Read by `statistics(microstate_accounting)` to
@@ -1867,7 +1867,7 @@ impl VmRegistries {
                     msacc_enabled: AtomicBool::new(false),
                     msacc_active: AtomicBool::new(false),
                     msacc_phases: (0..crate::msacc::MAX_PHASE_HOMES)
-                        .map(|_| std::sync::atomic::AtomicU8::new(0))
+                        .map(|_| crate::msacc::CacheAlignedPhaseCell::new(0))
                         .collect(),
                     msacc_counters: std::sync::Mutex::new(HashMap::new()),
 

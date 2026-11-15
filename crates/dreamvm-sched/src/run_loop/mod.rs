@@ -6428,21 +6428,21 @@ impl Scheduler {
                 if let Some(slot) = self.pending_profile_events.take_completed_slot() {
                     return self.finish_selected_system_slot(slot);
                 }
+                let head_trace_request = self.env.trace_lifecycle.request();
                 if let Err(incident) = self
                     .kernel
-                    .retire_stale_exclusive_trace_probe(self.env.trace_lifecycle.request().as_ref())
+                    .retire_stale_exclusive_trace_probe(head_trace_request.as_ref())
                 {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
                 self.kernel.service_offline_owner_transfers(
-                    self.env.trace_lifecycle.request().is_none()
-                        && !self.env.halt_cell.is_pending(),
+                    head_trace_request.is_none() && !self.env.halt_cell.is_pending(),
                     &self.env.halt_cell,
                 );
                 // Once prior publication permits drain, pause before ordinary
                 // arrival service as well as before opcodes. Queued inheritance
                 // remains in its original seat until control releases this home.
-                if let Some(request) = self.env.trace_lifecycle.request()
+                if let Some(request) = head_trace_request
                     && !request.needs_accepted_progress()
                 {
                     let live_ports = self.port_table_mut().vm_port_count();

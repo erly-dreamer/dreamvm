@@ -580,21 +580,10 @@ pub(crate) fn try_dispatcher_owner_local_send(
     ) {
         return Outcome::Miss;
     }
-    retire_empty_current_action(context);
     // The original Store and sender body remain exclusively borrowed. Shared
     // arrivals cannot install a sender Action or self-signal flag inside this
     // loan. Those queues retain ordinary bounded-slot service.
-    if context
-        .residents
-        .with_current_read(|resident| {
-            resident.process().has_selected_seq_trace_token()
-                || resident.has_current_pending_action()
-        })
-        .unwrap_or(true)
-    {
-        return Outcome::Miss;
-    }
-    if context.residents.has_required_inbox_prefix() {
+    if !qualify_current_for_fitting_effect(context) {
         return Outcome::Miss;
     }
     let alias_owner;
@@ -747,6 +736,73 @@ fn try_dispatcher_routed_send(
     // Keep a finite work allowance separate from their semantic copy charge.
     const DETACH_WORK_LIMIT: usize = 512;
     assert!(retirement.borrow().is_none());
+    let lease = context.state.term_domain_lease();
+    if alias.is_none()
+        && let Some(small) = source.try_detach_portable_small_message(lease, message)
+    {
+        let words = small.copy_words();
+        let from = dreamvm_resources::SelectedMessageFrom::Process(sender.clone());
+        let staged =
+            dreamvm_process::ResidentStagedMessage::from_portable_small(small, priority, from);
+        let mut delivery = match route.prepare_user_message_recover(staged) {
+            Ok(delivery) => delivery,
+            Err((_route, message)) => {
+                let mut held = FittingSendRetirement::default();
+                held.message = Some(message);
+                *retirement.borrow_mut() = Some((sender.clone(), held));
+                return false;
+            }
+        };
+        let pending_monitor = match context.prepare_message_pending_monitor(&mut delivery) {
+            Ok(reference) => reference,
+            Err(()) => {
+                let mut held = FittingSendRetirement::default();
+                held.delivery = Some(delivery);
+                *retirement.borrow_mut() = Some((sender.clone(), held));
+                return false;
+            }
+        };
+        let mut accepted = None;
+        let committed = match context.commit_selected_message_with_pending_monitor(
+            delivery,
+            None,
+            priority,
+            || Some(()),
+            &mut accepted,
+        ) {
+            Ok(Ok(_)) => {
+                assert!(
+                    accepted.is_some(),
+                    "accepted fitting delivery records its captured mode"
+                );
+                true
+            }
+            Ok(Err(delivery)) => {
+                let mut held = FittingSendRetirement::default();
+                held.delivery = Some(delivery);
+                *retirement.borrow_mut() = Some((sender.clone(), held));
+                false
+            }
+            Err(incident) => {
+                containment.terminal.holder_drop_panic = Some(incident);
+                true
+            }
+        };
+        if let Some(mode) = accepted {
+            *copy_debit = Some(selected_message_copy_debit(
+                words,
+                None,
+                priority,
+                mode == dreamvm_process::InboxMessageDataMode::OffHeap,
+                true,
+            ));
+            if let Some(reference) = pending_monitor {
+                context.commit_pending_local_monitor_publication(&reference);
+            }
+        }
+        return committed;
+    }
+
     let mut seat = retirement.borrow_mut();
     *seat = Some((sender.clone(), FittingSendRetirement::default()));
     let (_, held) = seat
@@ -757,22 +813,7 @@ fn try_dispatcher_routed_send(
     let mut pending_monitor = None;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let lease = context.state.term_domain_lease();
-        if alias.is_none()
-            && let Some(small) = source.try_detach_portable_small_message(lease, message)
         {
-            words = Some(small.copy_words());
-            let from = dreamvm_resources::SelectedMessageFrom::Process(sender.clone());
-            held.message = Some(dreamvm_process::ResidentStagedMessage::from_portable_small(
-                small, priority, from,
-            ));
-            held.delivery = match route.prepare_user_message_recover(held.message.take().unwrap()) {
-                Ok(delivery) => Some(delivery),
-                Err((_route, message)) => {
-                    held.message = Some(message);
-                    return false;
-                }
-            };
-        } else {
             if matches!(
                 dreamvm_term::execution_word_proof().classify_public(message),
                 Ok(DecodedExecutionWord::Small(_)
@@ -940,6 +981,48 @@ fn try_dispatcher_routed_send(
 
 /// Retire only the current Action whose original arrival frontier is empty.
 #[cfg(feature = "beam")]
+#[inline]
+fn qualify_current_for_fitting_effect(context: &mut ResidentCallbackContext<'_, '_>) -> bool {
+    if context.residents.has_required_inbox_prefix() {
+        return false;
+    }
+    context
+        .residents
+        .with_current_scope(|current| {
+            if current.process().has_selected_seq_trace_token() {
+                return false;
+            }
+            if !current.has_current_pending_action() {
+                return true;
+            }
+            if current.has_required_inbox_prefix()
+                || current.process().has_pending_signals()
+                || current.process().has_pending_fatal_exit()
+                || current.process().has_selected_receive_trace_holder()
+                || current.process().resident_signal_fold_request().is_some()
+            {
+                return false;
+            }
+            let owner = current.process_mut().take_arrival_owner_claim();
+            let retained = owner.and_then(|owner| {
+                let mut drain =
+                    dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+                drain
+                    .claim_front()
+                    .map(|front| front.restore_and_take_owner_claim())
+            });
+            if let Some(owner) = retained {
+                current.process_mut().restore_arrival_owner_claim(owner);
+                false
+            } else {
+                current.complete_current_pending_action();
+                true
+            }
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(all(test, feature = "beam", feature = "test-observability"))]
 fn retire_empty_current_action(context: &mut ResidentCallbackContext<'_, '_>) {
     context.residents.with_current_scope(|current| {
         if !current.has_current_pending_action()
@@ -1179,17 +1262,7 @@ fn try_dispatcher_relationship(
     ) {
         return Outcome::Miss;
     }
-    retire_empty_current_action(context);
-    if context
-        .residents
-        .with_current_read(|current| {
-            current.has_current_pending_action() || current.process().has_selected_seq_trace_token()
-        })
-        .unwrap_or(true)
-    {
-        return Outcome::Miss;
-    }
-    if context.residents.has_required_inbox_prefix() {
+    if !qualify_current_for_fitting_effect(context) {
         return Outcome::Miss;
     }
     let target = match effect {

@@ -367,6 +367,36 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 reply.error
             }
         });
+        if !emit {
+            let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+                let result = if asynchronous.is_some() {
+                    let reference =
+                        reference.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    builder.reference(reference)?
+                } else {
+                    let pid = if let Some(child) = child {
+                        builder.pid(child)?
+                    } else {
+                        builder.atom(erly_symbols::Atom::known("undefined"))?
+                    };
+                    if monitored {
+                        let reference =
+                            reference.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let reference = builder.reference(reference)?;
+                        builder.tuple(&[pid, reference])?
+                    } else {
+                        pid
+                    }
+                };
+                builder.select_result(result)
+            })
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            let RunningResidentStatelessBuild {
+                built,
+                retirement_incident,
+            } = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+            return Ok((built, None, None, retirement_incident));
+        }
         let mut pins = Vec::new();
         if let Some(index) = asynchronous
             .filter(|_| emit)
@@ -943,13 +973,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             None
         };
         let term_lease = self.context.state.term_domain_lease();
-        let arguments = task.interp.detach_direct_process_bif_argument(
-            call,
-            heap_scope,
-            term_lease,
-            request.args_argument,
-        )?;
-        let arguments = selected_local_spawn_arguments(arguments, request.arity)?;
+        let trace_idle = self
+            .vm_registries
+            .as_ref()
+            .is_none_or(|vm| !vm.has_active_spawn_trace_sessions())
+            && self.process().flags.effective_trace_flags() == 0;
+        let arguments = if trace_idle
+            && !self.process().has_selected_seq_trace_token()
+            && let Ok(args_word) = task
+                .interp
+                .direct_bif_argument_word(call, request.args_argument)
+            && let Some(fast_args) =
+                crate::process_kernel::introspect::try_fast_local_spawn_arguments(
+                    heap_scope,
+                    args_word,
+                    request.arity,
+                ) {
+            fast_args
+        } else {
+            let arguments = task.interp.detach_direct_process_bif_argument(
+                call,
+                heap_scope,
+                term_lease,
+                request.args_argument,
+            )?;
+            selected_local_spawn_arguments(arguments, request.arity)?
+        };
         let monitor_tag = if let Some(path) = request.monitor.and_then(|monitor| monitor.tag_path) {
             let options_argument = request.options_argument.ok_or(Failure::Dispatch)?;
             let options = task.interp.detach_direct_process_bif_argument(
@@ -962,7 +1011,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } else {
             None
         };
-        let (proc_routes, trace_inheritance) = if let Some(vm) = self.vm_registries {
+        let (proc_routes, trace_inheritance) = if trace_idle {
+            (Vec::new(), None)
+        } else if let Some(vm) = self.vm_registries {
             let sessions = vm
                 .trace
                 .read()
@@ -1414,12 +1465,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let monitor_ref = monitor.and_then(|_| request_ref.clone());
         let observer = self.process().pid.clone();
-        let mut trace_sessions = if remote.is_none()
-            && self
-                .vm_registries
+        let remote_needs_trace = remote.as_ref().is_some_and(|receipt| {
+            receipt
+                .source
                 .as_ref()
-                .is_some_and(|vm| !vm.has_active_spawn_trace_sessions())
-            && self.process().flags.effective_trace_flags() == 0
+                .and_then(|source| source.trace_inheritance.as_ref())
+                .is_some()
+        });
+        let mut trace_sessions = if !remote_needs_trace
+            && (remote.is_some()
+                || (self
+                    .vm_registries
+                    .as_ref()
+                    .is_some_and(|vm| !vm.has_active_spawn_trace_sessions())
+                    && self.process().flags.effective_trace_flags() == 0))
         {
             None
         } else {

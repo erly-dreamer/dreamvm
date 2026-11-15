@@ -57,8 +57,13 @@ impl SchedulerDoorbell {
     }
 
     /// Claim the published notices for one ordinary slot-head drain.
+    #[inline]
     #[must_use]
     pub fn take(&self) -> bool {
+        #[cfg(not(loom))]
+        if !self.0.load(Ordering::Acquire) {
+            return false;
+        }
         self.0.swap(false, Ordering::Acquire)
     }
 }
