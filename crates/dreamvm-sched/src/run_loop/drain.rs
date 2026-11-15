@@ -16620,202 +16620,241 @@ impl Scheduler {
     /// (`Pending`) or resolve the completed body through the shared trap tail
     /// (`Ready`), exactly as an I/O trap would.
     fn poll_fiber_trap(&mut self, pid: &DreamPid) {
-        if self.retain_trap_for_pending_direct_kill(pid) {
-            return;
-        }
+        const MAX_FIBER_SLOT_REDUCTIONS: u32 = 2_000;
+        let mut slot_steps: u32 = 0;
+        let mut consumed_installed_receive = false;
 
-        // Direct mailbox wakes also reach this consumer before slot dispatch.
-        // Preserve their original readiness without entering the user future.
-        if matches!(
-            self.env.halt_cell.get(),
-            Some((_, crate::environment::HaltKind::Immediate))
-        ) {
-            assert!(
-                self.kernel.publish_pending_trap(pid),
-                "a halted fiber preserves its original trap notification"
-            );
-            return;
-        }
+        loop {
+            if self.retain_trap_for_pending_direct_kill(pid) {
+                return;
+            }
 
-        // Admission precedes receive/wake consumption and arbitrary future code.
-        if self.kernel.with_beam_task_mut(pid, |task| {
-            task.pending_resident_materialization.try_admit().is_ok()
-        }) != Some(true)
-        {
-            assert!(
-                self.kernel.publish_pending_trap(pid),
-                "a retained fiber admission refusal preserves its notification"
-            );
-            return;
-        }
+            // Direct mailbox wakes also reach this consumer before slot dispatch.
+            // Preserve their original readiness without entering the user future.
+            if matches!(
+                self.env.halt_cell.get(),
+                Some((_, crate::environment::HaltKind::Immediate))
+            ) {
+                assert!(
+                    self.kernel.publish_pending_trap(pid),
+                    "a halted fiber preserves its original trap notification"
+                );
+                return;
+            }
 
-        let effect_ready = self
-            .kernel
-            .with_resident(pid, |process| {
-                matches!(
-                    process.fiber_park(),
-                    Some(FiberPark::Deliver(FiberDeliver::EffectDone))
-                )
-            })
-            .unwrap_or(false);
-        if effect_ready {
-            // An accepted exit effect may have staged a fatal self signal.
-            // Install its ordered prefix before resuming the issuing body.
-            if self.kernel.resident_has_staged_ingress(pid) {
-                match self
-                    .kernel
-                    .drain_selected_resident_staging_with_tracer_context(
-                        pid,
-                        Some(&mut self.io.port_table),
-                        &crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env),
-                        self.id.0,
-                    ) {
-                    crate::process_kernel::ResidentStagedDrainOutcome::Missing => return,
-                    crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
-                    | crate::process_kernel::ResidentStagedDrainOutcome::Parked
-                    | crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary {
-                        ..
-                    } => {
-                        self.nominate_selected_resident_service(pid, 0);
-                        return;
-                    }
-                    #[cfg(feature = "beam")]
-                    crate::process_kernel::ResidentStagedDrainOutcome::MessageQueueDataConversionRequired => {
-                        self.nominate_selected_resident_service(pid, 0);
-                        return;
-                    }
-                    crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
-                        self.kernel.finish_resident_staged_fatal(pid, fatal);
-                        return;
-                    }
-                    crate::process_kernel::ResidentStagedDrainOutcome::Drained {
-                        retirement_incident,
-                    } => {
-                        if retirement_incident {
-                            tracing::error!(target: "dreamvm_sched::staged_delivery",
-                                "fiber effect prefix committed after contained owner retirement panic");
+            // Admission precedes receive/wake consumption and arbitrary future code.
+            if self.kernel.with_beam_task_mut(pid, |task| {
+                task.pending_resident_materialization.try_admit().is_ok()
+            }) != Some(true)
+            {
+                assert!(
+                    self.kernel.publish_pending_trap(pid),
+                    "a retained fiber admission refusal preserves its notification"
+                );
+                return;
+            }
+
+            let effect_ready = self
+                .kernel
+                .with_resident(pid, |process| {
+                    matches!(
+                        process.fiber_park(),
+                        Some(FiberPark::Deliver(FiberDeliver::EffectDone))
+                    )
+                })
+                .unwrap_or(false);
+            if effect_ready {
+                // An accepted exit effect may have staged a fatal self signal.
+                // Install its ordered prefix before resuming the issuing body.
+                if self.kernel.resident_has_staged_ingress(pid) {
+                    match self
+                        .kernel
+                        .drain_selected_resident_staging_with_tracer_context(
+                            pid,
+                            Some(&mut self.io.port_table),
+                            &crate::selected_tracer_event::SelectedTracerEventContext::new(
+                                &self.env,
+                            ),
+                            self.id.0,
+                        ) {
+                        crate::process_kernel::ResidentStagedDrainOutcome::Missing => return,
+                        crate::process_kernel::ResidentStagedDrainOutcome::PendingSpawn
+                        | crate::process_kernel::ResidentStagedDrainOutcome::Parked
+                        | crate::process_kernel::ResidentStagedDrainOutcome::SignalBoundary {
+                            ..
+                        } => {
+                            self.nominate_selected_resident_service(pid, 0);
+                            return;
+                        }
+                        #[cfg(feature = "beam")]
+                        crate::process_kernel::ResidentStagedDrainOutcome::MessageQueueDataConversionRequired => {
+                            self.nominate_selected_resident_service(pid, 0);
+                            return;
+                        }
+                        crate::process_kernel::ResidentStagedDrainOutcome::Fatal(fatal) => {
+                            self.kernel.finish_resident_staged_fatal(pid, fatal);
+                            return;
+                        }
+                        crate::process_kernel::ResidentStagedDrainOutcome::Drained {
+                            retirement_incident,
+                        } => {
+                            if retirement_incident {
+                                tracing::error!(target: "dreamvm_sched::staged_delivery",
+                                    "fiber effect prefix committed after contained owner retirement panic");
+                            }
                         }
                     }
                 }
-            }
-            if self.kernel.resident_has_pending_owner_exit(pid) {
-                return;
+                if self.kernel.resident_has_pending_owner_exit(pid) {
+                    return;
+                }
+                if self
+                    .kernel
+                    .with_resident(pid, dreamvm_process::Process::has_pending_fatal_exit)
+                    .unwrap_or(false)
+                {
+                    self.interrupt_trap_with_exit_signal(pid, &mut false);
+                    return;
+                }
             }
             if self
                 .kernel
-                .with_resident(pid, dreamvm_process::Process::has_pending_fatal_exit)
+                .with_resident(pid, |process| {
+                    process.pending_trap.is_some()
+                        && (process.has_suspend_hold() || process.has_suspension_timer_custody())
+                })
                 .unwrap_or(false)
             {
-                self.interrupt_trap_with_exit_signal(pid, &mut false);
-                return;
-            }
-        }
-        if self
-            .kernel
-            .with_resident(pid, |process| {
-                process.pending_trap.is_some()
-                    && (process.has_suspend_hold() || process.has_suspension_timer_custody())
-            })
-            .unwrap_or(false)
-        {
-            // The ready effect and body future stay untouched while the peer
-            // is busy. Retain this notification so removing the final hold
-            // cannot leave the send acknowledgement without a later poll.
-            assert!(
-                self.kernel.publish_pending_trap(pid),
-                "a held fiber retains its prepared trap notification"
-            );
-            return;
-        }
-
-        if self
-            .kernel
-            .with_beam_task(pid, crate::Task::has_pending_fiber_slot_work)
-            .unwrap_or(false)
-        {
-            // The running Task still owns the issued effect. Preserve its
-            // run-lane receipt until that Task publishes the Fiber outcome.
-            if !self.kernel.resident_has_pending_owner_exit(pid) {
-                let runnable = self.kernel.with_rescheduled_resident_mut(pid, |process| {
-                    if !process.has_pending_fatal_exit()
-                        && !process.has_suspend_hold()
-                        && !process.has_suspension_timer_custody()
-                        && matches!(process.status, ProcessStatus::Runnable | ProcessStatus::TrapWaiting | ProcessStatus::Waiting)
-                    {
-                        process.status = ProcessStatus::Runnable;
-                        true
-                    } else {
-                        false
-                    }
-                }).unwrap_or(false);
-                if runnable {
-                    self.kernel.ensure_beam_queued(pid, false);
-                }
-            }
-            return;
-        }
-
-        // Enqueue tracing still owns its exact mailbox entry. Complete the
-        // original trace cohort before a receive can remove that entry or the
-        // opaque body can resume. Refusal retains both owners for Service.
-        match self.kernel.service_selected_receive_trace(
-            pid,
-            Some(&mut self.io.port_table),
-            Some(&crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env)),
-            Some(self.id.0),
-        ) {
-            crate::process_kernel::SelectedReceiveTraceService::None
-            | crate::process_kernel::SelectedReceiveTraceService::Completed => {}
-            crate::process_kernel::SelectedReceiveTraceService::Pending => {
+                // The ready effect and body future stay untouched while the peer
+                // is busy. Retain this notification so removing the final hold
+                // cannot leave the send acknowledgement without a later poll.
                 assert!(
                     self.kernel.publish_pending_trap(pid),
-                    "a pending receive trace retains its original fiber notification"
+                    "a held fiber retains its prepared trap notification"
                 );
-                self.nominate_selected_resident_service(pid, 0);
                 return;
             }
-            crate::process_kernel::SelectedReceiveTraceService::Fatal(fatal) => {
-                self.kernel.finish_resident_staged_fatal(pid, fatal);
-                return;
-            }
-        }
 
-        if self
-            .kernel
-            .with_resident(pid, |process| {
-                matches!(
-                    process.fiber_park(),
-                    Some(FiberPark::RecvAny { .. } | FiberPark::RecvRefs)
-                )
-            })
-            .unwrap_or(false)
-            && !self
+            if self
                 .kernel
-                .resident_has_pending_receive_removal_service(pid)
-        {
-            self.nominate_selected_receive_removal_service(pid, 0);
-        }
+                .with_beam_task(pid, crate::Task::has_pending_fiber_slot_work)
+                .unwrap_or(false)
+            {
+                // The running Task still owns the issued effect. Preserve its
+                // run-lane receipt until that Task publishes the Fiber outcome.
+                if !self.kernel.resident_has_pending_owner_exit(pid) {
+                    let runnable = self
+                        .kernel
+                        .with_rescheduled_resident_mut(pid, |process| {
+                            if !process.has_pending_fatal_exit()
+                                && !process.has_suspend_hold()
+                                && !process.has_suspension_timer_custody()
+                                && matches!(
+                                    process.status,
+                                    ProcessStatus::Runnable
+                                        | ProcessStatus::TrapWaiting
+                                        | ProcessStatus::Waiting
+                                )
+                            {
+                                process.status = ProcessStatus::Runnable;
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if runnable {
+                        self.kernel.ensure_beam_queued(pid, false);
+                    }
+                }
+                return;
+            }
 
-        let receive_step = self
-            .kernel
-            .drive_selected_fiber_receive_for(pid, dreamvm_timer::now_ms());
-        // Physical detach work is retained beside the receive status. It is
-        // not added to the BEAM reduction count.
-        let _detach_work_performed = receive_step.work_performed;
-        let prepared_resume = match receive_step.result {
-            crate::process_kernel::SelectedFiberReceiveDrive::Absent => None,
-            crate::process_kernel::SelectedFiberReceiveDrive::Ready { resume } => {
-                let parked = self
+            // Enqueue tracing still owns its exact mailbox entry. Complete the
+            // original trace cohort before a receive can remove that entry or the
+            // opaque body can resume. Refusal retains both owners for Service.
+            match self.kernel.service_selected_receive_trace(
+                pid,
+                Some(&mut self.io.port_table),
+                Some(&crate::selected_tracer_event::SelectedTracerEventContext::new(&self.env)),
+                Some(self.id.0),
+            ) {
+                crate::process_kernel::SelectedReceiveTraceService::None
+                | crate::process_kernel::SelectedReceiveTraceService::Completed => {}
+                crate::process_kernel::SelectedReceiveTraceService::Pending => {
+                    assert!(
+                        self.kernel.publish_pending_trap(pid),
+                        "a pending receive trace retains its original fiber notification"
+                    );
+                    self.nominate_selected_resident_service(pid, 0);
+                    return;
+                }
+                crate::process_kernel::SelectedReceiveTraceService::Fatal(fatal) => {
+                    self.kernel.finish_resident_staged_fatal(pid, fatal);
+                    return;
+                }
+            }
+
+            if self
+                .kernel
+                .with_resident(pid, |process| {
+                    matches!(
+                        process.fiber_park(),
+                        Some(FiberPark::RecvAny { .. } | FiberPark::RecvRefs)
+                    )
+                })
+                .unwrap_or(false)
+                && !self
                     .kernel
-                    .with_resident_mut(pid, dreamvm_process::Process::take_fiber_park)
-                    .flatten();
-                if !matches!(
-                    parked,
-                    Some(FiberPark::RecvAny { .. } | FiberPark::RecvRefs)
-                ) {
-                    if let Err(incident) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resume)))
-                    {
+                    .resident_has_pending_receive_removal_service(pid)
+            {
+                self.nominate_selected_receive_removal_service(pid, 0);
+            }
+
+            let receive_step = self
+                .kernel
+                .drive_selected_fiber_receive_for(pid, dreamvm_timer::now_ms());
+            // Physical detach work is retained beside the receive status. It is
+            // not added to the BEAM reduction count.
+            let _detach_work_performed = receive_step.work_performed;
+            let prepared_resume = match receive_step.result {
+                crate::process_kernel::SelectedFiberReceiveDrive::Absent => None,
+                crate::process_kernel::SelectedFiberReceiveDrive::Ready { resume } => {
+                    let parked = self
+                        .kernel
+                        .with_resident_mut(pid, dreamvm_process::Process::take_fiber_park)
+                        .flatten();
+                    if !matches!(
+                        parked,
+                        Some(FiberPark::RecvAny { .. } | FiberPark::RecvRefs)
+                    ) {
+                        if let Err(incident) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(resume)))
+                        {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        if self.take_pending_trap_for_terminal(pid) {
+                            self.finish_consumed_trap_terminal(pid, ResumeContextTerminal::Failed);
+                        }
+                        return;
+                    }
+                    Some(resume.into_inner())
+                }
+                crate::process_kernel::SelectedFiberReceiveDrive::Parked => return,
+                crate::process_kernel::SelectedFiberReceiveDrive::Retry { attempt } => {
+                    self.nominate_selected_receive_removal_service(pid, attempt);
+                    return;
+                }
+                crate::process_kernel::SelectedFiberReceiveDrive::Installed => {
+                    if !consumed_installed_receive && slot_steps < MAX_FIBER_SLOT_REDUCTIONS {
+                        consumed_installed_receive = true;
+                        continue;
+                    }
+                    self.kernel.publish_pending_trap(pid);
+                    return;
+                }
+                crate::process_kernel::SelectedFiberReceiveDrive::Fatal { incident } => {
+                    if let Some(incident) = incident {
                         crate::host_attachment::retire_panic_contained(incident);
                     }
                     if self.take_pending_trap_for_terminal(pid) {
@@ -16823,93 +16862,100 @@ impl Scheduler {
                     }
                     return;
                 }
-                Some(resume.into_inner())
-            }
-            crate::process_kernel::SelectedFiberReceiveDrive::Parked => return,
-            crate::process_kernel::SelectedFiberReceiveDrive::Retry { attempt } => {
-                self.nominate_selected_receive_removal_service(pid, attempt);
-                return;
-            }
-            crate::process_kernel::SelectedFiberReceiveDrive::Installed => {
-                self.kernel.publish_pending_trap(pid);
-                return;
-            }
-            crate::process_kernel::SelectedFiberReceiveDrive::Fatal { incident } => {
-                if let Some(incident) = incident {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-                if self.take_pending_trap_for_terminal(pid) {
-                    self.finish_consumed_trap_terminal(pid, ResumeContextTerminal::Failed);
-                }
-                return;
-            }
-        };
+            };
 
-        let resume = match prepared_resume {
-            Some(resume) => resume,
-            None => match self.resolve_fiber_wake(pid) {
+            let resume = match prepared_resume {
                 Some(resume) => resume,
-                None => return,
-            },
-        };
+                None => match self.resolve_fiber_wake(pid) {
+                    Some(resume) => resume,
+                    None => return,
+                },
+            };
+            consumed_installed_receive = false;
 
-        let reply_scope = self.kernel.reply_scope();
-        let polled = self.kernel.with_resident_mut(pid, |proc| {
-            // Same #47 arena discipline as the I/O trap path: a body that
-            // builds its result term during THIS poll cons-allocates into the
-            // resuming process's young region, not off-slot.
+            let reply_scope = self.kernel.reply_scope();
+            let polled = self.kernel.with_resident_mut(pid, |proc| {
+                // Same #47 arena discipline as the I/O trap path: a body that
+                // builds its result term during THIS poll cons-allocates into the
+                // resuming process's young region, not off-slot.
 
-            let fut = proc.pending_trap.as_mut()?;
-            // The poller installs the ambient per-poll channel (the sibling of
-            // the #47 arena mechanism): the resume payload travels IN, the
-            // fiber's next park DESIRE travels OUT. The future never touches
-            // the `Process`.
-            dreamvm_fiber::channel::install_scoped(resume, reply_scope);
-            let noop_waker = futures_util::task::noop_waker_ref();
-            let mut noop_cx = std::task::Context::from_waker(noop_waker);
-            let poll_result = fut.as_mut().poll(&mut noop_cx);
-            // Tear the channel down in a matched pair with `install`.
-            // `FiberFuture::poll` catches body panics (returning `Ready(Err)`),
-            // so the poll always returns normally and this always runs.
-            let desire = dreamvm_fiber::channel::take_down();
-            Some((poll_result, desire))
-        });
-        let Some(Some((poll_result, desire))) = polled else {
-            return;
-        };
+                let fut = proc.pending_trap.as_mut()?;
+                // The poller installs the ambient per-poll channel (the sibling of
+                // the #47 arena mechanism): the resume payload travels IN, the
+                // fiber's next park DESIRE travels OUT. The future never touches
+                // the `Process`.
+                dreamvm_fiber::channel::install_scoped_with_pid(resume, reply_scope, pid.clone());
+                let noop_waker = futures_util::task::noop_waker_ref();
+                let mut noop_cx = std::task::Context::from_waker(noop_waker);
+                let poll_result = fut.as_mut().poll(&mut noop_cx);
+                // Tear the channel down in a matched pair with `install`.
+                // `FiberFuture::poll` catches body panics (returning `Ready(Err)`),
+                // so the poll always returns normally and this always runs.
+                let desire = dreamvm_fiber::channel::take_down();
+                Some((poll_result, desire))
+            });
+            let Some(Some((poll_result, desire))) = polled else {
+                return;
+            };
 
-        match poll_result {
-            std::task::Poll::Pending => {
-                if let Some(desire) = desire {
-                    let startup_terminal = matches!(&desire, Desire::StartupTerminal);
-                    let publish_trap = self.apply_fiber_desire(pid, desire);
-                    if !startup_terminal && publish_trap {
-                        self.kernel
-                            .with_resident_ops(|residents| residents.publish_pending_trap(pid));
+            match poll_result {
+                std::task::Poll::Pending => {
+                    if let Some(desire) = desire {
+                        let startup_terminal = matches!(&desire, Desire::StartupTerminal);
+                        let may_continue_in_slot = matches!(
+                            &desire,
+                            Desire::DecodeYield
+                                | Desire::MailboxAny { .. }
+                                | Desire::MailboxRefs { .. }
+                                | Desire::SelfPid
+                                | Desire::ArmPgMask
+                                | Desire::MonitorNodes
+                                | Desire::TrapSignal { .. }
+                                | Desire::AccessTimer { .. }
+                                | Desire::Apply { .. }
+                                | Desire::Eval { .. }
+                                | Desire::Send { .. }
+                                | Desire::ArmTimer { .. }
+                        );
+                        let publish_trap = self.apply_fiber_desire(pid, desire);
+                        if !startup_terminal && publish_trap {
+                            slot_steps += 1;
+                            self.kernel.with_resident_mut(pid, |process| {
+                                process.reductions = process.reductions.saturating_add(1);
+                            });
+                            if may_continue_in_slot && slot_steps < MAX_FIBER_SLOT_REDUCTIONS {
+                                continue;
+                            }
+                            self.kernel
+                                .with_resident_ops(|residents| residents.publish_pending_trap(pid));
+                        }
+                        return;
+                    } else {
+                        // Production fibers suspend only through `Fiber` verbs,
+                        // which record their park desire before yielding. The
+                        // doc-hidden raw test coroutine can violate that protocol;
+                        // contain the malformed body as a native-process fault
+                        // instead of unwinding the scheduler thread.
+
+                        if self.take_pending_trap_for_terminal(pid) {
+                            let _ = self.resolve_ready_trap_completion(
+                                pid,
+                                dreamvm_fiber::selected_protocol_fault_completion(),
+                            );
+                        }
+                        return;
                     }
-                } else {
-                    // Production fibers suspend only through `Fiber` verbs,
-                    // which record their park desire before yielding. The
-                    // doc-hidden raw test coroutine can violate that protocol;
-                    // contain the malformed body as a native-process fault
-                    // instead of unwinding the scheduler thread.
+                }
+                std::task::Poll::Ready(outcome) => {
+                    // The body returned (a result term, or a caught panic -> the
+                    // {rust_panic, Msg} exit): `resolve_ready_trap` injects
+                    // `X[0]`/the exception, the ip is the synthetic `Return`, and
+                    // the process exits through the existing normal/abnormal paths.
 
                     if self.take_pending_trap_for_terminal(pid) {
-                        let _ = self.resolve_ready_trap_completion(
-                            pid,
-                            dreamvm_fiber::selected_protocol_fault_completion(),
-                        );
+                        let _ = self.resolve_ready_trap_completion(pid, outcome);
                     }
-                }
-            }
-            std::task::Poll::Ready(outcome) => {
-                // The body returned (a result term, or a caught panic -> the
-                // {rust_panic, Msg} exit): `resolve_ready_trap` injects
-                // `X[0]`/the exception, the ip is the synthetic `Return`, and
-                // the process exits through the existing normal/abnormal paths.
-
-                if self.take_pending_trap_for_terminal(pid) {
-                    let _ = self.resolve_ready_trap_completion(pid, outcome);
+                    return;
                 }
             }
         }
@@ -19045,6 +19091,193 @@ mod immediate_service_wake_tests {
         assert!(
             completed.load(Ordering::SeqCst),
             "actual relationship effects settle before the queued message resumes the body"
+        );
+    }
+
+    #[test]
+    fn poll_fiber_trap_resolves_self_pid_without_extra_turns() {
+        use std::sync::Mutex;
+
+        let mut scheduler = scheduler();
+        let observed_pid = Arc::new(Mutex::new(None));
+        let observed_pid_body = Arc::clone(&observed_pid);
+        let body = dreamvm_fiber::FiberFuture::from_body(
+            dreamvm_fiber::FiberBuild {
+                label: "beam-self-pid-zero-yield".to_owned(),
+                stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            move |fiber| {
+                let first = fiber.self_pid();
+                let second = fiber.self_pid();
+                assert_eq!(first, second);
+                *observed_pid_body.lock().expect("pid lock") = Some(first);
+                let _ = fiber.recv::<u64>();
+                dreamvm_fiber::selected_normal_completion()
+            },
+        )
+        .expect("allocate Fiber stack");
+        let pid = crate::fiber::spawn_fiber(&mut scheduler, body);
+
+        for _ in 0..32 {
+            if scheduler
+                .kernel
+                .with_resident(&pid, |process| process.pending_trap.is_some())
+                == Some(true)
+            {
+                break;
+            }
+            let _ = scheduler.run_one();
+        }
+        let pending = scheduler.kernel.pids_with_pending_traps();
+        assert_eq!(pending, vec![pid.clone()]);
+        let before_reductions = scheduler
+            .kernel
+            .with_resident(&pid, |process| process.reductions)
+            .expect("spawned fiber is resident");
+
+        scheduler.poll_fiber_trap(&pid);
+        assert_eq!(
+            observed_pid.lock().expect("pid lock").as_ref(),
+            Some(&pid),
+            "self_pid must resolve inside the very first poll_fiber_trap call"
+        );
+        assert_eq!(
+            scheduler
+                .kernel
+                .with_resident(&pid, |process| matches!(
+                    process.fiber_park(),
+                    Some(FiberPark::RecvAny { .. })
+                )),
+            Some(true),
+            "fiber parks on recv directly without any SelfPid trap round-trip"
+        );
+        assert_eq!(
+            scheduler
+                .kernel
+                .with_resident(&pid, |process| process.reductions),
+            Some(before_reductions + 1),
+            "only the recv desire charges a step; self_pid charges 0"
+        );
+    }
+
+    #[test]
+    fn poll_fiber_trap_loops_in_slot_and_yields_at_2000_reduction_budget() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let mut scheduler = scheduler();
+        let received = Arc::new(AtomicUsize::new(0));
+        let received_body = Arc::clone(&received);
+        let completed = Arc::new(AtomicBool::new(false));
+        let completed_body = Arc::clone(&completed);
+        let body = dreamvm_fiber::FiberFuture::from_body(
+            dreamvm_fiber::FiberBuild {
+                label: "beam-in-slot-2000-budget".to_owned(),
+                stack_bytes: dreamvm_fiber::DEFAULT_STACK_BYTES,
+                on_init_ack: None,
+                on_pre_ack_fault: None,
+            },
+            move |fiber| {
+                let me = fiber.self_pid();
+                for expected in 0..2_050_u64 {
+                    assert_eq!(fiber.self_pid(), me);
+                    let dreamvm_messaging::Delivery::Info(value) = fiber.recv::<u64>() else {
+                        panic!("expected pre-queued message #{expected}");
+                    };
+                    assert_eq!(value, expected);
+                    received_body.fetch_add(1, Ordering::SeqCst);
+                }
+                // Verify self_pid + send + recv end-to-end as well.
+                fiber
+                    .send(me.clone(), 9_999_u64)
+                    .expect("self-send succeeds");
+                let dreamvm_messaging::Delivery::Info(echoed) = fiber.recv::<u64>() else {
+                    panic!("expected self-sent message");
+                };
+                assert_eq!(echoed, 9_999_u64);
+                completed_body.store(true, Ordering::SeqCst);
+                dreamvm_fiber::selected_normal_completion()
+            },
+        )
+        .expect("allocate Fiber stack");
+        let pid = crate::fiber::spawn_fiber(&mut scheduler, body);
+
+        for _ in 0..32 {
+            if scheduler.kernel.with_resident(&pid, |process| {
+                matches!(process.fiber_park(), Some(FiberPark::RecvAny { .. }))
+            }) == Some(true)
+            {
+                break;
+            }
+            let _ = scheduler.run_one();
+        }
+        assert_eq!(
+            scheduler.kernel.with_resident(&pid, |process| matches!(
+                process.fiber_park(),
+                Some(FiberPark::RecvAny { .. })
+            )),
+            Some(true)
+        );
+
+        for i in 0..2_050_u64 {
+            let message = PreparedTermBuildPlan::build(0, |builder, _roots| {
+                let value = builder.small(i as i64)?;
+                builder.select_result(value)
+            })
+            .expect("build message plan");
+            scheduler
+                .kernel
+                .publish_selected_message_build_plan(&pid, message, true)
+                .expect("publish pre-queued message")
+                .expect("fiber remains live");
+        }
+        assert!(matches!(
+            scheduler.kernel.drain_selected_resident_staging(&pid, None),
+            crate::process_kernel::ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        let _ = scheduler.kernel.pids_with_pending_traps();
+        let before_reductions = scheduler
+            .kernel
+            .with_resident(&pid, |process| process.reductions)
+            .expect("spawned fiber is resident");
+
+        scheduler.poll_fiber_trap(&pid);
+        // Each typed `recv::<u64>()` yields `DecodeYield` + `MailboxAny` (2 desires),
+        // so 1,000 receives consume the full 2,000 in-slot reduction budget.
+        assert_eq!(
+            received.load(Ordering::SeqCst),
+            1_000,
+            "single poll_fiber_trap processes 1,000 receives (2,000 in-slot desires) before yielding"
+        );
+        assert_eq!(
+            scheduler
+                .kernel
+                .with_resident(&pid, |process| process.reductions),
+            Some(before_reductions + 2_000),
+            "in-slot loop charges the exact 2,000 reduction budget"
+        );
+        assert!(!completed.load(Ordering::SeqCst));
+        assert_eq!(
+            scheduler.kernel.pids_with_pending_traps(),
+            vec![pid.clone()],
+            "yielding at the 2,000-step budget preserves the trap notification"
+        );
+
+        scheduler.poll_fiber_trap(&pid);
+        assert_eq!(received.load(Ordering::SeqCst), 2_000);
+        scheduler.poll_fiber_trap(&pid);
+        assert_eq!(received.load(Ordering::SeqCst), 2_050);
+
+        for _ in 0..64 {
+            if completed.load(Ordering::SeqCst) {
+                break;
+            }
+            let _ = scheduler.run_one();
+        }
+        assert!(
+            completed.load(Ordering::SeqCst),
+            "trailing self_pid + send + recv completes cleanly"
         );
     }
 
