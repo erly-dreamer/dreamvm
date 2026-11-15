@@ -26,6 +26,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender, channel as std_channel};
 
 use dreamvm_node_substrate::HostOpSender;
@@ -154,6 +155,11 @@ impl PgHostHandle {
 
         let (command_tx, command_rx) = unbounded_channel::<HostCommand>();
         let (event_tx, event_rx): (StdSender<HostEvent>, StdReceiver<HostEvent>) = std_channel();
+        let pending_events = Arc::new(AtomicUsize::new(0));
+        let event_tx = PgEventTx {
+            tx: event_tx,
+            pending: Arc::clone(&pending_events),
+        };
         // Unlike the mint-pid-first hosts (file/code/io/global/net_kernel/erpc),
         // each pg scope's BEAM-visible resident pid is minted later by the host
         // task through the scheduler-owned child admission lane, so there is no
@@ -180,7 +186,10 @@ impl PgHostHandle {
                 bound_identity,
                 default_scope,
             },
-            PgHostEvents { rx: event_rx },
+            PgHostEvents {
+                rx: event_rx,
+                pending: pending_events,
+            },
         ))
     }
 
@@ -706,6 +715,39 @@ fn active_identity(domain: &VmIdentityDomain) -> Result<VmWireIdentity, HostRunt
     Ok(identity)
 }
 
+#[derive(Clone)]
+pub(crate) struct PgEventTx {
+    tx: StdSender<HostEvent>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl PgEventTx {
+    #[inline]
+    pub(crate) fn send(&self, event: HostEvent) {
+        self.pending.fetch_add(1, Ordering::Release);
+        if self.tx.send(event).is_err() {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Lock-free emptiness probe for [`PgHostEvents`] so scheduler slot entry skips
+/// locking the shared PG notification mutex when no events are queued.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct PgHostEventsProbe {
+    pending: Arc<AtomicUsize>,
+}
+
+impl PgHostEventsProbe {
+    /// Whether the underlying host event channel currently holds zero queued events.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pending.load(Ordering::Acquire) == 0
+    }
+}
+
 /// The scheduler-side receiver for membership notifications.
 ///
 /// The scheduler drains this each slot via [`PgHostEvents::drain`] (the
@@ -715,16 +757,31 @@ fn active_identity(domain: &VmIdentityDomain) -> Result<VmWireIdentity, HostRunt
 /// scheduler-runtime installation and the `pg_monitor` verb.
 pub struct PgHostEvents {
     rx: StdReceiver<HostEvent>,
+    pending: Arc<AtomicUsize>,
 }
 
 impl PgHostEvents {
+    /// Return a cloneable lock-free emptiness probe for this event channel.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn probe(&self) -> PgHostEventsProbe {
+        PgHostEventsProbe {
+            pending: Arc::clone(&self.pending),
+        }
+    }
+
     /// Drain all currently-buffered membership notifications. Never blocks.
     ///
     /// Drain all currently-buffered membership notifications directly into an existing collection.
     /// Never blocks.
     pub fn drain_into(&self, target: &mut std::collections::VecDeque<HostEvent>) {
+        let mut drained = 0usize;
         while let Ok(event) = self.rx.try_recv() {
             target.push_back(event);
+            drained += 1;
+        }
+        if drained != 0 {
+            self.pending.fetch_sub(drained, Ordering::AcqRel);
         }
     }
 
@@ -734,6 +791,9 @@ impl PgHostEvents {
         let mut out = Vec::new();
         while let Ok(event) = self.rx.try_recv() {
             out.push(event);
+        }
+        if !out.is_empty() {
+            self.pending.fetch_sub(out.len(), Ordering::AcqRel);
         }
         out
     }

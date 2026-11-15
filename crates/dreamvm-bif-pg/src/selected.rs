@@ -1,6 +1,7 @@
 //! Selected lexical `pg` provider installed by one distributed VM.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_bif_macro::bif;
@@ -11,7 +12,9 @@ use dreamvm_error::{
     Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeFailureKind, ResumeRecipe,
     TrapCompletion,
 };
-use dreamvm_host_runtime::{HostEvent, HostRuntimeError, PgHostEvents, PgHostHandle};
+use dreamvm_host_runtime::{
+    HostEvent, HostRuntimeError, PgHostEvents, PgHostEventsProbe, PgHostHandle,
+};
 use dreamvm_process::ProcessBifContext;
 use dreamvm_term::{Pid, Ref, VmIdentityDomain};
 use erly_etf::Term as EtfTerm;
@@ -28,6 +31,8 @@ struct SelectedPgEventState {
 pub struct SelectedPgService {
     handle: PgHostHandle,
     identity_domain: VmIdentityDomain,
+    rx_probe: PgHostEventsProbe,
+    buffered: AtomicUsize,
     events: Mutex<SelectedPgEventState>,
 }
 
@@ -35,9 +40,12 @@ impl SelectedPgService {
     /// Join a bound host handle to its membership-event receiver.
     #[must_use]
     pub fn new(handle: PgHostHandle, receiver: PgHostEvents) -> Self {
+        let rx_probe = receiver.probe();
         Self {
             identity_domain: handle.identity_domain().clone(),
             handle,
+            rx_probe,
+            buffered: AtomicUsize::new(0),
             events: Mutex::new(SelectedPgEventState {
                 receiver,
                 source: VecDeque::new(),
@@ -46,19 +54,38 @@ impl SelectedPgService {
         }
     }
 
+    #[inline]
+    fn sync_buffered(&self, events: &SelectedPgEventState) {
+        self.buffered.store(
+            events.source.len().saturating_add(events.restored.len()),
+            Ordering::Release,
+        );
+    }
+
     fn next_notification(&self) -> Option<dreamvm_resources::pg_service::SelectedPgNotification> {
-        let mut events = self.events.lock().expect("pg event queue poisoned");
+        if self.buffered.load(Ordering::Acquire) == 0 && self.rx_probe.is_empty() {
+            return None;
+        }
+        let mut events = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(notification) = events.restored.pop_front() {
+            self.sync_buffered(&events);
             return Some(notification);
         }
         if events.source.is_empty() {
+            self.buffered.store(1, Ordering::Release);
             let SelectedPgEventState {
                 receiver, source, ..
             } = &mut *events;
             receiver.drain_into(source);
         }
         loop {
-            let event = events.source.front()?;
+            let Some(event) = events.source.front() else {
+                self.sync_buffered(&events);
+                return None;
+            };
             let subscriber = match self
                 .identity_domain
                 .classify_pid(event.subscriber.clone(), None)
@@ -77,9 +104,13 @@ impl SelectedPgService {
             };
             let payload = match selected_recipe(&event.notification, &self.identity_domain) {
                 Ok(payload) => payload,
-                Err(_) => return None,
+                Err(_) => {
+                    self.sync_buffered(&events);
+                    return None;
+                }
             };
             events.source.pop_front();
+            self.sync_buffered(&events);
             return Some(dreamvm_resources::pg_service::SelectedPgNotification {
                 subscriber,
                 reference,
@@ -92,15 +123,20 @@ impl SelectedPgService {
         &self,
         notification: dreamvm_resources::pg_service::SelectedPgNotification,
     ) {
-        self.events
+        let mut events = self
+            .events
             .lock()
-            .expect("pg event queue poisoned")
-            .restored
-            .push_front(notification);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        events.restored.push_front(notification);
+        self.sync_buffered(&events);
     }
 
     fn flush_notifications(&self, reference: &Ref) {
-        let mut events = self.events.lock().expect("pg event queue poisoned");
+        let mut events = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.buffered.store(1, Ordering::Release);
         let SelectedPgEventState {
             receiver, source, ..
         } = &mut *events;
@@ -112,6 +148,7 @@ impl SelectedPgService {
         events
             .restored
             .retain(|notification| &notification.reference != reference);
+        self.sync_buffered(&events);
     }
 
     fn cleanup_process(&self, pid: &Pid) {

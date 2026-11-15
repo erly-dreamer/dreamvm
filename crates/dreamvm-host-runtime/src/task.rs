@@ -82,7 +82,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::mpsc::Sender as StdSender;
 
 use dreamvm_etf::owned_to_etf;
 use dreamvm_node_substrate::{DreamSubstrateTx, HostMailbox, HostOpSender};
@@ -101,7 +100,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::command::{HostCommand, HostEvent, ScopeSnapshot};
 use crate::error::HostRuntimeError;
-use crate::handle::PgSchedulerWiring;
+use crate::handle::{PgEventTx, PgSchedulerWiring};
 
 /// The erly host error the pg registries return once bound to DREAM's substrate.
 type PgError = PgHostError<dreamvm_node_substrate::SubstrateError>;
@@ -123,7 +122,7 @@ struct SubscriberRecord {
 /// process's own scheduler mailbox.
 struct PgScopeSubstrate {
     tx: DreamSubstrateTx,
-    event_tx: StdSender<HostEvent>,
+    event_tx: PgEventTx,
 }
 
 impl NodeSubstrate for PgScopeSubstrate {
@@ -166,7 +165,7 @@ impl NodeSubstrate for PgScopeSubstrate {
             erly_node_substrate::SendTarget::LocalPid(subscriber)
                 if self.tx.is_local_pid(&subscriber) =>
             {
-                let _ = self.event_tx.send(HostEvent {
+                self.event_tx.send(HostEvent {
                     subscriber,
                     notification: message,
                 });
@@ -398,7 +397,7 @@ pub(crate) async fn run(
     wiring: PgSchedulerWiring,
     mut command_rx: UnboundedReceiver<HostCommand>,
     inbound: PgInbound,
-    event_tx: StdSender<HostEvent>,
+    event_tx: PgEventTx,
 ) {
     let PgInbound {
         tx: inbound_tx,
@@ -665,7 +664,7 @@ async fn service_command(
     scopes: &mut HashMap<Atom, ScopeState>,
     wiring: &PgSchedulerWiring,
     inbound_tx: &UnboundedSender<ScopeInbound>,
-    event_tx: &StdSender<HostEvent>,
+    event_tx: &PgEventTx,
     subscribers: &mut HashMap<ErlRef, SubscriberRecord>,
     cmd: HostCommand,
 ) {
@@ -888,7 +887,7 @@ async fn scope_mut<'a>(
     scope: &Atom,
     wiring: &PgSchedulerWiring,
     inbound_tx: &UnboundedSender<ScopeInbound>,
-    event_tx: &StdSender<HostEvent>,
+    event_tx: &PgEventTx,
 ) -> Option<&'a mut ScopeState> {
     if !scopes.contains_key(scope) {
         let state = create_scope(scope, wiring, inbound_tx, event_tx).await?;
@@ -908,7 +907,7 @@ async fn create_scope(
     scope: &Atom,
     wiring: &PgSchedulerWiring,
     inbound_tx: &UnboundedSender<ScopeInbound>,
-    event_tx: &StdSender<HostEvent>,
+    event_tx: &PgEventTx,
 ) -> Option<ScopeState> {
     let pid = spawn_scope_process(scope.clone(), wiring, inbound_tx.clone()).await?;
 

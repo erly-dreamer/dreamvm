@@ -837,6 +837,9 @@ pub use supervisor_spec::{
 #[cfg(feature = "beam")]
 pub use global_host::{GlobalHostInbound, SupervisedGlobalHost, install_global_host};
 #[cfg(feature = "beam")]
+#[doc(hidden)]
+pub use handle::PgHostEventsProbe;
+#[cfg(feature = "beam")]
 pub use handle::{PgHostEvents, PgHostHandle, PgSchedulerWiring};
 #[cfg(feature = "beam")]
 pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host};
