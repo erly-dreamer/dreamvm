@@ -18,9 +18,12 @@ use dreamvm_error::{
     charge_owner = "continuation"
 )]
 pub fn maps_from_list_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
+    if let Some(outcome) = try_fast_from_list_1(call, args) {
+        return outcome;
+    }
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed {
         purpose: Purpose::Pairs,
     }))
@@ -35,9 +38,12 @@ pub fn maps_from_list_selected<'call>(
     charge_owner = "continuation"
 )]
 pub fn maps_from_keys_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
+    if let Some(outcome) = try_fast_from_keys_2(call, args) {
+        return outcome;
+    }
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed {
         purpose: Purpose::Keys,
     }))
@@ -76,10 +82,289 @@ pub fn maps_merge_selected<'call>(
             .return_argument(args, argument)
             .expect("return qualified merge operand");
     }
+    if let Some(outcome) = try_fast_merge_2(call, args) {
+        return outcome;
+    }
     // The existing continuation owns ordered badmap and projection failures.
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed {
         purpose: Purpose::Merge,
     }))
+}
+
+const FROM_LIST_FAST_MAX_PAIRS: usize = 64;
+
+fn try_fast_from_list_1<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> Option<NativeOutcome<'call>> {
+    use dreamvm_bif_traits::{NativePinned, RegionSetListVisit, TermRefListItem};
+
+    let mut entries: Vec<(erly_symbols::Atom, usize, usize)> = Vec::new();
+    let mut pins: Vec<NativePinned<'call>> = Vec::new();
+    let mut rejected = false;
+
+    let visit = args
+        .with_term_ref(0, |list| {
+            list.visit_list(FROM_LIST_FAST_MAX_PAIRS, |item| match item {
+                TermRefListItem::Element(entry) => {
+                    let ok = entry
+                        .with_tuple(|tuple| {
+                            if tuple.arity() != 2 {
+                                return Ok(false);
+                            }
+                            let Some(atom) = tuple.with_element(0, |key| key.as_atom())?? else {
+                                return Ok(false);
+                            };
+                            let Ok(pinned) = tuple.with_element(1, |value| call.pin(value))? else {
+                                return Ok(false);
+                            };
+                            if entries.try_reserve(1).is_err() || pins.try_reserve(1).is_err() {
+                                return Ok(false);
+                            }
+                            let ordinal = pins.len();
+                            pins.push(pinned);
+                            entries.push((atom, ordinal, ordinal));
+                            Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(true)
+                        })
+                        .ok()
+                        .flatten()
+                        .and_then(Result::ok)
+                        .unwrap_or(false);
+                    if !ok {
+                        rejected = true;
+                    }
+                    ok
+                }
+                TermRefListItem::ImproperTail(_) => {
+                    rejected = true;
+                    false
+                }
+            })
+        })
+        .ok()?
+        .ok()?;
+
+    if rejected || !matches!(visit, RegionSetListVisit::Proper { .. }) {
+        return None;
+    }
+    if entries.is_empty() {
+        let extra = otp_build_reductions(0).saturating_sub(1);
+        if extra > call.reductions_remaining() {
+            return None;
+        }
+        let outcome = call
+            .return_built(args, &[], |builder| {
+                let empty = builder.ordered_atom_map(&[])?;
+                builder.select(empty)
+            })
+            .ok()?;
+        if extra > 0 {
+            call.charge_extra_reductions(extra);
+        }
+        return Some(outcome);
+    }
+
+    // Sort ascending by Atom::Ord, breaking ties with descending ordinal so
+    // dedup retains the last duplicate entry per OTP semantics.
+    entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| right.2.cmp(&left.2)));
+    entries.dedup_by(|left, right| left.0 == right.0);
+
+    let extra = otp_build_reductions(entries.len()).saturating_sub(1);
+    if extra > call.reductions_remaining() {
+        return None;
+    }
+
+    let outcome = call
+        .return_built_with_pins(args, &[], &pins, move |builder| {
+            let mut pairs = Vec::new();
+            pairs
+                .try_reserve_exact(entries.len())
+                .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+            for (atom, pin_index, _) in &entries {
+                pairs.push((atom.clone(), builder.pinned(*pin_index)?));
+            }
+            let map = builder.ordered_atom_map(&pairs)?;
+            builder.select(map)
+        })
+        .ok()?;
+    if extra > 0 {
+        call.charge_extra_reductions(extra);
+    }
+    Some(outcome)
+}
+
+fn try_fast_from_keys_2<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> Option<NativeOutcome<'call>> {
+    use dreamvm_bif_traits::{RegionSetListVisit, TermRefListItem};
+
+    let mut keys: Vec<erly_symbols::Atom> = Vec::new();
+    let mut rejected = false;
+
+    let visit = args
+        .with_term_ref(0, |list| {
+            list.visit_list(FROM_LIST_FAST_MAX_PAIRS, |item| match item {
+                TermRefListItem::Element(key) => {
+                    if let Ok(Some(atom)) = key.as_atom()
+                        && keys.try_reserve(1).is_ok()
+                    {
+                        keys.push(atom);
+                        true
+                    } else {
+                        rejected = true;
+                        false
+                    }
+                }
+                TermRefListItem::ImproperTail(_) => {
+                    rejected = true;
+                    false
+                }
+            })
+        })
+        .ok()?
+        .ok()?;
+
+    if rejected || !matches!(visit, RegionSetListVisit::Proper { .. }) {
+        return None;
+    }
+
+    keys.sort_unstable();
+    keys.dedup();
+
+    let extra = otp_build_reductions(keys.len()).saturating_sub(1);
+    if extra > call.reductions_remaining() {
+        return None;
+    }
+
+    let outcome = call
+        .return_built(args, &[1], move |builder| {
+            let mut pairs = Vec::new();
+            pairs
+                .try_reserve_exact(keys.len())
+                .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+            if !keys.is_empty() {
+                let common = builder.argument(0)?;
+                for atom in &keys {
+                    pairs.push((atom.clone(), common));
+                }
+            }
+            let map = builder.ordered_atom_map(&pairs)?;
+            builder.select(map)
+        })
+        .ok()?;
+    if extra > 0 {
+        call.charge_extra_reductions(extra);
+    }
+    Some(outcome)
+}
+
+fn try_fast_merge_2<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> Option<NativeOutcome<'call>> {
+    const FLATMAP_LIMIT: usize = 32;
+    let mut entries: Vec<(erly_symbols::Atom, usize, usize)> = Vec::new();
+    let mut pins: Vec<dreamvm_bif_traits::NativePinned<'call>> = Vec::new();
+
+    let mut first_count = 0usize;
+    let mut second_count = 0usize;
+
+    let ok = args
+        .with_term_ref_pair(0, 1, |first, second| {
+            let dreamvm_term::LexicalTermClass::Map { pairs: first_size } = first.class()? else {
+                return Ok(false);
+            };
+            let dreamvm_term::LexicalTermClass::Map { pairs: second_size } = second.class()? else {
+                return Ok(false);
+            };
+            if first_size > FLATMAP_LIMIT || second_size > FLATMAP_LIMIT {
+                return Ok(false);
+            }
+            first_count = first_size;
+            second_count = second_size;
+            let total = first_size + second_size;
+            if entries.try_reserve_exact(total).is_err() || pins.try_reserve_exact(total).is_err() {
+                return Ok(false);
+            }
+            let mut failed = false;
+            let v1 = first.visit_map_entries(|key, value| {
+                let Ok(Some(atom)) = key.as_atom() else {
+                    failed = true;
+                    return false;
+                };
+                let Ok(pinned) = call.pin(value) else {
+                    failed = true;
+                    return false;
+                };
+                let ordinal = pins.len();
+                pins.push(pinned);
+                entries.push((atom, ordinal, ordinal));
+                true
+            })?;
+            if failed || v1 != Some(first_size) {
+                return Ok(false);
+            }
+            let v2 = second.visit_map_entries(|key, value| {
+                let Ok(Some(atom)) = key.as_atom() else {
+                    failed = true;
+                    return false;
+                };
+                let Ok(pinned) = call.pin(value) else {
+                    failed = true;
+                    return false;
+                };
+                let ordinal = pins.len();
+                pins.push(pinned);
+                entries.push((atom, ordinal, ordinal));
+                true
+            })?;
+            Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(
+                !failed && v2 == Some(second_size),
+            )
+        })
+        .ok()?
+        .ok()?;
+
+    if !ok {
+        return None;
+    }
+
+    if first_count <= second_count {
+        let (left_entries, right_entries) = entries.split_at_mut(first_count);
+        right_entries.sort_by(|left, right| left.0.cmp(&right.0));
+        if left_entries.iter().all(|(atom, _, _)| {
+            right_entries
+                .binary_search_by(|probe| probe.0.cmp(atom))
+                .is_ok()
+        }) {
+            if first_count == second_count {
+                // Identical flatmap key sets let the continuation's
+                // `FlatMergeReuse` share a literal keys tuple with `Right`.
+                return None;
+            }
+            drop(pins);
+            return call.return_argument(args, 1).ok();
+        }
+    }
+
+    // Sort ascending by Atom::Ord, breaking ties with descending ordinal so
+    // entries from the right map (higher ordinal) win on duplicate keys.
+    entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| right.2.cmp(&left.2)));
+    entries.dedup_by(|left, right| left.0 == right.0);
+
+    call.return_built_with_pins(args, &[], &pins, move |builder| {
+        let mut pairs = Vec::new();
+        pairs
+            .try_reserve_exact(entries.len())
+            .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+        for (atom, pin_index, _) in &entries {
+            pairs.push((atom.clone(), builder.pinned(*pin_index)?));
+        }
+        let map = builder.ordered_atom_map(&pairs)?;
+        builder.select(map)
+    })
+    .ok()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

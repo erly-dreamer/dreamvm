@@ -22,10 +22,113 @@ use dreamvm_term::LexicalTermClass;
     charge_owner = "continuation"
 )]
 pub fn map_next_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
+    if let Some(outcome) = try_fast_map_next_3(call, args) {
+        return outcome;
+    }
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed { enumeration: None }))
+}
+
+fn try_fast_map_next_3<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> Option<NativeOutcome<'call>> {
+    const FLATMAP_LIMIT: usize = 32;
+
+    let is_zero_path = args
+        .with_term_ref(0, |path| path.as_small() == Some(0))
+        .ok()?;
+    if !is_zero_path {
+        return None;
+    }
+    let list_mode = args
+        .with_term_ref(2, |mode| {
+            Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(match mode.class()? {
+                LexicalTermClass::Nil | LexicalTermClass::ListCell => Some(true),
+                LexicalTermClass::Atom
+                    if mode
+                        .as_atom()?
+                        .is_some_and(|atom| atom.as_str() == "iterator") =>
+                {
+                    Some(false)
+                }
+                _ => None,
+            })
+        })
+        .ok()?
+        .ok()??;
+
+    let mut pins: Vec<dreamvm_bif_traits::NativePinned<'call>> = Vec::new();
+    let pair_count = args
+        .with_term_ref(1, |map| {
+            let LexicalTermClass::Map { pairs } = map.class()? else {
+                return Ok(None);
+            };
+            if pairs > FLATMAP_LIMIT {
+                return Ok(None);
+            }
+            if pairs == 0 {
+                return Ok(Some(0));
+            }
+            if pins.try_reserve_exact(pairs * 2).is_err() {
+                return Ok(None);
+            }
+            let mut pin_failed = false;
+            let visited = map.visit_map_entries(|key, value| {
+                let Ok(pk) = call.pin(key) else {
+                    pin_failed = true;
+                    return false;
+                };
+                let Ok(pv) = call.pin(value) else {
+                    pin_failed = true;
+                    return false;
+                };
+                pins.push(pk);
+                pins.push(pv);
+                true
+            })?;
+            if pin_failed || visited != Some(pairs) || pins.len() != pairs * 2 {
+                return Ok(None);
+            }
+            Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(Some(pairs))
+        })
+        .ok()?
+        .ok()??;
+
+    if pair_count == 0 {
+        return if list_mode {
+            call.return_argument(args, 2).ok()
+        } else {
+            call.return_atom(args, erly_symbols::Atom::known("none")).ok()
+        };
+    }
+
+    if list_mode {
+        call.return_built_with_pins(args, &[2], &pins, move |builder| {
+            let mut acc = builder.argument(0)?;
+            for index in (0..pair_count).rev() {
+                let key = builder.pinned(index * 2)?;
+                let value = builder.pinned(index * 2 + 1)?;
+                let entry = builder.tuple(&[key, value])?;
+                acc = builder.cons(entry, acc)?;
+            }
+            builder.select(acc)
+        })
+        .ok()
+    } else {
+        call.return_built_with_pins(args, &[], &pins, move |builder| {
+            let mut acc = builder.atom(erly_symbols::Atom::known("none"))?;
+            for index in (0..pair_count).rev() {
+                let key = builder.pinned(index * 2)?;
+                let value = builder.pinned(index * 2 + 1)?;
+                acc = builder.tuple(&[key, value, acc])?;
+            }
+            builder.select(acc)
+        })
+        .ok()
+    }
 }
 
 pub(crate) fn selected_map_enumeration_start(role: YieldingMapSnapshotRole) -> YieldingBifStart {
