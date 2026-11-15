@@ -17,28 +17,48 @@ pub(super) fn direct_live_words(
 }
 
 #[inline(always)]
-pub(super) fn validate_child_in_core(
+pub(super) fn decode_and_validate_child_in_core(
     core: &RegionSetCore,
-    word: ExecutionWord,
-) -> Result<(), RegionSetTermProjectionRejection> {
-    match word
-        .decode()
-        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-    {
-        DecodedExecutionWord::Small(_)
-        | DecodedExecutionWord::LocalPid { .. }
-        | DecodedExecutionWord::Atom(_)
-        | DecodedExecutionWord::EmptyTuple
-        | DecodedExecutionWord::Nil => Ok(()),
-        DecodedExecutionWord::Direct(reference) => {
-            qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
-                .map(|_| ())
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
+    word: ObjectStorageWord,
+) -> Result<ExecutionWord, RegionSetTermProjectionRejection> {
+    if let Some(imm) = word.try_decode_public_immediate() {
+        return Ok(imm);
+    }
+    if let Some((exec, reference)) = word.try_decode_direct() {
+        qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        return Ok(exec);
+    }
+    decode_and_validate_cold_child_in_core(core, word)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_and_validate_cold_child_in_core(
+    core: &RegionSetCore,
+    word: ObjectStorageWord,
+) -> Result<ExecutionWord, RegionSetTermProjectionRejection> {
+    let (exec, decoded) = word
+        .decode_execution_classified()
+        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+    match decoded {
+        DecodedExecutionWord::External(reference) => {
+            validate_external_child_cold(core, reference)?;
+            Ok(exec)
         }
         DecodedExecutionWord::NonValue => {
             Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
         }
-        DecodedExecutionWord::External(reference) => validate_external_child_cold(core, reference),
+        DecodedExecutionWord::Small(_)
+        | DecodedExecutionWord::LocalPid { .. }
+        | DecodedExecutionWord::Atom(_)
+        | DecodedExecutionWord::EmptyTuple
+        | DecodedExecutionWord::Nil => Ok(exec),
+        DecodedExecutionWord::Direct(reference) => {
+            qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            Ok(exec)
+        }
     }
 }
 
@@ -905,14 +925,8 @@ impl RegionSetOwner {
                     let pair = direct_live_words(core, space)
                         .and_then(|live| live.get(start..start + 2))
                         .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    let head = pair[0]
-                        .decode_execution()
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    let tail = pair[1]
-                        .decode_execution()
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    validate_child_in_core(core, head)?;
-                    validate_child_in_core(core, tail)?;
+                    let head = decode_and_validate_child_in_core(core, pair[0])?;
+                    let tail = decode_and_validate_child_in_core(core, pair[1])?;
                     *head_slot = head;
                     *source_slot = tail;
                     return Ok(RegionSetResidentListCell::Cons);
@@ -1056,6 +1070,47 @@ impl RegionSetOwner {
         index: usize,
         output_slot: &mut ExecutionWord,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
+        if let (Some(core), Some(reference)) = (qualified_core, tuple.try_direct_reference()) {
+            let (space, start, kind) =
+                qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if kind != DirectKind::Boxed {
+                return Ok(false);
+            }
+            let words = direct_live_words(core, space)
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let header = match words
+                .get(start)
+                .copied()
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                .decode_control()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            {
+                ObjectStorageControl::Header(header) if header.kind() == ObjectKind::Tuple => {
+                    header
+                }
+                _ => return Ok(false),
+            };
+            let arity = usize::try_from(header.payload_words())
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if index >= arity {
+                return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                    index,
+                    arity,
+                });
+            }
+            let elem_index = start
+                .checked_add(1)
+                .and_then(|base| base.checked_add(index))
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let raw_elem = words
+                .get(elem_index)
+                .copied()
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let projected = decode_and_validate_child_in_core(core, raw_elem)?;
+            *output_slot = projected;
+            return Ok(true);
+        }
         let decoded = tuple
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
@@ -1068,54 +1123,7 @@ impl RegionSetOwner {
             DecodedExecutionWord::NonValue => {
                 return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
             }
-            DecodedExecutionWord::Direct(reference) => {
-                if let Some(core) = qualified_core {
-                    let (space, start, kind) =
-                        qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
-                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    if kind != DirectKind::Boxed {
-                        return Ok(false);
-                    }
-                    let words = direct_live_words(core, space)
-                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    let header = match words
-                        .get(start)
-                        .copied()
-                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-                        .decode_control()
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-                    {
-                        ObjectStorageControl::Header(header)
-                            if header.kind() == ObjectKind::Tuple =>
-                        {
-                            header
-                        }
-                        _ => return Ok(false),
-                    };
-                    let arity = usize::try_from(header.payload_words())
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    if index >= arity {
-                        return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
-                            index,
-                            arity,
-                        });
-                    }
-                    let elem_index = start
-                        .checked_add(1)
-                        .and_then(|base| base.checked_add(index))
-                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    let projected = words
-                        .get(elem_index)
-                        .copied()
-                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-                        .decode_execution()
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                    validate_child_in_core(core, projected)?;
-                    *output_slot = projected;
-                    return Ok(true);
-                }
-            }
-            DecodedExecutionWord::External(_) => {}
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => {}
         }
         self.project_owner_tuple_element_into_slow(
             qualified_core,

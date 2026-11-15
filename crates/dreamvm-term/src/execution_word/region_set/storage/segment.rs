@@ -286,40 +286,7 @@ impl<'o> RegionSetSegment<'o> {
         let Some(core) = self.qualified_core() else {
             return self.with_term_ref_pair(left, right, |l, r| l.exact_equal(&r));
         };
-        for word in [left, right] {
-            let decoded = word.decode().map_err(|error| {
-                RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
-            })?;
-            match decoded {
-                DecodedExecutionWord::NonValue => {
-                    return Err(RegionSetTermRefRejection::NonValue);
-                }
-                DecodedExecutionWord::Small(_)
-                | DecodedExecutionWord::LocalPid { .. }
-                | DecodedExecutionWord::Atom(_)
-                | DecodedExecutionWord::EmptyTuple
-                | DecodedExecutionWord::Nil => {}
-                DecodedExecutionWord::Direct(reference) => {
-                    qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
-                        .map_err(map_root_storage_rejection)
-                        .map_err(RegionSetTermRefRejection::Root)?;
-                }
-                DecodedExecutionWord::External(reference) => {
-                    LiveB5Source::from_qualified_core(core)
-                        .validate_external(reference, RelocationWordLocation::Root(0))
-                        .map_err(map_root_storage_rejection)
-                        .map_err(RegionSetTermRefRejection::Root)?;
-                }
-            }
-        }
-        if left == right {
-            return Ok(Ok(true));
-        }
-        let source = LiveB5Source::from_qualified_core(core);
-        Ok(
-            exact_equality::equal_resident_direct(self.owner, &source, left, right)
-                .map_err(term_ref::map_live_semantic_rejection),
-        )
+        exact_equality::equal_resident_in_qualified_core(self.owner, core, left, right)
     }
 
     /// Project the scalar lexical class of one resident operand.
@@ -345,73 +312,66 @@ impl<'o> RegionSetSegment<'o> {
         word: ExecutionWord,
         domain_qualified: &mut bool,
     ) -> NonemptyListFastPath {
-        match word.decode() {
-            Err(_) | Ok(DecodedExecutionWord::NonValue) => NonemptyListFastPath::Fallback,
-            Ok(DecodedExecutionWord::Nil | DecodedExecutionWord::Small(_)) => {
-                NonemptyListFastPath::NotListCell
-            }
-            Ok(DecodedExecutionWord::Atom(index)) => {
-                if *domain_qualified {
-                    debug_assert!(crate::atom_registry::resolve(index).is_some());
-                    return NonemptyListFastPath::NotListCell;
-                }
-                if crate::atom_registry::resolve(index).is_some() && self.qualified_core().is_some()
-                {
-                    *domain_qualified = true;
-                    NonemptyListFastPath::NotListCell
-                } else {
-                    NonemptyListFastPath::Fallback
-                }
-            }
-            Ok(DecodedExecutionWord::EmptyTuple | DecodedExecutionWord::LocalPid { .. }) => {
-                if *domain_qualified {
-                    return NonemptyListFastPath::NotListCell;
-                }
-                if self.qualified_core().is_some() {
-                    *domain_qualified = true;
-                    NonemptyListFastPath::NotListCell
-                } else {
-                    NonemptyListFastPath::Fallback
-                }
-            }
-            Ok(DecodedExecutionWord::Direct(reference)) => {
-                let Some(core) = self.qualified_core() else {
-                    return NonemptyListFastPath::Fallback;
-                };
-                let Ok((space, start, kind)) =
-                    qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
-                else {
-                    return NonemptyListFastPath::Fallback;
-                };
-                if kind == DirectKind::Cons {
-                    if let Some(pair) = owner_read::direct_live_words(core, space)
-                        .and_then(|live| live.get(start..start + 2))
-                        && core
-                            .direct(space)
-                            .validate_interior_range(space, start + 1, start + 2)
-                            .is_ok()
-                        && let (Ok(head), Ok(tail)) =
-                            (pair[0].decode_execution(), pair[1].decode_execution())
-                        && owner_read::validate_child_in_core(core, head).is_ok()
-                        && owner_read::validate_child_in_core(core, tail).is_ok()
-                    {
-                        return NonemptyListFastPath::ConsReady { head, tail };
-                    }
-                    return NonemptyListFastPath::ConsOnly;
-                }
-                if let Some(ObjectStorageControl::Header(header)) =
-                    owner_read::direct_live_words(core, space)
-                        .and_then(|live| live.get(start))
-                        .and_then(|w| w.decode_control().ok())
-                    && header.kind() == ObjectKind::Tuple
-                    && usize::try_from(header.payload_words()).is_ok()
-                {
-                    return NonemptyListFastPath::NotListCell;
-                }
-                NonemptyListFastPath::Fallback
-            }
-            Ok(DecodedExecutionWord::External(_)) => NonemptyListFastPath::Fallback,
+        if word == ExecutionWord::nil() || word.is_valid_small() {
+            return NonemptyListFastPath::NotListCell;
         }
+        if let Some(reference) = word.try_direct_reference() {
+            let Some(core) = self.qualified_core() else {
+                return NonemptyListFastPath::Fallback;
+            };
+            let Ok((space, start, kind)) =
+                qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
+            else {
+                return NonemptyListFastPath::Fallback;
+            };
+            *domain_qualified = true;
+            if kind == DirectKind::Cons {
+                if let Some(pair) = owner_read::direct_live_words(core, space)
+                    .and_then(|live| live.get(start..start + 2))
+                    && core
+                        .direct(space)
+                        .validate_interior_range(space, start + 1, start + 2)
+                        .is_ok()
+                    && let (Ok(head), Ok(tail)) = (
+                        owner_read::decode_and_validate_child_in_core(core, pair[0]),
+                        owner_read::decode_and_validate_child_in_core(core, pair[1]),
+                    )
+                {
+                    return NonemptyListFastPath::ConsReady { head, tail };
+                }
+                return NonemptyListFastPath::ConsOnly;
+            }
+            if let Some(ObjectStorageControl::Header(header)) =
+                owner_read::direct_live_words(core, space)
+                    .and_then(|live| live.get(start))
+                    .and_then(|w| w.decode_control().ok())
+                && header.kind() == ObjectKind::Tuple
+                && usize::try_from(header.payload_words()).is_ok()
+            {
+                return NonemptyListFastPath::NotListCell;
+            }
+            return NonemptyListFastPath::Fallback;
+        }
+        if let Some(index) = word.try_atom_index() {
+            if *domain_qualified && crate::atom_registry::resolve(index).is_some() {
+                return NonemptyListFastPath::NotListCell;
+            }
+            if crate::atom_registry::resolve(index).is_some() && self.qualified_core().is_some() {
+                *domain_qualified = true;
+                return NonemptyListFastPath::NotListCell;
+            }
+            return NonemptyListFastPath::Fallback;
+        }
+        if word.is_valid_public_non_atom_immediate() {
+            if *domain_qualified {
+                return NonemptyListFastPath::NotListCell;
+            }
+            if self.qualified_core().is_some() {
+                *domain_qualified = true;
+                return NonemptyListFastPath::NotListCell;
+            }
+        }
+        NonemptyListFastPath::Fallback
     }
 
     /// Project a resident cons through the segment's current qualification.

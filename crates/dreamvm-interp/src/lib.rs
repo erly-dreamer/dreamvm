@@ -6587,10 +6587,21 @@ impl ProcessImpl {
     /// X registers, so the removed frame cannot be restored by a catch or
     /// return edge. Replacing the physical slots releases cold owners before a
     /// slot boundary can conservatively inspect the retained Y allocation.
-    fn retire_atomic_tail_y_slots(&mut self, words: usize) {
+    #[inline(always)]
+    pub(crate) fn retire_atomic_tail_y_slots(&mut self, words: usize) {
         let old_top = self.y_top;
         let new_top = old_top.saturating_sub(words);
-        self.scrub_abandoned_y_slots(new_top, old_top);
+        debug_assert!(old_top <= self.y_stack.len());
+        let nil = self.nil_word;
+        match old_top - new_top {
+            0 => {}
+            1 => self.y_stack[new_top] = nil,
+            2 => {
+                self.y_stack[new_top] = nil;
+                self.y_stack[new_top + 1] = nil;
+            }
+            _ => self.y_stack[new_top..old_top].fill(nil),
+        }
     }
 
     /// Replace one permanently abandoned Y range without changing the active
@@ -6602,10 +6613,7 @@ impl ProcessImpl {
     fn scrub_abandoned_y_slots(&mut self, start: usize, end: usize) {
         debug_assert!(start <= end);
         debug_assert!(end <= self.y_stack.len());
-        let nil = self.nil_value();
-        for slot in &mut self.y_stack[start..end] {
-            *slot = nil;
-        }
+        self.y_stack[start..end].fill(self.nil_word);
     }
 
     /// Push one catch frame and its exact paired module owner together.
@@ -6752,19 +6760,55 @@ impl ProcessImpl {
     }
 
     #[inline(always)]
+    pub(crate) fn push_intra_return_frame(&mut self, return_ip: usize) {
+        let len = self.call_stack.len();
+        let extra = self
+            .native_local_call
+            .retained_call_frames
+            .saturating_add(1);
+        if len
+            .checked_add(extra)
+            .is_none_or(|needed| needed > self.call_stack.capacity())
+        {
+            self.reserve_call_stack_cold();
+        }
+        assert!(self.call_stack.len() < self.call_stack.capacity());
+        let previous = self
+            .call_stack
+            .last()
+            .map_or(0, |frame| frame.retained_y_ceiling);
+        let caller_y_top = self.y_top;
+        self.call_stack.push(ReturnFrame {
+            return_ip,
+            return_module: None,
+            caller_y_top,
+            caller_stack_words: self.stack_words,
+            retained_y_ceiling: previous.max(caller_y_top),
+            return_attachment: None,
+            native_caller: None,
+            #[cfg(feature = "scoped-transaction-jit")]
+            transaction_caller: false,
+        });
+    }
+
+    #[inline(always)]
     pub(crate) fn push_plain_return_frame(
         &mut self,
         return_ip: usize,
         return_module: Option<ExecutionModuleOwner>,
     ) {
-        let needed = self
-            .call_stack
-            .len()
-            .saturating_add(self.native_local_call.retained_call_frames)
+        let len = self.call_stack.len();
+        let extra = self
+            .native_local_call
+            .retained_call_frames
             .saturating_add(1);
-        if needed > self.call_stack.capacity() {
+        if len
+            .checked_add(extra)
+            .is_none_or(|needed| needed > self.call_stack.capacity())
+        {
             self.reserve_call_stack_cold();
         }
+        assert!(self.call_stack.len() < self.call_stack.capacity());
         let previous = self
             .call_stack
             .last()
@@ -7270,6 +7314,15 @@ impl ProcessImpl {
     #[inline]
     pub(crate) fn record_saved_otp_argument_register_count(&mut self, count: usize) {
         self.record_saved_otp_argument_registers(count, None);
+    }
+
+    #[inline(always)]
+    pub(crate) fn record_saved_otp_arity_u16(&mut self, arity: u16) {
+        self.saved_otp_argument_registers =
+            (usize::from(arity) <= X_REG_COUNT).then_some(SavedOtpArgumentRegisters {
+                prefix: arity,
+                additional_x_register: None,
+            });
     }
 
     /// Record a retained argument prefix and one disjoint X callable operand.

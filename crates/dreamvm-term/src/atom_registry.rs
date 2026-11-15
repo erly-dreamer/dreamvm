@@ -162,7 +162,7 @@ struct Segments {
 /// FIRST_SEGMENT_SHIFT` and `offset = pos - 2^floor(log2(pos))`. This maps
 /// `[0, 64) -> seg 0`, `[64, 192) -> seg 1`, `[192, 448) -> seg 2`, ... with
 /// segment `s` spanning `FIRST_SEGMENT_LEN << s` indices.
-#[inline]
+#[inline(always)]
 fn locate(index: usize) -> (usize, usize) {
     let pos = index + FIRST_SEGMENT_LEN;
     let hi = (usize::BITS - 1 - pos.leading_zeros()) as usize; // floor(log2(pos))
@@ -184,7 +184,7 @@ impl Segments {
 
     /// Recover the entry at `index`, or `None` if it was never published.
     /// Lock-free: two `OnceLock` loads plus [`locate`]'s arithmetic.
-    #[inline]
+    #[inline(always)]
     fn get(&self, index: u32) -> Option<&'static AtomEntry> {
         let (segment, offset) = locate(index as usize);
         // `segment` is `< SEGMENT_COUNT` for every `u32` index (the array covers
@@ -235,10 +235,19 @@ pub struct AtomRegistry {
 
 static REGISTRY: OnceLock<AtomRegistry> = OnceLock::new();
 
-/// The process-global registry singleton.
-#[inline]
-pub fn global() -> &'static AtomRegistry {
+#[cold]
+#[inline(never)]
+fn init_global() -> &'static AtomRegistry {
     REGISTRY.get_or_init(AtomRegistry::new)
+}
+
+/// The process-global registry singleton.
+#[inline(always)]
+pub fn global() -> &'static AtomRegistry {
+    match REGISTRY.get() {
+        Some(reg) => reg,
+        None => init_global(),
+    }
 }
 
 /// Intern `name` into the global registry, returning its canonical [`AtomIndex`].
@@ -287,7 +296,7 @@ pub fn try_intern_atom(atom: &Atom) -> Result<AtomIndex, AtomRegistryError> {
 
 /// Recover the immortal entry for a canonical registry index, or `None` if the
 /// index was never assigned. Convenience wrapper over [`global`]. Lock-free.
-#[inline]
+#[inline(always)]
 pub fn resolve(index: u32) -> Option<&'static AtomEntry> {
     global().resolve(index)
 }
@@ -464,7 +473,7 @@ impl AtomRegistry {
     /// Recover the immortal entry for `index`, or `None` if `index` was never
     /// assigned. Lock-free; the returned reference is valid for the life of the
     /// process.
-    #[inline]
+    #[inline(always)]
     pub fn resolve(&self, index: u32) -> Option<&'static AtomEntry> {
         self.entries.get(index)
     }

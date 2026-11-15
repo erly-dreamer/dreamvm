@@ -1411,6 +1411,354 @@ pub(super) fn equal_resident_direct<'a>(
     }
 }
 
+enum DirectSlicePairOutcome<'a> {
+    Equal,
+    NotEqual,
+    Slices(&'a [ObjectStorageWord], &'a [ObjectStorageWord]),
+}
+
+#[inline(always)]
+fn validate_root_in_qualified_core(
+    core: &RegionSetCore,
+    word: ExecutionWord,
+) -> Result<Option<(DirectSpace, usize, DirectKind)>, RegionSetTermRefRejection> {
+    if word.is_valid_public_non_atom_immediate() || word.try_atom_index().is_some() {
+        return Ok(None);
+    }
+    if let Some(reference) = word.try_direct_reference() {
+        let coord = qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
+            .map_err(map_root_storage_rejection)
+            .map_err(RegionSetTermRefRejection::Root)?;
+        return Ok(Some(coord));
+    }
+    validate_non_direct_root_in_core_cold(core, word).map(|()| None)
+}
+
+#[cold]
+#[inline(never)]
+fn validate_non_direct_root_in_core_cold(
+    core: &RegionSetCore,
+    word: ExecutionWord,
+) -> Result<(), RegionSetTermRefRejection> {
+    let decoded = word.decode().map_err(|error| {
+        RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+    })?;
+    match decoded {
+        DecodedExecutionWord::NonValue => Err(RegionSetTermRefRejection::NonValue),
+        DecodedExecutionWord::External(reference) => LiveB5Source::from_qualified_core(core)
+            .validate_external(reference, RelocationWordLocation::Root(0))
+            .map_err(map_root_storage_rejection)
+            .map_err(RegionSetTermRefRejection::Root),
+        DecodedExecutionWord::Small(_)
+        | DecodedExecutionWord::LocalPid { .. }
+        | DecodedExecutionWord::Atom(_)
+        | DecodedExecutionWord::EmptyTuple
+        | DecodedExecutionWord::Nil => Ok(()),
+        DecodedExecutionWord::Direct(reference) => {
+            qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
+                .map(|_| ())
+                .map_err(map_root_storage_rejection)
+                .map_err(RegionSetTermRefRejection::Root)
+        }
+    }
+}
+
+#[inline(always)]
+fn extract_cons_or_tuple_slice(
+    core: &RegionSetCore,
+    space: DirectSpace,
+    start: usize,
+    kind: DirectKind,
+) -> Result<Option<&[ObjectStorageWord]>, PersistentMapRejection> {
+    let bad = || PersistentMapRejection::InvalidFragmentProjection;
+    let direct = core.direct(space);
+    let live_words = owner_read::direct_live_words(core, space).ok_or_else(bad)?;
+    if kind == DirectKind::Cons {
+        let end = start
+            .checked_add(2)
+            .filter(|&end| end <= live_words.len())
+            .ok_or_else(bad)?;
+        direct
+            .validate_interior_range(space, start + 1, end)
+            .map_err(|_| bad())?;
+        return Ok(Some(live_words.get(start..end).ok_or_else(bad)?));
+    }
+    let header = match live_words
+        .get(start)
+        .copied()
+        .ok_or_else(bad)?
+        .decode_control()
+        .map_err(|_| bad())?
+    {
+        ObjectStorageControl::Header(header) => header,
+        _ => return Err(bad()),
+    };
+    if header.kind() == ObjectKind::Tuple {
+        let end = usize::try_from(
+            header
+                .checked_end_word(start as u64, live_words.len() as u64)
+                .map_err(|_| bad())?,
+        )
+        .map_err(|_| bad())?;
+        direct
+            .validate_interior_range(space, start + 1, end)
+            .map_err(|_| bad())?;
+        return Ok(Some(live_words.get(start + 1..end).ok_or_else(bad)?));
+    }
+    Ok(None)
+}
+
+#[inline(always)]
+fn try_direct_cons_or_tuple_pair<'a>(
+    core: &'a RegionSetCore,
+    left: ExecutionWord,
+    left_coord: (DirectSpace, usize, DirectKind),
+    right: ExecutionWord,
+    right_coord: (DirectSpace, usize, DirectKind),
+) -> Result<Option<DirectSlicePairOutcome<'a>>, PersistentMapRejection> {
+    if left_coord.2 != right_coord.2 {
+        return Ok(None);
+    }
+    let Some(a) = extract_cons_or_tuple_slice(core, left_coord.0, left_coord.1, left_coord.2)?
+    else {
+        return Ok(None);
+    };
+    let Some(b) = extract_cons_or_tuple_slice(core, right_coord.0, right_coord.1, right_coord.2)?
+    else {
+        return Ok(None);
+    };
+    if a.len() != b.len() {
+        return Ok(Some(DirectSlicePairOutcome::NotEqual));
+    }
+    if left == right || a.is_empty() {
+        return Ok(Some(DirectSlicePairOutcome::Equal));
+    }
+    Ok(Some(DirectSlicePairOutcome::Slices(a, b)))
+}
+
+#[cold]
+#[inline(never)]
+fn push_spill_continuation<'a>(
+    spill: &mut Vec<(&'a [ObjectStorageWord], &'a [ObjectStorageWord])>,
+    pair: (&'a [ObjectStorageWord], &'a [ObjectStorageWord]),
+) -> Result<(), PersistentMapRejection> {
+    #[cfg(test)]
+    if spill.len() == spill.capacity() && REFUSE_STACK_RESERVATION.with(Cell::get) {
+        return Err(PersistentMapRejection::Storage {
+            stage: "direct exact equality continuations",
+        });
+    }
+    spill
+        .try_reserve(1)
+        .map_err(|_| PersistentMapRejection::Storage {
+            stage: "direct exact equality continuations",
+        })?;
+    spill.push(pair);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn equal_resident_cold_pair_in_core(
+    owner: &RegionSetOwner,
+    core: &RegionSetCore,
+    left: ExecutionWord,
+    right: ExecutionWord,
+) -> Result<bool, PersistentMapRejection> {
+    let source = LiveB5Source::from_qualified_core(core);
+    if let Some(eq) = compare_same_source_immediates(left, right)? {
+        return Ok(eq);
+    }
+    match (
+        direct_equality_value(&source, left)?,
+        direct_equality_value(&source, right)?,
+    ) {
+        (Some(DirectEqualityValue::Float(a)), Some(DirectEqualityValue::Float(b))) => Ok(a == b),
+        (Some(DirectEqualityValue::Reference(a)), Some(DirectEqualityValue::Reference(b))) => Ok(
+            crate::execution_word::persistent_map_store::compare_reference_words(a.ids(), b.ids())
+                == Ordering::Equal,
+        ),
+        (
+            Some(DirectEqualityValue::Binary {
+                bit_len: a_bits,
+                words: a,
+            }),
+            Some(DirectEqualityValue::Binary {
+                bit_len: b_bits,
+                words: b,
+            }),
+        ) => Ok(a_bits == b_bits
+            && a.iter()
+                .map(|word| word.raw())
+                .eq(b.iter().map(|word| word.raw()))),
+        (Some(_), Some(_)) => Ok(false),
+        _ => equal_resident_pair(owner, &source, left, right),
+    }
+}
+
+#[inline]
+pub(super) fn equal_resident_in_qualified_core(
+    owner: &RegionSetOwner,
+    core: &RegionSetCore,
+    left: ExecutionWord,
+    right: ExecutionWord,
+) -> Result<Result<bool, RegionSetTermProjectionRejection>, RegionSetTermRefRejection> {
+    let left_direct = validate_root_in_qualified_core(core, left)?;
+    let right_direct = validate_root_in_qualified_core(core, right)?;
+    if left == right {
+        return Ok(Ok(true));
+    }
+    Ok(
+        equal_validated_roots_in_core(owner, core, left, left_direct, right, right_direct)
+            .map_err(term_ref::map_live_semantic_rejection),
+    )
+}
+
+#[inline(always)]
+fn equal_validated_roots_in_core(
+    owner: &RegionSetOwner,
+    core: &RegionSetCore,
+    left: ExecutionWord,
+    left_direct: Option<(DirectSpace, usize, DirectKind)>,
+    right: ExecutionWord,
+    right_direct: Option<(DirectSpace, usize, DirectKind)>,
+) -> Result<bool, PersistentMapRejection> {
+    #[cfg(feature = "test-observability")]
+    crate::storage_access_observation::note_exact_comparison();
+    #[cfg(feature = "test-observability")]
+    crate::storage_access_observation::note_exact_pair();
+
+    let (mut a, mut b) = match (left_direct, right_direct) {
+        (Some(lc), Some(rc)) => match try_direct_cons_or_tuple_pair(core, left, lc, right, rc)? {
+            Some(DirectSlicePairOutcome::Equal) => return Ok(true),
+            Some(DirectSlicePairOutcome::NotEqual) => return Ok(false),
+            Some(DirectSlicePairOutcome::Slices(sa, sb)) => (sa, sb),
+            None => return equal_resident_cold_pair_in_core(owner, core, left, right),
+        },
+        (None, None)
+            if (left.is_valid_public_non_atom_immediate() || left.try_atom_index().is_some())
+                && (right.is_valid_public_non_atom_immediate()
+                    || right.try_atom_index().is_some()) =>
+        {
+            if let Some(index) = left.try_atom_index()
+                && crate::atom_registry::resolve(index).is_none()
+            {
+                return Err(PersistentMapRejection::UnknownCanonicalAtom { index });
+            }
+            if let Some(index) = right.try_atom_index()
+                && crate::atom_registry::resolve(index).is_none()
+            {
+                return Err(PersistentMapRejection::UnknownCanonicalAtom { index });
+            }
+            return Ok(false);
+        }
+        _ => return equal_resident_cold_pair_in_core(owner, core, left, right),
+    };
+
+    let mut inline_cont: [(&[ObjectStorageWord], &[ObjectStorageWord]); 4] = [(&[], &[]); 4];
+    let mut inline_len = 0usize;
+    let mut spill_cont: Vec<(&[ObjectStorageWord], &[ObjectStorageWord])> = Vec::new();
+    let mut idx = 0usize;
+
+    loop {
+        while idx < a.len() {
+            let wa = a[idx];
+            let wb = b[idx];
+            if wa == wb
+                && let Some(imm) = wa.try_decode_public_immediate()
+            {
+                if let Some(index) = imm.try_atom_index()
+                    && crate::atom_registry::resolve(index).is_none()
+                {
+                    return Err(PersistentMapRejection::UnknownCanonicalAtom { index });
+                }
+                #[cfg(feature = "test-observability")]
+                crate::storage_access_observation::note_exact_pair();
+                idx += 1;
+                continue;
+            }
+            if let (Some(ia), Some(ib)) = (
+                wa.try_decode_public_immediate(),
+                wb.try_decode_public_immediate(),
+            ) {
+                if let Some(index) = ia.try_atom_index()
+                    && crate::atom_registry::resolve(index).is_none()
+                {
+                    return Err(PersistentMapRejection::UnknownCanonicalAtom { index });
+                }
+                if let Some(index) = ib.try_atom_index()
+                    && crate::atom_registry::resolve(index).is_none()
+                {
+                    return Err(PersistentMapRejection::UnknownCanonicalAtom { index });
+                }
+                #[cfg(feature = "test-observability")]
+                crate::storage_access_observation::note_exact_pair();
+                return Ok(false);
+            }
+            if let (Some((la, ref_a)), Some((rb, ref_b))) =
+                (wa.try_decode_direct(), wb.try_decode_direct())
+                && ref_a.kind() == ref_b.kind()
+            {
+                let lc = qualified_direct_coord(core, ref_a, RelocationWordLocation::Root(0))
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                let rc = qualified_direct_coord(core, ref_b, RelocationWordLocation::Root(0))
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+                if let Some(outcome) = try_direct_cons_or_tuple_pair(core, la, lc, rb, rc)? {
+                    #[cfg(feature = "test-observability")]
+                    crate::storage_access_observation::note_exact_pair();
+                    match outcome {
+                        DirectSlicePairOutcome::NotEqual => return Ok(false),
+                        DirectSlicePairOutcome::Equal => {
+                            idx += 1;
+                            continue;
+                        }
+                        DirectSlicePairOutcome::Slices(ca, cb) => {
+                            if idx + 1 < a.len() {
+                                let rem = (&a[idx + 1..], &b[idx + 1..]);
+                                if inline_len < inline_cont.len() && spill_cont.is_empty() {
+                                    inline_cont[inline_len] = rem;
+                                    inline_len += 1;
+                                } else {
+                                    push_spill_continuation(&mut spill_cont, rem)?;
+                                }
+                            }
+                            a = ca;
+                            b = cb;
+                            idx = 0;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let la = wa
+                .decode_execution()
+                .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
+            let rb = wb
+                .decode_execution()
+                .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
+            #[cfg(feature = "test-observability")]
+            crate::storage_access_observation::note_exact_pair();
+            if !equal_resident_cold_pair_in_core(owner, core, la, rb)? {
+                return Ok(false);
+            }
+            idx += 1;
+        }
+        if let Some(pair) = spill_cont.pop() {
+            a = pair.0;
+            b = pair.1;
+            idx = 0;
+        } else if inline_len > 0 {
+            inline_len -= 1;
+            let pair = inline_cont[inline_len];
+            a = pair.0;
+            b = pair.1;
+            idx = 0;
+        } else {
+            return Ok(true);
+        }
+    }
+}
+
 impl RegionSetTermRef<'_> {
     pub(super) fn equal_synchronous(
         &self,

@@ -303,54 +303,116 @@ pub struct PackedMakeFun3 {
 /// An eight-byte runtime instruction. Construction stays in the compiler.
 #[doc(hidden)]
 #[derive(Clone, Copy)]
-#[repr(C, align(8))]
-pub struct PackedInsn {
-    opcode: PackedOpcode,
-    payload: [u8; 7],
-}
+#[repr(transparent)]
+pub struct PackedInsn(u64);
 
 const _: () = {
     assert!(core::mem::size_of::<PackedInsn>() == 8);
     assert!(core::mem::align_of::<PackedInsn>() == 8);
 };
 
+impl PackedOpcode {
+    /// Recover the compact opcode from its low byte, mapping any unknown byte
+    /// to [`Self::ColdIr`].
+    #[must_use]
+    #[inline(always)]
+    pub const fn from_byte(byte: u8) -> Self {
+        match byte {
+            0 => Self::ColdIr,
+            1 => Self::Label,
+            2 => Self::Line,
+            3 => Self::MoveXX,
+            4 => Self::MoveXY,
+            5 => Self::MoveYX,
+            6 => Self::MoveYY,
+            7 => Self::GetList,
+            8 => Self::GetHd,
+            9 => Self::GetTl,
+            10 => Self::GetTupleElement,
+            11 => Self::IsInteger,
+            12 => Self::IsNil,
+            13 => Self::IsAtom,
+            14 => Self::IsTuple,
+            15 => Self::IsNonemptyList,
+            16 => Self::IsList,
+            17 => Self::IsMap,
+            18 => Self::IsBinary,
+            19 => Self::Jump,
+            20 => Self::Deallocate,
+            21 => Self::Arithmetic2,
+            22 => Self::GcArithmetic2,
+            23 => Self::MoveImmX,
+            24 => Self::MoveImmY,
+            25 => Self::IsEqExact,
+            26 => Self::IsNeExact,
+            27 => Self::IsEqExactImm,
+            28 => Self::IsNeExactImm,
+            29 => Self::Call,
+            30 => Self::CallOnly,
+            31 => Self::Return,
+            32 => Self::Allocate,
+            33 => Self::AllocateHeap,
+            34 => Self::TestHeap,
+            35 => Self::SelectVal,
+            36 => Self::SelectTupleArity,
+            37 => Self::TestArity,
+            38 => Self::Trim,
+            39 => Self::InitYregs,
+            40 => Self::IsBoolean,
+            41 => Self::PutList,
+            42 => Self::PutTuple,
+            43 => Self::IsTaggedTuple,
+            44 => Self::Swap,
+            45 => Self::PutMap,
+            46 => Self::MoveLitX,
+            47 => Self::MoveLitY,
+            48 => Self::Bif0,
+            49 => Self::Bif1,
+            50 => Self::Bif2,
+            51 => Self::CompareBranch,
+            52 => Self::IsLt,
+            53 => Self::IsGe,
+            54 => Self::IsLtImm,
+            55 => Self::IsGeImm,
+            56 => Self::UpdateRecord,
+            57 => Self::MapLookup,
+            58 => Self::CallExt,
+            59 => Self::CallExtOnly,
+            60 => Self::MakeFun3,
+            61 => Self::CallFun,
+            _ => Self::ColdIr,
+        }
+    }
+}
+
+const _: () = {
+    let mut b = 1_u8;
+    while b <= PackedOpcode::CallFun as u8 {
+        assert!(PackedOpcode::from_byte(b) as u8 == b);
+        b += 1;
+    }
+    assert!(PackedOpcode::CallFun as u8 == 61);
+};
+
 impl PackedInsn {
     #[inline(always)]
     const fn from_parts(opcode: PackedOpcode, high_bits: u64) -> Self {
-        let bytes = high_bits.to_le_bytes();
-        Self {
-            opcode,
-            payload: [
-                bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ],
-        }
+        Self((high_bits & !0xff_u64) | (opcode as u64))
     }
 
     #[inline(always)]
     const fn cold() -> Self {
-        Self {
-            opcode: PackedOpcode::ColdIr,
-            payload: [0; 7],
-        }
+        Self(0)
     }
 
     #[inline(always)]
     const fn bits(self) -> u64 {
-        u64::from_le_bytes([
-            self.opcode as u8,
-            self.payload[0],
-            self.payload[1],
-            self.payload[2],
-            self.payload[3],
-            self.payload[4],
-            self.payload[5],
-            self.payload[6],
-        ])
+        self.0
     }
 
     #[inline(always)]
     const fn or_high_bits(self, high_bits: u64) -> Self {
-        Self::from_parts(self.opcode, self.bits() | high_bits)
+        Self(self.0 | (high_bits & !0xff_u64))
     }
 
     fn registers(opcode: PackedOpcode, source: u16, destination: u16) -> Self {
@@ -473,7 +535,7 @@ impl PackedInsn {
     #[must_use]
     #[inline(always)]
     pub const fn opcode(self) -> PackedOpcode {
-        self.opcode
+        PackedOpcode::from_byte(self.0 as u8)
     }
 
     /// Source register index for a register move.

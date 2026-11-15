@@ -1898,21 +1898,21 @@ impl BifTable {
     }
 
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn selected_packed_inline_bif(&self, bif: BifRef) -> Option<SelectedPackedInlineBif> {
         self.row_facts.get(bif.index() as usize)?.packed_inline_bif
     }
 
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn selected_packed_bif1_kind(&self, bif: BifRef) -> Option<SelectedPackedBif1Kind> {
         self.row_facts.get(bif.index() as usize)?.packed_bif1_kind
     }
 
     #[doc(hidden)]
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn selected_packed_bif2_kind(&self, bif: BifRef) -> Option<SelectedPackedBif2Kind> {
         self.row_facts.get(bif.index() as usize)?.packed_bif2_kind

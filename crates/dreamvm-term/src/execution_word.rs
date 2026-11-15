@@ -749,6 +749,74 @@ impl ExecutionWord {
             value => Ok(value),
         }
     }
+
+    /// Whether `self` is a structurally valid `Small` immediate.
+    #[inline(always)]
+    fn is_valid_small(self) -> bool {
+        self.try_small().is_some()
+    }
+
+    /// Extract the signed integer value if `self` is a structurally valid `Small`.
+    #[inline(always)]
+    fn try_small(self) -> Option<i64> {
+        if self.raw & TAG_MASK == ExecutionPrimaryTag::Small.bits() {
+            let value = (self.raw as i64) >> TAG_BITS;
+            if (SMALL_MIN..=SMALL_MAX).contains(&value) {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// Whether `self` is a structurally valid non-atom public immediate
+    /// (`Small`, `Nil`, `EmptyTuple`, or `LocalPid`).
+    #[inline(always)]
+    fn is_valid_public_non_atom_immediate(self) -> bool {
+        let raw = self.raw;
+        match raw & TAG_MASK {
+            tag if tag == ExecutionPrimaryTag::Small.bits() => {
+                let value = (raw as i64) >> TAG_BITS;
+                (SMALL_MIN..=SMALL_MAX).contains(&value)
+            }
+            tag if tag == ExecutionPrimaryTag::Special.bits() => {
+                raw == SelfWord::NIL
+                    || raw == SelfWord::EMPTY_TUPLE
+                    || raw & 0b1111 == LOCAL_PID_TAG
+            }
+            _ => false,
+        }
+    }
+
+    /// Extract the 24-bit atom index if `self` is a structurally valid `Atom`.
+    #[inline(always)]
+    fn try_atom_index(self) -> Option<u32> {
+        if self.raw & TAG_MASK == ExecutionPrimaryTag::Atom.bits() {
+            let index = self.raw >> TAG_BITS;
+            if index <= u64::from(MAX_ATOM_INDEX) {
+                return Some(index as u32);
+            }
+        }
+        None
+    }
+
+    /// Extract the `DirectReference` if `self` is a structurally valid `Direct` word.
+    #[inline(always)]
+    fn try_direct_reference(self) -> Option<DirectReference> {
+        let raw = self.raw;
+        let tag = raw & TAG_MASK;
+        if tag <= ExecutionPrimaryTag::DirectCons.bits() {
+            let address = raw & !TAG_MASK;
+            if address != 0 {
+                let kind = if tag == ExecutionPrimaryTag::DirectBoxed.bits() {
+                    DirectKind::Boxed
+                } else {
+                    DirectKind::Cons
+                };
+                return Some(DirectReference { kind, address });
+            }
+        }
+        None
+    }
 }
 
 /// Encoding and classification capability for the current execution word.
@@ -881,6 +949,35 @@ impl ExecutionWordProof {
         word: ExecutionWord,
     ) -> Result<DecodedExecutionWord, ExecutionWordError> {
         word.decode_public()
+    }
+
+    /// Extract the signed integer value if `word` is a canonical `Small` immediate.
+    #[must_use]
+    #[inline(always)]
+    pub fn try_small(&self, word: ExecutionWord) -> Option<i64> {
+        word.try_small()
+    }
+
+    /// Extract the 24-bit atom index if `word` is a canonical `Atom` immediate.
+    #[must_use]
+    #[inline(always)]
+    pub fn try_atom_index(&self, word: ExecutionWord) -> Option<u32> {
+        word.try_atom_index()
+    }
+
+    /// Whether `word` is a canonical `Small` or `Nil` immediate.
+    #[must_use]
+    #[inline(always)]
+    pub fn is_small_or_nil(&self, word: ExecutionWord) -> bool {
+        word.is_valid_small() || word == ExecutionWord::nil()
+    }
+
+    /// Whether `word` is a canonical non-atom public immediate
+    /// (`Small`, `Nil`, `EmptyTuple`, or `LocalPid`).
+    #[must_use]
+    #[inline(always)]
+    pub fn is_public_non_atom_immediate(&self, word: ExecutionWord) -> bool {
+        word.is_valid_public_non_atom_immediate()
     }
 
     /// Read raw execution bits for structural proof checks.
@@ -1350,6 +1447,63 @@ impl ObjectStorageWord {
     #[inline(always)]
     fn decode_execution(self) -> Result<ExecutionWord, ExecutionWordError> {
         ExecutionWord::from_raw(self.raw)
+    }
+
+    /// Decode one flat field as both an execution word and its structural class
+    /// in a single pass.
+    #[inline(always)]
+    fn decode_execution_classified(
+        self,
+    ) -> Result<(ExecutionWord, DecodedExecutionWord), ExecutionWordError> {
+        let decoded = ExecutionWord::decode_raw(self.raw)?;
+        Ok((ExecutionWord::from_bits(self.raw), decoded))
+    }
+
+    /// Fast-path decode when this storage word encodes a Direct (`Boxed` or
+    /// `Cons`) reference.
+    #[inline(always)]
+    fn try_decode_direct(self) -> Option<(ExecutionWord, DirectReference)> {
+        let raw = self.raw;
+        let tag = raw & TAG_MASK;
+        if tag <= ExecutionPrimaryTag::DirectCons.bits() {
+            let address = raw & !TAG_MASK;
+            if address != 0 {
+                let kind = if tag == ExecutionPrimaryTag::DirectBoxed.bits() {
+                    DirectKind::Boxed
+                } else {
+                    DirectKind::Cons
+                };
+                return Some((
+                    ExecutionWord::from_bits(raw),
+                    DirectReference { kind, address },
+                ));
+            }
+        }
+        None
+    }
+
+    /// Fast-path decode when this storage word encodes a public immediate
+    /// (`Small`, `Atom`, `Nil`, `EmptyTuple`, or `LocalPid`), rejecting
+    /// `NonValue` and malformed encodings.
+    #[inline(always)]
+    fn try_decode_public_immediate(self) -> Option<ExecutionWord> {
+        let raw = self.raw;
+        let ok = match raw & TAG_MASK {
+            tag if tag == ExecutionPrimaryTag::Small.bits() => {
+                let value = (raw as i64) >> TAG_BITS;
+                (SMALL_MIN..=SMALL_MAX).contains(&value)
+            }
+            tag if tag == ExecutionPrimaryTag::Atom.bits() => {
+                raw >> TAG_BITS <= u64::from(MAX_ATOM_INDEX)
+            }
+            tag if tag == ExecutionPrimaryTag::Special.bits() => {
+                raw == SelfWord::NIL
+                    || raw == SelfWord::EMPTY_TUPLE
+                    || raw & 0b1111 == LOCAL_PID_TAG
+            }
+            _ => false,
+        };
+        ok.then_some(ExecutionWord::from_bits(raw))
     }
 }
 

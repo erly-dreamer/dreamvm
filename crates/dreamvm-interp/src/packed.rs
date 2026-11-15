@@ -210,6 +210,17 @@ impl Dispatcher<'_, '_, '_> {
         #[cfg(not(feature = "test-observability"))]
         let call_trace_frontier_armed = false;
 
+        let vm_registries = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries);
+        let native_probe = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.native_local_entry_probe);
+        let has_code_server = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.code_server)
+            .is_some();
+
         let mut bool_words: Option<(ExecutionWord, ExecutionWord)> = None;
         let mut undefined_word: Option<ExecutionWord> = None;
         let mut self_pid_word: Option<ExecutionWord> = None;
@@ -219,9 +230,14 @@ impl Dispatcher<'_, '_, '_> {
         // establishes this burst's actual domain/geometry admission.
         let mut immediate_domain_qualified = false;
         let proof = dreamvm_term::execution_word_proof();
+        let non_value_word = proof.non_value();
+        let mut last_cons_word = non_value_word;
+        let mut last_cons_head = proof.nil();
+        let mut last_cons_tail = proof.nil();
 
         let mut active_borrow: &ExecutionModuleDispatchBorrow = initial_module;
         let mut active_mod = active_borrow.activated_module();
+        let mut coverage_instrumented = active_mod.is_coverage_instrumented();
         let mut bytecode = active_mod.bytecode();
         let mut insns = bytecode.instructions();
 
@@ -229,33 +245,36 @@ impl Dispatcher<'_, '_, '_> {
             if *fcalls <= 1 || *steps >= SLOT_STEP_CAP - 1 {
                 return Ok(executed);
             }
-            let Some(&instruction) = insns.get(*ip) else {
+            let Some(&instruction_ref) = insns.get(*ip) else {
                 return Ok(executed);
             };
-            let opcode = instruction.opcode();
+            let mut instruction = instruction_ref;
+            let mut opcode = instruction.opcode();
+            if executed && !coverage_instrumented && !debugger_entry_pending {
+                while matches!(opcode, PackedOpcode::Label | PackedOpcode::Line) {
+                    *ip += 1;
+                    *steps += 1;
+                    #[cfg(feature = "test-observability")]
+                    {
+                        dispatch_observation::note_instruction();
+                        dispatch_observation::note_packed_instruction();
+                    }
+                    if *steps >= SLOT_STEP_CAP - 1 {
+                        return Ok(true);
+                    }
+                    let Some(&next) = insns.get(*ip) else {
+                        return Ok(true);
+                    };
+                    instruction = next;
+                    opcode = instruction.opcode();
+                }
+            }
             let mut next_ip = *ip + 1;
             let mut check_pressure = false;
             match opcode {
                 PackedOpcode::Label | PackedOpcode::Line => {
-                    if active_mod.is_coverage_instrumented() || debugger_entry_pending {
+                    if coverage_instrumented || debugger_entry_pending {
                         return Ok(executed);
-                    }
-                    if executed {
-                        while *steps + 1 < SLOT_STEP_CAP - 1
-                            && let Some(&peek) = insns.get(next_ip)
-                            && matches!(peek.opcode(), PackedOpcode::Label | PackedOpcode::Line)
-                        {
-                            if active_mod.is_coverage_instrumented() {
-                                break;
-                            }
-                            next_ip += 1;
-                            *steps += 1;
-                            #[cfg(feature = "test-observability")]
-                            {
-                                dispatch_observation::note_instruction();
-                                dispatch_observation::note_packed_instruction();
-                            }
-                        }
                     }
                 }
                 PackedOpcode::MoveXX
@@ -356,15 +375,21 @@ impl Dispatcher<'_, '_, '_> {
                     else {
                         return Ok(executed);
                     };
-                    let Some(terms) = terms.as_deref_mut() else {
-                        return Ok(executed);
+                    let head = if source == last_cons_word && last_cons_word != non_value_word {
+                        source = last_cons_tail;
+                        last_cons_head
+                    } else {
+                        let Some(terms) = terms.as_deref_mut() else {
+                            return Ok(executed);
+                        };
+                        let mut projected_head = self.process.nil_word;
+                        if terms.project_list_cell_into(&mut source, &mut projected_head)
+                            != Ok(dreamvm_term::RegionSetResidentListCell::Cons)
+                        {
+                            return Ok(executed);
+                        }
+                        projected_head
                     };
-                    let mut head = self.process.nil_word;
-                    if terms.project_list_cell_into(&mut source, &mut head)
-                        != Ok(dreamvm_term::RegionSetResidentListCell::Cons)
-                    {
-                        return Ok(executed);
-                    }
                     match opcode {
                         PackedOpcode::GetHd => {
                             self.publish_packed_register_tracked(first, head, &mut non_nil_x_bound);
@@ -416,6 +441,9 @@ impl Dispatcher<'_, '_, '_> {
                     };
                     match scope.classify_nonempty_list(word, &mut immediate_domain_qualified) {
                         dreamvm_term::NonemptyListFastPath::ConsReady { head, tail } => {
+                            last_cons_word = word;
+                            last_cons_head = head;
+                            last_cons_tail = tail;
                             if executed
                                 && !debugger_entry_pending
                                 && *steps + 1 < SLOT_STEP_CAP - 1
@@ -625,41 +653,37 @@ impl Dispatcher<'_, '_, '_> {
                         (reg_word, right_word)
                     };
                     let want_lt = matches!(opcode, PackedOpcode::IsLt | PackedOpcode::IsLtImm);
-                    let passed = match (proof.classify_public(left), proof.classify_public(right)) {
-                        (
-                            Ok(dreamvm_term::DecodedExecutionWord::Small(l)),
-                            Ok(dreamvm_term::DecodedExecutionWord::Small(r)),
-                        ) => {
-                            if !Self::ensure_packed_domain_qualified(
-                                left,
-                                terms,
-                                &mut immediate_domain_qualified,
-                            ) {
-                                return Ok(executed);
-                            }
-                            if want_lt { l < r } else { l >= r }
+                    let passed = if let (Some(l), Some(r)) =
+                        (proof.try_small(left), proof.try_small(right))
+                    {
+                        if !Self::ensure_packed_domain_qualified(
+                            left,
+                            terms,
+                            &mut immediate_domain_qualified,
+                        ) {
+                            return Ok(executed);
                         }
-                        _ => {
-                            if !mod_state.small_arithmetic_ready
-                                || self.process.resident_operand.is_some()
-                            {
-                                return Ok(executed);
-                            }
-                            let Some(res) = Self::packed_compare_compound(
-                                terms,
-                                if want_lt {
-                                    PackedCompareOp::Lt
-                                } else {
-                                    PackedCompareOp::Ge
-                                },
-                                left,
-                                right,
-                            ) else {
-                                return Ok(executed);
-                            };
-                            immediate_domain_qualified = true;
-                            res
+                        if want_lt { l < r } else { l >= r }
+                    } else {
+                        if !mod_state.small_arithmetic_ready
+                            || self.process.resident_operand.is_some()
+                        {
+                            return Ok(executed);
                         }
+                        let Some(res) = Self::packed_compare_compound(
+                            terms,
+                            if want_lt {
+                                PackedCompareOp::Lt
+                            } else {
+                                PackedCompareOp::Ge
+                            },
+                            left,
+                            right,
+                        ) else {
+                            return Ok(executed);
+                        };
+                        immediate_domain_qualified = true;
+                        res
                     };
                     if !passed {
                         next_ip = instruction.third();
@@ -670,74 +694,32 @@ impl Dispatcher<'_, '_, '_> {
                     {
                         return Ok(executed);
                     }
-                    let Some(branch) = bytecode.compare_branch(instruction.source()) else {
+                    let Some(scope) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
-                    if (!mod_state.literal_vm_matches)
-                        && matches!(
-                            (branch.left, branch.right),
-                            (
-                                PackedValueSource::Immediate(_) | PackedValueSource::Literal(_),
-                                _,
-                            ) | (
-                                _,
-                                PackedValueSource::Immediate(_) | PackedValueSource::Literal(_),
-                            )
-                        )
-                    {
-                        return Ok(executed);
-                    }
-                    let Some(terms) = terms.as_deref_mut() else {
-                        return Ok(executed);
-                    };
-                    let Some(left) = self.packed_value_word(
-                        active_mod,
-                        bytecode,
-                        terms,
-                        &mut mod_state.literal_slot,
-                        branch.left,
-                    ) else {
-                        return Ok(executed);
-                    };
-                    let Some(right) = self.packed_value_word(
-                        active_mod,
-                        bytecode,
-                        terms,
-                        &mut mod_state.literal_slot,
-                        branch.right,
-                    ) else {
-                        return Ok(executed);
-                    };
-                    let Some(passed) = Self::packed_evaluate_compare(
+                    match self.try_packed_compare_branch(
                         &proof,
-                        terms,
+                        active_mod,
+                        bytecode,
+                        scope,
+                        mod_state.literal_vm_matches,
+                        &mut mod_state.literal_slot,
                         &mut immediate_domain_qualified,
-                        branch.op,
-                        left,
-                        right,
-                    ) else {
-                        return Ok(executed);
-                    };
-                    if !passed {
-                        next_ip = branch.fail as usize;
+                        instruction.source(),
+                    ) {
+                        Some(None) => {}
+                        Some(Some(fail_ip)) => next_ip = fail_ip,
+                        None => return Ok(executed),
                     }
                 }
                 PackedOpcode::Swap => {
-                    let left = instruction.first_register();
-                    let right = instruction.second_register();
-                    if !self.packed_destination_exists(left)
-                        || !self.packed_destination_exists(right)
-                    {
+                    if !self.try_packed_swap(
+                        instruction.first_register(),
+                        instruction.second_register(),
+                        &mut non_nil_x_bound,
+                    ) {
                         return Ok(executed);
                     }
-                    let (Some(left_word), Some(right_word)) = (
-                        self.packed_register_word(left),
-                        self.packed_register_word(right),
-                    ) else {
-                        return Ok(executed);
-                    };
-                    self.publish_packed_register_tracked(left, right_word, &mut non_nil_x_bound);
-                    self.publish_packed_register_tracked(right, left_word, &mut non_nil_x_bound);
                 }
                 PackedOpcode::IsTaggedTuple => {
                     if !mod_state.literal_vm_matches {
@@ -821,18 +803,6 @@ impl Dispatcher<'_, '_, '_> {
                             return Ok(executed);
                         };
                         match *sources {
-                            [s0] => {
-                                let Some(w0) = self.packed_value_word(
-                                    active_mod,
-                                    bytecode,
-                                    scope,
-                                    &mut mod_state.literal_slot,
-                                    s0,
-                                ) else {
-                                    return Ok(executed);
-                                };
-                                scope.alloc_tuple_with_slot(alloc_slot, &[w0])
-                            }
                             [s0, s1] => {
                                 let Some(w0) = self.packed_value_word(
                                     active_mod,
@@ -853,75 +823,6 @@ impl Dispatcher<'_, '_, '_> {
                                     return Ok(executed);
                                 };
                                 scope.alloc_tuple_with_slot(alloc_slot, &[w0, w1])
-                            }
-                            [s0, s1, s2] => {
-                                let Some(w0) = self.packed_value_word(
-                                    active_mod,
-                                    bytecode,
-                                    scope,
-                                    &mut mod_state.literal_slot,
-                                    s0,
-                                ) else {
-                                    return Ok(executed);
-                                };
-                                let Some(w1) = self.packed_value_word(
-                                    active_mod,
-                                    bytecode,
-                                    scope,
-                                    &mut mod_state.literal_slot,
-                                    s1,
-                                ) else {
-                                    return Ok(executed);
-                                };
-                                let Some(w2) = self.packed_value_word(
-                                    active_mod,
-                                    bytecode,
-                                    scope,
-                                    &mut mod_state.literal_slot,
-                                    s2,
-                                ) else {
-                                    return Ok(executed);
-                                };
-                                scope.alloc_tuple_with_slot(alloc_slot, &[w0, w1, w2])
-                            }
-                            [s0, s1, s2, s3] => {
-                                let Some(w0) = self.packed_value_word(
-                                    active_mod,
-                                    bytecode,
-                                    scope,
-                                    &mut mod_state.literal_slot,
-                                    s0,
-                                ) else {
-                                    return Ok(executed);
-                                };
-                                let Some(w1) = self.packed_value_word(
-                                    active_mod,
-                                    bytecode,
-                                    scope,
-                                    &mut mod_state.literal_slot,
-                                    s1,
-                                ) else {
-                                    return Ok(executed);
-                                };
-                                let Some(w2) = self.packed_value_word(
-                                    active_mod,
-                                    bytecode,
-                                    scope,
-                                    &mut mod_state.literal_slot,
-                                    s2,
-                                ) else {
-                                    return Ok(executed);
-                                };
-                                let Some(w3) = self.packed_value_word(
-                                    active_mod,
-                                    bytecode,
-                                    scope,
-                                    &mut mod_state.literal_slot,
-                                    s3,
-                                ) else {
-                                    return Ok(executed);
-                                };
-                                scope.alloc_tuple_with_slot(alloc_slot, &[w0, w1, w2, w3])
                             }
                             _ if sources.len() <= 16 => self.try_packed_put_medium_tuple(
                                 active_mod,
@@ -1077,25 +978,23 @@ impl Dispatcher<'_, '_, '_> {
                         .trim_frame_with_slot(alloc_slot, instruction.source());
                 }
                 PackedOpcode::InitYregs => {
-                    let Some(registers) =
-                        bytecode.init_y_regs(instruction.target(), instruction.source())
-                    else {
+                    if !self.try_packed_init_yregs(
+                        bytecode,
+                        instruction.target(),
+                        instruction.source(),
+                    ) {
                         return Ok(executed);
-                    };
-                    for &index in registers {
-                        let index = usize::from(index);
-                        if index < self.process.y_top {
-                            self.process.y_stack[self.process.y_top - 1 - index] =
-                                self.process.nil_word;
-                        }
                     }
                 }
                 PackedOpcode::Call | PackedOpcode::CallOnly => {
-                    let arity = instruction.source() as u32;
+                    let arity_u16 = instruction.source() as u16;
+                    let arity = u32::from(arity_u16);
                     let target = instruction.target();
                     if !mod_state.plain_local_entries
-                        || !self.packed_owner_call_is_plain(
+                        || !self.packed_owner_call_is_plain_cached(
                             proc_call_idle,
+                            vm_registries,
+                            native_probe,
                             self.cur_module.owner(),
                             target,
                             arity,
@@ -1105,27 +1004,23 @@ impl Dispatcher<'_, '_, '_> {
                         return Ok(executed);
                     }
                     if opcode == PackedOpcode::Call {
-                        self.process.push_plain_return_frame(next_ip, None);
+                        self.process.push_intra_return_frame(next_ip);
                     } else {
-                        self.clear_packed_tail_x_regs(arity as usize, &mut non_nil_x_bound);
+                        self.clear_packed_tail_x_regs(usize::from(arity_u16), &mut non_nil_x_bound);
                     }
-                    self.process
-                        .record_saved_otp_argument_register_count(arity as usize);
+                    self.process.record_saved_otp_arity_u16(arity_u16);
                     *fcalls -= 1;
                     next_ip = target;
                 }
                 PackedOpcode::CallExt | PackedOpcode::CallExtOnly => {
-                    let arity = instruction.source() as u32;
+                    let arity_u16 = instruction.source() as u16;
+                    let arity = u32::from(arity_u16);
                     let import_index = instruction.target();
                     let is_tail = opcode == PackedOpcode::CallExtOnly;
                     if dispatch_trace_enabled
                         || call_trace_frontier_armed
-                        || !self.packed_call_observers_idle(proc_call_idle)
-                        || self
-                            .proc_ctx
-                            .as_ref()
-                            .and_then(|ctx| ctx.code_server)
-                            .is_none()
+                        || !has_code_server
+                        || !self.packed_call_observers_idle_cached(proc_call_idle, vm_registries)
                     {
                         return Ok(executed);
                     }
@@ -1150,12 +1045,14 @@ impl Dispatcher<'_, '_, '_> {
                         && self.process.code_load_epoch().load() == epoch_before
                     {
                         if !is_tail {
-                            self.process.push_plain_return_frame(next_ip, None);
+                            self.process.push_intra_return_frame(next_ip);
                         } else {
-                            self.clear_packed_tail_x_regs(arity as usize, &mut non_nil_x_bound);
+                            self.clear_packed_tail_x_regs(
+                                usize::from(arity_u16),
+                                &mut non_nil_x_bound,
+                            );
                         }
-                        self.process
-                            .record_saved_otp_argument_register_count(arity as usize);
+                        self.process.record_saved_otp_arity_u16(arity_u16);
                         *fcalls -= 1;
                         next_ip = same_hit;
                     } else if let Some(peer_hit_ip) = peer_import_cache
@@ -1178,7 +1075,10 @@ impl Dispatcher<'_, '_, '_> {
                         }
                         if is_tail {
                             self.enter_tail_module(target_owner);
-                            self.clear_packed_tail_x_regs(arity as usize, &mut non_nil_x_bound);
+                            self.clear_packed_tail_x_regs(
+                                usize::from(arity_u16),
+                                &mut non_nil_x_bound,
+                            );
                         } else {
                             let caller = self.cur_module.replace(target_owner);
                             self.process.push_plain_return_frame(next_ip, Some(caller));
@@ -1194,10 +1094,10 @@ impl Dispatcher<'_, '_, '_> {
                         };
                         active_borrow = &cache_ref.dispatch_borrow;
                         active_mod = active_borrow.activated_module();
+                        coverage_instrumented = active_mod.is_coverage_instrumented();
                         bytecode = active_mod.bytecode();
                         insns = bytecode.instructions();
-                        self.process
-                            .record_saved_otp_argument_register_count(arity as usize);
+                        self.process.record_saved_otp_arity_u16(arity_u16);
                         *fcalls -= 1;
                         next_ip = peer_hit_ip;
                     } else {
@@ -1230,6 +1130,7 @@ impl Dispatcher<'_, '_, '_> {
                             },
                         };
                         active_mod = active_borrow.activated_module();
+                        coverage_instrumented = active_mod.is_coverage_instrumented();
                         bytecode = active_mod.bytecode();
                         insns = bytecode.instructions();
                         *fcalls -= 1;
@@ -1267,17 +1168,13 @@ impl Dispatcher<'_, '_, '_> {
                     let (arity, fun_reg, dealloc) = instruction.call_fun_operands();
                     if !mod_state.plain_local_entries
                         || dispatch_trace_enabled
-                        || !self.packed_call_observers_idle(proc_call_idle)
+                        || !has_code_server
+                        || !self.packed_call_observers_idle_cached(proc_call_idle, vm_registries)
                         || self.process.pending_callable_admission.is_some()
                         || self
                             .process
                             .pending_resident_exception_materialization
                             .is_some()
-                        || self
-                            .proc_ctx
-                            .as_ref()
-                            .and_then(|ctx| ctx.code_server)
-                            .is_none()
                     {
                         return Ok(executed);
                     }
@@ -1301,17 +1198,17 @@ impl Dispatcher<'_, '_, '_> {
                     next_ip = entry_ip;
                 }
                 PackedOpcode::Return => {
-                    let Some(frame) = self.process.call_stack.last() else {
+                    let len = self.process.call_stack.len();
+                    if len == 0 || !proc_call_idle || return_trace_enabled {
                         return Ok(executed);
-                    };
+                    }
+                    let frame = &self.process.call_stack[len - 1];
                     if frame.return_attachment.is_some()
                         || frame.native_caller.is_some()
                         || matches!(
                             frame.return_ip,
                             APPLY_FUN_RETURN_SENTINEL | TAIL_TRACE_RETURN_SENTINEL
                         )
-                        || !proc_call_idle
-                        || return_trace_enabled
                     {
                         return Ok(executed);
                     }
@@ -1319,19 +1216,13 @@ impl Dispatcher<'_, '_, '_> {
                     if frame.transaction_caller {
                         return Ok(executed);
                     }
-                    let mut frame = self.process.pop_plain_return_frame();
-                    if let Some(caller_owner) = frame.return_module.take() {
-                        let callee_owner = self.cur_module.replace(caller_owner);
-                        let callee_ptr =
-                            core::ptr::from_ref(callee_owner.activated_module()) as usize;
-                        if peer_owner_slot.is_none()
-                            || peer_import_cache
-                                .as_ref()
-                                .is_some_and(|c| c.target_mod_ptr == callee_ptr)
-                        {
-                            *peer_owner_slot = Some((callee_ptr, callee_owner));
-                        }
-                        self.refresh_packed_module_state_after_return(
+                    let return_ip = frame.return_ip;
+                    let caller_y_top = frame.caller_y_top;
+                    let caller_stack_words = frame.caller_stack_words;
+                    if frame.return_module.is_none() {
+                        self.process.call_stack.truncate(len - 1);
+                    } else {
+                        self.finish_cross_module_packed_return(
                             initial_module,
                             initial_plain,
                             initial_lit_vm,
@@ -1339,6 +1230,7 @@ impl Dispatcher<'_, '_, '_> {
                             &mut mod_state,
                             saved_initial_lit_slot,
                             peer_import_cache,
+                            peer_owner_slot,
                             &mut other_borrow,
                         );
                         active_borrow = match mod_state.selection {
@@ -1353,13 +1245,14 @@ impl Dispatcher<'_, '_, '_> {
                             },
                         };
                         active_mod = active_borrow.activated_module();
+                        coverage_instrumented = active_mod.is_coverage_instrumented();
                         bytecode = active_mod.bytecode();
                         insns = bytecode.instructions();
                     }
-                    next_ip = frame.return_ip;
-                    self.process.y_top = frame.caller_y_top;
+                    next_ip = return_ip;
+                    self.process.y_top = caller_y_top;
                     self.process
-                        .restore_stack_words_with_slot(alloc_slot, frame.caller_stack_words);
+                        .restore_stack_words_with_slot(alloc_slot, caller_stack_words);
                     *y_scrub_pending = true;
                     *fcalls -= 1;
                     check_pressure = true;
@@ -1401,46 +1294,59 @@ impl Dispatcher<'_, '_, '_> {
                         instruction.source_atomic(),
                         y_scrub_pending,
                     );
+                    if executed
+                        && !debugger_entry_pending
+                        && !coverage_instrumented
+                        && *steps + 1 < SLOT_STEP_CAP - 1
+                        && mod_state.plain_local_entries
+                        && let Some(&next_insn) = insns.get(next_ip)
+                        && next_insn.opcode() == PackedOpcode::CallOnly
+                    {
+                        let arity_u16 = next_insn.source() as u16;
+                        let arity = u32::from(arity_u16);
+                        let target = next_insn.target();
+                        if self.packed_owner_call_is_plain_cached(
+                            proc_call_idle,
+                            vm_registries,
+                            native_probe,
+                            self.cur_module.owner(),
+                            target,
+                            arity,
+                            &mut mod_state.terminal_cache,
+                        ) {
+                            self.clear_packed_tail_x_regs(
+                                usize::from(arity_u16),
+                                &mut non_nil_x_bound,
+                            );
+                            self.process.record_saved_otp_arity_u16(arity_u16);
+                            *fcalls -= 1;
+                            next_ip = target;
+                            *steps += 1;
+                            #[cfg(feature = "test-observability")]
+                            {
+                                dispatch_observation::note_instruction();
+                                dispatch_observation::note_packed_instruction();
+                            }
+                        }
+                    }
                 }
                 PackedOpcode::Bif0 => {
                     if !mod_state.small_arithmetic_ready || self.process.resident_operand.is_some()
                     {
                         return Ok(executed);
                     }
-                    let Some(op) = bytecode.bif0(instruction.source()) else {
-                        return Ok(executed);
-                    };
-                    if !op.is_erlang_self || !self.packed_destination_exists(op.dst) {
-                        return Ok(executed);
-                    }
-                    let Some(ctx) = self.proc_ctx.as_deref() else {
-                        return Ok(executed);
-                    };
-                    let idx_ok = if op.process_bif_hint != u32::MAX {
-                        ctx.process_bif_table
-                            .is_canonical_self_0(op.process_bif_hint as usize)
-                    } else {
-                        ctx.process_bif_table
-                            .lookup("erlang", "self", 0)
-                            .is_some_and(|idx| ctx.process_bif_table.is_canonical_self_0(idx))
-                    };
-                    if !idx_ok {
-                        return Ok(executed);
-                    }
                     let Some(scope) = terms.as_deref() else {
                         return Ok(executed);
                     };
-                    let pid_word = match self_pid_word {
-                        Some(w) => w,
-                        None => {
-                            let Ok(w) = scope.local_pid(&self.process.pid) else {
-                                return Ok(executed);
-                            };
-                            self_pid_word = Some(w);
-                            w
-                        }
-                    };
-                    self.publish_packed_register_tracked(op.dst, pid_word, &mut non_nil_x_bound);
+                    if !self.try_packed_bif0(
+                        bytecode,
+                        scope,
+                        instruction.source(),
+                        &mut self_pid_word,
+                        &mut non_nil_x_bound,
+                    ) {
+                        return Ok(executed);
+                    }
                 }
                 PackedOpcode::Bif1 => {
                     if !mod_state.small_arithmetic_ready
@@ -1449,59 +1355,25 @@ impl Dispatcher<'_, '_, '_> {
                     {
                         return Ok(executed);
                     }
-                    let Some(op) = bytecode.bif1(instruction.source()) else {
-                        return Ok(executed);
-                    };
-                    if !self.packed_destination_exists(op.dst) {
-                        return Ok(executed);
-                    }
-                    if !mod_state.literal_vm_matches
-                        && matches!(
-                            op.src,
-                            PackedValueSource::Immediate(_) | PackedValueSource::Literal(_)
-                        )
-                    {
-                        return Ok(executed);
-                    }
                     let Some(scope) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
-                    let Some(src_word) = self.packed_value_word(
+                    match self.try_packed_bif1(
+                        &proof,
                         active_mod,
                         bytecode,
                         scope,
+                        mod_state.literal_vm_matches,
                         &mut mod_state.literal_slot,
-                        op.src,
-                    ) else {
-                        return Ok(executed);
-                    };
-                    match self.evaluate_packed_bif1(
-                        &proof,
-                        scope,
                         fcalls,
                         &mut immediate_domain_qualified,
                         &mut bool_words,
                         &mut undefined_word,
-                        op.bif,
-                        src_word,
-                        op.fail,
+                        &mut non_nil_x_bound,
+                        instruction.source(),
                     ) {
-                        Some(Ok(result_word)) => {
-                            if op.gc_aware {
-                                self.process.record_gc_live(op.live);
-                            }
-                            self.publish_packed_register_tracked(
-                                op.dst,
-                                result_word,
-                                &mut non_nil_x_bound,
-                            );
-                        }
-                        Some(Err(fail_ip)) => {
-                            if op.gc_aware {
-                                self.process.record_gc_live(op.live);
-                            }
-                            next_ip = fail_ip;
-                        }
+                        Some(None) => {}
+                        Some(Some(fail_ip)) => next_ip = fail_ip,
                         None => return Ok(executed),
                     }
                 }
@@ -1542,41 +1414,6 @@ impl Dispatcher<'_, '_, '_> {
                             };
                             let Some(value) =
                                 evaluate_selected_small_arithmetic(operator, left, right)
-                            else {
-                                return Ok(executed);
-                            };
-                            let Ok(word) = scope.small(value) else {
-                                return Ok(executed);
-                            };
-                            if opcode == PackedOpcode::GcArithmetic2 {
-                                self.process.record_gc_live(instruction.arithmetic_live());
-                            }
-                            self.publish_packed_register_tracked(
-                                destination,
-                                word,
-                                &mut non_nil_x_bound,
-                            );
-                        }
-                        Some(dreamvm_bif_erlang::SelectedPackedBif2Kind::Shift(shift_op)) => {
-                            let (Some(left), Some(right)) = (
-                                self.packed_arithmetic_small(
-                                    &proof,
-                                    bytecode,
-                                    mod_state.literal_vm_matches,
-                                    instruction,
-                                    false,
-                                ),
-                                self.packed_arithmetic_small(
-                                    &proof,
-                                    bytecode,
-                                    mod_state.literal_vm_matches,
-                                    instruction,
-                                    true,
-                                ),
-                            ) else {
-                                return Ok(executed);
-                            };
-                            let Some(value) = evaluate_packed_small_shift(shift_op, left, right)
                             else {
                                 return Ok(executed);
                             };
@@ -1634,45 +1471,22 @@ impl Dispatcher<'_, '_, '_> {
                                 &mut non_nil_x_bound,
                             );
                         }
-                        Some(dreamvm_bif_erlang::SelectedPackedBif2Kind::Inline(inline_bif)) => {
-                            let (Some(left_word), Some(right_word)) = (
-                                self.packed_arithmetic_word(
-                                    scope,
-                                    bytecode,
-                                    mod_state.literal_vm_matches,
-                                    instruction,
-                                    false,
-                                ),
-                                self.packed_arithmetic_word(
-                                    scope,
-                                    bytecode,
-                                    mod_state.literal_vm_matches,
-                                    instruction,
-                                    true,
-                                ),
-                            ) else {
-                                return Ok(executed);
-                            };
-                            let Some(Ok(result_word)) = self.evaluate_packed_inline_bif2(
+                        Some(other_kind) => {
+                            if !self.try_packed_arithmetic2_other(
                                 &proof,
+                                bytecode,
                                 scope,
+                                mod_state.literal_vm_matches,
                                 &mut immediate_domain_qualified,
                                 &mut bool_words,
-                                inline_bif,
-                                left_word,
-                                right_word,
-                                u32::MAX,
-                            ) else {
-                                return Ok(executed);
-                            };
-                            if opcode == PackedOpcode::GcArithmetic2 {
-                                self.process.record_gc_live(instruction.arithmetic_live());
-                            }
-                            self.publish_packed_register_tracked(
-                                destination,
-                                result_word,
                                 &mut non_nil_x_bound,
-                            );
+                                opcode == PackedOpcode::GcArithmetic2,
+                                destination,
+                                instruction,
+                                other_kind,
+                            ) {
+                                return Ok(executed);
+                            }
                         }
                         None => return Ok(executed),
                     }
@@ -1684,125 +1498,23 @@ impl Dispatcher<'_, '_, '_> {
                     {
                         return Ok(executed);
                     }
-                    let Some(op) = bytecode.bif2(instruction.source()) else {
-                        return Ok(executed);
-                    };
-                    if !self.packed_destination_exists(op.dst) {
-                        return Ok(executed);
-                    }
-                    if !mod_state.literal_vm_matches
-                        && matches!(
-                            (op.left, op.right),
-                            (
-                                PackedValueSource::Immediate(_) | PackedValueSource::Literal(_),
-                                _,
-                            ) | (
-                                _,
-                                PackedValueSource::Immediate(_) | PackedValueSource::Literal(_),
-                            )
-                        )
-                    {
-                        return Ok(executed);
-                    }
                     let Some(scope) = terms.as_deref_mut() else {
                         return Ok(executed);
                     };
-                    let Some(left_word) = self.packed_value_word(
+                    match self.try_packed_bif2(
+                        &proof,
                         active_mod,
                         bytecode,
                         scope,
+                        mod_state.literal_vm_matches,
                         &mut mod_state.literal_slot,
-                        op.left,
-                    ) else {
-                        return Ok(executed);
-                    };
-                    let Some(right_word) = self.packed_value_word(
-                        active_mod,
-                        bytecode,
-                        scope,
-                        &mut mod_state.literal_slot,
-                        op.right,
-                    ) else {
-                        return Ok(executed);
-                    };
-                    let outcome = match self.bif_table.selected_packed_bif2_kind(op.bif) {
-                        Some(dreamvm_bif_erlang::SelectedPackedBif2Kind::SmallArithmetic(
-                            arith,
-                        )) => match (
-                            proof.classify_public(left_word),
-                            proof.classify_public(right_word),
-                        ) {
-                            (
-                                Ok(dreamvm_term::DecodedExecutionWord::Small(l)),
-                                Ok(dreamvm_term::DecodedExecutionWord::Small(r)),
-                            ) => {
-                                if !Self::ensure_packed_domain_qualified(
-                                    left_word,
-                                    scope,
-                                    &mut immediate_domain_qualified,
-                                ) {
-                                    return Ok(executed);
-                                }
-                                evaluate_selected_small_arithmetic(arith, l, r)
-                                    .and_then(|v| scope.small(v).ok())
-                                    .map(Ok)
-                            }
-                            _ => None,
-                        },
-                        Some(dreamvm_bif_erlang::SelectedPackedBif2Kind::Shift(shift_op)) => {
-                            match (
-                                proof.classify_public(left_word),
-                                proof.classify_public(right_word),
-                            ) {
-                                (
-                                    Ok(dreamvm_term::DecodedExecutionWord::Small(l)),
-                                    Ok(dreamvm_term::DecodedExecutionWord::Small(r)),
-                                ) => {
-                                    if !Self::ensure_packed_domain_qualified(
-                                        left_word,
-                                        scope,
-                                        &mut immediate_domain_qualified,
-                                    ) {
-                                        return Ok(executed);
-                                    }
-                                    evaluate_packed_small_shift(shift_op, l, r)
-                                        .and_then(|v| scope.small(v).ok())
-                                        .map(Ok)
-                                }
-                                _ => None,
-                            }
-                        }
-                        Some(dreamvm_bif_erlang::SelectedPackedBif2Kind::Inline(inline_bif)) => {
-                            self.evaluate_packed_inline_bif2(
-                                &proof,
-                                scope,
-                                &mut immediate_domain_qualified,
-                                &mut bool_words,
-                                inline_bif,
-                                left_word,
-                                right_word,
-                                op.fail,
-                            )
-                        }
-                        None => None,
-                    };
-                    match outcome {
-                        Some(Ok(result_word)) => {
-                            if op.gc_aware {
-                                self.process.record_gc_live(op.live);
-                            }
-                            self.publish_packed_register_tracked(
-                                op.dst,
-                                result_word,
-                                &mut non_nil_x_bound,
-                            );
-                        }
-                        Some(Err(fail_ip)) => {
-                            if op.gc_aware {
-                                self.process.record_gc_live(op.live);
-                            }
-                            next_ip = fail_ip;
-                        }
+                        &mut immediate_domain_qualified,
+                        &mut bool_words,
+                        &mut non_nil_x_bound,
+                        instruction.source(),
+                    ) {
+                        Some(None) => {}
+                        Some(Some(fail_ip)) => next_ip = fail_ip,
                         None => return Ok(executed),
                     }
                 }
@@ -2758,11 +2470,7 @@ impl Dispatcher<'_, '_, '_> {
                 Some(res)
             }
             PackedCompareOp::Lt | PackedCompareOp::Ge => {
-                if let (
-                    Ok(dreamvm_term::DecodedExecutionWord::Small(l)),
-                    Ok(dreamvm_term::DecodedExecutionWord::Small(r)),
-                ) = (proof.classify_public(left), proof.classify_public(right))
-                {
+                if let (Some(l), Some(r)) = (proof.try_small(left), proof.try_small(right)) {
                     if !Self::ensure_packed_domain_qualified(left, scope, domain_qualified) {
                         return None;
                     }
@@ -2775,6 +2483,400 @@ impl Dispatcher<'_, '_, '_> {
                 let res = Self::packed_compare_compound(scope, op, left, right)?;
                 *domain_qualified = true;
                 Some(res)
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_cross_module_packed_return(
+        &mut self,
+        initial_module: &ExecutionModuleDispatchBorrow,
+        initial_plain: bool,
+        initial_lit_vm: bool,
+        initial_small_ready: bool,
+        mod_state: &mut PackedBurstModuleState,
+        saved_initial_lit_slot: Option<Option<u32>>,
+        peer_import_cache: &Option<PackedPeerImportCache>,
+        peer_owner_slot: &mut Option<(usize, ExecutionModuleOwner)>,
+        other_borrow: &mut Option<ExecutionModuleDispatchBorrow>,
+    ) {
+        let mut frame = self.process.pop_plain_return_frame();
+        if let Some(caller_owner) = frame.return_module.take() {
+            let callee_owner = self.cur_module.replace(caller_owner);
+            let callee_ptr = core::ptr::from_ref(callee_owner.activated_module()) as usize;
+            if peer_owner_slot.is_none()
+                || peer_import_cache
+                    .as_ref()
+                    .is_some_and(|c| c.target_mod_ptr == callee_ptr)
+            {
+                *peer_owner_slot = Some((callee_ptr, callee_owner));
+            }
+            self.refresh_packed_module_state_after_return(
+                initial_module,
+                initial_plain,
+                initial_lit_vm,
+                initial_small_ready,
+                mod_state,
+                saved_initial_lit_slot,
+                peer_import_cache,
+                other_borrow,
+            );
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_packed_compare_branch(
+        &mut self,
+        proof: &dreamvm_term::ExecutionWordProof,
+        active_mod: &ActivatedExecutionModule,
+        bytecode: &ActivatedBytecode,
+        terms: &mut dreamvm_gc::ProcessTermScope<'_>,
+        literal_vm_matches: bool,
+        literal_slot: &mut Option<Option<u32>>,
+        domain_qualified: &mut bool,
+        index: usize,
+    ) -> Option<Option<usize>> {
+        let branch = bytecode.compare_branch(index)?;
+        if !literal_vm_matches
+            && matches!(
+                (branch.left, branch.right),
+                (
+                    PackedValueSource::Immediate(_) | PackedValueSource::Literal(_),
+                    _,
+                ) | (
+                    _,
+                    PackedValueSource::Immediate(_) | PackedValueSource::Literal(_),
+                )
+            )
+        {
+            return None;
+        }
+        let left =
+            self.packed_value_word(active_mod, bytecode, terms, literal_slot, branch.left)?;
+        let right =
+            self.packed_value_word(active_mod, bytecode, terms, literal_slot, branch.right)?;
+        let passed =
+            Self::packed_evaluate_compare(proof, terms, domain_qualified, branch.op, left, right)?;
+        Some((!passed).then_some(branch.fail as usize))
+    }
+
+    #[inline(never)]
+    fn try_packed_swap(
+        &mut self,
+        left: Register,
+        right: Register,
+        non_nil_x_bound: &mut usize,
+    ) -> bool {
+        if !self.packed_destination_exists(left) || !self.packed_destination_exists(right) {
+            return false;
+        }
+        let (Some(left_word), Some(right_word)) = (
+            self.packed_register_word(left),
+            self.packed_register_word(right),
+        ) else {
+            return false;
+        };
+        self.publish_packed_register_tracked(left, right_word, non_nil_x_bound);
+        self.publish_packed_register_tracked(right, left_word, non_nil_x_bound);
+        true
+    }
+
+    #[inline(never)]
+    fn try_packed_init_yregs(
+        &mut self,
+        bytecode: &ActivatedBytecode,
+        target: usize,
+        source: usize,
+    ) -> bool {
+        let Some(registers) = bytecode.init_y_regs(target, source) else {
+            return false;
+        };
+        let nil = self.process.nil_word;
+        let y_top = self.process.y_top;
+        for &index in registers {
+            let index = usize::from(index);
+            if index < y_top {
+                self.process.y_stack[y_top - 1 - index] = nil;
+            }
+        }
+        true
+    }
+
+    #[inline(never)]
+    fn try_packed_bif0(
+        &mut self,
+        bytecode: &ActivatedBytecode,
+        scope: &dreamvm_gc::ProcessTermScope<'_>,
+        index: usize,
+        self_pid_word: &mut Option<ExecutionWord>,
+        non_nil_x_bound: &mut usize,
+    ) -> bool {
+        let Some(op) = bytecode.bif0(index) else {
+            return false;
+        };
+        if !op.is_erlang_self || !self.packed_destination_exists(op.dst) {
+            return false;
+        }
+        let Some(ctx) = self.proc_ctx.as_deref() else {
+            return false;
+        };
+        let idx_ok = if op.process_bif_hint != u32::MAX {
+            ctx.process_bif_table
+                .is_canonical_self_0(op.process_bif_hint as usize)
+        } else {
+            ctx.process_bif_table
+                .lookup("erlang", "self", 0)
+                .is_some_and(|idx| ctx.process_bif_table.is_canonical_self_0(idx))
+        };
+        if !idx_ok {
+            return false;
+        }
+        let pid_word = match *self_pid_word {
+            Some(w) => w,
+            None => {
+                let Ok(w) = scope.local_pid(&self.process.pid) else {
+                    return false;
+                };
+                *self_pid_word = Some(w);
+                w
+            }
+        };
+        self.publish_packed_register_tracked(op.dst, pid_word, non_nil_x_bound);
+        true
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_packed_bif1(
+        &mut self,
+        proof: &dreamvm_term::ExecutionWordProof,
+        active_mod: &ActivatedExecutionModule,
+        bytecode: &ActivatedBytecode,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        literal_vm_matches: bool,
+        literal_slot: &mut Option<Option<u32>>,
+        fcalls: &mut i32,
+        domain_qualified: &mut bool,
+        bool_words: &mut Option<(ExecutionWord, ExecutionWord)>,
+        undefined_word: &mut Option<ExecutionWord>,
+        non_nil_x_bound: &mut usize,
+        index: usize,
+    ) -> Option<Option<usize>> {
+        let op = bytecode.bif1(index)?;
+        if !self.packed_destination_exists(op.dst) {
+            return None;
+        }
+        if !literal_vm_matches
+            && matches!(
+                op.src,
+                PackedValueSource::Immediate(_) | PackedValueSource::Literal(_)
+            )
+        {
+            return None;
+        }
+        let src_word = self.packed_value_word(active_mod, bytecode, scope, literal_slot, op.src)?;
+        match self.evaluate_packed_bif1(
+            proof,
+            scope,
+            fcalls,
+            domain_qualified,
+            bool_words,
+            undefined_word,
+            op.bif,
+            src_word,
+            op.fail,
+        )? {
+            Ok(result_word) => {
+                if op.gc_aware {
+                    self.process.record_gc_live(op.live);
+                }
+                self.publish_packed_register_tracked(op.dst, result_word, non_nil_x_bound);
+                Some(None)
+            }
+            Err(fail_ip) => {
+                if op.gc_aware {
+                    self.process.record_gc_live(op.live);
+                }
+                Some(Some(fail_ip))
+            }
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_packed_arithmetic2_other(
+        &mut self,
+        proof: &dreamvm_term::ExecutionWordProof,
+        bytecode: &ActivatedBytecode,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        literal_vm_matches: bool,
+        domain_qualified: &mut bool,
+        bool_words: &mut Option<(ExecutionWord, ExecutionWord)>,
+        non_nil_x_bound: &mut usize,
+        gc_aware: bool,
+        destination: Register,
+        instruction: dreamvm_code_server::PackedInsn,
+        kind: dreamvm_bif_erlang::SelectedPackedBif2Kind,
+    ) -> bool {
+        let result_word = match kind {
+            dreamvm_bif_erlang::SelectedPackedBif2Kind::Shift(shift_op) => {
+                let (Some(left), Some(right)) = (
+                    self.packed_arithmetic_small(
+                        proof,
+                        bytecode,
+                        literal_vm_matches,
+                        instruction,
+                        false,
+                    ),
+                    self.packed_arithmetic_small(
+                        proof,
+                        bytecode,
+                        literal_vm_matches,
+                        instruction,
+                        true,
+                    ),
+                ) else {
+                    return false;
+                };
+                let Some(value) = evaluate_packed_small_shift(shift_op, left, right) else {
+                    return false;
+                };
+                let Ok(word) = scope.small(value) else {
+                    return false;
+                };
+                word
+            }
+            dreamvm_bif_erlang::SelectedPackedBif2Kind::Inline(inline_bif) => {
+                let (Some(left_word), Some(right_word)) = (
+                    self.packed_arithmetic_word(
+                        scope,
+                        bytecode,
+                        literal_vm_matches,
+                        instruction,
+                        false,
+                    ),
+                    self.packed_arithmetic_word(
+                        scope,
+                        bytecode,
+                        literal_vm_matches,
+                        instruction,
+                        true,
+                    ),
+                ) else {
+                    return false;
+                };
+                let Some(Ok(word)) = self.evaluate_packed_inline_bif2(
+                    proof,
+                    scope,
+                    domain_qualified,
+                    bool_words,
+                    inline_bif,
+                    left_word,
+                    right_word,
+                    u32::MAX,
+                ) else {
+                    return false;
+                };
+                word
+            }
+            dreamvm_bif_erlang::SelectedPackedBif2Kind::SmallArithmetic(_) => return false,
+        };
+        if gc_aware {
+            self.process.record_gc_live(instruction.arithmetic_live());
+        }
+        self.publish_packed_register_tracked(destination, result_word, non_nil_x_bound);
+        true
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_packed_bif2(
+        &mut self,
+        proof: &dreamvm_term::ExecutionWordProof,
+        active_mod: &ActivatedExecutionModule,
+        bytecode: &ActivatedBytecode,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        literal_vm_matches: bool,
+        literal_slot: &mut Option<Option<u32>>,
+        domain_qualified: &mut bool,
+        bool_words: &mut Option<(ExecutionWord, ExecutionWord)>,
+        non_nil_x_bound: &mut usize,
+        index: usize,
+    ) -> Option<Option<usize>> {
+        let op = bytecode.bif2(index)?;
+        if !self.packed_destination_exists(op.dst) {
+            return None;
+        }
+        if !literal_vm_matches
+            && matches!(
+                (op.left, op.right),
+                (
+                    PackedValueSource::Immediate(_) | PackedValueSource::Literal(_),
+                    _,
+                ) | (
+                    _,
+                    PackedValueSource::Immediate(_) | PackedValueSource::Literal(_),
+                )
+            )
+        {
+            return None;
+        }
+        let left_word =
+            self.packed_value_word(active_mod, bytecode, scope, literal_slot, op.left)?;
+        let right_word =
+            self.packed_value_word(active_mod, bytecode, scope, literal_slot, op.right)?;
+        let outcome = match self.bif_table.selected_packed_bif2_kind(op.bif)? {
+            dreamvm_bif_erlang::SelectedPackedBif2Kind::SmallArithmetic(arith) => {
+                let (Some(l), Some(r)) = (proof.try_small(left_word), proof.try_small(right_word))
+                else {
+                    return None;
+                };
+                if !Self::ensure_packed_domain_qualified(left_word, scope, domain_qualified) {
+                    return None;
+                }
+                evaluate_selected_small_arithmetic(arith, l, r)
+                    .and_then(|v| scope.small(v).ok())
+                    .map(Ok)?
+            }
+            dreamvm_bif_erlang::SelectedPackedBif2Kind::Shift(shift_op) => {
+                let (Some(l), Some(r)) = (proof.try_small(left_word), proof.try_small(right_word))
+                else {
+                    return None;
+                };
+                if !Self::ensure_packed_domain_qualified(left_word, scope, domain_qualified) {
+                    return None;
+                }
+                evaluate_packed_small_shift(shift_op, l, r)
+                    .and_then(|v| scope.small(v).ok())
+                    .map(Ok)?
+            }
+            dreamvm_bif_erlang::SelectedPackedBif2Kind::Inline(inline_bif) => self
+                .evaluate_packed_inline_bif2(
+                    proof,
+                    scope,
+                    domain_qualified,
+                    bool_words,
+                    inline_bif,
+                    left_word,
+                    right_word,
+                    op.fail,
+                )?,
+        };
+        match outcome {
+            Ok(result_word) => {
+                if op.gc_aware {
+                    self.process.record_gc_live(op.live);
+                }
+                self.publish_packed_register_tracked(op.dst, result_word, non_nil_x_bound);
+                Some(None)
+            }
+            Err(fail_ip) => {
+                if op.gc_aware {
+                    self.process.record_gc_live(op.live);
+                }
+                Some(Some(fail_ip))
             }
         }
     }
@@ -2810,11 +2912,15 @@ impl Dispatcher<'_, '_, '_> {
     }
 
     #[inline(always)]
-    fn packed_call_observers_idle(&self, proc_call_idle: bool) -> bool {
+    fn packed_call_observers_idle_cached(
+        &self,
+        proc_call_idle: bool,
+        vm_registries: Option<&dreamvm_bif_erlang::VmRegistries>,
+    ) -> bool {
         if !proc_call_idle {
             return false;
         }
-        let Some(vm) = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries) else {
+        let Some(vm) = vm_registries else {
             return false;
         };
         if dreamvm_bif_erlang::breakpoint::any_breakpoint_active_in(vm)
@@ -2834,15 +2940,18 @@ impl Dispatcher<'_, '_, '_> {
     }
 
     #[inline(always)]
-    fn packed_owner_call_is_plain(
+    #[allow(clippy::too_many_arguments)]
+    fn packed_owner_call_is_plain_cached(
         &self,
         proc_call_idle: bool,
+        vm_registries: Option<&dreamvm_bif_erlang::VmRegistries>,
+        native_probe: Option<&dyn NativeLocalCallEntryProbe>,
         owner: &ExecutionModuleOwner,
         target: usize,
         arity: u32,
         terminal_cache: &mut [(usize, u32); 2],
     ) -> bool {
-        if !self.packed_call_observers_idle(proc_call_idle) {
+        if !self.packed_call_observers_idle_cached(proc_call_idle, vm_registries) {
             return false;
         }
         if terminal_cache[0] == (target, arity) || terminal_cache[1] == (target, arity) {
@@ -2851,16 +2960,38 @@ impl Dispatcher<'_, '_, '_> {
         let ExecutionModuleOwnerKind::Callable(callable) = owner.record.kind() else {
             return true;
         };
-        let terminal = self
-            .proc_ctx
-            .as_ref()
-            .and_then(|ctx| ctx.native_local_entry_probe)
-            .is_none_or(|probe| probe.nomination_is_terminal(callable, target, arity));
+        let terminal =
+            native_probe.is_none_or(|probe| probe.nomination_is_terminal(callable, target, arity));
         if terminal {
             terminal_cache[1] = terminal_cache[0];
             terminal_cache[0] = (target, arity);
         }
         terminal
+    }
+
+    #[inline(always)]
+    fn packed_owner_call_is_plain(
+        &self,
+        proc_call_idle: bool,
+        owner: &ExecutionModuleOwner,
+        target: usize,
+        arity: u32,
+        terminal_cache: &mut [(usize, u32); 2],
+    ) -> bool {
+        let vm_registries = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries);
+        let native_probe = self
+            .proc_ctx
+            .as_deref()
+            .and_then(|ctx| ctx.native_local_entry_probe);
+        self.packed_owner_call_is_plain_cached(
+            proc_call_idle,
+            vm_registries,
+            native_probe,
+            owner,
+            target,
+            arity,
+            terminal_cache,
+        )
     }
 
     #[inline]
@@ -2873,37 +3004,40 @@ impl Dispatcher<'_, '_, '_> {
         *non_nil_x_bound = arity.min(len);
     }
 
-    #[inline]
+    #[inline(always)]
     fn packed_class(
         word: ProcessWord,
         terms: &mut dreamvm_gc::ProcessTermScope<'_>,
         domain_qualified: &mut bool,
     ) -> Option<LexicalTermClass> {
-        use dreamvm_term::DecodedExecutionWord as Word;
-        let decoded = dreamvm_term::execution_word_proof()
-            .classify_public(word)
-            .ok()?;
-        match decoded {
-            Word::Small(_) => return Some(LexicalTermClass::Integer),
-            Word::Nil => return Some(LexicalTermClass::Nil),
-            Word::Atom(index) if *domain_qualified => {
-                debug_assert!(dreamvm_term::atom_registry::resolve(index).is_some());
+        let proof = dreamvm_term::execution_word_proof();
+        if word == proof.nil() {
+            return Some(LexicalTermClass::Nil);
+        }
+        if proof.try_small(word).is_some() {
+            return Some(LexicalTermClass::Integer);
+        }
+        if let Some(index) = proof.try_atom_index(word) {
+            if *domain_qualified && dreamvm_term::atom_registry::resolve(index).is_some() {
                 return Some(LexicalTermClass::Atom);
             }
-            Word::EmptyTuple if *domain_qualified => {
-                return Some(LexicalTermClass::Tuple { arity: 0 });
-            }
-            Word::LocalPid { .. } if *domain_qualified => return Some(LexicalTermClass::Pid),
-            _ => {}
-        }
-        let class = terms.owner_lexical_class(word).ok()?.ok()?;
-        if matches!(
-            decoded,
-            Word::Atom(_) | Word::EmptyTuple | Word::LocalPid { .. }
-        ) {
+            let class = terms.owner_lexical_class(word).ok()?.ok()?;
             *domain_qualified = true;
+            return Some(class);
         }
-        Some(class)
+        if proof.is_public_non_atom_immediate(word) {
+            if *domain_qualified {
+                return Some(if word == proof.empty_tuple() {
+                    LexicalTermClass::Tuple { arity: 0 }
+                } else {
+                    LexicalTermClass::Pid
+                });
+            }
+            let class = terms.owner_lexical_class(word).ok()?.ok()?;
+            *domain_qualified = true;
+            return Some(class);
+        }
+        terms.owner_lexical_class(word).ok()?.ok()
     }
 
     #[inline(always)]
@@ -2913,20 +3047,18 @@ impl Dispatcher<'_, '_, '_> {
         terms: &mut dreamvm_gc::ProcessTermScope<'_>,
         domain_qualified: &mut bool,
     ) -> bool {
-        use dreamvm_term::DecodedExecutionWord as Word;
-        match dreamvm_term::execution_word_proof().classify_public(word) {
-            Ok(Word::Small(_) | Word::Nil) => true,
-            Ok(Word::Atom(index)) => {
-                (known_atom
-                    || *domain_qualified
-                    || dreamvm_term::atom_registry::resolve(index).is_some())
-                    && Self::packed_class(word, terms, domain_qualified).is_some()
-            }
-            Ok(Word::EmptyTuple | Word::LocalPid { .. }) => {
-                Self::packed_class(word, terms, domain_qualified).is_some()
-            }
-            _ => false,
+        let proof = dreamvm_term::execution_word_proof();
+        if proof.is_small_or_nil(word) {
+            return true;
         }
+        if let Some(index) = proof.try_atom_index(word) {
+            return (known_atom || dreamvm_term::atom_registry::resolve(index).is_some())
+                && Self::ensure_packed_domain_qualified(word, terms, domain_qualified);
+        }
+        if proof.is_public_non_atom_immediate(word) {
+            return Self::ensure_packed_domain_qualified(word, terms, domain_qualified);
+        }
+        false
     }
 
     #[inline(always)]
@@ -2977,10 +3109,7 @@ impl Dispatcher<'_, '_, '_> {
         } else {
             self.packed_register_word(instruction.arithmetic_register(right))?
         };
-        match proof.classify_public(word).ok()? {
-            dreamvm_term::DecodedExecutionWord::Small(value) => Some(value),
-            _ => None,
-        }
+        proof.try_small(word)
     }
 
     #[inline(always)]
