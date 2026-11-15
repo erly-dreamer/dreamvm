@@ -150,6 +150,7 @@ impl<'a> TraceSession<'a> {
     /// Pull the next typed event. Each trace-stream read is
     /// bounded by the shorter of `read_timeout` and the
     /// remaining `max_duration`.
+    /// Idle timeouts re-check the limits and resume the same frame.
     /// Returns `Ok(None)` on clean stop (limit reached, time
     /// up, or remote tracer closed); `Err(_)` on framing,
     /// transport, or RPC failure.
@@ -538,6 +539,8 @@ disambiguation).
    read the socket timeout is tightened to the remaining
    `max_duration`, including when `read_timeout` is `None`,
    so a quiet stream stops at the wall-clock cap.
+   Idle read timeouts re-check the limits and continue reading,
+   preserving partial frame headers and bodies.
 5. **Iterator is fused.** After `Iterator::next` yields
    `None` or `Some(Err(_))`, subsequent `.next()` calls
    return `None` (matching `erly-tracer-client`).
@@ -782,9 +785,9 @@ them with a concrete engineering blocker.
     `PatternScope` variant, and each `ProcessSelector`
     variant).
   - Limits enforcement: `max_events` stops after exactly N;
-    `max_duration` stops within tolerance; a standalone
-    `read_timeout` surfaces a typed stream error, while a
-    timeout at the wall-clock cap stops with `MaxDuration`;
+    `max_duration` stops within tolerance; idle read timeouts
+    poll until an event or the wall-clock cap, which stops
+    with `MaxDuration`; partial frames survive timeouts;
     constructor rejects
     `read_timeout > max_duration`.
   - `Drop` path issues the cleanup RPC: assertion via a
@@ -904,7 +907,9 @@ opportunity, but per the trust model that is out of scope.
   `is_badrpc` detection and reply parsing:
   `check_trace_pattern_reply_*`, `check_setup_reply_*`,
   `parse_listen_port_reply_*`, configured socket read
-  timeouts, and remaining-duration tightening.
+  timeouts, remaining-duration tightening, idle polling through
+  `MaxDuration`, partial-header and partial-body recovery using
+  captured frames over local TCP sockets, and truncated-socket errors.
   `src/limits.rs` covers `Limits` enforcement for
   max_events, max_duration, effective read timeouts, and
   unbounded sessions. `src/error.rs` covers

@@ -18,7 +18,10 @@ const MAX_FRAME_BODY: usize = 64 * 1024 * 1024;
 /// reader; `next_event` blocks on the source's `read` call.
 pub struct TracerClient<R: Read> {
     reader: R,
+    header: [u8; 5],
+    header_read: usize,
     body_buf: Vec<u8>,
+    body_read: usize,
     finished: bool,
 }
 
@@ -32,7 +35,10 @@ impl<R: Read> TracerClient<R> {
     pub fn new(reader: R) -> Self {
         Self {
             reader,
+            header: [0; 5],
+            header_read: 0,
             body_buf: Vec::new(),
+            body_read: 0,
             finished: false,
         }
     }
@@ -65,17 +71,33 @@ impl<R: Read> TracerClient<R> {
     /// `Ok(None)` the client sets an internal `finished` flag; subsequent
     /// calls return `Ok(None)` immediately.
     pub fn next_event(&mut self) -> Result<Option<TraceEvent>, TracerError> {
+        let result = self.poll_event();
+        if result.is_err() {
+            self.finished = true;
+        }
+        result
+    }
+
+    /// Pull the next event, retaining partial frames across read timeouts.
+    ///
+    /// Like [`Self::next_event`], this blocks on the reader and returns
+    /// `Ok(None)` on clean EOF. An I/O error of kind `WouldBlock` or
+    /// `TimedOut` preserves the bytes already read; call again to resume
+    /// the same frame. All other errors finish the client.
+    pub fn poll_event(&mut self) -> Result<Option<TraceEvent>, TracerError> {
         if self.finished {
             return Ok(None);
         }
 
         // Read the 5-byte header, tracking byte count manually so we can
         // distinguish clean EOF at a frame boundary from a truncated header.
-        let mut header = [0u8; 5];
-        let n = match read_full(&mut self.reader, &mut header) {
+        let n = match read_full(&mut self.reader, &mut self.header, &mut self.header_read) {
             Ok(n) => n,
             Err(e) => {
-                self.finished = true;
+                self.finished = !matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                );
                 return Err(TracerError::Io(e));
             }
         };
@@ -93,8 +115,13 @@ impl<R: Read> TracerClient<R> {
             )));
         }
 
-        let op = header[0];
-        let size = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+        let op = self.header[0];
+        let size = u32::from_be_bytes([
+            self.header[1],
+            self.header[2],
+            self.header[3],
+            self.header[4],
+        ]);
         let size_usize = size as usize;
 
         match op {
@@ -114,10 +141,13 @@ impl<R: Read> TracerClient<R> {
                 }
 
                 let body = &mut self.body_buf[..size_usize];
-                let n = match read_full(&mut self.reader, body) {
+                let n = match read_full(&mut self.reader, body, &mut self.body_read) {
                     Ok(n) => n,
                     Err(e) => {
-                        self.finished = true;
+                        self.finished = !matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        );
                         return Err(TracerError::Io(e));
                     }
                 };
@@ -129,6 +159,8 @@ impl<R: Read> TracerClient<R> {
                     )));
                 }
 
+                self.header_read = 0;
+                self.body_read = 0;
                 match erly_trace_events::decode_event(&self.body_buf[..size_usize]) {
                     Ok(event) => Ok(Some(event)),
                     Err(e) => {
@@ -139,6 +171,7 @@ impl<R: Read> TracerClient<R> {
             }
             1 => {
                 // Op==1: no body; `size` is the drop count.
+                self.header_read = 0;
                 Ok(Some(TraceEvent::Drop(size)))
             }
             op => {
@@ -294,16 +327,16 @@ pub fn connect<A: ToSocketAddrs>(addr: A) -> Result<TracerClient<TcpStream>, Tra
 ///
 /// Returns the number of bytes actually read.  A return value less than
 /// `buf.len()` means EOF was reached before the buffer was filled.
+/// `total` retains progress when an error interrupts the read.
 /// `Interrupted` errors are retried; all other errors are returned immediately.
-fn read_full(r: &mut impl Read, buf: &mut [u8]) -> Result<usize, io::Error> {
-    let mut total = 0;
-    while total < buf.len() {
-        match r.read(&mut buf[total..]) {
-            Ok(0) => return Ok(total),
-            Ok(n) => total += n,
+fn read_full(r: &mut impl Read, buf: &mut [u8], total: &mut usize) -> Result<usize, io::Error> {
+    while *total < buf.len() {
+        match r.read(&mut buf[*total..]) {
+            Ok(0) => return Ok(*total),
+            Ok(n) => *total += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
-    Ok(total)
+    Ok(*total)
 }

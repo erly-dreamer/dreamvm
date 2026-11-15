@@ -355,7 +355,8 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
     /// Pull the next typed event.
     ///
     /// Each blocking read is bounded by the shorter of the recipe's
-    /// configured `read_timeout` and remaining `max_duration`.
+    /// configured `read_timeout` and remaining `max_duration`. Idle read
+    /// timeouts re-check the limits and resume reading the same frame.
     ///
     /// Returns `Ok(None)` on clean stop (limit reached, time up, or
     /// remote tracer closed); `Err(_)` on framing, transport, or RPC
@@ -365,65 +366,67 @@ impl<'a, A: Adapter> TraceSession<'a, A> {
             return Ok(None);
         }
 
-        if let LimitDecision::StopMaxDuration = self.limits.check_duration() {
-            self.stopped = true;
-            self.stop_reason = StopReason::MaxDuration;
-            return Ok(None);
-        }
-
-        let read_timeout = self.limits.effective_read_timeout();
-        if read_timeout.is_some_and(|timeout| timeout.is_zero()) {
-            self.stopped = true;
-            self.stop_reason = StopReason::MaxDuration;
-            return Ok(None);
-        }
-
-        let tracer = match self.tracer.as_mut() {
-            Some(t) => t,
-            None => {
+        loop {
+            if let LimitDecision::StopMaxDuration = self.limits.check_duration() {
                 self.stopped = true;
-                self.stop_reason = StopReason::RemoteClosed;
+                self.stop_reason = StopReason::MaxDuration;
                 return Ok(None);
             }
-        };
 
-        if let Err(error) = configure_tracer_read_timeout(tracer, read_timeout) {
-            self.stopped = true;
-            self.stop_reason = StopReason::Error;
-            return Err(TraceClientError::TraceStream(TracerError::Io(error)));
-        }
-
-        match tracer.next_event() {
-            Ok(Some(event)) => {
-                let decision = self.limits.record_event();
-                let result = Ok(Some(event));
-                match decision {
-                    LimitDecision::Continue => {}
-                    LimitDecision::StopMaxEvents => {
-                        self.stopped = true;
-                        self.stop_reason = StopReason::MaxEvents;
-                    }
-                    LimitDecision::StopMaxDuration => {
-                        self.stopped = true;
-                        self.stop_reason = StopReason::MaxDuration;
-                    }
-                }
-                result
-            }
-            Ok(None) => {
+            let read_timeout = self.limits.effective_read_timeout();
+            if read_timeout.is_some_and(|timeout| timeout.is_zero()) {
                 self.stopped = true;
-                self.stop_reason = StopReason::RemoteClosed;
-                Ok(None)
+                self.stop_reason = StopReason::MaxDuration;
+                return Ok(None);
             }
-            Err(e) => {
-                if let LimitDecision::StopMaxDuration = self.limits.check_duration() {
+
+            let tracer = match self.tracer.as_mut() {
+                Some(t) => t,
+                None => {
                     self.stopped = true;
-                    self.stop_reason = StopReason::MaxDuration;
+                    self.stop_reason = StopReason::RemoteClosed;
                     return Ok(None);
                 }
+            };
+
+            if let Err(error) = configure_tracer_read_timeout(tracer, read_timeout) {
                 self.stopped = true;
                 self.stop_reason = StopReason::Error;
-                Err(TraceClientError::TraceStream(e))
+                return Err(TraceClientError::TraceStream(TracerError::Io(error)));
+            }
+
+            match tracer.poll_event() {
+                Ok(Some(event)) => {
+                    let decision = self.limits.record_event();
+                    let result = Ok(Some(event));
+                    match decision {
+                        LimitDecision::Continue => {}
+                        LimitDecision::StopMaxEvents => {
+                            self.stopped = true;
+                            self.stop_reason = StopReason::MaxEvents;
+                        }
+                        LimitDecision::StopMaxDuration => {
+                            self.stopped = true;
+                            self.stop_reason = StopReason::MaxDuration;
+                        }
+                    }
+                    return result;
+                }
+                Ok(None) => {
+                    self.stopped = true;
+                    self.stop_reason = StopReason::RemoteClosed;
+                    return Ok(None);
+                }
+                Err(TracerError::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => {
+                    self.stopped = true;
+                    self.stop_reason = StopReason::Error;
+                    return Err(TraceClientError::TraceStream(e));
+                }
             }
         }
     }
@@ -886,6 +889,123 @@ mod tests {
         );
         release.send(()).expect("release server");
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn idle_read_timeouts_poll_until_max_duration() {
+        use erly_otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let (adapter, _sent) = MockAdapter::new(vec![]);
+        let mut parent = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let mut session = TraceSession {
+            parent: &mut parent,
+            tracer: Some(TracerClient::new(BufReader::new(stream))),
+            limits: LimitTracker::new(crate::Limits {
+                max_events: None,
+                max_duration: Some(Duration::from_secs(1)),
+                read_timeout: Some(Duration::from_millis(100)),
+            }),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: true,
+        };
+
+        assert!(
+            session
+                .next_event()
+                .expect("idle timeout is not fatal")
+                .is_none()
+        );
+        assert_eq!(session.stop_reason, StopReason::MaxDuration);
+        assert_eq!(session.limits.events_seen(), 0);
+        assert!(session.limits.duration() >= Duration::from_secs(1));
+        assert!(session.limits.duration() < Duration::from_secs(2));
+        assert!(session.next_event().unwrap().is_none());
+    }
+
+    fn assert_frame_survives_idle_timeout(split: usize) {
+        use erly_otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+        use std::io::Write;
+
+        let bytes = include_bytes!("../../erly-trace-events/tests/fixtures/call-return.trc");
+        let expected: Vec<_> = erly_trace_events::events(bytes)
+            .map(Result::unwrap)
+            .collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(&bytes[..split]).unwrap();
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            // Return write errors to the caller so it can join before asserting.
+            peer.write_all(&bytes[split..])
+        });
+        let (adapter, _sent) = MockAdapter::new(vec![]);
+        let mut parent = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let mut session = TraceSession {
+            parent: &mut parent,
+            tracer: Some(TracerClient::new(BufReader::new(stream))),
+            limits: LimitTracker::new(crate::Limits {
+                max_events: Some(expected.len() as u64),
+                max_duration: Some(Duration::from_secs(2)),
+                read_timeout: Some(Duration::from_millis(30)),
+            }),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: true,
+        };
+
+        let result: Result<Vec<_>, _> = session.by_ref().collect();
+        server.join().unwrap().unwrap();
+        assert_eq!(result.expect("frame survives idle timeout"), expected);
+        assert_eq!(session.stop_reason, StopReason::MaxEvents);
+    }
+
+    #[test]
+    fn partial_header_survives_idle_timeout() {
+        assert_frame_survives_idle_timeout(2);
+    }
+
+    #[test]
+    fn partial_body_survives_idle_timeout() {
+        assert_frame_survives_idle_timeout(6);
+    }
+
+    #[test]
+    fn truncated_socket_frame_is_still_a_transport_error() {
+        use erly_otp_harness::mock::{MockAdapter, mock_peer_info, mock_rpc};
+        use std::io::{ErrorKind, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(&[0, 0, 0, 0, 3, 131]).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let (adapter, _sent) = MockAdapter::new(vec![]);
+        let mut parent = TraceClient::with_adapter(adapter, mock_rpc(), mock_peer_info());
+        let mut session = TraceSession {
+            parent: &mut parent,
+            tracer: Some(TracerClient::new(BufReader::new(stream))),
+            limits: LimitTracker::new(crate::Limits {
+                max_events: None,
+                max_duration: Some(Duration::from_secs(1)),
+                read_timeout: Some(Duration::from_millis(100)),
+            }),
+            stopped: false,
+            stop_reason: StopReason::UserStop,
+            cleanup_done: true,
+        };
+
+        assert!(matches!(
+            session.next_event(),
+            Err(TraceClientError::TraceStream(TracerError::Io(error)))
+                if error.kind() == ErrorKind::UnexpectedEof
+        ));
+        assert_eq!(session.stop_reason, StopReason::Error);
+        assert!(session.next_event().unwrap().is_none());
     }
 
     // --- is_badrpc detection across all parsers ---

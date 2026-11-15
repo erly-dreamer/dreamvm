@@ -90,6 +90,10 @@ impl<R: Read> TracerClient<R> {
     /// reader as needed. Returns `Ok(None)` on clean EOF;
     /// `Err(_)` on framing / decode / I/O error.
     pub fn next_event(&mut self) -> Result<Option<TraceEvent>, TracerError>;
+
+    /// Pull an event, preserving partial frames on WouldBlock or
+    /// TimedOut so the caller can check its limits and retry.
+    pub fn poll_event(&mut self) -> Result<Option<TraceEvent>, TracerError>;
 }
 
 impl<R: Read> Iterator for TracerClient<R> {
@@ -131,6 +135,10 @@ calling `next_event` directly: an I/O error may have consumed
 part of a header or body, and a decode error has consumed the
 whole invalid frame, so a later call returns `Ok(None)` rather
 than guessing at a recovery boundary.
+
+`poll_event` retains header and body progress across `WouldBlock`
+and `TimedOut` errors. Callers can re-check session limits before
+resuming the frame; other errors and clean EOF remain terminal.
 
 ### Output shape
 
