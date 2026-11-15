@@ -120,12 +120,14 @@ fn inline_test_exception(process: &Process) -> ResidentException {
 #[cfg(target_pointer_width = "64")]
 fn finish_test_caught_unwind(process: &mut Process, target_y_depth: usize) {
     let generation = core::num::NonZeroU64::MIN;
+    let resume_ip = process.ip;
     process.install_resident_exception(inline_test_exception(process));
-    process.pending_resident_exception_unwind = Some(PendingResidentExceptionUnwind {
-        generation,
-        resume_ip: process.ip,
-        handler_ip: Some(0),
-    });
+    process.cold.ensure_mut().pending_resident_exception_unwind =
+        Some(PendingResidentExceptionUnwind {
+            generation,
+            resume_ip,
+            handler_ip: Some(0),
+        });
     let request = ResidentExceptionUnwindRequest {
         generation,
         resume_ip: process.ip,
@@ -201,15 +203,15 @@ fn selected_caught_unwind_preserves_restore_ceiling_and_scrubs_only_dead_tail() 
     assert_eq!(process.y_top, 3);
     assert_eq!(process.y_stack[2], preserved);
     assert_eq!(process.y_stack[3], proof.nil());
-    assert!(process.resident_lexical_semantic.identity.is_none());
-    assert!(process.resident_lexical_semantic.roots.is_empty());
+    assert!(process.resident_lexical_semantic.identity().is_none());
+    assert!(process.resident_lexical_semantic.roots().is_empty());
     assert!(
         process
             .resident_lexical_semantic
-            .semantic_root_admission
+            .semantic_root_admission()
             .is_none()
     );
-    assert!(process.resident_lexical_semantic.semantics.is_clear());
+    assert!(process.resident_lexical_semantic.is_semantics_clear());
 }
 
 /// A caught unwind below the active watermark retires every physical Y
@@ -615,7 +617,7 @@ fn transaction_failure_retires_original_rustler_call() {
         let exception = dreamvm_error::ResidentExceptionInstallMetadata::resume_system_limit()
             .finish_owner_minted_value(nil, nil);
         process.finish_resident_transaction_failure(exception);
-        assert!(process.resident_rustler_call.is_none());
+        assert!(process.cold.resident_rustler_call.is_none());
         assert!(process.exception.is_some());
         assert_eq!(process.ip, original_ip);
         assert_eq!(
@@ -1297,7 +1299,7 @@ fn raw_cursor_cancellation_retires_deleted_table_resources_after_scope() {
             Arc::clone(&registry),
         )
         .unwrap();
-    process.resident_ets.as_mut().unwrap().stage = ResidentEtsStage::RawKeys {
+    *process.resident_ets.as_mut().unwrap().stage = ResidentEtsStage::RawKeys {
         cursor: table.begin_raw_keys(false).unwrap(),
         ordered: false,
         seen_anchor: false,
@@ -2447,8 +2449,8 @@ fn selected_resident_lexical_pair_uses_local_roots_then_promotes_partial_cursor(
         ),
         "an activated left role keeps the one resident root at role zero: {mixed_result:?}"
     );
-    assert!(process.resident_lexical_semantic.identity.is_none());
-    assert!(process.resident_lexical_semantic.roots.is_empty());
+    assert!(process.resident_lexical_semantic.identity().is_none());
+    assert!(process.resident_lexical_semantic.roots().is_empty());
 
     let mut short_workspace = PreparedLexicalSemanticWorkspace::new();
     let mut short_read_used = false;
@@ -2472,8 +2474,8 @@ fn selected_resident_lexical_pair_uses_local_roots_then_promotes_partial_cursor(
         ),
         "a shallow resident compound comparison completes in its first slice: {short_result:?}"
     );
-    assert!(process.resident_lexical_semantic.identity.is_none());
-    assert!(process.resident_lexical_semantic.roots.is_empty());
+    assert!(process.resident_lexical_semantic.identity().is_none());
+    assert!(process.resident_lexical_semantic.roots().is_empty());
 
     let wide_fields: Vec<i64> = (0..256).collect();
     let mut wide_left = proof.nil();
@@ -2514,7 +2516,7 @@ fn selected_resident_lexical_pair_uses_local_roots_then_promotes_partial_cursor(
         "the first slice spends its exact work budget"
     );
     assert_eq!(
-        process.resident_lexical_semantic.identity,
+        process.resident_lexical_semantic.identity(),
         Some(ResidentLexicalSemanticIdentity::Pair {
             resume_ip: 13,
             purpose: PreparedLexicalSemanticPurpose::ExactEquality,
@@ -2523,10 +2525,10 @@ fn selected_resident_lexical_pair_uses_local_roots_then_promotes_partial_cursor(
         })
     );
     assert_eq!(
-        process.resident_lexical_semantic.roots,
+        process.resident_lexical_semantic.roots(),
         [wide_left, wide_right]
     );
-    assert!(!process.resident_lexical_semantic.semantics.is_clear());
+    assert!(!process.resident_lexical_semantic.is_semantics_clear());
 
     for _ in 0..8 {
         wide_read_used = false;
@@ -2545,8 +2547,8 @@ fn selected_resident_lexical_pair_uses_local_roots_then_promotes_partial_cursor(
         ) {
             Ok(PreparedLexicalSemanticResult::Equality(equal)) => {
                 assert!(equal);
-                assert!(process.resident_lexical_semantic.identity.is_none());
-                assert!(process.resident_lexical_semantic.roots.is_empty());
+                assert!(process.resident_lexical_semantic.identity().is_none());
+                assert!(process.resident_lexical_semantic.roots().is_empty());
                 break;
             }
             Err(InterpError::LexicalSemanticService {
@@ -2557,7 +2559,7 @@ fn selected_resident_lexical_pair_uses_local_roots_then_promotes_partial_cursor(
         }
     }
     assert!(
-        process.resident_lexical_semantic.identity.is_none(),
+        process.resident_lexical_semantic.identity().is_none(),
         "wide exact comparison completes within bounded test slices"
     );
 
@@ -2634,7 +2636,7 @@ fn selected_resident_lexical_pair_uses_local_roots_then_promotes_partial_cursor(
         warmed_mixed,
         "the mixed fixture pair completes after capacity admission"
     );
-    assert!(process.resident_lexical_semantic.identity.is_none());
+    assert!(process.resident_lexical_semantic.identity().is_none());
     mixed_compound_read = false;
     let mut mixed_zero_charge_admissions = 0;
     let mut mixed_compound_fcalls = 1;
@@ -2659,7 +2661,7 @@ fn selected_resident_lexical_pair_uses_local_roots_then_promotes_partial_cursor(
         other => panic!("mixed comparison yields with its exact cursor: {other:?}"),
     }
     assert_eq!(
-        process.resident_lexical_semantic.identity,
+        process.resident_lexical_semantic.identity(),
         Some(ResidentLexicalSemanticIdentity::Pair {
             resume_ip: 15,
             purpose: PreparedLexicalSemanticPurpose::ExactEquality,
@@ -2668,11 +2670,11 @@ fn selected_resident_lexical_pair_uses_local_roots_then_promotes_partial_cursor(
         })
     );
     assert_eq!(
-        process.resident_lexical_semantic.roots.first().copied(),
+        process.resident_lexical_semantic.roots().first().copied(),
         Some(mixed_right),
         "the resident operand keeps its base role before any descendant roots"
     );
-    assert!(!process.resident_lexical_semantic.semantics.is_clear());
+    assert!(!process.resident_lexical_semantic.is_semantics_clear());
 
     let lifecycle = InterpreterExecutionRootLifecycle::Running {
         x_extent: 2,
@@ -2730,7 +2732,7 @@ fn selected_resident_lexical_pair_uses_local_roots_then_promotes_partial_cursor(
     .expect("collection retains the promoted mixed comparison cursor");
     assert_ne!(process.x_regs[1], mixed_right);
     assert_eq!(
-        process.resident_lexical_semantic.roots.first().copied(),
+        process.resident_lexical_semantic.roots().first().copied(),
         Some(process.x_regs[1]),
         "the holder and live register receive the same rewritten root"
     );
@@ -2768,8 +2770,8 @@ fn selected_resident_lexical_pair_uses_local_roots_then_promotes_partial_cursor(
         mixed_resumed,
         "the exact mixed comparison finishes after resume"
     );
-    assert!(process.resident_lexical_semantic.identity.is_none());
-    assert!(process.resident_lexical_semantic.roots.is_empty());
+    assert!(process.resident_lexical_semantic.identity().is_none());
+    assert!(process.resident_lexical_semantic.roots().is_empty());
 }
 
 #[test]
@@ -3291,10 +3293,13 @@ fn dynamic_apply_captures_stateless_arguments_before_outer_restore() {
     for outer_arity in [2, 3] {
         let mut process = make_process();
         process.x_regs[..target.len()].copy_from_slice(&target);
+        let resume_ip = process.ip;
         process
+            .cold
+            .ensure_mut()
             .pending_dynamic_apply_outer
             .push(SelectedDynamicApplyOuter {
-                resume_ip: process.ip,
+                resume_ip,
                 owner: owner.catch_owner(),
                 roots: outer,
                 arity: outer_arity,
@@ -3336,7 +3341,10 @@ fn nested_dynamic_apply_retains_rewritable_outer_roots_until_exception() {
     let ready_result = proof.small(77).unwrap();
     let ready_replacement = proof.small(88).unwrap();
     let mut process = make_process();
+    let nil_word = process.nil_word;
     process
+        .cold
+        .ensure_mut()
         .pending_dynamic_apply_outer
         .push(SelectedDynamicApplyOuter {
             resume_ip: 0,
@@ -3345,15 +3353,17 @@ fn nested_dynamic_apply_retains_rewritable_outer_roots_until_exception() {
             arity: 3,
         });
     process
+        .cold
+        .ensure_mut()
         .pending_dynamic_apply_outer
         .push(SelectedDynamicApplyOuter {
             resume_ip: 0,
             owner: owner.catch_owner(),
-            roots: [roots[1], roots[0], process.nil_word],
+            roots: [roots[1], roots[0], nil_word],
             arity: 2,
         });
     process.pending_dynamic_apply_replay = true;
-    process.pending_dynamic_apply_ready_result = Some(ready_result);
+    process.cold.ensure_mut().pending_dynamic_apply_ready_result = Some(ready_result);
     let lifecycle = InterpreterExecutionRootLifecycle::Running {
         x_extent: 0,
         y_extent: 0,
@@ -3394,18 +3404,24 @@ fn nested_dynamic_apply_retains_rewritable_outer_roots_until_exception() {
             ready_result
         ]
     );
-    assert_eq!(process.pending_dynamic_apply_outer[0].roots[1], replacement);
-    assert_eq!(process.pending_dynamic_apply_outer[1].roots[0], replacement);
     assert_eq!(
-        process.pending_dynamic_apply_ready_result,
+        process.cold.pending_dynamic_apply_outer[0].roots[1],
+        replacement
+    );
+    assert_eq!(
+        process.cold.pending_dynamic_apply_outer[1].roots[0],
+        replacement
+    );
+    assert_eq!(
+        process.cold.pending_dynamic_apply_ready_result,
         Some(ready_replacement)
     );
 
     let exception = inline_test_exception(&process);
     process.install_resident_exception(exception);
-    assert!(process.pending_dynamic_apply_outer.is_empty());
+    assert!(process.cold.pending_dynamic_apply_outer.is_empty());
     assert!(!process.pending_dynamic_apply_replay);
-    assert!(process.pending_dynamic_apply_ready_result.is_none());
+    assert!(process.cold.pending_dynamic_apply_ready_result.is_none());
     assert_eq!(
         process
             .execution_root_counts(lifecycle, true)
@@ -3434,12 +3450,17 @@ fn dynamic_apply_ready_targets_restore_their_prepublished_x0_result() {
         .request_persistent_term_settlement(owner, ResidentPersistentTermOperation::Get);
     dispatcher
         .process
-        .resident_persistent_term
-        .as_mut()
+        .cold
+        .as_mut_opt()
+        .and_then(|cold| cold.resident_persistent_term.as_mut())
         .expect("selected point holder")
         .stage = ResidentPersistentTermStage::Ready;
     dispatcher.process.x_regs[0] = outer_input;
-    dispatcher.process.pending_dynamic_apply_ready_result = Some(ready_result);
+    dispatcher
+        .process
+        .cold
+        .ensure_mut()
+        .pending_dynamic_apply_ready_result = Some(ready_result);
     assert!(matches!(
         dispatcher.try_intercept_persistent_term("persistent_term", "get", 1, 1, false),
         Some(Ok(DispatchStep::Continue))
@@ -3448,6 +3469,7 @@ fn dynamic_apply_ready_targets_restore_their_prepublished_x0_result() {
     assert!(
         dispatcher
             .process
+            .cold
             .pending_dynamic_apply_ready_result
             .is_none()
     );
@@ -3469,14 +3491,18 @@ fn dynamic_apply_ready_targets_restore_their_prepublished_x0_result() {
         .process
         .begin_ets_settlement(owner, ResidentEtsOperation::All, 0, Arc::clone(&registry))
         .expect("selected ETS point holder");
-    dispatcher
+    *dispatcher
         .process
         .resident_ets
         .as_mut()
         .expect("selected ETS point holder")
         .stage = ResidentEtsStage::Ready;
     dispatcher.process.x_regs[0] = outer_input;
-    dispatcher.process.pending_dynamic_apply_ready_result = Some(ready_result);
+    dispatcher
+        .process
+        .cold
+        .ensure_mut()
+        .pending_dynamic_apply_ready_result = Some(ready_result);
     assert!(matches!(
         dispatcher.try_intercept_selected_ets_point("ets", "all", 0, false),
         Some(Ok(DispatchStep::Continue))
@@ -3485,6 +3511,7 @@ fn dynamic_apply_ready_targets_restore_their_prepublished_x0_result() {
     assert!(
         dispatcher
             .process
+            .cold
             .pending_dynamic_apply_ready_result
             .is_none()
     );
@@ -4073,13 +4100,14 @@ fn prebody_process_call_keeps_expanded_apply_roots_without_a_future() {
     assert!(!dispatcher.process.has_parked_direct_process_bif_trap());
     dispatcher.finish_selected_dynamic_apply_outer(&step);
     assert!(dispatcher.process.pending_dynamic_apply_replay);
-    assert_eq!(dispatcher.process.pending_dynamic_apply_outer.len(), 1);
+    assert_eq!(dispatcher.process.cold.pending_dynamic_apply_outer.len(), 1);
     assert_eq!(
-        dispatcher.process.pending_dynamic_apply_outer[0].roots,
+        dispatcher.process.cold.pending_dynamic_apply_outer[0].roots,
         outer
     );
     let holder = dispatcher
         .process
+        .cold
         .parked_direct_process_bif_trap
         .as_ref()
         .unwrap();
@@ -4089,6 +4117,7 @@ fn prebody_process_call_keeps_expanded_apply_roots_without_a_future() {
     dispatcher.save_dispatch_module();
     let holder = dispatcher
         .process
+        .cold
         .parked_direct_process_bif_trap
         .as_ref()
         .unwrap();
@@ -4105,7 +4134,11 @@ fn prebody_process_call_keeps_expanded_apply_roots_without_a_future() {
         stopped,
         Err(InterpError::Yielded { resume_ip: 0 })
     ));
-    let holder = process.parked_direct_process_bif_trap.as_ref().unwrap();
+    let holder = process
+        .cold
+        .parked_direct_process_bif_trap
+        .as_ref()
+        .unwrap();
     assert_eq!(holder.stage, ParkedResidentProcessBifTrapStage::BeforeBody);
     assert_eq!(
         process
@@ -4171,7 +4204,7 @@ fn dynamic_apply_retains_outer_during_direct_process_settlement() {
             step
         };
         assert!(process.pending_dynamic_apply_replay);
-        assert_eq!(process.pending_dynamic_apply_outer.len(), 1);
+        assert_eq!(process.cold.pending_dynamic_apply_outer.len(), 1);
         assert_eq!(process.x_regs[0], target);
         let Err(InterpError::ProcessBifSettlementReady) = step else {
             unreachable!("the original direct completion is retained");
@@ -4203,7 +4236,7 @@ fn dynamic_apply_retains_outer_during_direct_process_settlement() {
         assert_eq!(result, expected[0]);
         assert_eq!(&process.x_regs[..3], &expected);
         assert!(!process.pending_dynamic_apply_replay);
-        assert!(process.pending_dynamic_apply_outer.is_empty());
+        assert!(process.cold.pending_dynamic_apply_outer.is_empty());
     }
 }
 
@@ -5531,7 +5564,12 @@ fn map_query_missing_label_preserves_the_published_destination_prefix() {
     assert_eq!(process.x_regs[1], published);
     assert_eq!(process.x_regs[2], untouched);
     assert!(process.resident_get_map_elements.is_none());
-    assert!(process.pending_resident_exception_materialization.is_none());
+    assert!(
+        process
+            .cold
+            .pending_resident_exception_materialization
+            .is_none()
+    );
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -5587,7 +5625,12 @@ fn map_query_badmatch_retry_survives_running_root_inventory_without_replay() {
         .finish_resident_exception_materialization(second, exception)
         .unwrap();
     assert!(process.resident_get_map_elements.is_none());
-    assert!(process.pending_resident_exception_materialization.is_none());
+    assert!(
+        process
+            .cold
+            .pending_resident_exception_materialization
+            .is_none()
+    );
     assert!(process.has_resident_exception());
     assert_eq!(process.ip, 0);
 }
@@ -5779,7 +5822,12 @@ fn map_update_failure_label_restores_destination_and_retires_holder() {
     assert_eq!(process.ip, 23);
     assert_eq!(process.x_regs[0], original);
     assert!(process.resident_map_update.is_none());
-    assert!(process.pending_resident_exception_materialization.is_none());
+    assert!(
+        process
+            .cold
+            .pending_resident_exception_materialization
+            .is_none()
+    );
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -5824,7 +5872,12 @@ fn map_update_badkey_exception_retry_preserves_rightmost_resident_offender() {
     process
         .retry_map_update_exception_materialization(first)
         .unwrap();
-    assert!(process.pending_resident_exception_materialization.is_none());
+    assert!(
+        process
+            .cold
+            .pending_resident_exception_materialization
+            .is_none()
+    );
     assert!(matches!(
         process
             .resident_map_update
@@ -5844,7 +5897,12 @@ fn map_update_badkey_exception_retry_preserves_rightmost_resident_offender() {
         .finish_resident_exception_materialization(second, exception)
         .unwrap();
     assert!(process.resident_map_update.is_none());
-    assert!(process.pending_resident_exception_materialization.is_none());
+    assert!(
+        process
+            .cold
+            .pending_resident_exception_materialization
+            .is_none()
+    );
     assert!(process.has_resident_exception());
     assert_eq!(process.x_regs[0], original);
     assert_eq!(process.ip, 0);
@@ -5894,7 +5952,12 @@ fn map_update_badkey_selects_effective_activated_key_and_abort_retires_holder() 
         .abort_resident_exception_materialization(exception)
         .unwrap();
     assert!(process.resident_map_update.is_none());
-    assert!(process.pending_resident_exception_materialization.is_none());
+    assert!(
+        process
+            .cold
+            .pending_resident_exception_materialization
+            .is_none()
+    );
     assert_eq!(process.x_regs[0], original);
     assert_eq!(process.ip, 0);
 }
@@ -7979,7 +8042,12 @@ fn writable_postappend_exception_retry_preserves_holder_then_retires_once() {
     process
         .retry_writable_exception_materialization(first)
         .unwrap();
-    assert!(process.pending_resident_exception_materialization.is_none());
+    assert!(
+        process
+            .cold
+            .pending_resident_exception_materialization
+            .is_none()
+    );
     let holder = process.resident_writable_construction.as_ref().unwrap();
     assert_eq!(holder.phase_one_writer, original_writer);
     let ResidentWritableConstructionStage::PostAppendFailure {
@@ -10702,13 +10770,13 @@ fn debugger_inspection_awaiting_process_bif_trap() {
         )
         .unwrap();
 
-    process.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap::new_boxed(
-        crate::ParkedResidentProcessBifTrapInner {
+    process.cold.ensure_mut().parked_direct_process_bif_trap = Some(
+        ParkedResidentProcessBifTrap::new_boxed(crate::ParkedResidentProcessBifTrapInner {
             call,
             stage: ParkedResidentProcessBifTrapStage::Awaiting,
             fallback: None,
-        },
-    ));
+        }),
+    );
 
     assert_eq!(process.debugger_x_count(&process_bifs).unwrap(), 1);
 
@@ -11002,7 +11070,7 @@ fn debugger_inspection_post_body_settlement() {
             )
             .unwrap();
 
-        process.pending_process_bif_completion = Some(
+        process.cold.ensure_mut().pending_process_bif_completion = Some(
             crate::ResidentProcessBifCompletionOwner::new_boxed(ResidentProcessBifCompletion {
                 call,
                 invocation: ResidentStatelessBifInvocation::NotHandled,
@@ -11069,7 +11137,7 @@ fn debugger_inspection_post_body_settlement() {
         let mut process2 = make_process();
         process2.seed_activated_dispatch_module(&module);
         let ret_val2 = proof.small(88).unwrap();
-        process2.completed_return = Some(
+        process2.cold.ensure_mut().completed_return = Some(
             crate::resident::port::ResidentCompletedReturnOwner::new_boxed(
                 crate::ResidentCompletedReturnHolder {
                     root: ret_val2,
@@ -11180,7 +11248,7 @@ fn debugger_inspection_post_body_settlement() {
             )
             .unwrap();
 
-        process.parked_direct_process_bif_trap =
+        process.cold.ensure_mut().parked_direct_process_bif_trap =
             Some(crate::ParkedResidentProcessBifTrap::new_boxed(
                 crate::ParkedResidentProcessBifTrapInner {
                     call,

@@ -6,7 +6,7 @@ impl ProcessImpl {
     /// Withdraw only immutable stage sources into the operation's admitted seat.
     pub(super) fn withdraw_ets_stage_source(&mut self) {
         let holder = self.resident_ets.as_mut().expect("admitted ETS holder");
-        let stage = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let stage = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
             ResidentEtsClearRetirementOwner::fill(
                 &mut holder.retirement_token,
@@ -51,7 +51,7 @@ impl ProcessImpl {
         let budget = usize::try_from(self.fcalls).unwrap_or(usize::MAX).min(64);
         self.fcalls = self.fcalls.saturating_sub(budget as i32);
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::FixationBuild { receipt, ready, .. } = &mut holder.stage else {
+        let ResidentEtsStage::FixationBuild { receipt, ready, .. } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         match holder.registry.advance_fixation(receipt, budget) {
@@ -63,7 +63,7 @@ impl ProcessImpl {
             Err(Rejection::Stale) => {
                 let retry = receipt.retry_request();
                 self.withdraw_ets_stage_source();
-                self.resident_ets.as_mut().expect("admitted holder").stage =
+                *self.resident_ets.as_mut().expect("admitted holder").stage =
                     ResidentEtsStage::FixationBuild {
                         receipt: retry,
                         displaced: None,
@@ -73,7 +73,7 @@ impl ProcessImpl {
             }
             Err(Rejection::SystemLimit) => {
                 self.withdraw_ets_stage_source();
-                self.resident_ets.as_mut().expect("admitted holder").stage =
+                *self.resident_ets.as_mut().expect("admitted holder").stage =
                     ResidentEtsStage::SystemLimit;
                 Ok(())
             }
@@ -93,7 +93,7 @@ impl ProcessImpl {
             receipt,
             displaced,
             ready: true,
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -106,7 +106,7 @@ impl ProcessImpl {
             Err(Rejection::Stale) => {
                 let retry = receipt.retry_request();
                 self.withdraw_ets_stage_source();
-                self.resident_ets.as_mut().expect("admitted holder").stage =
+                *self.resident_ets.as_mut().expect("admitted holder").stage =
                     ResidentEtsStage::FixationBuild {
                         receipt: retry,
                         displaced: None,
@@ -115,7 +115,7 @@ impl ProcessImpl {
             }
             Err(failure @ (Rejection::Badarg | Rejection::SystemLimit)) => {
                 self.withdraw_ets_stage_source();
-                self.resident_ets.as_mut().expect("admitted holder").stage =
+                *self.resident_ets.as_mut().expect("admitted holder").stage =
                     if failure == Rejection::SystemLimit {
                         ResidentEtsStage::SystemLimit
                     } else {

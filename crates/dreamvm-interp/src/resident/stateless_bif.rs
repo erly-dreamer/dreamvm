@@ -2783,7 +2783,7 @@ impl ProcessImpl {
             || holder.exception.is_some()
             || holder.once_terminal.is_some()
             || self.x_regs.is_empty()
-            || self.parked_direct_process_bif_trap.is_some()
+            || self.cold.parked_direct_process_bif_trap.is_some()
             || self.direct_tail_return_pending
             || self.direct_tail_return_after_yielding
             || self.terminate_on_resume

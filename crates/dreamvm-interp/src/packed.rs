@@ -881,7 +881,11 @@ impl Dispatcher<'_, '_, '_> {
                 PackedOpcode::UpdateRecord => {
                     if !mod_state.literal_vm_matches
                         || self.process.resident_operand.is_some()
-                        || self.process.resident_put_record.is_some()
+                        || self
+                            .process
+                            .cold
+                            .as_opt()
+                            .is_some_and(|cold| cold.resident_put_record.is_some())
                     {
                         return Ok(executed);
                     }
@@ -934,7 +938,12 @@ impl Dispatcher<'_, '_, '_> {
                         return Ok(executed);
                     };
                     let key = if opcode == PackedOpcode::SelectVal {
-                        if self.process.resident_select_val.is_some() {
+                        if self
+                            .process
+                            .cold
+                            .as_opt()
+                            .is_some_and(|cold| cold.resident_select_val.is_some())
+                        {
                             return Ok(executed);
                         }
                         if !mod_state.literal_vm_matches
@@ -1244,11 +1253,10 @@ impl Dispatcher<'_, '_, '_> {
                         || dispatch_trace_enabled
                         || !has_code_server
                         || !burst_call_idle
-                        || self.process.pending_callable_admission.is_some()
-                        || self
-                            .process
-                            .pending_resident_exception_materialization
-                            .is_some()
+                        || self.process.cold.as_opt().is_some_and(|cold| {
+                            cold.pending_callable_admission.is_some()
+                                || cold.pending_resident_exception_materialization.is_some()
+                        })
                     {
                         return Ok(executed);
                     }
@@ -1825,7 +1833,7 @@ impl Dispatcher<'_, '_, '_> {
         resume_ip: usize,
     ) -> Option<crate::resident::stateless_prepare::FittingMapUpdate> {
         if self.process.resident_operand.is_some()
-            || self.process.resident_lexical_semantic.identity.is_some()
+            || self.process.resident_lexical_semantic.identity().is_some()
             || !self.proc_ctx.as_ref().is_some_and(|ctx| {
                 ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
                     semantic.workspace.is_clear() && !semantic.workspace.has_instruction_barrier()

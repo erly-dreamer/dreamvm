@@ -371,6 +371,7 @@ pub(super) struct NativeLocalCallEntryCommit {
     source: InstructionSource,
     observed: u64,
     next: core::num::NonZeroU64,
+    inner_spare: Option<Box<[NativeLocalCallControlInner; 1]>>,
 }
 /// Transient qualification of an unpaid retained user call. It owns no
 /// alternate process state; the candidate owns its original entry request.
@@ -467,17 +468,73 @@ impl NativeLocalCallEntryRequest {
     }
 }
 #[derive(Default)]
-pub(super) struct NativeLocalCallControl {
+pub(super) struct NativeLocalCallControlInner {
     next: Option<core::num::NonZeroU64>,
     pub(super) active: Option<NativeLocalCallState>,
     pub(super) bank: Option<NativeIntegerBank>,
     pub(super) pending_external: Option<NativeExternalCallerAttachmentBox>,
     external_spare: Option<NativeExternalCallerAttachmentBox>,
+}
+const EMPTY_NATIVE_LOCAL_CALL_CONTROL_INNER: NativeLocalCallControlInner =
+    NativeLocalCallControlInner {
+        next: None,
+        active: None,
+        bank: None,
+        pending_external: None,
+        external_spare: None,
+    };
+#[derive(Default)]
+pub(super) struct NativeLocalCallControl {
+    inner: Option<Box<[NativeLocalCallControlInner; 1]>>,
     pub(super) retained_call_frames: usize,
     pub(super) retained_stack_caller_banks: usize,
     pub(super) native_return_trace_frames: usize,
 }
+impl core::ops::Deref for NativeLocalCallControl {
+    type Target = NativeLocalCallControlInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self.inner.as_ref() {
+            Some(inner) => &inner[0],
+            None => &EMPTY_NATIVE_LOCAL_CALL_CONTROL_INNER,
+        }
+    }
+}
+impl core::ops::DerefMut for NativeLocalCallControl {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self
+            .inner
+            .get_or_insert_with(|| Box::new([NativeLocalCallControlInner::default()]))[0]
+    }
+}
 impl NativeLocalCallControl {
+    fn try_alloc_inner() -> Option<Box<[NativeLocalCallControlInner; 1]>> {
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(1).ok()?;
+        if storage.capacity() != 1 {
+            return None;
+        }
+        storage.push(NativeLocalCallControlInner::default());
+        storage.into_boxed_slice().try_into().ok()
+    }
+
+    pub(super) fn try_ensure_inner(
+        &mut self,
+    ) -> Result<&mut NativeLocalCallControlInner, NativeLocalCallEntryRefusal> {
+        if self.inner.is_none() {
+            self.inner =
+                Some(Self::try_alloc_inner().ok_or(NativeLocalCallEntryRefusal::Allocation)?);
+        }
+        Ok(&mut self.inner.as_mut().expect("inner admitted above")[0])
+    }
+
+    #[inline]
+    pub(super) fn inner_mut_opt(&mut self) -> Option<&mut NativeLocalCallControlInner> {
+        self.inner.as_mut().map(|inner| &mut inner[0])
+    }
+
     pub(super) fn frozen_bank(&self) -> Option<(&NativeIntegerBank, usize)> {
         let bank = self.bank.as_ref()?;
         if !bank.frozen {
@@ -1140,12 +1197,13 @@ impl ProcessImpl {
         &mut self,
         retirement: Box<dyn NativeExternalCallerRetirement>,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
-        if let Some(spare) = &mut self.native_local_call.external_spare {
+        let inner = self.native_local_call.try_ensure_inner()?;
+        if let Some(spare) = &mut inner.external_spare {
             spare.retirement = Some(retirement);
         } else {
-            self.native_local_call.external_spare = Some(
-                NativeExternalCallerAttachmentBox::try_new(Some(retirement))?,
-            );
+            inner.external_spare = Some(NativeExternalCallerAttachmentBox::try_new(Some(
+                retirement,
+            ))?);
         }
         Ok(())
     }
@@ -1275,6 +1333,7 @@ impl ProcessImpl {
                 .as_ref()
                 .is_none_or(|holder| holder.prebody_request.is_none())
             && !self
+                .cold
                 .parked_direct_process_bif_trap
                 .as_ref()
                 .is_some_and(|holder| {
@@ -2023,7 +2082,7 @@ impl Dispatcher<'_, '_, '_> {
             let proof = dreamvm_term::execution_word_proof();
             let bank = NativeIntegerBank::try_new(capacity, proof.nil(), proof.non_value())
                 .ok_or(NativeLocalCallEntryRefusal::Allocation)?;
-            self.process.native_local_call.bank = Some(bank);
+            self.process.native_local_call.try_ensure_inner()?.bank = Some(bank);
         }
         if let Some(retirement) = retirement {
             self.process
@@ -2569,10 +2628,16 @@ impl Dispatcher<'_, '_, '_> {
             },
             offset: InstructionOffset::new(target_ip),
         };
+        let inner_spare = if self.process.native_local_call.inner.is_none() {
+            Some(NativeLocalCallControl::try_alloc_inner()?)
+        } else {
+            None
+        };
         Some(NativeLocalCallEntryCommit {
             source,
             observed,
             next,
+            inner_spare,
         })
     }
 
@@ -2585,7 +2650,11 @@ impl Dispatcher<'_, '_, '_> {
             source,
             observed,
             next,
+            inner_spare,
         } = commit;
+        if self.process.native_local_call.inner.is_none() {
+            self.process.native_local_call.inner = inner_spare;
+        }
         assert_eq!(
             self.process
                 .native_local_call
@@ -3051,14 +3120,16 @@ impl NativeLocalCallLoan<'_, '_> {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
         let process = &mut *self.process;
-        let child = process
+        let inner = process
             .native_local_call
+            .inner_mut_opt()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        let child = inner
             .external_spare
             .as_mut()
             .and_then(|attachment| attachment.bank.as_mut())
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-        let bank = process
-            .native_local_call
+        let bank = inner
             .bank
             .as_mut()
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
@@ -3320,7 +3391,7 @@ impl NativeLocalCallLoan<'_, '_> {
             .as_ref()
             .is_none_or(|bank| bank.parents.len() != capacity)
         {
-            self.process.native_local_call.bank = Some(
+            self.process.native_local_call.try_ensure_inner()?.bank = Some(
                 NativeIntegerBank::try_new(capacity, self.heap.nil(), self.heap.non_value())
                     .ok_or(NativeLocalCallEntryRefusal::Allocation)?,
             );
@@ -4973,7 +5044,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
             && self.gates.resident_stateless_bif().is_none()
             && self.selected_call_trace.is_none()
             && self.gates.selected_completed_call_trace_entry().is_none()
-            && self.resident_lexical_semantic.identity.is_none()
+            && self.resident_lexical_semantic.identity().is_none()
     }
 
     /// Bind one successful canonical probe to its original CallExt source.
@@ -5080,7 +5151,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         if self.gates.resident_stateless_bif().is_some()
             || self.selected_call_trace.is_some()
             || self.gates.selected_completed_call_trace_entry().is_some()
-            || self.resident_lexical_semantic.identity.is_some()
+            || self.resident_lexical_semantic.identity().is_some()
         {
             return Ok(None);
         }
@@ -5140,7 +5211,7 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
             || self.gates.resident_stateless_bif().is_some()
             || self.selected_call_trace.is_some()
             || self.gates.selected_completed_call_trace_entry().is_some()
-            || self.resident_lexical_semantic.identity.is_some()
+            || self.resident_lexical_semantic.identity().is_some()
         {
             return Ok(None);
         }
@@ -5316,7 +5387,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .gates
                 .selected_completed_call_trace_entry()
                 .is_some()
-            || self.process.resident_lexical_semantic.identity.is_some()
+            || self.process.resident_lexical_semantic.identity().is_some()
             || vm.debugger_attachment_active()
         {
             return None;

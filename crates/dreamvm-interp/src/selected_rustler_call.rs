@@ -100,17 +100,25 @@ impl ProcessImpl {
         capability: dreamvm_resources::LoadedResourceCallCapability,
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_direct_process_bif_invocation(call, current_owner)?;
-        if self.resident_rustler_call.is_some() || selected.arity as usize != call.argument_count {
+        if self.cold.resident_rustler_call.is_some()
+            || selected.arity as usize != call.argument_count
+        {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
         let generation = self
             .next_resident_stateless_bif_generation
             .ok_or(ResidentStatelessBifFailure::GenerationExhausted)?;
+        if self.cold.try_ensure_mut().is_none() {
+            return Err(ResidentStatelessBifFailure::HolderAllocation);
+        }
         self.next_resident_stateless_bif_generation = generation
             .get()
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
-        self.resident_rustler_call = Some(ResidentRustlerCallHolder::new_boxed(
+        self.cold
+            .as_mut_opt()
+            .expect("ProcessImplCold ensured above")
+            .resident_rustler_call = Some(ResidentRustlerCallHolder::new_boxed(
             ResidentRustlerCallHolderInner {
                 generation,
                 bif: call.bif,
@@ -139,7 +147,7 @@ impl ProcessImpl {
         Option<dreamvm_process::process_bif::SelectedRustlerCall>,
         ResidentStatelessBifFailure,
     > {
-        let Some(holder) = self.resident_rustler_call.as_ref() else {
+        let Some(holder) = self.cold.resident_rustler_call.as_ref() else {
             return Ok(None);
         };
         self.validate_direct_process_bif_invocation(call, current_owner)?;
@@ -157,8 +165,9 @@ impl ProcessImpl {
         call: &ResidentProcessBifCall,
     ) -> Result<&mut ResidentRustlerCallHolder, ResidentStatelessBifFailure> {
         self.validate_direct_process_bif_call(call)?;
-        self.resident_rustler_call
-            .as_mut()
+        self.cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_rustler_call.as_mut())
             .filter(|holder| holder.matches(call))
             .ok_or(ResidentStatelessBifFailure::StaleRequest)
     }
@@ -628,7 +637,11 @@ impl ProcessImpl {
         }
         // Authored arguments remain in the existing execution root inventory
         // until the catchable exception terminal is admitted.
-        drop(self.resident_rustler_call.take());
+        drop(
+            self.cold
+                .as_mut_opt()
+                .and_then(|cold| cold.resident_rustler_call.take()),
+        );
         Ok(())
     }
 
@@ -656,16 +669,30 @@ impl ProcessImpl {
         &mut self,
         request: dreamvm_error::RustlerCallResumeRequest,
     ) -> Result<(), ResidentStatelessBifFailure> {
-        let parked = self
-            .parked_direct_process_bif_trap
-            .as_ref()
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        if parked.stage != ParkedResidentProcessBifTrapStage::Awaiting {
-            return Err(ResidentStatelessBifFailure::StaleRequest);
+        {
+            let parked = self
+                .cold
+                .parked_direct_process_bif_trap
+                .as_ref()
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            if parked.stage != ParkedResidentProcessBifTrapStage::Awaiting {
+                return Err(ResidentStatelessBifFailure::StaleRequest);
+            }
+            self.validate_direct_process_bif_call(&parked.call)?;
         }
-        self.validate_direct_process_bif_call(&parked.call)?;
-        let holder = self
-            .resident_rustler_call
+        let cold = self
+            .cold
+            .as_mut_opt()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let crate::ProcessImplCold {
+            parked_direct_process_bif_trap,
+            resident_rustler_call,
+            ..
+        } = cold;
+        let parked = parked_direct_process_bif_trap
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let holder = resident_rustler_call
             .as_mut()
             .filter(|holder| {
                 holder.generation == request.generation() && holder.matches(&parked.call)
@@ -681,10 +708,7 @@ impl ProcessImpl {
                 unreachable!()
             };
             holder.stage = ResidentRustlerCallStage::DirtySeatReady { arguments, work };
-            self.parked_direct_process_bif_trap
-                .as_mut()
-                .expect("a validated seat receipt retains its parked call")
-                .stage = ParkedResidentProcessBifTrapStage::RustlerReady;
+            parked.stage = ParkedResidentProcessBifTrapStage::RustlerReady;
             return Ok(());
         }
         let ResidentRustlerCallStage::DirtyWaiting { receiver } = &holder.stage else {
@@ -727,43 +751,51 @@ impl ProcessImpl {
                 work,
             },
         };
-        self.parked_direct_process_bif_trap
-            .as_mut()
-            .expect("a validated Rustler receipt retains its parked call")
-            .stage = ParkedResidentProcessBifTrapStage::RustlerReady;
+        parked.stage = ParkedResidentProcessBifTrapStage::RustlerReady;
         Ok(())
     }
 
     /// Validate the restored Rustler purpose before republishing its caller.
     #[doc(hidden)]
     pub fn finish_parked_rustler_call_resume(&self) -> bool {
-        let Some(parked) = self.parked_direct_process_bif_trap.as_ref() else {
+        let Some(parked) = self.cold.parked_direct_process_bif_trap.as_ref() else {
             return false;
         };
         parked.stage == ParkedResidentProcessBifTrapStage::RustlerReady
-            && self.resident_rustler_call.as_ref().is_some_and(|holder| {
-                holder.matches(&parked.call)
-                    && matches!(
-                        holder.stage,
-                        ResidentRustlerCallStage::CallbackComplete { .. }
-                            | ResidentRustlerCallStage::DirtySeatReady { .. }
-                            | ResidentRustlerCallStage::DirtySeatDeferred { .. }
-                    )
-            })
+            && self
+                .cold
+                .resident_rustler_call
+                .as_ref()
+                .is_some_and(|holder| {
+                    holder.matches(&parked.call)
+                        && matches!(
+                            holder.stage,
+                            ResidentRustlerCallStage::CallbackComplete { .. }
+                                | ResidentRustlerCallStage::DirtySeatReady { .. }
+                                | ResidentRustlerCallStage::DirtySeatDeferred { .. }
+                        )
+                })
     }
 
     /// Retire a failed worker receipt while its original inputs remain roots.
     #[doc(hidden)]
     pub fn retire_failed_parked_rustler_call(&mut self) {
-        let Some(parked) = self.parked_direct_process_bif_trap.as_ref() else {
-            return;
-        };
-        if self
-            .resident_rustler_call
+        let should_retire = self
+            .cold
+            .parked_direct_process_bif_trap
             .as_ref()
-            .is_some_and(|holder| holder.matches(&parked.call))
-        {
-            drop(self.resident_rustler_call.take());
+            .is_some_and(|parked| {
+                self.cold
+                    .resident_rustler_call
+                    .as_ref()
+                    .is_some_and(|holder| holder.matches(&parked.call))
+            });
+        if should_retire {
+            drop(
+                self.cold
+                    .as_mut_opt()
+                    .and_then(|cold| cold.resident_rustler_call.take()),
+            );
         }
     }
 }
@@ -981,7 +1013,8 @@ impl ProcessImpl {
     #[doc(hidden)]
     pub fn retire_installed_resident_rustler_terminal(&mut self) {
         debug_assert!(matches!(
-            self.resident_rustler_call
+            self.cold
+                .resident_rustler_call
                 .as_ref()
                 .map(|holder| &holder.stage),
             Some(ResidentRustlerCallStage::Terminal {
@@ -990,7 +1023,11 @@ impl ProcessImpl {
                 ..
             })
         ));
-        drop(self.resident_rustler_call.take());
+        drop(
+            self.cold
+                .as_mut_opt()
+                .and_then(|cold| cold.resident_rustler_call.take()),
+        );
     }
 }
 

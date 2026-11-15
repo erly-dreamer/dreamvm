@@ -334,7 +334,7 @@ impl ProcessImpl {
         )>,
         ResidentStatelessBifFailure,
     > {
-        let Some(holder) = &self.parked_direct_process_bif_trap else {
+        let Some(holder) = &self.cold.parked_direct_process_bif_trap else {
             return Ok(None);
         };
         let call = &holder.call;
@@ -696,8 +696,8 @@ impl ProcessImpl {
     /// Retain a completed return before its first complete-root detach admission.
     #[doc(hidden)]
     pub fn retain_completed_return(&mut self, root: ProcessWord) {
-        assert!(self.completed_return.is_none());
-        self.completed_return = Some(ResidentCompletedReturnOwner::new_boxed(
+        assert!(self.cold.completed_return.is_none());
+        self.cold.ensure_mut().completed_return = Some(ResidentCompletedReturnOwner::new_boxed(
             ResidentCompletedReturnHolder {
                 root,
                 detach: None,
@@ -708,7 +708,7 @@ impl ProcessImpl {
 
     #[doc(hidden)]
     pub fn completed_return_installed(&self) -> bool {
-        self.completed_return.is_some()
+        self.cold.completed_return.is_some()
     }
 
     pub(crate) fn withdraw_resident_init_notification(&mut self) {
@@ -875,6 +875,7 @@ impl ProcessImpl {
     #[doc(hidden)]
     pub fn completed_return_source_installed(&self) -> Result<bool, ResidentStatelessBifFailure> {
         Ok(self
+            .cold
             .completed_return
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?
@@ -920,8 +921,9 @@ impl ProcessImpl {
         ResidentStatelessBifFailure,
     > {
         let holder = self
-            .completed_return
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.completed_return.as_mut())
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.detach.is_some() || holder.source.is_some() {
             return Err(ResidentStatelessBifFailure::StaleRequest);
@@ -940,8 +942,9 @@ impl ProcessImpl {
         use_detach: impl FnOnce(&mut dreamvm_gc::ProcessOwnedTermCohortDetachSession) -> R,
     ) -> Result<R, ResidentStatelessBifFailure> {
         Ok(use_detach(
-            self.completed_return
-                .as_mut()
+            self.cold
+                .as_mut_opt()
+                .and_then(|cold| cold.completed_return.as_mut())
                 .and_then(|holder| holder.detach.as_mut())
                 .ok_or(ResidentStatelessBifFailure::StaleRequest)?,
         ))
@@ -951,8 +954,9 @@ impl ProcessImpl {
     pub fn take_completed_return_source_detach(
         &mut self,
     ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentStatelessBifFailure> {
-        self.completed_return
-            .as_mut()
+        self.cold
+            .as_mut_opt()
+            .and_then(|cold| cold.completed_return.as_mut())
             .and_then(|holder| holder.detach.take())
             .ok_or(ResidentStatelessBifFailure::StaleRequest)
     }
@@ -963,8 +967,9 @@ impl ProcessImpl {
         cohort: dreamvm_term::OwnedTermCohort,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let holder = self
-            .completed_return
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.completed_return.as_mut())
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.detach.is_some() || holder.source.is_some() || cohort.len() != 1 {
             return Err(ResidentStatelessBifFailure::StaleRequest);
@@ -977,12 +982,16 @@ impl ProcessImpl {
     pub fn take_completed_return_source(
         &mut self,
     ) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
-        let source = self
+        let cold = self
+            .cold
+            .as_mut_opt()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let source = cold
             .completed_return
             .as_mut()
             .and_then(|holder| holder.source.take())
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        self.completed_return = None;
+        cold.completed_return = None;
         Ok(source)
     }
 
@@ -1727,7 +1736,7 @@ impl ProcessImpl {
         };
         let destination_is_valid =
             self.prepared_operand_destination_matches(call.destination, call.prepared_destination);
-        if self.parked_direct_process_bif_trap.is_some()
+        if self.cold.parked_direct_process_bif_trap.is_some()
             || self.direct_tail_return_pending
             || self.direct_tail_return_after_yielding
             || call.has_failure_branch()
@@ -1739,13 +1748,13 @@ impl ProcessImpl {
         {
             return Err((ResidentStatelessBifFailure::StaleRequest, call));
         }
-        self.parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap::new_boxed(
-            ParkedResidentProcessBifTrapInner {
+        self.cold.ensure_mut().parked_direct_process_bif_trap = Some(
+            ParkedResidentProcessBifTrap::new_boxed(ParkedResidentProcessBifTrapInner {
                 call,
                 stage: ParkedResidentProcessBifTrapStage::Awaiting,
                 fallback: None,
-            },
-        ));
+            }),
+        );
         Ok(())
     }
 
@@ -1753,7 +1762,8 @@ impl ProcessImpl {
     #[doc(hidden)]
     #[must_use]
     pub fn has_parked_direct_process_bif_trap(&self) -> bool {
-        self.parked_direct_process_bif_trap
+        self.cold
+            .parked_direct_process_bif_trap
             .as_ref()
             .is_some_and(|holder| {
                 !matches!(
@@ -1771,7 +1781,7 @@ impl ProcessImpl {
     /// consumed through [`Self::finish_parked_direct_process_bif_resume`].
     #[doc(hidden)]
     pub fn abort_parked_direct_process_bif_trap(&mut self) -> bool {
-        let Some(holder) = self.parked_direct_process_bif_trap.as_ref() else {
+        let Some(holder) = self.cold.parked_direct_process_bif_trap.as_ref() else {
             return false;
         };
         assert_eq!(
@@ -1779,7 +1789,9 @@ impl ProcessImpl {
             ParkedResidentProcessBifTrapStage::Awaiting,
             "a committed process-BIF destination cannot be aborted"
         );
-        drop(self.parked_direct_process_bif_trap.take());
+        if let Some(cold) = self.cold.as_mut_opt() {
+            drop(cold.parked_direct_process_bif_trap.take());
+        }
         true
     }
 
@@ -1790,7 +1802,7 @@ impl ProcessImpl {
     /// exposes its ordinary IP or tail-return continuation.
     #[doc(hidden)]
     pub fn publish_parked_trap_return_build(&mut self, result: dreamvm_gc::ProcessBuiltTerm) {
-        if let Some(holder) = self.parked_direct_process_bif_trap.as_ref() {
+        if let Some(holder) = self.cold.parked_direct_process_bif_trap.as_ref() {
             assert_eq!(
                 holder.stage,
                 ParkedResidentProcessBifTrapStage::Awaiting,
@@ -1806,11 +1818,14 @@ impl ProcessImpl {
         let Self {
             x_regs,
             ip,
-            parked_direct_process_bif_trap,
+            cold,
             direct_tail_return_pending,
             ..
         } = self;
-        let Some(holder) = parked_direct_process_bif_trap.as_mut() else {
+        let Some(holder) = cold
+            .as_mut_opt()
+            .and_then(|cold| cold.parked_direct_process_bif_trap.as_mut())
+        else {
             result.publish_into(
                 x_regs
                     .first_mut()
@@ -1844,7 +1859,7 @@ impl ProcessImpl {
     /// Publish a completed trap exception against its saved direct call.
     #[doc(hidden)]
     pub fn publish_parked_trap_exception(&mut self, exception: ResidentException) {
-        if let Some(holder) = self.parked_direct_process_bif_trap.as_ref() {
+        if let Some(holder) = self.cold.parked_direct_process_bif_trap.as_ref() {
             assert_eq!(
                 holder.stage,
                 ParkedResidentProcessBifTrapStage::Awaiting,
@@ -1858,7 +1873,7 @@ impl ProcessImpl {
         }
         let Self {
             exception: destination,
-            parked_direct_process_bif_trap,
+            cold,
             ..
         } = self;
         assert!(
@@ -1866,7 +1881,10 @@ impl ProcessImpl {
             "resident exception publication cannot overwrite a live holder"
         );
         *destination = Some(exception);
-        if let Some(holder) = parked_direct_process_bif_trap.as_mut() {
+        if let Some(holder) = cold
+            .as_mut_opt()
+            .and_then(|cold| cold.parked_direct_process_bif_trap.as_mut())
+        {
             holder.stage = ParkedResidentProcessBifTrapStage::Raised;
         }
     }
@@ -1881,7 +1899,7 @@ impl ProcessImpl {
         &self,
         terminal: dreamvm_error::ResumeContextTerminal,
     ) -> Result<bool, ResidentStatelessBifFailure> {
-        let Some(holder) = self.parked_direct_process_bif_trap.as_ref() else {
+        let Some(holder) = self.cold.parked_direct_process_bif_trap.as_ref() else {
             return Ok(false);
         };
         use dreamvm_error::ResumeContextTerminal as Terminal;
@@ -1918,7 +1936,7 @@ impl ProcessImpl {
     pub fn validate_parked_direct_process_bif_return_prepublication(
         &self,
     ) -> Result<bool, ResidentStatelessBifFailure> {
-        let Some(holder) = self.parked_direct_process_bif_trap.as_ref() else {
+        let Some(holder) = self.cold.parked_direct_process_bif_trap.as_ref() else {
             return Ok(false);
         };
         if holder.stage != ParkedResidentProcessBifTrapStage::Awaiting
@@ -1943,7 +1961,10 @@ impl ProcessImpl {
     /// become visible.
     #[doc(hidden)]
     pub fn finish_parked_direct_process_bif_resume(&mut self) -> bool {
-        self.parked_direct_process_bif_trap.take().is_some()
+        self.cold
+            .as_mut_opt()
+            .and_then(|cold| cold.parked_direct_process_bif_trap.take())
+            .is_some()
     }
 
     /// Install one direct yielding continuation over the existing X prefix.

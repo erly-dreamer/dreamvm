@@ -651,6 +651,7 @@ impl ProcessImpl {
     ) -> Result<bool, ResidentStatelessBifFailure> {
         self.validate_direct_port_call(request)?;
         Ok(self
+            .cold
             .resident_port_source
             .as_ref()
             .is_some_and(|holder| holder.source.is_some()))
@@ -658,8 +659,15 @@ impl ProcessImpl {
 
     #[doc(hidden)]
     pub fn cancel_direct_port_source(&mut self) {
-        contain_inline_owned_drop(self.resident_port_source.take());
-        contain_inline_owned_drop(self.parked_port_request.take());
+        let (source, parked) = match self.cold.as_mut_opt() {
+            Some(cold) => (
+                cold.resident_port_source.take(),
+                cold.parked_port_request.take(),
+            ),
+            None => (None, None),
+        };
+        contain_inline_owned_drop(source);
+        contain_inline_owned_drop(parked);
     }
 
     /// Park the original port recipe without decoding or publishing its effect.
@@ -669,10 +677,11 @@ impl ProcessImpl {
         request: ResidentPortSettlementRequest,
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_direct_port_call(&request)?;
-        if self.parked_port_request.is_some() {
+        if self.cold.parked_port_request.is_some() {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        self.parked_port_request = Some(ParkedPortRequestOwner::new_boxed(request));
+        self.cold.ensure_mut().parked_port_request =
+            Some(ParkedPortRequestOwner::new_boxed(request));
         Ok(())
     }
 
@@ -683,7 +692,7 @@ impl ProcessImpl {
         argument: usize,
     ) -> Result<bool, ResidentStatelessBifFailure> {
         self.validate_direct_port_call(request)?;
-        match self.resident_port_source.as_ref() {
+        match self.cold.resident_port_source.as_ref() {
             Some(holder)
                 if holder.resume_ip != request.resume_ip || holder.argument != argument =>
             {
@@ -712,7 +721,7 @@ impl ProcessImpl {
             Ok(detach) => detach,
             Err(failure) => return Ok(Err(failure)),
         };
-        self.resident_port_source = Some(ResidentPortSourceOwner::new_boxed(
+        self.cold.ensure_mut().resident_port_source = Some(ResidentPortSourceOwner::new_boxed(
             ResidentPortSourceHolder {
                 resume_ip: request.resume_ip,
                 argument,
@@ -731,8 +740,9 @@ impl ProcessImpl {
     ) -> Result<R, ResidentStatelessBifFailure> {
         self.validate_direct_port_call(request)?;
         let detach = self
-            .resident_port_source
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_port_source.as_mut())
             .and_then(|holder| holder.detach.as_mut())
             .and_then(ResidentPortSourceStage::as_detach_mut)
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
@@ -746,8 +756,9 @@ impl ProcessImpl {
     ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentStatelessBifFailure> {
         self.validate_direct_port_call(request)?;
         let holder = self
-            .resident_port_source
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_port_source.as_mut())
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if !matches!(holder.detach, Some(ResidentPortSourceStage::Detaching(_))) {
             return Err(ResidentStatelessBifFailure::StaleRequest);
@@ -769,8 +780,9 @@ impl ProcessImpl {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
         let holder = self
-            .resident_port_source
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_port_source.as_mut())
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.detach.is_some() || holder.source.is_some() {
             return Err(ResidentStatelessBifFailure::StaleRequest);
@@ -785,12 +797,15 @@ impl ProcessImpl {
         request: &ResidentPortSettlementRequest,
     ) -> Result<Option<dreamvm_term::OwnedTerm>, ResidentStatelessBifFailure> {
         self.validate_direct_port_call(request)?;
-        let Some(holder) = self.resident_port_source.as_mut() else {
+        let Some(cold) = self.cold.as_mut_opt() else {
+            return Ok(None);
+        };
+        let Some(holder) = cold.resident_port_source.as_mut() else {
             return Ok(None);
         };
         let source = holder.source.take();
         if source.is_some() {
-            self.resident_port_source = None;
+            cold.resident_port_source = None;
         }
         Ok(source)
     }
@@ -812,14 +827,14 @@ impl ProcessImpl {
         if let Err(failure) = self.validate_direct_port_call(request) {
             return Err((failure, result));
         }
-        if self.resident_port_source.is_some() {
+        if self.cold.resident_port_source.is_some() {
             return Err((ResidentStatelessBifFailure::StaleRequest, result));
         }
         let mut result = result;
         let literal_area_admissions = result.take_literal_area_admission_custody();
         let mut root = self.nil_word;
         result.publish_into(&mut root);
-        self.resident_port_source = Some(ResidentPortSourceOwner::new_boxed(
+        self.cold.ensure_mut().resident_port_source = Some(ResidentPortSourceOwner::new_boxed(
             ResidentPortSourceHolder {
                 resume_ip: request.resume_ip,
                 argument: usize::MAX,
@@ -853,8 +868,9 @@ impl ProcessImpl {
             return Err((failure, armed));
         }
         let mut holder = self
-            .resident_port_source
-            .take()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_port_source.take())
             .expect("qualified original source");
         let Some(ResidentPortSourceStage::PreparedOpenResult(result)) = holder.detach.take() else {
             unreachable!("qualified original result stage");
@@ -868,7 +884,7 @@ impl ProcessImpl {
         armed: &ArmedResidentPortSettlementRequest,
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_direct_port_call(&armed.request)?;
-        let Some(holder) = self.resident_port_source.as_ref() else {
+        let Some(holder) = self.cold.resident_port_source.as_ref() else {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         };
         if holder.resume_ip != armed.request.resume_ip
@@ -916,7 +932,11 @@ impl ProcessImpl {
         };
         // This holder contains only the exact inventoried result word. Its
         // original build owners were already retired before the start episode.
-        drop(self.resident_port_source.take());
+        drop(
+            self.cold
+                .as_mut_opt()
+                .and_then(|cold| cold.resident_port_source.take()),
+        );
         self.commit_direct_port_word(armed, word);
         Ok(())
     }

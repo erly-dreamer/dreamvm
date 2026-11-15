@@ -663,7 +663,10 @@ impl ProcessImpl {
         }
 
         if self.resident_map_update.is_some()
-            || self.pending_resident_exception_materialization.is_some()
+            || self
+                .cold
+                .pending_resident_exception_materialization
+                .is_some()
             || !matches!(
                 operation,
                 ResidentMapUpdateOperation::Assoc | ResidentMapUpdateOperation::Exact
@@ -1621,7 +1624,7 @@ impl ProcessImpl {
         if site == ResidentStatelessBifSite::CallExt
             && !tail
             && self.gates.resident_stateless_bif().is_none()
-            && self.pending_dynamic_apply_outer.is_empty()
+            && self.cold.pending_dynamic_apply_outer.is_empty()
         {
             return self.prepare_resident_stateless_bif_inline_x_prefix(
                 bif,

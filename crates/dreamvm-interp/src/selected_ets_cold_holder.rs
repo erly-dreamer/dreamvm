@@ -3,45 +3,48 @@
 //! Moving an owner between active and parked folds preserves its allocation
 //! and every inventoried coordinate. Empty processes allocate no holder.
 
-use super::{ResidentEtsFailure, ResidentEtsHolder};
+use super::ResidentEtsHolder;
+use crate::resident::ets::{
+    ResidentEtsCounterSourceRetirementBox, ResidentEtsPaginationBox, ResidentEtsStageBox,
+    SelectedEtsDeletePublicationBox, SelectedEtsInsertCancellationBox,
+    SelectedEtsPatternMatchWorkspaceBox, SelectedTraceMatchCompileWorkspaceBox,
+};
 
 #[derive(Default)]
-pub(super) struct ResidentEtsOwner(Vec<ResidentEtsHolder>);
+pub(super) struct ResidentEtsOwner(Option<Box<[ResidentEtsHolder; 1]>>);
 
 impl ResidentEtsOwner {
-    pub(super) fn try_admit() -> Result<Self, ResidentEtsFailure> {
-        let mut backing = Vec::new();
-        backing
-            .try_reserve_exact(1)
-            .map_err(|_| ResidentEtsFailure::Allocation)?;
-        Ok(Self(backing))
-    }
-
-    pub(super) fn install(&mut self, holder: ResidentEtsHolder) {
-        assert!(self.0.is_empty() && self.0.capacity() >= 1);
-        self.0.push(holder);
+    pub(super) fn from_reserved(
+        reserved: crate::resident::ets::ReservedRetirementBox<ResidentEtsHolder>,
+        holder: ResidentEtsHolder,
+    ) -> Self {
+        Self(Some(reserved.fill(holder)))
     }
 
     pub(super) fn is_some(&self) -> bool {
-        !self.0.is_empty()
+        self.0.is_some()
     }
     pub(super) fn is_none(&self) -> bool {
-        self.0.is_empty()
+        self.0.is_none()
     }
     pub(super) fn as_ref(&self) -> Option<&ResidentEtsHolder> {
-        self.0.first()
+        self.0.as_ref().map(|boxed| &boxed[0])
     }
     pub(super) fn as_mut(&mut self) -> Option<&mut ResidentEtsHolder> {
-        self.0.first_mut()
+        self.0.as_mut().map(|boxed| &mut boxed[0])
     }
     pub(super) fn iter(&self) -> std::slice::Iter<'_, ResidentEtsHolder> {
-        self.0.iter()
+        self.0
+            .as_ref()
+            .map_or_else(|| [].iter(), |boxed| boxed.iter())
     }
     pub(super) fn iter_mut(&mut self) -> std::slice::IterMut<'_, ResidentEtsHolder> {
-        self.0.iter_mut()
+        self.0
+            .as_mut()
+            .map_or_else(|| [].iter_mut(), |boxed| boxed.iter_mut())
     }
     pub(super) fn take(&mut self) -> Option<Self> {
-        self.is_some().then(|| core::mem::take(self))
+        self.0.take().map(|boxed| Self(Some(boxed)))
     }
 }
 
@@ -65,36 +68,35 @@ pub(super) struct CancellationSources {
     owner: super::ExecutionModuleDispatchBorrow,
     registry: std::sync::Arc<super::ResidentEtsRegistry>,
     detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
-    batch: Option<super::selected_ets_insert::CancellationSources>,
-    compile: Option<super::SelectedTraceMatchCompileWorkspace>,
-    object_compile: Option<super::SelectedTraceMatchCompileWorkspace>,
+    batch: Option<SelectedEtsInsertCancellationBox>,
+    compile: Option<SelectedTraceMatchCompileWorkspaceBox>,
+    object_compile: Option<SelectedTraceMatchCompileWorkspaceBox>,
     program: Option<std::sync::Arc<super::SelectedTraceMatchProgram>>,
-    evaluation: Option<dreamvm_ets::SelectedEtsPatternMatchWorkspace>,
+    evaluation: Option<SelectedEtsPatternMatchWorkspaceBox>,
     candidate: Option<dreamvm_term::OwnedTerm>,
     retired: Option<dreamvm_term::OwnedTerm>,
     results: Vec<dreamvm_term::OwnedTerm>,
-    counter: Option<super::ResidentEtsCounterSourceRetirement>,
+    counter: Option<ResidentEtsCounterSourceRetirementBox>,
     table: Option<std::sync::Arc<super::ResidentEtsTable>>,
-    publication: Option<super::selected_ets_delete::Publication>,
-    pagination: Option<super::ResidentEtsPagination>,
-    stage: super::ResidentEtsStage,
+    publication: Option<SelectedEtsDeletePublicationBox>,
+    pagination: Option<ResidentEtsPaginationBox>,
+    stage: ResidentEtsStageBox,
 }
+
+const _: () = assert!(core::mem::size_of::<CancellationSources>() <= 512);
 
 impl CancellationSources {
     fn withdraw(holder: &mut ResidentEtsHolder) -> Self {
         let detach = holder
             .source_detach
             .take()
-            .map(|(_, session)| session.into_cancellation());
-        let batch = holder
-            .insert_batch
-            .take()
-            .map(super::selected_ets_insert::Batch::into_cancellation);
-        let counter =
-            holder
-                .counter
-                .as_mut()
-                .map(|counter| super::ResidentEtsCounterSourceRetirement {
+            .map(|boxed| boxed.into_inner().1.into_cancellation());
+        let batch = holder.insert_batch.take().map(|boxed| {
+            SelectedEtsInsertCancellationBox::new_boxed(boxed.into_inner().into_cancellation())
+        });
+        let counter = holder.counter.as_mut().map(|counter| {
+            ResidentEtsCounterSourceRetirementBox::new_boxed(
+                super::ResidentEtsCounterSourceRetirement {
                     match_compile: None,
                     match_program: None,
                     match_candidate: None,
@@ -110,7 +112,13 @@ impl CancellationSources {
                         .as_mut()
                         .map(|decode| core::mem::take(&mut decode.values)),
                     original_integers: Some(core::mem::take(&mut counter.original_integers)),
-                });
+                },
+            )
+        });
+        let stage = ResidentEtsStageBox::new_boxed(core::mem::replace(
+            &mut *holder.stage,
+            super::ResidentEtsStage::Badarg,
+        ));
         Self {
             owner: holder.owner.shared_dispatch_borrow(),
             registry: std::sync::Arc::clone(&holder.registry),
@@ -127,7 +135,7 @@ impl CancellationSources {
             table: holder.select_delete_table.take(),
             publication: holder.select_delete.take(),
             pagination: holder.pagination.take(),
-            stage: core::mem::replace(&mut holder.stage, super::ResidentEtsStage::Badarg),
+            stage,
         }
     }
 
@@ -171,7 +179,7 @@ impl CancellationSources {
             record(detach.retire());
         }
         if let Some(batch) = batch {
-            record(batch.retire());
+            record(batch.into_inner().retire());
         }
         retire!(compile);
         retire!(object_compile);
@@ -200,7 +208,7 @@ impl CancellationSources {
             retire!(page);
         }
         retire!(publication);
-        record(super::retire_resident_ets_source_stage(stage));
+        record(super::retire_resident_ets_source_stage(stage.into_inner()));
         retire!(table);
         retire!(owner);
         retire!(registry);
@@ -217,10 +225,11 @@ impl super::ProcessImpl {
 
     pub(super) fn cancel_ets_holders_from(&mut self, retained: usize) {
         self.cancel_current_ets_holder();
-        while self.parked_resident_ets_folds.len() > retained {
+        while self.cold.parked_resident_ets_folds.len() > retained {
             let mut owner = self
-                .parked_resident_ets_folds
-                .pop()
+                .cold
+                .as_mut_opt()
+                .and_then(|cold| cold.parked_resident_ets_folds.pop())
                 .expect("a crossed fold retains its owner");
             self.cancel_ets_owner(&mut owner);
         }
@@ -237,7 +246,9 @@ impl super::ProcessImpl {
                 .pending_ets_clear_retirement
                 .take()
                 .expect("a loaned token is retained by its postlease receipt");
-            assert!(token.generation == holder.generation && token.resume_ip == holder.resume_ip);
+            assert!(
+                token.generation() == holder.generation && token.resume_ip() == holder.resume_ip
+            );
             token
         };
         assert!(token.cancellation.is_none());
@@ -256,30 +267,30 @@ pub(crate) struct CancellationSourcesOwnerFlight {
     owner: super::ExecutionModuleDispatchBorrow,
     registry: std::sync::Arc<super::ResidentEtsRegistry>,
     detach: Option<dreamvm_gc::ProcessOwnedTermCohortDetachCancellation>,
-    batch: Option<super::selected_ets_insert::CancellationSources>,
-    compile: Option<super::SelectedTraceMatchCompileWorkspace>,
-    object_compile: Option<super::SelectedTraceMatchCompileWorkspace>,
+    batch: Option<SelectedEtsInsertCancellationBox>,
+    compile: Option<SelectedTraceMatchCompileWorkspaceBox>,
+    object_compile: Option<SelectedTraceMatchCompileWorkspaceBox>,
     program: Option<std::sync::Arc<super::SelectedTraceMatchProgram>>,
-    evaluation: Option<dreamvm_ets::SelectedEtsPatternMatchWorkspace>,
+    evaluation: Option<SelectedEtsPatternMatchWorkspaceBox>,
     candidate: Option<dreamvm_term::OwnedTerm>,
     retired: Option<dreamvm_term::OwnedTerm>,
     results: Vec<dreamvm_term::OwnedTerm>,
-    counter:
-        crate::resident_owner_transfer::Flight<Option<super::ResidentEtsCounterSourceRetirement>>,
+    counter: crate::resident_owner_transfer::Flight<Option<ResidentEtsCounterSourceRetirementBox>>,
     table: Option<std::sync::Arc<super::ResidentEtsTable>>,
-    publication: Option<super::selected_ets_delete::Publication>,
-    pagination: Option<super::ResidentEtsPagination>,
-    stage: crate::resident_owner_transfer::Flight<super::ResidentEtsStage>,
+    publication: Option<SelectedEtsDeletePublicationBox>,
+    pagination: Option<ResidentEtsPaginationBox>,
+    stage: crate::resident_owner_transfer::Flight<ResidentEtsStageBox>,
 }
+const _: () = assert!(core::mem::size_of::<CancellationSourcesOwnerFlight>() <= 512);
 impl crate::resident_owner_transfer::Custody for CancellationSources {
     type Flight = CancellationSourcesOwnerFlight;
     type Forward = (
-        crate::resident_owner_transfer::Forward<Option<super::ResidentEtsCounterSourceRetirement>>,
-        crate::resident_owner_transfer::Forward<super::ResidentEtsStage>,
+        crate::resident_owner_transfer::Forward<Option<ResidentEtsCounterSourceRetirementBox>>,
+        crate::resident_owner_transfer::Forward<ResidentEtsStageBox>,
     );
     type Inverse = (
-        crate::resident_owner_transfer::Inverse<Option<super::ResidentEtsCounterSourceRetirement>>,
-        crate::resident_owner_transfer::Inverse<super::ResidentEtsStage>,
+        crate::resident_owner_transfer::Inverse<Option<ResidentEtsCounterSourceRetirementBox>>,
+        crate::resident_owner_transfer::Inverse<ResidentEtsStageBox>,
     );
     fn prepare(
         &self,
@@ -290,12 +301,12 @@ impl crate::resident_owner_transfer::Custody for CancellationSources {
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
         let (counter_forward, counter_inverse) = <Option<
-            super::ResidentEtsCounterSourceRetirement,
+            ResidentEtsCounterSourceRetirementBox,
         > as crate::resident_owner_transfer::Custody>::prepare(
             &self.counter, scope, lease
         )?;
         let (stage_forward, stage_inverse) =
-            <super::ResidentEtsStage as crate::resident_owner_transfer::Custody>::prepare(
+            <ResidentEtsStageBox as crate::resident_owner_transfer::Custody>::prepare(
                 &self.stage,
                 scope,
                 lease,
@@ -310,9 +321,9 @@ impl crate::resident_owner_transfer::Custody for CancellationSources {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let counter_storage = <Option<super::ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.counter, scope, lease)?;
+        let counter_storage = <Option<ResidentEtsCounterSourceRetirementBox> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.counter, scope, lease)?;
         let stage_storage =
-            <super::ResidentEtsStage as crate::resident_owner_transfer::Custody>::prepare_restore(
+            <ResidentEtsStageBox as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.stage,
                 scope,
                 lease,
@@ -324,8 +335,8 @@ impl crate::resident_owner_transfer::Custody for CancellationSources {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        <Option<super::ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::validate_restore(&source.counter, scope, lease)?;
-        <super::ResidentEtsStage as crate::resident_owner_transfer::Custody>::validate_restore(
+        <Option<ResidentEtsCounterSourceRetirementBox> as crate::resident_owner_transfer::Custody>::validate_restore(&source.counter, scope, lease)?;
+        <ResidentEtsStageBox as crate::resident_owner_transfer::Custody>::validate_restore(
             &source.stage,
             scope,
             lease,
@@ -352,7 +363,24 @@ impl crate::resident_owner_transfer::Custody for CancellationSources {
             pagination,
             stage,
         } = self;
-        CancellationSourcesOwnerFlight { owner, registry, detach, batch, compile, object_compile, program, evaluation, candidate, retired, results, counter: <Option<super::ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::withdraw(counter, counter_storage), table, publication, pagination, stage: <super::ResidentEtsStage as crate::resident_owner_transfer::Custody>::withdraw(stage, stage_storage) }
+        CancellationSourcesOwnerFlight {
+            owner,
+            registry,
+            detach,
+            batch,
+            compile,
+            object_compile,
+            program,
+            evaluation,
+            candidate,
+            retired,
+            results,
+            counter: <Option<ResidentEtsCounterSourceRetirementBox> as crate::resident_owner_transfer::Custody>::withdraw(counter, counter_storage),
+            table,
+            publication,
+            pagination,
+            stage: <ResidentEtsStageBox as crate::resident_owner_transfer::Custody>::withdraw(stage, stage_storage),
+        }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         let (counter_storage, stage_storage) = storage;
@@ -374,17 +402,34 @@ impl crate::resident_owner_transfer::Custody for CancellationSources {
             pagination,
             stage,
         } = source;
-        CancellationSources { owner, registry, detach, batch, compile, object_compile, program, evaluation, candidate, retired, results, counter: <Option<super::ResidentEtsCounterSourceRetirement> as crate::resident_owner_transfer::Custody>::restore(counter, counter_storage), table, publication, pagination, stage: <super::ResidentEtsStage as crate::resident_owner_transfer::Custody>::restore(stage, stage_storage) }
+        CancellationSources {
+            owner,
+            registry,
+            detach,
+            batch,
+            compile,
+            object_compile,
+            program,
+            evaluation,
+            candidate,
+            retired,
+            results,
+            counter: <Option<ResidentEtsCounterSourceRetirementBox> as crate::resident_owner_transfer::Custody>::restore(counter, counter_storage),
+            table,
+            publication,
+            pagination,
+            stage: <ResidentEtsStageBox as crate::resident_owner_transfer::Custody>::restore(stage, stage_storage),
+        }
     }
 }
 
 pub(crate) struct ResidentEtsOwnerOwnerFlight(
-    crate::resident_owner_transfer::Flight<Vec<ResidentEtsHolder>>,
+    crate::resident_owner_transfer::Flight<Option<Box<[ResidentEtsHolder; 1]>>>,
 );
 impl crate::resident_owner_transfer::Custody for ResidentEtsOwner {
     type Flight = ResidentEtsOwnerOwnerFlight;
-    type Forward = (crate::resident_owner_transfer::Forward<Vec<ResidentEtsHolder>>,);
-    type Inverse = (crate::resident_owner_transfer::Inverse<Vec<ResidentEtsHolder>>,);
+    type Forward = (crate::resident_owner_transfer::Forward<Option<Box<[ResidentEtsHolder; 1]>>>,);
+    type Inverse = (crate::resident_owner_transfer::Inverse<Option<Box<[ResidentEtsHolder; 1]>>>,);
     fn prepare(
         &self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -393,10 +438,9 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsOwner {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let (f0_forward, f0_inverse) =
-            <Vec<ResidentEtsHolder> as crate::resident_owner_transfer::Custody>::prepare(
-                &self.0, scope, lease,
-            )?;
+        let (f0_forward, f0_inverse) = <Option<Box<[ResidentEtsHolder; 1]>> as crate::resident_owner_transfer::Custody>::prepare(
+            &self.0, scope, lease,
+        )?;
         Ok(((f0_forward,), (f0_inverse,)))
     }
     fn prepare_restore(
@@ -404,10 +448,9 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsOwner {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let f0_storage =
-            <Vec<ResidentEtsHolder> as crate::resident_owner_transfer::Custody>::prepare_restore(
-                &source.0, scope, lease,
-            )?;
+        let f0_storage = <Option<Box<[ResidentEtsHolder; 1]>> as crate::resident_owner_transfer::Custody>::prepare_restore(
+            &source.0, scope, lease,
+        )?;
         Ok((f0_storage,))
     }
     fn validate_restore(
@@ -415,7 +458,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsOwner {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        <Vec<ResidentEtsHolder> as crate::resident_owner_transfer::Custody>::validate_restore(
+        <Option<Box<[ResidentEtsHolder; 1]>> as crate::resident_owner_transfer::Custody>::validate_restore(
             &source.0, scope, lease,
         )?;
         Ok(())
@@ -424,7 +467,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsOwner {
         let (f0_storage,) = storage;
         let ResidentEtsOwner(f0) = self;
         ResidentEtsOwnerOwnerFlight(
-            <Vec<ResidentEtsHolder> as crate::resident_owner_transfer::Custody>::withdraw(
+            <Option<Box<[ResidentEtsHolder; 1]>> as crate::resident_owner_transfer::Custody>::withdraw(
                 f0, f0_storage,
             ),
         )
@@ -433,7 +476,7 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsOwner {
         let (f0_storage,) = storage;
         let ResidentEtsOwnerOwnerFlight(f0) = source;
         ResidentEtsOwner(
-            <Vec<ResidentEtsHolder> as crate::resident_owner_transfer::Custody>::restore(
+            <Option<Box<[ResidentEtsHolder; 1]>> as crate::resident_owner_transfer::Custody>::restore(
                 f0, f0_storage,
             ),
         )

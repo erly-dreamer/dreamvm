@@ -248,7 +248,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         {
-            if self.process.resident_select_val.is_none()
+            if self
+                .process
+                .cold
+                .as_opt()
+                .is_none_or(|cold| cold.resident_select_val.is_none())
                 && cases.len() >= DreamModule::SELECT_VAL_INDEX_MIN_CASES
                 && module
                     .module()
@@ -279,7 +283,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     return Ok(DispatchStep::Continue);
                 }
             }
-            if self.process.resident_select_val.is_none()
+            if self
+                .process
+                .cold
+                .as_opt()
+                .is_none_or(|cold| cold.resident_select_val.is_none())
                 && !cases.is_empty()
                 && cases
                     .iter()

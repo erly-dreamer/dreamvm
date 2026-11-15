@@ -130,7 +130,7 @@ impl ProcessImpl {
     /// Capture the canonical current source after a completed scheduler effect.
     #[doc(hidden)]
     pub fn completed_transaction_source(&self) -> Option<dreamvm_ir::InstructionSource> {
-        if self.pending_process_bif_completion.is_some()
+        if self.cold.pending_process_bif_completion.is_some()
             || self.has_resident_exception()
             || self.is_direct_tail_return_pending()
         {

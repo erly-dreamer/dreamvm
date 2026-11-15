@@ -190,7 +190,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             return Err(SelectedTracePatternSourceFailure::StaleRequest.into());
         }
 
-        if let Some(pending) = self.process.pending_module_activation_retry.as_ref()
+        if let Some(pending) = self.process.cold.pending_module_activation_retry.as_ref()
             && pending.operation == ModuleActivationRetryOperation::TracePattern
         {
             if pending.retry.is_some() {
@@ -985,8 +985,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     None => None,
                 }
             };
-            assert!(self.process.pending_on_load_trace_retirement.is_none());
-            self.process.pending_on_load_trace_retirement = retirement.map(|r| Box::new([r]));
+            assert!(self.process.cold.pending_on_load_trace_retirement.is_none());
+            if let Some(r) = retirement {
+                self.process
+                    .cold
+                    .ensure_mut()
+                    .pending_on_load_trace_retirement = Some(Box::new([r]));
+            }
             if let Err(incident) = permission {
                 self.process.retain_resident_code_mutation_retirement(
                     ResidentCodeMutationRetirement::Incident(incident),
@@ -1015,10 +1020,15 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     );
                 }
                 assert!(
-                    self.process.pending_on_load_trace_retirement.is_none(),
+                    self.process.cold.pending_on_load_trace_retirement.is_none(),
                     "slot retires the prior on-load source before another update"
                 );
-                self.process.pending_on_load_trace_retirement = retirement.map(|r| Box::new([r]));
+                if let Some(r) = retirement {
+                    self.process
+                        .cold
+                        .ensure_mut()
+                        .pending_on_load_trace_retirement = Some(Box::new([r]));
+                }
                 let dispatch = holder.plan.dispatch;
                 let match_count = holder.plan.match_count;
                 self.process.selected_trace_pattern_compile = Some(holder);
@@ -1029,7 +1039,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
                 match self.finish_selected_trace_pattern(module, arity, dispatch, match_count) {
                     Ok(DispatchStep::Continue)
-                        if self.process.pending_on_load_trace_retirement.is_some()
+                        if self.process.cold.pending_on_load_trace_retirement.is_some()
                             || self
                                 .process
                                 .gates

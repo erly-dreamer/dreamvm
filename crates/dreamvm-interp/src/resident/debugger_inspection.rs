@@ -248,8 +248,9 @@ impl ProcessImpl {
         if self.direct_tail_return_pending
             || self.terminate_on_resume
             || self.resume_via_sentinel_return
-            || self.completed_return.is_some()
+            || self.cold.completed_return.is_some()
             || self
+                .cold
                 .parked_direct_process_bif_trap
                 .as_ref()
                 .is_some_and(|h| h.stage == ParkedResidentProcessBifTrapStage::Returned)
@@ -286,7 +287,7 @@ impl ProcessImpl {
         {
             return Ok(holder.arguments.len());
         }
-        if let Some(completion) = self.pending_process_bif_completion.as_ref() {
+        if let Some(completion) = self.cold.pending_process_bif_completion.as_ref() {
             return Ok(completion.call.argument_count);
         }
         if self.hibernate_park == Some(HibernateParkKind::Mfa) {
@@ -396,7 +397,7 @@ impl ProcessImpl {
         if index >= self.debugger_x_count(process_bifs)? {
             return Ok(None);
         }
-        if let Some(holder) = self.completed_return.as_ref() {
+        if let Some(holder) = self.cold.completed_return.as_ref() {
             if index == 0 {
                 return pin_slot(scope, holder.root, maximum_words, pins).map(Some);
             }
@@ -406,6 +407,7 @@ impl ProcessImpl {
             || self.terminate_on_resume
             || self.resume_via_sentinel_return
             || self
+                .cold
                 .parked_direct_process_bif_trap
                 .as_ref()
                 .is_some_and(|h| h.stage == ParkedResidentProcessBifTrapStage::Returned)
@@ -459,7 +461,7 @@ impl ProcessImpl {
                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
             return pin_slot(scope, word, maximum_words, pins).map(Some);
         }
-        if let Some(completion) = self.pending_process_bif_completion.as_ref() {
+        if let Some(completion) = self.cold.pending_process_bif_completion.as_ref() {
             let word = match completion.call.materialized_target {
                 Some(_) => {
                     let holder = self
@@ -604,8 +606,9 @@ impl ProcessImpl {
             || self.direct_tail_return_pending
             || self.terminate_on_resume
             || self.resume_via_sentinel_return
-            || self.completed_return.is_some()
+            || self.cold.completed_return.is_some()
             || self
+                .cold
                 .parked_direct_process_bif_trap
                 .as_ref()
                 .is_some_and(|h| h.stage == ParkedResidentProcessBifTrapStage::Returned);

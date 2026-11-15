@@ -240,8 +240,47 @@ impl<T: Custody, const N: usize> Custody for Box<[T; N]> {
     }
 }
 
+impl<T: Custody> Custody for crate::resident::ets::ReservedRetirementBox<T> {
+    type Flight = crate::resident::ets::ReservedRetirementBox<T::Flight>;
+    type Forward = crate::resident::ets::ReservedRetirementBox<T::Flight>;
+    type Inverse = crate::resident::ets::ReservedRetirementBox<T>;
+    fn prepare(
+        &self,
+        _scope: &mut ProcessTermScope<'_>,
+        _lease: &SchedulerTermLease,
+    ) -> Result<(Self::Forward, Self::Inverse), Refusal> {
+        let forward = crate::resident::ets::ReservedRetirementBox::try_reserve()
+            .map_err(|_| Refusal::Allocation)?;
+        let inverse = crate::resident::ets::ReservedRetirementBox::try_reserve()
+            .map_err(|_| Refusal::Allocation)?;
+        Ok((forward, inverse))
+    }
+    fn prepare_restore(
+        _source: &Self::Flight,
+        _scope: &mut ProcessTermScope<'_>,
+        _lease: &SchedulerTermLease,
+    ) -> Result<Self::Inverse, Refusal> {
+        crate::resident::ets::ReservedRetirementBox::try_reserve().map_err(|_| Refusal::Allocation)
+    }
+    fn validate_restore(
+        _source: &Self::Flight,
+        _scope: &mut ProcessTermScope<'_>,
+        _lease: &SchedulerTermLease,
+    ) -> Result<(), Refusal> {
+        Ok(())
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        drop(self);
+        storage
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        drop(source);
+        storage
+    }
+}
+
 macro_rules! cold_custody_box {
-    ($(#[$meta:meta])* $vis:vis struct $Name:ident($inner_vis:vis $Inner:ty);) => {
+    ($(#[$meta:meta])* $vis:vis struct $Name:ident($inner_vis:vis $Inner:ty $(,)?);) => {
         $(#[$meta])*
         $vis struct $Name($inner_vis Box<[$Inner; 1]>);
 
@@ -335,7 +374,7 @@ macro_rules! cold_custody_box {
 pub(crate) use cold_custody_box;
 
 macro_rules! cold_plain_box {
-    ($(#[$meta:meta])* $vis:vis struct $Name:ident($inner_vis:vis $Inner:ty);) => {
+    ($(#[$meta:meta])* $vis:vis struct $Name:ident($inner_vis:vis $Inner:ty $(,)?);) => {
         $(#[$meta])*
         $vis struct $Name($inner_vis Box<[$Inner; 1]>);
 
@@ -389,6 +428,131 @@ macro_rules! cold_plain_box {
     };
 }
 pub(crate) use cold_plain_box;
+
+pub(crate) struct ColdVec<T>(pub(crate) Option<Box<[Vec<T>; 1]>>);
+
+impl<T> ColdVec<T> {
+    pub(crate) const fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        if let Some(inner) = self.0.as_mut() {
+            inner[0].clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<T> {
+        self.0.as_mut().and_then(|inner| inner[0].pop())
+    }
+
+    pub(crate) fn try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        if self.0.is_none() {
+            let mut slot = Vec::new();
+            slot.try_reserve_exact(1)?;
+            slot.push(Vec::new());
+            self.0 = Some(
+                slot.into_boxed_slice()
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!("singleton ColdVec box")),
+            );
+        }
+        self.0.as_mut().expect("ColdVec box initialized")[0].try_reserve(additional)
+    }
+
+    pub(crate) fn push(&mut self, value: T) {
+        self.0.get_or_insert_with(|| Box::new([Vec::new()]))[0].push(value);
+    }
+}
+
+impl<T> core::ops::Deref for ColdVec<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        match self.0.as_ref() {
+            Some(inner) => inner[0].as_slice(),
+            None => &[],
+        }
+    }
+}
+
+impl<T> core::ops::DerefMut for ColdVec<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [T] {
+        match self.0.as_mut() {
+            Some(inner) => inner[0].as_mut_slice(),
+            None => &mut [],
+        }
+    }
+}
+
+impl<'a, T> IntoIterator for &'a ColdVec<T> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        (**self).iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut ColdVec<T> {
+    type Item = &'a mut T;
+    type IntoIter = core::slice::IterMut<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        (**self).iter_mut()
+    }
+}
+
+impl<T: Custody> Custody for ColdVec<T> {
+    type Flight = ColdVec<T::Flight>;
+    type Forward = <Option<Box<[Vec<T>; 1]>> as Custody>::Forward;
+    type Inverse = <Option<Box<[Vec<T>; 1]>> as Custody>::Inverse;
+
+    fn prepare(
+        &self,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<(Self::Forward, Self::Inverse), Refusal> {
+        <Option<Box<[Vec<T>; 1]>> as Custody>::prepare(&self.0, scope, lease)
+    }
+
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<Self::Inverse, Refusal> {
+        <Option<Box<[Vec<T>; 1]>> as Custody>::prepare_restore(&source.0, scope, lease)
+    }
+
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), Refusal> {
+        <Option<Box<[Vec<T>; 1]>> as Custody>::validate_restore(&source.0, scope, lease)
+    }
+
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        ColdVec(<Option<Box<[Vec<T>; 1]>> as Custody>::withdraw(
+            self.0, storage,
+        ))
+    }
+
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        ColdVec(<Option<Box<[Vec<T>; 1]>> as Custody>::restore(
+            source.0, storage,
+        ))
+    }
+}
 
 impl Custody for dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace {
     type Flight = dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspaceTransfer;

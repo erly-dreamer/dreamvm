@@ -12,18 +12,20 @@ impl ProcessImpl {
         module: Atom,
     ) {
         assert!(
-            self.pending_module_activation_retry.is_none(),
+            self.cold.pending_module_activation_retry.is_none(),
             "one process owns at most one module-activation retry"
         );
-        self.pending_module_activation_retry = Some(PendingModuleActivationRetryOwner::new_boxed(
-            PendingModuleActivationRetry {
+        let ip = self.ip;
+        let original_x0 = self.x_regs.first().cloned();
+        self.cold.ensure_mut().pending_module_activation_retry = Some(
+            PendingModuleActivationRetryOwner::new_boxed(PendingModuleActivationRetry {
                 retry: Some(ModuleMutationRetryObservation::Activation(retry)),
                 operation,
                 module,
-                instruction_ip: self.ip,
-                original_x0: self.x_regs.first().cloned(),
-            },
-        ));
+                instruction_ip: ip,
+                original_x0,
+            }),
+        );
     }
 
     pub(crate) fn park_code_permission_retry(
@@ -32,22 +34,26 @@ impl ProcessImpl {
         operation: ModuleActivationRetryOperation,
         module: Atom,
     ) {
-        assert!(self.pending_module_activation_retry.is_none());
-        self.pending_module_activation_retry = Some(PendingModuleActivationRetryOwner::new_boxed(
-            PendingModuleActivationRetry {
+        assert!(self.cold.pending_module_activation_retry.is_none());
+        let ip = self.ip;
+        let original_x0 = self.x_regs.first().cloned();
+        self.cold.ensure_mut().pending_module_activation_retry = Some(
+            PendingModuleActivationRetryOwner::new_boxed(PendingModuleActivationRetry {
                 retry: Some(ModuleMutationRetryObservation::Permission(retry)),
                 operation,
                 module,
-                instruction_ip: self.ip,
-                original_x0: self.x_regs.first().cloned(),
-            },
-        ));
+                instruction_ip: ip,
+                original_x0,
+            }),
+        );
     }
 
     /// Move the exact reservation observation into the scheduler trap slot.
     #[doc(hidden)]
     pub fn take_module_activation_retry_future(&mut self) -> Option<dreamvm_process::TrapFuture> {
         let retry = self
+            .cold
+            .as_mut_opt()?
             .pending_module_activation_retry
             .as_mut()?
             .retry
@@ -67,7 +73,9 @@ impl ProcessImpl {
     /// Consume a retry whose scheduler trap publication failed.
     #[doc(hidden)]
     pub fn cancel_module_activation_retry(&mut self) {
-        self.pending_module_activation_retry = None;
+        if let Some(cold) = self.cold.as_mut_opt() {
+            cold.pending_module_activation_retry = None;
+        }
     }
 
     /// Keep a dynamic apply instruction's replay inputs in the ordinary X
@@ -76,8 +84,9 @@ impl ProcessImpl {
     /// activation wait to the scheduler.
     pub(crate) fn rebase_module_activation_retry_on_registers(&mut self) {
         let pending = self
-            .pending_module_activation_retry
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.pending_module_activation_retry.as_mut())
             .expect("dynamic apply rebase follows an activation reservation");
         assert!(
             pending.retry.is_some(),
@@ -89,7 +98,7 @@ impl ProcessImpl {
     /// Whether a parked trap is an internal module-activation wait.
     #[doc(hidden)]
     pub fn has_pending_module_activation_retry(&self) -> bool {
-        self.pending_module_activation_retry.is_some()
+        self.cold.pending_module_activation_retry.is_some()
     }
 
     /// Whether a retained `code:load_binary/3` hard purge has finished its
@@ -101,7 +110,8 @@ impl ProcessImpl {
     /// stay owned by this process.
     #[doc(hidden)]
     pub fn has_retained_load_binary_signal_barrier(&self) -> bool {
-        self.pending_load_binary_purge
+        self.cold
+            .pending_load_binary_purge
             .as_ref()
             .is_some_and(|pending| {
                 matches!(
@@ -115,17 +125,24 @@ impl ProcessImpl {
     }
 
     pub(crate) fn restore_module_activation_retry_x0(&mut self) {
-        let Some(pending) = self.pending_module_activation_retry.as_mut() else {
-            return;
+        let x0 = {
+            let Some(pending) = self
+                .cold
+                .as_mut_opt()
+                .and_then(|cold| cold.pending_module_activation_retry.as_mut())
+            else {
+                return;
+            };
+            if pending.retry.is_some() {
+                return;
+            }
+            assert_eq!(
+                pending.instruction_ip, self.ip,
+                "module-activation retry must replay its exact instruction"
+            );
+            pending.original_x0.take()
         };
-        if pending.retry.is_some() {
-            return;
-        }
-        assert_eq!(
-            pending.instruction_ip, self.ip,
-            "module-activation retry must replay its exact instruction"
-        );
-        if let Some(x0) = pending.original_x0.take() {
+        if let Some(x0) = x0 {
             self.ensure_x(0);
             self.x_regs[0] = x0;
         }
@@ -136,7 +153,7 @@ impl ProcessImpl {
         operation: ModuleActivationRetryOperation,
         module: &Atom,
     ) {
-        let Some(pending) = self.pending_module_activation_retry.as_ref() else {
+        let Some(pending) = self.cold.pending_module_activation_retry.as_ref() else {
             return;
         };
         assert!(
@@ -150,13 +167,16 @@ impl ProcessImpl {
         assert_eq!(pending.instruction_ip, self.ip);
         assert_eq!(pending.operation, operation);
         assert_eq!(&pending.module, module);
-        self.pending_module_activation_retry = None;
+        if let Some(cold) = self.cold.as_mut_opt() {
+            cold.pending_module_activation_retry = None;
+        }
     }
 
     /// Number of process words retained by the exact activation retry.
     #[doc(hidden)]
     pub fn pending_module_activation_retry_root_count(&self) -> usize {
-        self.pending_module_activation_retry
+        self.cold
+            .pending_module_activation_retry
             .as_deref()
             .map_or(0, PendingModuleActivationRetry::root_count)
     }
@@ -165,11 +185,13 @@ impl ProcessImpl {
         &mut self,
         retry: dreamvm_code_server::CallableGenerationRetry,
     ) {
-        self.pending_callable_admission = Some(PendingCallableAdmissionRetry {
+        let root = self.x_regs.first().cloned();
+        let cold = self.cold.ensure_mut();
+        cold.pending_callable_admission = Some(PendingCallableAdmissionRetry {
             retry: Some(retry),
             direct: true,
         });
-        self.pending_callable_admission_root = self.x_regs.first().cloned();
+        cold.pending_callable_admission_root = root;
     }
 
     /// Rebase the direct-call X0 sidecar to a dynamic apply instruction's
@@ -182,7 +204,11 @@ impl ProcessImpl {
     /// the ordinary X-register inventory. The retry itself stays armed for
     /// scheduler trap installation.
     pub(crate) fn rebase_direct_callable_admission_retry_x0(&mut self, replay_x0: ProcessWord) {
-        let pending = self
+        let cold = self
+            .cold
+            .as_mut_opt()
+            .expect("dynamic apply callable rebase follows an admission wait");
+        let pending = cold
             .pending_callable_admission
             .as_ref()
             .expect("dynamic apply callable rebase follows an admission wait");
@@ -191,7 +217,7 @@ impl ProcessImpl {
             pending.retry.is_some(),
             "dynamic apply callable rebase precedes scheduler trap installation"
         );
-        self.pending_callable_admission_root = Some(replay_x0);
+        cold.pending_callable_admission_root = Some(replay_x0);
     }
 
     /// Move the one pending callable-admission wait into the scheduler trap
@@ -199,7 +225,11 @@ impl ProcessImpl {
     /// interpreter state until the resumed slot re-resolves admission.
     #[doc(hidden)]
     pub fn take_callable_admission_future(&mut self) -> Option<dreamvm_process::TrapFuture> {
-        let state = self.pending_callable_admission.as_mut()?;
+        let state = self
+            .cold
+            .as_mut_opt()?
+            .pending_callable_admission
+            .as_mut()?;
         let retry = state.retry.take()?;
 
         debug_assert!(state.direct, "selected callable admission is direct-only");
@@ -212,16 +242,24 @@ impl ProcessImpl {
 
     pub(crate) fn restore_direct_callable_admission(&mut self) {
         let restore = self
+            .cold
             .pending_callable_admission
             .as_ref()
             .is_some_and(|state| state.retry.is_none() && state.direct);
         if !restore {
             return;
         }
-        self.pending_callable_admission
-            .take()
-            .expect("checked pending callable admission");
-        if let Some(x0) = self.pending_callable_admission_root.take() {
+        let x0 = {
+            let cold = self
+                .cold
+                .as_mut_opt()
+                .expect("checked pending callable admission");
+            cold.pending_callable_admission
+                .take()
+                .expect("checked pending callable admission");
+            cold.pending_callable_admission_root.take()
+        };
+        if let Some(x0) = x0 {
             self.ensure_x(0);
             self.x_regs[0] = x0;
         }
@@ -230,7 +268,7 @@ impl ProcessImpl {
     /// Number of direct-call terms retained while callable admission waits.
     #[doc(hidden)]
     pub fn pending_callable_admission_root_count(&self) -> usize {
-        usize::from(self.pending_callable_admission_root.is_some())
+        usize::from(self.cold.pending_callable_admission_root.is_some())
     }
 
     /// Borrow the module that owns the current instruction pointer.
@@ -334,10 +372,10 @@ impl ProcessImpl {
         candidate: Arc<dreamvm_code_server::StagedModuleToken>,
     ) {
         assert!(
-            self.on_load_coordinator.is_none(),
+            self.cold.on_load_coordinator.is_none(),
             "an ordinary process coordinates at most one on-load attempt"
         );
-        self.on_load_coordinator = Some(OnLoadCoordinatorState {
+        self.cold.ensure_mut().on_load_coordinator = Some(OnLoadCoordinatorState {
             module,
             phase: OnLoadCoordinatorPhase::CallingHook,
             candidate: Some(candidate),
@@ -352,10 +390,10 @@ impl ProcessImpl {
     #[doc(hidden)]
     pub fn install_failed_on_load_coordinator(&mut self, module: Atom) {
         assert!(
-            self.on_load_coordinator.is_none(),
+            self.cold.on_load_coordinator.is_none(),
             "an ordinary process coordinates at most one on-load attempt"
         );
-        self.on_load_coordinator = Some(OnLoadCoordinatorState {
+        self.cold.ensure_mut().on_load_coordinator = Some(OnLoadCoordinatorState {
             module,
             phase: OnLoadCoordinatorPhase::PurgingFailed,
             candidate: None,
@@ -365,19 +403,27 @@ impl ProcessImpl {
     /// Borrow the root-free hidden coordinator state.
     #[doc(hidden)]
     pub fn on_load_coordinator(&self) -> Option<&OnLoadCoordinatorState> {
-        self.on_load_coordinator.as_ref()
+        self.cold.on_load_coordinator.as_ref()
     }
 
     /// Release an exceptional coordinator's source-free candidate loan.
     #[doc(hidden)]
     pub fn release_on_load_candidate_loan(&mut self) {
-        if let Some(state) = self.on_load_coordinator.as_mut() {
+        if let Some(state) = self
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.on_load_coordinator.as_mut())
+        {
             state.candidate.take();
         }
     }
 
     pub(crate) fn classify_on_load_result(&mut self, module: &Atom, keep: bool) -> bool {
-        let Some(state) = self.on_load_coordinator.as_mut() else {
+        let Some(state) = self
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.on_load_coordinator.as_mut())
+        else {
             return false;
         };
         if state.module != *module || state.phase != OnLoadCoordinatorPhase::CallingHook {
@@ -395,15 +441,16 @@ impl ProcessImpl {
     }
 
     pub(crate) fn resume_failed_on_load_purge(&self, module: &Atom) -> bool {
-        self.on_load_coordinator.as_ref().is_some_and(|state| {
+        self.cold.on_load_coordinator.as_ref().is_some_and(|state| {
             state.module == *module && state.phase == OnLoadCoordinatorPhase::PurgingFailed
         })
     }
 
     pub(crate) fn mark_on_load_failed_terminal(&mut self, module: &Atom) {
         let state = self
-            .on_load_coordinator
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.on_load_coordinator.as_mut())
             .expect("failed on-load purge retains coordinator state");
         assert_eq!(state.module, *module);
         state.phase = OnLoadCoordinatorPhase::FailedTerminal;

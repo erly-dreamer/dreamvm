@@ -379,7 +379,7 @@ impl ProcessImpl {
         }
 
         let literal_source = matches!(source, Operand::Literal(_));
-        if let Some(holder) = self.resident_select_val.as_ref() {
+        if let Some(holder) = self.cold.resident_select_val.as_ref() {
             let labels_match = holder.labels.len() == cases.len()
                 && holder
                     .labels
@@ -396,8 +396,9 @@ impl ProcessImpl {
             {
                 let generation = holder.generation;
                 let retired = self
-                    .resident_select_val
-                    .take()
+                    .cold
+                    .as_mut_opt()
+                    .and_then(|cold| cold.resident_select_val.take())
                     .expect("a ready select_val cohort remains installed");
                 assert_eq!(retired.generation, generation);
                 return Ok(target);
@@ -471,6 +472,7 @@ impl ProcessImpl {
         labels.extend(cases.iter().map(|(_, label)| *label));
 
         let generation = self
+            .cold
             .next_resident_select_val_generation
             .ok_or(SelectValMaterializationFailure::GenerationExhausted)?;
         let holder = ResidentSelectValOwner::try_new_boxed(ResidentSelectValCohort {
@@ -484,8 +486,12 @@ impl ProcessImpl {
             target: None,
         })
         .map_err(|_| SelectValMaterializationFailure::HolderAllocation)?;
-        self.resident_select_val = Some(holder);
-        self.next_resident_select_val_generation = generation
+        let cold = self
+            .cold
+            .try_ensure_mut()
+            .ok_or(SelectValMaterializationFailure::HolderAllocation)?;
+        cold.resident_select_val = Some(holder);
+        cold.next_resident_select_val_generation = generation
             .get()
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
@@ -507,6 +513,7 @@ impl ProcessImpl {
         request: &SelectValMaterializationRequest,
     ) -> Result<(), SelectValMaterializationFailure> {
         let holder = self
+            .cold
             .resident_select_val
             .as_ref()
             .ok_or(SelectValMaterializationFailure::StaleRequest)?;
@@ -536,7 +543,7 @@ impl ProcessImpl {
         activated: Vec<ResidentActivatedOperandCoordinate>,
         recipe: PutRecordBuildRecipe,
     ) -> Result<DispatchStep, InterpError> {
-        if self.resident_put_record.is_some() {
+        if self.cold.resident_put_record.is_some() {
             return Err(PutRecordMaterializationFailure::StaleRequest.into());
         }
         if existing_inputs.capacity() != existing_inputs.len()
@@ -556,6 +563,7 @@ impl ProcessImpl {
             .checked_sub(1)
             .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
         let generation = self
+            .cold
             .next_resident_put_record_generation
             .ok_or(PutRecordMaterializationFailure::GenerationExhausted)?;
         let holder = ResidentPutRecordOwner::try_new_boxed(ResidentPutRecordCohort {
@@ -572,11 +580,15 @@ impl ProcessImpl {
             ready: false,
         })
         .map_err(|_| PutRecordMaterializationFailure::HolderAllocation)?;
-        self.next_resident_put_record_generation = generation
+        let cold = self
+            .cold
+            .try_ensure_mut()
+            .ok_or(PutRecordMaterializationFailure::HolderAllocation)?;
+        cold.next_resident_put_record_generation = generation
             .get()
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
-        self.resident_put_record = Some(holder);
+        cold.resident_put_record = Some(holder);
         Err(InterpError::PutRecordMaterializationRequested {
             request: PutRecordMaterializationRequest {
                 generation,
@@ -598,6 +610,7 @@ impl ProcessImpl {
         request: &PutRecordMaterializationRequest,
     ) -> Result<(), PutRecordMaterializationFailure> {
         let holder = self
+            .cold
             .resident_put_record
             .as_ref()
             .ok_or(PutRecordMaterializationFailure::StaleRequest)?;
@@ -632,7 +645,7 @@ impl ProcessImpl {
         destination: Register,
         owner: &ExecutionModuleDispatchBorrow,
     ) -> Result<bool, PutRecordMaterializationFailure> {
-        let Some(holder) = self.resident_put_record.as_ref() else {
+        let Some(holder) = self.cold.resident_put_record.as_ref() else {
             return Ok(false);
         };
         if holder.resume_ip != self.ip
@@ -644,8 +657,9 @@ impl ProcessImpl {
             return Err(PutRecordMaterializationFailure::StaleRequest);
         }
         let holder = self
-            .resident_put_record
-            .take()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_put_record.take())
             .expect("a ready put_record holder remains installed");
         let value = holder
             .values
@@ -666,7 +680,7 @@ impl ProcessImpl {
         resume_ip: usize,
         site: ModuleInfoDispatchSite,
     ) -> Result<ProcessWord, InterpError> {
-        if let Some(holder) = self.resident_module_info.as_ref() {
+        if let Some(holder) = self.cold.resident_module_info.as_ref() {
             if holder.resume_ip == resume_ip
                 && holder.site == site
                 && holder.module == module
@@ -675,8 +689,9 @@ impl ProcessImpl {
                 && holder.ready
             {
                 let ready = self
-                    .resident_module_info
-                    .take()
+                    .cold
+                    .as_mut_opt()
+                    .and_then(|cold| cold.resident_module_info.take())
                     .expect("a matched module-info holder remains present");
                 return Ok(ready.value);
             }
@@ -685,6 +700,7 @@ impl ProcessImpl {
 
         let literals = prepare_module_info_literals(&owner, key, stripped)?;
         let generation = self
+            .cold
             .next_resident_module_info_generation
             .ok_or(ModuleInfoMaterializationFailure::GenerationExhausted)?;
         let holder = ResidentModuleInfoOwner::try_new_boxed(ResidentModuleInfoCohort {
@@ -698,11 +714,15 @@ impl ProcessImpl {
             ready: false,
         })
         .map_err(|_| ModuleInfoMaterializationFailure::HolderAllocation)?;
-        self.next_resident_module_info_generation = generation
+        let cold = self
+            .cold
+            .try_ensure_mut()
+            .ok_or(ModuleInfoMaterializationFailure::HolderAllocation)?;
+        cold.next_resident_module_info_generation = generation
             .get()
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
-        self.resident_module_info = Some(holder);
+        cold.resident_module_info = Some(holder);
         Err(InterpError::ModuleInfoMaterializationRequested {
             request: ModuleInfoMaterializationRequest {
                 generation,
@@ -723,6 +743,7 @@ impl ProcessImpl {
         request: &ModuleInfoMaterializationRequest,
     ) -> Result<(), ModuleInfoMaterializationFailure> {
         let holder = self
+            .cold
             .resident_module_info
             .as_ref()
             .ok_or(ModuleInfoMaterializationFailure::StaleRequest)?;
@@ -744,8 +765,11 @@ impl ProcessImpl {
         resume_ip: usize,
         site: ModuleInfoDispatchSite,
     ) -> bool {
-        self.resident_module_info.as_ref().is_some_and(|holder| {
-            holder.ready && holder.resume_ip == resume_ip && holder.site == site
-        })
+        self.cold
+            .resident_module_info
+            .as_ref()
+            .is_some_and(|holder| {
+                holder.ready && holder.resume_ip == resume_ip && holder.site == site
+            })
     }
 }

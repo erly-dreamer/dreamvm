@@ -373,11 +373,12 @@ impl ProcessImpl {
     ) -> Result<(), SelectValMaterializationFailure> {
         self.validate_resident_select_val_request(&request)?;
         let retired = self
-            .resident_select_val
-            .take()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_select_val.take())
             .ok_or(SelectValMaterializationFailure::StaleRequest)?;
         if retired.generation != request.generation {
-            self.resident_select_val = Some(retired);
+            self.cold.ensure_mut().resident_select_val = Some(retired);
             return Err(SelectValMaterializationFailure::StaleRequest);
         }
         Ok(())
@@ -403,8 +404,9 @@ impl ProcessImpl {
         request: PutRecordMaterializationRequest,
     ) -> Result<(), PutRecordMaterializationFailure> {
         self.validate_put_record_request(&request)?;
-        self.resident_put_record
-            .take()
+        self.cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_put_record.take())
             .ok_or(PutRecordMaterializationFailure::StaleRequest)?;
         Ok(())
     }
@@ -416,8 +418,9 @@ impl ProcessImpl {
         target: PreparedResidentPutRecordTarget,
     ) -> ResidentPutRecordResultPartition<'_> {
         let holder = self
-            .resident_put_record
-            .as_deref_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_put_record.as_deref_mut())
             .expect("a prepared put_record target retains its holder");
         assert_eq!(holder.generation, target.generation);
         let result = holder
@@ -438,6 +441,7 @@ impl ProcessImpl {
         request: PutRecordMaterializationRequest,
     ) -> Result<(), PutRecordMaterializationFailure> {
         let holder = self
+            .cold
             .resident_put_record
             .as_ref()
             .ok_or(PutRecordMaterializationFailure::StaleRequest)?;
@@ -448,8 +452,9 @@ impl ProcessImpl {
             return Err(PutRecordMaterializationFailure::StaleRequest);
         }
         let holder = self
-            .resident_put_record
-            .take()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_put_record.take())
             .expect("a ready put_record exception holder remains installed");
         let mut roles = [self.nil_word; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
         roles[0] = *holder
@@ -469,8 +474,9 @@ impl ProcessImpl {
         target: &PreparedResidentSelectValTarget,
     ) -> ResidentSelectValResultPartition<'_> {
         let holder = self
-            .resident_select_val
-            .as_deref_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_select_val.as_deref_mut())
             .expect("a prepared select_val target retains its resident holder");
         assert_eq!(holder.generation, target.generation);
         assert!(holder.target.is_none());
@@ -488,8 +494,9 @@ impl ProcessImpl {
         target: PreparedResidentSelectValTarget,
     ) -> Result<(), SelectValMaterializationFailure> {
         let holder = self
-            .resident_select_val
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_select_val.as_mut())
             .ok_or(SelectValMaterializationFailure::StaleRequest)?;
         if holder.generation != target.generation
             || holder.target.is_some()

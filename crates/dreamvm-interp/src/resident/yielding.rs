@@ -2587,7 +2587,7 @@ impl ProcessImpl {
     pub fn park_resident_regex_trap(&mut self) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::YieldingResumeFailure as Failure;
         if !self.resident_yielding_trap_is_unguarded()
-            || self.parked_direct_process_bif_trap.is_some()
+            || self.cold.parked_direct_process_bif_trap.is_some()
         {
             return Err(Failure::InvalidRoot);
         }
@@ -5843,12 +5843,9 @@ impl ProcessImpl {
                 if !matches!(
                     &holder.stage,
                     SelectedMatchSpecStage::Evaluating {
-                        primitive: Some(SelectedCallTracePrimitive {
-                            result: Some(SelectedCallTraceSource::Building(_)),
-                            ..
-                        }),
+                        primitive: Some(primitive),
                         ..
-                    }
+                    } if matches!(primitive.result, Some(SelectedCallTraceSource::Building(_)))
                 ) {
                     return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
                 }
@@ -5952,14 +5949,13 @@ impl ProcessImpl {
                     })
                     .expect("prepared match-spec result retains its exact owner");
                 let SelectedMatchSpecStage::Evaluating {
-                    primitive:
-                        Some(SelectedCallTracePrimitive {
-                            result: Some(SelectedCallTraceSource::Building(root)),
-                            ..
-                        }),
+                    primitive: Some(primitive),
                     ..
                 } = &mut holder.stage
                 else {
+                    panic!("prepared match-spec result retains its exact seat");
+                };
+                let Some(SelectedCallTraceSource::Building(root)) = &mut primitive.result else {
                     panic!("prepared match-spec result retains its exact seat");
                 };
                 root

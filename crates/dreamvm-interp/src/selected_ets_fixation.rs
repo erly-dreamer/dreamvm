@@ -30,7 +30,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated info holder");
-        let ResidentEtsStage::InfoFixationStart { table, monotonic } = &holder.stage else {
+        let ResidentEtsStage::InfoFixationStart { table, monotonic } = &*holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let observation = table.prepare_fixation_observation().map_err(rejection)?;
@@ -41,7 +41,7 @@ impl ProcessImpl {
                 next: snapshot.processes.len(),
             });
         holder.result_root = Some(tail);
-        holder.stage = ResidentEtsStage::InfoFixation {
+        *holder.stage = ResidentEtsStage::InfoFixation {
             observation,
             monotonic,
             phase,
@@ -67,7 +67,7 @@ impl ProcessImpl {
             monotonic,
             phase: InfoPhase::Scan,
             ..
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -79,7 +79,7 @@ impl ProcessImpl {
                         .expect("completed observation")
                         .processes
                         .len();
-                    if let ResidentEtsStage::InfoFixation { phase, .. } = &mut holder.stage {
+                    if let ResidentEtsStage::InfoFixation { phase, .. } = &mut *holder.stage {
                         *phase = InfoPhase::Build { next: length };
                     }
                 }
@@ -95,7 +95,8 @@ impl ProcessImpl {
                             next: snapshot.processes.len(),
                         });
                 self.withdraw_ets_stage_source();
-                self.resident_ets
+                *self
+                    .resident_ets
                     .as_mut()
                     .expect("retained info holder")
                     .stage = ResidentEtsStage::InfoFixation {
@@ -128,7 +129,7 @@ impl ProcessImpl {
             monotonic,
             phase: InfoPhase::Build { next },
             plan,
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -200,7 +201,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated info holder");
-        let ResidentEtsStage::InfoFixation { phase, plan, .. } = &mut holder.stage else {
+        let ResidentEtsStage::InfoFixation { phase, plan, .. } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let InfoPhase::Build { next } = phase else {
@@ -230,7 +231,7 @@ impl ProcessImpl {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated info holder");
         if !matches!(
-            holder.stage,
+            *holder.stage,
             ResidentEtsStage::InfoFixation {
                 phase: InfoPhase::Finish,
                 plan: None,

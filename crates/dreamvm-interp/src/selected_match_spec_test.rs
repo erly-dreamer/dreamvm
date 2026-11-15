@@ -113,15 +113,27 @@ impl MatchSpecDiagnosticRender {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
+crate::resident_owner_transfer::cold_plain_box!(
+    pub(super) struct SelectedMatchSpecWorkspaceBox(pub(super) SelectedMatchSpecTestWorkspace);
+);
+crate::resident_owner_transfer::cold_custody_box!(
+    pub(super) struct SelectedMatchSpecSemanticBox(pub(super) selected_call_trace::SourceRequest);
+);
+crate::resident_owner_transfer::cold_custody_box!(
+    pub(super) struct SelectedCallTracePrimitiveBox(pub(super) SelectedCallTracePrimitive);
+);
+crate::resident_owner_transfer::cold_custody_box!(
+    pub(super) struct MatchSpecDiagnosticRenderBox(pub(super) MatchSpecDiagnosticRender);
+);
+
 pub(super) enum SelectedMatchSpecStage {
     AwaitingDetach,
     Detaching(dreamvm_gc::ProcessOwnedTermCohortDetachSession),
     Evaluating {
         against: OwnedTerm,
-        workspace: SelectedMatchSpecTestWorkspace,
-        semantic: Option<selected_call_trace::SourceRequest>,
-        primitive: Option<SelectedCallTracePrimitive>,
+        workspace: SelectedMatchSpecWorkspaceBox,
+        semantic: Option<SelectedMatchSpecSemanticBox>,
+        primitive: Option<SelectedCallTracePrimitiveBox>,
         source_cache: selected_call_trace::SourceCache,
         result: Option<OwnedTerm>,
     },
@@ -129,7 +141,7 @@ pub(super) enum SelectedMatchSpecStage {
         outcome: Option<SelectedTraceBodyOutcome>,
         report: SelectedMatchSpecLintReport,
         result: Option<OwnedTerm>,
-        render: MatchSpecDiagnosticRender,
+        render: MatchSpecDiagnosticRenderBox,
     },
 }
 
@@ -139,8 +151,14 @@ pub(super) struct SelectedMatchSpecHolder {
     pub(super) dispatch: ModuleInfoDispatchSite,
     pub(super) owner: ExecutionModuleDispatchBorrow,
     pub(super) dialect: SelectedMatchSpecLintDialect,
+    pub(super) semantic_spare:
+        Option<crate::resident::ets::ReservedRetirementBox<selected_call_trace::SourceRequest>>,
+    pub(super) render_spare:
+        Option<crate::resident::ets::ReservedRetirementBox<MatchSpecDiagnosticRender>>,
     pub(super) stage: SelectedMatchSpecStage,
 }
+
+const _: () = assert!(core::mem::size_of::<SelectedMatchSpecHolder>() <= 512);
 
 // The complete cold transaction stays behind one fallibly admitted owner.
 // An absent operation retains no space for the largest compiler/evaluator stage.
@@ -460,20 +478,26 @@ impl ProcessImpl {
         arguments
             .try_reserve_exact(count)
             .map_err(|_| SelectedMatchSpecSourceFailure::Storage)?;
+        let primitive_spare = crate::resident::ets::ReservedRetirementBox::<
+            SelectedCallTracePrimitive,
+        >::try_reserve()
+        .map_err(|_| SelectedMatchSpecSourceFailure::Storage)?;
         arguments.resize(count, nil);
         let call = semantic
             .take_expression_primitive()
             .ok_or(SelectedMatchSpecSourceFailure::StaleRequest)?;
-        *primitive = Some(SelectedCallTracePrimitive {
-            opcode: call.opcode,
-            sources: call.arguments,
-            arguments,
-            next: 0,
-            invoked: false,
-            once_plan: None,
-            scalar_result: None,
-            result: None,
-        });
+        *primitive = Some(SelectedCallTracePrimitiveBox(primitive_spare.fill(
+            SelectedCallTracePrimitive {
+                opcode: call.opcode,
+                sources: call.arguments,
+                arguments,
+                next: 0,
+                invoked: false,
+                once_plan: None,
+                scalar_result: None,
+                result: None,
+            },
+        )));
         Ok(true)
     }
 
@@ -1262,13 +1286,10 @@ impl ProcessImpl {
         if matches!(
             &holder.stage,
             SelectedMatchSpecStage::Evaluating {
-                primitive: Some(SelectedCallTracePrimitive {
-                    invoked: true,
-                    result: Some(SelectedCallTraceSource::Building(_)),
-                    ..
-                }),
+                primitive: Some(primitive),
                 ..
-            }
+            } if primitive.invoked
+                && matches!(primitive.result, Some(SelectedCallTraceSource::Building(_)))
         ) {
             return None;
         }
@@ -1567,13 +1588,9 @@ impl ProcessImpl {
                         .stage,
                     SelectedMatchSpecStage::Evaluating {
                         semantic: Some(_),
-                        primitive: Some(SelectedCallTracePrimitive {
-                            invoked: true,
-                            result: None,
-                            ..
-                        }),
+                        primitive: Some(primitive),
                         ..
-                    }
+                    } if primitive.invoked && primitive.result.is_none()
                 )
             {
                 return Err((SelectedMatchSpecSourceFailure::StaleRequest, cohort));
@@ -1617,6 +1634,11 @@ impl ProcessImpl {
         {
             return Err((SelectedMatchSpecSourceFailure::StaleRequest, cohort));
         }
+        let Ok(workspace_spare) = crate::resident::ets::ReservedRetirementBox::<
+            SelectedMatchSpecTestWorkspace,
+        >::try_reserve() else {
+            return Err((SelectedMatchSpecSourceFailure::Storage, cohort));
+        };
         let mut detached = cohort.into_terms();
         let source = detached.next().expect("two-source detach retains spec");
         let against = detached.next().expect("two-source detach retains against");
@@ -1627,7 +1649,9 @@ impl ProcessImpl {
             .expect("validated holder");
         holder.stage = SelectedMatchSpecStage::Evaluating {
             against,
-            workspace: SelectedMatchSpecTestWorkspace::new(source, holder.dialect, 0),
+            workspace: SelectedMatchSpecWorkspaceBox(workspace_spare.fill(
+                SelectedMatchSpecTestWorkspace::new(source, holder.dialect, 0),
+            )),
             semantic: None,
             primitive: None,
             source_cache: selected_call_trace::SourceCache::default(),
@@ -1647,6 +1671,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .as_mut()
             .map(SelectedMatchSpecOwner::holder_mut)
             .expect("admitted holder");
+        let semantic_spare = &mut holder.semantic_spare;
         let SelectedMatchSpecStage::Evaluating {
             workspace,
             semantic,
@@ -1721,7 +1746,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             SelectedMatchSpecSourceFailure::SourceProjection,
                         )
                     })?;
-                *semantic = None;
+                *semantic_spare = semantic
+                    .take()
+                    .map(|boxed| crate::resident::ets::ReservedRetirementBox::recycle(boxed.0));
                 Err(InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,
                     allocation_retry: false,
@@ -1741,7 +1768,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         SelectedMatchSpecSourceFailure::SourceProjection,
                     )
                 })?;
-                *semantic = None;
+                *semantic_spare = semantic
+                    .take()
+                    .map(|boxed| crate::resident::ets::ReservedRetirementBox::recycle(boxed.0));
                 Err(InterpError::SelectedTraceSemanticService {
                     resume_ip: self.process.ip,
                     allocation_retry: false,
@@ -1787,6 +1816,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         else {
             return Err(source_error());
         };
+        let render = &mut **render;
         match &mut render.phase {
             MatchSpecDiagnosticPhase::Next => {
                 if render.index == report.diagnostics.len() {
@@ -2007,7 +2037,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Err(service(false))
             }
             MatchSpecDiagnosticPhase::Installed => {
-                if let Some(result) = self.process.pending_dynamic_apply_ready_result.take() {
+                if let Some(result) = self
+                    .process
+                    .cold
+                    .as_mut_opt()
+                    .and_then(|cold| cold.pending_dynamic_apply_ready_result.take())
+                {
                     self.process.x_regs[0] = result;
                 }
                 self.process.selected_match_spec_test = None;
@@ -2096,12 +2131,26 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let generation = self.process.next_selected_match_spec_generation.ok_or(
                 InterpError::SelectedMatchSpecSourceFailed(SelectedMatchSpecSourceFailure::Storage),
             )?;
+            let semantic_spare = crate::resident::ets::ReservedRetirementBox::try_reserve()
+                .map_err(|_| {
+                    InterpError::SelectedMatchSpecSourceFailed(
+                        SelectedMatchSpecSourceFailure::Storage,
+                    )
+                })?;
+            let render_spare =
+                crate::resident::ets::ReservedRetirementBox::try_reserve().map_err(|_| {
+                    InterpError::SelectedMatchSpecSourceFailed(
+                        SelectedMatchSpecSourceFailure::Storage,
+                    )
+                })?;
             let admitted = SelectedMatchSpecOwner::try_admit(SelectedMatchSpecHolder {
                 generation,
                 resume_ip: self.process.ip,
                 dispatch,
                 owner,
                 dialect,
+                semantic_spare: Some(semantic_spare),
+                render_spare: Some(render_spare),
                 stage: SelectedMatchSpecStage::AwaitingDetach,
             })
             .map_err(InterpError::SelectedMatchSpecSourceFailed)?;
@@ -2133,6 +2182,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .as_mut()
             .map(SelectedMatchSpecOwner::holder_mut)
             .expect("admitted holder");
+        let semantic_spare = &mut holder.semantic_spare;
+        let render_spare = &mut holder.render_spare;
         match &mut holder.stage {
             SelectedMatchSpecStage::AwaitingDetach | SelectedMatchSpecStage::Detaching(_) => {
                 Err(InterpError::SelectedTraceSemanticService {
@@ -2207,14 +2258,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             .process
                             .fcalls
                             .saturating_sub(i32::try_from(work_charged).unwrap_or(i32::MAX));
-                        *semantic = Some(
+                        let source_request =
                             selected_call_trace::SourceRequest::new(request, against.clone())
                                 .map_err(|_| {
                                     InterpError::SelectedMatchSpecSourceFailed(
                                         SelectedMatchSpecSourceFailure::SourceProjection,
                                     )
-                                })?,
-                        );
+                                })?;
+                        let spare = semantic_spare
+                            .take()
+                            .expect("pre-admitted match-spec semantic box");
+                        *semantic = Some(SelectedMatchSpecSemanticBox(spare.fill(source_request)));
                         Err(InterpError::SelectedTraceSemanticService {
                             resume_ip: self.process.ip,
                             allocation_retry: false,
@@ -2229,11 +2283,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             .process
                             .fcalls
                             .saturating_sub(i32::try_from(work_charged).unwrap_or(i32::MAX));
+                        let taken_result = result.take();
+                        let render = MatchSpecDiagnosticRenderBox(
+                            render_spare
+                                .take()
+                                .expect("pre-admitted match-spec diagnostic render box")
+                                .fill(MatchSpecDiagnosticRender::new()),
+                        );
                         holder.stage = SelectedMatchSpecStage::Terminal {
                             outcome: None,
                             report,
-                            result: result.take(),
-                            render: MatchSpecDiagnosticRender::new(),
+                            result: taken_result,
+                            render,
                         };
                         self.finish_selected_match_spec_terminal(site, destination_arity)
                     }
@@ -2246,11 +2307,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             .process
                             .fcalls
                             .saturating_sub(i32::try_from(work_charged).unwrap_or(i32::MAX));
+                        let taken_result = result.take();
+                        let render = MatchSpecDiagnosticRenderBox(
+                            render_spare
+                                .take()
+                                .expect("pre-admitted match-spec diagnostic render box")
+                                .fill(MatchSpecDiagnosticRender::new()),
+                        );
                         holder.stage = SelectedMatchSpecStage::Terminal {
                             outcome: Some(outcome),
                             report,
-                            result: result.take(),
-                            render: MatchSpecDiagnosticRender::new(),
+                            result: taken_result,
+                            render,
                         };
                         self.finish_selected_match_spec_terminal(site, destination_arity)
                     }
@@ -2366,12 +2434,35 @@ pub(crate) struct SelectedMatchSpecHolderOwnerFlight {
     dispatch: ModuleInfoDispatchSite,
     owner: ExecutionModuleDispatchBorrow,
     dialect: SelectedMatchSpecLintDialect,
+    semantic_spare: crate::resident_owner_transfer::Flight<
+        Option<crate::resident::ets::ReservedRetirementBox<selected_call_trace::SourceRequest>>,
+    >,
+    render_spare: crate::resident_owner_transfer::Flight<
+        Option<crate::resident::ets::ReservedRetirementBox<MatchSpecDiagnosticRender>>,
+    >,
     stage: crate::resident_owner_transfer::Flight<SelectedMatchSpecStage>,
 }
+const _: () = assert!(core::mem::size_of::<SelectedMatchSpecHolderOwnerFlight>() <= 512);
 impl crate::resident_owner_transfer::Custody for SelectedMatchSpecHolder {
     type Flight = SelectedMatchSpecHolderOwnerFlight;
-    type Forward = (crate::resident_owner_transfer::Forward<SelectedMatchSpecStage>,);
-    type Inverse = (crate::resident_owner_transfer::Inverse<SelectedMatchSpecStage>,);
+    type Forward = (
+        crate::resident_owner_transfer::Forward<
+            Option<crate::resident::ets::ReservedRetirementBox<selected_call_trace::SourceRequest>>,
+        >,
+        crate::resident_owner_transfer::Forward<
+            Option<crate::resident::ets::ReservedRetirementBox<MatchSpecDiagnosticRender>>,
+        >,
+        crate::resident_owner_transfer::Forward<SelectedMatchSpecStage>,
+    );
+    type Inverse = (
+        crate::resident_owner_transfer::Inverse<
+            Option<crate::resident::ets::ReservedRetirementBox<selected_call_trace::SourceRequest>>,
+        >,
+        crate::resident_owner_transfer::Inverse<
+            Option<crate::resident::ets::ReservedRetirementBox<MatchSpecDiagnosticRender>>,
+        >,
+        crate::resident_owner_transfer::Inverse<SelectedMatchSpecStage>,
+    );
     fn prepare(
         &self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -2380,32 +2471,73 @@ impl crate::resident_owner_transfer::Custody for SelectedMatchSpecHolder {
         (Self::Forward, Self::Inverse),
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
+        let (sem_forward, sem_inverse) = <Option<
+            crate::resident::ets::ReservedRetirementBox<selected_call_trace::SourceRequest>,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.semantic_spare, scope, lease
+        )?;
+        let (ren_forward, ren_inverse) = <Option<
+            crate::resident::ets::ReservedRetirementBox<MatchSpecDiagnosticRender>,
+        > as crate::resident_owner_transfer::Custody>::prepare(
+            &self.render_spare, scope, lease
+        )?;
         let (stage_forward, stage_inverse) =
             <SelectedMatchSpecStage as crate::resident_owner_transfer::Custody>::prepare(
                 &self.stage,
                 scope,
                 lease,
             )?;
-        Ok(((stage_forward,), (stage_inverse,)))
+        Ok((
+            (sem_forward, ren_forward, stage_forward),
+            (sem_inverse, ren_inverse, stage_inverse),
+        ))
     }
     fn prepare_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let sem_storage = <Option<
+            crate::resident::ets::ReservedRetirementBox<selected_call_trace::SourceRequest>,
+        > as crate::resident_owner_transfer::Custody>::prepare_restore(
+            &source.semantic_spare,
+            scope,
+            lease,
+        )?;
+        let ren_storage = <Option<
+            crate::resident::ets::ReservedRetirementBox<MatchSpecDiagnosticRender>,
+        > as crate::resident_owner_transfer::Custody>::prepare_restore(
+            &source.render_spare,
+            scope,
+            lease,
+        )?;
         let stage_storage =
             <SelectedMatchSpecStage as crate::resident_owner_transfer::Custody>::prepare_restore(
                 &source.stage,
                 scope,
                 lease,
             )?;
-        Ok((stage_storage,))
+        Ok((sem_storage, ren_storage, stage_storage))
     }
     fn validate_restore(
         source: &Self::Flight,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <Option<
+            crate::resident::ets::ReservedRetirementBox<selected_call_trace::SourceRequest>,
+        > as crate::resident_owner_transfer::Custody>::validate_restore(
+            &source.semantic_spare,
+            scope,
+            lease,
+        )?;
+        <Option<
+            crate::resident::ets::ReservedRetirementBox<MatchSpecDiagnosticRender>,
+        > as crate::resident_owner_transfer::Custody>::validate_restore(
+            &source.render_spare,
+            scope,
+            lease,
+        )?;
         <SelectedMatchSpecStage as crate::resident_owner_transfer::Custody>::validate_restore(
             &source.stage,
             scope,
@@ -2414,13 +2546,15 @@ impl crate::resident_owner_transfer::Custody for SelectedMatchSpecHolder {
         Ok(())
     }
     fn withdraw(self, storage: Self::Forward) -> Self::Flight {
-        let (stage_storage,) = storage;
+        let (sem_storage, ren_storage, stage_storage) = storage;
         let SelectedMatchSpecHolder {
             generation,
             resume_ip,
             dispatch,
             owner,
             dialect,
+            semantic_spare,
+            render_spare,
             stage,
         } = self;
         SelectedMatchSpecHolderOwnerFlight {
@@ -2429,6 +2563,16 @@ impl crate::resident_owner_transfer::Custody for SelectedMatchSpecHolder {
             dispatch,
             owner,
             dialect,
+            semantic_spare: <Option<
+                crate::resident::ets::ReservedRetirementBox<selected_call_trace::SourceRequest>,
+            > as crate::resident_owner_transfer::Custody>::withdraw(
+                semantic_spare, sem_storage
+            ),
+            render_spare: <Option<
+                crate::resident::ets::ReservedRetirementBox<MatchSpecDiagnosticRender>,
+            > as crate::resident_owner_transfer::Custody>::withdraw(
+                render_spare, ren_storage
+            ),
             stage: <SelectedMatchSpecStage as crate::resident_owner_transfer::Custody>::withdraw(
                 stage,
                 stage_storage,
@@ -2436,13 +2580,15 @@ impl crate::resident_owner_transfer::Custody for SelectedMatchSpecHolder {
         }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
-        let (stage_storage,) = storage;
+        let (sem_storage, ren_storage, stage_storage) = storage;
         let SelectedMatchSpecHolderOwnerFlight {
             generation,
             resume_ip,
             dispatch,
             owner,
             dialect,
+            semantic_spare,
+            render_spare,
             stage,
         } = source;
         SelectedMatchSpecHolder {
@@ -2451,6 +2597,16 @@ impl crate::resident_owner_transfer::Custody for SelectedMatchSpecHolder {
             dispatch,
             owner,
             dialect,
+            semantic_spare: <Option<
+                crate::resident::ets::ReservedRetirementBox<selected_call_trace::SourceRequest>,
+            > as crate::resident_owner_transfer::Custody>::restore(
+                semantic_spare, sem_storage
+            ),
+            render_spare: <Option<
+                crate::resident::ets::ReservedRetirementBox<MatchSpecDiagnosticRender>,
+            > as crate::resident_owner_transfer::Custody>::restore(
+                render_spare, ren_storage
+            ),
             stage: <SelectedMatchSpecStage as crate::resident_owner_transfer::Custody>::restore(
                 stage,
                 stage_storage,
@@ -2787,10 +2943,6 @@ impl crate::resident_owner_transfer::Custody for MatchSpecDiagnosticPhase {
     }
 }
 
-#[allow(
-    clippy::large_enum_variant,
-    reason = "move-only original owner custody remains inline to preserve allocation-free withdrawal and restoration"
-)]
 pub(crate) enum SelectedMatchSpecStageOwnerFlight {
     AwaitingDetach,
     Detaching(
@@ -2798,10 +2950,9 @@ pub(crate) enum SelectedMatchSpecStageOwnerFlight {
     ),
     Evaluating {
         against: OwnedTerm,
-        workspace: SelectedMatchSpecTestWorkspace,
-        semantic:
-            crate::resident_owner_transfer::Flight<Option<selected_call_trace::SourceRequest>>,
-        primitive: crate::resident_owner_transfer::Flight<Option<SelectedCallTracePrimitive>>,
+        workspace: SelectedMatchSpecWorkspaceBox,
+        semantic: crate::resident_owner_transfer::Flight<Option<SelectedMatchSpecSemanticBox>>,
+        primitive: crate::resident_owner_transfer::Flight<Option<SelectedCallTracePrimitiveBox>>,
         source_cache: selected_call_trace::SourceCache,
         result: Option<OwnedTerm>,
     },
@@ -2809,7 +2960,7 @@ pub(crate) enum SelectedMatchSpecStageOwnerFlight {
         outcome: Option<SelectedTraceBodyOutcome>,
         report: SelectedMatchSpecLintReport,
         result: Option<OwnedTerm>,
-        render: crate::resident_owner_transfer::Flight<MatchSpecDiagnosticRender>,
+        render: crate::resident_owner_transfer::Flight<MatchSpecDiagnosticRenderBox>,
     },
 }
 pub(crate) enum SelectedMatchSpecStageOwnerForwardStorage {
@@ -2820,12 +2971,11 @@ pub(crate) enum SelectedMatchSpecStageOwnerForwardStorage {
         >,
     },
     Evaluating {
-        semantic:
-            crate::resident_owner_transfer::Forward<Option<selected_call_trace::SourceRequest>>,
-        primitive: crate::resident_owner_transfer::Forward<Option<SelectedCallTracePrimitive>>,
+        semantic: crate::resident_owner_transfer::Forward<Option<SelectedMatchSpecSemanticBox>>,
+        primitive: crate::resident_owner_transfer::Forward<Option<SelectedCallTracePrimitiveBox>>,
     },
     Terminal {
-        render: crate::resident_owner_transfer::Forward<MatchSpecDiagnosticRender>,
+        render: crate::resident_owner_transfer::Forward<MatchSpecDiagnosticRenderBox>,
     },
 }
 pub(crate) enum SelectedMatchSpecStageOwnerInverseStorage {
@@ -2836,12 +2986,11 @@ pub(crate) enum SelectedMatchSpecStageOwnerInverseStorage {
         >,
     },
     Evaluating {
-        semantic:
-            crate::resident_owner_transfer::Inverse<Option<selected_call_trace::SourceRequest>>,
-        primitive: crate::resident_owner_transfer::Inverse<Option<SelectedCallTracePrimitive>>,
+        semantic: crate::resident_owner_transfer::Inverse<Option<SelectedMatchSpecSemanticBox>>,
+        primitive: crate::resident_owner_transfer::Inverse<Option<SelectedCallTracePrimitiveBox>>,
     },
     Terminal {
-        render: crate::resident_owner_transfer::Inverse<MatchSpecDiagnosticRender>,
+        render: crate::resident_owner_transfer::Inverse<MatchSpecDiagnosticRenderBox>,
     },
 }
 impl crate::resident_owner_transfer::Custody for SelectedMatchSpecStage {
@@ -2874,11 +3023,11 @@ impl crate::resident_owner_transfer::Custody for SelectedMatchSpecStage {
                 ..
             } => {
                 let (semantic_forward, semantic_inverse) = <Option<
-                    selected_call_trace::SourceRequest,
+                    SelectedMatchSpecSemanticBox,
                 > as crate::resident_owner_transfer::Custody>::prepare(
                     semantic, scope, lease
                 )?;
-                let (primitive_forward, primitive_inverse) = <Option<SelectedCallTracePrimitive> as crate::resident_owner_transfer::Custody>::prepare(primitive, scope, lease)?;
+                let (primitive_forward, primitive_inverse) = <Option<SelectedCallTracePrimitiveBox> as crate::resident_owner_transfer::Custody>::prepare(primitive, scope, lease)?;
                 Ok((
                     SelectedMatchSpecStageOwnerForwardStorage::Evaluating {
                         semantic: semantic_forward,
@@ -2891,7 +3040,7 @@ impl crate::resident_owner_transfer::Custody for SelectedMatchSpecStage {
                 ))
             }
             SelectedMatchSpecStage::Terminal { render, .. } => {
-                let (render_forward, render_inverse) = <MatchSpecDiagnosticRender as crate::resident_owner_transfer::Custody>::prepare(render, scope, lease)?;
+                let (render_forward, render_inverse) = <MatchSpecDiagnosticRenderBox as crate::resident_owner_transfer::Custody>::prepare(render, scope, lease)?;
                 Ok((
                     SelectedMatchSpecStageOwnerForwardStorage::Terminal {
                         render: render_forward,
@@ -2921,15 +3070,15 @@ impl crate::resident_owner_transfer::Custody for SelectedMatchSpecStage {
                 primitive,
                 ..
             } => {
-                let semantic_storage = <Option<selected_call_trace::SourceRequest> as crate::resident_owner_transfer::Custody>::prepare_restore(semantic, scope, lease)?;
-                let primitive_storage = <Option<SelectedCallTracePrimitive> as crate::resident_owner_transfer::Custody>::prepare_restore(primitive, scope, lease)?;
+                let semantic_storage = <Option<SelectedMatchSpecSemanticBox> as crate::resident_owner_transfer::Custody>::prepare_restore(semantic, scope, lease)?;
+                let primitive_storage = <Option<SelectedCallTracePrimitiveBox> as crate::resident_owner_transfer::Custody>::prepare_restore(primitive, scope, lease)?;
                 Ok(SelectedMatchSpecStageOwnerInverseStorage::Evaluating {
                     semantic: semantic_storage,
                     primitive: primitive_storage,
                 })
             }
             SelectedMatchSpecStageOwnerFlight::Terminal { render, .. } => {
-                let render_storage = <MatchSpecDiagnosticRender as crate::resident_owner_transfer::Custody>::prepare_restore(render, scope, lease)?;
+                let render_storage = <MatchSpecDiagnosticRenderBox as crate::resident_owner_transfer::Custody>::prepare_restore(render, scope, lease)?;
                 Ok(SelectedMatchSpecStageOwnerInverseStorage::Terminal {
                     render: render_storage,
                 })
@@ -2952,12 +3101,12 @@ impl crate::resident_owner_transfer::Custody for SelectedMatchSpecStage {
                 primitive,
                 ..
             } => {
-                <Option<selected_call_trace::SourceRequest> as crate::resident_owner_transfer::Custody>::validate_restore(semantic, scope, lease)?;
-                <Option<SelectedCallTracePrimitive> as crate::resident_owner_transfer::Custody>::validate_restore(primitive, scope, lease)?;
+                <Option<SelectedMatchSpecSemanticBox> as crate::resident_owner_transfer::Custody>::validate_restore(semantic, scope, lease)?;
+                <Option<SelectedCallTracePrimitiveBox> as crate::resident_owner_transfer::Custody>::validate_restore(primitive, scope, lease)?;
                 Ok(())
             }
             SelectedMatchSpecStageOwnerFlight::Terminal { render, .. } => {
-                <MatchSpecDiagnosticRender as crate::resident_owner_transfer::Custody>::validate_restore(render, scope, lease)?;
+                <MatchSpecDiagnosticRenderBox as crate::resident_owner_transfer::Custody>::validate_restore(render, scope, lease)?;
                 Ok(())
             }
         }
@@ -2971,10 +3120,10 @@ impl crate::resident_owner_transfer::Custody for SelectedMatchSpecStage {
                 SelectedMatchSpecStageOwnerFlight::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
             }
             (SelectedMatchSpecStage::Evaluating { against, workspace, semantic, primitive, source_cache, result }, SelectedMatchSpecStageOwnerForwardStorage::Evaluating { semantic: semantic_storage, primitive: primitive_storage }) => {
-                SelectedMatchSpecStageOwnerFlight::Evaluating { against, workspace, semantic: <Option<selected_call_trace::SourceRequest> as crate::resident_owner_transfer::Custody>::withdraw(semantic, semantic_storage), primitive: <Option<SelectedCallTracePrimitive> as crate::resident_owner_transfer::Custody>::withdraw(primitive, primitive_storage), source_cache, result }
+                SelectedMatchSpecStageOwnerFlight::Evaluating { against, workspace, semantic: <Option<SelectedMatchSpecSemanticBox> as crate::resident_owner_transfer::Custody>::withdraw(semantic, semantic_storage), primitive: <Option<SelectedCallTracePrimitiveBox> as crate::resident_owner_transfer::Custody>::withdraw(primitive, primitive_storage), source_cache, result }
             }
             (SelectedMatchSpecStage::Terminal { outcome, report, result, render }, SelectedMatchSpecStageOwnerForwardStorage::Terminal { render: render_storage }) => {
-                SelectedMatchSpecStageOwnerFlight::Terminal { outcome, report, result, render: <MatchSpecDiagnosticRender as crate::resident_owner_transfer::Custody>::withdraw(render, render_storage) }
+                SelectedMatchSpecStageOwnerFlight::Terminal { outcome, report, result, render: <MatchSpecDiagnosticRenderBox as crate::resident_owner_transfer::Custody>::withdraw(render, render_storage) }
             }
             _ => panic!("custody storage must match its unchanged source stage"),
         }
@@ -2988,10 +3137,10 @@ impl crate::resident_owner_transfer::Custody for SelectedMatchSpecStage {
                 SelectedMatchSpecStage::Detaching(<dreamvm_gc::ProcessOwnedTermCohortDetachSession as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
             }
             (SelectedMatchSpecStageOwnerFlight::Evaluating { against, workspace, semantic, primitive, source_cache, result }, SelectedMatchSpecStageOwnerInverseStorage::Evaluating { semantic: semantic_storage, primitive: primitive_storage }) => {
-                SelectedMatchSpecStage::Evaluating { against, workspace, semantic: <Option<selected_call_trace::SourceRequest> as crate::resident_owner_transfer::Custody>::restore(semantic, semantic_storage), primitive: <Option<SelectedCallTracePrimitive> as crate::resident_owner_transfer::Custody>::restore(primitive, primitive_storage), source_cache, result }
+                SelectedMatchSpecStage::Evaluating { against, workspace, semantic: <Option<SelectedMatchSpecSemanticBox> as crate::resident_owner_transfer::Custody>::restore(semantic, semantic_storage), primitive: <Option<SelectedCallTracePrimitiveBox> as crate::resident_owner_transfer::Custody>::restore(primitive, primitive_storage), source_cache, result }
             }
             (SelectedMatchSpecStageOwnerFlight::Terminal { outcome, report, result, render }, SelectedMatchSpecStageOwnerInverseStorage::Terminal { render: render_storage }) => {
-                SelectedMatchSpecStage::Terminal { outcome, report, result, render: <MatchSpecDiagnosticRender as crate::resident_owner_transfer::Custody>::restore(render, render_storage) }
+                SelectedMatchSpecStage::Terminal { outcome, report, result, render: <MatchSpecDiagnosticRenderBox as crate::resident_owner_transfer::Custody>::restore(render, render_storage) }
             }
             _ => panic!("custody storage must match its unchanged source stage"),
         }

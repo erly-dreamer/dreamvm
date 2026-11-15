@@ -424,8 +424,9 @@ impl ProcessImpl {
             return Err(WritableInitializationFailure::HeapInstall);
         };
         let pending = self
-            .pending_resident_exception_materialization
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.pending_resident_exception_materialization.as_mut())
             .ok_or(WritableInitializationFailure::HeapInstall)?;
         if pending.generation != request.generation
             || pending.retry_writable_initialization

@@ -793,6 +793,7 @@ impl ProcessImpl {
         request: &ResidentNifInitRequest,
     ) -> Result<(), ResidentNifInitFailure> {
         let holder = self
+            .cold
             .resident_nif_init
             .as_ref()
             .ok_or(ResidentNifInitFailure::StaleRequest)?;
@@ -811,7 +812,7 @@ impl ProcessImpl {
         tail: bool,
         owner: &ExecutionModuleDispatchBorrow,
     ) -> Option<Result<(), InterpError>> {
-        let holder = self.resident_nif_init.as_ref()?;
+        let holder = self.cold.resident_nif_init.as_ref()?;
         Some(
             if holder.resume_ip == self.ip
                 && holder.site == site
@@ -835,6 +836,7 @@ impl ProcessImpl {
     ) -> Result<ResidentNifInitProgressStage, ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
         let holder = self
+            .cold
             .resident_nif_init
             .as_ref()
             .expect("a validated NIF-init request retains its holder");
@@ -1008,7 +1010,7 @@ impl ProcessImpl {
         if let Some(retirement) = self.gates.resident_code_mutation_retirement_mut().take() {
             return Some(retirement.into_inner());
         }
-        let holder = self.resident_nif_init.as_mut()?;
+        let holder = self.cold.as_mut_opt()?.resident_nif_init.as_mut()?;
         let attempt = holder.attempt.take()?;
         Some(ResidentCodeMutationRetirement::Attempt {
             attempt,
@@ -1028,12 +1030,13 @@ impl ProcessImpl {
     }
 
     pub(crate) fn prevalidate_selected_nif_init(&self) -> Result<(), ResidentNifInitFailure> {
-        if self.resident_nif_init.is_some()
+        if self.cold.resident_nif_init.is_some()
             || self.gates.resident_code_mutation_retirement().is_some()
         {
             return Err(ResidentNifInitFailure::HolderOccupied);
         }
-        self.next_resident_nif_init_generation
+        self.cold
+            .next_resident_nif_init_generation
             .ok_or(ResidentNifInitFailure::GenerationExhausted)?;
         Ok(())
     }
@@ -1051,17 +1054,19 @@ impl ProcessImpl {
     ) -> InterpError {
         // The caller checks these before beginning the code-server transaction.
         debug_assert!(self.prevalidate_selected_nif_init().is_ok());
-        let generation = self
+        let resume_ip = self.ip;
+        let cold = self.cold.ensure_mut();
+        let generation = cold
             .next_resident_nif_init_generation
             .expect("prevalidated NIF admission retains its generation");
-        self.next_resident_nif_init_generation = generation
+        cold.next_resident_nif_init_generation = generation
             .get()
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
-        self.resident_nif_init = Some(ResidentNifInitHolder::new_boxed(
+        cold.resident_nif_init = Some(ResidentNifInitHolder::new_boxed(
             ResidentNifInitHolderInner {
                 generation,
-                resume_ip: self.ip,
+                resume_ip,
                 site,
                 tail,
                 owner,
@@ -1073,7 +1078,7 @@ impl ProcessImpl {
             },
         ));
         InterpError::ResidentNifInitSettlementRequested {
-            request: Self::resident_nif_init_request(generation, self.ip),
+            request: Self::resident_nif_init_request(generation, resume_ip),
         }
     }
 
@@ -1085,6 +1090,7 @@ impl ProcessImpl {
     ) -> Result<ProcessWord, ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
         let holder = self
+            .cold
             .resident_nif_init
             .as_ref()
             .expect("a validated NIF-init request retains its holder");
@@ -1102,6 +1108,7 @@ impl ProcessImpl {
     ) -> Result<bool, ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
         let holder = self
+            .cold
             .resident_nif_init
             .as_ref()
             .expect("a validated NIF-init request retains its holder");
@@ -1119,14 +1126,16 @@ impl ProcessImpl {
         detach: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
     ) -> Result<(), ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
+        let nil_word = self.nil_word;
         let holder = self
-            .resident_nif_init
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_nif_init.as_mut())
             .expect("a validated NIF-init request retains its holder");
         if !matches!(holder.stage, Some(ResidentNifInitStage::AwaitingDetach)) {
             return Err(ResidentNifInitFailure::InvalidStage);
         }
-        holder.source = self.nil_word;
+        holder.source = nil_word;
         holder.stage = Some(ResidentNifInitStage::Detaching(detach));
         Ok(())
     }
@@ -1140,8 +1149,9 @@ impl ProcessImpl {
     ) -> Result<R, ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
         let holder = self
-            .resident_nif_init
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_nif_init.as_mut())
             .expect("a validated NIF-init request retains its holder");
         let Some(ResidentNifInitStage::Detaching(detach)) = holder.stage.as_mut() else {
             return Err(ResidentNifInitFailure::InvalidStage);
@@ -1157,8 +1167,9 @@ impl ProcessImpl {
     ) -> Result<dreamvm_gc::ProcessOwnedTermCohortDetachSession, ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
         let holder = self
-            .resident_nif_init
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_nif_init.as_mut())
             .expect("a validated NIF-init request retains its holder");
         let Some(ResidentNifInitStage::Detaching(detach)) = holder.stage.take() else {
             return Err(ResidentNifInitFailure::InvalidStage);
@@ -1175,8 +1186,9 @@ impl ProcessImpl {
     ) -> Result<(), ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
         let holder = self
-            .resident_nif_init
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_nif_init.as_mut())
             .expect("a validated NIF-init request retains its holder");
         if holder.stage.is_some() {
             return Err(ResidentNifInitFailure::InvalidStage);
@@ -1195,8 +1207,9 @@ impl ProcessImpl {
     ) -> Result<Option<OwnedTermDocumentSession>, ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
         let holder = self
-            .resident_nif_init
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_nif_init.as_mut())
             .expect("a validated NIF-init request retains its holder");
         match holder.stage.take() {
             Some(ResidentNifInitStage::BuildingDocument(session)) => Ok(Some(session)),
@@ -1220,8 +1233,9 @@ impl ProcessImpl {
     ) -> Result<(), ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
         let holder = self
-            .resident_nif_init
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_nif_init.as_mut())
             .expect("a validated NIF-init request retains its holder");
         if holder.stage.is_some() {
             return Err(ResidentNifInitFailure::InvalidStage);
@@ -1240,8 +1254,9 @@ impl ProcessImpl {
     ) -> Result<(), ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
         let holder = self
-            .resident_nif_init
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_nif_init.as_mut())
             .expect("a validated NIF-init request retains its holder");
         if holder.stage.is_some() {
             return Err(ResidentNifInitFailure::InvalidStage);
@@ -1258,7 +1273,8 @@ impl ProcessImpl {
     ) -> Result<Option<ResidentNifInitCallback>, ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
         if !matches!(
-            self.resident_nif_init
+            self.cold
+                .resident_nif_init
                 .as_ref()
                 .and_then(|holder| holder.stage.as_ref()),
             Some(ResidentNifInitStage::CallbackReady { .. })
@@ -1266,8 +1282,9 @@ impl ProcessImpl {
             return Ok(None);
         }
         let holder = self
-            .resident_nif_init
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_nif_init.as_mut())
             .expect("a validated callback retains its NIF-init holder");
         let ResidentNifInitStage::CallbackReady { source, document } = holder
             .stage
@@ -1305,8 +1322,9 @@ impl ProcessImpl {
     ) -> Result<(), ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
         let holder = self
-            .resident_nif_init
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_nif_init.as_mut())
             .expect("a validated callback retains its NIF-init holder");
         if holder.stage.is_some() {
             return Err(ResidentNifInitFailure::InvalidStage);
@@ -1327,8 +1345,9 @@ impl ProcessImpl {
     ) -> Result<Option<ResidentNifInitEffect>, ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
         let holder = self
-            .resident_nif_init
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_nif_init.as_mut())
             .expect("a validated effect request retains its NIF-init holder");
         let Some(ResidentNifInitStage::CallbackComplete { effects, .. }) = holder.stage.as_mut()
         else {
@@ -1345,7 +1364,8 @@ impl ProcessImpl {
     ) -> Result<Option<ResidentNifInitTerminal>, ResidentNifInitFailure> {
         self.validate_resident_nif_init_request(request)?;
         if !matches!(
-            self.resident_nif_init
+            self.cold
+                .resident_nif_init
                 .as_ref()
                 .and_then(|holder| holder.stage.as_ref()),
             Some(ResidentNifInitStage::CallbackComplete { effects, .. }) if effects.is_empty()
@@ -1353,8 +1373,9 @@ impl ProcessImpl {
             return Ok(None);
         }
         let holder = self
-            .resident_nif_init
-            .take()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_nif_init.take())
             .expect("a validated terminal retains its NIF-init holder")
             .into_inner();
         let ResidentNifInitStage::CallbackComplete {
@@ -1396,8 +1417,9 @@ impl ProcessImpl {
     > {
         self.validate_resident_nif_init_request(request)?;
         let holder = self
-            .resident_nif_init
-            .take()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_nif_init.take())
             .expect("a validated abort retains its NIF-init holder")
             .into_inner();
         drop(holder.stage);

@@ -739,8 +739,9 @@ impl ProcessImpl {
         request: ModuleInfoMaterializationRequest,
     ) -> Result<(), ModuleInfoMaterializationFailure> {
         self.validate_module_info_request(&request)?;
-        self.resident_module_info
-            .take()
+        self.cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_module_info.take())
             .ok_or(ModuleInfoMaterializationFailure::StaleRequest)?;
         Ok(())
     }
@@ -752,8 +753,9 @@ impl ProcessImpl {
         target: PreparedResidentModuleInfoTarget,
     ) -> ResidentModuleInfoResultPartition<'_> {
         let holder = self
-            .resident_module_info
-            .as_deref_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_module_info.as_deref_mut())
             .expect("a prepared module-info target retains its holder");
         assert_eq!(holder.generation, target.generation);
         assert!(!holder.ready);
@@ -769,10 +771,14 @@ impl ProcessImpl {
         &mut self,
         nil: ProcessWord,
     ) -> Result<(), ResidentStatelessBifFailure> {
-        if self.resident_introspect_source.is_some() {
+        if self.cold.resident_introspect_source.is_some() {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
-        self.resident_introspect_source = Some(nil);
+        let cold = self
+            .cold
+            .try_ensure_mut()
+            .ok_or(ResidentStatelessBifFailure::HolderAllocation)?;
+        cold.resident_introspect_source = Some(nil);
         Ok(())
     }
 
@@ -780,7 +786,7 @@ impl ProcessImpl {
     #[doc(hidden)]
     #[must_use]
     pub fn has_resident_introspect_source(&self) -> bool {
-        self.resident_introspect_source.is_some()
+        self.cold.resident_introspect_source.is_some()
     }
 
     /// Mint the infallible publication partition after request import commits.
@@ -789,8 +795,9 @@ impl ProcessImpl {
         &mut self,
     ) -> Result<ResidentIntrospectSourcePartition<'_>, ResidentStatelessBifFailure> {
         let slot = self
-            .resident_introspect_source
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_introspect_source.as_mut())
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         Ok(ResidentIntrospectSourcePartition {
             slot,
@@ -806,6 +813,7 @@ impl ProcessImpl {
         read: impl for<'view> FnOnce(dreamvm_term::RegionSetTermRef<'view>) -> R,
     ) -> Result<R, ResidentStatelessBifFailure> {
         let source = self
+            .cold
             .resident_introspect_source
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         scope
@@ -816,7 +824,9 @@ impl ProcessImpl {
     /// Retire an imported request role after reply preparation or failed import.
     #[doc(hidden)]
     pub fn clear_resident_introspect_source(&mut self) {
-        self.resident_introspect_source = None;
+        if let Some(cold) = self.cold.as_mut_opt() {
+            cold.resident_introspect_source = None;
+        }
     }
 
     /// Parse one selected process-info request against its imported source.

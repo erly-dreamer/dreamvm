@@ -91,7 +91,7 @@ impl ProcessImpl {
             .ok_or(ResidentEtsFailure::Projection)?;
         let page = holder
             .pagination
-            .as_mut()
+            .as_deref_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         let bounds = page
             .ordered_bounds
@@ -229,7 +229,7 @@ impl ProcessImpl {
                 holder.fold_fun_root = None;
                 holder.fold_acc_root = None;
                 let table = Arc::clone(&page.table);
-                holder.stage = ResidentEtsStage::CandidateImport {
+                *holder.stage = ResidentEtsStage::CandidateImport {
                     continuation: Some(ResidentEtsCandidateContinuation::PageBoundsCompare {
                         table,
                     }),
@@ -304,7 +304,7 @@ impl ProcessImpl {
                 page.stopped = impossible;
                 page.exhausted = impossible;
                 page.ordered_bounds = None;
-                holder.stage = ResidentEtsStage::FoldStart {
+                *holder.stage = ResidentEtsStage::FoldStart {
                     table: Arc::clone(&page.table),
                 };
             }
@@ -323,7 +323,7 @@ impl ProcessImpl {
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         let page = holder
             .pagination
-            .as_mut()
+            .as_deref_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         let compare = page
             .endpoint_compare
@@ -334,9 +334,9 @@ impl ProcessImpl {
             compare.equal_pending = true;
             return Ok(());
         }
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::PageBoundsCompare { table } = old else {
-            holder.stage = old;
+            *holder.stage = old;
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let bounds = page
@@ -378,7 +378,7 @@ impl ProcessImpl {
         holder.candidate_root = None;
         holder.fold_fun_root = None;
         holder.fold_acc_root = None;
-        holder.stage = ResidentEtsStage::MatchPatternCompile { table: Some(table) };
+        *holder.stage = ResidentEtsStage::MatchPatternCompile { table: Some(table) };
         Ok(())
     }
 }

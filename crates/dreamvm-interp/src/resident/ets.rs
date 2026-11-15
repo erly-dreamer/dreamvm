@@ -80,18 +80,22 @@ pub enum ResidentEtsOperation {
     LookupBinaryInfo,
 }
 
-/// Detached storage withdrawn from an atomic selected ETS clear.
-/// Both the source snapshot and displaced version remain pinned until cleanup
-/// after the resident lease ends. This owner contains no execution words.
-#[doc(hidden)]
-#[must_use = "clear storage must retire outside the resident lease"]
-pub struct ResidentEtsClearRetirementOwner {
-    pub(crate) storage: Vec<ResidentEtsClearRetirementState>,
+pub(crate) struct ResidentEtsClearRetirementRecord {
+    pub(crate) state: ResidentEtsClearRetirementState,
     pub(crate) pid: Pid,
     pub(crate) registry: std::sync::Weak<ResidentEtsRegistry>,
     pub(crate) generation: core::num::NonZeroU64,
     pub(crate) resume_ip: usize,
 }
+
+/// Detached storage withdrawn from an atomic selected ETS clear.
+/// Both the source snapshot and displaced version remain pinned until cleanup
+/// after the resident lease ends. This owner contains no execution words.
+#[doc(hidden)]
+#[must_use = "clear storage must retire outside the resident lease"]
+pub struct ResidentEtsClearRetirementOwner(pub(crate) Box<[ResidentEtsClearRetirementRecord; 1]>);
+
+const _: () = assert!(core::mem::size_of::<Option<ResidentEtsClearRetirementOwner>>() == 8);
 
 /// Root-free payload in the one operation-admitted retirement slot.
 #[doc(hidden)]
@@ -125,11 +129,20 @@ impl<T> ReservedRetirementBox<T> {
     }
 
     pub(crate) fn fill(mut self, value: T) -> Box<[T; 1]> {
+        debug_assert!(self.0.is_empty());
         self.0.push(value);
         self.0
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| unreachable!("exact singleton retirement box"))
+    }
+
+    pub(crate) fn recycle(boxed: Box<[T; 1]>) -> Self {
+        let slice: Box<[T]> = boxed;
+        let mut vec = slice.into_vec();
+        vec.clear();
+        debug_assert!(core::mem::size_of::<T>() == 0 || vec.capacity() == 1);
+        Self(vec)
     }
 }
 
@@ -183,35 +196,47 @@ impl core::ops::Deref for ResidentEtsClearRetirementOwner {
     type Target = ResidentEtsClearRetirementState;
 
     fn deref(&self) -> &Self::Target {
-        &self.storage[0]
+        &self.0[0].state
     }
 }
 
 impl core::ops::DerefMut for ResidentEtsClearRetirementOwner {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.storage[0]
+        &mut self.0[0].state
     }
 }
 
 impl ResidentEtsClearRetirementOwner {
+    pub(crate) fn pid(&self) -> &Pid {
+        &self.0[0].pid
+    }
+
+    pub(crate) fn registry(&self) -> &std::sync::Weak<ResidentEtsRegistry> {
+        &self.0[0].registry
+    }
+
+    pub(crate) fn generation(&self) -> core::num::NonZeroU64 {
+        self.0[0].generation
+    }
+
+    pub(crate) fn resume_ip(&self) -> usize {
+        self.0[0].resume_ip
+    }
+
     fn try_new(
         generation: core::num::NonZeroU64,
         resume_ip: usize,
         pid: Pid,
         registry: std::sync::Weak<ResidentEtsRegistry>,
     ) -> Result<Self, ResidentEtsFailure> {
-        let mut storage = Vec::new();
-        storage
-            .try_reserve_exact(1)
-            .map_err(|_| ResidentEtsFailure::Allocation)?;
-        storage.push(ResidentEtsClearRetirementState::empty());
-        Ok(Self {
-            storage,
+        let reserved = ReservedRetirementBox::<ResidentEtsClearRetirementRecord>::try_reserve()?;
+        Ok(Self(reserved.fill(ResidentEtsClearRetirementRecord {
+            state: ResidentEtsClearRetirementState::empty(),
             pid,
             registry,
             generation,
             resume_ip,
-        })
+        })))
     }
 
     fn is_empty(&self) -> bool {
@@ -1219,6 +1244,50 @@ pub(crate) struct ResidentEtsPagination {
     pub(crate) exhausted: bool,
 }
 
+crate::resident_owner_transfer::cold_custody_box!(
+    pub(crate) struct ResidentEtsStageBox(pub(crate) ResidentEtsStage);
+);
+crate::resident_owner_transfer::cold_custody_box!(
+    pub(crate) struct ResidentEtsCounterBox(pub(crate) ResidentEtsCounter);
+);
+crate::resident_owner_transfer::cold_custody_box!(
+    pub(crate) struct ResidentEtsCounterSourceRetirementBox(
+        pub(crate) ResidentEtsCounterSourceRetirement,
+    );
+);
+crate::resident_owner_transfer::cold_custody_box!(
+    pub(crate) struct ResidentEtsSourceDetachBox(
+        pub(crate)  (
+            ResidentEtsDetachSource,
+            dreamvm_gc::ProcessOwnedTermCohortDetachSession,
+        ),
+    );
+);
+crate::resident_owner_transfer::cold_plain_box!(
+    pub(crate) struct SelectedTraceMatchCompileWorkspaceBox(
+        pub(crate) SelectedTraceMatchCompileWorkspace,
+    );
+);
+crate::resident_owner_transfer::cold_plain_box!(
+    pub(crate) struct SelectedEtsPatternMatchWorkspaceBox(
+        pub(crate) dreamvm_ets::SelectedEtsPatternMatchWorkspace,
+    );
+);
+crate::resident_owner_transfer::cold_plain_box!(
+    pub(crate) struct SelectedEtsInsertBatchBox(pub(crate) selected_ets_insert::Batch);
+);
+crate::resident_owner_transfer::cold_plain_box!(
+    pub(crate) struct SelectedEtsInsertCancellationBox(
+        pub(crate) selected_ets_insert::CancellationSources,
+    );
+);
+crate::resident_owner_transfer::cold_plain_box!(
+    pub(crate) struct SelectedEtsDeletePublicationBox(pub(crate) selected_ets_delete::Publication);
+);
+crate::resident_owner_transfer::cold_plain_box!(
+    pub(crate) struct ResidentEtsPaginationBox(pub(crate) ResidentEtsPagination);
+);
+
 pub(crate) struct ResidentEtsHolder {
     pub(crate) retirement_token: Option<ResidentEtsClearRetirementOwner>,
     pub(crate) generation: core::num::NonZeroU64,
@@ -1238,10 +1307,10 @@ pub(crate) struct ResidentEtsHolder {
     pub(crate) heir_data_root: Option<ProcessWord>,
     pub(crate) fold_fun_root: Option<ProcessWord>,
     pub(crate) fold_acc_root: Option<ProcessWord>,
-    pub(crate) match_compile: Option<SelectedTraceMatchCompileWorkspace>,
+    pub(crate) match_compile: Option<SelectedTraceMatchCompileWorkspaceBox>,
     pub(crate) match_program: Option<Arc<SelectedTraceMatchProgram>>,
-    pub(crate) match_object_compile: Option<SelectedTraceMatchCompileWorkspace>,
-    pub(crate) match_evaluation: Option<dreamvm_ets::SelectedEtsPatternMatchWorkspace>,
+    pub(crate) match_object_compile: Option<SelectedTraceMatchCompileWorkspaceBox>,
+    pub(crate) match_evaluation: Option<SelectedEtsPatternMatchWorkspaceBox>,
     pub(crate) match_candidate: Option<dreamvm_term::OwnedTerm>,
     // Detached original row retained until scheduler postlease retirement.
     pub(crate) match_retirement: Option<dreamvm_term::OwnedTerm>,
@@ -1250,19 +1319,18 @@ pub(crate) struct ResidentEtsHolder {
     pub(crate) match_binding_count: usize,
     pub(crate) match_row_count: usize,
     pub(crate) match_result_steps: Vec<ResidentEtsMatchResultStep>,
-    pub(crate) source_detach: Option<(
-        ResidentEtsDetachSource,
-        dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    )>,
-    pub(crate) insert_batch: Option<selected_ets_insert::Batch>,
-    pub(crate) counter: Option<ResidentEtsCounter>,
+    pub(crate) source_detach: Option<ResidentEtsSourceDetachBox>,
+    pub(crate) insert_batch: Option<SelectedEtsInsertBatchBox>,
+    pub(crate) counter: Option<ResidentEtsCounterBox>,
     pub(crate) select_delete_table: Option<Arc<ResidentEtsTable>>,
-    pub(crate) select_delete: Option<selected_ets_delete::Publication>,
-    pub(crate) pagination: Option<ResidentEtsPagination>,
+    pub(crate) select_delete: Option<SelectedEtsDeletePublicationBox>,
+    pub(crate) pagination: Option<ResidentEtsPaginationBox>,
     pub(crate) pagination_request: Option<ResidentEtsPaginationRequest>,
     pub(crate) tail_call: bool,
-    pub(crate) stage: ResidentEtsStage,
+    pub(crate) stage: ResidentEtsStageBox,
 }
+
+const _: () = assert!(core::mem::size_of::<ResidentEtsHolder>() <= 512);
 
 /// Disposition of the original selected counter publication action.
 #[doc(hidden)]
@@ -1888,7 +1956,17 @@ impl ProcessImpl {
             .and_then(core::num::NonZeroU64::new)
             .ok_or(ResidentEtsFailure::RequestExhausted)?;
         // Reserve the sole holder before any destination, generation or source moves.
-        let mut admitted = ResidentEtsOwner::try_admit()?;
+        let holder_spare = ReservedRetirementBox::<ResidentEtsHolder>::try_reserve()?;
+        let stage_spare = ReservedRetirementBox::<ResidentEtsStage>::try_reserve()?;
+        let counter_spare = matches!(
+            operation,
+            ResidentEtsOperation::UpdateCounter
+                | ResidentEtsOperation::UpdateCounterDefault
+                | ResidentEtsOperation::UpdateElement
+                | ResidentEtsOperation::UpdateElementDefault
+        )
+        .then(ReservedRetirementBox::<ResidentEtsCounter>::try_reserve)
+        .transpose()?;
         let retirement_token = ResidentEtsClearRetirementOwner::try_new(
             self.next_resident_ets_generation,
             self.ip,
@@ -1901,142 +1979,143 @@ impl ProcessImpl {
         };
         let generation = self.next_resident_ets_generation;
         self.next_resident_ets_generation = next_generation;
-        admitted.install(ResidentEtsHolder {
-            retirement_token: Some(retirement_token),
-            pagination: None,
-            pagination_request: None,
-            generation,
-            resume_ip: self.ip,
-            owner: owner.shared_dispatch_borrow(),
-            operation,
-            export_arity,
-            destination,
-            registry,
-            ets_super_user_target: None,
-            endpoint_badarg_cause: None,
-            lookup_element_index: None,
-            key_root: matches!(
+        let admitted = ResidentEtsOwner::from_reserved(
+            holder_spare,
+            ResidentEtsHolder {
+                retirement_token: Some(retirement_token),
+                pagination: None,
+                pagination_request: None,
+                generation,
+                resume_ip: self.ip,
+                owner: owner.shared_dispatch_borrow(),
                 operation,
-                ResidentEtsOperation::CompileMatchSpec | ResidentEtsOperation::RunMatchSpec
-            )
-            .then_some(self.x_regs[0])
-            .or_else(|| {
-                matches!(
+                export_arity,
+                destination,
+                registry,
+                ets_super_user_target: None,
+                endpoint_badarg_cause: None,
+                lookup_element_index: None,
+                key_root: matches!(
                     operation,
-                    ResidentEtsOperation::UpdateCounter
-                        | ResidentEtsOperation::UpdateCounterDefault
-                        | ResidentEtsOperation::UpdateElement
-                        | ResidentEtsOperation::UpdateElementDefault
-                        | ResidentEtsOperation::MatchObject
-                        | ResidentEtsOperation::Match
-                        | ResidentEtsOperation::Select
-                        | ResidentEtsOperation::SelectReverse
-                        | ResidentEtsOperation::SelectDelete
-                        | ResidentEtsOperation::SelectReplace
-                        | ResidentEtsOperation::SelectCount
-                        | ResidentEtsOperation::RawNext
-                        | ResidentEtsOperation::RawPrevious
-                        | ResidentEtsOperation::Slot
-                        | ResidentEtsOperation::NextLookup
-                        | ResidentEtsOperation::PreviousLookup
-                        | ResidentEtsOperation::LookupBinaryInfo
+                    ResidentEtsOperation::CompileMatchSpec | ResidentEtsOperation::RunMatchSpec
                 )
-                .then_some(self.x_regs[1])
-            }),
-            candidate_root: None,
-            default_root: matches!(
-                operation,
-                ResidentEtsOperation::LookupElementDefault
-                    | ResidentEtsOperation::UpdateCounterDefault
-                    | ResidentEtsOperation::UpdateElementDefault
-            )
-            .then_some(self.x_regs[3]),
-            result_root: None,
-            heir_data_root: None,
-            fold_fun_root: matches!(
-                operation,
-                ResidentEtsOperation::FoldLeft | ResidentEtsOperation::FoldRight
-            )
-            .then_some(self.x_regs[0]),
-            fold_acc_root: (operation == ResidentEtsOperation::RunMatchSpec)
-                .then_some(self.x_regs[2])
+                .then_some(self.x_regs[0])
                 .or_else(|| {
                     matches!(
                         operation,
-                        ResidentEtsOperation::FoldLeft | ResidentEtsOperation::FoldRight
+                        ResidentEtsOperation::UpdateCounter
+                            | ResidentEtsOperation::UpdateCounterDefault
+                            | ResidentEtsOperation::UpdateElement
+                            | ResidentEtsOperation::UpdateElementDefault
+                            | ResidentEtsOperation::MatchObject
+                            | ResidentEtsOperation::Match
+                            | ResidentEtsOperation::Select
+                            | ResidentEtsOperation::SelectReverse
+                            | ResidentEtsOperation::SelectDelete
+                            | ResidentEtsOperation::SelectReplace
+                            | ResidentEtsOperation::SelectCount
+                            | ResidentEtsOperation::RawNext
+                            | ResidentEtsOperation::RawPrevious
+                            | ResidentEtsOperation::Slot
+                            | ResidentEtsOperation::NextLookup
+                            | ResidentEtsOperation::PreviousLookup
+                            | ResidentEtsOperation::LookupBinaryInfo
                     )
                     .then_some(self.x_regs[1])
                 }),
-            match_compile: None,
-            match_program: None,
-            match_object_compile: None,
-            match_evaluation: None,
-            match_candidate: None,
-            match_retirement: None,
-            match_results: Vec::new(),
-            match_binding_next: None,
-            match_binding_count: 0,
-            match_row_count: 0,
-            match_result_steps: Vec::new(),
-            source_detach: None,
-            insert_batch: None,
-            counter: matches!(
-                operation,
-                ResidentEtsOperation::UpdateCounter
-                    | ResidentEtsOperation::UpdateCounterDefault
-                    | ResidentEtsOperation::UpdateElement
-                    | ResidentEtsOperation::UpdateElementDefault
-            )
-            .then(|| ResidentEtsCounter {
-                element: matches!(
+                candidate_root: None,
+                default_root: matches!(
                     operation,
-                    ResidentEtsOperation::UpdateElement
+                    ResidentEtsOperation::LookupElementDefault
+                        | ResidentEtsOperation::UpdateCounterDefault
                         | ResidentEtsOperation::UpdateElementDefault
-                ),
-                element_list: None,
-                element_complete: false,
-                element_plan: None,
-                operations_root: self.x_regs[2],
-                operations_cursor: None,
-                pending_operation: None,
-                fields: Vec::new(),
-                replacement_root: None,
-                input: None,
-                recipe: None,
-                plan: None,
-                next_field: 0,
-                original_integers: Vec::new(),
-                no_resize_element: true,
-                immediate_element_updates: true,
-                keypos: None,
-                default_checked: matches!(
+                )
+                .then_some(self.x_regs[3]),
+                result_root: None,
+                heir_data_root: None,
+                fold_fun_root: matches!(
                     operation,
-                    ResidentEtsOperation::UpdateCounter | ResidentEtsOperation::UpdateElement
-                ),
-                phase: ResidentEtsCounterPhase::Project,
-                missing: false,
-                prepared_plan: None,
-                operation_decode: None,
-                field_copy_remaining: None,
-                preparation_work: 0,
-                operation_copy_work: 0,
-            }),
-            select_delete_table: None,
-            select_delete: None,
-            tail_call: false,
-            stage: if matches!(
-                operation,
-                ResidentEtsOperation::All | ResidentEtsOperation::InternalRequestAll
-            ) {
-                ResidentEtsStage::AllStart {
-                    request_identity: None,
-                }
-            } else if operation == ResidentEtsOperation::CompileMatchSpec {
-                ResidentEtsStage::MatchPatternDetach { table: None }
-            } else {
-                ResidentEtsStage::ResolveTable
+                    ResidentEtsOperation::FoldLeft | ResidentEtsOperation::FoldRight
+                )
+                .then_some(self.x_regs[0]),
+                fold_acc_root: (operation == ResidentEtsOperation::RunMatchSpec)
+                    .then_some(self.x_regs[2])
+                    .or_else(|| {
+                        matches!(
+                            operation,
+                            ResidentEtsOperation::FoldLeft | ResidentEtsOperation::FoldRight
+                        )
+                        .then_some(self.x_regs[1])
+                    }),
+                match_compile: None,
+                match_program: None,
+                match_object_compile: None,
+                match_evaluation: None,
+                match_candidate: None,
+                match_retirement: None,
+                match_results: Vec::new(),
+                match_binding_next: None,
+                match_binding_count: 0,
+                match_row_count: 0,
+                match_result_steps: Vec::new(),
+                source_detach: None,
+                insert_batch: None,
+                counter: counter_spare.map(|spare| {
+                    ResidentEtsCounterBox(spare.fill(ResidentEtsCounter {
+                        element: matches!(
+                            operation,
+                            ResidentEtsOperation::UpdateElement
+                                | ResidentEtsOperation::UpdateElementDefault
+                        ),
+                        element_list: None,
+                        element_complete: false,
+                        element_plan: None,
+                        operations_root: self.x_regs[2],
+                        operations_cursor: None,
+                        pending_operation: None,
+                        fields: Vec::new(),
+                        replacement_root: None,
+                        input: None,
+                        recipe: None,
+                        plan: None,
+                        next_field: 0,
+                        original_integers: Vec::new(),
+                        no_resize_element: true,
+                        immediate_element_updates: true,
+                        keypos: None,
+                        default_checked: matches!(
+                            operation,
+                            ResidentEtsOperation::UpdateCounter
+                                | ResidentEtsOperation::UpdateElement
+                        ),
+                        phase: ResidentEtsCounterPhase::Project,
+                        missing: false,
+                        prepared_plan: None,
+                        operation_decode: None,
+                        field_copy_remaining: None,
+                        preparation_work: 0,
+                        operation_copy_work: 0,
+                    }))
+                }),
+                select_delete_table: None,
+                select_delete: None,
+                tail_call: false,
+                stage: ResidentEtsStageBox(stage_spare.fill(
+                    if matches!(
+                        operation,
+                        ResidentEtsOperation::All | ResidentEtsOperation::InternalRequestAll
+                    ) {
+                        ResidentEtsStage::AllStart {
+                            request_identity: None,
+                        }
+                    } else if operation == ResidentEtsOperation::CompileMatchSpec {
+                        ResidentEtsStage::MatchPatternDetach { table: None }
+                    } else {
+                        ResidentEtsStage::ResolveTable
+                    },
+                )),
             },
-        });
+        );
         self.resident_ets = admitted;
         self.record_saved_otp_argument_register_count(export_arity as usize);
         Ok(())
@@ -2047,10 +2126,13 @@ impl ProcessImpl {
     pub fn take_on_load_trace_retirement(
         &mut self,
     ) -> Option<dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement> {
-        self.pending_on_load_trace_retirement.take().map(|boxed| {
-            let [retirement] = *boxed;
-            retirement
-        })
+        self.cold
+            .as_mut_opt()
+            .and_then(|cold| cold.pending_on_load_trace_retirement.take())
+            .map(|boxed| {
+                let [retirement] = *boxed;
+                retirement
+            })
     }
 
     /// Withdraw the original selected table row after the running owner ends.
@@ -2078,10 +2160,10 @@ impl ProcessImpl {
             return Some(token);
         };
         if !token.is_empty()
-            || self.pid != token.pid
-            || !std::ptr::eq(token.registry.as_ptr(), Arc::as_ptr(&holder.registry))
-            || holder.generation != token.generation
-            || holder.resume_ip != token.resume_ip
+            || self.pid != *token.pid()
+            || !std::ptr::eq(token.registry().as_ptr(), Arc::as_ptr(&holder.registry))
+            || holder.generation != token.generation()
+            || holder.resume_ip != token.resume_ip()
         {
             return Some(token);
         }
@@ -2107,7 +2189,7 @@ impl ProcessImpl {
     pub(crate) fn withdraw_ets_clear_receipt(&mut self) {
         if self.resident_ets.as_ref().is_some_and(|holder| {
             matches!(
-                holder.stage,
+                *holder.stage,
                 ResidentEtsStage::InfoFixationStart { .. } | ResidentEtsStage::InfoFixation { .. }
             )
         }) {
@@ -2117,7 +2199,7 @@ impl ProcessImpl {
         if self
             .resident_ets
             .as_ref()
-            .is_some_and(|holder| matches!(holder.stage, ResidentEtsStage::FixationBuild { .. }))
+            .is_some_and(|holder| matches!(*holder.stage, ResidentEtsStage::FixationBuild { .. }))
         {
             self.withdraw_ets_stage_source();
             return;
@@ -2132,13 +2214,13 @@ impl ProcessImpl {
                 | ResidentEtsOperation::RawNext
                 | ResidentEtsOperation::RawPrevious
         ) && matches!(
-            &holder.stage,
+            &*holder.stage,
             ResidentEtsStage::RawStart { .. }
                 | ResidentEtsStage::RawKeys { .. }
                 | ResidentEtsStage::CandidateImport { .. }
                 | ResidentEtsStage::ResultImport { .. }
         ) {
-            let stage = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+            let stage = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
             let retirement = self.pending_ets_clear_retirement.get_or_insert_with(|| {
                 ResidentEtsClearRetirementOwner::fill(
                     &mut holder.retirement_token,
@@ -2178,13 +2260,16 @@ impl ProcessImpl {
         }
         if let Some(pagination) = holder.pagination.take() {
             let source = ResidentEtsCounterSourceRetirement {
-                match_compile: holder.match_compile.take(),
+                match_compile: holder
+                    .match_compile
+                    .take()
+                    .map(SelectedTraceMatchCompileWorkspaceBox::into_inner),
                 match_program: holder.match_program.take(),
                 match_candidate: holder.match_candidate.take(),
                 match_retirement: holder.match_retirement.take(),
                 element_plan: None,
                 stage: Some(core::mem::replace(
-                    &mut holder.stage,
+                    &mut *holder.stage,
                     ResidentEtsStage::Badarg,
                 )),
                 input: None,
@@ -2206,7 +2291,7 @@ impl ProcessImpl {
                     Arc::clone(&pagination.table),
                     core::mem::take(&mut holder.match_results),
                 )));
-            retirement.pagination = Some(box_array(pagination));
+            retirement.pagination = Some(pagination.0);
             retirement.counter_source = Some(box_array(source));
             return;
         }
@@ -2217,7 +2302,7 @@ impl ProcessImpl {
                 | ResidentEtsOperation::GiveAway
         ) {
             if !matches!(
-                holder.stage,
+                *holder.stage,
                 ResidentEtsStage::RenameBuild { .. }
                     | ResidentEtsStage::SetOptions { .. }
                     | ResidentEtsStage::SetOptionsBuild { .. }
@@ -2232,7 +2317,7 @@ impl ProcessImpl {
                 match_retirement: holder.match_retirement.take(),
                 element_plan: None,
                 stage: Some(core::mem::replace(
-                    &mut holder.stage,
+                    &mut *holder.stage,
                     ResidentEtsStage::Badarg,
                 )),
                 input: None,
@@ -2257,7 +2342,7 @@ impl ProcessImpl {
             ResidentEtsOperation::SelectCount | ResidentEtsOperation::SelectReplace
         ) {
             if matches!(
-                holder.stage,
+                *holder.stage,
                 ResidentEtsStage::Ready | ResidentEtsStage::Badarg | ResidentEtsStage::SystemLimit
             ) && holder.match_compile.is_none()
                 && holder.match_program.is_none()
@@ -2270,12 +2355,15 @@ impl ProcessImpl {
                 return;
             }
             let source = ResidentEtsCounterSourceRetirement {
-                match_compile: holder.match_compile.take(),
+                match_compile: holder
+                    .match_compile
+                    .take()
+                    .map(SelectedTraceMatchCompileWorkspaceBox::into_inner),
                 match_program: holder.match_program.take(),
                 match_candidate: holder.match_candidate.take(),
                 match_retirement: holder.match_retirement.take(),
                 stage: Some(std::mem::replace(
-                    &mut holder.stage,
+                    &mut *holder.stage,
                     ResidentEtsStage::Badarg,
                 )),
                 element_plan: None,
@@ -2297,30 +2385,30 @@ impl ProcessImpl {
             retirement.select_publication = holder
                 .select_delete
                 .take()
+                .map(|boxed| boxed.0)
                 .or_else(|| {
                     holder.select_delete_table.take().map(|table| {
-                        selected_ets_delete::Publication::for_retirement(
+                        box_array(selected_ets_delete::Publication::for_retirement(
                             table,
                             core::mem::take(&mut holder.match_results),
-                        )
+                        ))
                     })
-                })
-                .map(box_array);
+                });
             assert!(
                 holder.match_results.is_empty(),
                 "replacement results retain their table cohort"
             );
             return;
         }
-        if let Some(counter) = holder.counter.as_mut() {
+        if let Some(counter) = holder.counter.as_deref_mut() {
             let stage = if matches!(
-                holder.stage,
+                *holder.stage,
                 ResidentEtsStage::Ready | ResidentEtsStage::Badarg | ResidentEtsStage::SystemLimit
             ) {
                 None
             } else {
                 Some(std::mem::replace(
-                    &mut holder.stage,
+                    &mut *holder.stage,
                     ResidentEtsStage::Badarg,
                 ))
             };
@@ -2362,7 +2450,7 @@ impl ProcessImpl {
             }
             return;
         }
-        let receipt = match &mut holder.stage {
+        let receipt = match &mut *holder.stage {
             ResidentEtsStage::ClearBuildCount { receipt }
             | ResidentEtsStage::ClearCommit { receipt } => receipt.take(),
             _ => None,
@@ -2402,7 +2490,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        if !matches!(holder.stage, ResidentEtsStage::AllStart { .. }) {
+        if !matches!(*holder.stage, ResidentEtsStage::AllStart { .. }) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         let snapshot = holder
@@ -2411,7 +2499,7 @@ impl ProcessImpl {
             .map_err(|_| ResidentEtsFailure::Allocation)?;
         let next = snapshot.len();
         holder.result_root = Some(tail);
-        holder.stage = ResidentEtsStage::AllBuild {
+        *holder.stage = ResidentEtsStage::AllBuild {
             snapshot,
             next,
             plan: None,
@@ -2440,7 +2528,7 @@ impl ProcessImpl {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         let holder = self.resident_ets.as_ref().expect("validated holder");
-        let ResidentEtsStage::AllStart { request_identity } = &holder.stage else {
+        let ResidentEtsStage::AllStart { request_identity } = &*holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         Ok(request_identity.clone())
@@ -2458,7 +2546,7 @@ impl ProcessImpl {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::AllStart { request_identity } = &mut holder.stage else {
+        let ResidentEtsStage::AllStart { request_identity } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         if request_identity.is_some() {
@@ -2483,7 +2571,7 @@ impl ProcessImpl {
         self.begin_ets_all(request, tail)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
         holder.key_root = Some(reference);
-        let ResidentEtsStage::AllBuild { replies, .. } = &mut holder.stage else {
+        let ResidentEtsStage::AllBuild { replies, .. } = &mut *holder.stage else {
             unreachable!("all request seeded its list")
         };
         *replies = Some((schedulers, true));
@@ -2503,7 +2591,7 @@ impl ProcessImpl {
             plan: None,
             replies: Some((remaining, first)),
             ..
-        } = &holder.stage
+        } = &*holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -2533,7 +2621,7 @@ impl ProcessImpl {
             plan: None,
             replies: Some((remaining, first)),
             ..
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -2586,7 +2674,7 @@ impl ProcessImpl {
             next,
             plan,
             ..
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -2613,7 +2701,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::AllBuild { next, plan, .. } = &mut holder.stage else {
+        let ResidentEtsStage::AllBuild { next, plan, .. } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         if plan.is_some() || *next == 0 {
@@ -2633,7 +2721,7 @@ impl ProcessImpl {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
         if !matches!(
-            holder.stage,
+            *holder.stage,
             ResidentEtsStage::AllBuild {
                 next: 0,
                 plan: None,
@@ -2746,11 +2834,11 @@ impl ProcessImpl {
                 | ResidentEtsOperation::Whereis
                 | ResidentEtsOperation::SuperUser
                 | ResidentEtsOperation::IsCompiledMatchSpec
-        ) || !matches!(holder.stage, ResidentEtsStage::ResolveTable)
+        ) || !matches!(*holder.stage, ResidentEtsStage::ResolveTable)
         {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        holder.stage = ResidentEtsStage::InfoBuild { value };
+        *holder.stage = ResidentEtsStage::InfoBuild { value };
         Ok(())
     }
 
@@ -2769,7 +2857,7 @@ impl ProcessImpl {
         let holder = self.resident_ets.as_mut().expect("validated holder");
         let ResidentEtsStage::ClearBuildCount {
             receipt: Some(receipt),
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Ok(true);
         };
@@ -2809,16 +2897,16 @@ impl ProcessImpl {
         let holder = self.resident_ets.as_ref().expect("validated holder");
         if let ResidentEtsStage::ClearBuildCount {
             receipt: Some(receipt),
-        } = &holder.stage
+        } = &*holder.stage
         {
             let count = u64::try_from(receipt.object_count())
                 .map_err(|_| ResidentEtsFailure::Projection)?;
             return Self::ets_info_plan(&ResidentEtsInfoValue::Unsigned(count));
         }
-        if matches!(holder.stage, ResidentEtsStage::FixationBuild { .. }) {
+        if matches!(*holder.stage, ResidentEtsStage::FixationBuild { .. }) {
             return Self::ets_info_plan(&ResidentEtsInfoValue::Boolean(true));
         }
-        if let ResidentEtsStage::SelectCountResult { cursor } = &holder.stage {
+        if let ResidentEtsStage::SelectCountResult { cursor } = &*holder.stage {
             if cursor.remaining != 0 {
                 return Err(ResidentEtsFailure::StaleRequest);
             }
@@ -2827,7 +2915,7 @@ impl ProcessImpl {
                     .map_err(|_| ResidentEtsFailure::Allocation)?,
             ));
         }
-        if matches!(holder.stage, ResidentEtsStage::SelectDeleteCount) {
+        if matches!(*holder.stage, ResidentEtsStage::SelectDeleteCount) {
             if holder.operation == ResidentEtsOperation::DeleteObject {
                 return Self::ets_info_plan(&ResidentEtsInfoValue::Atom(
                     erly_symbols::Atom::known("true"),
@@ -2837,7 +2925,7 @@ impl ProcessImpl {
                 self.ets_select_delete_pending_count()?,
             ));
         }
-        let value = match &holder.stage {
+        let value = match &*holder.stage {
             ResidentEtsStage::InfoBuild { value }
             | ResidentEtsStage::RenameBuild { value, .. }
             | ResidentEtsStage::SetOptionsBuild { value, .. } => value,
@@ -2857,7 +2945,7 @@ impl ProcessImpl {
     ) -> Result<Option<&Pid>, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
-        Ok(match &holder.stage {
+        Ok(match &*holder.stage {
             ResidentEtsStage::SetOptionsBuild { receipt, .. } => receipt.heir(),
             _ => None,
         })
@@ -2871,7 +2959,7 @@ impl ProcessImpl {
             .resident_ets
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        let ResidentEtsStage::SetOptions { source, phase } = &mut holder.stage else {
+        let ResidentEtsStage::SetOptions { source, phase } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         if *phase != ResidentEtsSetOptionsPhase::ParseOption {
@@ -2892,7 +2980,7 @@ impl ProcessImpl {
             }
             _ => {
                 self.withdraw_ets_clear_receipt();
-                self.resident_ets.as_mut().expect("admitted holder").stage =
+                *self.resident_ets.as_mut().expect("admitted holder").stage =
                     ResidentEtsStage::Badarg;
                 return Ok(());
             }
@@ -2919,17 +3007,17 @@ impl ProcessImpl {
         let ResidentEtsStage::SetOptions {
             source,
             phase: ResidentEtsSetOptionsPhase::Prepare,
-        } = &holder.stage
+        } = &*holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         // OTP parses every option before enforcing its owner-only check.
         if source.table.owner() != self.pid {
             self.withdraw_ets_clear_receipt();
-            self.resident_ets.as_mut().expect("admitted holder").stage = ResidentEtsStage::Badarg;
+            *self.resident_ets.as_mut().expect("admitted holder").stage = ResidentEtsStage::Badarg;
             return Ok(());
         }
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::SetOptions { source, .. } = old else {
             unreachable!("qualified options source")
         };
@@ -2941,7 +3029,7 @@ impl ProcessImpl {
         );
         holder.key_root = None;
         holder.candidate_root = None;
-        holder.stage = ResidentEtsStage::SetOptionsBuild {
+        *holder.stage = ResidentEtsStage::SetOptionsBuild {
             receipt,
             value: ResidentEtsInfoValue::Atom(Atom::known("true")),
         };
@@ -2965,17 +3053,17 @@ impl ProcessImpl {
         if self
             .resident_ets
             .as_ref()
-            .is_some_and(|holder| matches!(holder.stage, ResidentEtsStage::FixationBuild { .. }))
+            .is_some_and(|holder| matches!(*holder.stage, ResidentEtsStage::FixationBuild { .. }))
         {
             return self.commit_ets_fixation(request, result, fixation_time);
         }
         if self
             .resident_ets
             .as_ref()
-            .is_some_and(|holder| matches!(holder.stage, ResidentEtsStage::SetOptionsBuild { .. }))
+            .is_some_and(|holder| matches!(*holder.stage, ResidentEtsStage::SetOptionsBuild { .. }))
         {
             let holder = self.resident_ets.as_mut().expect("validated holder");
-            let ResidentEtsStage::SetOptionsBuild { receipt, .. } = &mut holder.stage else {
+            let ResidentEtsStage::SetOptionsBuild { receipt, .. } = &mut *holder.stage else {
                 unreachable!("qualified options build")
             };
             let outcome = holder.registry.commit_setopts(receipt, heir_alive);
@@ -2991,7 +3079,7 @@ impl ProcessImpl {
                     | dreamvm_ets::ResidentEtsSetOptionsRejection::Access,
                 ) => {
                     self.withdraw_ets_clear_receipt();
-                    self.resident_ets.as_mut().expect("validated holder").stage =
+                    *self.resident_ets.as_mut().expect("validated holder").stage =
                         ResidentEtsStage::Badarg;
                 }
                 Err(dreamvm_ets::ResidentEtsSetOptionsRejection::Invariant) => {
@@ -3004,10 +3092,10 @@ impl ProcessImpl {
         if self
             .resident_ets
             .as_ref()
-            .is_some_and(|holder| matches!(holder.stage, ResidentEtsStage::RenameBuild { .. }))
+            .is_some_and(|holder| matches!(*holder.stage, ResidentEtsStage::RenameBuild { .. }))
         {
             let holder = self.resident_ets.as_ref().expect("validated holder");
-            let ResidentEtsStage::RenameBuild { receipt, .. } = &holder.stage else {
+            let ResidentEtsStage::RenameBuild { receipt, .. } = &*holder.stage else {
                 unreachable!("qualified rename stage")
             };
             let outcome = holder.registry.commit_rename(receipt);
@@ -3026,18 +3114,18 @@ impl ProcessImpl {
             match outcome {
                 Ok(()) => self.finish_ets_result_validated(result),
                 Err(dreamvm_ets::ResidentEtsRenameRejection::SystemLimit) => {
-                    self.resident_ets.as_mut().expect("validated holder").stage =
+                    *self.resident_ets.as_mut().expect("validated holder").stage =
                         ResidentEtsStage::SystemLimit;
                 }
                 Err(_) => {
-                    self.resident_ets.as_mut().expect("validated holder").stage =
+                    *self.resident_ets.as_mut().expect("validated holder").stage =
                         ResidentEtsStage::Badarg;
                 }
             }
             return Ok(());
         }
         if self.resident_ets.as_ref().is_some_and(|holder| {
-            matches!(holder.stage, ResidentEtsStage::SelectCountResult { .. })
+            matches!(*holder.stage, ResidentEtsStage::SelectCountResult { .. })
         }) {
             self.withdraw_ets_clear_receipt();
             self.finish_ets_result_validated(result);
@@ -3045,11 +3133,11 @@ impl ProcessImpl {
         }
 
         if let Some(holder) = self.resident_ets.as_mut()
-            && let ResidentEtsStage::ClearBuildCount { receipt } = &mut holder.stage
+            && let ResidentEtsStage::ClearBuildCount { receipt } = &mut *holder.stage
         {
             let receipt = receipt.take().ok_or(ResidentEtsFailure::StaleRequest)?;
             holder.result_root = Some(result);
-            holder.stage = ResidentEtsStage::ClearCommit {
+            *holder.stage = ResidentEtsStage::ClearCommit {
                 receipt: Some(receipt),
             };
             return Ok(());
@@ -3057,12 +3145,12 @@ impl ProcessImpl {
         if self
             .resident_ets
             .as_ref()
-            .is_some_and(|holder| matches!(holder.stage, ResidentEtsStage::SelectDeleteCount))
+            .is_some_and(|holder| matches!(*holder.stage, ResidentEtsStage::SelectDeleteCount))
         {
             return self.finish_ets_select_delete_count(request, result);
         }
         if !matches!(
-            self.resident_ets.as_ref().map(|holder| &holder.stage),
+            self.resident_ets.as_ref().map(|holder| &*holder.stage),
             Some(ResidentEtsStage::InfoBuild { .. })
         ) {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -3079,11 +3167,11 @@ impl ProcessImpl {
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         if holder.operation != ResidentEtsOperation::Info
-            || !matches!(holder.stage, ResidentEtsStage::ResolveTable)
+            || !matches!(*holder.stage, ResidentEtsStage::ResolveTable)
         {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        holder.stage = ResidentEtsStage::InfoBinaryStart {
+        *holder.stage = ResidentEtsStage::InfoBinaryStart {
             source: ResidentEtsBinaryInfoStart::Table(table),
         };
         Ok(())
@@ -3099,7 +3187,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::InfoBinaryStart { source } = &mut holder.stage else {
+        let ResidentEtsStage::InfoBinaryStart { source } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let cursor = match source {
@@ -3120,7 +3208,7 @@ impl ProcessImpl {
             }
         };
         holder.result_root = Some(tail);
-        holder.stage = ResidentEtsStage::InfoBinaryScan {
+        *holder.stage = ResidentEtsStage::InfoBinaryScan {
             cursor,
             descriptors: Vec::new(),
             pending: None,
@@ -3140,7 +3228,7 @@ impl ProcessImpl {
             let holder = self.resident_ets.as_mut().expect("validated holder");
             let ResidentEtsStage::InfoBinaryScan {
                 cursor, pending, ..
-            } = &mut holder.stage
+            } = &mut *holder.stage
             else {
                 return Err(ResidentEtsFailure::StaleRequest);
             };
@@ -3162,7 +3250,7 @@ impl ProcessImpl {
             cursor: _,
             descriptors,
             pending,
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -3203,7 +3291,7 @@ impl ProcessImpl {
             return Ok(work_charged);
         }
 
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::InfoBinaryScan {
             cursor: _,
             descriptors,
@@ -3213,7 +3301,7 @@ impl ProcessImpl {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let next = descriptors.len();
-        holder.stage = ResidentEtsStage::InfoBinaryBuild {
+        *holder.stage = ResidentEtsStage::InfoBinaryBuild {
             descriptors,
             next,
             plan: None,
@@ -3263,7 +3351,7 @@ impl ProcessImpl {
             descriptors,
             next,
             plan,
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -3289,7 +3377,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::InfoBinaryBuild { next, plan, .. } = &mut holder.stage else {
+        let ResidentEtsStage::InfoBinaryBuild { next, plan, .. } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         if plan.is_some() || *next == 0 {
@@ -3309,7 +3397,7 @@ impl ProcessImpl {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
         if !matches!(
-            holder.stage,
+            *holder.stage,
             ResidentEtsStage::InfoBinaryBuild {
                 next: 0,
                 plan: None,
@@ -3332,11 +3420,11 @@ impl ProcessImpl {
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         if holder.operation != ResidentEtsOperation::New
-            || !matches!(holder.stage, ResidentEtsStage::ResolveTable)
+            || !matches!(*holder.stage, ResidentEtsStage::ResolveTable)
         {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        holder.stage = if let Some(option_ordinal) = parsed.heir_data_option {
+        *holder.stage = if let Some(option_ordinal) = parsed.heir_data_option {
             ResidentEtsStage::NewProjectHeirData {
                 option_ordinal,
                 name: Some(name),
@@ -3362,7 +3450,7 @@ impl ProcessImpl {
     ) -> Result<ResidentEtsHeirDataProjection, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
-        match &holder.stage {
+        match &*holder.stage {
             ResidentEtsStage::NewProjectHeirData { option_ordinal, .. } => {
                 Ok(ResidentEtsHeirDataProjection::NewList {
                     cursor: holder.heir_data_root.unwrap_or(self.x_regs[1]),
@@ -3404,7 +3492,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::NewProjectHeirData { option_ordinal, .. } = &mut holder.stage else {
+        let ResidentEtsStage::NewProjectHeirData { option_ordinal, .. } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         *option_ordinal = option_ordinal
@@ -3427,7 +3515,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::SetOptions { phase, .. } = &mut holder.stage else {
+        let ResidentEtsStage::SetOptions { phase, .. } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         if *phase != ResidentEtsSetOptionsPhase::ProjectOption {
@@ -3457,7 +3545,7 @@ impl ProcessImpl {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         self.withdraw_ets_clear_receipt();
-        self.resident_ets.as_mut().expect("validated holder").stage = ResidentEtsStage::Badarg;
+        *self.resident_ets.as_mut().expect("validated holder").stage = ResidentEtsStage::Badarg;
         Ok(())
     }
 
@@ -3473,7 +3561,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        if let ResidentEtsStage::SetOptions { phase, .. } = &mut holder.stage {
+        if let ResidentEtsStage::SetOptions { phase, .. } = &mut *holder.stage {
             if *phase != ResidentEtsSetOptionsPhase::ProjectGift {
                 return Err(ResidentEtsFailure::StaleRequest);
             }
@@ -3481,15 +3569,15 @@ impl ProcessImpl {
             *phase = ResidentEtsSetOptionsPhase::DetachGift;
             return Ok(());
         }
-        if !matches!(holder.stage, ResidentEtsStage::NewProjectHeirData { .. }) {
+        if !matches!(*holder.stage, ResidentEtsStage::NewProjectHeirData { .. }) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::NewProjectHeirData { name, options, .. } = old else {
             unreachable!("qualified new heir projection")
         };
         holder.heir_data_root = Some(data);
-        holder.stage = ResidentEtsStage::NewDetachHeirData { name, options };
+        *holder.stage = ResidentEtsStage::NewDetachHeirData { name, options };
         Ok(())
     }
 
@@ -3502,7 +3590,7 @@ impl ProcessImpl {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
         if !matches!(
-            holder.stage,
+            *holder.stage,
             ResidentEtsStage::NewDetachHeirData { .. }
                 | ResidentEtsStage::GiveAway { .. }
                 | ResidentEtsStage::SetOptions {
@@ -3529,14 +3617,14 @@ impl ProcessImpl {
             return Err((failure, data));
         }
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        if let ResidentEtsStage::GiveAway { receipt, .. } = &mut holder.stage {
+        if let ResidentEtsStage::GiveAway { receipt, .. } = &mut *holder.stage {
             if let Err(data) = receipt.install_gift(data) {
                 return Err((ResidentEtsFailure::StaleRequest, data));
             }
             holder.heir_data_root = None;
             return Ok(());
         }
-        if let ResidentEtsStage::SetOptions { source, phase } = &mut holder.stage {
+        if let ResidentEtsStage::SetOptions { source, phase } = &mut *holder.stage {
             if *phase != ResidentEtsSetOptionsPhase::DetachGift {
                 return Err((ResidentEtsFailure::StaleRequest, data));
             }
@@ -3556,7 +3644,7 @@ impl ProcessImpl {
             };
             return Ok(());
         }
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::NewDetachHeirData {
             name,
             options: Some(mut options),
@@ -3572,7 +3660,7 @@ impl ProcessImpl {
         }
         *slot = Some(data);
         holder.heir_data_root = None;
-        holder.stage = ResidentEtsStage::NewPrepare {
+        *holder.stage = ResidentEtsStage::NewPrepare {
             name,
             options: Some(options),
         };
@@ -3588,7 +3676,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::NewPrepare {
             name: Some(name),
             options: Some(options),
@@ -3602,24 +3690,24 @@ impl ProcessImpl {
             Err(failure) => {
                 let (create, reason) = failure.into_parts();
                 let (name, _owner, options) = create.into_parts();
-                holder.stage = ResidentEtsStage::NewPrepare {
+                *holder.stage = ResidentEtsStage::NewPrepare {
                     name: Some(name),
                     options: Some(options),
                 };
                 return match reason {
                     ResidentEtsCreateFailure::Allocation => Err(ResidentEtsFailure::Allocation),
                     ResidentEtsCreateFailure::SystemLimit => {
-                        holder.stage = ResidentEtsStage::SystemLimit;
+                        *holder.stage = ResidentEtsStage::SystemLimit;
                         Ok(())
                     }
                     ResidentEtsCreateFailure::NameExists => {
                         holder.endpoint_badarg_cause = Some("already_exists");
-                        holder.stage = ResidentEtsStage::Badarg;
+                        *holder.stage = ResidentEtsStage::Badarg;
                         Ok(())
                     }
                     ResidentEtsCreateFailure::ForeignVm
                     | ResidentEtsCreateFailure::InvalidOptions => {
-                        holder.stage = ResidentEtsStage::Badarg;
+                        *holder.stage = ResidentEtsStage::Badarg;
                         Ok(())
                     }
                     ResidentEtsCreateFailure::Invariant => Err(ResidentEtsFailure::Table),
@@ -3629,13 +3717,13 @@ impl ProcessImpl {
         match prepared.public_handle() {
             ResidentEtsPublicHandle::Named(_) => {
                 holder.result_root = Some(self.x_regs[0]);
-                holder.stage = ResidentEtsStage::NewCommit {
+                *holder.stage = ResidentEtsStage::NewCommit {
                     prepared: Some(prepared),
                 };
             }
             ResidentEtsPublicHandle::Anonymous(tid) => {
                 let plan = Self::ets_anonymous_result_plan(tid)?;
-                holder.stage = ResidentEtsStage::NewBuildResult {
+                *holder.stage = ResidentEtsStage::NewBuildResult {
                     prepared: Some(prepared),
                     plan: Some(plan),
                 };
@@ -3667,7 +3755,7 @@ impl ProcessImpl {
     ) -> Result<PreparedTermBuildPlan, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::NewBuildResult { prepared, plan } = &mut holder.stage else {
+        let ResidentEtsStage::NewBuildResult { prepared, plan } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         if plan.is_none() {
@@ -3696,7 +3784,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::NewBuildResult {
             prepared: Some(prepared),
             plan: None,
@@ -3705,7 +3793,7 @@ impl ProcessImpl {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         holder.result_root = Some(result);
-        holder.stage = ResidentEtsStage::NewCommit {
+        *holder.stage = ResidentEtsStage::NewCommit {
             prepared: Some(prepared),
         };
         Ok(())
@@ -3719,7 +3807,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::NewCommit {
             prepared: Some(prepared),
         } = old
@@ -3731,24 +3819,24 @@ impl ProcessImpl {
                 let result = holder.result_root.ok_or(ResidentEtsFailure::StaleRequest)?;
                 let destination = holder.destination;
                 holder.result_root = None;
-                holder.stage = ResidentEtsStage::Ready;
+                *holder.stage = ResidentEtsStage::Ready;
                 *self.prepared_operand_destination_slot(destination) = result;
                 Ok(())
             }
             Err(failure) => {
                 let (prepared, reason) = failure.into_parts();
-                holder.stage = ResidentEtsStage::NewCommit {
+                *holder.stage = ResidentEtsStage::NewCommit {
                     prepared: Some(prepared),
                 };
                 match reason {
                     ResidentEtsCreateFailure::Allocation => Err(ResidentEtsFailure::Allocation),
                     ResidentEtsCreateFailure::SystemLimit => {
-                        holder.stage = ResidentEtsStage::SystemLimit;
+                        *holder.stage = ResidentEtsStage::SystemLimit;
                         Ok(())
                     }
                     ResidentEtsCreateFailure::NameExists => {
                         holder.endpoint_badarg_cause = Some("already_exists");
-                        holder.stage = ResidentEtsStage::Badarg;
+                        *holder.stage = ResidentEtsStage::Badarg;
                         Ok(())
                     }
                     ResidentEtsCreateFailure::ForeignVm
@@ -3767,7 +3855,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::DeleteTable {
             receipt: Some(receipt),
         } = old
@@ -3776,19 +3864,19 @@ impl ProcessImpl {
         };
         match holder.registry.commit_delete(receipt) {
             Ok(_table) => {
-                holder.stage = ResidentEtsStage::Ready;
+                *holder.stage = ResidentEtsStage::Ready;
                 Ok(())
             }
             Err(failure) => {
                 let (receipt, reason) = failure.into_parts();
-                holder.stage = ResidentEtsStage::DeleteTable {
+                *holder.stage = ResidentEtsStage::DeleteTable {
                     receipt: Some(receipt),
                 };
                 match reason {
                     ResidentEtsTableLookup::Missing
                     | ResidentEtsTableLookup::InvalidReference
                     | ResidentEtsTableLookup::Foreign => {
-                        holder.stage = ResidentEtsStage::Badarg;
+                        *holder.stage = ResidentEtsStage::Badarg;
                         Ok(())
                     }
                     ResidentEtsTableLookup::Invariant | ResidentEtsTableLookup::Live(_) => {
@@ -3819,12 +3907,12 @@ impl ProcessImpl {
         let result = holder.result_root.ok_or(ResidentEtsFailure::StaleRequest)?;
         let ResidentEtsStage::ClearCommit {
             receipt: Some(receipt),
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let outcome = holder.registry.commit_clear(receipt);
-        let ResidentEtsStage::ClearCommit { receipt } = &mut holder.stage else {
+        let ResidentEtsStage::ClearCommit { receipt } = &mut *holder.stage else {
             unreachable!()
         };
         let receipt = receipt
@@ -3847,15 +3935,15 @@ impl ProcessImpl {
             }
             Err(dreamvm_ets::ResidentEtsClearRejection::StalePublication) => {
                 holder.result_root = None;
-                holder.stage = ResidentEtsStage::ResolveTable;
+                *holder.stage = ResidentEtsStage::ResolveTable;
                 Ok(())
             }
             Err(dreamvm_ets::ResidentEtsClearRejection::Missing) => {
-                holder.stage = ResidentEtsStage::Badarg;
+                *holder.stage = ResidentEtsStage::Badarg;
                 Ok(())
             }
             Err(dreamvm_ets::ResidentEtsClearRejection::SystemLimit) => {
-                holder.stage = ResidentEtsStage::SystemLimit;
+                *holder.stage = ResidentEtsStage::SystemLimit;
                 Ok(())
             }
             Err(dreamvm_ets::ResidentEtsClearRejection::Invariant) => {
@@ -3872,10 +3960,10 @@ impl ProcessImpl {
             .resident_ets
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        if !matches!(holder.stage, ResidentEtsStage::ResolveTable) {
+        if !matches!(*holder.stage, ResidentEtsStage::ResolveTable) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        holder.stage = ResidentEtsStage::Hash { table };
+        *holder.stage = ResidentEtsStage::Hash { table };
         Ok(())
     }
 
@@ -3887,7 +3975,7 @@ impl ProcessImpl {
     ) -> Result<(ProcessWord, usize), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let ResidentEtsStage::DeleteObjectValidate { table } =
-            &self.resident_ets.as_ref().expect("ETS holder").stage
+            &*self.resident_ets.as_ref().expect("ETS holder").stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -3909,10 +3997,10 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("ETS holder");
-        let ResidentEtsStage::DeleteObjectValidate { table } = &holder.stage else {
+        let ResidentEtsStage::DeleteObjectValidate { table } = &*holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
-        holder.stage = if valid {
+        *holder.stage = if valid {
             ResidentEtsStage::DeleteObjectDetach {
                 table: Arc::clone(table),
             }
@@ -3930,7 +4018,7 @@ impl ProcessImpl {
     ) -> Result<(ProcessWord, usize, bool), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
-        let ResidentEtsStage::ProjectInsertKey { table } = &holder.stage else {
+        let ResidentEtsStage::ProjectInsertKey { table } = &*holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let key_index = table
@@ -3968,7 +4056,7 @@ impl ProcessImpl {
             .resident_ets
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        let ResidentEtsStage::Hash { table } = &holder.stage else {
+        let ResidentEtsStage::Hash { table } = &*holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let Some(hash_table) = table.hash() else {
@@ -3983,7 +4071,7 @@ impl ProcessImpl {
             )
             .map_err(|_| ResidentEtsFailure::Table)?;
         let table = Arc::clone(table);
-        holder.stage = ResidentEtsStage::HashCandidates {
+        *holder.stage = ResidentEtsStage::HashCandidates {
             table,
             route,
             candidate: 0,
@@ -4008,7 +4096,7 @@ impl ProcessImpl {
         {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        let terminal = match holder.stage {
+        let terminal = match *holder.stage {
             ResidentEtsStage::Ready => Some(ResidentEtsTerminal::Ready),
             ResidentEtsStage::Badarg => Some(ResidentEtsTerminal::Badarg {
                 cause: holder.endpoint_badarg_cause,
@@ -4164,7 +4252,7 @@ impl ProcessImpl {
             route: route_slot,
             key: Some(key),
             object: Some(object),
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -4353,7 +4441,7 @@ impl ProcessImpl {
     }
 
     fn prepare_ets_delete(holder: &mut ResidentEtsHolder) -> Result<(), ResidentEtsFailure> {
-        let ResidentEtsStage::Delete { route } = &mut holder.stage else {
+        let ResidentEtsStage::Delete { route } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         Self::prepare_ets_remove_route(route)
@@ -4381,7 +4469,7 @@ impl ProcessImpl {
             request.operation
         };
         if let Some(counter) = holder.counter.as_ref()
-            && matches!(holder.stage, ResidentEtsStage::InsertSources { .. })
+            && matches!(*holder.stage, ResidentEtsStage::InsertSources { .. })
             && counter.phase != ResidentEtsCounterPhase::Mutation
         {
             return Ok(if counter.phase == ResidentEtsCounterPhase::Import {
@@ -4390,7 +4478,7 @@ impl ProcessImpl {
                 ResidentEtsAction::AdvanceCounter
             });
         }
-        match &holder.stage {
+        match &*holder.stage {
             ResidentEtsStage::DeleteObjectValidate { .. } => {
                 Ok(ResidentEtsAction::ValidateDeleteObject)
             }
@@ -4522,7 +4610,7 @@ impl ProcessImpl {
                     .try_reserve_exact(1)
                     .map_err(|_| ResidentEtsFailure::Allocation)?;
                 owned.push(candidate.key);
-                let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                 let ResidentEtsStage::HashCandidates {
                     table,
                     route,
@@ -4532,7 +4620,7 @@ impl ProcessImpl {
                 else {
                     unreachable!("the hash candidate stage was checked")
                 };
-                holder.stage = ResidentEtsStage::CandidateImport {
+                *holder.stage = ResidentEtsStage::CandidateImport {
                     continuation: Some(ResidentEtsCandidateContinuation::Hash {
                         table,
                         route,
@@ -4552,11 +4640,11 @@ impl ProcessImpl {
                     .try_reserve_exact(1)
                     .map_err(|_| ResidentEtsFailure::Allocation)?;
                 owned.push(candidate.key);
-                let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                 let ResidentEtsStage::OrderedCandidates { table, step } = old else {
                     unreachable!("the ordered candidate stage was checked")
                 };
-                holder.stage = ResidentEtsStage::CandidateImport {
+                *holder.stage = ResidentEtsStage::CandidateImport {
                     continuation: Some(ResidentEtsCandidateContinuation::Ordered { table, step }),
                     owned: Some(owned),
                     plan: Some(plan),
@@ -4577,7 +4665,7 @@ impl ProcessImpl {
                         .cloned()
                         .ok_or(ResidentEtsFailure::StaleRequest)?,
                 );
-                let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                 let ResidentEtsStage::BagCandidates {
                     table,
                     selected,
@@ -4587,7 +4675,7 @@ impl ProcessImpl {
                 else {
                     unreachable!("the bag candidate stage was checked")
                 };
-                holder.stage = ResidentEtsStage::CandidateImport {
+                *holder.stage = ResidentEtsStage::CandidateImport {
                     continuation: Some(ResidentEtsCandidateContinuation::Bag {
                         table,
                         selected,
@@ -4613,7 +4701,7 @@ impl ProcessImpl {
                         ResidentEtsFailure::Table
                     }
                 })?;
-                holder.stage = ResidentEtsStage::InfoBinaryStart {
+                *holder.stage = ResidentEtsStage::InfoBinaryStart {
                     source: ResidentEtsBinaryInfoStart::Key(Some(
                         ResidentEtsBinaryInfoCursor::from_hash_key(objects),
                     )),
@@ -4624,7 +4712,7 @@ impl ProcessImpl {
                 if operation == ResidentEtsOperation::LookupBinaryInfo =>
             {
                 let objects = selected.objects().ok_or(ResidentEtsFailure::Table)?;
-                holder.stage = ResidentEtsStage::InfoBinaryStart {
+                *holder.stage = ResidentEtsStage::InfoBinaryStart {
                     source: ResidentEtsBinaryInfoStart::Key(Some(
                         ResidentEtsBinaryInfoCursor::from_ordered_key(objects),
                     )),
@@ -4634,7 +4722,7 @@ impl ProcessImpl {
             ResidentEtsStage::Missing { .. }
                 if operation == ResidentEtsOperation::LookupBinaryInfo =>
             {
-                holder.stage = ResidentEtsStage::InfoBinaryStart {
+                *holder.stage = ResidentEtsStage::InfoBinaryStart {
                     source: ResidentEtsBinaryInfoStart::Key(Some(
                         ResidentEtsBinaryInfoCursor::empty_key(),
                     )),
@@ -4658,7 +4746,7 @@ impl ProcessImpl {
                 owned
                     .try_reserve_exact(cursor.len())
                     .map_err(|_| ResidentEtsFailure::Allocation)?;
-                let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                 let ResidentEtsStage::SelectedHash { table, selected } = old else {
                     unreachable!("the selected take stage was checked")
                 };
@@ -4669,7 +4757,7 @@ impl ProcessImpl {
                             failure.rejection(),
                             dreamvm_term::ResidentEtsSetStoreRejection::Allocation
                         );
-                        holder.stage = ResidentEtsStage::TakeHash {
+                        *holder.stage = ResidentEtsStage::TakeHash {
                             cursor,
                             owned,
                             route: Some(ResidentEtsDeleteRoute::HashRetry { table, failure }),
@@ -4681,7 +4769,7 @@ impl ProcessImpl {
                         });
                     }
                 };
-                holder.stage = ResidentEtsStage::TakeHash {
+                *holder.stage = ResidentEtsStage::TakeHash {
                     cursor,
                     owned,
                     route: Some(route),
@@ -4696,14 +4784,14 @@ impl ProcessImpl {
                 owned
                     .try_reserve_exact(cursor.len())
                     .map_err(|_| ResidentEtsFailure::Allocation)?;
-                let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                 let ResidentEtsStage::SelectedOrdered { table, selected } = old else {
                     unreachable!("the selected take stage was checked")
                 };
                 let mutation = selected
                     .prepare_remove()
                     .ok_or(ResidentEtsFailure::StaleRequest)?;
-                holder.stage = ResidentEtsStage::TakeOrdered {
+                *holder.stage = ResidentEtsStage::TakeOrdered {
                     cursor,
                     owned,
                     route: Some(ResidentEtsDeleteRoute::OrderedPrepared { table, mutation }),
@@ -4727,7 +4815,7 @@ impl ProcessImpl {
                 owned
                     .try_reserve_exact(cursor.len())
                     .map_err(|_| ResidentEtsFailure::Allocation)?;
-                holder.stage = ResidentEtsStage::LookupHash { cursor, owned };
+                *holder.stage = ResidentEtsStage::LookupHash { cursor, owned };
                 Ok(ResidentEtsAction::AdvanceLookup)
             }
             ResidentEtsStage::SelectedOrdered { selected, .. }
@@ -4738,7 +4826,7 @@ impl ProcessImpl {
                 owned
                     .try_reserve_exact(cursor.len())
                     .map_err(|_| ResidentEtsFailure::Allocation)?;
-                holder.stage = ResidentEtsStage::LookupOrdered { cursor, owned };
+                *holder.stage = ResidentEtsStage::LookupOrdered { cursor, owned };
                 Ok(ResidentEtsAction::AdvanceLookup)
             }
             ResidentEtsStage::SelectedHash { table, selected }
@@ -4767,7 +4855,7 @@ impl ProcessImpl {
                     table.table_type(),
                     dreamvm_ets::TableType::Bag | dreamvm_ets::TableType::DuplicateBag
                 );
-                holder.stage = ResidentEtsStage::LookupElementHash {
+                *holder.stage = ResidentEtsStage::LookupElementHash {
                     cursor,
                     owned,
                     pending: None,
@@ -4793,7 +4881,7 @@ impl ProcessImpl {
                     table.table_type(),
                     dreamvm_ets::TableType::Bag | dreamvm_ets::TableType::DuplicateBag
                 );
-                holder.stage = ResidentEtsStage::LookupElementOrdered {
+                *holder.stage = ResidentEtsStage::LookupElementOrdered {
                     cursor,
                     owned,
                     pending: None,
@@ -4808,7 +4896,7 @@ impl ProcessImpl {
             | ResidentEtsStage::TakeOrdered { .. }
             | ResidentEtsStage::LookupElementHash { .. }
             | ResidentEtsStage::LookupElementOrdered { .. } => {
-                let route = match &mut holder.stage {
+                let route = match &mut *holder.stage {
                     ResidentEtsStage::TakeHash { route, .. }
                     | ResidentEtsStage::TakeOrdered { route, .. } => Some(route),
                     _ => None,
@@ -4840,7 +4928,7 @@ impl ProcessImpl {
             ResidentEtsStage::SelectedHash { .. } | ResidentEtsStage::SelectedOrdered { .. }
                 if operation == ResidentEtsOperation::DeleteKey =>
             {
-                let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                 let route = match old {
                     ResidentEtsStage::SelectedHash { table, selected } => {
                         match selected.prepare_remove() {
@@ -4852,7 +4940,7 @@ impl ProcessImpl {
                                     failure.rejection(),
                                     dreamvm_term::ResidentEtsSetStoreRejection::Allocation
                                 );
-                                holder.stage = ResidentEtsStage::Delete {
+                                *holder.stage = ResidentEtsStage::Delete {
                                     route: Some(ResidentEtsDeleteRoute::HashRetry {
                                         table,
                                         failure,
@@ -4874,7 +4962,7 @@ impl ProcessImpl {
                     }
                     _ => unreachable!("the selected delete stage was checked"),
                 };
-                holder.stage = ResidentEtsStage::Delete { route: Some(route) };
+                *holder.stage = ResidentEtsStage::Delete { route: Some(route) };
                 Ok(ResidentEtsAction::CommitDelete)
             }
             ResidentEtsStage::Missing { .. } if operation == ResidentEtsOperation::Lookup => {
@@ -4887,7 +4975,7 @@ impl ProcessImpl {
                 if operation == ResidentEtsOperation::LookupElement =>
             {
                 holder.endpoint_badarg_cause = Some("badkey");
-                holder.stage = ResidentEtsStage::Badarg;
+                *holder.stage = ResidentEtsStage::Badarg;
                 Ok(ResidentEtsAction::Badarg)
             }
             ResidentEtsStage::Missing { .. }
@@ -4955,11 +5043,11 @@ impl ProcessImpl {
                 if objects.capacity() < capacity {
                     return Err(ResidentEtsFailure::Allocation);
                 }
-                let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                 let ResidentEtsStage::SelectedHash { table, selected } = old else {
                     unreachable!("the selected bag stage was checked")
                 };
-                holder.stage = ResidentEtsStage::BagObjects {
+                *holder.stage = ResidentEtsStage::BagObjects {
                     table,
                     selected,
                     cursor,
@@ -4970,7 +5058,7 @@ impl ProcessImpl {
             ResidentEtsStage::BagCandidates {
                 objects, candidate, ..
             } if *candidate >= objects.len() => {
-                let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                 let ResidentEtsStage::BagCandidates {
                     table,
                     selected,
@@ -4980,7 +5068,7 @@ impl ProcessImpl {
                 else {
                     unreachable!("the exhausted bag candidate stage was checked")
                 };
-                holder.stage = ResidentEtsStage::InsertSources {
+                *holder.stage = ResidentEtsStage::InsertSources {
                     route: Some(ResidentEtsInsertRoute::HashSelected {
                         table,
                         selected,
@@ -4998,7 +5086,7 @@ impl ProcessImpl {
                 if holder.counter.is_some() =>
             {
                 let missing = matches!(
-                    holder.stage,
+                    *holder.stage,
                     ResidentEtsStage::MissingHashInsert { .. }
                         | ResidentEtsStage::MissingOrderedInsert { .. }
                 );
@@ -5015,7 +5103,7 @@ impl ProcessImpl {
                     .try_reserve_exact(1)
                     .map_err(|_| ResidentEtsFailure::Allocation)?;
                 if !missing {
-                    let source = match &holder.stage {
+                    let source = match &*holder.stage {
                         ResidentEtsStage::SelectedHash { selected, .. } => selected
                             .objects()
                             .map_err(|_| ResidentEtsFailure::Allocation)?
@@ -5034,7 +5122,7 @@ impl ProcessImpl {
                 } else {
                     Some(Self::ets_existing_plan()?)
                 };
-                let old = std::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let old = std::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                 let route = match old {
                     ResidentEtsStage::SelectedHash { table, selected } => {
                         ResidentEtsInsertRoute::HashSelected {
@@ -5063,17 +5151,21 @@ impl ProcessImpl {
                     }
                     _ => unreachable!(),
                 };
-                holder.counter.as_mut().expect("counter owner").missing = missing;
+                holder
+                    .counter
+                    .as_deref_mut()
+                    .expect("counter owner")
+                    .missing = missing;
                 if missing {
                     holder.candidate_root = holder.default_root;
-                    holder.stage = ResidentEtsStage::InsertSources {
+                    *holder.stage = ResidentEtsStage::InsertSources {
                         route: Some(route),
                         key: None,
                         object: None,
                     };
                     Ok(ResidentEtsAction::AdvanceCounter)
                 } else {
-                    holder.stage = ResidentEtsStage::CandidateImport {
+                    *holder.stage = ResidentEtsStage::CandidateImport {
                         continuation: Some(ResidentEtsCandidateContinuation::Counter { route }),
                         owned: Some(owned),
                         plan,
@@ -5088,7 +5180,7 @@ impl ProcessImpl {
                 if operation == ResidentEtsOperation::Insert
                     || operation == ResidentEtsOperation::InsertNew =>
             {
-                let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                 let route = match old {
                     ResidentEtsStage::SelectedHash { table, selected } => {
                         ResidentEtsInsertRoute::HashSelected {
@@ -5117,7 +5209,7 @@ impl ProcessImpl {
                     }
                     _ => unreachable!("the insert route stage was checked"),
                 };
-                holder.stage = ResidentEtsStage::InsertSources {
+                *holder.stage = ResidentEtsStage::InsertSources {
                     route: Some(route),
                     key: None,
                     object: None,
@@ -5222,7 +5314,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let cursor = match &holder.stage {
+        let cursor = match &*holder.stage {
             ResidentEtsStage::FoldStart { table } => {
                 let reverse = holder.pagination.as_ref().map_or_else(
                     || {
@@ -5304,7 +5396,7 @@ impl ProcessImpl {
         {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        holder.stage = ResidentEtsStage::FoldCursor { cursor };
+        *holder.stage = ResidentEtsStage::FoldCursor { cursor };
         Ok(())
     }
 
@@ -5321,7 +5413,7 @@ impl ProcessImpl {
             .as_ref()
             .expect("validated holder")
             .source_detach
-            .as_ref()
+            .as_deref()
         {
             Some((retained, _)) if *retained != source => Err(ResidentEtsFailure::StaleRequest),
             retained => Ok(retained.is_some()),
@@ -5344,7 +5436,7 @@ impl ProcessImpl {
             ResidentEtsDetachSource::MatchPattern => self.ets_match_pattern_source_word(request)?,
             ResidentEtsDetachSource::RunCandidate => {
                 let holder = self.resident_ets.as_ref().expect("validated holder");
-                if !matches!(holder.stage, ResidentEtsStage::RunCandidateDetach) {
+                if !matches!(*holder.stage, ResidentEtsStage::RunCandidateDetach) {
                     return Err(ResidentEtsFailure::StaleRequest);
                 }
                 holder
@@ -5356,7 +5448,7 @@ impl ProcessImpl {
             ResidentEtsDetachSource::InsertObject => self.ets_insert_source_word(request, false)?,
             ResidentEtsDetachSource::DeleteObject => {
                 if !matches!(
-                    self.resident_ets.as_ref().map(|holder| &holder.stage),
+                    self.resident_ets.as_ref().map(|holder| &*holder.stage),
                     Some(ResidentEtsStage::DeleteObjectDetach { .. })
                 ) {
                     return Err(ResidentEtsFailure::StaleRequest);
@@ -5364,6 +5456,7 @@ impl ProcessImpl {
                 self.x_regs[1]
             }
         };
+        let detach_spare = ReservedRetirementBox::try_reserve()?;
         let detach = match heap_scope.start_owned_term_cohort_detach(lease, vec![word]) {
             Ok(detach) => detach,
             Err(failure) => return Ok(Err(failure)),
@@ -5371,7 +5464,9 @@ impl ProcessImpl {
         self.resident_ets
             .as_mut()
             .expect("validated holder")
-            .source_detach = Some((source, detach));
+            .source_detach = Some(ResidentEtsSourceDetachBox(
+            detach_spare.fill((source, detach)),
+        ));
         Ok(Ok(()))
     }
 
@@ -5387,7 +5482,7 @@ impl ProcessImpl {
             .as_mut()
             .expect("validated holder")
             .source_detach
-            .as_mut()
+            .as_deref_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         Ok(use_detach(detach))
     }
@@ -5405,6 +5500,7 @@ impl ProcessImpl {
             .source_detach
             .take()
             .ok_or(ResidentEtsFailure::StaleRequest)?
+            .into_inner()
             .1)
     }
 
@@ -5426,13 +5522,13 @@ impl ProcessImpl {
             }
             ResidentEtsDetachSource::RunCandidate => {
                 let holder = self.resident_ets.as_mut().expect("validated holder");
-                match (source, &holder.stage) {
+                match (source, &*holder.stage) {
                     (
                         ResidentEtsDetachSource::RunCandidate,
                         ResidentEtsStage::RunCandidateDetach,
                     ) => {
                         holder.match_candidate = Some(owned);
-                        holder.stage = ResidentEtsStage::RunCallback;
+                        *holder.stage = ResidentEtsStage::RunCallback;
                     }
                     _ => return Err(ResidentEtsFailure::StaleRequest),
                 }
@@ -5464,7 +5560,7 @@ impl ProcessImpl {
     ) -> Result<ProcessWord, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
-        if !matches!(&holder.stage, ResidentEtsStage::MatchPatternDetach { .. }) {
+        if !matches!(&*holder.stage, ResidentEtsStage::MatchPatternDetach { .. }) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         holder.key_root.ok_or(ResidentEtsFailure::StaleRequest)
@@ -5482,7 +5578,7 @@ impl ProcessImpl {
             return Err((failure, source));
         }
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        if !matches!(holder.stage, ResidentEtsStage::MatchPatternDetach { .. }) {
+        if !matches!(*holder.stage, ResidentEtsStage::MatchPatternDetach { .. }) {
             return Err((ResidentEtsFailure::StaleRequest, source));
         }
         if holder.pagination.as_ref().is_some_and(|page| page.resumed) {
@@ -5533,7 +5629,7 @@ impl ProcessImpl {
                 page.seek_complete = true;
                 let table = Arc::clone(&page.table);
                 holder.key_root = None;
-                holder.stage = ResidentEtsStage::FoldStart { table };
+                *holder.stage = ResidentEtsStage::FoldStart { table };
                 return Ok(());
             }
             let end_condition = roles.pop().expect("continuation end role");
@@ -5543,7 +5639,7 @@ impl ProcessImpl {
             page.end_condition = Some(end_condition);
             page.overflow = Some(overflow);
             let table = Arc::clone(&page.table);
-            holder.stage = ResidentEtsStage::PageResumeProject { table };
+            *holder.stage = ResidentEtsStage::PageResumeProject { table };
             return Ok(());
         }
         if holder
@@ -5579,19 +5675,24 @@ impl ProcessImpl {
             }
             owned.push(source);
             let table = Arc::clone(&holder.pagination.as_ref().expect("page table").table);
-            holder.stage = ResidentEtsStage::CandidateImport {
+            *holder.stage = ResidentEtsStage::CandidateImport {
                 continuation: Some(ResidentEtsCandidateContinuation::PagePattern { table }),
                 owned: Some(owned),
                 plan: Some(plan),
             };
             return Ok(());
         }
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let Ok(compile_spare) =
+            ReservedRetirementBox::<SelectedTraceMatchCompileWorkspace>::try_reserve()
+        else {
+            return Err((ResidentEtsFailure::Allocation, source));
+        };
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::MatchPatternDetach { table } = old else {
-            holder.stage = old;
+            *holder.stage = old;
             return Err((ResidentEtsFailure::StaleRequest, source));
         };
-        holder.match_compile = Some(
+        holder.match_compile = Some(SelectedTraceMatchCompileWorkspaceBox(compile_spare.fill(
             if matches!(
                 holder.operation,
                 ResidentEtsOperation::Select
@@ -5621,8 +5722,8 @@ impl ProcessImpl {
             } else {
                 SelectedTraceMatchCompileWorkspace::new_ets_pattern(source)
             },
-        );
-        holder.stage = ResidentEtsStage::MatchPatternCompile { table };
+        )));
+        *holder.stage = ResidentEtsStage::MatchPatternCompile { table };
         Ok(())
     }
 
@@ -5634,7 +5735,7 @@ impl ProcessImpl {
     ) -> Result<ProcessWord, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         if !self.resident_ets.as_ref().is_some_and(|holder| {
-            matches!(holder.stage, ResidentEtsStage::PageResumeProject { .. })
+            matches!(*holder.stage, ResidentEtsStage::PageResumeProject { .. })
                 && holder.pagination.as_ref().is_some_and(|page| page.resumed)
         }) {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -5651,13 +5752,13 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated page holder");
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::PageResumeProject { table } = old else {
-            holder.stage = old;
+            *holder.stage = old;
             return Err(ResidentEtsFailure::StaleRequest);
         };
         holder.key_root = Some(anchor);
-        holder.stage = ResidentEtsStage::FoldStart { table };
+        *holder.stage = ResidentEtsStage::FoldStart { table };
         Ok(())
     }
 
@@ -5670,7 +5771,7 @@ impl ProcessImpl {
     ) -> Result<[usize; 2], ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
-        if !matches!(holder.stage, ResidentEtsStage::RunAttachBuild)
+        if !matches!(*holder.stage, ResidentEtsStage::RunAttachBuild)
             || holder.source_detach.is_some()
             || holder.insert_batch.is_some()
             || holder.key_root.is_none()
@@ -5717,7 +5818,7 @@ impl ProcessImpl {
         let holder = self.resident_ets.as_mut().expect("validated holder");
         holder.fold_acc_root = Some(result);
         holder.candidate_root = None;
-        holder.stage = ResidentEtsStage::RunAttachNext;
+        *holder.stage = ResidentEtsStage::RunAttachNext;
         self.fcalls = self.fcalls.saturating_sub(1);
         Ok(())
     }
@@ -5729,7 +5830,7 @@ impl ProcessImpl {
         request: &ResidentEtsRequest,
     ) -> Result<ResidentEtsDetachSource, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
-        match self.resident_ets.as_ref().expect("validated holder").stage {
+        match *self.resident_ets.as_ref().expect("validated holder").stage {
             ResidentEtsStage::RunCandidateDetach => Ok(ResidentEtsDetachSource::RunCandidate),
             _ => Err(ResidentEtsFailure::StaleRequest),
         }
@@ -5743,7 +5844,7 @@ impl ProcessImpl {
     ) -> Result<ProcessWord, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_ref().expect("validated holder");
-        match holder.stage {
+        match *holder.stage {
             ResidentEtsStage::RunNext => holder.key_root.ok_or(ResidentEtsFailure::StaleRequest),
             ResidentEtsStage::RunAttachNext => {
                 holder.result_root.ok_or(ResidentEtsFailure::StaleRequest)
@@ -5764,12 +5865,12 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        if matches!(holder.stage, ResidentEtsStage::RunAttachNext) {
+        if matches!(*holder.stage, ResidentEtsStage::RunAttachNext) {
             match cell {
                 dreamvm_term::RegionSetResidentListCell::Cons => {
                     holder.result_root = Some(tail);
                     holder.candidate_root = Some(head);
-                    holder.stage = ResidentEtsStage::RunAttachBuild;
+                    *holder.stage = ResidentEtsStage::RunAttachBuild;
                 }
                 dreamvm_term::RegionSetResidentListCell::Nil => {
                     let result = holder
@@ -5784,14 +5885,14 @@ impl ProcessImpl {
             self.fcalls = self.fcalls.saturating_sub(1);
             return Ok(());
         }
-        if !matches!(holder.stage, ResidentEtsStage::RunNext) {
+        if !matches!(*holder.stage, ResidentEtsStage::RunNext) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         match cell {
             dreamvm_term::RegionSetResidentListCell::Cons => {
                 holder.key_root = Some(tail);
                 holder.candidate_root = Some(head);
-                holder.stage = ResidentEtsStage::RunCandidateDetach;
+                *holder.stage = ResidentEtsStage::RunCandidateDetach;
             }
             dreamvm_term::RegionSetResidentListCell::Nil => {
                 if holder.match_results.is_empty() {
@@ -5800,7 +5901,7 @@ impl ProcessImpl {
                         .ok_or(ResidentEtsFailure::StaleRequest)?;
                     self.finish_ets_result_validated(result);
                 } else {
-                    holder.stage = ResidentEtsStage::MatchResultPlan {
+                    *holder.stage = ResidentEtsStage::MatchResultPlan {
                         session: dreamvm_term::SelectedTermBuildSession::with_source_root_count(
                             holder.match_results.len(),
                         ),
@@ -5809,7 +5910,7 @@ impl ProcessImpl {
                 }
             }
             dreamvm_term::RegionSetResidentListCell::Improper => {
-                holder.stage = ResidentEtsStage::Badarg
+                *holder.stage = ResidentEtsStage::Badarg
             }
         }
         self.fcalls = self.fcalls.saturating_sub(1);
@@ -5827,10 +5928,10 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let page_result = matches!(holder.stage, ResidentEtsStage::PageResult { .. });
+        let page_result = matches!(*holder.stage, ResidentEtsStage::PageResult { .. });
         if !(page_result
             || (holder.operation == ResidentEtsOperation::CompileMatchSpec
-                && matches!(holder.stage, ResidentEtsStage::CompiledMatchSpecResult)))
+                && matches!(*holder.stage, ResidentEtsStage::CompiledMatchSpecResult)))
             || identity.local_parts(&vm).is_none()
         {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -5866,7 +5967,7 @@ impl ProcessImpl {
             builder.select_result(value)
         })
         .map_err(|_| ResidentEtsFailure::Allocation)?;
-        holder.stage = ResidentEtsStage::ResultImport {
+        *holder.stage = ResidentEtsStage::ResultImport {
             owned: Some(Vec::new()),
             plan: Some(plan),
         };
@@ -5881,7 +5982,7 @@ impl ProcessImpl {
     ) -> Result<Option<PreparedTermBuildPlan>, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        if !matches!(holder.stage, ResidentEtsStage::MatchPatternCompile { .. }) {
+        if !matches!(*holder.stage, ResidentEtsStage::MatchPatternCompile { .. }) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         Ok(holder
@@ -5933,7 +6034,7 @@ impl ProcessImpl {
             return Ok(());
         }
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        if !matches!(&holder.stage, ResidentEtsStage::MatchPatternCompile { .. }) {
+        if !matches!(&*holder.stage, ResidentEtsStage::MatchPatternCompile { .. }) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         if holder
@@ -5982,7 +6083,7 @@ impl ProcessImpl {
                     _ => ResidentEtsFailure::Projection,
                 }),
             Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Ready { program, .. }) => {
-                let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                 let ResidentEtsStage::MatchPatternCompile { table } = old else {
                     return Err(ResidentEtsFailure::StaleRequest);
                 };
@@ -5994,18 +6095,18 @@ impl ProcessImpl {
                     page.ordered_bounds =
                         Some(selected_ets_page_bounds::OrderedBounds::new(&program));
                     holder.match_program = Some(program);
-                    holder.stage = ResidentEtsStage::MatchPatternCompile { table };
+                    *holder.stage = ResidentEtsStage::MatchPatternCompile { table };
                     return Ok(());
                 }
                 holder.match_program = Some(program);
-                holder.stage = match table {
+                *holder.stage = match table {
                     Some(table) => ResidentEtsStage::FoldStart { table },
                     None => ResidentEtsStage::CompiledMatchSpecResult,
                 };
                 Ok(())
             }
             Err(failure) => {
-                holder.stage = match failure.rejection {
+                *holder.stage = match failure.rejection {
                     dreamvm_ets::SelectedTraceMatchCompileRejection::Invalid(_) => {
                         ResidentEtsStage::Badarg
                     }
@@ -6030,7 +6131,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request_geometry(request, request.owner.same_dispatch_owner(owner))?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::RawKeys { cursor, .. } = &holder.stage else {
+        let ResidentEtsStage::RawKeys { cursor, .. } = &*holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let (key, objects) = cursor.selected_lookup().map_err(|reason| match reason {
@@ -6046,12 +6147,12 @@ impl ProcessImpl {
             .try_reserve_exact(capacity)
             .map_err(|_| ResidentEtsFailure::Allocation)?;
         owned.push(key);
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::RawKeys { cursor, .. } = old else {
             unreachable!("checked raw stage");
         };
         holder.candidate_root = None;
-        holder.stage = ResidentEtsStage::RawLookup {
+        *holder.stage = ResidentEtsStage::RawLookup {
             cursor,
             objects,
             owned,
@@ -6064,7 +6165,7 @@ impl ProcessImpl {
             return Ok(false);
         }
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::RawLookup { objects, owned, .. } = &mut holder.stage else {
+        let ResidentEtsStage::RawLookup { objects, owned, .. } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         if owned.len() <= objects.len() {
@@ -6105,7 +6206,7 @@ impl ProcessImpl {
         .map_err(|_| ResidentEtsFailure::Allocation)?;
         let owned = core::mem::take(owned);
         self.withdraw_ets_stage_source();
-        self.resident_ets.as_mut().expect("admitted holder").stage =
+        *self.resident_ets.as_mut().expect("admitted holder").stage =
             ResidentEtsStage::ResultImport {
                 owned: Some(owned),
                 plan: Some(plan),
@@ -6123,7 +6224,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        if let ResidentEtsStage::RawStart { table } = &holder.stage {
+        if let ResidentEtsStage::RawStart { table } = &*holder.stage {
             let reverse = matches!(
                 holder.operation,
                 ResidentEtsOperation::RawLast
@@ -6147,7 +6248,7 @@ impl ProcessImpl {
                 ResidentEtsRawKeyRejection::Projection => ResidentEtsFailure::Projection,
             })?;
             let ordered = table.ordered().is_some();
-            holder.stage = ResidentEtsStage::RawKeys {
+            *holder.stage = ResidentEtsStage::RawKeys {
                 cursor,
                 ordered,
                 seen_anchor: false,
@@ -6158,7 +6259,7 @@ impl ProcessImpl {
         // Import restores RawKeys with its inventoried candidate. A yielded
         // semantic comparison returns through this scheduler action too;
         // resume that exact pair before advancing the immutable cursor again.
-        if matches!(&holder.stage, ResidentEtsStage::RawKeys { .. })
+        if matches!(&*holder.stage, ResidentEtsStage::RawKeys { .. })
             && holder.candidate_root.is_some()
         {
             return Ok(());
@@ -6176,7 +6277,7 @@ impl ProcessImpl {
         if holder.candidate_root.is_some() {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        let key = match &mut holder.stage {
+        let key = match &mut *holder.stage {
             ResidentEtsStage::RawKeys { cursor, .. } => {
                 cursor
                     .next_with_liveness()
@@ -6188,7 +6289,7 @@ impl ProcessImpl {
             _ => return Err(ResidentEtsFailure::StaleRequest),
         };
         self.fcalls = self.fcalls.saturating_sub(1);
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::RawKeys {
             cursor,
             ordered,
@@ -6210,7 +6311,7 @@ impl ProcessImpl {
                             | ResidentEtsOperation::LastLookup
                     )
                 {
-                    holder.stage = ResidentEtsStage::RawKeys {
+                    *holder.stage = ResidentEtsStage::RawKeys {
                         cursor,
                         ordered,
                         seen_anchor,
@@ -6230,7 +6331,7 @@ impl ProcessImpl {
                     return Ok(());
                 }
                 owned.push(key);
-                holder.stage = if matches!(
+                *holder.stage = if matches!(
                     holder.operation,
                     ResidentEtsOperation::RawFirst | ResidentEtsOperation::RawLast
                 ) {
@@ -6264,7 +6365,7 @@ impl ProcessImpl {
                     seen_anchor,
                     candidate_live: false,
                 });
-                holder.stage = if matches!(
+                *holder.stage = if matches!(
                     holder.operation,
                     ResidentEtsOperation::RawNext
                         | ResidentEtsOperation::RawPrevious
@@ -6316,7 +6417,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request_geometry(request, request.owner.same_dispatch_owner(owner))?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::RawKeys { seen_anchor, .. } = &mut holder.stage else {
+        let ResidentEtsStage::RawKeys { seen_anchor, .. } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         if holder.candidate_root.take().is_none() {
@@ -6334,7 +6435,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request_geometry(request, request.owner.same_dispatch_owner(owner))?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::RawKeys { cursor, .. } = &mut holder.stage else {
+        let ResidentEtsStage::RawKeys { cursor, .. } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         if holder.candidate_root.is_none() {
@@ -6350,7 +6451,7 @@ impl ProcessImpl {
             .resident_ets
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        let ResidentEtsStage::FoldCursor { .. } = &holder.stage else {
+        let ResidentEtsStage::FoldCursor { .. } = &*holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let page = holder
@@ -6407,11 +6508,11 @@ impl ProcessImpl {
         }
         page.exhausted = exhausted;
         let roots = holder.match_results.len();
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::FoldCursor { cursor } = old else {
             unreachable!("validated page cursor")
         };
-        holder.stage = ResidentEtsStage::PageResult {
+        *holder.stage = ResidentEtsStage::PageResult {
             cursor,
             session: dreamvm_term::SelectedTermBuildSession::with_source_root_count(roots),
             next: 0,
@@ -6450,12 +6551,12 @@ impl ProcessImpl {
                 .try_reserve_exact(1)
                 .map_err(|_| ResidentEtsFailure::Allocation)?;
             owned.push(endpoint.clone());
-            let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+            let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
             let ResidentEtsStage::FoldCallback { cursor } = old else {
-                holder.stage = old;
+                *holder.stage = old;
                 return Err(ResidentEtsFailure::StaleRequest);
             };
-            holder.stage = ResidentEtsStage::CandidateImport {
+            *holder.stage = ResidentEtsStage::CandidateImport {
                 continuation: Some(ResidentEtsCandidateContinuation::PageEndpoint { cursor }),
                 owned: Some(owned),
                 plan: Some(plan),
@@ -6482,9 +6583,9 @@ impl ProcessImpl {
                     .ok_or(ResidentEtsFailure::StaleRequest)?
                     .clone(),
             );
-            let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+            let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
             let ResidentEtsStage::FoldCallback { cursor } = old else {
-                holder.stage = old;
+                *holder.stage = old;
                 return Err(ResidentEtsFailure::StaleRequest);
             };
             holder.candidate_root = None;
@@ -6493,7 +6594,7 @@ impl ProcessImpl {
                 holder.fold_fun_root = None;
                 holder.fold_acc_root = None;
             }
-            holder.stage = ResidentEtsStage::CandidateImport {
+            *holder.stage = ResidentEtsStage::CandidateImport {
                 continuation: Some(ResidentEtsCandidateContinuation::PageCompare { cursor }),
                 owned: Some(owned),
                 plan: Some(plan),
@@ -6575,9 +6676,9 @@ impl ProcessImpl {
         } else {
             endpoint.clone()
         });
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::FoldCursor { cursor } = old else {
-            holder.stage = old;
+            *holder.stage = old;
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let continuation = if page.endpoint_root_ready {
@@ -6590,7 +6691,7 @@ impl ProcessImpl {
             ResidentEtsCandidateContinuation::PageBoundaryEndpoint { cursor }
         };
         holder.candidate_root = None;
-        holder.stage = ResidentEtsStage::CandidateImport {
+        *holder.stage = ResidentEtsStage::CandidateImport {
             continuation: Some(continuation),
             owned: Some(owned),
             plan: Some(plan),
@@ -6601,7 +6702,8 @@ impl ProcessImpl {
     fn restart_ets_page_table(&mut self) {
         // The dispatcher drains this admitted receipt before a new snapshot.
         self.withdraw_ets_stage_source();
-        self.resident_ets
+        *self
+            .resident_ets
             .as_mut()
             .expect("admitted page holder")
             .stage = ResidentEtsStage::PageRefreshTable;
@@ -6612,7 +6714,7 @@ impl ProcessImpl {
             .resident_ets
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        if !matches!(holder.stage, ResidentEtsStage::PageRefreshTable)
+        if !matches!(*holder.stage, ResidentEtsStage::PageRefreshTable)
             || holder.retirement_token.is_none()
             || self.pending_ets_clear_retirement.is_some()
         {
@@ -6635,7 +6737,7 @@ impl ProcessImpl {
                 return Err(ResidentEtsFailure::Table);
             }
             _ => {
-                holder.stage = ResidentEtsStage::Badarg;
+                *holder.stage = ResidentEtsStage::Badarg;
                 return Ok(());
             }
         };
@@ -6643,7 +6745,7 @@ impl ProcessImpl {
             && table.access() == dreamvm_ets::AccessMode::Private
             && table.owner() != self.pid
         {
-            holder.stage = ResidentEtsStage::Badarg;
+            *holder.stage = ResidentEtsStage::Badarg;
             return Ok(());
         }
         let plan = Self::ets_existing_plan()?;
@@ -6657,7 +6759,7 @@ impl ProcessImpl {
                 .ok_or(ResidentEtsFailure::Projection)?
                 .clone(),
         );
-        holder.stage = ResidentEtsStage::CandidateImport {
+        *holder.stage = ResidentEtsStage::CandidateImport {
             continuation: Some(ResidentEtsCandidateContinuation::PageRestart),
             owned: Some(owned),
             plan: Some(plan),
@@ -6911,9 +7013,9 @@ impl ProcessImpl {
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         if page.endpoint_compare.is_some() {
-            let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+            let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
             let ResidentEtsStage::PageCompare { cursor } = old else {
-                holder.stage = old;
+                *holder.stage = old;
                 return Err(ResidentEtsFailure::StaleRequest);
             };
             let beyond = if page.reverse == page.chunked {
@@ -6938,7 +7040,7 @@ impl ProcessImpl {
                         return Err(ResidentEtsFailure::StaleRequest);
                     }
                     holder.match_retirement = holder.match_candidate.take();
-                    holder.stage = ResidentEtsStage::FoldCursor { cursor };
+                    *holder.stage = ResidentEtsStage::FoldCursor { cursor };
                 } else {
                     if holder.match_retirement.is_some() {
                         return Err(ResidentEtsFailure::StaleRequest);
@@ -6949,7 +7051,7 @@ impl ProcessImpl {
                     page.endpoint_root_ready = false;
                     page.visited = true;
                     holder.key_root = None;
-                    holder.stage = ResidentEtsStage::FoldCallback { cursor };
+                    *holder.stage = ResidentEtsStage::FoldCallback { cursor };
                 }
                 return Ok(());
             }
@@ -6959,7 +7061,7 @@ impl ProcessImpl {
                     page.stopped = true;
                     page.exhausted = true;
                 }
-                holder.stage = ResidentEtsStage::FoldCursor { cursor };
+                *holder.stage = ResidentEtsStage::FoldCursor { cursor };
                 if !beyond {
                     self.restart_ets_page_table();
                 }
@@ -6972,9 +7074,9 @@ impl ProcessImpl {
                 page.stopped = true;
                 page.exhausted = true;
                 holder.match_retirement = holder.match_candidate.take();
-                holder.stage = ResidentEtsStage::FoldCursor { cursor };
+                *holder.stage = ResidentEtsStage::FoldCursor { cursor };
             } else {
-                holder.stage = ResidentEtsStage::FoldCallback { cursor };
+                *holder.stage = ResidentEtsStage::FoldCallback { cursor };
             }
             return Ok(());
         }
@@ -6983,22 +7085,22 @@ impl ProcessImpl {
         } else {
             core::cmp::Ordering::Greater
         };
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::PageCompare { cursor } = old else {
-            holder.stage = old;
+            *holder.stage = old;
             return Err(ResidentEtsFailure::StaleRequest);
         };
         holder.candidate_root = None;
         if ordering == wanted {
             page.seek_complete = true;
             page.visited = true;
-            holder.stage = ResidentEtsStage::FoldCallback { cursor };
+            *holder.stage = ResidentEtsStage::FoldCallback { cursor };
         } else {
             if holder.match_retirement.is_some() {
                 return Err(ResidentEtsFailure::StaleRequest);
             }
             holder.match_retirement = holder.match_candidate.take();
-            holder.stage = ResidentEtsStage::FoldCursor { cursor };
+            *holder.stage = ResidentEtsStage::FoldCursor { cursor };
         }
         Ok(())
     }
@@ -7013,7 +7115,7 @@ impl ProcessImpl {
         let Some(page) = holder.pagination.as_mut() else {
             return Ok(false);
         };
-        if page.buffer_complete || !matches!(holder.stage, ResidentEtsStage::FoldCursor { .. }) {
+        if page.buffer_complete || !matches!(*holder.stage, ResidentEtsStage::FoldCursor { .. }) {
             return Ok(false);
         }
         if !page.chunked
@@ -7104,7 +7206,7 @@ impl ProcessImpl {
         }
         if self.resident_ets.as_ref().is_some_and(|holder| {
             holder.pagination.as_ref().is_some_and(|page| page.stopped)
-                || (holder.pagination.is_some() && matches!(&holder.stage, ResidentEtsStage::FoldCursor { cursor } if cursor.remaining == 0))
+                || (holder.pagination.is_some() && matches!(&*holder.stage, ResidentEtsStage::FoldCursor { cursor } if cursor.remaining == 0))
         }) {
             if let Some(holder) = self.resident_ets.as_mut() {
                 holder.match_object_compile = None;
@@ -7123,7 +7225,7 @@ impl ProcessImpl {
         if self
             .resident_ets
             .as_ref()
-            .and_then(|holder| match &holder.stage {
+            .and_then(|holder| match &*holder.stage {
                 ResidentEtsStage::FoldCursor { cursor } => Some(cursor.remaining),
                 _ => None,
             })
@@ -7136,11 +7238,11 @@ impl ProcessImpl {
                 .is_some_and(|holder| holder.operation == ResidentEtsOperation::SelectCount)
             {
                 let holder = self.resident_ets.as_mut().expect("validated holder");
-                let old = std::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let old = std::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                 let ResidentEtsStage::FoldCursor { cursor } = old else {
                     unreachable!()
                 };
-                holder.stage = ResidentEtsStage::SelectCountResult { cursor };
+                *holder.stage = ResidentEtsStage::SelectCountResult { cursor };
                 return Ok(true);
             }
             if self.resident_ets.as_ref().is_some_and(|holder| {
@@ -7171,7 +7273,7 @@ impl ProcessImpl {
                     .push(ResidentEtsMatchResultStep::List(holder.match_row_count));
                 holder.key_root = None;
                 holder.match_program = None;
-                holder.stage = ResidentEtsStage::MatchResultPlan {
+                *holder.stage = ResidentEtsStage::MatchResultPlan {
                     session: dreamvm_term::SelectedTermBuildSession::with_source_root_count(
                         holder.match_results.len(),
                     ),
@@ -7195,7 +7297,7 @@ impl ProcessImpl {
                 holder.candidate_root = None;
                 holder.key_root = None;
                 holder.match_program = None;
-                holder.stage = ResidentEtsStage::ResultImport {
+                *holder.stage = ResidentEtsStage::ResultImport {
                     owned: Some(results),
                     plan: Some(plan),
                 };
@@ -7206,7 +7308,7 @@ impl ProcessImpl {
                     .ok_or(ResidentEtsFailure::StaleRequest)?;
                 let destination = holder.destination;
                 *self.prepared_operand_destination_slot(destination) = result;
-                self.resident_ets.as_mut().expect("validated holder").stage =
+                *self.resident_ets.as_mut().expect("validated holder").stage =
                     ResidentEtsStage::Ready;
             }
             return Ok(true);
@@ -7242,7 +7344,7 @@ impl ProcessImpl {
         }
 
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let next = match &mut holder.stage {
+        let next = match &mut *holder.stage {
             ResidentEtsStage::FoldCursor {
                 cursor:
                     ResidentEtsFoldCursor {
@@ -7350,7 +7452,7 @@ impl ProcessImpl {
             _ => return Err(ResidentEtsFailure::StaleRequest),
         };
         let object = next.ok_or(ResidentEtsFailure::Table)?;
-        let cursor = match &mut holder.stage {
+        let cursor = match &mut *holder.stage {
             ResidentEtsStage::FoldCursor { cursor } => cursor,
             _ => unreachable!("the fold cursor stage was checked"),
         };
@@ -7358,7 +7460,7 @@ impl ProcessImpl {
             .remaining
             .checked_sub(1)
             .ok_or(ResidentEtsFailure::Table)?;
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::FoldCursor { cursor } = old else {
             unreachable!("the fold cursor stage was checked")
         };
@@ -7371,10 +7473,10 @@ impl ProcessImpl {
                 }
             }
             holder.match_candidate = Some(object);
-            holder.stage = ResidentEtsStage::FoldCallback { cursor };
+            *holder.stage = ResidentEtsStage::FoldCallback { cursor };
         } else {
             owned.push(object);
-            holder.stage = ResidentEtsStage::CandidateImport {
+            *holder.stage = ResidentEtsStage::CandidateImport {
                 continuation: Some(ResidentEtsCandidateContinuation::Fold { cursor }),
                 owned: Some(owned),
                 plan,
@@ -7393,7 +7495,7 @@ impl ProcessImpl {
             cursor,
             owned,
             complete,
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -7440,7 +7542,7 @@ impl ProcessImpl {
         let plan = Self::ets_lookup_plan(owned.len())?;
         let owned = core::mem::take(owned);
         self.withdraw_ets_stage_source();
-        self.resident_ets.as_mut().expect("admitted holder").stage =
+        *self.resident_ets.as_mut().expect("admitted holder").stage =
             ResidentEtsStage::ResultImport {
                 owned: Some(owned),
                 plan: Some(plan),
@@ -7456,13 +7558,13 @@ impl ProcessImpl {
     ) -> Result<bool, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         if matches!(
-            self.resident_ets.as_ref().expect("validated holder").stage,
+            *self.resident_ets.as_ref().expect("validated holder").stage,
             ResidentEtsStage::SlotLookup { .. }
         ) {
             return self.advance_ets_slot();
         }
         if matches!(
-            self.resident_ets.as_ref().expect("validated holder").stage,
+            *self.resident_ets.as_ref().expect("validated holder").stage,
             ResidentEtsStage::RawLookup { .. }
         ) {
             return self.advance_ets_raw_lookup();
@@ -7472,7 +7574,7 @@ impl ProcessImpl {
         }
         let holder = self.resident_ets.as_mut().expect("validated holder");
         let mut invalid_element = false;
-        let complete = match &mut holder.stage {
+        let complete = match &mut *holder.stage {
             ResidentEtsStage::LookupHash { cursor, owned } => match cursor.next() {
                 Ok(Some(object)) => {
                     if owned.len() >= owned.capacity() {
@@ -7625,7 +7727,7 @@ impl ProcessImpl {
             _ => return Err(ResidentEtsFailure::StaleRequest),
         };
         if invalid_element {
-            holder.stage = ResidentEtsStage::Badarg;
+            *holder.stage = ResidentEtsStage::Badarg;
             self.fcalls = self.fcalls.saturating_sub(1);
             return Ok(true);
         }
@@ -7633,8 +7735,8 @@ impl ProcessImpl {
             self.fcalls = self.fcalls.saturating_sub(1);
             return Ok(false);
         }
-        if matches!(holder.stage, ResidentEtsStage::BagObjects { .. }) {
-            let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        if matches!(*holder.stage, ResidentEtsStage::BagObjects { .. }) {
+            let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
             let ResidentEtsStage::BagObjects {
                 table,
                 selected,
@@ -7645,7 +7747,7 @@ impl ProcessImpl {
                 unreachable!("the completed bag object stage was checked")
             };
             if table.table_type() == dreamvm_ets::TableType::DuplicateBag {
-                holder.stage = ResidentEtsStage::InsertSources {
+                *holder.stage = ResidentEtsStage::InsertSources {
                     route: Some(ResidentEtsInsertRoute::HashSelected {
                         table,
                         selected,
@@ -7655,7 +7757,7 @@ impl ProcessImpl {
                     object: None,
                 };
             } else {
-                holder.stage = ResidentEtsStage::BagCandidates {
+                *holder.stage = ResidentEtsStage::BagCandidates {
                     table,
                     selected,
                     objects,
@@ -7664,7 +7766,7 @@ impl ProcessImpl {
             }
             return Ok(true);
         }
-        let (root_count, element_bag) = match &holder.stage {
+        let (root_count, element_bag) = match &*holder.stage {
             ResidentEtsStage::LookupHash { owned, .. }
             | ResidentEtsStage::LookupOrdered { owned, .. }
             | ResidentEtsStage::TakeHash { owned, .. }
@@ -7680,8 +7782,8 @@ impl ProcessImpl {
         } else {
             Self::ets_lookup_plan(root_count)?
         };
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
-        holder.stage = match old {
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
+        *holder.stage = match old {
             ResidentEtsStage::LookupHash { owned, .. }
             | ResidentEtsStage::LookupOrdered { owned, .. }
             | ResidentEtsStage::LookupElementHash { owned, .. }
@@ -7720,7 +7822,7 @@ impl ProcessImpl {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
         let matching_stage = matches!(
-            (&holder.stage, candidate),
+            (&*holder.stage, candidate),
             (ResidentEtsStage::CandidateImport { .. }, true)
                 | (ResidentEtsStage::ResultImport { .. }, false)
                 | (ResidentEtsStage::TakeResultImport { .. }, false)
@@ -7728,7 +7830,7 @@ impl ProcessImpl {
         if !matching_stage {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        let (owned, plan) = match &mut holder.stage {
+        let (owned, plan) = match &mut *holder.stage {
             ResidentEtsStage::CandidateImport { owned, plan, .. }
             | ResidentEtsStage::ResultImport { owned, plan }
             | ResidentEtsStage::TakeResultImport { owned, plan, .. } => (owned, plan),
@@ -7753,7 +7855,7 @@ impl ProcessImpl {
             return Err((owned, plan));
         }
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let (owned_slot, plan_slot) = match (&mut holder.stage, candidate) {
+        let (owned_slot, plan_slot) = match (&mut *holder.stage, candidate) {
             (ResidentEtsStage::CandidateImport { owned, plan, .. }, true)
             | (ResidentEtsStage::ResultImport { owned, plan }, false)
             | (ResidentEtsStage::TakeResultImport { owned, plan, .. }, false) => (owned, plan),
@@ -7780,7 +7882,7 @@ impl ProcessImpl {
             key: owned_key,
             object,
             ..
-        } = &holder.stage
+        } = &*holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -7822,7 +7924,7 @@ impl ProcessImpl {
             key: owned_key,
             object,
             ..
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Err((ResidentEtsFailure::StaleRequest, owned));
         };
@@ -7847,7 +7949,7 @@ impl ProcessImpl {
         let holder = self.resident_ets.as_mut().expect("validated holder");
         let counter = holder
             .counter
-            .as_mut()
+            .as_deref_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         if keypos == 0 || counter.keypos.is_some_and(|previous| previous != keypos) {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -7885,7 +7987,7 @@ impl ProcessImpl {
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         let counter = holder
             .counter
-            .as_mut()
+            .as_deref_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         if !counter.default_checked || counter.keypos.is_none() {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -8001,7 +8103,7 @@ impl ProcessImpl {
         let holder = self.resident_ets.as_mut().expect("validated holder");
         let counter = holder
             .counter
-            .as_mut()
+            .as_deref_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         if holder.candidate_root.is_none() || !counter.default_checked {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -8285,7 +8387,7 @@ impl ProcessImpl {
                     .as_mut()
                     .unwrap()
                     .counter
-                    .as_mut()
+                    .as_deref_mut()
                     .unwrap()
                     .phase = ResidentEtsCounterPhase::Decode;
             }
@@ -8297,7 +8399,7 @@ impl ProcessImpl {
             .as_mut()
             .unwrap()
             .counter
-            .as_mut()
+            .as_deref_mut()
             .unwrap();
         if phase == ResidentEtsCounterPhase::Decode {
             if counter.element_complete {
@@ -8456,7 +8558,7 @@ impl ProcessImpl {
                         .as_mut()
                         .unwrap()
                         .counter
-                        .as_mut()
+                        .as_deref_mut()
                         .unwrap()
                         .phase = ResidentEtsCounterPhase::Decode;
                 }
@@ -8468,14 +8570,14 @@ impl ProcessImpl {
                         .as_mut()
                         .unwrap()
                         .counter
-                        .as_mut()
+                        .as_deref_mut()
                         .unwrap()
                         .phase = ResidentEtsCounterPhase::Prepare;
                 }
             }
             ResidentEtsCounterPhase::Prepare => {
                 let holder = self.resident_ets.as_mut().unwrap();
-                let counter = holder.counter.as_mut().unwrap();
+                let counter = holder.counter.as_deref_mut().unwrap();
                 let work = counter.preparation_work.min(budget);
                 counter.preparation_work -= work;
                 self.fcalls = self.fcalls.saturating_sub(work as i32);
@@ -8512,7 +8614,7 @@ impl ProcessImpl {
                     .as_mut()
                     .unwrap()
                     .counter
-                    .as_mut()
+                    .as_deref_mut()
                     .unwrap();
                 let (ready, work) = counter
                     .recipe
@@ -8530,7 +8632,7 @@ impl ProcessImpl {
                     .as_mut()
                     .unwrap()
                     .counter
-                    .as_mut()
+                    .as_deref_mut()
                     .unwrap();
                 let count = counter.fields.len();
                 let recipe = counter
@@ -8636,7 +8738,7 @@ impl ProcessImpl {
             .as_mut()
             .unwrap()
             .counter
-            .as_mut()
+            .as_deref_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         Ok((pins, counter.prepared_plan.take().expect("ready plan")))
     }
@@ -8653,7 +8755,7 @@ impl ProcessImpl {
             .as_mut()
             .unwrap()
             .counter
-            .as_mut()
+            .as_deref_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         counter.plan = None;
         counter.element_plan = None;
@@ -8674,7 +8776,7 @@ impl ProcessImpl {
         let holder = self.resident_ets.as_mut().unwrap();
         let counter = holder
             .counter
-            .as_mut()
+            .as_deref_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         if counter.phase != ResidentEtsCounterPhase::Import {
             return Err(ResidentEtsFailure::StaleRequest);
@@ -8701,7 +8803,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         self.withdraw_ets_clear_receipt();
-        self.resident_ets.as_mut().expect("validated holder").stage = ResidentEtsStage::Badarg;
+        *self.resident_ets.as_mut().expect("validated holder").stage = ResidentEtsStage::Badarg;
         Ok(())
     }
 
@@ -8726,7 +8828,7 @@ impl ProcessImpl {
         ) || holder.counter.is_none()
             || holder.result_root.is_none()
             || !matches!(
-                holder.stage,
+                *holder.stage,
                 ResidentEtsStage::InsertSources {
                     route: Some(
                         ResidentEtsInsertRoute::HashPrepared { .. }
@@ -8743,7 +8845,7 @@ impl ProcessImpl {
         let displaced_slot = ReservedRetirementBox::try_reserve()?;
         let result = holder.result_root.expect("validated answer");
         let ResidentEtsStage::InsertSources { route, key, object } =
-            std::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg)
+            std::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg)
         else {
             unreachable!()
         };
@@ -8801,7 +8903,7 @@ impl ProcessImpl {
             Err(dreamvm_ets::ResidentEtsClearRejection::StalePublication) => {
                 holder.result_root = None;
                 holder.candidate_root = None;
-                if let Some(counter) = holder.counter.as_mut() {
+                if let Some(counter) = holder.counter.as_deref_mut() {
                     counter.fields.clear();
                     counter.original_integers.clear();
                     counter.no_resize_element = true;
@@ -8821,7 +8923,7 @@ impl ProcessImpl {
                     counter.field_copy_remaining = None;
                     counter.preparation_work = counter.operation_copy_work;
                 }
-                holder.stage = if let Some(ordered) = table.ordered() {
+                *holder.stage = if let Some(ordered) = table.ordered() {
                     ResidentEtsStage::OrderedCandidates {
                         table: Arc::clone(&table),
                         step: ordered.snapshot().query(),
@@ -8848,7 +8950,7 @@ impl ProcessImpl {
         request: &ResidentEtsRequest,
     ) -> Result<&Pid, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
-        match &self.resident_ets.as_ref().expect("validated holder").stage {
+        match &*self.resident_ets.as_ref().expect("validated holder").stage {
             ResidentEtsStage::GiveAway { receipt, .. } => Ok(receipt.recipient()),
             _ => Err(ResidentEtsFailure::StaleRequest),
         }
@@ -8871,7 +8973,7 @@ impl ProcessImpl {
         let ResidentEtsStage::GiveAway {
             receipt,
             recipient_qualified,
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -8887,17 +8989,17 @@ impl ProcessImpl {
             self.withdraw_ets_clear_receipt();
             let holder = self.resident_ets.as_mut().expect("validated holder");
             holder.endpoint_badarg_cause = None;
-            holder.stage = ResidentEtsStage::Badarg;
+            *holder.stage = ResidentEtsStage::Badarg;
         } else if receipt.table().owner() != self.pid {
             self.withdraw_ets_clear_receipt();
             let holder = self.resident_ets.as_mut().expect("validated holder");
             holder.endpoint_badarg_cause = Some("not_owner");
-            holder.stage = ResidentEtsStage::Badarg;
+            *holder.stage = ResidentEtsStage::Badarg;
         } else if receipt.recipient() == &self.pid {
             self.withdraw_ets_clear_receipt();
             let holder = self.resident_ets.as_mut().expect("validated holder");
             holder.endpoint_badarg_cause = Some("owner");
-            holder.stage = ResidentEtsStage::Badarg;
+            *holder.stage = ResidentEtsStage::Badarg;
         } else {
             *recipient_qualified = true;
         }
@@ -8922,7 +9024,7 @@ impl ProcessImpl {
         self.validate_ets_request(request)?;
         let transfer_slot = ReservedRetirementBox::try_reserve()?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::GiveAway { receipt, .. } = &mut holder.stage else {
+        let ResidentEtsStage::GiveAway { receipt, .. } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let outcome = if publisher.is_some() {
@@ -8949,7 +9051,7 @@ impl ProcessImpl {
                 Err(ResidentEtsFailure::Table)
             }
             Err(_) => {
-                self.resident_ets.as_mut().expect("validated holder").stage =
+                *self.resident_ets.as_mut().expect("validated holder").stage =
                     ResidentEtsStage::Badarg;
                 Ok(())
             }
@@ -8974,7 +9076,7 @@ impl ProcessImpl {
     ) -> Result<bool, ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::Delete { route: Some(route) } = old else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -9011,7 +9113,7 @@ impl ProcessImpl {
             }
         };
         holder.candidate_root = None;
-        holder.stage = if stale_table.ordered().is_some() {
+        *holder.stage = if stale_table.ordered().is_some() {
             let step = stale_table
                 .ordered()
                 .expect("ordered table kind is stable")
@@ -9046,7 +9148,7 @@ impl ProcessImpl {
         };
         let route = {
             let holder = self.resident_ets.as_mut().expect("validated holder");
-            let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+            let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
             let ResidentEtsStage::Delete { route: Some(route) } = old else {
                 return Err(ResidentEtsFailure::StaleRequest);
             };
@@ -9088,7 +9190,7 @@ impl ProcessImpl {
             let holder = self.resident_ets.as_mut().expect("validated holder");
             holder.candidate_root = None;
             holder.result_root = None;
-            holder.stage = if stale_table.ordered().is_some() {
+            *holder.stage = if stale_table.ordered().is_some() {
                 let step = stale_table
                     .ordered()
                     .expect("ordered table kind is stable")
@@ -9107,7 +9209,7 @@ impl ProcessImpl {
         let holder = self.resident_ets.as_mut().expect("validated holder");
         holder.candidate_root = None;
         holder.result_root = None;
-        holder.stage = ResidentEtsStage::Ready;
+        *holder.stage = ResidentEtsStage::Ready;
         Ok(())
     }
 
@@ -9120,7 +9222,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::CandidateImport {
             continuation: Some(continuation),
             owned: None,
@@ -9130,7 +9232,7 @@ impl ProcessImpl {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         holder.candidate_root = Some(candidate);
-        holder.stage = match continuation {
+        *holder.stage = match continuation {
             ResidentEtsCandidateContinuation::PageRestart => {
                 holder.key_root = Some(candidate);
                 holder.candidate_root = None;
@@ -9306,19 +9408,19 @@ impl ProcessImpl {
             }
             let Some(count) = holder.match_row_count.checked_add(usize::from(matched)) else {
                 self.withdraw_ets_clear_receipt();
-                self.resident_ets.as_mut().expect("validated holder").stage =
+                *self.resident_ets.as_mut().expect("validated holder").stage =
                     ResidentEtsStage::SystemLimit;
                 return Ok(());
             };
-            let old = std::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+            let old = std::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
             let ResidentEtsStage::FoldCallback { cursor } = old else {
-                holder.stage = old;
+                *holder.stage = old;
                 return Err(ResidentEtsFailure::StaleRequest);
             };
             holder.match_retirement = holder.match_candidate.take();
             holder.match_row_count = count;
             holder.candidate_root = None;
-            holder.stage = ResidentEtsStage::FoldCursor { cursor };
+            *holder.stage = ResidentEtsStage::FoldCursor { cursor };
             return Ok(());
         }
         if matched
@@ -9340,7 +9442,7 @@ impl ProcessImpl {
             return Err(ResidentEtsFailure::Allocation);
         }
         if holder.operation == ResidentEtsOperation::RunMatchSpec {
-            if !matches!(holder.stage, ResidentEtsStage::RunCallback) {
+            if !matches!(*holder.stage, ResidentEtsStage::RunCallback) {
                 return Err(ResidentEtsFailure::StaleRequest);
             }
             let candidate = holder.match_candidate.take().expect("checked candidate");
@@ -9348,12 +9450,12 @@ impl ProcessImpl {
                 holder.match_results.push(candidate);
             }
             holder.candidate_root = None;
-            holder.stage = ResidentEtsStage::RunNext;
+            *holder.stage = ResidentEtsStage::RunNext;
             return Ok(());
         }
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::FoldCallback { cursor } = old else {
-            holder.stage = old;
+            *holder.stage = old;
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let candidate = holder
@@ -9390,9 +9492,9 @@ impl ProcessImpl {
         if let Some(matcher) = holder.match_evaluation.take()
             && let Some(compiler) = holder.match_object_compile.as_mut()
         {
-            let _reused = compiler.recycle_completed_ets_object(matcher);
+            let _reused = compiler.recycle_completed_ets_object(matcher.into_inner());
         }
-        holder.stage = ResidentEtsStage::FoldCursor { cursor };
+        *holder.stage = ResidentEtsStage::FoldCursor { cursor };
         Ok(())
     }
 
@@ -9413,7 +9515,7 @@ impl ProcessImpl {
         if !matches!(
             holder.operation,
             ResidentEtsOperation::MatchObject | ResidentEtsOperation::Match
-        ) || !matches!(&holder.stage, ResidentEtsStage::FoldCallback { .. })
+        ) || !matches!(&*holder.stage, ResidentEtsStage::FoldCallback { .. })
         {
             return Err(ResidentEtsFailure::StaleRequest);
         }
@@ -9426,7 +9528,7 @@ impl ProcessImpl {
         if holder.match_evaluation.is_none() {
             let restart_object_compile = holder
                 .match_object_compile
-                .as_ref()
+                .as_deref()
                 .is_some_and(SelectedTraceMatchCompileWorkspace::is_completed_ets_object);
             if holder.match_object_compile.is_none() || restart_object_compile {
                 let source = holder
@@ -9439,8 +9541,10 @@ impl ProcessImpl {
                         .prepare_next_ets_object(source)
                         .map_err(|_| ResidentEtsFailure::StaleRequest)?;
                 } else {
-                    holder.match_object_compile =
-                        Some(SelectedTraceMatchCompileWorkspace::new_ets_object(source));
+                    let spare = ReservedRetirementBox::try_reserve()?;
+                    holder.match_object_compile = Some(SelectedTraceMatchCompileWorkspaceBox(
+                        spare.fill(SelectedTraceMatchCompileWorkspace::new_ets_object(source)),
+                    ));
                 }
             }
             let compiler = holder
@@ -9487,15 +9591,18 @@ impl ProcessImpl {
                         .as_ref()
                         .ok_or(ResidentEtsFailure::StaleRequest)?
                         .clone();
-                    holder.match_evaluation = Some(
+                    let eval_spare = ReservedRetirementBox::try_reserve()?;
+                    let matcher =
                         dreamvm_ets::SelectedEtsPatternMatchWorkspace::new(pattern, program)
-                            .map_err(|_| ResidentEtsFailure::Projection)?,
-                    );
+                            .map_err(|_| ResidentEtsFailure::Projection)?;
+                    holder.match_evaluation = Some(SelectedEtsPatternMatchWorkspaceBox(
+                        eval_spare.fill(matcher),
+                    ));
                 }
                 Err(failure) => {
                     holder.match_object_compile = None;
                     holder.match_candidate = None;
-                    holder.stage = match failure.rejection {
+                    *holder.stage = match failure.rejection {
                         dreamvm_ets::SelectedTraceMatchCompileRejection::Storage
                         | dreamvm_ets::SelectedTraceMatchCompileRejection::SystemLimit => {
                             ResidentEtsStage::SystemLimit
@@ -9669,7 +9776,7 @@ impl ProcessImpl {
             cursor,
             session,
             next,
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -9802,7 +9909,8 @@ impl ProcessImpl {
             // Withdraw cursor, program and pagination sources before replacing
             // the stage. Their final owners retire after the resident lease.
             self.withdraw_ets_clear_receipt();
-            self.resident_ets
+            *self
+                .resident_ets
                 .as_mut()
                 .expect("page holder survives withdrawal")
                 .stage = ResidentEtsStage::ResultImport {
@@ -9848,7 +9956,7 @@ impl ProcessImpl {
             cursor,
             session,
             next,
-        } = &mut holder.stage
+        } = &mut *holder.stage
         else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
@@ -9987,7 +10095,7 @@ impl ProcessImpl {
         if let Some(plan) = plan {
             let roots = core::mem::take(&mut holder.match_results);
             self.withdraw_ets_clear_receipt();
-            self.resident_ets.as_mut().expect("hash page holder").stage =
+            *self.resident_ets.as_mut().expect("hash page holder").stage =
                 ResidentEtsStage::ResultImport {
                     owned: Some(roots),
                     plan: Some(plan),
@@ -10006,7 +10114,7 @@ impl ProcessImpl {
         if self
             .resident_ets
             .as_ref()
-            .is_some_and(|holder| matches!(holder.stage, ResidentEtsStage::PageResult { .. }))
+            .is_some_and(|holder| matches!(*holder.stage, ResidentEtsStage::PageResult { .. }))
         {
             return self.advance_ets_page_result(request);
         }
@@ -10015,7 +10123,7 @@ impl ProcessImpl {
         }
         let budget = usize::try_from(self.fcalls).unwrap_or(usize::MAX).min(64);
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::MatchResultPlan { session, next } = &mut holder.stage else {
+        let ResidentEtsStage::MatchResultPlan { session, next } = &mut *holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         let progress = (|| {
@@ -10085,7 +10193,7 @@ impl ProcessImpl {
         if let Some(plan) = plan {
             let roots = core::mem::take(&mut holder.match_results);
             holder.match_result_steps.clear();
-            holder.stage = ResidentEtsStage::ResultImport {
+            *holder.stage = ResidentEtsStage::ResultImport {
                 owned: Some(roots),
                 plan: Some(plan),
             };
@@ -10111,7 +10219,7 @@ impl ProcessImpl {
         {
             let holder = self.resident_ets.as_mut().expect("validated holder");
             if !matches!(
-                holder.stage,
+                *holder.stage,
                 ResidentEtsStage::ResultImport {
                     owned: None,
                     plan: None
@@ -10120,7 +10228,7 @@ impl ProcessImpl {
                 return Err(ResidentEtsFailure::StaleRequest);
             }
             holder.result_root = Some(result);
-            holder.stage = ResidentEtsStage::RunAttachNext;
+            *holder.stage = ResidentEtsStage::RunAttachNext;
             return Ok(());
         }
         let taking = self
@@ -10131,7 +10239,7 @@ impl ProcessImpl {
             return self.finish_ets_result(request, result);
         }
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::TakeResultImport {
             owned: None,
             plan: None,
@@ -10141,7 +10249,7 @@ impl ProcessImpl {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         holder.result_root = Some(result);
-        holder.stage = ResidentEtsStage::Delete { route: Some(route) };
+        *holder.stage = ResidentEtsStage::Delete { route: Some(route) };
         Ok(())
     }
 
@@ -10152,7 +10260,7 @@ impl ProcessImpl {
             .resident_ets
             .as_ref()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        if !matches!(holder.stage, ResidentEtsStage::FoldCallback { .. }) {
+        if !matches!(*holder.stage, ResidentEtsStage::FoldCallback { .. }) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         if let Some(frame) = self.call_stack.last()
@@ -10162,10 +10270,14 @@ impl ProcessImpl {
                 return Err(ResidentEtsFailure::StaleRequest);
             };
             if parent.call_depth.checked_add(1) != Some(self.call_stack.len())
-                || self.parked_resident_ets_folds.last().is_none_or(|outer| {
-                    outer.generation != parent.generation
-                        || !matches!(outer.stage, ResidentEtsStage::FoldCallback { .. })
-                })
+                || self
+                    .cold
+                    .parked_resident_ets_folds
+                    .last()
+                    .is_none_or(|outer| {
+                        outer.generation != parent.generation
+                            || !matches!(*outer.stage, ResidentEtsStage::FoldCallback { .. })
+                    })
             {
                 return Err(ResidentEtsFailure::StaleRequest);
             }
@@ -10185,7 +10297,10 @@ impl ProcessImpl {
                 .fold_fun_root
                 .ok_or(ResidentEtsFailure::StaleRequest)?,
         ];
-        self.parked_resident_ets_folds
+        self.cold
+            .try_ensure_mut()
+            .ok_or(ResidentEtsFailure::Allocation)?
+            .parked_resident_ets_folds
             .try_reserve(1)
             .map_err(|_| ResidentEtsFailure::Allocation)?;
         self.try_reserve_return_frames(1)
@@ -10197,7 +10312,11 @@ impl ProcessImpl {
             .resident_ets
             .take()
             .expect("the checked fold callback retains its holder");
-        self.parked_resident_ets_folds.push(holder);
+        self.cold
+            .as_mut_opt()
+            .expect("reserved cold ETS fold stack")
+            .parked_resident_ets_folds
+            .push(holder);
         Ok((attachment, roots))
     }
 
@@ -10207,24 +10326,29 @@ impl ProcessImpl {
         result: ProcessWord,
     ) -> Result<(), ResidentEtsFailure> {
         if self.resident_ets.is_some()
-            || self.parked_resident_ets_folds.last().is_none_or(|holder| {
-                holder.generation != generation
-                    || !matches!(holder.stage, ResidentEtsStage::FoldCallback { .. })
-            })
+            || self
+                .cold
+                .parked_resident_ets_folds
+                .last()
+                .is_none_or(|holder| {
+                    holder.generation != generation
+                        || !matches!(*holder.stage, ResidentEtsStage::FoldCallback { .. })
+                })
         {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         let mut holder = self
-            .parked_resident_ets_folds
-            .pop()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.parked_resident_ets_folds.pop())
             .expect("a validated fold generation retains its parked holder");
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::FoldCallback { cursor } = old else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
         holder.fold_acc_root = Some(result);
         holder.candidate_root = None;
-        holder.stage = ResidentEtsStage::FoldCursor { cursor };
+        *holder.stage = ResidentEtsStage::FoldCursor { cursor };
         let export_arity = holder.export_arity;
         self.ip = holder.resume_ip;
         self.resident_ets = holder;
@@ -10279,7 +10403,7 @@ impl ProcessImpl {
         *self.prepared_operand_destination_slot(destination) = result;
         let holder = self.resident_ets.as_mut().expect("validated holder");
         holder.candidate_root = None;
-        holder.stage = ResidentEtsStage::Ready;
+        *holder.stage = ResidentEtsStage::Ready;
     }
 }
 

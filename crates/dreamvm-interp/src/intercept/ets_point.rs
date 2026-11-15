@@ -145,7 +145,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             }
             match self.process.consume_ets_terminal(&owner, operation, arity) {
                 Ok(Some(ResidentEtsTerminal::Ready)) => {
-                    if let Some(result) = self.process.pending_dynamic_apply_ready_result.take() {
+                    if let Some(result) = self
+                        .process
+                        .cold
+                        .as_mut_opt()
+                        .and_then(|cold| cold.pending_dynamic_apply_ready_result.take())
+                    {
                         self.process.x_regs[0] = result;
                     }
                     return Some(self.advance_after_intercept(is_tail));
@@ -184,7 +189,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .process
                 .resident_ets
                 .as_ref()
-                .map(|holder| &holder.stage);
+                .map(|holder| &*holder.stage);
             match stage {
                 Some(ResidentEtsStage::PageRefreshTable) => {
                     match self.process.prepare_ets_page_refresh() {
@@ -253,7 +258,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         let program = match program {
                             Ok(Some(program)) => program,
                             Ok(None) => {
-                                self.process
+                                *self
+                                    .process
                                     .resident_ets
                                     .as_mut()
                                     .expect("admitted holder")
@@ -274,7 +280,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 .expect("run accumulator is inventoried");
                             self.process.finish_ets_result_validated(result);
                         } else {
-                            holder.stage = ResidentEtsStage::RunNext;
+                            *holder.stage = ResidentEtsStage::RunNext;
                         }
                         continue;
                     }
@@ -317,7 +323,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 value.as_atom().map_err(|_| ())
                             });
                         let Ok(Some(name)) = name else {
-                            self.process
+                            *self
+                                .process
                                 .resident_ets
                                 .as_mut()
                                 .expect("an ETS holder was admitted")
@@ -354,7 +361,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             Ok(Some(atom)) if atom.as_str() == "true" => true,
                             Ok(Some(atom)) if atom.as_str() == "false" => false,
                             _ => {
-                                self.process
+                                *self
+                                    .process
                                     .resident_ets
                                     .as_mut()
                                     .expect("an ETS holder was admitted")
@@ -383,7 +391,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 name.as_atom().map_err(|_| ())
                             });
                         let Ok(Some(name)) = name else {
-                            self.process
+                            *self
+                                .process
                                 .resident_ets
                                 .as_mut()
                                 .expect("an ETS holder was admitted")
@@ -396,7 +405,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             self.process.x_regs[1],
                         );
                         let Ok(parsed) = parsed else {
-                            self.process
+                            *self
+                                .process
                                 .resident_ets
                                 .as_mut()
                                 .expect("an ETS holder was admitted")
@@ -421,6 +431,35 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             .pagination_request
                             .is_some_and(|request| request.arity == 1)
                     });
+                    let mut pagination_spare = if resume_page
+                        || (arity == 3
+                            && matches!(
+                                operation,
+                                ResidentEtsOperation::Select | ResidentEtsOperation::SelectReverse
+                            )) {
+                        match crate::resident::ets::ReservedRetirementBox::<ResidentEtsPagination>::try_reserve() {
+                            Ok(spare) => Some(spare),
+                            Err(failure) => return Some(Err(InterpError::EtsSettlementFailed(failure))),
+                        }
+                    } else {
+                        None
+                    };
+                    let mut insert_batch_spare = if matches!(
+                        operation,
+                        ResidentEtsOperation::Insert | ResidentEtsOperation::InsertNew
+                    ) {
+                        match crate::resident::ets::ReservedRetirementBox::<
+                            selected_ets_insert::Batch,
+                        >::try_reserve()
+                        {
+                            Ok(spare) => Some(spare),
+                            Err(failure) => {
+                                return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let lookup = with_selected_resident_term(terms, locator, |locator| {
                         if resume_page {
                             return locator
@@ -462,7 +501,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                     .as_mut()
                                     .expect("an ETS holder was admitted");
                                 holder.endpoint_badarg_cause = Some("id");
-                                holder.stage = ResidentEtsStage::Badarg;
+                                *holder.stage = ResidentEtsStage::Badarg;
                                 continue;
                             }
                             if let Err(failure) =
@@ -499,7 +538,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                     _ => None,
                                 }
                             };
-                            holder.stage = ResidentEtsStage::Badarg;
+                            *holder.stage = ResidentEtsStage::Badarg;
                             continue;
                         }
                         Ok(ResidentEtsTableLookup::Invariant) => {
@@ -511,7 +550,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     if operation == ResidentEtsOperation::SetOptions {
                         // Retain the indexed table before later argument or
                         // access refusal can overlap its owner's close.
-                        self.process
+                        *self
+                            .process
                             .resident_ets
                             .as_mut()
                             .expect("admitted holder")
@@ -578,7 +618,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             .as_mut()
                             .expect("an ETS holder was admitted");
                         holder.endpoint_badarg_cause = Some("access");
-                        holder.stage = ResidentEtsStage::Badarg;
+                        *holder.stage = ResidentEtsStage::Badarg;
                         continue;
                     }
                     if resume_page {
@@ -587,41 +627,46 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             .resident_ets
                             .as_mut()
                             .expect("page request holder");
-                        holder.pagination = Some(ResidentEtsPagination {
-                            table: Arc::clone(&table),
-                            limit: 0,
-                            hash: table.ordered().is_none(),
-                            slot: 0,
-                            surplus: 0,
-                            chunk_size: 0,
-                            reverse_word: 0,
-                            reverse: false,
-                            last_key: None,
-                            candidate_prepared: false,
-                            resumed: true,
-                            seek_complete: false,
-                            initial_seek: false,
-                            pattern_synthesized: true,
-                            ordered_bounds: None,
-                            endpoint_root_ready: false,
-                            endpoint_checked: false,
-                            endpoint_compare: None,
-                            ordered_rows: 0,
-                            endpoint_boundary: false,
-                            single_bound_key: false,
-                            chunked: true,
-                            overflow_count: 0,
-                            buffered_count: 0,
-                            result_count: 0,
-                            buffer_complete: false,
-                            visited: false,
-                            stopped: false,
-                            resume_key: None,
-                            end_condition: None,
-                            overflow: None,
-                            program_reference: None,
-                            exhausted: false,
-                        });
+                        holder.pagination = Some(crate::resident::ets::ResidentEtsPaginationBox(
+                            pagination_spare
+                                .take()
+                                .expect("pre-admitted pagination box")
+                                .fill(ResidentEtsPagination {
+                                    table: Arc::clone(&table),
+                                    limit: 0,
+                                    hash: table.ordered().is_none(),
+                                    slot: 0,
+                                    surplus: 0,
+                                    chunk_size: 0,
+                                    reverse_word: 0,
+                                    reverse: false,
+                                    last_key: None,
+                                    candidate_prepared: false,
+                                    resumed: true,
+                                    seek_complete: false,
+                                    initial_seek: false,
+                                    pattern_synthesized: true,
+                                    ordered_bounds: None,
+                                    endpoint_root_ready: false,
+                                    endpoint_checked: false,
+                                    endpoint_compare: None,
+                                    ordered_rows: 0,
+                                    endpoint_boundary: false,
+                                    single_bound_key: false,
+                                    chunked: true,
+                                    overflow_count: 0,
+                                    buffered_count: 0,
+                                    result_count: 0,
+                                    buffer_complete: false,
+                                    visited: false,
+                                    stopped: false,
+                                    resume_key: None,
+                                    end_condition: None,
+                                    overflow: None,
+                                    program_reference: None,
+                                    exhausted: false,
+                                }),
+                        ));
                         let header = match parse_resident_ets_page_header(
                             terms,
                             registry,
@@ -631,7 +676,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             Ok(Some(header)) => header,
                             Ok(_) => {
                                 self.process.withdraw_ets_clear_receipt();
-                                self.process
+                                *self
+                                    .process
                                     .resident_ets
                                     .as_mut()
                                     .expect("page holder")
@@ -658,7 +704,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         page.slot = header.slot;
                         page.program_reference = Some((header.reference, header.payload));
                         holder.match_program = Some(header.program);
-                        holder.stage = ResidentEtsStage::MatchPatternDetach { table: Some(table) };
+                        *holder.stage = ResidentEtsStage::MatchPatternDetach { table: Some(table) };
                         continue;
                     }
                     if operation == ResidentEtsOperation::SetOptions {
@@ -678,7 +724,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             Ok(Some(tuple)) => tuple,
                             Ok(None) => {
                                 self.process.withdraw_ets_clear_receipt();
-                                self.process
+                                *self
+                                    .process
                                     .resident_ets
                                     .as_mut()
                                     .expect("admitted holder")
@@ -705,7 +752,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         };
                         let holder = self.process.resident_ets.as_mut().expect("admitted holder");
                         holder.key_root = Some(self.process.x_regs[1]);
-                        let ResidentEtsStage::SetOptions { source, .. } = &mut holder.stage else {
+                        let ResidentEtsStage::SetOptions { source, .. } = &mut *holder.stage else {
                             unreachable!("retained options table")
                         };
                         source.locator = locator;
@@ -720,7 +767,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         ) {
                             Ok(Some(recipient)) => recipient,
                             Ok(None) => {
-                                self.process
+                                *self
+                                    .process
                                     .resident_ets
                                     .as_mut()
                                     .expect("admitted holder")
@@ -753,7 +801,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         );
                         let holder = self.process.resident_ets.as_mut().expect("admitted holder");
                         holder.heir_data_root = Some(self.process.x_regs[2]);
-                        holder.stage = ResidentEtsStage::GiveAway {
+                        *holder.stage = ResidentEtsStage::GiveAway {
                             receipt,
                             recipient_qualified: false,
                         };
@@ -767,7 +815,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         let name = match name {
                             Ok(Some(name)) => name,
                             Ok(None) => {
-                                self.process
+                                *self
+                                    .process
                                     .resident_ets
                                     .as_mut()
                                     .expect("admitted holder")
@@ -800,7 +849,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             self.process.ets_super_user,
                         );
                         let value = receipt.result();
-                        self.process
+                        *self
+                            .process
                             .resident_ets
                             .as_mut()
                             .expect("admitted holder")
@@ -817,7 +867,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             _ => None,
                         };
                         let Some(slot) = slot else {
-                            self.process
+                            *self
+                                .process
                                 .resident_ets
                                 .as_mut()
                                 .expect("admitted holder")
@@ -833,7 +884,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 }));
                             }
                             Err(ResidentEtsRawKeyRejection::Projection) => {
-                                self.process
+                                *self
+                                    .process
                                     .resident_ets
                                     .as_mut()
                                     .expect("admitted holder")
@@ -842,14 +894,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             }
                         };
                         let Some(cursor) = cursor else {
-                            self.process
+                            *self
+                                .process
                                 .resident_ets
                                 .as_mut()
                                 .expect("admitted holder")
                                 .stage = ResidentEtsStage::RawEnd;
                             continue;
                         };
-                        self.process
+                        *self
+                            .process
                             .resident_ets
                             .as_mut()
                             .expect("admitted holder")
@@ -885,7 +939,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             );
                             match terminal {
                                 Ok(true) => {
-                                    self.process
+                                    *self
+                                        .process
                                         .resident_ets
                                         .as_mut()
                                         .expect("admitted holder")
@@ -900,7 +955,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 }
                             }
                         }
-                        self.process
+                        *self
+                            .process
                             .resident_ets
                             .as_mut()
                             .expect("an ETS holder was admitted")
@@ -919,7 +975,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 }))
                             });
                         let Ok(Some(fix)) = fix else {
-                            self.process
+                            *self
+                                .process
                                 .resident_ets
                                 .as_mut()
                                 .expect("admitted holder")
@@ -936,7 +993,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 timestamp: [0; 3],
                             },
                         );
-                        self.process
+                        *self
+                            .process
                             .resident_ets
                             .as_mut()
                             .expect("admitted holder")
@@ -967,7 +1025,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 item.as_atom().map_err(|_| ())
                             });
                         let Ok(Some(item)) = item else {
-                            self.process
+                            *self
+                                .process
                                 .resident_ets
                                 .as_mut()
                                 .expect("an ETS holder was admitted")
@@ -975,7 +1034,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             continue;
                         };
                         let Some(item) = ResidentEtsInfoItem::from_name(item.as_str()) else {
-                            self.process
+                            *self
+                                .process
                                 .resident_ets
                                 .as_mut()
                                 .expect("an ETS holder was admitted")
@@ -987,7 +1047,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             ResidentEtsInfoItem::SafeFixed
                                 | ResidentEtsInfoItem::SafeFixedMonotonicTime
                         ) {
-                            self.process
+                            *self
+                                .process
                                 .resident_ets
                                 .as_mut()
                                 .expect("admitted info holder")
@@ -1038,7 +1099,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             if !matches!(arity, Ok(Some(arity)) if arity >= keypos) {
                                 let holder = self.process.resident_ets.as_mut().unwrap();
                                 holder.endpoint_badarg_cause = Some("default");
-                                holder.stage = ResidentEtsStage::Badarg;
+                                *holder.stage = ResidentEtsStage::Badarg;
                                 continue;
                             }
                         }
@@ -1054,7 +1115,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             ) {
                                 holder.endpoint_badarg_cause = Some("table_type");
                             }
-                            holder.stage = ResidentEtsStage::Badarg;
+                            *holder.stage = ResidentEtsStage::Badarg;
                             continue;
                         }
                         let counter = self
@@ -1073,7 +1134,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     {
                         let holder = self.process.resident_ets.as_mut().expect("ETS holder");
                         holder.endpoint_badarg_cause = Some("table_type");
-                        holder.stage = ResidentEtsStage::Badarg;
+                        *holder.stage = ResidentEtsStage::Badarg;
                         continue;
                     }
                     if operation == ResidentEtsOperation::ClearObjects {
@@ -1106,7 +1167,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         let receipt = match registry.prepare_clear(table) {
                             Ok(receipt) => receipt,
                             Err((_table, dreamvm_ets::ResidentEtsClearRejection::Missing)) => {
-                                self.process
+                                *self
+                                    .process
                                     .resident_ets
                                     .as_mut()
                                     .expect("admitted ETS holder")
@@ -1119,7 +1181,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 )));
                             }
                         };
-                        self.process
+                        *self
+                            .process
                             .resident_ets
                             .as_mut()
                             .expect("admitted ETS holder")
@@ -1135,7 +1198,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 ResidentEtsTableLookup::Missing
                                 | ResidentEtsTableLookup::InvalidReference
                                 | ResidentEtsTableLookup::Foreign => {
-                                    self.process
+                                    *self
+                                        .process
                                         .resident_ets
                                         .as_mut()
                                         .expect("an ETS holder was admitted")
@@ -1150,7 +1214,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 }
                             },
                         };
-                        self.process
+                        *self
+                            .process
                             .resident_ets
                             .as_mut()
                             .expect("an ETS holder was admitted")
@@ -1175,7 +1240,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             },
                         );
                         let Ok(Some(position)) = position else {
-                            self.process
+                            *self
+                                .process
                                 .resident_ets
                                 .as_mut()
                                 .expect("an ETS holder was admitted")
@@ -1200,43 +1266,48 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             .as_mut()
                             .expect("admitted page holder");
                         // Retain the resolved table before any later refusal.
-                        holder.pagination = Some(ResidentEtsPagination {
-                            table: Arc::clone(&table),
-                            limit: 0,
-                            hash: table.ordered().is_none(),
-                            slot: 0,
-                            surplus: 0,
-                            chunk_size: 0,
-                            reverse_word: i64::from(
-                                operation == ResidentEtsOperation::SelectReverse,
-                            ),
-                            reverse: operation == ResidentEtsOperation::SelectReverse,
-                            last_key: None,
-                            candidate_prepared: false,
-                            resumed: false,
-                            seek_complete: true,
-                            initial_seek: false,
-                            pattern_synthesized: false,
-                            ordered_bounds: None,
-                            endpoint_root_ready: false,
-                            endpoint_checked: false,
-                            endpoint_compare: None,
-                            ordered_rows: 0,
-                            endpoint_boundary: false,
-                            single_bound_key: false,
-                            chunked: true,
-                            overflow_count: 0,
-                            buffered_count: 0,
-                            result_count: 0,
-                            buffer_complete: true,
-                            visited: false,
-                            stopped: false,
-                            resume_key: None,
-                            end_condition: None,
-                            overflow: None,
-                            program_reference: None,
-                            exhausted: false,
-                        });
+                        holder.pagination = Some(crate::resident::ets::ResidentEtsPaginationBox(
+                            pagination_spare
+                                .take()
+                                .expect("pre-admitted pagination box")
+                                .fill(ResidentEtsPagination {
+                                    table: Arc::clone(&table),
+                                    limit: 0,
+                                    hash: table.ordered().is_none(),
+                                    slot: 0,
+                                    surplus: 0,
+                                    chunk_size: 0,
+                                    reverse_word: i64::from(
+                                        operation == ResidentEtsOperation::SelectReverse,
+                                    ),
+                                    reverse: operation == ResidentEtsOperation::SelectReverse,
+                                    last_key: None,
+                                    candidate_prepared: false,
+                                    resumed: false,
+                                    seek_complete: true,
+                                    initial_seek: false,
+                                    pattern_synthesized: false,
+                                    ordered_bounds: None,
+                                    endpoint_root_ready: false,
+                                    endpoint_checked: false,
+                                    endpoint_compare: None,
+                                    ordered_rows: 0,
+                                    endpoint_boundary: false,
+                                    single_bound_key: false,
+                                    chunked: true,
+                                    overflow_count: 0,
+                                    buffered_count: 0,
+                                    result_count: 0,
+                                    buffer_complete: true,
+                                    visited: false,
+                                    stopped: false,
+                                    resume_key: None,
+                                    end_condition: None,
+                                    overflow: None,
+                                    program_reference: None,
+                                    exhausted: false,
+                                }),
+                        ));
                         let limit =
                             with_selected_resident_term(terms, self.process.x_regs[2], |term| {
                                 Ok(term
@@ -1248,7 +1319,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             Ok(Some(limit)) => limit,
                             Ok(_) => {
                                 self.process.withdraw_ets_clear_receipt();
-                                self.process
+                                *self
+                                    .process
                                     .resident_ets
                                     .as_mut()
                                     .expect("page holder")
@@ -1286,7 +1358,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             | ResidentEtsOperation::SelectReplace
                             | ResidentEtsOperation::SelectCount
                     ) {
-                        self.process
+                        *self
+                            .process
                             .resident_ets
                             .as_mut()
                             .expect("an ETS holder was admitted")
@@ -1295,13 +1368,15 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         operation,
                         ResidentEtsOperation::FoldLeft | ResidentEtsOperation::FoldRight
                     ) {
-                        self.process
+                        *self
+                            .process
                             .resident_ets
                             .as_mut()
                             .expect("an ETS holder was admitted")
                             .stage = ResidentEtsStage::FoldStart { table };
                     } else if operation == ResidentEtsOperation::DeleteObject {
-                        self.process
+                        *self
+                            .process
                             .resident_ets
                             .as_mut()
                             .expect("ETS holder")
@@ -1311,12 +1386,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             .resident_ets
                             .as_mut()
                             .expect("ETS holder")
-                            .insert_batch = Some(selected_ets_insert::Batch::new(
-                            &table,
-                            self.process.x_regs[1],
-                            operation,
+                            .insert_batch = Some(crate::resident::ets::SelectedEtsInsertBatchBox(
+                            insert_batch_spare
+                                .take()
+                                .expect("pre-admitted insert batch box")
+                                .fill(selected_ets_insert::Batch::new(
+                                    &table,
+                                    self.process.x_regs[1],
+                                    operation,
+                                )),
                         ));
-                        self.process
+                        *self
+                            .process
                             .resident_ets
                             .as_mut()
                             .expect("an ETS holder was admitted")
@@ -1361,7 +1442,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         } else {
                             snapshot.mutation_query()
                         };
-                        self.process
+                        *self
+                            .process
                             .resident_ets
                             .as_mut()
                             .expect("an ETS holder was admitted")
@@ -1411,7 +1493,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         seen_anchor,
                         candidate_live,
                         ..
-                    } = &holder.stage
+                    } = &*holder.stage
                     else {
                         unreachable!("the raw candidate stage was checked")
                     };
@@ -1528,7 +1610,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             dreamvm_atom_table::AtomTableError::CapExceeded { .. }
                             | dreamvm_atom_table::AtomTableError::ProcessCapacityExceeded { .. },
                         ) => {
-                            self.process
+                            *self
+                                .process
                                 .resident_ets
                                 .as_mut()
                                 .expect("admitted ETS holder")
@@ -1644,7 +1727,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             .resident_ets
                             .as_mut()
                             .expect("an ETS holder was admitted");
-                        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                         let ResidentEtsStage::HashCandidates {
                             table,
                             route,
@@ -1654,7 +1737,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         else {
                             unreachable!("the hash candidate stage was checked")
                         };
-                        holder.stage = if matches!(
+                        *holder.stage = if matches!(
                             operation,
                             ResidentEtsOperation::Insert
                                 | ResidentEtsOperation::InsertNew
@@ -1689,11 +1772,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         .resident_ets
                         .as_mut()
                         .expect("an ETS holder was admitted");
-                    let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                    let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                     let ResidentEtsStage::OrderedCandidates { table, step } = old else {
                         unreachable!("the ordered candidate stage was checked")
                     };
-                    holder.stage = match step {
+                    *holder.stage = match step {
                         step @ ResidentEtsOrderedTableQueryStep::Selected { .. } => {
                             ResidentEtsStage::SelectedOrdered {
                                 table,
@@ -1782,7 +1865,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         .as_mut()
                         .expect("an ETS holder was admitted");
                     holder.candidate_root = None;
-                    let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                    let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
                     let ResidentEtsStage::BagCandidates {
                         table,
                         selected,
@@ -1792,7 +1875,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     else {
                         unreachable!("the bag candidate stage was checked")
                     };
-                    holder.stage = if equal {
+                    *holder.stage = if equal {
                         drop((table, selected, objects));
                         ResidentEtsStage::InsertNoop
                     } else {
@@ -2037,7 +2120,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         self.process
                             .resident_ets
                             .as_ref()
-                            .map(|holder| &holder.stage),
+                            .map(|holder| &*holder.stage),
                         Some(ResidentEtsStage::HashCandidates { .. })
                     );
                     let inserting = matches!(
@@ -2085,8 +2168,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         .as_mut()
                         .expect("an ETS holder was admitted");
                     holder.candidate_root = None;
-                    let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
-                    holder.stage = match (old, result) {
+                    let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
+                    *holder.stage = match (old, result) {
                         (
                             ResidentEtsStage::HashCandidates {
                                 table,
@@ -2360,7 +2443,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             if let Some(success) = terminal {
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
                 return Some(if success {
-                    if let Some(result) = self.process.pending_dynamic_apply_ready_result.take() {
+                    if let Some(result) = self
+                        .process
+                        .cold
+                        .as_mut_opt()
+                        .and_then(|cold| cold.pending_dynamic_apply_ready_result.take())
+                    {
                         self.process.x_regs[0] = result;
                     }
                     self.advance_after_intercept(is_tail)

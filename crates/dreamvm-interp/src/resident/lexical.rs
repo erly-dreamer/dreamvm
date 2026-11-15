@@ -127,15 +127,11 @@ impl ProcessImpl {
         &mut self,
         required: usize,
     ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
-        let holder = &mut self.resident_lexical_semantic;
-        if holder.identity.is_some()
-            || !holder.semantics.is_clear()
-            || !holder.roots.is_empty()
-            || holder.semantic_root_admission.is_some()
-        {
-            holder.clear();
+        if !self.resident_lexical_semantic.is_clear() {
+            self.resident_lexical_semantic.clear();
             return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
         }
+        let holder = self.resident_lexical_semantic.try_ensure_mut()?;
         holder
             .roots
             .try_reserve_exact(required)
@@ -151,8 +147,10 @@ impl ProcessImpl {
         left: Option<ProcessWord>,
         right: Option<ProcessWord>,
     ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
-        let holder = &mut self.resident_lexical_semantic;
         let required = usize::from(left.is_some()) + usize::from(right.is_some());
+        let Some(holder) = self.resident_lexical_semantic.as_mut_opt() else {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        };
         if holder.identity.is_some()
             || !holder.roots.is_empty()
             || holder.semantic_root_admission.is_some()
@@ -188,15 +186,12 @@ impl ProcessImpl {
         right: Option<ProcessWord>,
     ) -> Result<(Option<usize>, Option<usize>), PreparedLexicalSemanticWorkspaceRejection> {
         let required = usize::from(left.is_some()) + usize::from(right.is_some());
-        let holder = &mut self.resident_lexical_semantic;
-        if holder.identity.is_none() {
-            if !holder.semantics.is_clear()
-                || !holder.roots.is_empty()
-                || holder.semantic_root_admission.is_some()
-            {
-                holder.clear();
+        if self.resident_lexical_semantic.identity().is_none() {
+            if !self.resident_lexical_semantic.is_clear() {
+                self.resident_lexical_semantic.clear();
                 return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
             }
+            let holder = self.resident_lexical_semantic.try_ensure_mut()?;
             holder
                 .roots
                 .try_reserve_exact(required)
@@ -220,6 +215,7 @@ impl ProcessImpl {
             });
             return Ok((left_role, right_role));
         }
+        let holder = self.resident_lexical_semantic.allocated_mut();
         let Some(ResidentLexicalSemanticIdentity::Pair {
             resume_ip: retained_ip,
             purpose: retained_purpose,
@@ -245,15 +241,12 @@ impl ProcessImpl {
         resume_ip: usize,
         root: ProcessWord,
     ) -> Result<usize, PreparedLexicalSemanticWorkspaceRejection> {
-        let holder = &mut self.resident_lexical_semantic;
-        if holder.identity.is_none() {
-            if !holder.semantics.is_clear()
-                || !holder.roots.is_empty()
-                || holder.semantic_root_admission.is_some()
-            {
-                holder.clear();
+        if self.resident_lexical_semantic.identity().is_none() {
+            if !self.resident_lexical_semantic.is_clear() {
+                self.resident_lexical_semantic.clear();
                 return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
             }
+            let holder = self.resident_lexical_semantic.try_ensure_mut()?;
             holder
                 .roots
                 .try_reserve_exact(1)
@@ -266,6 +259,7 @@ impl ProcessImpl {
             });
             return Ok(0);
         }
+        let holder = self.resident_lexical_semantic.allocated_mut();
         let Some(ResidentLexicalSemanticIdentity::Hash {
             resume_ip: retained_ip,
             root_role,
@@ -285,7 +279,9 @@ impl ProcessImpl {
         resume_ip: usize,
         need: PreparedMapUpdateResidentSemanticRootNeed,
     ) -> Result<LexicalSemanticRootAdmission, PreparedLexicalSemanticWorkspaceRejection> {
-        let holder = &mut self.resident_lexical_semantic;
+        let Some(holder) = self.resident_lexical_semantic.as_mut_opt() else {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        };
         let retained_ip = match holder.identity {
             Some(ResidentLexicalSemanticIdentity::Pair { resume_ip, .. })
             | Some(ResidentLexicalSemanticIdentity::Hash { resume_ip, .. }) => resume_ip,
@@ -330,7 +326,9 @@ impl ProcessImpl {
             &mut ProcessWord,
         ) -> Result<(), Error>,
     ) -> Result<Result<(), Error>, PreparedLexicalSemanticWorkspaceRejection> {
-        let holder = &mut self.resident_lexical_semantic;
+        let Some(holder) = self.resident_lexical_semantic.as_mut_opt() else {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        };
         let resume_ip = match holder.identity {
             Some(ResidentLexicalSemanticIdentity::Pair { resume_ip, .. })
             | Some(ResidentLexicalSemanticIdentity::Hash { resume_ip, .. }) => resume_ip,
@@ -378,7 +376,9 @@ impl ProcessImpl {
         &mut self,
         admission: LexicalSemanticRootAdmission,
     ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
-        let holder = &mut self.resident_lexical_semantic;
+        let Some(holder) = self.resident_lexical_semantic.as_mut_opt() else {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        };
         if admission.fulfillment != MapUpdateSemanticRootFulfillmentState::Fulfilled
             || holder.semantic_root_admission != Some(admission.target_role)
             || holder.roots.len() != admission.target_role.saturating_add(1)
@@ -403,7 +403,9 @@ impl ProcessImpl {
         &mut self,
         admission: LexicalSemanticRootAdmission,
     ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
-        let holder = &mut self.resident_lexical_semantic;
+        let Some(holder) = self.resident_lexical_semantic.as_mut_opt() else {
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        };
         if admission.fulfillment == MapUpdateSemanticRootFulfillmentState::Fulfilled
             || holder.semantic_root_admission != Some(admission.target_role)
             || holder.roots.len() != admission.target_role.saturating_add(1)
@@ -976,7 +978,7 @@ pub(crate) fn shared_selected_semantic_pair(
                 | PreparedLexicalSemanticPurpose::EquivalentEquality
                 | PreparedLexicalSemanticPurpose::ArithmeticOrder
                 | PreparedLexicalSemanticPurpose::TotalOrder
-        ) && process.resident_lexical_semantic.identity.is_none();
+        ) && process.resident_lexical_semantic.identity().is_none();
         let mut transient_roots = [process.nil_word; 2];
         let mut transient_root_count = 0;
         let (left_role, right_role) = if optimistic_pair {
@@ -1053,7 +1055,7 @@ pub(crate) fn shared_selected_semantic_pair(
             let mut promoted = !optimistic_pair;
             loop {
                 let progress = {
-                    let holder = &mut process.resident_lexical_semantic;
+                    let holder = process.resident_lexical_semantic.allocated_mut();
                     let roots = if optimistic_pair && !promoted {
                         PreparedMapUpdateResidentRootSet::new(
                             &transient_roots[..transient_root_count],
@@ -1256,6 +1258,7 @@ pub(crate) fn shared_selected_semantic_pair(
                 let allocation_retry = match classify_resident_lexical_capacity_reservation(
                     process
                         .resident_lexical_semantic
+                        .allocated_mut()
                         .semantics
                         .allocated_mut()
                         .try_reserve_pending_pair_capacity(),
@@ -1286,6 +1289,7 @@ pub(crate) fn shared_selected_semantic_pair(
                 let allocation_retry = match classify_resident_lexical_capacity_reservation(
                     process
                         .resident_lexical_semantic
+                        .allocated_mut()
                         .semantics
                         .allocated_mut()
                         .try_reserve_pending_resident_identity_capacity(),
@@ -1316,6 +1320,7 @@ pub(crate) fn shared_selected_semantic_pair(
                 let allocation_retry = match classify_resident_lexical_capacity_reservation(
                     process
                         .resident_lexical_semantic
+                        .allocated_mut()
                         .semantics
                         .allocated_mut()
                         .try_reserve_pending_map_schedule_capacity(),
@@ -1381,7 +1386,7 @@ pub(crate) fn shared_selected_semantic_pair(
                     &mut process.virtual_reduction_adjustment,
                     work_charged,
                 );
-                let holder = &mut process.resident_lexical_semantic;
+                let holder = process.resident_lexical_semantic.allocated_mut();
                 if duplicate_role.checked_add(1) != Some(holder.roots.len())
                     || canonical_role >= duplicate_role
                     || holder.semantic_root_admission.is_some()
@@ -1705,10 +1710,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             .term_context
             .ok_or(InterpError::MissingLexicalTermLender)?;
         let holder = &process.resident_lexical_semantic;
-        let no_pending_hash = holder.identity.is_none()
-            && holder.roots.is_empty()
-            && holder.semantic_root_admission.is_none()
-            && holder.semantics.is_clear()
+        let no_pending_hash = holder.is_clear()
             && proc_ctx.lexical_semantics.as_ref().is_none_or(|context| {
                 context.workspace.is_clear() && !context.workspace.has_instruction_barrier()
             });
@@ -1799,7 +1801,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 start_or_resume_rooted_lexical_semantic_hash(
                     terms,
                     lease,
-                    &mut process.resident_lexical_semantic,
+                    process.resident_lexical_semantic.allocated_mut(),
                     ip,
                     &capability,
                     role,
@@ -1830,6 +1832,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     let allocation_retry = match classify_resident_lexical_capacity_reservation(
                         process
                             .resident_lexical_semantic
+                            .allocated_mut()
                             .semantics
                             .allocated_mut()
                             .try_reserve_pending_hash_capacity(),
@@ -1860,6 +1863,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     let allocation_retry = match classify_resident_lexical_capacity_reservation(
                         process
                             .resident_lexical_semantic
+                            .allocated_mut()
                             .semantics
                             .allocated_mut()
                             .try_reserve_pending_resident_identity_capacity(),
@@ -1890,6 +1894,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     let allocation_retry = match classify_resident_lexical_capacity_reservation(
                         process
                             .resident_lexical_semantic
+                            .allocated_mut()
                             .semantics
                             .allocated_mut()
                             .try_reserve_pending_map_schedule_capacity(),
@@ -1955,7 +1960,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         &mut process.virtual_reduction_adjustment,
                         work_charged,
                     );
-                    let holder = &mut process.resident_lexical_semantic;
+                    let holder = process.resident_lexical_semantic.allocated_mut();
                     if duplicate_role.checked_add(1) != Some(holder.roots.len())
                         || canonical_role >= duplicate_role
                         || holder.semantic_root_admission.is_some()
@@ -2518,7 +2523,7 @@ pub(crate) fn advance_rooted_lexical_semantic_operands(
 pub(crate) fn start_or_resume_rooted_lexical_semantic_hash(
     terms: &dreamvm_process::ProcessTermContext<'_>,
     lease: &SchedulerTermLease,
-    holder: &mut ResidentLexicalSemanticHolder,
+    holder: &mut crate::ResidentLexicalSemanticHolderInner,
     resume_ip: usize,
     capability: &ActivatedModuleLiteralSemanticCapability<'_>,
     root_role: usize,
@@ -2549,10 +2554,7 @@ pub(crate) fn release_completed_lexical_semantic_read(
     fcalls: i32,
 ) {
     if fcalls > 0
-        && holder.identity.is_none()
-        && holder.roots.is_empty()
-        && holder.semantic_root_admission.is_none()
-        && holder.semantics.is_clear()
+        && holder.is_clear()
         && context.workspace.is_clear()
         && !context.workspace.has_instruction_barrier()
     {

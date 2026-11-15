@@ -127,12 +127,12 @@ fn route(holder: &mut ResidentEtsHolder) -> Result<(), ResidentEtsFailure> {
         .ok_or(ResidentEtsFailure::StaleRequest)?;
     let Some(pair) = batch.roots.get(batch.next) else {
         holder.key_root = None;
-        holder.stage = ResidentEtsStage::InsertNoop;
+        *holder.stage = ResidentEtsStage::InsertNoop;
         return Ok(());
     };
     holder.key_root = Some(pair[1]);
     holder.candidate_root = None;
-    holder.stage = match &batch.snapshot {
+    *holder.stage = match &batch.snapshot {
         Snapshot::Hash(_) => ResidentEtsStage::Hash {
             table: Arc::clone(&batch.table),
         },
@@ -154,7 +154,7 @@ pub(super) fn advance_validation(
         return Ok(false);
     }
     if !matches!(
-        holder.stage,
+        *holder.stage,
         ResidentEtsStage::MissingHashInsert { .. } | ResidentEtsStage::MissingOrderedInsert { .. }
     ) {
         return Ok(false);
@@ -192,7 +192,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        if !matches!(holder.stage, ResidentEtsStage::ProjectInsertKey { .. }) {
+        if !matches!(*holder.stage, ResidentEtsStage::ProjectInsertKey { .. }) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         holder
@@ -211,7 +211,7 @@ impl ProcessImpl {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        if !matches!(holder.stage, ResidentEtsStage::ProjectInsertKey { .. }) {
+        if !matches!(*holder.stage, ResidentEtsStage::ProjectInsertKey { .. }) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         let batch = holder
@@ -235,7 +235,7 @@ impl ProcessImpl {
                 route(holder)?;
             }
             None => {
-                holder.stage = ResidentEtsStage::Badarg;
+                *holder.stage = ResidentEtsStage::Badarg;
             }
         }
         Ok(())
@@ -243,7 +243,7 @@ impl ProcessImpl {
 }
 
 pub(super) fn commit(holder: &mut ResidentEtsHolder) -> Result<bool, ResidentEtsFailure> {
-    let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+    let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::Badarg);
     let batch = holder
         .insert_batch
         .as_mut()
@@ -281,7 +281,7 @@ pub(super) fn commit(holder: &mut ResidentEtsHolder) -> Result<bool, ResidentEts
         return Err(ResidentEtsFailure::StaleRequest);
     }
     let Some(receipt) = batch.final_mutation.take() else {
-        holder.stage = ResidentEtsStage::InsertNoop;
+        *holder.stage = ResidentEtsStage::InsertNoop;
         return Ok(true);
     };
     let stale = match receipt {

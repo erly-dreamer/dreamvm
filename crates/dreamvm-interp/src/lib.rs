@@ -467,8 +467,7 @@ pub use selected_trace_primitive::{invoke_selected_trace_primitive, start_select
 
 mod selected_match_spec_test;
 use selected_match_spec_test::{
-    MatchSpecDiagnosticPhase, MatchSpecDiagnosticRender, SelectedMatchSpecOwner,
-    SelectedMatchSpecStage,
+    MatchSpecDiagnosticPhase, SelectedMatchSpecOwner, SelectedMatchSpecStage,
 };
 pub use selected_match_spec_test::{
     SelectedMatchSpecExpressionBuild, SelectedMatchSpecSourceFailure,
@@ -3404,10 +3403,10 @@ impl ProcessImpl {
         completion: ResidentProcessBifCompletion,
     ) -> InterpError {
         assert!(
-            self.pending_process_bif_completion.is_none(),
+            self.cold.pending_process_bif_completion.is_none(),
             "a process BIF completion is taken before the next one is published"
         );
-        self.pending_process_bif_completion =
+        self.cold.ensure_mut().pending_process_bif_completion =
             Some(ResidentProcessBifCompletionOwner::new_boxed(completion));
         InterpError::ProcessBifSettlementReady
     }
@@ -3415,8 +3414,9 @@ impl ProcessImpl {
     /// Take the completion that a `ProcessBifSettlementReady` stop names.
     #[doc(hidden)]
     pub fn take_process_bif_completion(&mut self) -> Option<ResidentProcessBifCompletion> {
-        self.pending_process_bif_completion
-            .take()
+        self.cold
+            .as_mut_opt()
+            .and_then(|cold| cold.pending_process_bif_completion.take())
             .map(ResidentProcessBifCompletionOwner::into_inner)
     }
 
@@ -3448,7 +3448,7 @@ impl ProcessImpl {
     #[doc(hidden)]
     #[must_use]
     pub fn test_has_process_bif_completion(&self) -> bool {
-        self.pending_process_bif_completion.is_some()
+        self.cold.pending_process_bif_completion.is_some()
     }
 
     /// Whether a selected direct tail process BIF return is pending.
@@ -4243,12 +4243,16 @@ impl ResidentLexicalSemanticWorkspaceSlot {
     }
 }
 
-struct ResidentLexicalSemanticHolder {
+pub(crate) struct ResidentLexicalSemanticHolderInner {
     identity: Option<ResidentLexicalSemanticIdentity>,
     roots: Vec<ProcessWord>,
     semantic_root_admission: Option<usize>,
     semantics: ResidentLexicalSemanticWorkspaceSlot,
 }
+
+pub(crate) struct ResidentLexicalSemanticHolder(
+    pub(crate) Option<Box<[ResidentLexicalSemanticHolderInner; 1]>>,
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResidentLexicalSemanticIdentity {
@@ -4264,7 +4268,7 @@ enum ResidentLexicalSemanticIdentity {
     },
 }
 
-impl ResidentLexicalSemanticHolder {
+impl ResidentLexicalSemanticHolderInner {
     fn new() -> Self {
         Self {
             identity: None,
@@ -4279,10 +4283,6 @@ impl ResidentLexicalSemanticHolder {
         self.roots.clear();
         self.semantic_root_admission = None;
         self.semantics.clear();
-    }
-
-    fn root_count(&self) -> usize {
-        self.roots.len()
     }
 
     fn postcollection_geometry(&self) -> Option<(u64, usize, usize)> {
@@ -4301,6 +4301,97 @@ impl ResidentLexicalSemanticHolder {
         let generation = u64::try_from(resume_ip).ok()?.checked_add(1)?;
         let semantic_roots_len = self.roots.len().checked_sub(base_roots_len)?;
         Some((generation, base_roots_len, semantic_roots_len))
+    }
+}
+
+impl ResidentLexicalSemanticHolder {
+    fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline(always)]
+    pub(crate) fn identity(&self) -> Option<ResidentLexicalSemanticIdentity> {
+        self.0.as_ref().and_then(|inner| inner[0].identity)
+    }
+
+    #[inline]
+    pub(crate) fn roots(&self) -> &[ProcessWord] {
+        self.0
+            .as_ref()
+            .map_or(&[], |inner| inner[0].roots.as_slice())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn semantic_root_admission(&self) -> Option<usize> {
+        self.0
+            .as_ref()
+            .and_then(|inner| inner[0].semantic_root_admission)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_semantics_clear(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|inner| inner[0].semantics.is_clear())
+    }
+
+    #[inline]
+    pub(crate) fn is_clear(&self) -> bool {
+        self.0.as_ref().is_none_or(|inner| {
+            let inner = &inner[0];
+            inner.identity.is_none()
+                && inner.roots.is_empty()
+                && inner.semantic_root_admission.is_none()
+                && inner.semantics.is_clear()
+        })
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_opt(&mut self) -> Option<&mut ResidentLexicalSemanticHolderInner> {
+        self.0.as_mut().map(|inner| &mut inner[0])
+    }
+
+    #[inline]
+    pub(crate) fn allocated_mut(&mut self) -> &mut ResidentLexicalSemanticHolderInner {
+        &mut self
+            .0
+            .as_mut()
+            .expect("admitted lexical semantic operation owns its holder")[0]
+    }
+
+    pub(crate) fn try_ensure_mut(
+        &mut self,
+    ) -> Result<&mut ResidentLexicalSemanticHolderInner, PreparedLexicalSemanticWorkspaceRejection>
+    {
+        if self.0.is_none() {
+            let mut storage = Vec::new();
+            storage
+                .try_reserve_exact(1)
+                .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)?;
+            if storage.capacity() != 1 {
+                return Err(PreparedLexicalSemanticWorkspaceRejection::Allocation);
+            }
+            storage.push(ResidentLexicalSemanticHolderInner::new());
+            self.0 = Some(
+                storage
+                    .into_boxed_slice()
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!("singleton lexical semantic holder")),
+            );
+        }
+        Ok(&mut self.0.as_mut().expect("lexical semantic holder admitted")[0])
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if let Some(inner) = self.as_mut_opt() {
+            inner.clear();
+        }
+    }
+
+    fn root_count(&self) -> usize {
+        self.roots().len()
     }
 }
 
@@ -4354,20 +4445,20 @@ impl InterpreterRootAuthorities {
     }
 }
 
-struct PendingCallableAdmissionRetry {
-    retry: Option<dreamvm_code_server::CallableGenerationRetry>,
-    direct: bool,
+pub(crate) struct PendingCallableAdmissionRetry {
+    pub(crate) retry: Option<dreamvm_code_server::CallableGenerationRetry>,
+    pub(crate) direct: bool,
 }
 
 /// Outer lexical inputs of a selected dynamic apply whose target operands may
 /// be detached by a scheduler settlement. Nested apply intercepts retain one
 /// frame each, in outer-to-inner order, until that settlement can replay the
 /// original instruction or commit its terminal.
-struct SelectedDynamicApplyOuter {
-    resume_ip: usize,
-    owner: ExecutionModuleCatchOwner,
-    roots: [ProcessWord; 3],
-    arity: usize,
+pub(crate) struct SelectedDynamicApplyOuter {
+    pub(crate) resume_ip: usize,
+    pub(crate) owner: ExecutionModuleCatchOwner,
+    pub(crate) roots: [ProcessWord; 3],
+    pub(crate) arity: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4685,6 +4776,197 @@ struct SavedOtpArgumentRegisters {
     additional_x_register: Option<u16>,
 }
 
+pub(crate) struct ProcessImplCold {
+    pub(crate) resident_persistent_term: Option<ResidentPersistentTermHolder>,
+    pub(crate) next_resident_persistent_term_generation: core::num::NonZeroU64,
+    pub(crate) resident_port_source: Option<ResidentPortSourceOwner>,
+    pub(crate) parked_port_request: Option<ParkedPortRequestOwner>,
+    pub(crate) completed_return: Option<ResidentCompletedReturnOwner>,
+    pub(crate) parked_resident_ets_folds: resident_owner_transfer::ColdVec<ResidentEtsOwner>,
+    pub(crate) pending_load_binary_purge: Option<PendingLoadBinaryPurge>,
+    pub(crate) callable_purge_token: Option<CallablePurgeToken>,
+    pub(crate) on_load_coordinator: Option<OnLoadCoordinatorState>,
+    pub(crate) pending_callable_admission: Option<PendingCallableAdmissionRetry>,
+    pub(crate) pending_callable_admission_root: Option<ProcessWord>,
+    pub(crate) pending_dynamic_apply_outer:
+        resident_owner_transfer::ColdVec<SelectedDynamicApplyOuter>,
+    pub(crate) pending_dynamic_apply_ready_result: Option<ProcessWord>,
+    pub(crate) pending_module_activation_retry: Option<PendingModuleActivationRetryOwner>,
+    pub(crate) resident_select_val: Option<ResidentSelectValOwner>,
+    pub(crate) next_resident_select_val_generation: Option<core::num::NonZeroU64>,
+    pub(crate) resident_nif_init: Option<ResidentNifInitHolder>,
+    pub(crate) resident_rustler_call: Option<ResidentRustlerCallHolder>,
+    pub(crate) next_resident_nif_init_generation: Option<core::num::NonZeroU64>,
+    pub(crate) resident_put_record: Option<ResidentPutRecordOwner>,
+    pub(crate) next_resident_put_record_generation: Option<core::num::NonZeroU64>,
+    pub(crate) resident_module_info: Option<ResidentModuleInfoOwner>,
+    pub(crate) resident_introspect_source: Option<ProcessWord>,
+    pub(crate) next_resident_module_info_generation: Option<core::num::NonZeroU64>,
+    pub(crate) pending_on_load_trace_retirement:
+        Option<Box<[dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement; 1]>>,
+    pub(crate) parked_direct_process_bif_trap: Option<ParkedResidentProcessBifTrap>,
+    pub(crate) pending_process_bif_completion: Option<ResidentProcessBifCompletionOwner>,
+    pub(crate) pending_resident_exception_materialization:
+        Option<PendingResidentExceptionMaterialization>,
+    pub(crate) next_resident_exception_generation: Option<core::num::NonZeroU64>,
+    pub(crate) pending_resident_exception_unwind: Option<PendingResidentExceptionUnwind>,
+    pub(crate) next_resident_exception_unwind_generation: Option<core::num::NonZeroU64>,
+}
+
+impl ProcessImplCold {
+    pub(crate) const fn new() -> Self {
+        Self {
+            resident_persistent_term: None,
+            next_resident_persistent_term_generation: core::num::NonZeroU64::MIN,
+            resident_port_source: None,
+            parked_port_request: None,
+            completed_return: None,
+            parked_resident_ets_folds: resident_owner_transfer::ColdVec::new(),
+            pending_load_binary_purge: None,
+            callable_purge_token: None,
+            on_load_coordinator: None,
+            pending_callable_admission: None,
+            pending_callable_admission_root: None,
+            pending_dynamic_apply_outer: resident_owner_transfer::ColdVec::new(),
+            pending_dynamic_apply_ready_result: None,
+            pending_module_activation_retry: None,
+            resident_select_val: None,
+            next_resident_select_val_generation: Some(core::num::NonZeroU64::MIN),
+            resident_nif_init: None,
+            resident_rustler_call: None,
+            next_resident_nif_init_generation: Some(core::num::NonZeroU64::MIN),
+            resident_put_record: None,
+            next_resident_put_record_generation: Some(core::num::NonZeroU64::MIN),
+            resident_module_info: None,
+            resident_introspect_source: None,
+            next_resident_module_info_generation: Some(core::num::NonZeroU64::MIN),
+            pending_on_load_trace_retirement: None,
+            parked_direct_process_bif_trap: None,
+            pending_process_bif_completion: None,
+            pending_resident_exception_materialization: None,
+            next_resident_exception_generation: Some(core::num::NonZeroU64::MIN),
+            pending_resident_exception_unwind: None,
+            next_resident_exception_unwind_generation: Some(core::num::NonZeroU64::MIN),
+        }
+    }
+
+    fn assert_detached_root_contracts(&self) {
+        let Self {
+            resident_persistent_term: _resident_persistent_term,
+            next_resident_persistent_term_generation: _next_resident_persistent_term_generation,
+            resident_port_source: _resident_port_source,
+            parked_port_request: _parked_port_request,
+            completed_return: _completed_return,
+            parked_resident_ets_folds: _parked_resident_ets_folds,
+            pending_load_binary_purge,
+            callable_purge_token,
+            on_load_coordinator,
+            pending_callable_admission,
+            pending_callable_admission_root,
+            pending_dynamic_apply_outer,
+            pending_dynamic_apply_ready_result,
+            pending_module_activation_retry,
+            resident_select_val: _resident_select_val,
+            next_resident_select_val_generation: _next_resident_select_val_generation,
+            resident_nif_init: _resident_nif_init,
+            resident_rustler_call: _resident_rustler_call,
+            next_resident_nif_init_generation: _next_resident_nif_init_generation,
+            resident_put_record: _resident_put_record,
+            next_resident_put_record_generation: _next_resident_put_record_generation,
+            resident_module_info: _resident_module_info,
+            resident_introspect_source: _resident_introspect_source,
+            next_resident_module_info_generation: _next_resident_module_info_generation,
+            pending_on_load_trace_retirement,
+            parked_direct_process_bif_trap,
+            pending_process_bif_completion,
+            pending_resident_exception_materialization: _pending_resident_exception_materialization,
+            next_resident_exception_generation: _next_resident_exception_generation,
+            pending_resident_exception_unwind: _pending_resident_exception_unwind,
+            next_resident_exception_unwind_generation: _next_resident_exception_unwind_generation,
+        } = self;
+        let _: &Option<Box<[dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement; 1]>> =
+            pending_on_load_trace_retirement;
+        let _: &Option<CallablePurgeToken> = callable_purge_token;
+        let _: &Option<OnLoadCoordinatorState> = on_load_coordinator;
+        let _: &Option<PendingLoadBinaryPurge> = pending_load_binary_purge;
+        if let Some(purge) = pending_load_binary_purge.as_ref() {
+            purge.assert_detached_root_contract();
+        }
+        let _: &Option<PendingCallableAdmissionRetry> = pending_callable_admission;
+        let _: &Option<ProcessWord> = pending_callable_admission_root;
+        let _: &resident_owner_transfer::ColdVec<SelectedDynamicApplyOuter> =
+            pending_dynamic_apply_outer;
+        let _: &Option<ProcessWord> = pending_dynamic_apply_ready_result;
+        let _: &Option<PendingModuleActivationRetryOwner> = pending_module_activation_retry;
+        let _: &Option<ParkedResidentProcessBifTrap> = parked_direct_process_bif_trap;
+        let _: &Option<ResidentProcessBifCompletionOwner> = pending_process_bif_completion;
+        if let Some(holder) = parked_direct_process_bif_trap.as_ref() {
+            holder.assert_detached_root_contract();
+        }
+    }
+}
+
+pub(crate) struct ProcessImplColdSlot(pub(crate) Option<Box<[ProcessImplCold; 1]>>);
+
+impl ProcessImplColdSlot {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_opt(&self) -> Option<&ProcessImplCold> {
+        self.0.as_ref().map(|cold| &cold[0])
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_mut_opt(&mut self) -> Option<&mut ProcessImplCold> {
+        self.0.as_mut().map(|cold| &mut cold[0])
+    }
+
+    #[inline]
+    pub(crate) fn ensure_mut(&mut self) -> &mut ProcessImplCold {
+        &mut self
+            .0
+            .get_or_insert_with(|| Box::new([ProcessImplCold::new()]))[0]
+    }
+
+    pub(crate) fn try_ensure_mut(&mut self) -> Option<&mut ProcessImplCold> {
+        if self.0.is_none() {
+            let mut slot = Vec::new();
+            slot.try_reserve_exact(1).ok()?;
+            if slot.capacity() != 1 {
+                return None;
+            }
+            slot.push(ProcessImplCold::new());
+            self.0 = Some(
+                slot.into_boxed_slice()
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!("singleton ProcessImplCold box")),
+            );
+        }
+        Some(&mut self.0.as_mut().expect("ProcessImplCold box initialized")[0])
+    }
+
+    fn assert_detached_root_contracts(&self) {
+        if let Some(cold) = self.as_opt() {
+            cold.assert_detached_root_contracts();
+        }
+    }
+}
+
+impl core::ops::Deref for ProcessImplColdSlot {
+    type Target = ProcessImplCold;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self.0.as_ref() {
+            Some(cold) => &cold[0],
+            None => const { &ProcessImplCold::new() },
+        }
+    }
+}
+
 /// Per-process interpreter state.
 pub struct ProcessImpl {
     x_regs: Vec<ProcessWord>,
@@ -4809,21 +5091,14 @@ pub struct ProcessImpl {
     pub code_load_epoch: Option<Arc<CodeLoadEpoch>>,
 
     pdict: dreamvm_term::ResidentProcessDictionary,
-    /// One table-owned selected persistent-term transaction at the current call.
-    resident_persistent_term: Option<ResidentPersistentTermHolder>,
-
-    next_resident_persistent_term_generation: core::num::NonZeroU64,
+    /// Cold transaction, trap, purge, and parked sidecars allocated on demand.
+    cold: ProcessImplColdSlot,
     /// Rooted composite semantic state for an ordinary lexical opcode.
     resident_lexical_semantic: ResidentLexicalSemanticHolder,
     /// One table-owned selected ETS transaction at the current call.
     resident_ets: ResidentEtsOwner,
-    resident_port_source: Option<ResidentPortSourceOwner>,
-    parked_port_request: Option<ParkedPortRequestOwner>,
-    completed_return: Option<ResidentCompletedReturnOwner>,
     /// OTP's caller-local ETS super-user access flag.
     ets_super_user: bool,
-    /// LIFO fold callbacks parked while their ordinary BEAM fun executes.
-    parked_resident_ets_folds: Vec<ResidentEtsOwner>,
 
     next_resident_ets_generation: core::num::NonZeroU64,
     /// Current cross-module dispatch module.
@@ -4849,38 +5124,8 @@ pub struct ProcessImpl {
     /// "current module" to persist; the IP implicitly identifies the module.
     /// DREAM's module-relative IP requires an explicit save.
     dispatch_module: Option<ExecutionModuleOwner>,
-    /// Move-only coordination for a retained `code:load_binary/3` operation.
-    ///
-    /// Installed only for an actual code-service submission. A private marker
-    /// starts the existing hard-purge scan after candidate validation; normal
-    /// completion or any exception clears this sidecar before BEAM resumes.
-    pending_load_binary_purge: Option<PendingLoadBinaryPurge>,
-    /// Exact old-generation terminal authority for the one purge scan owned by
-    /// this process. The token contains no `Term`. Drop aborts an unclaimed
-    /// scan, while Drop after a hard claim closes admission permanently and
-    /// leaves physical retirement to lease drain. It is installed before CPC
-    /// fanout and consumed only by the matching abort or complete transition.
-    callable_purge_token: Option<CallablePurgeToken>,
-    /// Root-free exact-module state for the hidden on-load coordinator.
-    on_load_coordinator: Option<OnLoadCoordinatorState>,
-    /// Wakeable old-generation admission wait owned by this process.
-    /// Higher-order call terms live in `PendingApplyFun`; direct opcodes retain
-    /// only X0 because trap completion overwrites that register.
-    pending_callable_admission: Option<PendingCallableAdmissionRetry>,
-
-    pending_callable_admission_root: Option<ProcessWord>,
-    /// Original `apply/2,3` inputs retained while a source-detaching target
-    /// operation owns the expanded X prefix. The `PendingApply` root role
-    /// inventories every frame, including nested dynamic apply calls.
-    pending_dynamic_apply_outer: Vec<SelectedDynamicApplyOuter>,
 
     pending_dynamic_apply_replay: bool,
-    /// A ready source settlement publishes X0 before the outer apply inputs
-    /// can be restored for dispatch. Retain that result until the target's
-    /// same-IP terminal consumes it.
-    pending_dynamic_apply_ready_result: Option<ProcessWord>,
-    /// Exact direct runtime operation parked behind a module activation.
-    pending_module_activation_retry: Option<PendingModuleActivationRetryOwner>,
     /// Floating-point register bank (`FR0..FRn`).
     ///
     /// BEAM evaluates float expressions in a register bank held separate from
@@ -4962,12 +5207,6 @@ pub struct ProcessImpl {
     /// Next nonwrapping identity for an operand materialization request.
     next_resident_operand_generation: Option<core::num::NonZeroU64>,
 
-    /// Allocation-complete source and case holder for one retried SelectVal.
-    resident_select_val: Option<ResidentSelectValOwner>,
-
-    /// Next nonwrapping identity for a SelectVal materialization request.
-    next_resident_select_val_generation: Option<core::num::NonZeroU64>,
-
     resident_get_map_elements: Option<ResidentGetMapElementsOwner>,
 
     next_get_map_elements_generation: Option<core::num::NonZeroU64>,
@@ -4976,36 +5215,12 @@ pub struct ProcessImpl {
 
     next_map_update_generation: Option<core::num::NonZeroU64>,
 
-    resident_nif_init: Option<ResidentNifInitHolder>,
-
-    resident_rustler_call: Option<ResidentRustlerCallHolder>,
-
-    next_resident_nif_init_generation: Option<core::num::NonZeroU64>,
-
     resident_writable_construction: Option<ResidentWritableConstructionHolder>,
 
     next_writable_construction_generation: Option<core::num::NonZeroU64>,
 
-    resident_put_record: Option<ResidentPutRecordOwner>,
-
-    next_resident_put_record_generation: Option<core::num::NonZeroU64>,
-
-    /// Allocation-complete root holder for one retried module-info call.
-    resident_module_info: Option<ResidentModuleInfoOwner>,
-
-    /// Imported selected `process_info` key or key list retained until one
-    /// detached reply has been prepared.
-    resident_introspect_source: Option<ProcessWord>,
-
-    /// Next nonwrapping identity for a module-info materialization request.
-    next_resident_module_info_generation: Option<core::num::NonZeroU64>,
-
     /// Selected trace-pattern source detach and compiler continuation.
     selected_trace_pattern_compile: Option<SelectedTracePatternCompileOwner>,
-
-    /// Root-free displaced on-load sources, retired after the running lease.
-    pending_on_load_trace_retirement:
-        Option<Box<[dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement; 1]>>,
 
     /// Persistent ETS clear storage withdrawn for postlease retirement.
     pending_ets_clear_retirement: Option<ResidentEtsClearRetirementOwner>,
@@ -5035,34 +5250,8 @@ pub struct ProcessImpl {
     gates: DispatchGates,
     stateless_vacant: Option<StatelessVacantStorage>,
 
-    /// Exact direct process-BIF continuation paired with `Process::pending_trap`.
-    ///
-    /// The future is `Send`, but this holder deliberately is not: its marked
-    /// execution dispatch borrow remains on the scheduler-owned interpreter.
-    /// Suspended X/Y extents retain every argument root and the X0 destination.
-    parked_direct_process_bif_trap: Option<ParkedResidentProcessBifTrap>,
-
-    /// The completed process BIF whose `ProcessBifSettlementReady` stop is on
-    /// its way to the scheduler. The stop is a bare token: carrying this
-    /// package inline made every stop and every `?` frame 728 bytes wide.
-    /// Exactly one completion exists at a time; the scheduler takes it before
-    /// the process runs again.
-    pending_process_bif_completion: Option<ResidentProcessBifCompletionOwner>,
-
     /// Next nonwrapping identity for selected stateless-BIF dispatch.
     next_resident_stateless_bif_generation: Option<core::num::NonZeroU64>,
-
-    /// Root-free reservation for one atomic resident-exception transaction.
-    pending_resident_exception_materialization: Option<PendingResidentExceptionMaterialization>,
-
-    /// Next nonwrapping identity for resident-exception materialization.
-    next_resident_exception_generation: Option<core::num::NonZeroU64>,
-
-    /// Root-free reservation for one atomic caught-exception unwind.
-    pending_resident_exception_unwind: Option<PendingResidentExceptionUnwind>,
-
-    /// Next nonwrapping identity for resident-exception unwind.
-    next_resident_exception_unwind_generation: Option<core::num::NonZeroU64>,
 
     /// A successful resident unwind has populated X0 through X3 for a handler.
     caught_exception_pending: bool,
@@ -6300,33 +6489,18 @@ impl ProcessImpl {
             module_table: _module_table,
             code_load_epoch: _code_load_epoch,
             pdict: _pdict,
-
-            resident_persistent_term: _resident_persistent_term,
-
-            next_resident_persistent_term_generation: _next_resident_persistent_term_generation,
+            cold: _cold,
 
             resident_lexical_semantic: _resident_lexical_semantic,
 
-            pending_dynamic_apply_outer: _pending_dynamic_apply_outer,
-
             pending_dynamic_apply_replay: _pending_dynamic_apply_replay,
-
-            pending_dynamic_apply_ready_result: _pending_dynamic_apply_ready_result,
 
             resident_ets: _resident_ets,
 
             ets_super_user: _ets_super_user,
 
-            parked_resident_ets_folds: _parked_resident_ets_folds,
-
             next_resident_ets_generation: _next_resident_ets_generation,
             dispatch_module: _dispatch_module,
-            pending_load_binary_purge: _pending_load_binary_purge,
-            callable_purge_token: _callable_purge_token,
-            on_load_coordinator: _on_load_coordinator,
-            pending_callable_admission: _pending_callable_admission,
-            pending_callable_admission_root: _pending_callable_admission_root,
-            pending_module_activation_retry: _pending_module_activation_retry,
             fr_regs: _fr_regs,
             failed_autoload: _failed_autoload,
             pending_release_install_check: _pending_release_install_check,
@@ -6342,10 +6516,6 @@ impl ProcessImpl {
 
             next_resident_operand_generation: _next_resident_operand_generation,
 
-            resident_select_val: _resident_select_val,
-
-            next_resident_select_val_generation: _next_resident_select_val_generation,
-
             resident_get_map_elements: _resident_get_map_elements,
 
             next_get_map_elements_generation: _next_get_map_elements_generation,
@@ -6354,28 +6524,11 @@ impl ProcessImpl {
 
             next_map_update_generation: _next_map_update_generation,
 
-            resident_nif_init: _resident_nif_init,
-
-            resident_rustler_call: _resident_rustler_call,
-
-            next_resident_nif_init_generation: _next_resident_nif_init_generation,
-
             resident_writable_construction: _resident_writable_construction,
 
             next_writable_construction_generation: _next_writable_construction_generation,
 
-            resident_put_record: _resident_put_record,
-
-            next_resident_put_record_generation: _next_resident_put_record_generation,
-
-            resident_module_info: _resident_module_info,
-
-            resident_introspect_source: _resident_introspect_source,
-
-            next_resident_module_info_generation: _next_resident_module_info_generation,
-
             selected_trace_pattern_compile: _selected_trace_pattern_compile,
-            pending_on_load_trace_retirement: _pending_on_load_trace_retirement,
             pending_ets_clear_retirement: _pending_ets_clear_retirement,
 
             selected_call_trace: _selected_call_trace,
@@ -6395,21 +6548,7 @@ impl ProcessImpl {
             gates: _gates,
             stateless_vacant: _,
 
-            parked_direct_process_bif_trap: _parked_direct_process_bif_trap,
-            pending_process_bif_completion: _pending_process_bif_completion,
-            resident_port_source: _resident_port_source,
-            parked_port_request: _parked_port_request,
-            completed_return: _completed_return,
-
             next_resident_stateless_bif_generation: _next_resident_stateless_bif_generation,
-
-            pending_resident_exception_materialization: _pending_resident_exception_materialization,
-
-            next_resident_exception_generation: _next_resident_exception_generation,
-
-            pending_resident_exception_unwind: _pending_resident_exception_unwind,
-
-            next_resident_exception_unwind_generation: _next_resident_exception_unwind_generation,
 
             caught_exception_pending: _caught_exception_pending,
             yielding_bif_dst: _yielding_bif_dst,
@@ -6431,23 +6570,9 @@ impl ProcessImpl {
             saved_otp_argument_registers: _saved_otp_argument_registers,
         } = self;
         _gates.assert_detached_root_contracts();
+        _cold.assert_detached_root_contracts();
         let _: &Option<SavedOtpArgumentRegisters> = _saved_otp_argument_registers;
-        let _: &Option<Box<[dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement; 1]>> =
-            _pending_on_load_trace_retirement;
         let _: &Option<ResidentEtsClearRetirementOwner> = _pending_ets_clear_retirement;
-        let _: &Option<CallablePurgeToken> = _callable_purge_token;
-        let _: &Option<OnLoadCoordinatorState> = _on_load_coordinator;
-        let _: &Option<PendingLoadBinaryPurge> = _pending_load_binary_purge;
-        if let Some(purge) = _pending_load_binary_purge.as_ref() {
-            purge.assert_detached_root_contract();
-        }
-        let _: &Option<PendingCallableAdmissionRetry> = _pending_callable_admission;
-        let _: &Option<ProcessWord> = _pending_callable_admission_root;
-
-        let _: &Vec<SelectedDynamicApplyOuter> = _pending_dynamic_apply_outer;
-
-        let _: &Option<ProcessWord> = _pending_dynamic_apply_ready_result;
-        let _: &Option<PendingModuleActivationRetryOwner> = _pending_module_activation_retry;
         if let Some(holder) = _selected_call_trace.as_ref() {
             // The transport owns detached documents and its callback cohort,
             // never an execution word or an unvisited resident source.
@@ -6456,13 +6581,6 @@ impl ProcessImpl {
         }
 
         let _: &Option<ResidentReceiveCandidateHolder> = _resident_receive_candidate;
-
-        let _: &Option<ParkedResidentProcessBifTrap> = _parked_direct_process_bif_trap;
-        let _: &Option<ResidentProcessBifCompletionOwner> = _pending_process_bif_completion;
-
-        if let Some(holder) = _parked_direct_process_bif_trap.as_ref() {
-            holder.assert_detached_root_contract();
-        }
 
         InterpreterRootAuthorities {
             public_call: PublicCallRootAuthority { _private: () },
@@ -6973,34 +7091,15 @@ impl ProcessImpl {
             module_table: None,
             code_load_epoch: None,
             dispatch_module: None,
-            pending_load_binary_purge: None,
-            callable_purge_token: None,
-            on_load_coordinator: None,
-            pending_callable_admission: None,
-            pending_callable_admission_root: None,
-
-            pending_dynamic_apply_outer: Vec::new(),
-
             pending_dynamic_apply_replay: false,
-
-            pending_dynamic_apply_ready_result: None,
-            pending_module_activation_retry: None,
             pdict: dreamvm_term::ResidentProcessDictionary::default(),
-
-            resident_persistent_term: None,
-
-            next_resident_persistent_term_generation: core::num::NonZeroU64::MIN,
+            cold: ProcessImplColdSlot::new(),
 
             resident_lexical_semantic: ResidentLexicalSemanticHolder::new(),
 
             resident_ets: ResidentEtsOwner::default(),
-            resident_port_source: None,
-            parked_port_request: None,
-            completed_return: None,
 
             ets_super_user: false,
-
-            parked_resident_ets_folds: Vec::new(),
 
             next_resident_ets_generation: core::num::NonZeroU64::MIN,
             fr_regs: Vec::new(),
@@ -7018,10 +7117,6 @@ impl ProcessImpl {
 
             next_resident_operand_generation: Some(core::num::NonZeroU64::MIN),
 
-            resident_select_val: None,
-
-            next_resident_select_val_generation: Some(core::num::NonZeroU64::MIN),
-
             resident_get_map_elements: None,
 
             next_get_map_elements_generation: Some(core::num::NonZeroU64::MIN),
@@ -7030,28 +7125,11 @@ impl ProcessImpl {
 
             next_map_update_generation: Some(core::num::NonZeroU64::MIN),
 
-            resident_nif_init: None,
-
-            resident_rustler_call: None,
-
-            next_resident_nif_init_generation: Some(core::num::NonZeroU64::MIN),
-
             resident_writable_construction: None,
 
             next_writable_construction_generation: Some(core::num::NonZeroU64::MIN),
 
-            resident_put_record: None,
-
-            next_resident_put_record_generation: Some(core::num::NonZeroU64::MIN),
-
-            resident_module_info: None,
-
-            resident_introspect_source: None,
-
-            next_resident_module_info_generation: Some(core::num::NonZeroU64::MIN),
-
             selected_trace_pattern_compile: None,
-            pending_on_load_trace_retirement: None,
             pending_ets_clear_retirement: None,
 
             selected_call_trace: None,
@@ -7071,18 +7149,7 @@ impl ProcessImpl {
             gates: DispatchGates::default(),
             stateless_vacant: None,
 
-            parked_direct_process_bif_trap: None,
-            pending_process_bif_completion: None,
-
             next_resident_stateless_bif_generation: Some(core::num::NonZeroU64::MIN),
-
-            pending_resident_exception_materialization: None,
-
-            next_resident_exception_generation: Some(core::num::NonZeroU64::MIN),
-
-            pending_resident_exception_unwind: None,
-
-            next_resident_exception_unwind_generation: Some(core::num::NonZeroU64::MIN),
 
             caught_exception_pending: false,
             yielding_bif_dst: Register::X(0),
@@ -7123,22 +7190,24 @@ impl ProcessImpl {
             "hibernate cannot hand off with a trap-return one-shot armed"
         );
 
-        assert!(
-            self.pending_module_activation_retry.is_none(),
-            "hibernate cannot hand off while a module activation retry is parked"
-        );
-        assert!(
-            self.resident_persistent_term.is_none(),
-            "hibernate cannot hand off while persistent-term settlement is active"
-        );
-        assert!(
-            self.parked_direct_process_bif_trap.is_none(),
-            "hibernate cannot hand off while a direct process BIF trap is parked"
-        );
-        assert!(
-            self.pending_process_bif_completion.is_none(),
-            "hibernate cannot hand off while a process BIF completion awaits settlement"
-        );
+        if let Some(cold) = self.cold.as_opt() {
+            assert!(
+                cold.pending_module_activation_retry.is_none(),
+                "hibernate cannot hand off while a module activation retry is parked"
+            );
+            assert!(
+                cold.resident_persistent_term.is_none(),
+                "hibernate cannot hand off while persistent-term settlement is active"
+            );
+            assert!(
+                cold.parked_direct_process_bif_trap.is_none(),
+                "hibernate cannot hand off while a direct process BIF trap is parked"
+            );
+            assert!(
+                cold.pending_process_bif_completion.is_none(),
+                "hibernate cannot hand off while a process BIF completion awaits settlement"
+            );
+        }
     }
 
     /// Assert the typed interpreter-to-scheduler hibernate handoff.
@@ -7513,23 +7582,25 @@ impl ProcessImpl {
                 );
             }
         };
-        if let Some(bank) = self.native_local_call.bank.as_mut()
-            && bank.frozen
-        {
-            let parents = self
-                .native_local_call
-                .active
-                .as_ref()
-                .expect("frozen active bank has original state")
-                .parents;
-            visit_bank(bank, parents);
+        let retained_stack_caller_banks = self.native_local_call.retained_stack_caller_banks;
+        if let Some(inner) = self.native_local_call.inner_mut_opt() {
+            if let Some(bank) = inner.bank.as_mut()
+                && bank.frozen
+            {
+                let parents = inner
+                    .active
+                    .as_ref()
+                    .expect("frozen active bank has original state")
+                    .parents;
+                visit_bank(bank, parents);
+            }
+            if let Some(attachment) = inner.pending_external.as_mut()
+                && let Some((bank, parents)) = attachment.frozen_bank_mut()
+            {
+                visit_bank(bank, parents);
+            }
         }
-        if let Some(attachment) = self.native_local_call.pending_external.as_mut()
-            && let Some((bank, parents)) = attachment.frozen_bank_mut()
-        {
-            visit_bank(bank, parents);
-        }
-        if self.native_local_call.retained_stack_caller_banks != 0 {
+        if retained_stack_caller_banks != 0 {
             for frame in &mut self.call_stack {
                 if let Some(attachment) = frame.native_caller.as_mut()
                     && let Some((bank, parents)) = attachment.frozen_bank_mut()
@@ -7545,7 +7616,64 @@ impl ProcessImpl {
             );
         });
 
-        if let Some(source) = self.resident_introspect_source.as_mut() {
+        let (
+            cold_introspect_source,
+            cold_select_val,
+            cold_persistent_term,
+            cold_nif_init,
+            cold_rustler_call,
+            cold_completed_return,
+            cold_port_source,
+            cold_parked_ets_folds,
+            cold_put_record,
+            cold_module_info,
+            cold_callable_admission_root,
+            cold_dynamic_apply_outer,
+            cold_dynamic_apply_ready_result,
+            cold_module_activation_retry,
+            cold_parked_process_bif_trap,
+        ) = match self.cold.as_mut_opt() {
+            Some(ProcessImplCold {
+                resident_introspect_source,
+                resident_select_val,
+                resident_persistent_term,
+                resident_nif_init,
+                resident_rustler_call,
+                completed_return,
+                resident_port_source,
+                parked_resident_ets_folds,
+                resident_put_record,
+                resident_module_info,
+                pending_callable_admission_root,
+                pending_dynamic_apply_outer,
+                pending_dynamic_apply_ready_result,
+                pending_module_activation_retry,
+                parked_direct_process_bif_trap,
+                ..
+            }) => (
+                resident_introspect_source.as_mut(),
+                resident_select_val.as_mut(),
+                resident_persistent_term.as_mut(),
+                resident_nif_init.as_deref_mut(),
+                resident_rustler_call.as_mut(),
+                completed_return.as_deref_mut(),
+                resident_port_source.as_mut(),
+                Some(parked_resident_ets_folds),
+                resident_put_record.as_mut(),
+                resident_module_info.as_mut(),
+                pending_callable_admission_root.as_mut(),
+                Some(pending_dynamic_apply_outer),
+                pending_dynamic_apply_ready_result.as_mut(),
+                pending_module_activation_retry.as_mut(),
+                parked_direct_process_bif_trap.as_ref(),
+            ),
+            None => (
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None,
+            ),
+        };
+
+        if let Some(source) = cold_introspect_source {
             visit(
                 InterpreterExecutionRootRole::ResidentIntrospectSource,
                 source,
@@ -7582,7 +7710,7 @@ impl ProcessImpl {
                     }
                 }
 
-                if let Some(holder) = self.resident_select_val.as_mut() {
+                if let Some(holder) = cold_select_val {
                     for slot in &mut holder.values {
                         visit(InterpreterExecutionRootRole::ResidentSelectVal, slot);
                     }
@@ -7666,10 +7794,8 @@ impl ProcessImpl {
                     }
                 }
 
-                if let Some(ResidentPersistentTermStage::Detaching(detach)) = self
-                    .resident_persistent_term
-                    .as_mut()
-                    .map(|holder| &mut holder.stage)
+                if let Some(ResidentPersistentTermStage::Detaching(detach)) =
+                    cold_persistent_term.map(|holder| &mut holder.stage)
                 {
                     detach.visit_roots_mut(|root| {
                         visit(
@@ -7759,23 +7885,19 @@ impl ProcessImpl {
                                 );
                             });
                         }
-                        SelectedMatchSpecStage::Terminal {
-                            render:
-                                MatchSpecDiagnosticRender {
-                                    phase: MatchSpecDiagnosticPhase::SourceWord(root),
-                                    ..
-                                },
-                            ..
-                        } => {
-                            visit(
-                                InterpreterExecutionRootRole::ResidentMatchSpecTestSource,
-                                root,
-                            );
+                        SelectedMatchSpecStage::Terminal { render, .. } => {
+                            if let MatchSpecDiagnosticPhase::SourceWord(root) = &mut render.phase {
+                                visit(
+                                    InterpreterExecutionRootRole::ResidentMatchSpecTestSource,
+                                    root,
+                                );
+                            }
                         }
                         SelectedMatchSpecStage::Evaluating {
                             primitive: Some(primitive),
                             ..
                         } => {
+                            let primitive = &mut **primitive;
                             for root in &mut primitive.arguments {
                                 visit(
                                     InterpreterExecutionRootRole::ResidentMatchSpecTestSource,
@@ -7804,11 +7926,11 @@ impl ProcessImpl {
                     }
                 }
 
-                {
-                    let geometry = self.resident_lexical_semantic.postcollection_geometry();
-                    let ResidentLexicalSemanticHolder {
+                if let Some(holder) = self.resident_lexical_semantic.as_mut_opt() {
+                    let geometry = holder.postcollection_geometry();
+                    let ResidentLexicalSemanticHolderInner {
                         roots, semantics, ..
-                    } = &mut self.resident_lexical_semantic;
+                    } = holder;
                     for root in roots {
                         visit(InterpreterExecutionRootRole::ResidentLexicalSemantic, root);
                     }
@@ -7822,7 +7944,7 @@ impl ProcessImpl {
                     }
                 }
 
-                if let Some(holder) = self.resident_nif_init.as_deref_mut() {
+                if let Some(holder) = cold_nif_init {
                     visit(
                         InterpreterExecutionRootRole::ResidentNifInit,
                         &mut holder.source,
@@ -7834,13 +7956,13 @@ impl ProcessImpl {
                     }
                 }
 
-                if let Some(holder) = self.resident_rustler_call.as_mut() {
+                if let Some(holder) = cold_rustler_call {
                     holder.visit_roots_mut(|root| {
                         visit(InterpreterExecutionRootRole::ResidentNifInit, root);
                     });
                 }
 
-                if let Some(holder) = self.completed_return.as_deref_mut() {
+                if let Some(holder) = cold_completed_return {
                     visit(
                         InterpreterExecutionRootRole::ResidentCompletedReturn,
                         &mut holder.root,
@@ -7851,21 +7973,18 @@ impl ProcessImpl {
                         });
                     }
                 }
-                if let Some(detach) = self
-                    .resident_port_source
-                    .as_mut()
-                    .and_then(|holder| holder.detach.as_mut())
-                {
+                if let Some(detach) = cold_port_source.and_then(|holder| holder.detach.as_mut()) {
                     detach.visit_roots_mut(|root| {
                         visit(InterpreterExecutionRootRole::ResidentPortSource, root)
                     });
                 }
                 for holder in self.resident_ets.iter_mut().chain(
-                    self.parked_resident_ets_folds
-                        .iter_mut()
+                    cold_parked_ets_folds
+                        .into_iter()
+                        .flat_map(|folds| folds.iter_mut())
                         .flat_map(ResidentEtsOwner::iter_mut),
                 ) {
-                    if let Some((_, detach)) = holder.source_detach.as_mut() {
+                    if let Some((_, detach)) = holder.source_detach.as_deref_mut() {
                         detach.visit_roots_mut(|root| {
                             visit(InterpreterExecutionRootRole::ResidentEts, root)
                         });
@@ -7916,13 +8035,13 @@ impl ProcessImpl {
                     );
                 }
 
-                if let Some(holder) = self.resident_put_record.as_mut() {
+                if let Some(holder) = cold_put_record {
                     for slot in &mut holder.values {
                         visit(InterpreterExecutionRootRole::ResidentPutRecord, slot);
                     }
                 }
 
-                if let Some(holder) = self.resident_module_info.as_mut() {
+                if let Some(holder) = cold_module_info {
                     visit(
                         InterpreterExecutionRootRole::ResidentModuleInfo,
                         &mut holder.value,
@@ -7983,16 +8102,8 @@ impl ProcessImpl {
                     "hibernate root scope excludes yielding native work"
                 );
                 assert!(
-                    self.pending_module_activation_retry.is_none(),
-                    "hibernate root scope excludes module-activation retry state"
-                );
-                assert!(
                     self.resident_operand.is_none(),
                     "hibernate root scope excludes operand materialization"
-                );
-                assert!(
-                    self.resident_select_val.is_none(),
-                    "hibernate root scope excludes select_val materialization"
                 );
                 assert!(
                     self.resident_get_map_elements.is_none(),
@@ -8003,37 +8114,47 @@ impl ProcessImpl {
                     "hibernate root scope excludes map-update settlement"
                 );
                 assert!(
-                    self.resident_persistent_term.is_none(),
-                    "hibernate root scope excludes persistent-term settlement"
-                );
-                assert!(
                     self.selected_trace_pattern_compile.is_none(),
                     "hibernate root scope excludes trace-pattern source settlement"
                 );
                 assert!(
-                    self.resident_lexical_semantic.identity.is_none()
-                        && self.resident_lexical_semantic.roots.is_empty()
-                        && self.resident_lexical_semantic.semantics.is_clear(),
+                    self.resident_lexical_semantic.is_clear(),
                     "hibernate root scope excludes lexical semantic settlement"
                 );
                 assert!(
-                    self.resident_nif_init.is_none(),
-                    "hibernate root scope excludes NIF-init settlement"
-                );
-                assert!(
-                    self.resident_ets.is_none() && self.parked_resident_ets_folds.is_empty(),
+                    self.resident_ets.is_none(),
                     "hibernate root scope excludes ETS settlement"
-                );
-                assert!(
-                    self.resident_module_info.is_none(),
-                    "hibernate root scope excludes module-info materialization"
                 );
                 assert!(
                     self.gates.resident_stateless_bif().is_none(),
                     "hibernate root scope excludes stateless BIF dispatch"
                 );
                 assert!(
-                    self.parked_direct_process_bif_trap.is_none(),
+                    cold_module_activation_retry.is_none(),
+                    "hibernate root scope excludes module-activation retry state"
+                );
+                assert!(
+                    cold_select_val.is_none(),
+                    "hibernate root scope excludes select_val materialization"
+                );
+                assert!(
+                    cold_persistent_term.is_none(),
+                    "hibernate root scope excludes persistent-term settlement"
+                );
+                assert!(
+                    cold_nif_init.is_none(),
+                    "hibernate root scope excludes NIF-init settlement"
+                );
+                assert!(
+                    cold_parked_ets_folds.is_none_or(|folds| folds.is_empty()),
+                    "hibernate root scope excludes ETS settlement"
+                );
+                assert!(
+                    cold_module_info.is_none(),
+                    "hibernate root scope excludes module-info materialization"
+                );
+                assert!(
+                    cold_parked_process_bif_trap.is_none(),
                     "hibernate root scope excludes a parked direct process BIF trap"
                 );
             }
@@ -8042,39 +8163,39 @@ impl ProcessImpl {
         match lifecycle {
             InterpreterExecutionRootLifecycle::Running { .. }
             | InterpreterExecutionRootLifecycle::Hibernate0 => {
-                if let Some(slot) = self.pending_callable_admission_root.as_mut() {
+                if let Some(slot) = cold_callable_admission_root {
                     visit(InterpreterExecutionRootRole::PendingApply, slot);
                 }
 
-                for outer in &mut self.pending_dynamic_apply_outer {
-                    for slot in &mut outer.roots[..outer.arity] {
-                        visit(InterpreterExecutionRootRole::PendingApply, slot);
+                if let Some(dynamic_apply_outer) = cold_dynamic_apply_outer {
+                    for outer in dynamic_apply_outer {
+                        for slot in &mut outer.roots[..outer.arity] {
+                            visit(InterpreterExecutionRootRole::PendingApply, slot);
+                        }
                     }
                 }
 
-                if let Some(result) = self.pending_dynamic_apply_ready_result.as_mut() {
+                if let Some(result) = cold_dynamic_apply_ready_result {
                     visit(InterpreterExecutionRootRole::PendingApply, result);
                 }
-                if let Some(slot) = self
-                    .pending_module_activation_retry
-                    .as_mut()
-                    .and_then(|pending| pending.original_x0.as_mut())
+                if let Some(slot) =
+                    cold_module_activation_retry.and_then(|pending| pending.original_x0.as_mut())
                 {
                     visit(InterpreterExecutionRootRole::ModuleActivationRetry, slot);
                 }
             }
             InterpreterExecutionRootLifecycle::Hibernate3 { .. } => {
                 assert!(
-                    self.pending_callable_admission_root.is_none(),
+                    cold_callable_admission_root.is_none(),
                     "hibernate/3 root scope excludes callable-admission roots"
                 );
                 assert!(
-                    self.pending_dynamic_apply_outer.is_empty(),
+                    cold_dynamic_apply_outer.is_none_or(|outer| outer.is_empty()),
                     "hibernate/3 root scope excludes dynamic apply inputs"
                 );
-                assert!(self.pending_dynamic_apply_ready_result.is_none());
+                assert!(cold_dynamic_apply_ready_result.is_none());
                 assert!(
-                    self.pending_module_activation_retry.is_none(),
+                    cold_module_activation_retry.is_none(),
                     "hibernate/3 root scope excludes module-activation retry state"
                 );
             }
@@ -8125,9 +8246,9 @@ impl ProcessImpl {
         counts[InterpreterExecutionRootRole::ProcessDictionaryBucket as usize] =
             self.pdict.used_slots();
 
-        {
+        if let Some(cold) = self.cold.as_opt() {
             counts[InterpreterExecutionRootRole::ResidentIntrospectSource as usize] =
-                usize::from(self.resident_introspect_source.is_some());
+                usize::from(cold.resident_introspect_source.is_some());
         }
         counts[InterpreterExecutionRootRole::CaughtStacktrace as usize] = 1;
 
@@ -8148,10 +8269,6 @@ impl ProcessImpl {
                         .map_or(0, ResidentYieldingBif::root_count);
                     counts[InterpreterExecutionRootRole::ResidentOperand as usize] = self
                         .resident_operand
-                        .as_ref()
-                        .map_or(0, |holder| holder.values.len());
-                    counts[InterpreterExecutionRootRole::ResidentSelectVal as usize] = self
-                        .resident_select_val
                         .as_ref()
                         .map_or(0, |holder| holder.values.len());
                     counts[InterpreterExecutionRootRole::ResidentGetMapElementsSource as usize] =
@@ -8198,15 +8315,6 @@ impl ProcessImpl {
                             }
                         }
                     }
-                    counts[InterpreterExecutionRootRole::ResidentPersistentTermDetach as usize] =
-                        self.resident_persistent_term.as_ref().map_or(0, |holder| {
-                            match &holder.stage {
-                                ResidentPersistentTermStage::Detaching(detach) => {
-                                    detach.root_count()
-                                }
-                                _ => 0,
-                            }
-                        });
                     counts[InterpreterExecutionRootRole::ResidentTracePatternDetach as usize] =
                         self.selected_trace_pattern_compile
                             .as_ref()
@@ -8255,14 +8363,14 @@ impl ProcessImpl {
                             .map(SelectedMatchSpecOwner::holder)
                             .map_or(0, |holder| match &holder.stage {
                                 SelectedMatchSpecStage::Detaching(detach) => detach.root_count(),
-                                SelectedMatchSpecStage::Terminal {
-                                    render:
-                                        MatchSpecDiagnosticRender {
-                                            phase: MatchSpecDiagnosticPhase::SourceWord(_),
-                                            ..
-                                        },
-                                    ..
-                                } => 1,
+                                SelectedMatchSpecStage::Terminal { render, .. }
+                                    if matches!(
+                                        render.phase,
+                                        MatchSpecDiagnosticPhase::SourceWord(_)
+                                    ) =>
+                                {
+                                    1
+                                }
                                 SelectedMatchSpecStage::Evaluating {
                                     primitive: Some(primitive),
                                     ..
@@ -8284,78 +8392,97 @@ impl ProcessImpl {
                             });
                     counts[InterpreterExecutionRootRole::ResidentLexicalSemantic as usize] =
                         self.resident_lexical_semantic.root_count();
-                    counts[InterpreterExecutionRootRole::ResidentNifInit as usize] = self
-                        .resident_nif_init
-                        .as_ref()
-                        .map_or(Some(0), |holder| {
-                            1usize.checked_add(match holder.stage.as_ref() {
-                                Some(ResidentNifInitStage::Detaching(detach)) => {
-                                    detach.root_count()
-                                }
-                                _ => 0,
-                            })
-                        })
-                        .and_then(|count| {
-                            count.checked_add(
-                                self.resident_rustler_call
-                                    .as_ref()
-                                    .map_or(0, ResidentRustlerCallHolder::root_count),
-                            )
-                        })
-                        .expect("resident NIF callback root count fits usize");
-                    counts[InterpreterExecutionRootRole::ResidentCompletedReturn as usize] =
-                        self.completed_return.as_ref().map_or(0, |holder| {
-                            1 + holder.detach.as_ref().map_or(
-                                0,
-                                dreamvm_gc::ProcessOwnedTermCohortDetachSession::root_count,
-                            )
-                        });
-                    counts[InterpreterExecutionRootRole::ResidentPortSource as usize] = self
-                        .resident_port_source
-                        .as_ref()
-                        .and_then(|holder| holder.detach.as_ref())
-                        .map_or(0, ResidentPortSourceStage::root_count);
+                    let ets_holder_roots = |holder: &ResidentEtsHolder| {
+                        holder
+                            .insert_batch
+                            .as_deref()
+                            .map_or(0, selected_ets_insert::Batch::root_count)
+                            + holder
+                                .source_detach
+                                .as_deref()
+                                .map_or(0, |(_, detach)| detach.root_count())
+                            + holder
+                                .counter
+                                .as_deref()
+                                .map_or(0, ResidentEtsCounter::root_count)
+                            + usize::from(holder.key_root.is_some())
+                            + usize::from(holder.candidate_root.is_some())
+                            + usize::from(holder.default_root.is_some())
+                            + usize::from(holder.result_root.is_some())
+                            + usize::from(holder.heir_data_root.is_some())
+                            + usize::from(holder.fold_fun_root.is_some())
+                            + usize::from(holder.fold_acc_root.is_some())
+                    };
                     counts[InterpreterExecutionRootRole::ResidentEts as usize] = self
                         .resident_ets
                         .iter()
                         .chain(
-                            self.parked_resident_ets_folds
-                                .iter()
+                            self.cold
+                                .as_opt()
+                                .into_iter()
+                                .flat_map(|cold| cold.parked_resident_ets_folds.iter())
                                 .flat_map(ResidentEtsOwner::iter),
                         )
-                        .map(|holder| {
-                            holder
-                                .insert_batch
-                                .as_ref()
-                                .map_or(0, selected_ets_insert::Batch::root_count)
-                                + holder
-                                    .source_detach
-                                    .as_ref()
-                                    .map_or(0, |(_, detach)| detach.root_count())
-                                + holder
-                                    .counter
-                                    .as_ref()
-                                    .map_or(0, ResidentEtsCounter::root_count)
-                                + usize::from(holder.key_root.is_some())
-                                + usize::from(holder.candidate_root.is_some())
-                                + usize::from(holder.default_root.is_some())
-                                + usize::from(holder.result_root.is_some())
-                                + usize::from(holder.heir_data_root.is_some())
-                                + usize::from(holder.fold_fun_root.is_some())
-                                + usize::from(holder.fold_acc_root.is_some())
-                        })
+                        .map(ets_holder_roots)
                         .try_fold(0usize, usize::checked_add)
                         .expect("resident ETS root count overflowed");
                     counts[InterpreterExecutionRootRole::ResidentWritableConstruction as usize] =
                         self.resident_writable_construction
                             .as_ref()
                             .map_or(0, |holder| holder.roots.len() + 1);
-                    counts[InterpreterExecutionRootRole::ResidentPutRecord as usize] = self
-                        .resident_put_record
-                        .as_ref()
-                        .map_or(0, |holder| holder.values.len());
-                    counts[InterpreterExecutionRootRole::ResidentModuleInfo as usize] =
-                        usize::from(self.resident_module_info.is_some());
+                    if let Some(cold) = self.cold.as_opt() {
+                        counts[InterpreterExecutionRootRole::ResidentSelectVal as usize] = cold
+                            .resident_select_val
+                            .as_ref()
+                            .map_or(0, |holder| holder.values.len());
+                        counts
+                            [InterpreterExecutionRootRole::ResidentPersistentTermDetach as usize] =
+                            cold.resident_persistent_term
+                                .as_ref()
+                                .map_or(0, |holder| match &holder.stage {
+                                    ResidentPersistentTermStage::Detaching(detach) => {
+                                        detach.root_count()
+                                    }
+                                    _ => 0,
+                                });
+                        counts[InterpreterExecutionRootRole::ResidentNifInit as usize] = cold
+                            .resident_nif_init
+                            .as_ref()
+                            .map_or(Some(0), |holder| {
+                                1usize.checked_add(match holder.stage.as_ref() {
+                                    Some(ResidentNifInitStage::Detaching(detach)) => {
+                                        detach.root_count()
+                                    }
+                                    _ => 0,
+                                })
+                            })
+                            .and_then(|count| {
+                                count.checked_add(
+                                    cold.resident_rustler_call
+                                        .as_ref()
+                                        .map_or(0, ResidentRustlerCallHolder::root_count),
+                                )
+                            })
+                            .expect("resident NIF callback root count fits usize");
+                        counts[InterpreterExecutionRootRole::ResidentCompletedReturn as usize] =
+                            cold.completed_return.as_ref().map_or(0, |holder| {
+                                1 + holder.detach.as_ref().map_or(
+                                    0,
+                                    dreamvm_gc::ProcessOwnedTermCohortDetachSession::root_count,
+                                )
+                            });
+                        counts[InterpreterExecutionRootRole::ResidentPortSource as usize] = cold
+                            .resident_port_source
+                            .as_ref()
+                            .and_then(|holder| holder.detach.as_ref())
+                            .map_or(0, ResidentPortSourceStage::root_count);
+                        counts[InterpreterExecutionRootRole::ResidentPutRecord as usize] = cold
+                            .resident_put_record
+                            .as_ref()
+                            .map_or(0, |holder| holder.values.len());
+                        counts[InterpreterExecutionRootRole::ResidentModuleInfo as usize] =
+                            usize::from(cold.resident_module_info.is_some());
+                    }
                     counts[InterpreterExecutionRootRole::ResidentStatelessBif as usize] = self
                         .gates
                         .resident_stateless_bif()
@@ -8427,10 +8554,6 @@ impl ProcessImpl {
                     "hibernate root scope excludes yielding native work"
                 );
                 assert!(
-                    self.pending_module_activation_retry.is_none(),
-                    "hibernate root scope excludes module-activation retry state"
-                );
-                assert!(
                     self.resident_operand.is_none(),
                     "hibernate root scope excludes operand materialization"
                 );
@@ -8443,25 +8566,15 @@ impl ProcessImpl {
                     "hibernate root scope excludes map-update settlement"
                 );
                 assert!(
-                    self.resident_persistent_term.is_none(),
-                    "hibernate root scope excludes persistent-term settlement"
-                );
-                assert!(
                     self.selected_trace_pattern_compile.is_none(),
                     "hibernate root scope excludes trace-pattern source settlement"
                 );
                 assert!(
-                    self.resident_lexical_semantic.identity.is_none()
-                        && self.resident_lexical_semantic.roots.is_empty()
-                        && self.resident_lexical_semantic.semantics.is_clear(),
+                    self.resident_lexical_semantic.is_clear(),
                     "hibernate root scope excludes lexical semantic settlement"
                 );
                 assert!(
-                    self.resident_nif_init.is_none(),
-                    "hibernate root scope excludes NIF-init settlement"
-                );
-                assert!(
-                    self.resident_ets.is_none() && self.parked_resident_ets_folds.is_empty(),
+                    self.resident_ets.is_none(),
                     "hibernate root scope excludes ETS settlement"
                 );
                 assert!(
@@ -8469,55 +8582,77 @@ impl ProcessImpl {
                     "hibernate root scope excludes writable construction"
                 );
                 assert!(
-                    self.resident_module_info.is_none(),
-                    "hibernate root scope excludes module-info materialization"
-                );
-                assert!(
                     self.gates.resident_stateless_bif().is_none(),
                     "hibernate root scope excludes stateless BIF dispatch"
                 );
-                assert!(
-                    self.parked_direct_process_bif_trap.is_none(),
-                    "hibernate root scope excludes a parked direct process BIF trap"
-                );
+                if let Some(cold) = self.cold.as_opt() {
+                    assert!(
+                        cold.pending_module_activation_retry.is_none(),
+                        "hibernate root scope excludes module-activation retry state"
+                    );
+                    assert!(
+                        cold.resident_persistent_term.is_none(),
+                        "hibernate root scope excludes persistent-term settlement"
+                    );
+                    assert!(
+                        cold.resident_nif_init.is_none(),
+                        "hibernate root scope excludes NIF-init settlement"
+                    );
+                    assert!(
+                        cold.parked_resident_ets_folds.is_empty(),
+                        "hibernate root scope excludes ETS settlement"
+                    );
+                    assert!(
+                        cold.resident_module_info.is_none(),
+                        "hibernate root scope excludes module-info materialization"
+                    );
+                    assert!(
+                        cold.parked_direct_process_bif_trap.is_none(),
+                        "hibernate root scope excludes a parked direct process BIF trap"
+                    );
+                }
             }
         }
 
         match lifecycle {
             InterpreterExecutionRootLifecycle::Running { .. }
             | InterpreterExecutionRootLifecycle::Hibernate0 => {
-                let pending = self
-                    .pending_dynamic_apply_outer
-                    .iter()
-                    .map(|outer| outer.arity)
-                    .try_fold(
-                        usize::from(self.pending_callable_admission_root.is_some()),
-                        usize::checked_add,
-                    )
-                    .and_then(|count| {
-                        count.checked_add(usize::from(
-                            self.pending_dynamic_apply_ready_result.is_some(),
-                        ))
-                    })
-                    .expect("dynamic apply root count fits usize");
-                counts[InterpreterExecutionRootRole::PendingApply as usize] = pending;
-                counts[InterpreterExecutionRootRole::ModuleActivationRetry as usize] =
-                    self.pending_module_activation_retry_root_count();
+                if let Some(cold) = self.cold.as_opt() {
+                    let pending = cold
+                        .pending_dynamic_apply_outer
+                        .iter()
+                        .map(|outer| outer.arity)
+                        .try_fold(
+                            usize::from(cold.pending_callable_admission_root.is_some()),
+                            usize::checked_add,
+                        )
+                        .and_then(|count| {
+                            count.checked_add(usize::from(
+                                cold.pending_dynamic_apply_ready_result.is_some(),
+                            ))
+                        })
+                        .expect("dynamic apply root count fits usize");
+                    counts[InterpreterExecutionRootRole::PendingApply as usize] = pending;
+                    counts[InterpreterExecutionRootRole::ModuleActivationRetry as usize] =
+                        self.pending_module_activation_retry_root_count();
+                }
             }
             InterpreterExecutionRootLifecycle::Hibernate3 { .. } => {
-                assert!(
-                    self.pending_callable_admission_root.is_none(),
-                    "hibernate/3 root scope excludes callable-admission roots"
-                );
-                assert!(
-                    self.pending_dynamic_apply_outer.is_empty(),
-                    "hibernate/3 root scope excludes dynamic apply inputs"
-                );
-                assert!(self.pending_dynamic_apply_ready_result.is_none());
-                assert!(
-                    self.pending_module_activation_retry.is_none(),
-                    "hibernate/3 root scope excludes module-activation retry state"
-                );
+                if let Some(cold) = self.cold.as_opt() {
+                    assert!(
+                        cold.pending_callable_admission_root.is_none(),
+                        "hibernate/3 root scope excludes callable-admission roots"
+                    );
+                    assert!(
+                        cold.pending_dynamic_apply_outer.is_empty(),
+                        "hibernate/3 root scope excludes dynamic apply inputs"
+                    );
+                    assert!(cold.pending_dynamic_apply_ready_result.is_none());
+                    assert!(
+                        cold.pending_module_activation_retry.is_none(),
+                        "hibernate/3 root scope excludes module-activation retry state"
+                    );
+                }
             }
         }
         InterpreterExecutionRootCounts { counts }
@@ -8562,11 +8697,13 @@ impl ProcessImpl {
     /// leaving two competing exception authorities.
     #[doc(hidden)]
     pub fn finish_resident_transaction_failure(&mut self, exception: ResidentException) {
-        self.pending_dynamic_apply_outer.clear();
+        if let Some(cold) = self.cold.as_mut_opt() {
+            cold.pending_dynamic_apply_outer.clear();
+            cold.pending_dynamic_apply_ready_result = None;
+            cold.pending_resident_exception_materialization = None;
+            cold.pending_resident_exception_unwind = None;
+        }
         self.pending_dynamic_apply_replay = false;
-        self.pending_dynamic_apply_ready_result = None;
-        self.pending_resident_exception_materialization = None;
-        self.pending_resident_exception_unwind = None;
         if let Some(holder) = self.resident_map_update.take() {
             let restored = holder
                 .roots
@@ -8575,18 +8712,24 @@ impl ProcessImpl {
                 .expect("a resident map-update holder retains its destination snapshot");
             *self.prepared_operand_destination_slot(holder.dst) = restored;
         }
-        self.resident_module_info = None;
-        self.resident_introspect_source = None;
+        if let Some(cold) = self.cold.as_mut_opt() {
+            cold.resident_module_info = None;
+            cold.resident_introspect_source = None;
+        }
         self.withdraw_resident_init_notification();
         self.clear_resident_stateless_bif();
-        self.parked_direct_process_bif_trap = None;
-        contain_inline_owned_drop(self.pending_process_bif_completion.take());
-        contain_inline_owned_drop(self.resident_rustler_call.take());
+        if let Some(cold) = self.cold.as_mut_opt() {
+            cold.parked_direct_process_bif_trap = None;
+            contain_inline_owned_drop(cold.pending_process_bif_completion.take());
+            contain_inline_owned_drop(cold.resident_rustler_call.take());
+        }
         self.resident_lexical_semantic.clear();
         self.cancel_current_ets_holder();
-        contain_inline_owned_drop(self.completed_return.take());
-        contain_inline_owned_drop(self.resident_port_source.take());
-        contain_inline_owned_drop(self.parked_port_request.take());
+        if let Some(cold) = self.cold.as_mut_opt() {
+            contain_inline_owned_drop(cold.completed_return.take());
+            contain_inline_owned_drop(cold.resident_port_source.take());
+            contain_inline_owned_drop(cold.parked_port_request.take());
+        }
         self.cancel_ets_holders_from(0);
         self.clear_selected_trace_pattern_compile();
         self.exception = Some(exception);
@@ -9922,7 +10065,9 @@ impl ProcessImpl {
                 // The root termination sentinel is not a BEAM continuation.
                 // ETS callbacks retain their actual caller in the parked fold.
                 let parent = frame.resident_ets_fold().and_then(|sentinel| {
-                    self.parked_resident_ets_folds
+                    self.cold
+                        .as_opt()?
+                        .parked_resident_ets_folds
                         .iter()
                         .rev()
                         .find(|holder| holder.generation == sentinel.generation)
@@ -10356,7 +10501,10 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let defer_load_binary_hard_signals = drain_load_binary_hard_signals
             || (pending_purge_scan
                 && matches!(
-                    self.process.pending_load_binary_purge.as_ref(),
+                    self.process
+                        .cold
+                        .as_opt()
+                        .and_then(|cold| cold.pending_load_binary_purge.as_ref()),
                     Some(PendingLoadBinaryPurge::Initial(_))
                 ));
 
@@ -10371,14 +10519,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             drain_signals(context)?;
         }
 
-        if let Some(holder) = self.process.completed_return.as_ref() {
-            return Ok(Some(holder.root));
-        }
+        if let Some(cold) = self.process.cold.as_mut_opt() {
+            if let Some(holder) = cold.completed_return.as_ref() {
+                return Ok(Some(holder.root));
+            }
 
-        if let Some(request) = self.process.parked_port_request.take() {
-            return Err(InterpError::ResidentPortSettlementRequested {
-                request: request.into_inner(),
-            });
+            if let Some(request) = cold.parked_port_request.take() {
+                return Err(InterpError::ResidentPortSettlementRequested {
+                    request: request.into_inner(),
+                });
+            }
         }
 
         // Serve pending system code checks before running the slot body.
@@ -10505,7 +10655,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             }
         }
 
-        if self.process.pending_process_bif_completion.is_some() {
+        if self
+            .process
+            .cold
+            .as_opt()
+            .is_some_and(|cold| cold.pending_process_bif_completion.is_some())
+        {
             self.save_dispatch_module();
             return Err(InterpError::ProcessBifSettlementReady);
         }
@@ -10653,8 +10808,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 
         if self
             .process
-            .parked_direct_process_bif_trap
-            .as_ref()
+            .cold
+            .as_opt()
+            .and_then(|cold| cold.parked_direct_process_bif_trap.as_ref())
             .is_some_and(|holder| {
                 matches!(
                     holder.stage,
@@ -10666,6 +10822,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             if self.call_prebody_stop_due()
                 && self
                     .process
+                    .cold
                     .parked_direct_process_bif_trap
                     .as_ref()
                     .is_some_and(|holder| {
@@ -10717,18 +10874,27 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
 
         if self.process.pending_dynamic_apply_replay {
-            self.process.pending_dynamic_apply_ready_result = None;
-            let retry = self.process.pending_dynamic_apply_outer.first();
-            if let Some(outer) = retry
-                && self.process.exception.is_none()
-                && outer.resume_ip == self.process.ip
-                && outer.owner.same_owner(self.cur_module.owner())
-            {
+            if let Some(cold) = self.process.cold.as_mut_opt() {
+                cold.pending_dynamic_apply_ready_result = None;
+            }
+            let retry_copy = self
+                .process
+                .cold
+                .as_opt()
+                .and_then(|cold| cold.pending_dynamic_apply_outer.first())
+                .filter(|outer| {
+                    self.process.exception.is_none()
+                        && outer.resume_ip == self.process.ip
+                        && outer.owner.same_owner(self.cur_module.owner())
+                })
+                .map(|outer| (outer.roots, outer.arity));
+            if let Some((roots, arity)) = retry_copy {
                 // A source settlement may already have put its ready terminal
                 // in X0. The outer apply needs X0 to redispatch, but the
                 // target's terminal needs that exact result when it commits.
                 if matches!(
                     self.process
+                        .cold
                         .resident_persistent_term
                         .as_ref()
                         .map(|holder| &holder.stage),
@@ -10737,7 +10903,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     self.process
                         .resident_ets
                         .as_ref()
-                        .map(|holder| &holder.stage),
+                        .map(|holder| &*holder.stage),
                     Some(ResidentEtsStage::Ready)
                 ) || self
                     .process
@@ -10749,12 +10915,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 if matches!(render.phase, MatchSpecDiagnosticPhase::Installed))
                     })
                 {
-                    self.process.pending_dynamic_apply_ready_result =
-                        self.process.x_regs.first().copied();
+                    self.process
+                        .cold
+                        .ensure_mut()
+                        .pending_dynamic_apply_ready_result = self.process.x_regs.first().copied();
                 }
-                self.process.x_regs[..outer.arity].copy_from_slice(&outer.roots[..outer.arity]);
+                self.process.x_regs[..arity].copy_from_slice(&roots[..arity]);
             }
-            self.process.pending_dynamic_apply_outer.clear();
+            if let Some(cold) = self.process.cold.as_mut_opt() {
+                cold.pending_dynamic_apply_outer.clear();
+            }
             self.process.pending_dynamic_apply_replay = false;
         }
         Ok(None)
@@ -10921,7 +11091,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             }
             let mut fcalls_before_instruction = fcalls;
             let lexical_continuation = matches!(
-                self.process.resident_lexical_semantic.identity,
+                self.process.resident_lexical_semantic.identity(),
                 Some(ResidentLexicalSemanticIdentity::Pair { resume_ip, .. }
                     | ResidentLexicalSemanticIdentity::Hash { resume_ip, .. }) if resume_ip == ip
             ) || self.process.resident_ets.as_ref().is_some_and(
@@ -14989,6 +15159,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 // continuation. A root termination sentinel has no real CP.
                 let parent = frame.resident_ets_fold().and_then(|sentinel| {
                     self.process
+                        .cold
+                        .as_opt()?
                         .parked_resident_ets_folds
                         .iter()
                         .rev()
@@ -17592,12 +17764,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         binary,
                     } => {
                         assert!(
-                            self.process.pending_load_binary_purge.is_none(),
+                            self.process.cold.pending_load_binary_purge.is_none(),
                             "one process owns at most one load-binary operation"
                         );
                         let (control, future) =
                             service.submit_load_binary(caller, module, filename, binary);
-                        self.process.pending_load_binary_purge =
+                        self.process.cold.ensure_mut().pending_load_binary_purge =
                             Some(PendingLoadBinaryPurge::Initial(control));
                         future
                     }
@@ -18493,16 +18665,19 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         arity: usize,
     ) -> Result<(), InterpError> {
         debug_assert!(arity == 2 || arity == 3);
-        self.process
-            .pending_dynamic_apply_outer
-            .try_reserve(1)
-            .map_err(|_| {
-                self.process
-                    .request_system_limit_materialization()
-                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)
-            })?;
-        self.process
-            .pending_dynamic_apply_outer
+        let Some(cold) = self.process.cold.try_ensure_mut() else {
+            return Err(self
+                .process
+                .request_system_limit_materialization()
+                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+        };
+        if cold.pending_dynamic_apply_outer.try_reserve(1).is_err() {
+            return Err(self
+                .process
+                .request_system_limit_materialization()
+                .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed));
+        }
+        cold.pending_dynamic_apply_outer
             .push(SelectedDynamicApplyOuter {
                 resume_ip: self.process.ip,
                 owner: self.cur_module.owner().catch_owner(),
@@ -18513,10 +18688,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     }
 
     fn finish_selected_dynamic_apply_outer(&mut self, step: &Result<DispatchStep, InterpError>) {
-        if self.process.pending_dynamic_apply_outer.is_empty() {
+        if self.process.cold.pending_dynamic_apply_outer.is_empty() {
             // A target may install its exception terminal before returning to
             // this dispatch site; that terminal already retired every frame.
-            self.process.pending_dynamic_apply_ready_result = None;
+            if let Some(cold) = self.process.cold.as_mut_opt() {
+                cold.pending_dynamic_apply_ready_result = None;
+            }
             return;
         }
         // ETS result preparation can yield at the original apply while its
@@ -18526,6 +18703,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             && matches!(step, Ok(DispatchStep::Yield { resume_ip }) if *resume_ip == self.process.ip);
         let process_prebody = self
             .process
+            .cold
             .parked_direct_process_bif_trap
             .as_ref()
             .is_some_and(|holder| {
@@ -18540,21 +18718,24 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             || process_prebody
             || self.paid_call_prebody_yield(step)
         {
-            self.process.pending_dynamic_apply_ready_result = None;
+            if let Some(cold) = self.process.cold.as_mut_opt() {
+                cold.pending_dynamic_apply_ready_result = None;
+            }
             self.process.pending_dynamic_apply_replay = true;
         } else if self.process.pending_dynamic_apply_replay {
             // A nested source request was converted into a terminal by this
             // outer dispatch. The scheduler will not replay it.
-            self.process.pending_dynamic_apply_outer.clear();
+            if let Some(cold) = self.process.cold.as_mut_opt() {
+                cold.pending_dynamic_apply_outer.clear();
+                cold.pending_dynamic_apply_ready_result = None;
+            }
             self.process.pending_dynamic_apply_replay = false;
-            self.process.pending_dynamic_apply_ready_result = None;
-        } else {
-            self.process
-                .pending_dynamic_apply_outer
+        } else if let Some(cold) = self.process.cold.as_mut_opt() {
+            cold.pending_dynamic_apply_outer
                 .pop()
                 .expect("dynamic apply returns with its outer input frame");
-            if self.process.pending_dynamic_apply_outer.is_empty() {
-                self.process.pending_dynamic_apply_ready_result = None;
+            if cold.pending_dynamic_apply_outer.is_empty() {
+                cold.pending_dynamic_apply_ready_result = None;
             }
         }
     }
@@ -18664,7 +18845,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
         if let Err(error) = self.project_selected_apply_arguments(apply_a, argument_count as usize)
         {
-            self.process.pending_dynamic_apply_outer.pop();
+            if let Some(cold) = self.process.cold.as_mut_opt() {
+                cold.pending_dynamic_apply_outer.pop();
+            }
             return Some(Err(error));
         }
         let site = DispatchSite::Apply3 { is_tail };
@@ -18793,7 +18976,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             return Some(Err(error));
         }
         if let Err(error) = self.project_selected_apply_arguments(apply_arguments, argument_count) {
-            self.process.pending_dynamic_apply_outer.pop();
+            if let Some(cold) = self.process.cold.as_mut_opt() {
+                cold.pending_dynamic_apply_outer.pop();
+            }
             return Some(Err(error));
         }
         self.process.x_regs[fun_ordinal] = apply_fun;
@@ -18801,7 +18986,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             u16::try_from(fun_ordinal).expect("selected apply/2 reserves a bounded X coordinate"),
         );
         if usize::try_from(metadata.arity).ok() != Some(argument_count) {
-            self.process.pending_dynamic_apply_outer.pop();
+            if let Some(cold) = self.process.cold.as_mut_opt() {
+                cold.pending_dynamic_apply_outer.pop();
+            }
             return Some(Err(self
                 .process
                 .request_call_fun_exception_materialization(
@@ -19946,8 +20133,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     fn resume_process_bif_prebody(&mut self) -> Result<DispatchStep, InterpError> {
         let holder = self
             .process
-            .parked_direct_process_bif_trap
-            .take()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.parked_direct_process_bif_trap.take())
             .expect("original prebody process call");
         self.process.validate_direct_process_bif_invocation(
             &holder.call,
@@ -19999,14 +20187,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         if still_at_source {
             // Autoload or another source-preserving service may park this
             // original decline tail. Never invoke the provider a second time.
-            assert!(self.process.parked_direct_process_bif_trap.is_none());
-            self.process.parked_direct_process_bif_trap = Some(
-                ParkedResidentProcessBifTrap::new_boxed(ParkedResidentProcessBifTrapInner {
+            assert!(self.process.cold.parked_direct_process_bif_trap.is_none());
+            self.process
+                .cold
+                .ensure_mut()
+                .parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap::new_boxed(
+                ParkedResidentProcessBifTrapInner {
                     call,
                     stage: ParkedResidentProcessBifTrapStage::Declined,
                     fallback: Some(fallback),
-                }),
-            );
+                },
+            ));
         }
         result
     }
@@ -20106,15 +20297,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         if allow_prebody_stop && !call.site.is_inline() && self.call_prebody_stop_due() {
             self.process
                 .validate_direct_process_bif_invocation(call, &current_owner)?;
-            assert!(self.process.parked_direct_process_bif_trap.is_none());
+            assert!(self.process.cold.parked_direct_process_bif_trap.is_none());
             self.process.gates.clear_paid_call_source();
-            self.process.parked_direct_process_bif_trap = Some(
-                ParkedResidentProcessBifTrap::new_boxed(ParkedResidentProcessBifTrapInner {
+            self.process
+                .cold
+                .ensure_mut()
+                .parked_direct_process_bif_trap = Some(ParkedResidentProcessBifTrap::new_boxed(
+                ParkedResidentProcessBifTrapInner {
                     call: retained.take().expect("validated original prebody call"),
                     stage: ParkedResidentProcessBifTrapStage::BeforeBody,
                     fallback,
-                }),
-            );
+                },
+            ));
             self.drain_admitted_stop_signals()?;
             return Ok(DispatchStep::Yield {
                 resume_ip: self.process.ip,
@@ -21187,7 +21381,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .gates
                 .selected_completed_call_trace_entry()
                 .is_none()
-            && self.process.resident_lexical_semantic.identity.is_none()
+            && self.process.resident_lexical_semantic.identity().is_none()
             && self.proc_ctx.as_deref().is_some_and(|ctx| {
                 self.cur_module
                     .activated_module()
@@ -22166,13 +22360,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 
     #[inline]
     fn selected_small_arithmetic_ready(&self) -> bool {
-        let semantic = &self.process.resident_lexical_semantic;
         self.process.gates.resident_stateless_bif().is_none()
             && self.process.selected_call_trace.is_none()
-            && semantic.identity.is_none()
-            && semantic.roots.is_empty()
-            && semantic.semantic_root_admission.is_none()
-            && semantic.semantics.is_clear()
+            && self.process.resident_lexical_semantic.is_clear()
             && self.proc_ctx.as_deref().is_some_and(|context| {
                 context.lexical_semantics.as_ref().is_none_or(|context| {
                     context.workspace.is_clear() && !context.workspace.has_instruction_barrier()

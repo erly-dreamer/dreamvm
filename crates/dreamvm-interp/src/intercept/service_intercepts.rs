@@ -369,8 +369,10 @@ pub(crate) fn do_hibernate3(
     // transition. Retaining either would keep abandoned terms and code alive,
     // and could incorrectly resume the old BIF after the target MFA returns.
 
-    process.pending_callable_admission = None;
-    process.pending_callable_admission_root = None;
+    if let Some(cold) = process.cold.as_mut_opt() {
+        cold.pending_callable_admission = None;
+        cold.pending_callable_admission_root = None;
+    }
 
     // Lay the expanded Args into X[0..arity] (OTP's `arg_reg`).
     if args.len() > process.x_regs.len() {

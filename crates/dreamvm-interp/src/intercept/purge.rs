@@ -163,7 +163,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let module_name = module.atom().clone();
         let ctx = self.proc_ctx.as_deref_mut()?;
         let server_arc = ctx.code_server.cloned()?;
-        if self.process.callable_purge_token.is_some() {
+        if self.process.cold.callable_purge_token.is_some() {
             return Some(PurgeStart::Busy);
         }
         let prepared = {
@@ -274,19 +274,23 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         purpose: dreamvm_process::PendingPurgePurpose,
     ) -> Option<PurgeStart> {
         let ctx = self.proc_ctx.as_deref_mut()?;
-        self.process.callable_purge_token = Some(token);
+        self.process.cold.ensure_mut().callable_purge_token = Some(token);
         let self_erl = self.process.pid.clone();
         let requester = self.process.pid.clone();
         let mut candidate_pids = ctx.resident_ops.vm_live_pids();
         candidate_pids.retain(|pid| pid != &requester);
         let mut replies = Vec::new();
         if replies.try_reserve_exact(candidate_pids.len()).is_err() {
-            self.process.callable_purge_token.take();
+            if let Some(cold) = self.process.cold.as_mut_opt() {
+                cold.callable_purge_token.take();
+            }
             return Some(PurgeStart::Busy);
         }
         let mut poll_cells = Vec::new();
         if poll_cells.try_reserve_exact(candidate_pids.len()).is_err() {
-            self.process.callable_purge_token.take();
+            if let Some(cold) = self.process.cold.as_mut_opt() {
+                cold.callable_purge_token.take();
+            }
             return Some(PurgeStart::Busy);
         }
         for pid in candidate_pids {
@@ -297,7 +301,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             ) {
                 Ok(wait) => wait,
                 Err(()) => {
-                    self.process.callable_purge_token.take();
+                    if let Some(cold) = self.process.cold.as_mut_opt() {
+                        cold.callable_purge_token.take();
+                    }
                     return Some(PurgeStart::Busy);
                 }
             };
@@ -317,7 +323,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             },
         );
         if !installed {
-            self.process.callable_purge_token.take();
+            if let Some(cold) = self.process.cold.as_mut_opt() {
+                cold.callable_purge_token.take();
+            }
             return Some(PurgeStart::Busy);
         }
         let mut next_pending = 0usize;
@@ -376,7 +384,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     return Err(Self::purge_permission_retry_future(retry));
                 }
                 dreamvm_code_server::CodePermissionAdmission::Closed => {
-                    self.process.callable_purge_token.take();
+                    if let Some(cold) = self.process.cold.as_mut_opt() {
+                        cold.callable_purge_token.take();
+                    }
                     if let Some(scan) = self
                         .proc_ctx
                         .as_deref_mut()
@@ -521,11 +531,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         &mut self,
         server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
     ) {
-        if self.process.callable_purge_token.is_none() {
+        if self.process.cold.callable_purge_token.is_none() {
             return;
         }
         let Some(server) = server else {
-            self.process.callable_purge_token.take();
+            if let Some(cold) = self.process.cold.as_mut_opt() {
+                cold.callable_purge_token.take();
+            }
             return;
         };
         let mut guard = server
@@ -539,18 +551,22 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         else {
             unreachable!("purge settlement owns its mutation permission")
         };
-        let _ = guard.abort_old_callable_purge(permission, &mut self.process.callable_purge_token);
+        if let Some(cold) = self.process.cold.as_mut_opt() {
+            let _ = guard.abort_old_callable_purge(permission, &mut cold.callable_purge_token);
+        }
     }
 
     fn complete_callable_purge_token(
         &mut self,
         server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
     ) -> bool {
-        if self.process.callable_purge_token.is_none() {
+        if self.process.cold.callable_purge_token.is_none() {
             return false;
         }
         let Some(server) = server else {
-            self.process.callable_purge_token.take();
+            if let Some(cold) = self.process.cold.as_mut_opt() {
+                cold.callable_purge_token.take();
+            }
             return false;
         };
         let mut guard = server
@@ -564,8 +580,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         else {
             unreachable!("purge settlement owns its mutation permission")
         };
+        let Some(cold) = self.process.cold.as_mut_opt() else {
+            return false;
+        };
         guard
-            .complete_old_callable_purge(permission, &mut self.process.callable_purge_token)
+            .complete_old_callable_purge(permission, &mut cold.callable_purge_token)
             .is_ok()
     }
 
@@ -574,7 +593,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &erly_symbols::Atom,
         server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
     ) -> bool {
-        let Some(token) = self.process.callable_purge_token.as_ref() else {
+        let Some(token) = self.process.cold.callable_purge_token.as_ref() else {
             return false;
         };
         if !token.matches_module(module) {
@@ -594,7 +613,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &erly_symbols::Atom,
         server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
     ) -> bool {
-        let Some(token) = self.process.callable_purge_token.as_ref() else {
+        let Some(token) = self.process.cold.callable_purge_token.as_ref() else {
             return false;
         };
         if !token.matches_module(module) {
@@ -634,7 +653,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &erly_symbols::Atom,
         server: Option<&Arc<Mutex<dreamvm_code_server::CodeServer>>>,
     ) -> bool {
-        let Some(token) = self.process.callable_purge_token.as_ref() else {
+        let Some(token) = self.process.cold.callable_purge_token.as_ref() else {
             return false;
         };
         if !token.matches_module(module) {
@@ -846,7 +865,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     pub(crate) fn finish_pending_load_binary_purge(
         &mut self,
     ) -> Option<dreamvm_process::TrapFuture> {
-        let pending = self.process.pending_load_binary_purge.take()?;
+        let pending = self
+            .process
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.pending_load_binary_purge.take())?;
         match pending {
             PendingLoadBinaryPurge::AwaitingFinal { control, .. } => {
                 // Trap completion has already installed the retained code
@@ -862,12 +885,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
                 if control.independently_waiting() {
                     let future = control.service_owned_existing_purge_future();
-                    self.process.pending_load_binary_purge =
+                    self.process.cold.ensure_mut().pending_load_binary_purge =
                         Some(PendingLoadBinaryPurge::Initial(control));
                     return Some(future);
                 }
                 if control.continued() {
-                    self.process.pending_load_binary_purge =
+                    self.process.cold.ensure_mut().pending_load_binary_purge =
                         Some(PendingLoadBinaryPurge::Initial(control));
                     return Some(self.settle_load_binary_purge(true, false));
                 }
@@ -879,7 +902,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 }
 
                 let module = AtomIndex::pack(control.module().clone(), 0, 0);
-                self.process.pending_load_binary_purge =
+                self.process.cold.ensure_mut().pending_load_binary_purge =
                     Some(PendingLoadBinaryPurge::Initial(control));
                 match self.begin_purge_orchestration(
                     module,
@@ -893,8 +916,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     Some(PurgeStart::ExistingPurge(retry)) => {
                         let pending = self
                             .process
-                            .pending_load_binary_purge
-                            .take()
+                            .cold
+                            .as_mut_opt()
+                            .and_then(|cold| cold.pending_load_binary_purge.take())
                             .expect("existing hard purge retains load-binary client");
                         let PendingLoadBinaryPurge::Initial(control) = pending else {
                             unreachable!("only an initial handshake observes hard purge")
@@ -904,7 +928,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                             "existing exact purge takes terminal ownership once"
                         );
                         let future = control.service_owned_existing_purge_future();
-                        self.process.pending_load_binary_purge =
+                        self.process.cold.ensure_mut().pending_load_binary_purge =
                             Some(PendingLoadBinaryPurge::Initial(control));
                         Some(future)
                     }
@@ -931,8 +955,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     ) -> dreamvm_process::TrapFuture {
         let pending = self
             .process
-            .pending_load_binary_purge
-            .take()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.pending_load_binary_purge.take())
             .expect("load-binary purge settlement retains its client");
         let PendingLoadBinaryPurge::Initial(control) = pending else {
             unreachable!("only an initial load-binary handshake can settle purge")
@@ -946,10 +971,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let _ = control.abort();
         }
         let future = control.completion_future();
-        self.process.pending_load_binary_purge = Some(PendingLoadBinaryPurge::AwaitingFinal {
-            control,
-            drain_deferred_hard_signals,
-        });
+        self.process.cold.ensure_mut().pending_load_binary_purge =
+            Some(PendingLoadBinaryPurge::AwaitingFinal {
+                control,
+                drain_deferred_hard_signals,
+            });
         future
     }
 }

@@ -1018,7 +1018,12 @@ impl ProcessImpl {
         plan: PreparedTermBuildPlan,
         metadata: ResidentExceptionInstallMetadata,
     ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
-        if self.exception.is_some() || self.pending_resident_exception_materialization.is_some() {
+        if self.exception.is_some()
+            || self
+                .cold
+                .pending_resident_exception_materialization
+                .is_some()
+        {
             return Err(ResidentExceptionMaterializationFailure::StaleRequest);
         }
         if let Some(count) = roots.x_prefix_count()
@@ -1183,13 +1188,18 @@ impl ProcessImpl {
             }
         }
         let generation = self
+            .cold
             .next_resident_exception_generation
             .ok_or(ResidentExceptionMaterializationFailure::GenerationExhausted)?;
-        self.next_resident_exception_generation = generation
+        let cold = self
+            .cold
+            .try_ensure_mut()
+            .ok_or(ResidentExceptionMaterializationFailure::BuildPlan)?;
+        cold.next_resident_exception_generation = generation
             .get()
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
-        self.pending_resident_exception_materialization =
+        cold.pending_resident_exception_materialization =
             Some(PendingResidentExceptionMaterialization {
                 generation,
                 resume_ip: self.ip,
@@ -1999,6 +2009,7 @@ impl ProcessImpl {
         request: &ResidentExceptionMaterializationRequest,
     ) -> Result<(), ResidentExceptionMaterializationFailure> {
         let pending = self
+            .cold
             .pending_resident_exception_materialization
             .as_ref()
             .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
@@ -2040,8 +2051,9 @@ impl ProcessImpl {
     ) -> Result<(), ResidentExceptionMaterializationFailure> {
         self.validate_resident_exception_materialization(&request)?;
         let pending = self
-            .pending_resident_exception_materialization
-            .take()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.pending_resident_exception_materialization.take())
             .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
         if let Some(generation) = pending.retire_get_map_elements {
             self.validate_get_map_elements_exception_holder(generation)?;
@@ -2088,8 +2100,9 @@ impl ProcessImpl {
     ) -> Result<(), ResidentExceptionMaterializationFailure> {
         self.validate_resident_exception_materialization(&request)?;
         let pending = self
-            .pending_resident_exception_materialization
-            .take()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.pending_resident_exception_materialization.take())
             .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
         let generation = pending
             .retire_get_map_elements
@@ -2112,8 +2125,9 @@ impl ProcessImpl {
     ) -> Result<(), ResidentExceptionMaterializationFailure> {
         self.validate_resident_exception_materialization(&request)?;
         let pending = self
-            .pending_resident_exception_materialization
-            .take()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.pending_resident_exception_materialization.take())
             .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
         let (generation, failure) = pending
             .retire_map_update
@@ -2142,8 +2156,9 @@ impl ProcessImpl {
     ) -> Result<(), ResidentExceptionMaterializationFailure> {
         self.validate_resident_exception_materialization(&request)?;
         let pending = self
-            .pending_resident_exception_materialization
-            .take()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.pending_resident_exception_materialization.take())
             .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
         let generation = pending
             .retire_writable_construction
@@ -2177,8 +2192,9 @@ impl ProcessImpl {
     ) -> Result<(), ResidentExceptionMaterializationFailure> {
         self.validate_resident_exception_materialization(&request)?;
         let pending = self
-            .pending_resident_exception_materialization
-            .take()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.pending_resident_exception_materialization.take())
             .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
         if !pending.retry_writable_initialization
             || pending.retire_get_map_elements.is_some()
@@ -2200,8 +2216,9 @@ impl ProcessImpl {
     ) -> Result<(), ResidentExceptionMaterializationFailure> {
         self.validate_resident_exception_materialization(&request)?;
         let pending = self
-            .pending_resident_exception_materialization
-            .take()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.pending_resident_exception_materialization.take())
             .ok_or(ResidentExceptionMaterializationFailure::StaleRequest)?;
         if let Some(generation) = pending.retire_get_map_elements {
             self.validate_get_map_elements_exception_holder(generation)?;
@@ -2342,7 +2359,7 @@ impl ProcessImpl {
         current: &ExecutionModuleDispatchBorrow,
         current_owner: &ExecutionModuleOwner,
     ) -> Result<ResidentExceptionUnwindRequest, ResidentExceptionUnwindFailure> {
-        if self.pending_resident_exception_unwind.is_some() {
+        if self.cold.pending_resident_exception_unwind.is_some() {
             return Err(ResidentExceptionUnwindFailure::StaleRequest);
         }
         let exception = self
@@ -2573,9 +2590,14 @@ impl ProcessImpl {
         })
         .map_err(|_| ResidentExceptionUnwindFailure::BuildPlan)?;
         let generation = self
+            .cold
             .next_resident_exception_unwind_generation
             .ok_or(ResidentExceptionUnwindFailure::GenerationExhausted)?;
-        self.next_resident_exception_unwind_generation = generation
+        let cold = self
+            .cold
+            .try_ensure_mut()
+            .ok_or(ResidentExceptionUnwindFailure::BuildPlan)?;
+        cold.next_resident_exception_unwind_generation = generation
             .get()
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new);
@@ -2605,7 +2627,10 @@ impl ProcessImpl {
             }
         }
         debug_assert_eq!(exception_trace_marks.len(), trace_mark_count);
-        self.pending_resident_exception_unwind = Some(PendingResidentExceptionUnwind {
+        self.cold
+            .as_mut_opt()
+            .expect("admitted cold unwind slot")
+            .pending_resident_exception_unwind = Some(PendingResidentExceptionUnwind {
             generation,
             resume_ip: self.ip,
             handler_ip: pending_handler_ip,
@@ -2630,6 +2655,7 @@ impl ProcessImpl {
         request: &ResidentExceptionUnwindRequest,
     ) -> Result<(), ResidentExceptionUnwindFailure> {
         let pending = self
+            .cold
             .pending_resident_exception_unwind
             .as_ref()
             .ok_or(ResidentExceptionUnwindFailure::StaleRequest)?;
@@ -2690,8 +2716,9 @@ impl ProcessImpl {
                 .routes[pending.route_index]
                 .mark = Some(pending.mark);
         }
-        self.pending_resident_exception_unwind
-            .take()
+        self.cold
+            .as_mut_opt()
+            .and_then(|cold| cold.pending_resident_exception_unwind.take())
             .expect("a validated unwind request retains its private holder");
         Ok(())
     }
@@ -2738,7 +2765,7 @@ impl ProcessImpl {
             .iter()
             .filter(|frame| frame.resident_ets_fold().is_some())
             .count();
-        if crossed_ets_folds > self.parked_resident_ets_folds.len()
+        if crossed_ets_folds > self.cold.parked_resident_ets_folds.len()
             || crossed_frames
                 .iter()
                 .enumerate()
@@ -2748,13 +2775,13 @@ impl ProcessImpl {
                         .map(|sentinel| (sentinel, crossed_depth + offset))
                 })
                 .rev()
-                .zip(self.parked_resident_ets_folds.iter().rev())
+                .zip(self.cold.parked_resident_ets_folds.iter().rev())
                 .any(|((sentinel, depth), holder)| {
                     sentinel.call_depth != depth
                         || sentinel.generation != holder.generation
-                        || !matches!(holder.stage, ResidentEtsStage::FoldCallback { .. })
+                        || !matches!(*holder.stage, ResidentEtsStage::FoldCallback { .. })
                 })
-            || (uncaught && crossed_ets_folds != self.parked_resident_ets_folds.len())
+            || (uncaught && crossed_ets_folds != self.cold.parked_resident_ets_folds.len())
         {
             return Err(ResidentExceptionUnwindFailure::StaleRequest);
         }
@@ -2775,6 +2802,7 @@ impl ProcessImpl {
             self.clear_resident_stateless_bif();
         }
         if self
+            .cold
             .parked_direct_process_bif_trap
             .as_ref()
             .is_some_and(|holder| {
@@ -2784,8 +2812,9 @@ impl ProcessImpl {
                         | ParkedResidentProcessBifTrapStage::Declined
                 )
             })
+            && let Some(cold) = self.cold.as_mut_opt()
         {
-            self.parked_direct_process_bif_trap = None;
+            cold.parked_direct_process_bif_trap = None;
         }
         self.gates.expire_debugger_x_context();
         if self.call_stack[crossed_depth..].iter().any(|frame| {
@@ -2812,8 +2841,9 @@ impl ProcessImpl {
                 }
             }
         }
-        self.pending_resident_exception_unwind
-            .take()
+        self.cold
+            .as_mut_opt()
+            .and_then(|cold| cold.pending_resident_exception_unwind.take())
             .expect("a validated unwind request retains its private holder");
         self.exception
             .take()
@@ -2830,6 +2860,7 @@ impl ProcessImpl {
         // same-IP continuation across the exception's execution frontier.
         self.finish_resident_lexical_semantic();
         let retained_folds = self
+            .cold
             .parked_resident_ets_folds
             .len()
             .checked_sub(crossed_ets_folds)
@@ -2945,9 +2976,11 @@ impl ProcessImpl {
             self.exception.is_none(),
             "resident exception publication cannot overwrite a live holder"
         );
-        self.pending_dynamic_apply_outer.clear();
+        if let Some(cold) = self.cold.as_mut_opt() {
+            cold.pending_dynamic_apply_outer.clear();
+            cold.pending_dynamic_apply_ready_result = None;
+        }
         self.pending_dynamic_apply_replay = false;
-        self.pending_dynamic_apply_ready_result = None;
         self.exception = Some(exception);
     }
 }

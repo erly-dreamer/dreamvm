@@ -131,25 +131,32 @@ impl ProcessImpl {
             return Err((failure, object));
         }
         let holder = self.resident_ets.as_mut().expect("ETS holder");
-        let ResidentEtsStage::DeleteObjectDetach { table } = &holder.stage else {
+        let ResidentEtsStage::DeleteObjectDetach { table } = &*holder.stage else {
             return Err((ResidentEtsFailure::StaleRequest, object));
         };
         let mut matched = Vec::new();
         if matched.try_reserve_exact(1).is_err() {
             return Err((ResidentEtsFailure::Allocation, object));
         }
+        let Ok(pub_spare) =
+            crate::resident::ets::ReservedRetirementBox::<Publication>::try_reserve()
+        else {
+            return Err((ResidentEtsFailure::Allocation, object));
+        };
         matched.push(object);
-        holder.select_delete = Some(Publication {
-            table: Arc::clone(table),
-            matched,
-            replacing: false,
-            next: 0,
-            total: 0,
-            key: None,
-            bucket: None,
-            phase: Phase::Query,
-        });
-        holder.stage = ResidentEtsStage::SelectDeleteDrive;
+        holder.select_delete = Some(crate::resident::ets::SelectedEtsDeletePublicationBox(
+            pub_spare.fill(Publication {
+                table: Arc::clone(table),
+                matched,
+                replacing: false,
+                next: 0,
+                total: 0,
+                key: None,
+                bucket: None,
+                phase: Phase::Query,
+            }),
+        ));
+        *holder.stage = ResidentEtsStage::SelectDeleteDrive;
         Ok(())
     }
 
@@ -176,27 +183,30 @@ impl ProcessImpl {
                 return Err(ResidentEtsFailure::StaleRequest);
             }
         }
+        let pub_spare = crate::resident::ets::ReservedRetirementBox::<Publication>::try_reserve()?;
         let table = holder
             .select_delete_table
             .take()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        holder.select_delete = Some(Publication {
-            table,
-            matched: core::mem::take(&mut holder.match_results),
-            replacing: holder.operation == ResidentEtsOperation::SelectReplace,
-            next: 0,
-            total: 0,
-            key: None,
-            bucket: None,
-            phase: Phase::Query,
-        });
+        holder.select_delete = Some(crate::resident::ets::SelectedEtsDeletePublicationBox(
+            pub_spare.fill(Publication {
+                table,
+                matched: core::mem::take(&mut holder.match_results),
+                replacing: holder.operation == ResidentEtsOperation::SelectReplace,
+                next: 0,
+                total: 0,
+                key: None,
+                bucket: None,
+                phase: Phase::Query,
+            }),
+        ));
         holder.key_root = None;
         holder.candidate_root = None;
         holder.match_candidate = None;
         if holder.operation != ResidentEtsOperation::SelectReplace {
             holder.match_program = None;
         }
-        holder.stage = ResidentEtsStage::SelectDeleteDrive;
+        *holder.stage = ResidentEtsStage::SelectDeleteDrive;
         Ok(())
     }
 
@@ -210,7 +220,7 @@ impl ProcessImpl {
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         // Acquire fallible cursor/survivor capacity before consuming the route.
-        let (objects, remaining) = match &holder.stage {
+        let (objects, remaining) = match &*holder.stage {
             ResidentEtsStage::SelectedHash { selected, .. } => {
                 let cursor = selected.objects().map_err(storage)?;
                 let remaining = cursor.len();
@@ -228,10 +238,10 @@ impl ProcessImpl {
         survivors
             .try_reserve_exact(remaining)
             .map_err(|_| ResidentEtsFailure::Allocation)?;
-        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::SelectDeleteDrive);
+        let old = core::mem::replace(&mut *holder.stage, ResidentEtsStage::SelectDeleteDrive);
         let publication = holder
             .select_delete
-            .as_mut()
+            .as_deref_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         let route = match old {
             ResidentEtsStage::SelectedHash { selected, .. } => Route::Hash(selected),
@@ -275,18 +285,18 @@ impl ProcessImpl {
             .resident_ets
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        if !matches!(holder.stage, ResidentEtsStage::SelectDeleteDrive) {
+        if !matches!(*holder.stage, ResidentEtsStage::SelectDeleteDrive) {
             return Err(ResidentEtsFailure::StaleRequest);
         }
         let publication = holder
             .select_delete
-            .as_mut()
+            .as_deref_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         match publication.phase {
             Phase::Query => {
                 if publication.next == publication.matched.len() {
                     publication.phase = Phase::Finish;
-                    holder.stage = ResidentEtsStage::SelectDeleteCount;
+                    *holder.stage = ResidentEtsStage::SelectDeleteCount;
                     return Ok(());
                 }
                 if publication.key.is_none() {
@@ -333,7 +343,7 @@ impl ProcessImpl {
                         .clone(),
                 );
                 holder.candidate_root = None;
-                holder.stage = ResidentEtsStage::CandidateImport {
+                *holder.stage = ResidentEtsStage::CandidateImport {
                     continuation: Some(ResidentEtsCandidateContinuation::SelectDeleteKey),
                     owned: Some(owned),
                     plan: Some(plan),
@@ -473,13 +483,13 @@ impl ProcessImpl {
                                 });
                     if exhausted {
                         self.withdraw_ets_clear_receipt();
-                        self.resident_ets.as_mut().expect("ETS holder").stage =
+                        *self.resident_ets.as_mut().expect("ETS holder").stage =
                             ResidentEtsStage::SystemLimit;
                         return Ok(());
                     }
                     return Err(failure);
                 }
-                holder.stage = ResidentEtsStage::SelectDeleteCount;
+                *holder.stage = ResidentEtsStage::SelectDeleteCount;
             }
             Phase::Commit => {
                 if publication.replacing {
@@ -493,7 +503,7 @@ impl ProcessImpl {
                     let terminal = publication.phase;
                     if matches!(terminal, Phase::Badarg | Phase::SystemLimit) {
                         self.withdraw_ets_clear_receipt();
-                        self.resident_ets.as_mut().expect("ETS holder").stage =
+                        *self.resident_ets.as_mut().expect("ETS holder").stage =
                             if terminal == Phase::Badarg {
                                 ResidentEtsStage::Badarg
                             } else {
@@ -554,7 +564,7 @@ impl ProcessImpl {
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         let publication = holder
             .select_delete
-            .as_mut()
+            .as_deref_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
         if publication.phase == Phase::Finish {
             if publication.replacing {
@@ -567,7 +577,7 @@ impl ProcessImpl {
         }
         holder.result_root = Some(result);
         publication.phase = Phase::Commit;
-        holder.stage = ResidentEtsStage::SelectDeleteDrive;
+        *holder.stage = ResidentEtsStage::SelectDeleteDrive;
         Ok(())
     }
 }
@@ -980,7 +990,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 | ResidentEtsOperation::SelectCount
                 | ResidentEtsOperation::RunMatchSpec
         ) || !matches!(
-            ets.stage,
+            *ets.stage,
             ResidentEtsStage::FoldCallback { .. } | ResidentEtsStage::RunCallback
         ) {
             return Err(InterpError::EtsSettlementFailed(
@@ -1122,7 +1132,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .expect("validated ETS holder");
             if !ets.owner.same_owner(self.cur_module.owner())
                 || !matches!(
-                    ets.stage,
+                    *ets.stage,
                     ResidentEtsStage::FoldCallback { .. } | ResidentEtsStage::RunCallback
                 )
                 || ets.match_candidate.is_none()

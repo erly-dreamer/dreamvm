@@ -186,7 +186,8 @@ impl ProcessImpl {
     #[doc(hidden)]
     #[must_use]
     pub fn resident_persistent_term_generation(&self) -> Option<core::num::NonZeroU64> {
-        self.resident_persistent_term
+        self.cold
+            .resident_persistent_term
             .as_ref()
             .map(|holder| holder.generation)
     }
@@ -195,7 +196,7 @@ impl ProcessImpl {
         &self,
         request: &ResidentPersistentTermRequest,
     ) -> Result<(), ResidentPersistentTermFailure> {
-        let Some(holder) = self.resident_persistent_term.as_ref() else {
+        let Some(holder) = self.cold.resident_persistent_term.as_ref() else {
             return Err(ResidentPersistentTermFailure::StaleRequest);
         };
         let same_owner = self
@@ -221,23 +222,31 @@ impl ProcessImpl {
         owner: ExecutionModuleDispatchBorrow,
         operation: ResidentPersistentTermOperation,
     ) -> InterpError {
-        if self.resident_persistent_term.is_some() {
+        if self.cold.resident_persistent_term.is_some() {
             return ResidentPersistentTermFailure::StaleRequest.into();
+        }
+        if self.cold.try_ensure_mut().is_none() {
+            return ResidentPersistentTermFailure::Allocation.into();
         }
         let destination = match self.reserve_operand_destination(Register::X(0)) {
             Ok(destination) => destination,
             Err(_) => return ResidentPersistentTermFailure::DestinationReservation.into(),
         };
-        let generation = self.next_resident_persistent_term_generation;
-        self.next_resident_persistent_term_generation = generation
+        let resume_ip = self.ip;
+        let cold = self
+            .cold
+            .as_mut_opt()
+            .expect("ProcessImplCold ensured before destination reservation");
+        let generation = cold.next_resident_persistent_term_generation;
+        cold.next_resident_persistent_term_generation = generation
             .get()
             .checked_add(1)
             .and_then(core::num::NonZeroU64::new)
             .unwrap_or(core::num::NonZeroU64::MIN);
-        self.resident_persistent_term = Some(ResidentPersistentTermHolder::new_boxed(
+        cold.resident_persistent_term = Some(ResidentPersistentTermHolder::new_boxed(
             ResidentPersistentTermHolderInner {
                 generation,
-                resume_ip: self.ip,
+                resume_ip,
                 owner: owner.shared_dispatch_borrow(),
                 operation,
                 destination,
@@ -251,7 +260,7 @@ impl ProcessImpl {
         ));
         InterpError::PersistentTermSettlementRequested {
             request: ResidentPersistentTermRequest {
-                resume_ip: self.ip,
+                resume_ip,
                 owner,
                 operation,
                 destination,
@@ -269,6 +278,7 @@ impl ProcessImpl {
     ) -> Result<ResidentPersistentTermAction, ResidentPersistentTermFailure> {
         self.validate_persistent_term_request(request)?;
         let holder = self
+            .cold
             .resident_persistent_term
             .as_ref()
             .ok_or(ResidentPersistentTermFailure::StaleRequest)?;
@@ -310,6 +320,7 @@ impl ProcessImpl {
     ) -> Result<bool, ResidentPersistentTermFailure> {
         self.validate_persistent_term_request(request)?;
         let holder = self
+            .cold
             .resident_persistent_term
             .as_ref()
             .expect("validated holder");
@@ -334,7 +345,8 @@ impl ProcessImpl {
         let source_count = resident_persistent_term_source_count(request.operation);
         if source_count == 0
             || !matches!(
-                self.resident_persistent_term
+                self.cold
+                    .resident_persistent_term
                     .as_ref()
                     .expect("validated holder")
                     .stage,
@@ -359,8 +371,9 @@ impl ProcessImpl {
             Ok(detach) => detach,
             Err(failure) => return Ok(Err(failure)),
         };
-        self.resident_persistent_term
-            .as_mut()
+        self.cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder")
             .stage = ResidentPersistentTermStage::Detaching(detach);
         Ok(Ok(()))
@@ -375,8 +388,9 @@ impl ProcessImpl {
     ) -> Result<R, ResidentPersistentTermFailure> {
         self.validate_persistent_term_request(request)?;
         let ResidentPersistentTermStage::Detaching(detach) = &mut self
-            .resident_persistent_term
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder")
             .stage
         else {
@@ -394,8 +408,9 @@ impl ProcessImpl {
     {
         self.validate_persistent_term_request(request)?;
         let holder = self
-            .resident_persistent_term
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder");
         let stage = core::mem::replace(
             &mut holder.stage,
@@ -422,8 +437,9 @@ impl ProcessImpl {
         }
         let source_count = resident_persistent_term_source_count(request.operation);
         let holder = self
-            .resident_persistent_term
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder");
         if !matches!(holder.stage, ResidentPersistentTermStage::AwaitingDetach)
             || cohort.len() != source_count
@@ -453,8 +469,9 @@ impl ProcessImpl {
     ) -> Result<ResidentPersistentTermPointSources, ResidentPersistentTermFailure> {
         self.validate_persistent_term_request(request)?;
         let holder = self
-            .resident_persistent_term
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder");
         if !matches!(holder.stage, ResidentPersistentTermStage::SourcesReady) {
             return Err(ResidentPersistentTermFailure::StaleRequest);
@@ -495,8 +512,9 @@ impl ProcessImpl {
             return Err(sources);
         }
         let holder = self
-            .resident_persistent_term
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder");
         if !matches!(holder.stage, ResidentPersistentTermStage::SourcesReady)
             || holder.sources.is_some()
@@ -522,6 +540,7 @@ impl ProcessImpl {
     ) -> Result<PreparedResidentPersistentTermPointTarget, ResidentPersistentTermFailure> {
         self.validate_persistent_term_request(request)?;
         let holder = self
+            .cold
             .resident_persistent_term
             .as_ref()
             .expect("validated holder");
@@ -552,6 +571,7 @@ impl ProcessImpl {
         result: ProcessWord,
     ) {
         let holder = self
+            .cold
             .resident_persistent_term
             .as_ref()
             .expect("a prepared point target retains its holder");
@@ -564,8 +584,9 @@ impl ProcessImpl {
         ));
         assert!(holder.sources.is_none());
         *self.prepared_operand_destination_slot(target.destination) = result;
-        self.resident_persistent_term
-            .as_mut()
+        self.cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("a prepared point target retains its holder")
             .stage = ResidentPersistentTermStage::Ready;
     }
@@ -577,8 +598,9 @@ impl ProcessImpl {
         target: PreparedResidentPersistentTermPointTarget,
     ) {
         let holder = self
-            .resident_persistent_term
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("a prepared point target retains its holder");
         assert_eq!(holder.generation, target.generation);
         assert_eq!(holder.operation, target.operation);
@@ -615,8 +637,9 @@ impl ProcessImpl {
             return Err((failure, result));
         }
         let holder = self
-            .resident_persistent_term
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder");
         if !matches!(holder.stage, ResidentPersistentTermStage::SourcesReady) {
             return Err((ResidentPersistentTermFailure::StaleRequest, result));
@@ -642,8 +665,9 @@ impl ProcessImpl {
             return Err((failure, cursor));
         }
         let holder = self
-            .resident_persistent_term
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder");
         if !matches!(holder.stage, ResidentPersistentTermStage::SourcesReady)
             || holder.operation != ResidentPersistentTermOperation::GetAll
@@ -670,8 +694,9 @@ impl ProcessImpl {
     ) -> Result<bool, ResidentPersistentTermFailure> {
         self.validate_persistent_term_request(request)?;
         let holder = self
-            .resident_persistent_term
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder");
         let ResidentPersistentTermStage::Snapshot { cursor, roots } = &mut holder.stage else {
             return Err(ResidentPersistentTermFailure::StaleRequest);
@@ -738,8 +763,9 @@ impl ProcessImpl {
             return Err((failure, cursor));
         }
         let holder = self
-            .resident_persistent_term
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder");
         if !matches!(holder.stage, ResidentPersistentTermStage::SourcesReady)
             || holder.operation != ResidentPersistentTermOperation::Info
@@ -759,8 +785,9 @@ impl ProcessImpl {
     ) -> Result<(bool, usize), ResidentPersistentTermFailure> {
         self.validate_persistent_term_request(request)?;
         let holder = self
-            .resident_persistent_term
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder");
         if let ResidentPersistentTermStage::Info { cursor } = &mut holder.stage {
             match cursor.resume(work_budget).map_err(|rejection| {
@@ -838,15 +865,17 @@ impl ProcessImpl {
     {
         self.validate_persistent_term_request(request)?;
         if matches!(
-            self.resident_persistent_term
+            self.cold
+                .resident_persistent_term
                 .as_ref()
                 .expect("validated holder")
                 .stage,
             ResidentPersistentTermStage::OwnedResult(_)
         ) {
             let result = match &mut self
-                .resident_persistent_term
-                .as_mut()
+                .cold
+                .as_mut_opt()
+                .and_then(|cold| cold.resident_persistent_term.as_mut())
                 .expect("validated holder")
                 .stage
             {
@@ -858,8 +887,9 @@ impl ProcessImpl {
             let plan = match Self::persistent_term_existing_plan() {
                 Ok(plan) => plan,
                 Err(failure) => {
-                    self.resident_persistent_term
-                        .as_mut()
+                    self.cold
+                        .as_mut_opt()
+                        .and_then(|cold| cold.resident_persistent_term.as_mut())
                         .expect("validated holder")
                         .stage = ResidentPersistentTermStage::OwnedResult(Some(result));
                     return Err(failure);
@@ -867,15 +897,17 @@ impl ProcessImpl {
             };
             let mut owned = Vec::new();
             if owned.try_reserve_exact(1).is_err() || owned.capacity() != 1 {
-                self.resident_persistent_term
-                    .as_mut()
+                self.cold
+                    .as_mut_opt()
+                    .and_then(|cold| cold.resident_persistent_term.as_mut())
                     .expect("validated holder")
                     .stage = ResidentPersistentTermStage::OwnedResult(Some(result));
                 return Err(ResidentPersistentTermFailure::Allocation);
             }
             owned.push(result);
-            self.resident_persistent_term
-                .as_mut()
+            self.cold
+                .as_mut_opt()
+                .and_then(|cold| cold.resident_persistent_term.as_mut())
                 .expect("validated holder")
                 .stage = ResidentPersistentTermStage::Import {
                 owned: Some(owned),
@@ -883,8 +915,9 @@ impl ProcessImpl {
             };
         }
         let holder = self
-            .resident_persistent_term
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder");
         let ResidentPersistentTermStage::Import { owned, plan } = &mut holder.stage else {
             return Err(ResidentPersistentTermFailure::StaleRequest);
@@ -910,8 +943,9 @@ impl ProcessImpl {
             return Err((owned, plan));
         }
         let holder = self
-            .resident_persistent_term
-            .as_mut()
+            .cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder");
         let ResidentPersistentTermStage::Import {
             owned: slot,
@@ -937,13 +971,15 @@ impl ProcessImpl {
     ) -> Result<(), ResidentPersistentTermFailure> {
         self.validate_persistent_term_request(request)?;
         let destination = self
+            .cold
             .resident_persistent_term
             .as_ref()
             .expect("validated holder")
             .destination;
         *self.prepared_operand_destination_slot(destination) = result;
-        self.resident_persistent_term
-            .as_mut()
+        self.cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder")
             .stage = ResidentPersistentTermStage::Ready;
         Ok(())
@@ -972,8 +1008,9 @@ impl ProcessImpl {
         request: &ResidentPersistentTermRequest,
     ) -> Result<(), ResidentPersistentTermFailure> {
         self.validate_persistent_term_request(request)?;
-        self.resident_persistent_term
-            .as_mut()
+        self.cold
+            .as_mut_opt()
+            .and_then(|cold| cold.resident_persistent_term.as_mut())
             .expect("validated holder")
             .stage = ResidentPersistentTermStage::Badarg;
         Ok(())
@@ -986,7 +1023,9 @@ impl ProcessImpl {
         request: ResidentPersistentTermRequest,
     ) -> Result<(), ResidentPersistentTermFailure> {
         self.validate_persistent_term_request(&request)?;
-        self.resident_persistent_term = None;
+        if let Some(cold) = self.cold.as_mut_opt() {
+            cold.resident_persistent_term = None;
+        }
         Ok(())
     }
 
@@ -996,7 +1035,7 @@ impl ProcessImpl {
         owner: &ExecutionModuleDispatchBorrow,
         operation: ResidentPersistentTermOperation,
     ) -> Result<Option<bool>, ResidentPersistentTermFailure> {
-        let Some(holder) = self.resident_persistent_term.as_ref() else {
+        let Some(holder) = self.cold.resident_persistent_term.as_ref() else {
             return Ok(None);
         };
         if holder.resume_ip != self.ip
@@ -1010,8 +1049,10 @@ impl ProcessImpl {
             ResidentPersistentTermStage::Badarg => Some(false),
             _ => None,
         };
-        if terminal.is_some() {
-            self.resident_persistent_term = None;
+        if terminal.is_some()
+            && let Some(cold) = self.cold.as_mut_opt()
+        {
+            cold.resident_persistent_term = None;
         }
         Ok(terminal)
     }

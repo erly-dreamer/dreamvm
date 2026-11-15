@@ -51,7 +51,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// may run beside the engine without disturbing it.
     fn inline_map_query_admitted(&self) -> bool {
         self.process.resident_get_map_elements.is_none()
-            && self.process.resident_lexical_semantic.identity.is_none()
+            && self.process.resident_lexical_semantic.identity().is_none()
             && self.proc_ctx.as_deref().is_some_and(|ctx| {
                 ctx.term_context.is_some()
                     && self
@@ -864,7 +864,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let owner = self.cur_module.owner().dispatch_borrow();
         if !bif_tail
             && self.process.resident_map_update.is_none()
-            && self.process.resident_lexical_semantic.identity.is_none()
+            && self.process.resident_lexical_semantic.identity().is_none()
             && let Some(ctx) = self.proc_ctx.as_deref()
             && let Some(terms) = ctx.term_context
             && owner
@@ -1195,7 +1195,7 @@ impl ProcessImpl {
         if pairs.is_empty()
             || pairs.len() > 32
             || self.resident_get_map_elements.is_some()
-            || self.resident_lexical_semantic.identity.is_some()
+            || self.resident_lexical_semantic.identity().is_some()
         {
             return Ok(false);
         }

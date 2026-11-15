@@ -672,7 +672,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     let server = server
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    match self.process.on_load_coordinator.as_ref() {
+                    match self.process.cold.on_load_coordinator.as_ref() {
                         Some(state) if state.module == module => state
                             .candidate
                             .as_ref()
