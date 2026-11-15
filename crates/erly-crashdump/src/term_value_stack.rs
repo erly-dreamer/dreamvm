@@ -1,5 +1,6 @@
 //! Iterative destruction, cloning, equality and formatting for
-//! [`TermValue`].
+//! [`TermValue`], plus the consuming extractors that let callers take
+//! payloads out of owned values despite the `Drop` impl.
 //!
 //! The recursive variants (`Cons`, `Tuple`, `Map`) nest through `Box`
 //! and `Vec`, so the compiler-generated drop glue and the derived
@@ -24,6 +25,55 @@ impl Clone for TermValue {
     fn clone(&self) -> Self {
         clone_term_value(self)
     }
+}
+
+impl TermValue {
+    /// Take the elements out of a tuple term without copying the
+    /// subtrees.
+    ///
+    /// Consuming counterpart to matching `TermValue::Tuple`. Because
+    /// this type implements [`Drop`] for iterative destruction, moving
+    /// fields out of an owned value does not compile; callers that hold
+    /// an owned term and need its payload by value use this instead,
+    /// the same role `into_tuple` plays for `erly_etf::Term`. On a
+    /// shape mismatch the original term is handed back, so fallthrough
+    /// control flow keeps ownership without cloning.
+    pub fn into_tuple(mut self) -> Result<Vec<TermValue>, TermValue> {
+        match take_tuple(&mut self) {
+            Some(elements) => Ok(elements),
+            None => Err(self),
+        }
+    }
+
+    /// Take the head and tail out of a cons cell without copying the
+    /// subtrees.
+    ///
+    /// Same role as [`TermValue::into_tuple`]: the boxes are emptied in
+    /// place and their contents returned by value, and a shape
+    /// mismatch hands the original term back.
+    pub fn into_cons(mut self) -> Result<(TermValue, TermValue), TermValue> {
+        match take_cons(&mut self) {
+            Some(pair) => Ok(pair),
+            None => Err(self),
+        }
+    }
+}
+
+fn take_tuple(term: &mut TermValue) -> Option<Vec<TermValue>> {
+    let TermValue::Tuple(elements) = term else {
+        return None;
+    };
+    Some(std::mem::take(elements))
+}
+
+fn take_cons(term: &mut TermValue) -> Option<(TermValue, TermValue)> {
+    let TermValue::Cons(head, tail) = term else {
+        return None;
+    };
+    Some((
+        std::mem::replace(head.as_mut(), TermValue::Nil),
+        std::mem::replace(tail.as_mut(), TermValue::Nil),
+    ))
 }
 
 enum DropFrame {
@@ -717,5 +767,38 @@ fn format_term_value(root: &TermValue, f: &mut fmt::Formatter<'_>) -> fmt::Resul
             }
             active = parents.pop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn into_tuple_moves_the_elements() {
+        let elements = vec![TermValue::Atom("k".to_string()), TermValue::Nil];
+        let term = TermValue::Tuple(elements.clone());
+        assert_eq!(term.into_tuple(), Ok(elements));
+    }
+
+    #[test]
+    fn into_tuple_wrong_shape_hands_the_term_back() {
+        let term = TermValue::Atom("x".to_string());
+        assert_eq!(term.into_tuple(), Err(TermValue::Atom("x".to_string())));
+    }
+
+    #[test]
+    fn into_cons_moves_head_and_tail() {
+        let term = TermValue::Cons(Box::new(TermValue::SmallInt(1)), Box::new(TermValue::Nil));
+        assert_eq!(
+            term.into_cons(),
+            Ok((TermValue::SmallInt(1), TermValue::Nil))
+        );
+    }
+
+    #[test]
+    fn into_cons_wrong_shape_hands_the_term_back() {
+        let term = TermValue::Tuple(vec![]);
+        assert_eq!(term.into_cons(), Err(TermValue::Tuple(vec![])));
     }
 }
