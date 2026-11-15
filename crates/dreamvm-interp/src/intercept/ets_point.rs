@@ -68,12 +68,15 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         };
         if self.process.resident_ets.is_none()
             && static_module == "ets"
-            && arity == 2
             && matches!(
-                operation,
-                ResidentEtsOperation::Lookup | ResidentEtsOperation::Member
+                (operation, arity),
+                (
+                    ResidentEtsOperation::Lookup | ResidentEtsOperation::Member,
+                    2
+                ) | (ResidentEtsOperation::LookupElement, 3)
+                    | (ResidentEtsOperation::LookupElementDefault, 4)
             )
-            && let Some(step) = self.try_inline_ets_hash_point_read(operation, registry, is_tail)
+            && let Some(step) = self.try_inline_ets_point_read(operation, registry, is_tail)
         {
             return Some(step);
         }
@@ -2463,6 +2466,19 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                         .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed))
                 });
             }
+            if self.process.cold.resident_persistent_term.is_none()
+                && !(self.process.gates.paid_call_source().is_some()
+                    && self.call_prebody_stop_due())
+                && matches!(
+                    operation,
+                    ResidentPersistentTermOperation::Get
+                        | ResidentPersistentTermOperation::GetDefault
+                )
+                && let Some(step) = self.try_inline_persistent_term_get(operation, is_tail)
+            {
+                trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+                return Some(step);
+            }
             let request = self
                 .process
                 .request_persistent_term_settlement(owner, operation);
@@ -2480,31 +2496,146 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         }
     }
 
-    /// Execute a bounded hash-table `ets:lookup/2` or `ets:member/2` directly
-    /// in the active scheduler slot when the table is live, readable, and all
-    /// key hashing, candidate comparison, and result construction complete
-    /// synchronously within vacant young capacity. Any undecided, oversized,
-    /// ordered, error, or yield-boundary case returns `None` without mutating
-    /// process state so the canonical `ResidentEtsHolder` path runs unchanged.
-    fn try_inline_ets_hash_point_read(
+    /// Execute a bounded `persistent_term:get/1,2` directly in the active
+    /// scheduler slot when the entry is inline, already bound as a literal area
+    /// in this process's heap segment, or absent under `get/2`. Unbound
+    /// compound literals, oversized collision buckets, or `get/1` misses return
+    /// `None` without mutating process state so `ResidentPersistentTermHolder`
+    /// runs unchanged.
+    fn try_inline_persistent_term_get(
+        &mut self,
+        operation: ResidentPersistentTermOperation,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        const SEMANTIC_SLICE_WORK: usize = 64;
+        const MAX_CANDIDATES: usize = 16;
+
+        let context = self.proc_ctx.as_deref()?;
+        let table = context.persistent_term_table?;
+        let terms = context.term_context?;
+        let key_word = *self.process.x_regs.first()?;
+        let default_word = if operation == ResidentPersistentTermOperation::GetDefault {
+            Some(*self.process.x_regs.get(1)?)
+        } else {
+            None
+        };
+
+        let (exact_hash, _hash_work) = with_selected_resident_term(terms, key_word, |key| {
+            key.try_exact_hash_bounded(SEMANTIC_SLICE_WORK)
+                .map_err(|_| ())
+        })
+        .ok()??;
+
+        let resolved: Option<dreamvm_term::ExecutionWord> = table
+            .with_borrowed_candidates(
+                exact_hash,
+                |candidates| -> Option<Option<dreamvm_term::ExecutionWord>> {
+                    let len = candidates.len();
+                    if len > MAX_CANDIDATES {
+                        return None;
+                    }
+                    if len == 0 {
+                        return Some(None);
+                    }
+                    let matched_idx = with_selected_resident_term(terms, key_word, |key| {
+                        for idx in 0..len {
+                            let Some((equal, _work)) = candidates
+                                .compare_candidate_key_bounded(
+                                    idx,
+                                    &key,
+                                    |atom| context.atom_table.existing(atom.as_str()),
+                                    SEMANTIC_SLICE_WORK,
+                                )
+                                .map_err(|_| ())?
+                            else {
+                                return Ok(None);
+                            };
+                            if equal {
+                                return Ok(Some(Some(idx)));
+                            }
+                        }
+                        Ok(Some(None))
+                    })
+                    .ok()??;
+                    match matched_idx {
+                        None => Some(None),
+                        Some(idx) => {
+                            let word = terms.with_current_scope(|scope| {
+                                candidates
+                                    .materialize_candidate_value(idx, scope.segment(), |atom| {
+                                        context.atom_table.existing(atom.as_str())
+                                    })
+                                    .ok()
+                                    .flatten()
+                            })?;
+                            Some(Some(word))
+                        }
+                    }
+                },
+            )
+            .ok()??;
+
+        let result_word = match resolved {
+            Some(word) => word,
+            None => default_word?,
+        };
+        if let Err(err) = self.process.write_process_word(Register::X(0), result_word) {
+            return Some(Err(err));
+        }
+        Some(self.advance_after_intercept(is_tail))
+    }
+
+    /// Execute a bounded `ets:lookup/2`, `ets:member/2`, or `ets:lookup_element/3,4`
+    /// directly in the active scheduler slot when the table is live, readable,
+    /// and key hashing/comparison plus result construction complete synchronously
+    /// within vacant young capacity (`<= 16` matches). Any undecided, oversized,
+    /// error, or yield-boundary case returns `None` without mutating process
+    /// state so the canonical `ResidentEtsHolder` path runs unchanged.
+    fn try_inline_ets_point_read(
         &mut self,
         operation: ResidentEtsOperation,
         registry: &Arc<ResidentEtsRegistry>,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
         const SEMANTIC_SLICE_WORK: usize = 64;
+        const MAX_INLINE_OBJECTS: usize = 16;
 
         let context = self.proc_ctx.as_deref()?;
         let terms = context.term_context?;
         let locator_word = *self.process.x_regs.first()?;
         let key_word = *self.process.x_regs.get(1)?;
+        let element_index = if matches!(
+            operation,
+            ResidentEtsOperation::LookupElement | ResidentEtsOperation::LookupElementDefault
+        ) {
+            let pos_word = *self.process.x_regs.get(2)?;
+            let pos = with_selected_resident_term(terms, pos_word, |position| {
+                Ok(position
+                    .as_small()
+                    .and_then(|p| usize::try_from(p).ok())
+                    .filter(|p| *p > 0))
+            })
+            .ok()??;
+            Some(pos - 1)
+        } else {
+            None
+        };
+        let default_word = if operation == ResidentEtsOperation::LookupElementDefault {
+            Some(*self.process.x_regs.get(3)?)
+        } else {
+            None
+        };
 
         let mut trial_fcalls = self.process.fcalls;
+        if trial_fcalls <= 0 {
+            return None;
+        }
         let mut trial_virt = self.process.virtual_reduction_adjustment;
 
         enum LookupRead {
             Member(bool),
             LookupEmpty,
+            Word(dreamvm_term::ExecutionWord),
             LookupBuilt {
                 word: dreamvm_term::ExecutionWord,
                 live_objects: usize,
@@ -2526,7 +2657,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 Ok(None)
             })
             .ok()??;
-            let hash_table = table.hash()?;
             let allowed = self.process.ets_super_user
                 || matches!(
                     table.access(),
@@ -2536,54 +2666,67 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             if !allowed {
                 return None;
             }
-
-            let (hash, hash_work) = with_selected_resident_term(terms, key_word, |key| {
-                key.try_exact_hash_bounded(SEMANTIC_SLICE_WORK)
-                    .map_err(|_| ())
-            })
-            .ok()??;
-            crate::resident::lexical::charge_lexical_semantic_work(
-                &mut trial_fcalls,
-                &mut trial_virt,
-                hash_work,
+            let bag = matches!(
+                table.table_type(),
+                dreamvm_ets::TableType::Bag | dreamvm_ets::TableType::DuplicateBag
             );
 
-            hash_table
-                .with_borrowed_candidates(hash, |candidates| -> Option<LookupRead> {
-                    let candidate_count = candidates.candidate_count();
-                    let mut matched: Option<(usize, usize)> = None;
-                    if candidate_count > 0 {
-                        let compared = with_selected_resident_term(terms, key_word, |key| {
-                            for idx in 0..candidate_count {
-                                if trial_fcalls <= 0 {
-                                    return Ok(None);
+            if let Some(hash_table) = table.hash() {
+                let (hash, hash_work) = with_selected_resident_term(terms, key_word, |key| {
+                    key.try_exact_hash_bounded(SEMANTIC_SLICE_WORK)
+                        .map_err(|_| ())
+                })
+                .ok()??;
+                crate::resident::lexical::charge_lexical_semantic_work(
+                    &mut trial_fcalls,
+                    &mut trial_virt,
+                    hash_work,
+                );
+
+                hash_table
+                    .with_borrowed_candidates(hash, |candidates| -> Option<LookupRead> {
+                        let candidate_count = candidates.candidate_count();
+                        if candidate_count > MAX_INLINE_OBJECTS {
+                            return None;
+                        }
+                        let mut matched: Option<(usize, usize)> = None;
+                        if candidate_count > 0 {
+                            let compared = with_selected_resident_term(terms, key_word, |key| {
+                                for idx in 0..candidate_count {
+                                    if trial_fcalls <= 0 {
+                                        return Ok(None);
+                                    }
+                                    let Some((equal, live_objects, cmp_work)) = candidates
+                                        .compare_candidate_key_bounded(
+                                            idx,
+                                            &key,
+                                            SEMANTIC_SLICE_WORK,
+                                        )
+                                        .map_err(|_| ())?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    crate::resident::lexical::charge_lexical_semantic_work(
+                                        &mut trial_fcalls,
+                                        &mut trial_virt,
+                                        cmp_work,
+                                    );
+                                    if equal {
+                                        return Ok(Some(Some((idx, live_objects))));
+                                    }
                                 }
-                                let Some((equal, live_objects, cmp_work)) = candidates
-                                    .compare_candidate_key_bounded(idx, &key, SEMANTIC_SLICE_WORK)
-                                    .map_err(|_| ())?
-                                else {
-                                    return Ok(None);
-                                };
-                                crate::resident::lexical::charge_lexical_semantic_work(
-                                    &mut trial_fcalls,
-                                    &mut trial_virt,
-                                    cmp_work,
-                                );
-                                if equal {
-                                    return Ok(Some(Some((idx, live_objects))));
-                                }
+                                Ok(Some(None))
+                            })
+                            .ok()??;
+                            matched = compared;
+                        }
+                        match (operation, matched) {
+                            (ResidentEtsOperation::Member, m) => {
+                                Some(LookupRead::Member(m.is_some()))
                             }
-                            Ok(Some(None))
-                        })
-                        .ok()??;
-                        matched = compared;
-                    }
-                    match operation {
-                        ResidentEtsOperation::Member => Some(LookupRead::Member(matched.is_some())),
-                        ResidentEtsOperation::Lookup => match matched {
-                            None => Some(LookupRead::LookupEmpty),
-                            Some((candidate_idx, live_objects)) => {
-                                if live_objects == 0 {
+                            (ResidentEtsOperation::Lookup, None) => Some(LookupRead::LookupEmpty),
+                            (ResidentEtsOperation::Lookup, Some((candidate_idx, live_objects))) => {
+                                if live_objects == 0 || live_objects > MAX_INLINE_OBJECTS {
                                     return None;
                                 }
                                 let obj_reds = i32::try_from(live_objects).ok()?;
@@ -2600,11 +2743,173 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                     .ok()??;
                                 Some(LookupRead::LookupBuilt { word, live_objects })
                             }
-                        },
-                        _ => None,
+                            (ResidentEtsOperation::LookupElement, None) => None,
+                            (ResidentEtsOperation::LookupElementDefault, None) => {
+                                Some(LookupRead::Word(default_word?))
+                            }
+                            (
+                                ResidentEtsOperation::LookupElement
+                                | ResidentEtsOperation::LookupElementDefault,
+                                Some((candidate_idx, live_objects)),
+                            ) => {
+                                if live_objects == 0 || live_objects > MAX_INLINE_OBJECTS {
+                                    return None;
+                                }
+                                let obj_reds = i32::try_from(live_objects).ok()?;
+                                if trial_fcalls < obj_reds {
+                                    return None;
+                                }
+                                let idx = element_index?;
+                                let word = terms
+                                    .with_young_cursor(|cursor| {
+                                        candidates.copy_candidate_element_in_young_cursor(
+                                            candidate_idx,
+                                            idx,
+                                            !bag,
+                                            cursor,
+                                        )
+                                    })
+                                    .ok()???;
+                                Some(LookupRead::LookupBuilt { word, live_objects })
+                            }
+                            _ => None,
+                        }
+                    })
+                    .ok()??
+            } else if let Some(ordered_table) = table.ordered() {
+                enum ScalarProbeKey {
+                    Small(i64),
+                    Atom(erly_symbols::Atom),
+                }
+                let probe = with_selected_resident_term(terms, key_word, |key| {
+                    if let Some(v) = key.as_small() {
+                        return Ok(Some(ScalarProbeKey::Small(v)));
                     }
+                    if let Some(atom) = key.as_atom().map_err(|_| ())? {
+                        return Ok(Some(ScalarProbeKey::Atom(atom)));
+                    }
+                    Ok(None)
                 })
-                .ok()??
+                .ok()??;
+                let fcalls_cell = core::cell::Cell::new(trial_fcalls);
+                let virt_cell = core::cell::Cell::new(trial_virt);
+                let outcome = ordered_table
+                    .with_borrowed_lookup(
+                        |node_key| -> Result<Option<core::cmp::Ordering>, ()> {
+                            let mut cur_fcalls = fcalls_cell.get();
+                            if cur_fcalls <= 0 {
+                                return Ok(None);
+                            }
+                            let (ordering, work) = match (
+                                &probe,
+                                node_key.as_portable_small(),
+                                node_key.as_portable_atom(),
+                            ) {
+                                (ScalarProbeKey::Small(p), Some(n), _) => (p.cmp(&n), 1),
+                                (ScalarProbeKey::Small(_), None, Some(_)) => {
+                                    (core::cmp::Ordering::Less, 1)
+                                }
+                                (ScalarProbeKey::Atom(_), Some(_), _) => {
+                                    (core::cmp::Ordering::Greater, 1)
+                                }
+                                (ScalarProbeKey::Atom(p), None, Some(n)) => {
+                                    let p_str = p.as_str();
+                                    let n_str = n.as_str();
+                                    let chunks = p_str.len().min(n_str.len()) / 32 + 1;
+                                    (p_str.cmp(n_str), chunks)
+                                }
+                                _ => return Ok(None),
+                            };
+                            let mut cur_virt = virt_cell.get();
+                            crate::resident::lexical::charge_lexical_semantic_work(
+                                &mut cur_fcalls,
+                                &mut cur_virt,
+                                work,
+                            );
+                            fcalls_cell.set(cur_fcalls);
+                            virt_cell.set(cur_virt);
+                            Ok(Some(ordering))
+                        },
+                        |_node_key, objects| -> Result<Option<LookupRead>, ()> {
+                            let cur_fcalls = fcalls_cell.get();
+                            let live_objects = objects.len();
+                            match operation {
+                                ResidentEtsOperation::Member => {
+                                    Ok(Some(LookupRead::Member(live_objects > 0)))
+                                }
+                                ResidentEtsOperation::Lookup => {
+                                    if live_objects == 0 || live_objects > MAX_INLINE_OBJECTS {
+                                        return Ok(None);
+                                    }
+                                    let Some(obj_reds) = i32::try_from(live_objects).ok() else {
+                                        return Ok(None);
+                                    };
+                                    if cur_fcalls < obj_reds {
+                                        return Ok(None);
+                                    }
+                                    let Some(word) = terms
+                                        .with_young_cursor(|cursor| {
+                                            cursor.copy_owned_bucket(objects)
+                                        })
+                                        .map_err(|_| ())?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    Ok(Some(LookupRead::LookupBuilt { word, live_objects }))
+                                }
+                                ResidentEtsOperation::LookupElement
+                                | ResidentEtsOperation::LookupElementDefault => {
+                                    if live_objects == 0 || live_objects > MAX_INLINE_OBJECTS {
+                                        return Ok(None);
+                                    }
+                                    let Some(obj_reds) = i32::try_from(live_objects).ok() else {
+                                        return Ok(None);
+                                    };
+                                    if cur_fcalls < obj_reds {
+                                        return Ok(None);
+                                    }
+                                    let Some(idx) = element_index else {
+                                        return Ok(None);
+                                    };
+                                    let Some(Some(word)) = terms
+                                        .with_young_cursor(|cursor| {
+                                            cursor.copy_owned_tuple_element(objects, idx, !bag)
+                                        })
+                                        .map_err(|_| ())?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    Ok(Some(LookupRead::LookupBuilt { word, live_objects }))
+                                }
+                                _ => Ok(None),
+                            }
+                        },
+                    )
+                    .ok()?;
+                trial_fcalls = fcalls_cell.get();
+                trial_virt = virt_cell.get();
+                match outcome {
+                    dreamvm_ets::ResidentEtsOrderedBorrowedLookup::Fallback => return None,
+                    dreamvm_ets::ResidentEtsOrderedBorrowedLookup::Decided(Some(Some(read))) => {
+                        read
+                    }
+                    dreamvm_ets::ResidentEtsOrderedBorrowedLookup::Decided(Some(None)) => {
+                        return None;
+                    }
+                    dreamvm_ets::ResidentEtsOrderedBorrowedLookup::Decided(None) => match operation
+                    {
+                        ResidentEtsOperation::Member => LookupRead::Member(false),
+                        ResidentEtsOperation::Lookup => LookupRead::LookupEmpty,
+                        ResidentEtsOperation::LookupElement => return None,
+                        ResidentEtsOperation::LookupElementDefault => {
+                            LookupRead::Word(default_word?)
+                        }
+                        _ => return None,
+                    },
+                }
+            } else {
+                return None;
+            }
         };
 
         match read {
@@ -2631,6 +2936,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 self.process.fcalls = trial_fcalls;
                 self.process.virtual_reduction_adjustment = trial_virt;
                 if let Err(err) = self.process.write_process_word(Register::X(0), nil) {
+                    return Some(Err(err));
+                }
+                Some(self.advance_after_intercept(is_tail))
+            }
+            LookupRead::Word(word) => {
+                self.process.fcalls = trial_fcalls;
+                self.process.virtual_reduction_adjustment = trial_virt;
+                if let Err(err) = self.process.write_process_word(Register::X(0), word) {
                     return Some(Err(err));
                 }
                 Some(self.advance_after_intercept(is_tail))

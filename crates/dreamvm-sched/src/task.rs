@@ -4142,6 +4142,7 @@ pub struct Task {
 
 const _: [(); core::mem::size_of::<usize>()] =
     [(); core::mem::size_of::<Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>>()];
+const _: () = assert!(core::mem::size_of::<Task>() <= 1280);
 
 /// Scheduler task fields admitted to one process-GC inventory.
 #[doc(hidden)]

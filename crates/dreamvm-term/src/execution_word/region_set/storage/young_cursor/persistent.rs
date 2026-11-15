@@ -202,6 +202,124 @@ impl YoungCursor<'_> {
         self.copy_cursor_value(CopyValue::Word { source, word })
     }
 
+    fn copy_owned_term(
+        &mut self,
+        term: &crate::OwnedTerm,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        use crate::execution_word::fragment_lifecycle::OwnedTermStorage;
+        match &term.storage {
+            OwnedTermStorage::Inline(immediate) => {
+                if let Some(value) = immediate.as_small() {
+                    self.small(value)
+                } else if let Some(atom) = immediate.as_atom() {
+                    ExecutionWord::atom(crate::atom_registry::intern(atom.as_str()).index())
+                        .map_err(invalid)
+                } else if immediate.is_nil() {
+                    Ok(ExecutionWord::nil())
+                } else if immediate.is_empty_tuple() {
+                    Ok(ExecutionWord::empty_tuple())
+                } else {
+                    Err(invalid(()))
+                }
+            }
+            OwnedTermStorage::FragmentRoot(source) => {
+                let (_, root) = source.projection().map_err(invalid)?;
+                self.copy_cursor_value(CopyValue::Fragment { source, root })
+            }
+            OwnedTermStorage::PersistentTermValue(source) => {
+                let (_, root) = source.root.projection().map_err(invalid)?;
+                self.copy_cursor_value(CopyValue::Fragment {
+                    source: &source.root,
+                    root,
+                })
+            }
+            OwnedTermStorage::PersistentMap(edge) => {
+                self.copy_cursor_value(CopyValue::Map(edge.store()))
+            }
+        }
+    }
+
+    /// Copy one slice of owned bucket objects into a proper list under this cursor.
+    ///
+    /// # Errors
+    /// Refuses an invalid object graph or insufficient young tail.
+    #[doc(hidden)]
+    pub fn copy_owned_bucket(
+        &mut self,
+        objects: &[crate::OwnedTerm],
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        let mut list = ExecutionWord::nil();
+        for object in objects.iter().rev() {
+            let word = self.copy_owned_term(object)?;
+            list = self.alloc_cons(word, list)?;
+        }
+        Ok(list)
+    }
+
+    /// Copy the element at 0-based `element_index` of `objects` without copying
+    /// surrounding tuple fields. Returns `Ok(None)` when any object is not a
+    /// tuple large enough for `element_index` or when `single` sees multiple objects.
+    ///
+    /// # Errors
+    /// Refuses an invalid object graph or insufficient young tail.
+    #[doc(hidden)]
+    pub fn copy_owned_tuple_element(
+        &mut self,
+        objects: &[crate::OwnedTerm],
+        element_index: usize,
+        single: bool,
+    ) -> Result<Option<ExecutionWord>, YoungAllocError> {
+        use crate::execution_word::structural_fragment::FragmentObjectShape;
+
+        if objects.is_empty() || (single && objects.len() != 1) {
+            return Ok(None);
+        }
+        for object in objects {
+            let Some(source) = object.storage.fragment_root() else {
+                return Ok(None);
+            };
+            let (backing, resolved) = source
+                .projection()
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            if resolved.shape() != FragmentObjectShape::Tuple {
+                return Ok(None);
+            }
+            let fields = backing
+                .object_fields(resolved)
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            if element_index >= fields.len() {
+                return Ok(None);
+            }
+        }
+        fn element_of(
+            object: &crate::OwnedTerm,
+            element_index: usize,
+        ) -> Result<(&SharedFragmentRoot, FragmentStorageWord), YoungAllocError> {
+            let source = object
+                .storage
+                .fragment_root()
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let (backing, resolved) = source
+                .projection()
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let fields = backing
+                .object_fields(resolved)
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            Ok((source, fields[element_index]))
+        }
+        if single {
+            let (source, word) = element_of(&objects[0], element_index)?;
+            return self.copy_fragment_word(source, word).map(Some);
+        }
+        let mut list = ExecutionWord::nil();
+        for object in objects.iter().rev() {
+            let (source, element_word) = element_of(object, element_index)?;
+            let word = self.copy_fragment_word(source, element_word)?;
+            list = self.alloc_cons(word, list)?;
+        }
+        Ok(Some(list))
+    }
+
     #[inline]
     fn copy_cursor_value(
         &mut self,

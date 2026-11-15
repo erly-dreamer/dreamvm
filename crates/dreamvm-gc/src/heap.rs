@@ -453,6 +453,15 @@ impl ProcessTermScope<'_> {
         run(&mut parts)
     }
 
+    /// Borrow the underlying storage segment without opening or qualifying a
+    /// second owner view.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub const fn segment(&self) -> &dreamvm_term::RegionSetSegment<'_> {
+        &self.region
+    }
+
     /// Borrow this exact qualified scope for a nested transaction or typed
     /// lender.
     ///
