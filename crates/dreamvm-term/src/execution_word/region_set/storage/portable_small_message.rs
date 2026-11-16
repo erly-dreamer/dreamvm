@@ -379,6 +379,7 @@ fn write_young_direct_metadata(
     words: usize,
     shape: DirectStartShape,
     kind: DirectKind,
+    placement: HeapObjectPlacement,
 ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
     let pointer = core
         .young
@@ -387,7 +388,7 @@ fn write_young_direct_metadata(
     let word = ExecutionWord::direct(pointer, kind)
         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
     let end = start + words;
-    let start_bits = DirectStartMetadata::allocated(shape, HeapObjectPlacement::Heap).bits();
+    let start_bits = DirectStartMetadata::allocated(shape, placement).bits();
     let byte_idx = start / 2;
     if words == 2 {
         if start.is_multiple_of(2) {
@@ -406,10 +407,7 @@ fn write_young_direct_metadata(
         }
     } else {
         core.young
-            .set_start(
-                start,
-                DirectStartMetadata::allocated(shape, HeapObjectPlacement::Heap),
-            )
+            .set_start(start, DirectStartMetadata::allocated(shape, placement))
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
         core.young
             .fill_starts(
@@ -677,198 +675,195 @@ impl RegionSetOwner {
         })
     }
 
-    /// Install a `PortableSmallMessage` directly into this receiver's vacant
-    /// Young tail without allocating or re-interning atoms.
+    /// Install a small message into the vacant Young tail without moving roots.
     ///
-    /// Returns `Ok(None)` when the receiver requires Fragment placement,
-    /// belongs to another VM domain, or lacks vacant Young tail capacity so the
-    /// caller can fall back to `prepare_plan`.
+    /// Heap and Fragment placement share the same physical fit check. Immediates
+    /// need neither storage nor a Fragment slot. A capacity miss returns
+    /// `Ok(None)` before reserving a slot, retaining the original message for
+    /// complete-root moving installation through `prepare_plan`.
+    ///
+    /// # Errors
+    /// Returns a domain, storage, span-allocation or slot-reservation refusal
+    /// before writing the tail. The caller retains the portable source.
     #[doc(hidden)]
-    pub fn try_install_portable_small_message(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "publication carries independent placement, binary accounting, reservation and reference-event loans"
+    )]
+    pub fn try_install_portable_small_message_with_fragment_slot(
         &mut self,
         lease: &SchedulerTermLease,
         message: &PortableSmallMessage,
         allocation: Option<RegionSetIncomingMessageAllocation>,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+        mut reserve_fragment_slot: impl FnMut() -> Result<(), RegionSetTermBuildRejection>,
         ref_events: Option<&mut dyn FnMut([u32; 3])>,
-    ) -> Result<
-        Option<(ExecutionWord, RegionSetFragmentInstallReport)>,
-        RegionSetFragmentInstallFailure,
-    > {
-        if let Err(rejection) = self.validate_term_publication(lease) {
-            return Err(RegionSetFragmentInstallFailure {
-                rejection: RegionSetFragmentInstallRejection::TermDomain(rejection),
-                retirement_incident: false,
-            });
-        }
-        let inner = match &message.storage {
-            PortableSmallStorage::Inline {
-                vm,
-                first,
-                second_bits,
-                kind,
-            } => {
-                let words = kind.copy_words();
-                let placement = allocation.map_or(HeapObjectPlacement::Fragment, |alloc| {
-                    alloc.placement(Some(words))
-                });
-                if placement != HeapObjectPlacement::Heap {
-                    return Ok(None);
-                }
-                let Some(core) = self.core.as_deref_mut() else {
-                    return Ok(None);
-                };
-                if vm
-                    .as_ref()
-                    .is_some_and(|source_vm| !core.vm.same_vm(source_vm))
-                    || core.validate_geometry().is_err()
-                {
-                    return Ok(None);
-                }
-                let start_base = core.descriptor.young_len;
-                if words == 0 {
-                    if start_base > core.descriptor.young_capacity {
-                        return Ok(None);
-                    }
-                    return Ok(Some((
-                        *first,
-                        RegionSetFragmentInstallReport {
-                            imported_allocation_words: 0,
-                            exported_roots: 1,
-                            replacement_young_binary_words: binary_vheap_base.young_binary_words,
-                            replacement_old_binary_words: binary_vheap_base.old_binary_words,
-                            imported_young_binary_words: 0,
-                            imported_young_binary_leases: 0,
-                            placed_in_fragment: false,
-                        },
-                    )));
-                }
-                let Some(end) = start_base.checked_add(words) else {
-                    return Ok(None);
-                };
-                if end > core.descriptor.young_capacity
-                    || !collection::direct_tail_fits(core.descriptor, end)
-                {
-                    return Ok(None);
-                }
-                let Some(w1) = kind.decode_second_word(*second_bits) else {
-                    return Ok(None);
-                };
-                let exported = if kind.is_cons() {
-                    core.young.words[start_base] = ObjectStorageWord::execution(*first);
-                    core.young.words[start_base + 1] = ObjectStorageWord::execution(w1);
-                    let Ok(word) = write_young_direct_metadata(
-                        core,
-                        start_base,
-                        2,
-                        DirectStartShape::Cons,
-                        DirectKind::Cons,
-                    ) else {
-                        return Err(RegionSetFragmentInstallFailure {
-                            rejection: RegionSetFragmentInstallRejection::OwnerStorageInvariant,
-                            retirement_incident: false,
-                        });
-                    };
-                    word
-                } else {
-                    let Ok(header) = ObjectStorageWord::header(ObjectKind::Tuple, 2) else {
-                        return Ok(None);
-                    };
-                    core.young.words[start_base] = header;
-                    core.young.words[start_base + 1] = ObjectStorageWord::execution(*first);
-                    core.young.words[start_base + 2] = ObjectStorageWord::execution(w1);
-                    let Ok(word) = write_young_direct_metadata(
-                        core,
-                        start_base,
-                        3,
-                        DirectStartShape::Boxed,
-                        DirectKind::Boxed,
-                    ) else {
-                        return Err(RegionSetFragmentInstallFailure {
-                            rejection: RegionSetFragmentInstallRejection::OwnerStorageInvariant,
-                            retirement_incident: false,
-                        });
-                    };
-                    word
-                };
-                core.descriptor.young_len = end;
-                core.add_heap_word_stock(RegionSetHeapWordObservation {
-                    young_words: words,
-                    ..RegionSetHeapWordObservation::default()
-                });
-                return Ok(Some((
-                    exported,
-                    RegionSetFragmentInstallReport {
-                        imported_allocation_words: words,
-                        exported_roots: 1,
-                        replacement_young_binary_words: binary_vheap_base.young_binary_words,
-                        replacement_old_binary_words: binary_vheap_base.old_binary_words,
-                        imported_young_binary_words: 0,
-                        imported_young_binary_leases: 0,
-                        placed_in_fragment: false,
-                    },
-                )));
-            }
-            PortableSmallStorage::Boxed(inner) => &**inner,
+    ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetFragmentInstallFailure> {
+        let reject = |rejection| RegionSetFragmentInstallFailure {
+            rejection,
+            retirement_incident: false,
         };
-        let semantic_words = usize::from(inner.semantic_words);
+        let reject_build = |error| {
+            reject(map_fragment_install_rejection(
+                map_term_build_fragment_rejection(error),
+            ))
+        };
+        self.validate_term_publication(lease)
+            .map_err(|error| reject(RegionSetFragmentInstallRejection::TermDomain(error)))?;
+        let core = self
+            .core
+            .as_deref_mut()
+            .ok_or_else(|| reject(RegionSetFragmentInstallRejection::OwnerStorageInvariant))?;
+        let (source_vm, physical_words, constructed_objects) = match &message.storage {
+            PortableSmallStorage::Inline { vm, kind, .. } => (
+                vm.as_ref(),
+                kind.copy_words(),
+                usize::from(kind.copy_words() > 0),
+            ),
+            PortableSmallStorage::Boxed(inner) => (
+                Some(&inner.vm),
+                usize::from(inner.physical_words),
+                usize::from(inner.constructed_objects),
+            ),
+        };
+        if source_vm.is_some_and(|vm| !core.vm.same_vm(vm)) {
+            return Err(reject(RegionSetFragmentInstallRejection::SourceVmMismatch));
+        }
+        core.validate_geometry()
+            .map_err(|_| reject(RegionSetFragmentInstallRejection::OwnerStorageInvariant))?;
+        let semantic_words = message.copy_words();
         let placement = allocation.map_or(HeapObjectPlacement::Fragment, |alloc| {
             alloc.placement(Some(semantic_words))
         });
-        if placement != HeapObjectPlacement::Heap {
-            return Ok(None);
-        }
-        let Some(core) = self.core.as_deref_mut() else {
+        let start = core.descriptor.young_len;
+        let Some(end) = start.checked_add(physical_words) else {
             return Ok(None);
         };
-        if core.vm != inner.vm || core.validate_geometry().is_err() {
+        if end > core.descriptor.young_capacity
+            || (physical_words > 0 && !collection::direct_tail_fits(core.descriptor, end))
+        {
             return Ok(None);
         }
-        let physical_words = usize::from(inner.physical_words);
-        let start_base = core.descriptor.young_len;
-        let end = if physical_words == 0 {
-            if start_base > core.descriptor.young_capacity {
-                return Ok(None);
-            }
-            start_base
+        let prepared_tree = match &message.storage {
+            PortableSmallStorage::Boxed(inner) => Some(
+                prepare_portable_small_tree(&inner.plan)
+                    .ok_or_else(|| reject(RegionSetFragmentInstallRejection::InvalidSource))?,
+            ),
+            _ => None,
+        };
+        let inline_second = match &message.storage {
+            PortableSmallStorage::Inline {
+                kind, second_bits, ..
+            } if physical_words > 0 => Some(
+                kind.decode_second_word(*second_bits)
+                    .ok_or_else(|| reject(RegionSetFragmentInstallRejection::InvalidSource))?,
+            ),
+            _ => None,
+        };
+        let fragment_words = if placement == HeapObjectPlacement::Fragment {
+            semantic_words
         } else {
-            let Some(end) = start_base.checked_add(physical_words) else {
-                return Ok(None);
-            };
-            if end > core.descriptor.young_capacity
-                || !collection::direct_tail_fits(core.descriptor, end)
-            {
-                return Ok(None);
-            }
-            end
+            0
         };
-
-        let exported = match install_portable_small_tree_into_core(
-            &inner.plan,
-            core,
-            start_base,
-            end,
-            ref_events,
-        ) {
-            Ok(Some(word)) => word,
-            Ok(None) => return Ok(None),
-            Err(()) => {
-                return Err(RegionSetFragmentInstallFailure {
-                    rejection: RegionSetFragmentInstallRejection::OwnerStorageInvariant,
-                    retirement_incident: false,
-                });
+        let physical_fragment_words = core
+            .descriptor
+            .young_fragment_words
+            .checked_add(if placement == HeapObjectPlacement::Fragment {
+                physical_words
+            } else {
+                0
+            })
+            .ok_or_else(|| reject(RegionSetFragmentInstallRejection::Capacity))?;
+        let fragment_span = if fragment_words > 0 {
+            Some(
+                RegionSetLiteralAreaFragmentSpan::from_committed_tail(
+                    core.marker.generation(),
+                    core.layout_generation,
+                    start,
+                    end,
+                    BuildVec::new_in(capture_allocator()).into_boxed_slice(),
+                )
+                .map_err(reject_build)?,
+            )
+        } else {
+            None
+        };
+        if fragment_span.is_some() {
+            reserve_fragment_slot().map_err(reject_build)?;
+        }
+        let exported_root = match &message.storage {
+            PortableSmallStorage::Inline { first, kind, .. } => {
+                if physical_words == 0 {
+                    *first
+                } else {
+                    let second = inline_second.ok_or_else(|| {
+                        reject(RegionSetFragmentInstallRejection::OwnerStorageInvariant)
+                    })?;
+                    let (shape, direct_kind) = if kind.is_cons() {
+                        core.young.words[start] = ObjectStorageWord::execution(*first);
+                        core.young.words[start + 1] = ObjectStorageWord::execution(second);
+                        (DirectStartShape::Cons, DirectKind::Cons)
+                    } else {
+                        core.young.words[start] = ObjectStorageWord::header(ObjectKind::Tuple, 2)
+                            .map_err(|_| {
+                            reject(RegionSetFragmentInstallRejection::OwnerStorageInvariant)
+                        })?;
+                        core.young.words[start + 1] = ObjectStorageWord::execution(*first);
+                        core.young.words[start + 2] = ObjectStorageWord::execution(second);
+                        (DirectStartShape::Boxed, DirectKind::Boxed)
+                    };
+                    let word = write_young_direct_metadata(
+                        core,
+                        start,
+                        physical_words,
+                        shape,
+                        direct_kind,
+                        placement,
+                    )
+                    .map_err(reject_build)?;
+                    core.descriptor.young_len = end;
+                    core.add_heap_word_stock(RegionSetHeapWordObservation {
+                        young_words: semantic_words,
+                        young_fragment_words: fragment_words,
+                        ..RegionSetHeapWordObservation::default()
+                    });
+                    word
+                }
+            }
+            PortableSmallStorage::Boxed(inner) => {
+                match write_portable_small_tree_into_core(
+                    &inner.plan,
+                    prepared_tree.as_ref().ok_or_else(|| {
+                        reject(RegionSetFragmentInstallRejection::OwnerStorageInvariant)
+                    })?,
+                    core,
+                    start..end,
+                    placement,
+                    ref_events,
+                ) {
+                    Ok(word) => word,
+                    Err(()) => {
+                        return Err(reject(
+                            RegionSetFragmentInstallRejection::OwnerStorageInvariant,
+                        ));
+                    }
+                }
             }
         };
-        let report = RegionSetFragmentInstallReport {
-            imported_allocation_words: semantic_words,
-            exported_roots: 1,
+        core.descriptor.young_fragment_words = physical_fragment_words;
+        Ok(Some(RegionSetTermBuildCommit {
+            cohort_outputs: None,
+            rewritten_existing_roots: None,
+            exported_root,
+            constructed_objects,
+            constructed_words: physical_words,
+            allocation_words: semantic_words,
+            fragment_words,
+            fragment_span,
             replacement_young_binary_words: binary_vheap_base.young_binary_words,
             replacement_old_binary_words: binary_vheap_base.old_binary_words,
-            imported_young_binary_words: 0,
-            imported_young_binary_leases: 0,
-            placed_in_fragment: false,
-        };
-        Ok(Some((exported, report)))
+            retirement_incident: false,
+        }))
     }
 }
 
@@ -1155,21 +1150,15 @@ pub(super) fn try_build_portable_small_tree_plan(
     })
 }
 
-pub(super) fn install_portable_small_tree_into_core(
+fn prepare_portable_small_tree(
     inner: &PortableSmallTreePlan,
-    core: &mut RegionSetCore,
-    start_base: usize,
-    end: usize,
-    mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
-) -> Result<Option<ExecutionWord>, ()> {
-    let physical_words = usize::from(inner.physical_words);
-    let semantic_words = usize::from(inner.semantic_words);
+) -> Option<[PreparedNodeEncoding; MAX_PORTABLE_SMALL_NODES]> {
     let node_len = usize::from(inner.node_len);
     if node_len == 0 || node_len > MAX_PORTABLE_SMALL_NODES || usize::from(inner.root) >= node_len {
-        return Ok(None);
+        return None;
     }
 
-    // Pre-encode headers and scalar words before mutating `core.young`.
+    // Validate and encode the complete tree before reserving a Fragment slot.
     let mut prepared =
         [PreparedNodeEncoding::Immediate(ExecutionWord::nil()); MAX_PORTABLE_SMALL_NODES];
     for (idx, (slot, node)) in prepared
@@ -1185,39 +1174,39 @@ pub(super) fn install_portable_small_tree_into_core(
             }
             PortableSmallNode::Small(value) => {
                 let Ok(word) = ExecutionWord::small(value) else {
-                    return Ok(None);
+                    return None;
                 };
                 PreparedNodeEncoding::Immediate(word)
             }
             PortableSmallNode::Atom(index) => {
                 let Ok(word) = ExecutionWord::atom(index) else {
-                    return Ok(None);
+                    return None;
                 };
                 PreparedNodeEncoding::Immediate(word)
             }
             PortableSmallNode::LocalPid { id, serial } => {
                 let Ok(word) = ExecutionWord::local_pid(id, serial) else {
-                    return Ok(None);
+                    return None;
                 };
                 PreparedNodeEncoding::Immediate(word)
             }
             PortableSmallNode::FloatBits(bits) => {
                 if !f64::from_bits(bits).is_finite() {
-                    return Ok(None);
+                    return None;
                 }
                 let Ok(header) = ObjectStorageWord::header(ObjectKind::Float, 1) else {
-                    return Ok(None);
+                    return None;
                 };
                 PreparedNodeEncoding::Float { header, bits }
             }
             PortableSmallNode::LocalRef(ref_idx) => {
                 let ref_idx = usize::from(ref_idx);
                 if ref_idx >= usize::from(inner.ref_len) {
-                    return Ok(None);
+                    return None;
                 }
                 let payload = inner.refs[ref_idx];
                 let Ok(words) = payload.object_words() else {
-                    return Ok(None);
+                    return None;
                 };
                 PreparedNodeEncoding::LocalRef {
                     words,
@@ -1226,7 +1215,7 @@ pub(super) fn install_portable_small_tree_into_core(
             }
             PortableSmallNode::Cons { head, tail } => {
                 if usize::from(head) >= idx || usize::from(tail) >= idx {
-                    return Ok(None);
+                    return None;
                 }
                 PreparedNodeEncoding::Cons { head, tail }
             }
@@ -1237,16 +1226,16 @@ pub(super) fn install_portable_small_tree_into_core(
                 let offset = usize::from(child_offset);
                 let len = usize::from(arity);
                 if len == 0 || offset.saturating_add(len) > usize::from(inner.child_len) {
-                    return Ok(None);
+                    return None;
                 }
                 for child_node in inner.child_indices[offset..offset + len].iter().copied() {
                     if usize::from(child_node) >= idx {
-                        return Ok(None);
+                        return None;
                     }
                 }
                 let Ok(header) = ObjectStorageWord::header(ObjectKind::Tuple, u64::from(arity))
                 else {
-                    return Ok(None);
+                    return None;
                 };
                 PreparedNodeEncoding::Tuple {
                     header,
@@ -1257,6 +1246,43 @@ pub(super) fn install_portable_small_tree_into_core(
         };
     }
 
+    Some(prepared)
+}
+
+pub(super) fn install_portable_small_tree_into_core(
+    inner: &PortableSmallTreePlan,
+    core: &mut RegionSetCore,
+    start_base: usize,
+    end: usize,
+    ref_events: Option<&mut dyn FnMut([u32; 3])>,
+) -> Result<Option<ExecutionWord>, ()> {
+    let Some(prepared) = prepare_portable_small_tree(inner) else {
+        return Ok(None);
+    };
+    write_portable_small_tree_into_core(
+        inner,
+        &prepared,
+        core,
+        start_base..end,
+        HeapObjectPlacement::Heap,
+        ref_events,
+    )
+    .map(Some)
+}
+
+fn write_portable_small_tree_into_core(
+    inner: &PortableSmallTreePlan,
+    prepared: &[PreparedNodeEncoding; MAX_PORTABLE_SMALL_NODES],
+    core: &mut RegionSetCore,
+    range: core::ops::Range<usize>,
+    placement: HeapObjectPlacement,
+    mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
+) -> Result<ExecutionWord, ()> {
+    let physical_words = usize::from(inner.physical_words);
+    let semantic_words = usize::from(inner.semantic_words);
+    let node_len = usize::from(inner.node_len);
+    let start_base = range.start;
+    let end = range.end;
     let mut built_words = [ExecutionWord::nil(); MAX_PORTABLE_SMALL_NODES];
     let mut cursor = start_base;
     for idx in 0..node_len {
@@ -1271,6 +1297,7 @@ pub(super) fn install_portable_small_tree_into_core(
                     2,
                     DirectStartShape::Boxed,
                     DirectKind::Boxed,
+                    placement,
                 ) else {
                     return Err(());
                 };
@@ -1289,6 +1316,7 @@ pub(super) fn install_portable_small_tree_into_core(
                     ref_words,
                     DirectStartShape::Boxed,
                     DirectKind::Boxed,
+                    placement,
                 ) else {
                     return Err(());
                 };
@@ -1315,6 +1343,7 @@ pub(super) fn install_portable_small_tree_into_core(
                     2,
                     DirectStartShape::Cons,
                     DirectKind::Cons,
+                    placement,
                 ) else {
                     return Err(());
                 };
@@ -1344,6 +1373,7 @@ pub(super) fn install_portable_small_tree_into_core(
                     total,
                     DirectStartShape::Boxed,
                     DirectKind::Boxed,
+                    placement,
                 ) else {
                     return Err(());
                 };
@@ -1357,10 +1387,15 @@ pub(super) fn install_portable_small_tree_into_core(
         core.descriptor.young_len = end;
         core.add_heap_word_stock(RegionSetHeapWordObservation {
             young_words: semantic_words,
+            young_fragment_words: if placement == HeapObjectPlacement::Fragment {
+                semantic_words
+            } else {
+                0
+            },
             ..RegionSetHeapWordObservation::default()
         });
     }
-    Ok(Some(built_words[usize::from(inner.root)]))
+    Ok(built_words[usize::from(inner.root)])
 }
 
 #[cfg(test)]
@@ -1499,11 +1534,12 @@ mod unit_tests {
         // Empty receiver has 0 vacant young tail, so fast install returns Ok(None) cleanly.
         assert!(
             fallback_receiver
-                .try_install_portable_small_message(
+                .try_install_portable_small_message_with_fragment_slot(
                     &domain.lease,
                     &portable,
-                    Some(RegionSetIncomingMessageAllocation::new(233)),
+                    None,
                     RegionSetFragmentInstallVHeapBase::default(),
+                    || panic!("capacity miss must not reserve a Fragment slot"),
                     None,
                 )
                 .unwrap()
@@ -1521,33 +1557,172 @@ mod unit_tests {
             fallback_word,
         ));
 
-        // Now test direct Young-tail fast install with priority reference event tracking.
-        let mut fast_receiver = build_owner_with_young_capacity(&domain, 64);
-        let mut observed_refs = Vec::new();
-        let mut record_ref = |ids: [u32; 3]| observed_refs.push(ids);
-        let (installed_word, report) = fast_receiver
-            .try_install_portable_small_message(
-                &domain.lease,
-                &portable,
-                Some(RegionSetIncomingMessageAllocation::new(233)),
-                RegionSetFragmentInstallVHeapBase::default(),
-                Some(&mut record_ref),
-            )
-            .unwrap()
-            .expect("vacant Young tail accepts PortableSmallMessage");
-        assert_eq!(report.imported_allocation_words, portable.copy_words());
-        assert!(!report.placed_in_fragment);
-        assert_eq!(observed_refs, vec![[1 << 16, 44, 55], [11, 22, 33]]);
-        assert!(roots_exact_equal(
-            &sender,
-            source_root,
-            &fast_receiver,
-            installed_word,
-        ));
+        // Both placements preserve preexisting roots and exact priority ref events.
+        for allocation in [
+            Some(RegionSetIncomingMessageAllocation::new(233)),
+            None,
+            Some(RegionSetIncomingMessageAllocation::new(0)),
+        ] {
+            let mut receiver = build_owner_with_young_capacity(&domain, 64);
+            let existing = build_root_in(
+                &domain,
+                &mut receiver,
+                PreparedTermBuildPlan::build(0, |builder, _| {
+                    let value = builder.small(8)?;
+                    let pair = builder.tuple(&[value, value])?;
+                    builder.select_result(pair)
+                })
+                .unwrap(),
+            );
+            let before = receiver.core.as_ref().unwrap().descriptor;
+            let backing = receiver.core.as_ref().unwrap().young.words.as_ptr();
+            let mut observed_refs = Vec::new();
+            let mut reservations = 0;
+            let commit = receiver
+                .try_install_portable_small_message_with_fragment_slot(
+                    &domain.lease,
+                    &portable,
+                    allocation,
+                    RegionSetFragmentInstallVHeapBase {
+                        young_binary_words: 7,
+                        old_binary_words: 11,
+                    },
+                    || {
+                        reservations += 1;
+                        Ok(())
+                    },
+                    Some(&mut |ids| observed_refs.push(ids)),
+                )
+                .unwrap()
+                .expect("fitting tree installs in either placement");
+            let fragment = allocation.is_none_or(|a| {
+                a.placement(Some(portable.copy_words())) == HeapObjectPlacement::Fragment
+            });
+            assert_eq!(reservations, usize::from(fragment));
+            assert_eq!(commit.fragment_span.is_some(), fragment);
+            assert_eq!(
+                commit.fragment_words,
+                if fragment { portable.copy_words() } else { 0 }
+            );
+            assert_eq!(commit.allocation_words, portable.copy_words());
+            assert_eq!(commit.replacement_young_binary_words, 7);
+            assert_eq!(commit.replacement_old_binary_words, 11);
+            assert_eq!(observed_refs, vec![[1 << 16, 44, 55], [11, 22, 33]]);
+            assert_eq!(
+                receiver.core.as_ref().unwrap().young.words.as_ptr(),
+                backing
+            );
+            assert_eq!(
+                receiver
+                    .with_owner_term_ref(existing, |term| term.tuple_arity().unwrap())
+                    .unwrap(),
+                Some(2)
+            );
+            assert!(roots_exact_equal(
+                &sender,
+                source_root,
+                &receiver,
+                commit.exported_root
+            ));
+            let after = receiver.core.as_ref().unwrap().descriptor;
+            assert_eq!(
+                after.young_fragment_words,
+                if fragment {
+                    after.young_len - before.young_len
+                } else {
+                    0
+                }
+            );
+            assert_eq!(
+                receiver.heap_word_observation().young_fragment_words,
+                commit.fragment_words
+            );
+            if let Some(span) = commit.fragment_span {
+                assert_eq!(span.direct_range(), (before.young_len, after.young_len));
+                let source = LiveB5Source::open(&receiver).unwrap();
+                literal_area_scan::visit_fragment_allocations(
+                    &source,
+                    &span,
+                    |error| error,
+                    |_| Ok(()),
+                )
+                .unwrap();
+            }
+            let collected = receiver
+                .collect_stopped_for(
+                    &domain.lease,
+                    vec![existing, commit.exported_root].into_boxed_slice(),
+                    B5CollectionMode::Full,
+                    None,
+                )
+                .unwrap_or_else(|_| panic!("ordinary collection absorbs a direct Fragment"));
+            assert_eq!(
+                collected.owner.heap_word_observation().young_fragment_words,
+                0
+            );
+            assert!(roots_exact_equal(
+                &sender,
+                source_root,
+                &collected.owner,
+                collected.roots[1]
+            ));
+            let receiver = collected.owner;
+            receiver.close();
+        }
 
         sender.close();
         fallback_receiver.close();
-        fast_receiver.close();
+    }
+
+    #[test]
+    fn portable_small_immediates_need_no_young_storage_or_fragment_slot() {
+        let domain = TestDomain::new();
+        let sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let atom = crate::atom_registry::intern_atom(&Atom::known("ok"));
+        for word in [
+            ExecutionWord::nil(),
+            ExecutionWord::empty_tuple(),
+            ExecutionWord::small(-9).unwrap(),
+            sender.atom_word(&atom).unwrap(),
+            ExecutionWord::local_pid(17, 3).unwrap(),
+        ] {
+            let portable = sender
+                .try_detach_portable_small_message(&domain.lease, word)
+                .unwrap();
+            for allocation in [
+                None,
+                Some(RegionSetIncomingMessageAllocation::new(0)),
+                Some(RegionSetIncomingMessageAllocation::new(233)),
+            ] {
+                let mut receiver = build_owner_with_young_capacity(&domain, 0);
+                let commit = receiver
+                    .try_install_portable_small_message_with_fragment_slot(
+                        &domain.lease,
+                        &portable,
+                        allocation,
+                        RegionSetFragmentInstallVHeapBase {
+                            young_binary_words: 7,
+                            old_binary_words: 11,
+                        },
+                        || panic!("immediates never reserve a Fragment slot"),
+                        None,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(commit.exported_root, word);
+                assert_eq!(commit.allocation_words, 0);
+                assert_eq!(commit.fragment_words, 0);
+                assert!(commit.fragment_span.is_none());
+                assert_eq!(commit.replacement_young_binary_words, 7);
+                assert_eq!(commit.replacement_old_binary_words, 11);
+                assert_eq!(
+                    receiver.heap_word_observation(),
+                    RegionSetHeapWordObservation::default()
+                );
+                receiver.close();
+            }
+        }
+        sender.close();
     }
 
     #[test]
@@ -1623,24 +1798,60 @@ mod unit_tests {
             ));
             assert_eq!(portable.copy_words(), expected_words);
 
-            let mut fast_receiver = build_owner_with_young_capacity(&domain, 16);
-            let (installed, report) = fast_receiver
-                .try_install_portable_small_message(
-                    &domain.lease,
-                    &portable,
-                    Some(RegionSetIncomingMessageAllocation::new(233)),
-                    RegionSetFragmentInstallVHeapBase::default(),
-                    None,
-                )
-                .unwrap()
-                .expect("vacant Young tail installs inline portable message");
-            assert_eq!(report.imported_allocation_words, expected_words);
-            assert!(roots_exact_equal(
-                &sender,
-                source_root,
-                &fast_receiver,
-                installed,
-            ));
+            for allocation in [
+                Some(RegionSetIncomingMessageAllocation::new(233)),
+                None,
+                Some(RegionSetIncomingMessageAllocation::new(0)),
+            ] {
+                let mut receiver = build_owner_with_young_capacity(&domain, 16);
+                let mut reservations = 0;
+                let commit = receiver
+                    .try_install_portable_small_message_with_fragment_slot(
+                        &domain.lease,
+                        &portable,
+                        allocation,
+                        RegionSetFragmentInstallVHeapBase::default(),
+                        || {
+                            reservations += 1;
+                            Ok(())
+                        },
+                        None,
+                    )
+                    .unwrap()
+                    .expect("fitting inline message installs in either placement");
+                let fragment = expected_words > 0
+                    && allocation.is_none_or(|a| {
+                        a.placement(Some(expected_words)) == HeapObjectPlacement::Fragment
+                    });
+                assert_eq!(reservations, usize::from(fragment));
+                assert_eq!(commit.fragment_span.is_some(), fragment);
+                assert_eq!(
+                    commit.fragment_words,
+                    if fragment { expected_words } else { 0 }
+                );
+                assert_eq!(commit.allocation_words, expected_words);
+                assert!(roots_exact_equal(
+                    &sender,
+                    source_root,
+                    &receiver,
+                    commit.exported_root
+                ));
+                assert_eq!(
+                    receiver.heap_word_observation().young_fragment_words,
+                    commit.fragment_words
+                );
+                if let Some(span) = commit.fragment_span {
+                    let source = LiveB5Source::open(&receiver).unwrap();
+                    literal_area_scan::visit_fragment_allocations(
+                        &source,
+                        &span,
+                        |error| error,
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                }
+                receiver.close();
+            }
 
             let mut fallback_receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
             let fallback = build_root_in(
@@ -1655,7 +1866,6 @@ mod unit_tests {
                 fallback,
             ));
 
-            fast_receiver.close();
             fallback_receiver.close();
         }
 

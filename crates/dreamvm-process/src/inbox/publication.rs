@@ -1654,16 +1654,21 @@ impl PrevalidatedResidentInboxPublication {
                             scan.observe_internal_reference(reference);
                         }
                     };
-                    heap.try_install_portable_small_message(
+                    heap.try_install_portable_small_message_with_fragment_slot(
                         lease,
                         &small,
                         incoming_message_allocation,
+                        &mut reserve_fragment_slot,
                         priority.then_some(&mut ref_event as &mut dyn FnMut([u32; 3])),
                     )
                 };
                 match fast_install {
-                    Ok(Some(word)) => {
-                        payload = word;
+                    Ok(Some(built)) => {
+                        fragment_words = built.fragment_words();
+                        let (span, admissions) =
+                            built.publish_into_with_fragment_span(&mut payload);
+                        fragment_span = span;
+                        literal_area_admissions = admissions;
                         credit.priority_marker_scan = marker_scan;
                         false
                     }
@@ -1792,8 +1797,26 @@ impl PrevalidatedResidentInboxPublication {
                         credit.priority_marker_scan = marker_scan;
                         retirement_incident
                     }
-                    Err(failure) => {
+                    Err(dreamvm_gc::PortableSmallMessageInstallError::Install(failure)) => {
                         return Err(ResidentInboxPublicationInstallFailure::Install(failure));
+                    }
+                    Err(refusal) => {
+                        return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                            failure: match refusal {
+                                dreamvm_gc::PortableSmallMessageInstallError::EncodeFenced =>
+                                    ResidentInboxPublicationRetry::EncodeFenced,
+                                dreamvm_gc::PortableSmallMessageInstallError::FragmentSlotRefused =>
+                                    ResidentInboxPublicationRetry::RootScratchAllocation,
+                                dreamvm_gc::PortableSmallMessageInstallError::Install(_) => unreachable!(),
+                            },
+                            message: restore_prevalidated_message(
+                                credit,
+                                ResidentStagedMessageSource::PortableSmall(small),
+                                token,
+                                priority,
+                                from,
+                            ),
+                        });
                     }
                 }
             }
@@ -2380,19 +2403,31 @@ impl PrevalidatedResidentSignalPublication {
             };
             match owned {
                 ResidentSignalOwnedRoots::PortableSmall(small) => {
-                    let incoming_message_allocation = credit
-                        .accepted_placement
-                        .is_some_and(SelectedMessagePlacement::forces_fragment)
-                        .then(|| dreamvm_term::RegionSetIncomingMessageAllocation::new(0));
-                    let fast_install = heap.try_install_portable_small_message(
+                    let incoming_message_allocation =
+                        Some(dreamvm_term::RegionSetIncomingMessageAllocation::new(
+                            if credit
+                                .accepted_placement
+                                .is_some_and(SelectedMessagePlacement::forces_fragment)
+                            {
+                                0
+                            } else {
+                                usize::MAX
+                            },
+                        ));
+                    let fast_install = heap.try_install_portable_small_message_with_fragment_slot(
                         lease,
                         &small,
                         incoming_message_allocation,
+                        &mut reserve_fragment_slot,
                         None,
                     );
                     retirement_incident = match fast_install {
-                        Ok(Some(word)) => {
-                            outputs[0] = word;
+                        Ok(Some(built)) => {
+                            fragment_words = built.fragment_words();
+                            let (span, admissions) =
+                                built.publish_into_with_fragment_span(&mut outputs[0]);
+                            fragment_span = span;
+                            credit.literal_area_admissions = admissions;
                             false
                         }
                         Ok(None) => {
@@ -2494,8 +2529,24 @@ impl PrevalidatedResidentSignalPublication {
                             credit.literal_area_admissions = admissions;
                             retirement_incident
                         }
-                        Err(failure) => {
+                        Err(dreamvm_gc::PortableSmallMessageInstallError::Install(failure)) => {
                             return Err(ResidentInboxPublicationInstallFailure::Install(failure));
+                        }
+                        Err(refusal) => {
+                            return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                                failure: match refusal {
+                                    dreamvm_gc::PortableSmallMessageInstallError::EncodeFenced =>
+                                        ResidentInboxPublicationRetry::EncodeFenced,
+                                    dreamvm_gc::PortableSmallMessageInstallError::FragmentSlotRefused =>
+                                        ResidentInboxPublicationRetry::RootScratchAllocation,
+                                    dreamvm_gc::PortableSmallMessageInstallError::Install(_) => unreachable!(),
+                                },
+                                recipe: restore_prevalidated_signal(
+                                    credit,
+                                    Some(ResidentSignalOwnedRoots::PortableSmall(small)),
+                                    target,
+                                ),
+                            });
                         }
                     };
                 }
@@ -5322,6 +5373,477 @@ impl Inbox {
 #[cfg(test)]
 mod routed_fragment_tests {
     use super::*;
+
+    fn portable_payload(
+        heap: &mut dreamvm_gc::ProcessHeap,
+        lease: &SchedulerTermLease,
+        atoms: &dreamvm_atom_table::AtomTable,
+        vm: &dreamvm_term::VmIdentityDomain,
+        shape: usize,
+    ) -> (ExecutionWord, dreamvm_term::PortableSmallMessage) {
+        heap.with_term_scope(|mut scope| {
+            let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.small(31)?;
+                let root = match shape {
+                    0 => value,
+                    1 => builder.tuple(&[value, value])?,
+                    2 => builder.cons(value, value)?,
+                    3 => {
+                        let alias = builder.atom(erly_symbols::Atom::known("alias"))?;
+                        let reference = builder.reference(vm.mint_ref([1, 2, 3]).unwrap())?;
+                        let list = builder.cons(alias, reference)?;
+                        let tuple = builder.tuple(&[value])?;
+                        builder.tuple(&[list, tuple])?
+                    }
+                    _ => unreachable!(),
+                };
+                builder.select_result(root)
+            })
+            .unwrap();
+            let (built, _, _, incident) = scope
+                .prepare_term_build(
+                    lease,
+                    plan,
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
+                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    |_| Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts();
+            assert!(!incident);
+            let mut word = scope.nil();
+            built.publish_into(&mut word);
+            (
+                word,
+                scope
+                    .try_detach_portable_small_message(lease, word)
+                    .unwrap(),
+            )
+        })
+    }
+
+    fn warm_portable_receiver(heap: &mut dreamvm_gc::ProcessHeap, lease: &SchedulerTermLease) {
+        heap.with_term_scope(|mut scope| {
+            scope
+                .ensure_young_cursor_capacity_with_inventory(lease, 128, 0, false, |_| {
+                    Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0))
+                })
+                .unwrap_or_else(|_| panic!("an empty receiver admits Young capacity"));
+        });
+    }
+
+    #[test]
+    fn portable_alias_inbox_installs_fitting_heap_and_fragments_without_root_inventory() {
+        for warm in [true, false] {
+            for fragment in [false, true] {
+                for shape in 0..4 {
+                    let atoms = Arc::new(dreamvm_atom_table::AtomTable::default());
+                    let table = crate::ProcessTable::new(Arc::clone(&atoms));
+                    let lease = table.term_domain_lease();
+                    let mut source = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+                    let (original, small) = portable_payload(
+                        &mut source,
+                        lease,
+                        &atoms,
+                        table.identity_domain(),
+                        shape,
+                    );
+                    let words = small.copy_words();
+                    let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+                    if warm {
+                        warm_portable_receiver(&mut heap, lease);
+                    }
+                    let staged = ResidentStagedMessage::from_portable_small(
+                        small,
+                        fragment,
+                        dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
+                            "system",
+                        )),
+                    );
+                    let mode = if fragment {
+                        InboxMessageDataMode::OffHeap
+                    } else {
+                        InboxMessageDataMode::OnHeap
+                    };
+                    let mut inbox = Inbox::new();
+                    let prepared = inbox
+                        .prepare_resident_message_publication(
+                            dreamvm_term::execution_word_proof().nil(),
+                            staged,
+                            mode,
+                        )
+                        .unwrap();
+                    let prepared = inbox
+                        .prevalidate_resident_message_publication(prepared)
+                        .unwrap();
+                    let admissions = Cell::new(0);
+                    let reservations = Cell::new(0);
+                    let committed = heap.with_term_scope(|mut scope| {
+                        let before = scope.committed_allocation_words();
+                        let installed = prepared.install_for_scheduler_terminal_with_fragment_slot(
+                            &mut scope, lease,
+                            if fragment { None } else { Some(dreamvm_term::RegionSetIncomingMessageAllocation::new(usize::MAX)) },
+                            &atoms,
+                            |_| {
+                                assert!(!warm && words > 0, "RootInventory must not run for fitting PortableSmallMessage");
+                                admissions.set(admissions.get() + 1);
+                                Ok::<_, ()>(Rootset::with_capacity(0))
+                            },
+                            || { reservations.set(reservations.get() + 1);
+                                inbox.try_reserve_next_matched_fragment_slot_with_pending(0)
+                                    .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)
+                            },
+                        ).unwrap();
+                        assert_eq!(scope.committed_allocation_words() - before, words as u64);
+                        installed
+                    });
+                    assert_eq!(admissions.get(), usize::from(!warm && words > 0));
+                    assert_eq!(reservations.get(), usize::from(fragment && words > 0));
+                    let SchedulerResidentInboxPostcommitKind::Message {
+                        entry:
+                            InboxEntry::Message {
+                                term,
+                                fragment_words,
+                                fragment_span,
+                                ..
+                            },
+                        ..
+                    } = &committed.kind
+                    else {
+                        panic!("one installed message")
+                    };
+                    assert_eq!(*fragment_words as usize, if fragment { words } else { 0 });
+                    assert_eq!(fragment_span.is_some(), fragment && words > 0);
+                    source.with_term_scope(|mut source| {
+                        heap.with_term_scope(|mut scope| {
+                            scope
+                                .with_term_ref(*term, |right| {
+                                    source
+                                        .with_term_ref(original, |left| {
+                                            assert!(left.exact_equal(&right).unwrap())
+                                        })
+                                        .unwrap()
+                                })
+                                .unwrap();
+                        })
+                    });
+                    inbox
+                        .prepare_scheduler_resident_inbox_postcommit(committed)
+                        .publish();
+                    assert_eq!(inbox.message_len(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn portable_alias_signal_uses_selected_placement_without_root_inventory_on_fit() {
+        for warm in [true, false] {
+            for placement in [
+                None,
+                Some(SelectedMessagePlacement::OnHeapFragment),
+                Some(SelectedMessagePlacement::OffHeapFragment),
+            ] {
+                for shape in 0..4 {
+                    let atoms = Arc::new(dreamvm_atom_table::AtomTable::default());
+                    let table = crate::ProcessTable::new(Arc::clone(&atoms));
+                    let lease = table.term_domain_lease();
+                    let mut source = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+                    let (original, small) = portable_payload(
+                        &mut source,
+                        lease,
+                        &atoms,
+                        table.identity_domain(),
+                        shape,
+                    );
+                    let words = small.copy_words();
+                    let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+                    if warm {
+                        warm_portable_receiver(&mut heap, lease);
+                    }
+                    let mut recipe = ResidentSignalPublicationRecipe::from_portable_small_alias(
+                        table.identity_domain().mint_ref([4, 5, 6]).unwrap(),
+                        small,
+                        dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
+                            "system",
+                        )),
+                        false,
+                    );
+                    recipe.accepted_placement = placement;
+                    let mut inbox = Inbox::new();
+                    let prepared = inbox
+                        .prepare_resident_signal_publication(
+                            dreamvm_term::execution_word_proof().nil(),
+                            recipe,
+                        )
+                        .unwrap();
+                    let prepared = inbox
+                        .prevalidate_resident_signal_publication(prepared)
+                        .unwrap();
+                    let admissions = Cell::new(0);
+                    let reservations = Cell::new(0);
+                    let committed = heap.with_term_scope(|mut scope| {
+                        prepared.install_for_scheduler_terminal_with_fragment_slot(&mut scope, lease, &atoms,
+                            |_| {
+                                assert!(!warm && words > 0, "RootInventory must not run for fitting PortableSmallMessage");
+                                admissions.set(admissions.get() + 1);
+                                Ok::<_, ()>(Rootset::with_capacity(0))
+                            },
+                            || { reservations.set(reservations.get() + 1);
+                                inbox.try_reserve_next_matched_fragment_slot_with_pending(0)
+                                    .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)
+                            },
+                        ).unwrap()
+                    });
+                    let fragment = placement.is_some_and(SelectedMessagePlacement::forces_fragment)
+                        && words > 0;
+                    assert_eq!(admissions.get(), usize::from(!warm && words > 0));
+                    assert_eq!(reservations.get(), usize::from(fragment));
+                    let SchedulerResidentInboxPostcommitKind::Signal { signal, .. } =
+                        &committed.kind
+                    else {
+                        panic!("one installed signal")
+                    };
+                    let Signal::AliasMsg {
+                        msg: message,
+                        message_data,
+                        ..
+                    } = &**signal
+                    else {
+                        panic!("an alias signal")
+                    };
+                    assert_eq!(
+                        message_data.fragment_words as usize,
+                        if fragment { words } else { 0 }
+                    );
+                    assert_eq!(message_data.fragment_span.is_some(), fragment);
+                    source.with_term_scope(|mut source| {
+                        heap.with_term_scope(|mut scope| {
+                            scope
+                                .with_term_ref(message.word(), |right| {
+                                    source
+                                        .with_term_ref(original, |left| {
+                                            assert!(left.exact_equal(&right).unwrap())
+                                        })
+                                        .unwrap()
+                                })
+                                .unwrap();
+                        })
+                    });
+                    inbox
+                        .prepare_scheduler_resident_inbox_postcommit(committed)
+                        .publish();
+                    assert_eq!(inbox.signal_len(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn portable_alias_inbox_refusals_retain_original_message_and_allow_retry() {
+        for fenced in [false, true] {
+            let atoms = Arc::new(dreamvm_atom_table::AtomTable::default());
+            let table = crate::ProcessTable::new(Arc::clone(&atoms));
+            let lease = table.term_domain_lease();
+            let mut source = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+            let (_, small) =
+                portable_payload(&mut source, lease, &atoms, table.identity_domain(), 3);
+            let words = small.copy_words();
+            let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+            warm_portable_receiver(&mut heap, lease);
+            let serial = NonZeroU64::new(1).unwrap();
+            let fence = fenced.then(|| {
+                heap.with_term_scope(|mut scope| scope.arm_encode_fence(lease, serial).unwrap())
+            });
+            let before = heap.observation();
+            let mut inbox = Inbox::new();
+            let staged = ResidentStagedMessage::from_portable_small(
+                small,
+                true,
+                dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+            );
+            let prepared = inbox
+                .prepare_resident_message_publication(
+                    dreamvm_term::execution_word_proof().nil(),
+                    staged,
+                    InboxMessageDataMode::OffHeap,
+                )
+                .unwrap();
+            let prepared = inbox
+                .prevalidate_resident_message_publication(prepared)
+                .unwrap();
+            let refusal = heap.with_term_scope(|mut scope| {
+                prepared.install_for_scheduler_terminal_with_fragment_slot(
+                    &mut scope,
+                    lease,
+                    None,
+                    &atoms,
+                    |_| -> Result<Rootset<'_>, ()> { panic!("refusal must not admit roots") },
+                    || {
+                        assert!(!fenced);
+                        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation)
+                    },
+                )
+            });
+            let Err(ResidentInboxPublicationInstallFailure::RetryMessage { failure, message }) =
+                refusal
+            else {
+                panic!("refusal retains the portable source")
+            };
+            assert!(matches!(
+                (&failure, fenced),
+                (ResidentInboxPublicationRetry::EncodeFenced, true)
+                    | (ResidentInboxPublicationRetry::RootScratchAllocation, false)
+            ));
+            let ResidentStagedMessageSource::PortableSmall(small) = &message.source else {
+                panic!("the original portable carrier survives")
+            };
+            assert_eq!(small.copy_words(), words);
+            assert_eq!(heap.observation(), before);
+            if let Some(claim) = fence {
+                heap.with_term_scope(|mut scope| {
+                    scope.release_encode_fence(lease, serial, &claim).unwrap()
+                });
+            }
+            let prepared = inbox
+                .prepare_resident_message_publication(
+                    dreamvm_term::execution_word_proof().nil(),
+                    message,
+                    InboxMessageDataMode::OffHeap,
+                )
+                .unwrap();
+            let prepared = inbox
+                .prevalidate_resident_message_publication(prepared)
+                .unwrap();
+            let committed = heap.with_term_scope(|mut scope| {
+                prepared
+                    .install_for_scheduler_terminal_with_fragment_slot(
+                        &mut scope,
+                        lease,
+                        None,
+                        &atoms,
+                        |_| -> Result<Rootset<'_>, ()> { panic!("retry must not admit roots") },
+                        || {
+                            inbox
+                                .try_reserve_next_matched_fragment_slot_with_pending(0)
+                                .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)
+                        },
+                    )
+                    .unwrap()
+            });
+            inbox
+                .prepare_scheduler_resident_inbox_postcommit(committed)
+                .publish();
+            assert_eq!(inbox.message_len(), 1);
+        }
+    }
+
+    #[test]
+    fn portable_alias_signal_fence_and_fragment_refusal_preserve_recipe_for_retry() {
+        for fenced in [false, true] {
+            let atoms = Arc::new(dreamvm_atom_table::AtomTable::default());
+            let table = crate::ProcessTable::new(Arc::clone(&atoms));
+            let lease = table.term_domain_lease();
+            let mut source = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+            let (_, small) =
+                portable_payload(&mut source, lease, &atoms, table.identity_domain(), 3);
+            let words = small.copy_words();
+            let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+            warm_portable_receiver(&mut heap, lease);
+            let serial = NonZeroU64::new(1).unwrap();
+            let fence = fenced.then(|| {
+                heap.with_term_scope(|mut scope| scope.arm_encode_fence(lease, serial).unwrap())
+            });
+            let before = heap.observation();
+            let mut inbox = Inbox::new();
+            let mut recipe = ResidentSignalPublicationRecipe::from_portable_small_alias(
+                table.identity_domain().mint_ref([4, 5, 6]).unwrap(),
+                small,
+                dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+                false,
+            );
+            recipe.accepted_placement = Some(SelectedMessagePlacement::OffHeapFragment);
+            let prepared = inbox
+                .prepare_resident_signal_publication(
+                    dreamvm_term::execution_word_proof().nil(),
+                    recipe,
+                )
+                .unwrap();
+            let prepared = inbox
+                .prevalidate_resident_signal_publication(prepared)
+                .unwrap();
+            let refusal = heap.with_term_scope(|mut scope| {
+                prepared.install_for_scheduler_terminal_with_fragment_slot(
+                    &mut scope,
+                    lease,
+                    &atoms,
+                    |_| -> Result<Rootset<'_>, ()> { panic!("refusal must not admit roots") },
+                    || {
+                        assert!(!fenced);
+                        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation)
+                    },
+                )
+            });
+            let Err(ResidentInboxPublicationInstallFailure::RetrySignal { failure, recipe }) =
+                refusal
+            else {
+                panic!("refusal retains the portable signal")
+            };
+            assert!(matches!(
+                (&failure, fenced),
+                (ResidentInboxPublicationRetry::EncodeFenced, true)
+                    | (ResidentInboxPublicationRetry::RootScratchAllocation, false)
+            ));
+            let Some(ResidentSignalOwnedRoots::PortableSmall(small)) = &recipe.roots else {
+                panic!("the original portable carrier survives")
+            };
+            assert_eq!(small.copy_words(), words);
+            assert_eq!(
+                recipe.accepted_placement,
+                Some(SelectedMessagePlacement::OffHeapFragment)
+            );
+            assert_eq!(heap.observation(), before);
+            if let Some(claim) = fence {
+                heap.with_term_scope(|mut scope| {
+                    scope.release_encode_fence(lease, serial, &claim).unwrap()
+                });
+            }
+            let prepared = inbox
+                .prepare_resident_signal_publication(
+                    dreamvm_term::execution_word_proof().nil(),
+                    recipe,
+                )
+                .unwrap();
+            let prepared = inbox
+                .prevalidate_resident_signal_publication(prepared)
+                .unwrap();
+            let committed = heap.with_term_scope(|mut scope| {
+                prepared
+                    .install_for_scheduler_terminal_with_fragment_slot(
+                        &mut scope,
+                        lease,
+                        &atoms,
+                        |_| -> Result<Rootset<'_>, ()> { panic!("retry must not admit roots") },
+                        || {
+                            inbox
+                                .try_reserve_next_matched_fragment_slot_with_pending(0)
+                                .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)
+                        },
+                    )
+                    .unwrap()
+            });
+            inbox
+                .prepare_scheduler_resident_inbox_postcommit(committed)
+                .publish();
+            assert_eq!(inbox.signal_len(), 1);
+        }
+    }
 
     #[test]
     fn inbox_timeout_installs_scalars_directly_and_keeps_capacity_and_priority_fallbacks() {

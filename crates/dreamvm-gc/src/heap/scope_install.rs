@@ -182,29 +182,67 @@ impl ProcessTermScope<'_> {
             .try_detach_portable_small_message(lease, root)
     }
 
-    /// Install a `PortableSmallMessage` directly into the vacant Young tail when
-    /// no encode fence is active and the receiver accepts Heap placement.
+    /// Install a portable message into a fitting Heap or Fragment Young tail.
+    ///
+    /// Immediates require no Fragment slot, regardless of placement. A physical
+    /// capacity miss returns `Ok(None)` without admitting roots or reserving a
+    /// slot, so the caller can prepare its ordinary moving fallback.
+    ///
+    /// # Errors
+    /// Returns an encode-fence or Fragment-slot refusal without mutation, or
+    /// the term owner's destination/storage failure. The message stays borrowed.
     #[doc(hidden)]
-    pub fn try_install_portable_small_message(
+    pub fn try_install_portable_small_message_with_fragment_slot(
         &mut self,
         lease: &SchedulerTermLease,
         message: &dreamvm_term::PortableSmallMessage,
         allocation: Option<dreamvm_term::RegionSetIncomingMessageAllocation>,
+        mut reserve_fragment_slot: impl FnMut() -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
         ref_events: Option<&mut dyn FnMut([u32; 3])>,
-    ) -> Result<Option<ExecutionWord>, RegionSetFragmentInstallFailure> {
+    ) -> Result<Option<ProcessBuiltTerm>, crate::PortableSmallMessageInstallError> {
         if self.is_encode_fenced() {
-            return Ok(None);
+            return Err(crate::PortableSmallMessageInstallError::EncodeFenced);
         }
         let base = self.policy.region_set_binary_vheap_base();
+        let mut slot_refused = false;
         let installed = self
             .region
             .owner_mut()
-            .try_install_portable_small_message(lease, message, allocation, base, ref_events)?;
-        if let Some((word, report)) = installed {
-            self.policy.settle_region_set_install_report(&report);
-            return Ok(Some(word));
+            .try_install_portable_small_message_with_fragment_slot(
+                lease,
+                message,
+                allocation,
+                base,
+                || reserve_fragment_slot().inspect_err(|_| slot_refused = true),
+                ref_events,
+            )
+            .map_err(|failure| {
+                if slot_refused {
+                    crate::PortableSmallMessageInstallError::FragmentSlotRefused
+                } else {
+                    crate::PortableSmallMessageInstallError::Install(failure)
+                }
+            })?;
+        if let Some(commit) = &installed {
+            self.policy
+                .settle_region_set_install_report(&RegionSetFragmentInstallReport {
+                    imported_allocation_words: commit.allocation_words,
+                    exported_roots: 1,
+                    replacement_young_binary_words: commit.replacement_young_binary_words,
+                    replacement_old_binary_words: commit.replacement_old_binary_words,
+                    imported_young_binary_words: 0,
+                    imported_young_binary_leases: 0,
+                    placed_in_fragment: commit.fragment_span.is_some(),
+                });
         }
-        Ok(None)
+        Ok(installed.map(|commit| ProcessBuiltTerm {
+            word: commit.exported_root,
+            fragment_words: commit.fragment_words,
+            fragment_span: commit.fragment_span,
+            cohort_outputs: None,
+            literal_area_admissions: None,
+            _thread_bound: core::marker::PhantomData,
+        }))
     }
 
     /// Install a fitting tuple/cons and empty-map literal cohort without moving roots.

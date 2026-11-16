@@ -244,3 +244,15 @@ pub use node_accounting::GcAccounting;
 pub use observability::{GcObservationSnapshot, reset_gc_observation, take_gc_observation};
 pub use rootset::{RootSlotBuffer, Rootset};
 pub use stats::{GcStats, gc_cost};
+
+/// A nonmoving portable message could not enter its destination scope.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum PortableSmallMessageInstallError {
+    /// An active encode continuation fences destination mutation.
+    EncodeFenced,
+    /// The message carrier cannot retain another Fragment span.
+    FragmentSlotRefused,
+    /// Destination qualification or storage preparation failed.
+    Install(dreamvm_term::RegionSetFragmentInstallFailure),
+}
