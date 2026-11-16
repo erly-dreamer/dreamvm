@@ -2379,6 +2379,126 @@ impl PrevalidatedResidentSignalPublication {
                 owned => owned,
             };
             match owned {
+                ResidentSignalOwnedRoots::PortableSmall(small) => {
+                    let incoming_message_allocation = credit
+                        .accepted_placement
+                        .is_some_and(SelectedMessagePlacement::forces_fragment)
+                        .then(|| dreamvm_term::RegionSetIncomingMessageAllocation::new(0));
+                    let fast_install = heap.try_install_portable_small_message(
+                        lease,
+                        &small,
+                        incoming_message_allocation,
+                        None,
+                    );
+                    retirement_incident = match fast_install {
+                        Ok(Some(word)) => {
+                            outputs[0] = word;
+                            false
+                        }
+                        Ok(None) => {
+                            let prepared_plan = match small.prepare_plan() {
+                                Ok(plan) => plan,
+                                Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                                    return Err(
+                                        ResidentInboxPublicationInstallFailure::RetrySignal {
+                                            failure:
+                                                ResidentInboxPublicationRetry::RootScratchAllocation,
+                                            recipe: restore_prevalidated_signal(
+                                                credit,
+                                                Some(ResidentSignalOwnedRoots::PortableSmall(
+                                                    small,
+                                                )),
+                                                target,
+                                            ),
+                                        },
+                                    );
+                                }
+                                Err(_) => {
+                                    return Err(
+                                        ResidentInboxPublicationInstallFailure::SignalPreparation,
+                                    );
+                                }
+                            };
+                            let mut roots = Some(Vec::new());
+                            let mut plan = Some(prepared_plan);
+                            let installer = match heap.prepare_guarded_owned_term_term_build(
+                                lease,
+                                &mut roots,
+                                &mut plan,
+                                |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                                admit,
+                            ) {
+                                Ok(installer) => installer,
+                                Err(refusal) => {
+                                    use ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+                                    let failure = match refusal {
+                                        PreparationFailure::Inventory(failure) =>
+                                            ResidentInboxPublicationRetry::Inventory(failure),
+                                        PreparationFailure::RootScratchAllocationFailure =>
+                                            ResidentInboxPublicationRetry::RootScratchAllocation,
+                                        PreparationFailure::EncodeFenced =>
+                                            ResidentInboxPublicationRetry::EncodeFenced,
+                                        _ => return Err(ResidentInboxPublicationInstallFailure::SignalPreparation),
+                                    };
+                                    return Err(
+                                        ResidentInboxPublicationInstallFailure::RetrySignal {
+                                            failure,
+                                            recipe: restore_prevalidated_signal(
+                                                credit,
+                                                Some(ResidentSignalOwnedRoots::PortableSmall(
+                                                    small,
+                                                )),
+                                                target,
+                                            ),
+                                        },
+                                    );
+                                }
+                            };
+                            let guarded_install = installer
+                                .into_installer()
+                                .with_incoming_message_allocation(incoming_message_allocation)
+                                .install_message_with_fragment_slot_and_ref_events(
+                                    &mut reserve_fragment_slot,
+                                    None,
+                                );
+                            let commit = match guarded_install {
+                                Ok(commit) => commit,
+                                Err(failure) => {
+                                    if fragment_slot_refused.get() && !failure.retirement_incident {
+                                        let recipe = restore_prevalidated_signal(
+                                            credit,
+                                            Some(ResidentSignalOwnedRoots::PortableSmall(small)),
+                                            target,
+                                        );
+                                        return Err(
+                                            ResidentInboxPublicationInstallFailure::RetrySignal {
+                                                failure: ResidentInboxPublicationRetry::RootScratchAllocation,
+                                                recipe,
+                                            },
+                                        );
+                                    }
+                                    return Err(ResidentInboxPublicationInstallFailure::Install(
+                                        failure,
+                                    ));
+                                }
+                            };
+                            let (built, _objects, _words, retirement_incident) =
+                                commit.into_parts();
+                            let built = built.into_single_publication().map_err(|_| {
+                                ResidentInboxPublicationInstallFailure::SignalPreparation
+                            })?;
+                            fragment_words = built.fragment_words();
+                            let (span, admissions) =
+                                built.publish_into_with_fragment_span(&mut outputs[0]);
+                            fragment_span = span;
+                            credit.literal_area_admissions = admissions;
+                            retirement_incident
+                        }
+                        Err(failure) => {
+                            return Err(ResidentInboxPublicationInstallFailure::Install(failure));
+                        }
+                    };
+                }
                 ResidentSignalOwnedRoots::Cohort(owned) => {
                     let mut owned = Some(owned);
                     let fast = heap.try_install_nonmoving_owned_inbox_cohort(

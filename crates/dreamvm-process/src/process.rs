@@ -4466,6 +4466,7 @@ enum DeferredMessageRecipe {
     Signal(ResidentSignalFoldSnapshot),
     Message,
     NativeRecipe(crate::inbox::ResidentMessageBuildRecipe),
+    PortableSmall(dreamvm_term::PortableSmallMessage),
 }
 
 struct DeferredSignalMessageBuilder {
@@ -4532,6 +4533,28 @@ impl dreamvm_error::DeferredMessageBuilder for DeferredSignalMessageBuilder {
                     })
                 }
                 .map(|plan| ResidentSignalFoldMessagePlan { plan, root_count })
+                .map_err(|_| ())
+            }
+            DeferredMessageRecipe::PortableSmall(small) => {
+                // Selected sends publish a payload cohort, while unselected
+                // folds retain the deferred receiver's one-message tuple.
+                if self.selected_send {
+                    dreamvm_term::PreparedTermBuildCohortPlan::build(0, |builder, _| {
+                        let payload = small.build_into(builder)?;
+                        builder.select_cohort_results(&[payload])
+                    })
+                    .map(|plan| plan.into_transaction_plan())
+                } else {
+                    PreparedTermBuildPlan::build(0, |builder, _| {
+                        let payload = small.build_into(builder)?;
+                        let output = builder.tuple(&[payload])?;
+                        builder.select_result(output)
+                    })
+                }
+                .map(|plan| ResidentSignalFoldMessagePlan {
+                    plan,
+                    root_count: 0,
+                })
                 .map_err(|_| ())
             }
             DeferredMessageRecipe::NativeRecipe(recipe) => recipe
@@ -9002,7 +9025,13 @@ impl Process {
         let ResidentSignalFoldSource::Staged(recipe) = holder.signal else {
             unreachable!()
         };
-        let (roles, purpose) = recipe.into_deferred_message_parts();
+        let (roles, purpose, small) = recipe.into_deferred_message_parts();
+        // Alias liveness and priority are already settled by the fold. Only
+        // payload construction changes; the original slot, placement and
+        // receive trace remain in the same deferred entry.
+        if let Some(small) = small {
+            builder.recipe = DeferredMessageRecipe::PortableSmall(small);
+        }
         let DeferredSignalMessageRoots::Owned {
             roles: builder_roles,
             ..
@@ -17411,6 +17440,258 @@ mod migration_tests {
         let mut roles = Vec::new();
         process.visit_execution_roots_mut(|kind, _| roles.push(kind));
         assert_eq!(roles, vec![ProcessExecutionRootKind::InboxSignalExitReason]);
+    }
+
+    fn portable_alias_payload(
+        heap: &mut ProcessHeap,
+        lease: &SchedulerTermLease,
+    ) -> dreamvm_term::PortableSmallMessage {
+        heap.with_term_scope(|mut scope| {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.small(31)?;
+                let payload = builder.tuple(&[value])?;
+                builder.select_result(payload)
+            })
+            .unwrap();
+            let (built, _, _, incident) = scope
+                .prepare_term_build(
+                    lease,
+                    plan,
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
+                    |_| -> Result<dreamvm_term::AtomIndex, Infallible> { unreachable!() },
+                    |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts();
+            assert!(!incident);
+            let mut payload = scope.nil();
+            built.publish_into(&mut payload);
+            scope
+                .try_detach_portable_small_message(lease, payload)
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn portable_alias_install_keeps_payload_root_category() {
+        let (admission, lease, _term_owner, _runtime_owner) = process_admission();
+        let (mut process, mut heap) = admission.into_parts();
+        let small = portable_alias_payload(&mut heap, &lease);
+        let alias = process.identity_domain.mint_ref([1, 2, 3]).unwrap();
+        let recipe = ResidentSignalPublicationRecipe::from_portable_small_alias(
+            alias,
+            small,
+            dreamvm_resources::SelectedMessageFrom::Process(process.pid.clone()),
+            false,
+        );
+        let prepared = process
+            .prepare_resident_signal_publication(heap.with_term_scope(|scope| scope.nil()), recipe)
+            .unwrap();
+        let prevalidated = process
+            .inbox
+            .prevalidate_resident_signal_publication(prepared)
+            .unwrap();
+        let atoms = dreamvm_atom_table::AtomTable::default();
+        let postcommit = heap.with_term_scope(|mut scope| {
+            prevalidated
+                .install_for_scheduler_terminal(&mut scope, &lease, &atoms, |_| {
+                    Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0))
+                })
+                .unwrap()
+        });
+        assert_eq!(
+            process
+                .prepare_scheduler_resident_inbox_postcommit(postcommit)
+                .publish(),
+            (false, 0)
+        );
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::InboxSignalAliasMessage),
+            1
+        );
+    }
+
+    #[test]
+    fn portable_alias_fragment_refusal_preserves_recipe_for_retry() {
+        let (admission, lease, _term_owner, _runtime_owner) = process_admission();
+        let (mut process, mut heap) = admission.into_parts();
+        let small = portable_alias_payload(&mut heap, &lease);
+        let alias = process.identity_domain.mint_ref([1, 2, 3]).unwrap();
+        let mut recipe = ResidentSignalPublicationRecipe::from_portable_small_alias(
+            alias,
+            small,
+            dreamvm_resources::SelectedMessageFrom::Process(process.pid.clone()),
+            false,
+        );
+        recipe.set_selected_alias_fragment_mode(crate::InboxMessageDataMode::OffHeap);
+        let atoms = dreamvm_atom_table::AtomTable::default();
+        for refuse in [true, false] {
+            let prepared = process
+                .prepare_resident_signal_publication(
+                    heap.with_term_scope(|scope| scope.nil()),
+                    recipe,
+                )
+                .unwrap();
+            let prevalidated = process
+                .inbox
+                .prevalidate_resident_signal_publication(prepared)
+                .unwrap();
+            let result = heap.with_term_scope(|mut scope| {
+                prevalidated.install_for_scheduler_terminal_with_fragment_slot(
+                    &mut scope,
+                    &lease,
+                    &atoms,
+                    |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                    || {
+                        if refuse {
+                            Err(RegionSetTermBuildRejection::Allocation)
+                        } else {
+                            process
+                                .try_reserve_next_inbox_fragment_slot()
+                                .map_err(|_| RegionSetTermBuildRejection::Allocation)
+                        }
+                    },
+                )
+            });
+            if refuse {
+                let Err(crate::inbox::ResidentInboxPublicationInstallFailure::RetrySignal {
+                    recipe: retained,
+                    ..
+                }) = result
+                else {
+                    panic!("Fragment refusal must return the portable alias recipe");
+                };
+                assert_eq!(retained.deferred_message_root_count(), 1);
+                assert_eq!(
+                    retained.accepted_placement.unwrap().mode(),
+                    crate::InboxMessageDataMode::OffHeap
+                );
+                recipe = retained;
+                assert_eq!(process.inbox.signal_len(), 0);
+            } else {
+                process
+                    .prepare_scheduler_resident_inbox_postcommit(result.unwrap())
+                    .publish();
+                let Some(Signal::AliasMsg { message_data, .. }) = process.next_signal(false) else {
+                    panic!("one retry publishes the original alias signal");
+                };
+                assert_eq!(message_data.data_mode, crate::InboxMessageDataMode::OffHeap);
+                assert_eq!(message_data.fragment_words, 2);
+                assert!(message_data.fragment_span.is_some());
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_portable_alias_retains_selected_cohort_and_fragment_mode() {
+        for mode in [
+            None,
+            Some(crate::InboxMessageDataMode::OnHeap),
+            Some(crate::InboxMessageDataMode::OffHeap),
+        ] {
+            let (admission, lease, _term_owner, _runtime_owner) = process_admission();
+            let (mut process, mut heap) = admission.into_parts();
+            let small = portable_alias_payload(&mut heap, &lease);
+            let alias = process.identity_domain.mint_ref([1, 2, 3]).unwrap();
+            let from = dreamvm_resources::SelectedMessageFrom::Process(process.pid.clone());
+            let mut recipe = ResidentSignalPublicationRecipe::from_portable_small_alias(
+                alias,
+                small,
+                from.clone(),
+                true,
+            );
+            if let Some(mode) = mode {
+                recipe.set_selected_alias_fragment_mode(mode);
+            }
+            let generation = core::num::NonZeroU64::new(1).unwrap();
+            let request = ResidentSignalFoldRequest { generation };
+            let marker = process
+                .inbox
+                .prepare_arrival_signal_fold_marker(generation)
+                .unwrap();
+            process.rare_mut().resident_signal_fold = Some(ResidentSignalFoldHolder {
+                request,
+                signal: ResidentSignalFoldSource::Staged(recipe),
+                timer_pauses: None,
+            });
+            process.inbox.publish_arrival_signal_fold_marker(marker);
+            process
+                .defer_alias_signal_fold_message(request, true, from, Vec::new())
+                .unwrap();
+            assert!(process.resident_signal_fold_request().is_none());
+            let entry = process
+                .rare_opt()
+                .unwrap()
+                .deferred_message_builders
+                .values()
+                .next()
+                .unwrap();
+            assert_eq!(entry.accepted_fragment_mode(), mode);
+            assert_eq!(entry.term_root_count(), 0);
+            assert!(entry.owned_inputs().unwrap().is_empty());
+            assert!(entry.monitor_flush.is_none());
+            let (plan, roots, _, disposition) = entry.prepare_selected().unwrap().into_parts();
+            assert!(roots.is_empty());
+            assert_eq!(
+                disposition,
+                dreamvm_error::DeferredMessageBuildDisposition::CompleteSignal {
+                    has_trace_label: false
+                }
+            );
+            heap.with_term_scope(|mut scope| {
+                let (built, _, _, incident) = scope
+                    .prepare_term_build(
+                        &lease,
+                        plan,
+                        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                            0,
+                            Box::new([]),
+                        )
+                        .unwrap(),
+                        |_| -> Result<dreamvm_term::AtomIndex, Infallible> { unreachable!() },
+                        |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .into_parts();
+                assert!(!incident);
+                let mut payload = scope.nil();
+                if mode.is_some() {
+                    let (cohort, _) = built.into_cohort_and_fragment_span().unwrap();
+                    assert_eq!(cohort.len(), 1, "selected aliases return a payload cohort");
+                    cohort
+                        .into_values()
+                        .next()
+                        .unwrap()
+                        .publish_into(&mut payload);
+                } else {
+                    let _admissions = scope
+                        .unpack_built_tuple_into_slice(built, std::slice::from_mut(&mut payload))
+                        .unwrap();
+                }
+                scope
+                    .with_term_ref(payload, |value| {
+                        assert_eq!(value.tuple_arity().unwrap(), Some(1));
+                        assert_eq!(
+                            value
+                                .with_tuple_element(0, |child| child.as_small())
+                                .unwrap(),
+                            Some(Some(31))
+                        );
+                    })
+                    .unwrap();
+            });
+        }
     }
 
     #[test]

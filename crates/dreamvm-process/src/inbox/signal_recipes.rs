@@ -20,7 +20,8 @@ pub struct ResidentSignalPublicationRecipe {
 
 /// Owned roles retained by one staged resident signal.
 ///
-/// Ordinary producers keep the one-backing cohort law. A deferred owner-exit
+/// Portable small alias messages carry a source-free recipe. Other ordinary
+/// producers keep the one-backing cohort law. A deferred owner-exit
 /// replacement is the sole exception: it combines a newly detached reason
 /// with the already frozen sequential-trace label without cloning or viewing
 /// either graph. Destination installation consumes that pair through the
@@ -29,6 +30,7 @@ pub struct ResidentSignalPublicationRecipe {
 pub(super) enum ResidentSignalOwnedRoots {
     Cohort(OwnedTermCohort),
     Batch(Vec<OwnedTerm>),
+    PortableSmall(dreamvm_term::PortableSmallMessage),
     ExitReasonAndTrace { reason: OwnedTerm, label: OwnedTerm },
 }
 
@@ -559,6 +561,27 @@ impl PreparedTwoRootSignal {
 }
 
 impl ResidentSignalPublicationRecipe {
+    /// Prepare an untraced alias payload without detached term owners.
+    #[doc(hidden)]
+    #[must_use = "a portable alias payload must prepare, stage, or retire"]
+    pub fn from_portable_small_alias(
+        alias: Ref,
+        small: dreamvm_term::PortableSmallMessage,
+        from: dreamvm_resources::SelectedMessageFrom,
+        priority: bool,
+    ) -> Self {
+        Self {
+            roots: Some(ResidentSignalOwnedRoots::PortableSmall(small)),
+            kind: ResidentSignalRecipeKind::AliasMessage {
+                alias,
+                from,
+                token: ResidentStagedSeqTrace::Reset,
+                priority,
+            },
+            accepted_placement: None,
+        }
+    }
+
     pub(crate) fn selected_send_alias_shape(&self) -> (&Ref, bool) {
         let ResidentSignalRecipeKind::AliasMessage {
             alias, priority, ..
@@ -645,6 +668,9 @@ impl ResidentSignalPublicationRecipe {
                 .next()
                 .expect("an abnormal exit owns its reason")),
             Some(ResidentSignalOwnedRoots::ExitReasonAndTrace { reason, label: _ }) => Ok(reason),
+            Some(ResidentSignalOwnedRoots::PortableSmall(_)) => {
+                unreachable!("an abnormal exit never carries a portable small alias payload")
+            }
             None => unreachable!("an admitted abnormal exit owns its reason"),
         }
     }
@@ -719,11 +745,18 @@ impl ResidentSignalPublicationRecipe {
         Ok(())
     }
 
-    pub(crate) fn into_deferred_message_parts(self) -> (Vec<OwnedTerm>, ResidentStagedSeqTrace) {
-        let roles = match self.roots {
-            None => Vec::new(),
-            Some(ResidentSignalOwnedRoots::Cohort(cohort)) => cohort.into_exact_terms(),
-            Some(ResidentSignalOwnedRoots::Batch(roles)) => roles,
+    pub(crate) fn into_deferred_message_parts(
+        self,
+    ) -> (
+        Vec<OwnedTerm>,
+        ResidentStagedSeqTrace,
+        Option<dreamvm_term::PortableSmallMessage>,
+    ) {
+        let (roles, recipe) = match self.roots {
+            None => (Vec::new(), None),
+            Some(ResidentSignalOwnedRoots::Cohort(cohort)) => (cohort.into_exact_terms(), None),
+            Some(ResidentSignalOwnedRoots::Batch(roles)) => (roles, None),
+            Some(ResidentSignalOwnedRoots::PortableSmall(small)) => (Vec::new(), Some(small)),
             Some(ResidentSignalOwnedRoots::ExitReasonAndTrace { .. }) => {
                 unreachable!("fold roles normalize before source transit")
             }
@@ -740,7 +773,7 @@ impl ResidentSignalPublicationRecipe {
                 unreachable!("system tasks retain their original pending request holder")
             }
         };
-        (roles, token)
+        (roles, token, recipe)
     }
 
     pub(crate) fn deferred_message_root_count(&self) -> usize {
@@ -883,6 +916,7 @@ impl ResidentSignalPublicationRecipe {
         let observed = roots.as_ref().map_or(0, |roots| match roots {
             ResidentSignalOwnedRoots::Cohort(cohort) => cohort.len(),
             ResidentSignalOwnedRoots::Batch(roots) => roots.len(),
+            ResidentSignalOwnedRoots::PortableSmall(_) => 1,
             ResidentSignalOwnedRoots::ExitReasonAndTrace { .. } => 2,
         });
         if observed != expected {
@@ -1531,8 +1565,9 @@ impl ResidentSignalPublicationRecipe {
                         drop(old_reason);
                         label
                     }
-                    ResidentSignalOwnedRoots::Batch(_) => {
-                        unreachable!("an owner-exit recipe never owns an alias root batch")
+                    ResidentSignalOwnedRoots::Batch(_)
+                    | ResidentSignalOwnedRoots::PortableSmall(_) => {
+                        unreachable!("an owner-exit recipe never owns an alias payload")
                     }
                 };
                 self.roots = Some(ResidentSignalOwnedRoots::ExitReasonAndTrace {

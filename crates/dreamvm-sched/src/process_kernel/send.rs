@@ -737,20 +737,37 @@ fn try_dispatcher_routed_send(
     const DETACH_WORK_LIMIT: usize = 512;
     assert!(retirement.borrow().is_none());
     let lease = context.state.term_domain_lease();
-    if alias.is_none()
-        && let Some(small) = source.try_detach_portable_small_message(lease, message)
-    {
+    if let Some(small) = source.try_detach_portable_small_message(lease, message) {
         let words = small.copy_words();
         let from = dreamvm_resources::SelectedMessageFrom::Process(sender.clone());
-        let staged =
-            dreamvm_process::ResidentStagedMessage::from_portable_small(small, priority, from);
-        let mut delivery = match route.prepare_user_message_recover(staged) {
-            Ok(delivery) => delivery,
-            Err((_route, message)) => {
-                let mut held = FittingSendRetirement::default();
-                held.message = Some(message);
-                *retirement.borrow_mut() = Some((sender.clone(), held));
-                return false;
+        let mut delivery = if let Some(alias) = alias {
+            let recipe =
+                dreamvm_process::ResidentSignalPublicationRecipe::from_portable_small_alias(
+                    alias.clone(),
+                    small,
+                    from,
+                    priority,
+                );
+            match route.prepare_signal_recipe_recover(recipe) {
+                Ok(delivery) => delivery,
+                Err((_route, recipe)) => {
+                    let mut held = FittingSendRetirement::default();
+                    held.recipe = Some(recipe);
+                    *retirement.borrow_mut() = Some((sender.clone(), held));
+                    return false;
+                }
+            }
+        } else {
+            let staged =
+                dreamvm_process::ResidentStagedMessage::from_portable_small(small, priority, from);
+            match route.prepare_user_message_recover(staged) {
+                Ok(delivery) => delivery,
+                Err((_route, message)) => {
+                    let mut held = FittingSendRetirement::default();
+                    held.message = Some(message);
+                    *retirement.borrow_mut() = Some((sender.clone(), held));
+                    return false;
+                }
             }
         };
         let pending_monitor = match context.prepare_message_pending_monitor(&mut delivery) {
@@ -766,7 +783,7 @@ fn try_dispatcher_routed_send(
         let committed = match context.commit_selected_message_with_pending_monitor(
             delivery,
             None,
-            priority,
+            alias.is_some() || priority,
             || Some(()),
             &mut accepted,
         ) {
@@ -791,7 +808,7 @@ fn try_dispatcher_routed_send(
         if let Some(mode) = accepted {
             *copy_debit = Some(selected_message_copy_debit(
                 words,
-                None,
+                alias,
                 priority,
                 mode == dreamvm_process::InboxMessageDataMode::OffHeap,
                 true,
@@ -1022,7 +1039,7 @@ fn qualify_current_for_fitting_effect(context: &mut ResidentCallbackContext<'_, 
         .unwrap_or(false)
 }
 
-#[cfg(all(test, feature = "beam", feature = "test-observability"))]
+#[cfg(all(test, feature = "beam"))]
 fn retire_empty_current_action(context: &mut ResidentCallbackContext<'_, '_>) {
     context.residents.with_current_scope(|current| {
         if !current.has_current_pending_action()
@@ -2176,3 +2193,286 @@ pub(crate) fn try_commit_owner_local_direct_message(
 #[cfg(all(test, feature = "beam", feature = "test-observability"))]
 #[path = "send_tests.rs"]
 mod fitting_tests;
+
+#[cfg(all(test, feature = "beam"))]
+mod portable_alias_tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Reply {
+        AliasList,
+        Map,
+    }
+
+    #[test]
+    fn routed_portable_alias_replies_preserve_delivery_drop_and_copy_debit() {
+        std::thread::Builder::new()
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                for reply in [Reply::AliasList, Reply::Map] {
+                    for off_heap in [false, true] {
+                        for deactivate in [false, true] {
+                            exercise_alias_reply(reply, off_heap, deactivate);
+                        }
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn exercise_alias_reply(reply: Reply, off_heap: bool, deactivate: bool) {
+        let primary =
+            crate::Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new())
+                .unwrap();
+        let mut schedulers = crate::SchedulerSet::build(primary, 2).into_schedulers();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "selected_send_destinations",
+        ))
+        .unwrap();
+        let lowered = dreamvm_ir::lower(
+            &beam,
+            schedulers[0].arc_environment().bifs.bif_table.as_ref(),
+        )
+        .unwrap();
+        let module = schedulers[0]
+            .activate_portable_module(Arc::new(lowered))
+            .unwrap();
+        let mut spawn = |home: usize| {
+            let scheduler = &mut schedulers[home];
+            let pid = scheduler.spawn_activated_module(
+                Arc::clone(&module),
+                crate::EntryPoint {
+                    function: scheduler.atom_table().intern("receive_one").unwrap(),
+                    args: Vec::new(),
+                },
+                SpawnOpts {
+                    message_queue_data_off_heap: Some(home == 1 && off_heap),
+                    ..SpawnOpts::default()
+                },
+            );
+            let mut waiting = false;
+            for _ in 0..32 {
+                if matches!(scheduler.run_one(), crate::RunResult::Waiting(ref owner) if owner == &pid)
+                {
+                    waiting = true;
+                    break;
+                }
+            }
+            assert!(waiting, "the real fixture parks before delivery");
+            pid
+        };
+        let receiver = spawn(1);
+        let sender = spawn(0);
+        let kernel = &mut schedulers[0].kernel;
+        assert_eq!(kernel.state.resolve_home(&receiver), Some(1));
+        let alias = kernel.state.mint_ref();
+        assert!(kernel.state.insert_alias(alias.clone(), receiver.clone()));
+        let expected = match reply {
+            Reply::AliasList => erly_etf::Term::Tuple(vec![
+                erly_etf::Term::List {
+                    elements: vec![erly_etf::Term::Atom(erly_symbols::Atom::known("alias"))],
+                    tail: Box::new(erly_etf::Term::Reference(alias.to_erly())),
+                },
+                erly_etf::Term::Tuple(vec![erly_etf::Term::Float(1.5.try_into().unwrap()); 17]),
+            ]),
+            Reply::Map => erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Reference(alias.to_erly()),
+                erly_etf::Term::Map(vec![(
+                    erly_etf::Term::SmallInteger(7),
+                    erly_etf::Term::SmallInteger(31),
+                )]),
+            ]),
+        };
+        let retirement = std::cell::RefCell::new(None);
+        let mut retained = None;
+        let mut cleanup_spare = Some(PreparedResidentTerminalCleanupOwner::try_new().unwrap());
+        let mut lease = kernel.residents.lease_pid(&sender).unwrap().unwrap();
+        lease
+            .with_active_beam(|scope| {
+                let (_, mut source, _, resident) = scope.into_parts();
+                let mut context = ResidentCallbackContext {
+                    state: &mut kernel.state,
+                    residents: ResidentAccess::Current(resident),
+                    current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
+                    pending_selected_timer_delivery: None,
+                };
+                retire_empty_current_action(&mut context);
+                let term_lease = context.state.term_domain_lease();
+                assert_eq!(source.observation().young_len, 0);
+                let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                    let reference = builder.reference(alias.clone())?;
+                    let (tag, payload) = match reply {
+                        Reply::AliasList => {
+                            let atom = builder.atom(erly_symbols::Atom::known("alias"))?;
+                            let tag = builder.cons(atom, reference)?;
+                            let fields = (0..17)
+                                .map(|_| builder.float(1.5))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            (tag, builder.tuple(&fields)?)
+                        }
+                        Reply::Map => {
+                            let key = builder.small(7)?;
+                            let value = builder.small(31)?;
+                            (reference, builder.singleton_map(key, value)?)
+                        }
+                    };
+                    let message = builder.tuple(&[tag, payload])?;
+                    builder.select_result(message)
+                })
+                .unwrap();
+                // The parked fresh fixture has only immediate execution roots.
+                let (built, _, _, incident) = source
+                    .prepare_term_build(
+                        term_lease,
+                        plan,
+                        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                            0,
+                            Box::new([]),
+                        )
+                        .unwrap(),
+                        |atom: erly_symbols::Atom| context.state.atom_table().intern(atom.as_str()),
+                        |_| {
+                            Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(
+                                0,
+                            ))
+                        },
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .into_parts();
+                assert!(!incident);
+                let mut message = source.nil();
+                built.publish_into(&mut message);
+                let small = source.try_detach_portable_small_message(term_lease, message);
+                assert_eq!(small.is_some(), matches!(reply, Reply::AliasList));
+                // Price the original graph through the ordinary selected detach
+                // authority, independently of the portable carrier's copy price.
+                let mut detach = source
+                    .start_selected_send_cohort_detach(
+                        term_lease,
+                        vec![message],
+                        vec![dreamvm_term::SelectedSendCopyRole::PayloadLitopt],
+                    )
+                    .unwrap();
+                let mut ready = false;
+                for _ in 0..32 {
+                    if matches!(
+                        source
+                            .advance_owned_term_cohort_detach_with_budget(
+                                term_lease,
+                                &mut detach,
+                                512
+                            )
+                            .result
+                            .unwrap(),
+                        dreamvm_gc::ProcessOwnedTermCohortDetachProgress::Ready
+                    ) {
+                        ready = true;
+                        break;
+                    }
+                }
+                assert!(ready, "the bounded ordinary copy control completes");
+                let cohort = source
+                    .finish_owned_term_cohort_detach(term_lease, &mut detach)
+                    .result
+                    .unwrap();
+                let (words, token) = detach
+                    .take_selected_send_copy_observation()
+                    .unwrap()
+                    .try_into_unretained_copy_words()
+                    .unwrap();
+                assert!(token.is_none());
+                if let Some(small) = small {
+                    assert_eq!(small.copy_words(), words);
+                }
+                drop((cohort, detach));
+                let route = context
+                    .state
+                    .prepare_resident_delivery_route(&receiver)
+                    .unwrap()
+                    .unwrap();
+                let containment = prepare_dispatcher_effect_containment(
+                    &mut context,
+                    &sender,
+                    &mut kernel.host_attachments,
+                    &mut kernel.fibers,
+                    &mut cleanup_spare,
+                    &mut retained,
+                )
+                .unwrap();
+                let mut debit = None;
+                assert!(try_dispatcher_routed_send(
+                    &mut context,
+                    containment,
+                    &mut source,
+                    route,
+                    &sender,
+                    Some(&alias),
+                    false,
+                    message,
+                    &mut debit,
+                    &retirement,
+                ));
+                if matches!(reply, Reply::AliasList) {
+                    assert!(
+                        debit.unwrap() > 0,
+                        "the alias envelope crosses the copy-debit boundary"
+                    );
+                }
+                assert_eq!(
+                    debit,
+                    Some(selected_message_copy_debit(
+                        words,
+                        Some(&alias),
+                        false,
+                        off_heap,
+                        true
+                    ))
+                );
+                assert!(retirement.borrow().is_none());
+            })
+            .unwrap();
+        lease.finish_parked();
+        drop(retained);
+        if deactivate {
+            assert_eq!(kernel.state.remove_alias(&alias), Some(receiver.clone()));
+        }
+        let mut delivered = None;
+        for _ in 0..128 {
+            match schedulers[1].run_one() {
+                crate::RunResult::Exited(pid, _, value) if pid == receiver => {
+                    delivered = Some(value);
+                    break;
+                }
+                crate::RunResult::Exception(pid, error) if pid == receiver => {
+                    panic!("alias receiver failed: {reply:?}, off_heap={off_heap}: {error:?}");
+                }
+                _ => {}
+            }
+        }
+        if deactivate {
+            assert!(
+                delivered.is_none(),
+                "deactivation before receiver fold drops the reply"
+            );
+            schedulers[1]
+                .kernel
+                .with_resident(&receiver, |process| {
+                    assert_eq!(process.inbox.message_len(), 0);
+                    assert!(!process.has_pending_signals());
+                })
+                .expect("the receiver remains parked after dropping the reply");
+        } else {
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(
+                    delivered.expect("the original receive fixture returns the reply")
+                )
+                .unwrap(),
+                expected,
+            );
+        }
+    }
+}

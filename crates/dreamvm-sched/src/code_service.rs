@@ -748,6 +748,41 @@ impl PreparedModuleCache {
             .cloned()
     }
 
+    // Launcher paths put Elixir ahead of OTP kernel; ordinary Erlang paths
+    // put kernel first even when Elixir is available for later demand loads.
+    fn code_path_leads_with_elixir(path: &CodePath) -> bool {
+        for entry in path.get_path() {
+            if entry.file_name().is_none_or(|name| name != "ebin") {
+                continue;
+            }
+            let Some(app) = entry.parent().and_then(|parent| parent.file_name()) else {
+                continue;
+            };
+            let Some(app) = app.to_str() else {
+                continue;
+            };
+            if app == "elixir" || app.starts_with("elixir-") {
+                return true;
+            }
+            if app == "kernel" || app.starts_with("kernel-") {
+                return false;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn maybe_prewarm_for_boot_path(
+        self: &Arc<Self>,
+        path: &CodePath,
+        bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
+    ) {
+        if Self::code_path_leads_with_elixir(path)
+            && !self.elixir_prewarmed.swap(true, Ordering::AcqRel)
+        {
+            self.prewarm_modules(path, ELIXIR_STARTUP_PREWARM_COHORT, bif_table);
+        }
+    }
+
     pub(crate) fn maybe_prewarm_for_trigger(
         self: &Arc<Self>,
         path: &CodePath,
@@ -2571,6 +2606,7 @@ fn prepare_operation(
             }
         }
         CodeServiceOperation::BootEnsureModulesLoaded { modules, .. } => {
+            prepared_cache.maybe_prewarm_for_boot_path(&path, &bif_table);
             let mut seen = HashSet::new();
             let unloaded = {
                 let server = code_server_lock!(code_server, observation, observation_kind);
@@ -6363,6 +6399,93 @@ mod tests {
             &dreamvm_bif_erlang::BifTable::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn prewarm_boot_path_selects_elixir_only_before_kernel() {
+        for (dirs, expected) in [
+            (
+                vec![
+                    "/opt/elixir/lib/elixir/ebin",
+                    "/opt/otp/lib/kernel-10.2/ebin",
+                ],
+                true,
+            ),
+            (
+                vec![
+                    "/opt/otp/lib/kernel-10.2/ebin",
+                    "/opt/elixir/lib/elixir/ebin",
+                ],
+                false,
+            ),
+            (
+                vec![
+                    ".",
+                    "/opt/elixir/lib/elixir-1.19/ebin/",
+                    "/opt/otp/lib/kernel/ebin",
+                ],
+                true,
+            ),
+            (
+                vec![
+                    "/opt/otp/lib/kernel/ebin",
+                    "/opt/elixir/lib/elixir-1.19/ebin",
+                ],
+                false,
+            ),
+            (vec!["/opt/elixir/lib/elixir", "/opt/demo/ebin"], false),
+            (
+                vec!["/opt/elixir/lib/elixir_ls/ebin", "/opt/otp/lib/kernel/ebin"],
+                false,
+            ),
+            (vec![], false),
+        ] {
+            let path = CodePath::from_dirs(dirs.iter().map(PathBuf::from));
+            assert_eq!(
+                PreparedModuleCache::code_path_leads_with_elixir(&path),
+                expected,
+                "{dirs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prewarm_boot_path_queues_once_and_shares_elixir_trigger_guard() {
+        let names: Vec<_> = ELIXIR_STARTUP_PREWARM_COHORT
+            .iter()
+            .map(|name| format!("lib/elixir/ebin/{name}.beam"))
+            .collect();
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), b"unused".as_slice()))
+            .collect();
+        let archive = prewarm_archive(&entries);
+        let elixir = PathBuf::from(archive.root()).join("lib/elixir/ebin");
+        let kernel = PathBuf::from("/opt/otp/lib/kernel-10.2/ebin");
+        let mut path = CodePath::from_dirs([kernel.clone(), elixir.clone()]);
+        path.add_embedded_archive(archive);
+        let cache = Arc::new(PreparedModuleCache::default());
+        let bifs = Arc::new(dreamvm_bif_erlang::BifTable::new());
+        cache.maybe_prewarm_for_boot_path(&path, &bifs);
+        cache.assert_no_prewarm_for_test();
+        // Retain jobs for deterministic inspection instead of starting workers.
+        cache.state.lock().unwrap().workers = PREWARM_WORKERS;
+        path.set_path(vec![elixir, kernel]);
+        cache.maybe_prewarm_for_boot_path(&path, &bifs);
+        cache.maybe_prewarm_for_boot_path(&path, &bifs);
+        cache.maybe_prewarm_for_trigger(&path, &Atom::from_utf8(b"elixir").unwrap(), &bifs);
+        let mut state = cache.state.lock().unwrap();
+        assert_eq!(state.candidates, ELIXIR_STARTUP_PREWARM_COHORT.len());
+        assert_eq!(
+            state
+                .pending
+                .iter()
+                .map(|job| job.module.as_str())
+                .collect::<Vec<_>>(),
+            ELIXIR_STARTUP_PREWARM_COHORT
+        );
+        assert!(cache.elixir_prewarmed.load(Ordering::Acquire));
+        state.workers = 0;
     }
 
     #[test]
