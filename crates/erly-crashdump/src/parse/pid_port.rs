@@ -121,6 +121,98 @@ pub fn parse_link_list(raw: &str, local_node: &Atom) -> (Vec<Pid>, Vec<MonitorTa
     (links, monitors)
 }
 
+/// Parse outgoing monitors without assigning remote pids to the local node.
+pub(crate) fn parse_link_monitors(
+    raw: &str,
+    local_node: &Atom,
+    sections: &crate::index::SectionIndex<'_>,
+) -> Vec<crate::types::LinkMonitor> {
+    use crate::types::{LinkMonitor, LinkMonitorTarget, RefKey};
+    let raw = raw.trim();
+    let inner = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    let mut monitors = Vec::new();
+    for entry in split_link_entries(inner) {
+        let Some(rest) = entry
+            .trim()
+            .strip_prefix("{to,")
+            .and_then(|s| s.strip_suffix('}'))
+        else {
+            continue;
+        };
+        let Some((target, reference)) = rest.rsplit_once(',') else {
+            continue;
+        };
+        if !reference.starts_with("#Ref<") || !reference.ends_with('>') {
+            continue;
+        }
+        let target = if let Some(named) = target.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+        {
+            let Some((name, node)) = named.split_once(',') else {
+                continue;
+            };
+            let (Some(name), Some(node)) = (parse_monitor_atom(name), parse_monitor_atom(node))
+            else {
+                continue;
+            };
+            LinkMonitorTarget::Name { name, node }
+        } else {
+            let Some(pid) = target.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+                continue;
+            };
+            let mut parts = pid.splitn(3, '.');
+            let (Some(channel), Some(id), Some(serial)) = (
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+            ) else {
+                continue;
+            };
+            let node = if channel == 0 {
+                Some(local_node.clone())
+            } else {
+                ["visible_node", "hidden_node", "not_connected"]
+                    .iter()
+                    .flat_map(|tag| sections.sections_by_tag(tag))
+                    .find(|s| s.id.and_then(|id| id.parse::<u32>().ok()) == Some(channel))
+                    .and_then(|s| std::str::from_utf8(sections.body_at(s)).ok())
+                    .and_then(super::distribution::peer_name_text)
+                    .and_then(parse_monitor_atom)
+            };
+            match node {
+                Some(node) => {
+                    LinkMonitorTarget::Pid(Pid::new(node, id, serial, CRASHDUMP_CREATION))
+                }
+                None => LinkMonitorTarget::Unresolved {
+                    channel,
+                    id,
+                    serial,
+                },
+            }
+        };
+        monitors.push(LinkMonitor {
+            target,
+            reference: reference.to_owned(),
+            key: RefKey::from_text(reference, local_node),
+        });
+    }
+    monitors
+}
+
+fn parse_monitor_atom(raw: &str) -> Option<Atom> {
+    if raw.starts_with('\'') {
+        let (name, rest) = erly_symbols::parse_atom_name(raw)?;
+        if !rest.is_empty() {
+            return None;
+        }
+        Atom::from_str(&name).ok()
+    } else {
+        Atom::from_str(raw).ok()
+    }
+}
+
 /// Split a link-list inner string on ", " boundaries, but only when the
 /// comma is at bracket depth 0.  This prevents splitting inside tuple
 /// elements like `{to,<0.1.0>,#Ref<0.0.0.1>}`.

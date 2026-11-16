@@ -263,6 +263,27 @@ impl<'a> CrashDump<'a> {
         Some(crate::parse::proc_stack::parse_stack_registers(body))
     }
 
+    /// Read outgoing monitors, preserving references and resolving pid channels.
+    /// Returns `None` when no process section exists, or an empty list when
+    /// the section has no outgoing monitors.
+    pub fn link_monitors(&self, pid_str: &str) -> Option<Vec<LinkMonitor>> {
+        let section = self
+            .sections
+            .sections_by_tag("proc")
+            .iter()
+            .find(|s| s.id == Some(pid_str))?;
+        let body = std::str::from_utf8(self.sections.body_at(section)).unwrap_or("");
+        let raw = body
+            .lines()
+            .find_map(|line| line.strip_prefix("Link list: "))
+            .unwrap_or("");
+        Some(crate::parse::pid_port::parse_link_monitors(
+            raw,
+            &self.local_node_atom,
+            &self.sections,
+        ))
+    }
+
     /// Stream every `=proc_heap:Pid` section, calling `f` with each
     /// decoded heap and its associated parse warnings.
     ///
@@ -1358,6 +1379,42 @@ impl RefKey {
             ids,
         }
     }
+}
+
+/// An outgoing process monitor from a link-list `{to,...}` entry.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkMonitor {
+    /// Process or registered name being monitored.
+    pub target: LinkMonitorTarget,
+    /// Reference text, verbatim.
+    pub reference: String,
+    /// Local reference key, absent for remote channels or placeholders.
+    pub key: Option<RefKey>,
+}
+
+/// A monitored process, with its node resolved when the dump names it.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkMonitorTarget {
+    /// Pid on the local node or a node named by a distribution section.
+    Pid(erly_symbols::Pid),
+    /// Pid whose channel has no named node in this dump.
+    Unresolved {
+        /// Distribution channel.
+        channel: u32,
+        /// Process id.
+        id: u32,
+        /// Process serial.
+        serial: u32,
+    },
+    /// Registered name and its node.
+    Name {
+        /// Registered name.
+        name: erly_symbols::Atom,
+        /// Node of the registered name.
+        node: erly_symbols::Atom,
+    },
 }
 
 /// One anonymous-fun entry from a `=fun` section.

@@ -175,6 +175,7 @@ impl<'a> CrashDump<'a> {
     /// via callback with `(T, Vec<ParseWarning>)`. `load_all_terms`
     /// populates every term-section field and accumulates warnings into
     /// `CrashDump::parse_warnings`.
+    pub fn link_monitors(&self, pid_str: &str) -> Option<Vec<LinkMonitor>>;
     pub fn stack_registers(&self, pid_str: &str) -> Option<StackRegisters>;
     pub fn parse_proc_heap(&self, pid_str: &str) -> Option<(ProcessHeap, Vec<ParseWarning>)>;
     pub fn iter_proc_heaps<F: FnMut(ProcessHeap, Vec<ParseWarning>)>(&self, f: F);
@@ -1048,3 +1049,15 @@ reverses OTP's written id words, rejecting remote channels and all-zero
 placeholders. `from_ref(&Ref) -> RefKey` pads the encoded words with zeros.
 Creation is absent from the text and is excluded from equality. The crate
 re-exports `Ref` alongside the other identity types.
+
+### Monitor references
+
+`LinkMonitor { target: LinkMonitorTarget, reference: String, key:
+Option<RefKey> }` retains outgoing process monitors. `LinkMonitorTarget`
+is `Pid(Pid)`, `Unresolved { channel: u32, id: u32, serial: u32 }`, or
+`Name { name: Atom, node: Atom }`. Nonzero pid channels resolve through
+the matching visible, hidden or not-connected section's `Name:` line;
+a missing name leaves the pid unresolved, never local. Existing
+`ProcessEntry.monitors` remains unchanged. Malformed entries, ports
+and incoming monitors are skipped. Missing process sections return
+`None`; sections without outgoing monitors return an empty list.

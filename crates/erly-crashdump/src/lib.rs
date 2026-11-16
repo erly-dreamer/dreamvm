@@ -116,11 +116,12 @@ pub use parse::term::{parse_heap_entry, parse_inline_term};
 pub use types::{
     AllocatorInfo, AtomTable, BinaryData, CrashDump, CrashDumpHeader, DirtyRunQueue,
     DirtySchedulerInfo, DirtySchedulerType, DistributionSummary, EtsTableEntry, EtsTableSummary,
-    FunEntry, HeapEntry, LiteralArea, LoadedModuleEntry, LoadedModulesSummary, MapData, MemoryInfo,
-    MfaArgs, MfaArgsKind, MonitorTarget, ParseWarning, PersistentTermEntry, PortEntry, PortFlag,
-    PortState, PortSummary, ProcessDictionary, ProcessEntry, ProcessHeap, ProcessMessages,
-    ProcessStack, ProcessState, ProcessSummary, RefKey, SavedCall, SchedulerInfo, StackFrame,
-    StackRegister, StackRegisters, TermValue, TimerEntry, VHeapUnused, WarningTag,
+    FunEntry, HeapEntry, LinkMonitor, LinkMonitorTarget, LiteralArea, LoadedModuleEntry,
+    LoadedModulesSummary, MapData, MemoryInfo, MfaArgs, MfaArgsKind, MonitorTarget, ParseWarning,
+    PersistentTermEntry, PortEntry, PortFlag, PortState, PortSummary, ProcessDictionary,
+    ProcessEntry, ProcessHeap, ProcessMessages, ProcessStack, ProcessState, ProcessSummary, RefKey,
+    SavedCall, SchedulerInfo, StackFrame, StackRegister, StackRegisters, TermValue, TimerEntry,
+    VHeapUnused, WarningTag,
 };
 
 use std::str::FromStr;

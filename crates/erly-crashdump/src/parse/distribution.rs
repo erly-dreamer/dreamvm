@@ -86,13 +86,7 @@ fn extract_peer_name(
         // OTP format: channel integer as ID; read Name: from body.
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).expect("sub-slice of validated source");
-        for line in body.lines() {
-            let line = line.trim_end_matches('\r');
-            if let Some(name_str) = line.strip_prefix("Name: ") {
-                return parse_node_name(name_str.trim(), tag, warnings);
-            }
-        }
-        return None;
+        return peer_name_text(body).and_then(|name| parse_node_name(name, tag, warnings));
     }
 
     // Older / synthetic fixture format: ID is the node name.
@@ -119,4 +113,13 @@ fn parse_node_name(
             None
         }
     }
+}
+
+/// Read the node name stored in a numeric-channel distribution section.
+pub(crate) fn peer_name_text(body: &str) -> Option<&str> {
+    body.lines().find_map(|line| {
+        line.trim_end_matches('\r')
+            .strip_prefix("Name: ")
+            .map(str::trim)
+    })
 }

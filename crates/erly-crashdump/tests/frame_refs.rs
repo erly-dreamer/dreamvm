@@ -124,3 +124,70 @@ fn reference_keys_match_external_word_order() {
         assert!(RefKey::from_text(text, &node).is_none(), "{text}");
     }
 }
+
+#[test]
+fn monitor_references_resolve_remote_channels() {
+    use erly_crashdump::{Atom, LinkMonitorTarget, MonitorTarget, RefKey};
+    let dump = from_bytes(include_bytes!("fixtures/frame-refs.dump")).unwrap();
+    let monitors = dump.link_monitors("<0.186.0>").unwrap();
+    assert_eq!(monitors.len(), 1);
+    let reference = "#Ref<0.0.23811.1208664848.1816723457.166320>";
+    assert_eq!(monitors[0].reference, reference);
+    assert_eq!(
+        monitors[0].key,
+        RefKey::from_text(reference, dump.local_node())
+    );
+    let local = erly_crashdump::Pid::new(dump.local_node().clone(), 120, 0, 1);
+    assert_eq!(monitors[0].target, LinkMonitorTarget::Pid(local.clone()));
+    assert_eq!(
+        dump.processes.processes[0].monitors,
+        vec![MonitorTarget::Pid(local)]
+    );
+    assert!(dump.link_monitors("<0.999.0>").is_none());
+    let source = std::str::from_utf8(include_bytes!("fixtures/frame-refs.dump")).unwrap();
+    let source = source.replace(reference, "#Ref<5.1.2.3>").replace(
+        "{to,<0.120.0>,",
+        "{to,{ledger,'other@host'},#Ref<0.3.2.1>}, {to,<5.120.0>,",
+    );
+    for tag in ["visible_node", "hidden_node", "not_connected"] {
+        let source = source.replace("=end", &format!("={tag}:5\nName: other@host\n=end"));
+        let dump = from_bytes(source.as_bytes()).unwrap();
+        let monitors = dump.link_monitors("<0.186.0>").unwrap();
+        assert_eq!(monitors.len(), 2);
+        assert_eq!(
+            monitors[0].target,
+            LinkMonitorTarget::Name {
+                name: Atom::known("ledger"),
+                node: Atom::known("other@host")
+            }
+        );
+        assert_eq!(
+            monitors[1].target,
+            LinkMonitorTarget::Pid(erly_crashdump::Pid::new(
+                Atom::known("other@host"),
+                120,
+                0,
+                1
+            ))
+        );
+        assert!(monitors[1].key.is_none());
+        assert_eq!(monitors[1].reference, "#Ref<5.1.2.3>");
+    }
+    let dump = from_bytes(source.as_bytes()).unwrap();
+    assert_eq!(
+        dump.link_monitors("<0.186.0>").unwrap()[1].target,
+        LinkMonitorTarget::Unresolved {
+            channel: 5,
+            id: 120,
+            serial: 0
+        }
+    );
+    let source = source.replace("Link list:", "Ignored:");
+    assert!(
+        from_bytes(source.as_bytes())
+            .unwrap()
+            .link_monitors("<0.186.0>")
+            .unwrap()
+            .is_empty()
+    );
+}
