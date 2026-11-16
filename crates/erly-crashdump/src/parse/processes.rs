@@ -4,8 +4,8 @@ use std::str::FromStr;
 
 use erly_symbols::{Atom, MonitorTarget};
 
+use super::parse_optional_num_or_warn;
 use super::pid_port::{parse_link_list, parse_mfa, parse_pid};
-use super::{parse_num_or_warn, parse_optional_num_or_warn};
 use crate::types::{
     ParseWarning, ProcessEntry, ProcessState, ProcessSummary, SavedCall, VHeapUnused, WarningTag,
 };
