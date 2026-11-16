@@ -295,10 +295,9 @@ impl OtpFixture {
 
         let node_specs = &spec.node_specs;
 
-        // Phase 1 + 2 + 3 (under FIXTURE_START_LOCK): allocate ports,
+        // Phase 1 + 2 + 3 (under FIXTURE_START_LOCK): choose the epmd port,
         // spawn EPMD, spawn all erl children. Hold the lock through all
-        // spawns to keep port allocation atomic relative to other
-        // concurrent fixture starts. Each node boots from its own spec
+        // spawns to limit concurrent boot work in this process. Each node boots from its own spec
         // verbatim -- otp_version, cookie, eval, net_ticktime, extra_pa,
         // companion library, and TLS all flow through.
         let (epmd, spawned_nodes) = {
@@ -308,21 +307,13 @@ impl OtpFixture {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-            let epmd_port = match crate::free_port() {
-                Ok(p) => p,
-                Err(e) => {
-                    return fixture_unavailable_cluster(
-                        otp_version,
-                        format!("failed to allocate epmd port: {e}"),
-                    );
-                }
-            };
-            let epmd = match EpmdGuard::start_with_version(epmd_port, otp_version) {
+            let epmd = match crate::spawn_epmd_with_retries(otp_version) {
                 Some(e) => e,
                 None => {
                     return fixture_unavailable_cluster(otp_version, "failed to spawn shared epmd");
                 }
             };
+            let epmd_port = epmd.port();
 
             let mut spawned: Vec<SpawnedNode> = Vec::with_capacity(spec.size());
             for ns in node_specs {

@@ -146,9 +146,7 @@ pub fn elixirc_available() -> bool;
 /// place the Elixir ebin directory on the peer's code path via `extra_pa`.
 pub fn elixir_ebin_path() -> Option<String>;
 
-/// Ephemeral `epmd -daemon -port <port>` child. Spawned with
-/// `start(port)`; killed via `epmd -kill` plus `Child::kill`
-/// on `Drop`.
+/// Owns one foreground epmd child, killed by PID and reaped on Drop.
 pub struct EpmdGuard { /* private */ }
 
 impl EpmdGuard {
@@ -254,34 +252,10 @@ impl OtpNodeSpec {
 
 /// A booted-and-ready epmd + erl pair.
 ///
-/// Within a single test binary, every `OtpFixture::start` call shares
-/// one `epmd` daemon via a per-binary
-/// `SHARED_EPMD: OnceLock<SharedEpmd>` (initialised under
-/// `FIXTURE_START_LOCK`; subsequent calls reuse it). `SharedEpmd` has two
-/// regimes:
-///
-/// - `External(port)`: under `xtask preflight`, the internal
-///   `erly-test-epmd` coordinator has already spawned ONE daemon and
-///   written its port to a port file. The first `start` reads that file
-///   (via `erly_test_epmd::read_port_file`) and, if a live EPMD answers
-///   the `port_please` probe, borrows the port WITHOUT owning the daemon
-///   -- `xtask preflight` kills it on exit. This collapses the per-run
-///   EPMD-spawn count to O(1).
-/// - `Owned(EpmdGuard)`: plain `cargo test`, or any coordinator failure
-///   (port file absent, malformed, stale, or unreachable). The harness
-///   spawns its own daemon exactly as before -- the bulletproof fallback.
-///   The `EpmdGuard`'s `Drop` is dead code for a `static` (Rust does not
-///   run `Drop` on statics at exit) and `epmd -daemon` reparents to init,
-///   so an owned daemon leaks for the process lifetime. That leak is now
-///   BOUNDED: preflight (the high-volume path) takes the `External`
-///   branch, and plain `cargo test` leaks at most one daemon per binary.
-///
-/// Individual fixtures do NOT own an `EpmdGuard`. The cluster path
-/// (`OtpFixture::start_cluster`) is excluded: `OtpClusterFixture` owns
-/// its own per-cluster `EpmdGuard` -- a genuinely short-lived,
-/// stack-scoped guard whose `Drop` DOES fire -- for cluster-scoped
-/// isolation.
-pub struct OtpFixture { /* private; holds OtpNodeGuard, no EpmdGuard */ }
+/// Each single-node fixture owns its foreground epmd. Cluster members
+/// share the cluster's guard. Drop kills and reaps nodes before epmd.
+pub struct OtpFixture { /* private; holds OtpNodeGuard and EpmdGuard */ }
+
 
 impl OtpFixture {
     /// Boot erl per `spec`, registering it at the per-binary shared
@@ -750,12 +724,16 @@ pub fn mock_peer_info() -> erly_erldist::PeerInfo;
    - Was racy on a slow machine (cluster's variant used
      500ms; CI nodes occasionally needed more).
 2. **Process cleanup.** `Drop` order on `OtpFixture` is
-   `_node` first (kills `erl`), then `_epmd` (sends
-   `epmd -kill`, then `Child::kill`). Field declaration
+   `_node` first (kills and reaps `erl`), then `_epmd` (kills
+   and reaps its foreground child by PID). Field declaration
    order is load-bearing here: Rust drops fields top to
    bottom, and the harness declares `_node` before `_epmd`
    to enforce the order. Killing `epmd` last keeps the
    dist port reachable while the node shuts down.
+   Nodes bind their own distribution port and register it with epmd.
+   They receive `ERL_EPMD_PORT` and `-start_epmd false`, so they never
+   start an unowned daemon. Epmd startup retries with a fresh port if
+   its child exits, including when another process took the port.
 3. **Toolchain absence is `None`, not a failure.** The pre-
    consolidation helpers all returned silently when `epmd` or
    `erl` were missing; `OtpFixture::start` preserves that

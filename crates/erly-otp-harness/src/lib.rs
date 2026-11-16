@@ -7,8 +7,8 @@
 //! inherited from the workspace); depend on it as a
 //! `[dev-dependencies]` entry.
 //!
-//! [`OtpFixture::start`] boots a fresh `erl` node pinned to a
-//! per-binary shared `epmd`, polls EPMD until the node has registered,
+//! [`OtpFixture::start`] boots a fresh `erl` node with its own
+//! foreground `epmd`, polls EPMD until the node has registered,
 //! waits for `kernel` and `stdlib` to enter the running set, and
 //! exposes the connection primitives (cookie, dist port, handshake
 //! identity) a test needs to talk to the peer over the Erlang
@@ -35,7 +35,7 @@
 //! EPMD (Erlang Port Mapper Daemon) is the lookup service every BEAM
 //! node registers with at startup so peers can discover the dist port
 //! for a given node name. `erl` is the BEAM interpreter. Booting a
-//! node for a test means picking a free port for EPMD, another for the
+//! node for a test means picking a free port for EPMD, letting OTP bind its own
 //! dist listener, spawning both processes, then waiting until the node
 //! shows up in EPMD's table before connecting. This crate owns that
 //! lifecycle; the test connects via [`erly_erldist_blocking`] and
@@ -74,10 +74,8 @@
 //!
 //! Blocking std I/O. Each fixture holds `erl` and `epmd` child
 //! processes and tears them down on `Drop`. [`OtpFixture`] is `Send`
-//! but not `Sync`; one fixture per test. Within a single test binary
-//! every [`OtpFixture::start`] call shares one `epmd` daemon for the
-//! binary's lifetime; the cluster path ([`OtpFixture::start_cluster`])
-//! owns its own EPMD for cluster-scoped isolation.
+//! but not `Sync`; one fixture per test. Each single-node fixture owns
+//! its epmd; a cluster owns one epmd for its members.
 //!
 //! Feature flags:
 //! - `mock` - gates the `mock` module (`mock::MockAdapter`) and the
@@ -91,93 +89,15 @@
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::PathBuf;
-use std::process::{Child, Command};
-use std::sync::{Mutex, OnceLock};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub use erly_rpc::{LocalCaller, Rpc};
 
-// Serialise fixture start across threads within the same test binary.
-//
-// `free_port()` has a TOCTOU window: the port is released between the
-// TcpListener::bind probe and the subsequent epmd/erl bind. When several
-// tests start their OtpFixtures concurrently, two probes can observe the
-// same port, causing EPMD bind conflicts or node drops during handshake.
-// Holding this lock for the duration of OtpFixture::start eliminates the
-// race at the cost of serialising fixture creation (startup is ~100ms; the
-// overhead is negligible compared to the test run time).
+// Serialise fixture startup within one process to limit concurrent boot work.
 pub(crate) static FIXTURE_START_LOCK: Mutex<()> = Mutex::new(());
-
-// Per-binary shared EPMD instance.
-//
-// Every `OtpFixture::start` call in this test binary reuses this single
-// EPMD daemon. With N fixtures per binary and M test binaries running in
-// parallel, the naive per-fixture model spawned O(N*M) EPMD daemons each
-// competing for a free port; this static drops the per-binary spawn count
-// to O(M).
-//
-// `xtask preflight` reduces it further to O(1): it runs `xtask test-epmd
-// start` before the test stage, spawning ONE daemon and writing its port
-// to a workspace-rooted port file owned by the internal `erly-test-epmd`
-// coordinator crate. The `Owned` / `External` split below records which
-// regime a binary is in:
-//
-// - `External(port)`: the coordinator's port file was present and a live
-//   EPMD answered on it. We borrow the port and DO NOT own the daemon --
-//   `xtask preflight` kills it explicitly on exit. No guard is stored, so
-//   nothing here ever tries to kill a daemon we did not spawn.
-// - `Owned(EpmdGuard)`: no coordinator (plain `cargo test`, or the port
-//   file was absent / stale / unreadable / unreachable). We spawn our own
-//   daemon -- the historical behaviour. The guard's `Drop` is dead code
-//   for a `static`: Rust does not run `Drop` on statics at process exit,
-//   and `epmd -daemon` double-forks and reparents to init, so an owned
-//   daemon survives the binary. That leak is now BOUNDED, because
-//   preflight (the high-volume path) takes the `External` branch; a plain
-//   `cargo test` leaks at most one daemon per binary, reclaimed by the
-//   next `epmd -kill` or reboot. The `EpmdGuard` type is retained because
-//   the cluster path ([`OtpFixture::start_cluster`]) holds a genuinely
-//   short-lived, stack-scoped guard whose `Drop` DOES fire.
-//
-// Initialisation is serialised by `FIXTURE_START_LOCK`.
-pub(crate) static SHARED_EPMD: OnceLock<SharedEpmd> = OnceLock::new();
-
-/// The per-binary shared EPMD: either coordinator-owned (borrowed) or
-/// self-spawned. See [`SHARED_EPMD`] for the two regimes.
-#[derive(Debug)]
-pub(crate) enum SharedEpmd {
-    /// We spawned this daemon. The guard would kill it on `Drop`, but as a
-    /// `static` it never drops -- a bounded leak; see [`SHARED_EPMD`].
-    Owned(EpmdGuard),
-    /// A coordinator (`xtask test-epmd start`) owns the daemon; we borrow
-    /// only its port and must never kill it.
-    External(u16),
-}
-
-impl SharedEpmd {
-    /// The port the shared daemon is listening on.
-    pub(crate) fn port(&self) -> u16 {
-        match self {
-            SharedEpmd::Owned(guard) => guard.port(),
-            SharedEpmd::External(port) => *port,
-        }
-    }
-}
-
-/// Borrow the coordinator's shared EPMD if one is live.
-///
-/// Reads the port from the `erly-test-epmd` coordinator's port file and
-/// probes it with our existing `port_please` probe. Returns `Some(port)`
-/// only when the file parses AND a live EPMD answers; ANY failure returns
-/// `None`, yielding the historical spawn-own behaviour. This is the
-/// bulletproof fallback: a broken, stale, or absent coordinator degrades
-/// every test to exactly what it did before the coordinator existed.
-/// Plain `cargo test` (no coordinator) has no port file, so this always
-/// returns `None` there.
-fn external_shared_epmd() -> Option<u16> {
-    let port = erly_test_epmd::read_port_file()?;
-    probe_epmd_bound(port).then_some(port)
-}
 
 use erly_app_runtime_blocking::{AppRuntimeClient, AppRuntimeClientError};
 use erly_epmd_blocking::PortResponse;
@@ -680,72 +600,46 @@ pub fn elixir_ebin_path() -> Option<String> {
     }
 }
 
-/// Ephemeral `epmd -daemon -port <port>` child. Killed via
-/// `epmd -kill` plus `Child::kill` on `Drop`.
+/// Owns one foreground epmd child. Drop kills it by PID and reaps it.
+/// A guard never borrows or stops another process's epmd.
 #[derive(Debug)]
 pub struct EpmdGuard {
     child: Child,
     port: u16,
-    otp_version: Option<String>,
 }
 
 impl EpmdGuard {
-    /// Spawn `epmd -daemon -port <port>`. Returns `None` if the spawn
-    /// itself fails (e.g. `epmd` not on PATH). The caller is expected
-    /// to follow up with `poll_epmd_for_node` (or any equivalent
-    /// EPMD round trip) to confirm the daemon is listening; this
-    /// constructor does not block on readiness.
+    /// Start an owned epmd and wait for it to answer on `port`.
     pub fn start(port: u16) -> Option<Self> {
         let otp_version = selected_otp_version();
         Self::start_with_version(port, otp_version.as_deref())
     }
 
-    /// Spawn `epmd` for an explicit OTP version.
-    ///
-    /// After spawning, probes the daemon via a `port_please` query to
-    /// confirm it successfully bound to `port`. Returns `None` when:
-    /// - the spawn itself fails (e.g. `epmd` not on PATH),
-    /// - the post-spawn liveness probe cannot establish a TCP connection
-    ///   within 200 ms -- indicating that another process already owns
-    ///   `port` and our daemon silently failed to bind (the double-fork
-    ///   in `epmd -daemon` hides the `EADDRINUSE` from our `Child`).
-    ///
-    /// A probe that CONNECTS successfully (returning `NotFound` for the
-    /// sentinel name) is considered healthy regardless of which epmd
-    /// process owns the socket -- the caller retries with a fresh port
-    /// if `None` is returned, so the common cross-binary collision case
-    /// (both processes pick the same free port) surfaces here and
-    /// resolves on retry.
+    /// Start a foreground epmd for the selected toolchain.
+    /// Returns `None` if spawning fails, the child exits (including a
+    /// taken port), or it does not answer within two seconds.
     pub fn start_with_version(port: u16, otp_version: Option<&str>) -> Option<Self> {
-        // `-relaxed_command_check` lets the `epmd -port P -kill` in `Drop`
-        // succeed even when a node is still (transiently) registered. Without
-        // it, `-kill` refuses while a node is alive, and since `epmd -daemon`
-        // double-forks (our `Child` is the already-exited launcher, so
-        // `Child::kill` is a no-op), the daemon would leak. See the Drop impl.
         let child = otp_command_for(otp_version, "epmd")
-            .arg("-relaxed_command_check")
-            .arg("-daemon")
             .arg("-port")
             .arg(port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let guard = Self {
-            child,
-            port,
-            otp_version: otp_version.map(str::to_string),
-        };
-        // Probe that epmd is actually accepting connections on `port`.
-        // `epmd -daemon` double-forks: our Child is the already-exited
-        // launcher, so we cannot detect a bind failure from the exit status.
-        // If another process already owns `port`, epmd silently exits without
-        // binding; the probe catches this by failing to connect.
-        if probe_epmd_bound(port) {
-            Some(guard)
-        } else {
-            // Drop the guard (runs `epmd -kill` + child cleanup) and signal
-            // failure to the caller so it can retry with a fresh port.
-            None
+        let mut guard = Self { child, port };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if guard.child.try_wait().ok()?.is_some() {
+                return None;
+            }
+            if probe_epmd_bound(port) {
+                thread::sleep(Duration::from_millis(50));
+                return guard.child.try_wait().ok()?.is_none().then_some(guard);
+            }
+            thread::sleep(Duration::from_millis(20));
         }
+        None
     }
 
     /// The port this epmd instance is listening on.
@@ -756,11 +650,6 @@ impl EpmdGuard {
 
 impl Drop for EpmdGuard {
     fn drop(&mut self) {
-        let _ = otp_command_for(self.otp_version.as_deref(), "epmd")
-            .arg("-port")
-            .arg(self.port.to_string())
-            .arg("-kill")
-            .output();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -1030,7 +919,7 @@ impl OtpNodeSpec {
 ///
 /// Field order matters for `Drop`: Rust drops fields top-to-bottom.
 /// `_node` is first so the `erl` child is killed before any EPMD
-/// daemon, which keeps the dist port alive while the node shuts down.
+/// child, which keeps the dist port alive while the node shuts down.
 /// `_companion_tempdir` and `_tls_conf_tempdir` are declared last so
 /// they drop AFTER `_node`: the booted `erl` process loads
 /// `erly_companion.beam` into memory at boot (so companion cleanup
@@ -1039,19 +928,11 @@ impl OtpNodeSpec {
 /// `ssl_dist.conf` for its lifetime (so the file must stay on disk
 /// until after the node process exits).
 ///
-/// `_epmd` is `None` in both the single-node path and the cluster
-/// member path. In the single-node path, the EPMD daemon is owned by
-/// the per-binary `SHARED_EPMD` static for the process lifetime;
-/// individual fixtures do not own it and do not kill it on `Drop`.
-/// In the cluster path, `OtpClusterFixture` owns the shared
-/// `EpmdGuard` and kills it after all nodes drop.
+/// Single-node fixtures own their epmd. Cluster members leave `_epmd`
+/// empty because the cluster owns it and drops it after all nodes.
 #[derive(Debug)]
 pub struct OtpFixture {
     pub(crate) _node: OtpNodeGuard,
-    /// Always `None` for single-node fixtures (EPMD is owned by
-    /// `SHARED_EPMD`). `None` for cluster members too (owned by
-    /// `OtpClusterFixture`). Field kept for symmetry with the cluster
-    /// construction path in `cluster.rs`.
     pub(crate) _epmd: Option<EpmdGuard>,
     pub(crate) epmd_port: u16,
     pub(crate) node_name: String,
@@ -1081,7 +962,7 @@ pub struct OtpFixture {
     pub(crate) _tls_conf_tempdir: Option<tempfile::TempDir>,
 }
 
-/// Spawn a fresh `epmd` daemon with retries.
+/// Spawn a fresh foreground `epmd` with retries.
 ///
 /// Tries up to `EPMD_START_RETRIES` times, each time allocating a fresh
 /// free port via `free_port()`. Returns `Some(guard)` on the first
@@ -1180,7 +1061,8 @@ fn node_command(spec: &OtpNodeSpec, epmd_port: u16) -> Command {
         .arg("-setcookie")
         .arg(&spec.cookie)
         .arg("-noshell")
-        .arg("-noinput");
+        .arg("-noinput")
+        .args(["-start_epmd", "false"]);
     if let Some(secs) = spec.net_ticktime {
         cmd.arg("-kernel").arg("net_ticktime").arg(secs.to_string());
     }
@@ -1197,6 +1079,16 @@ mod node_command_tests {
         let args: Vec<_> = cmd.get_args().collect();
         assert!(!args.contains(&std::ffi::OsStr::new("inet_dist_listen_min")));
         assert!(!args.contains(&std::ffi::OsStr::new("inet_dist_listen_max")));
+    }
+    #[test]
+    fn a_node_command_points_at_its_epmd_and_starts_none() {
+        let cmd = node_command(&OtpNodeSpec::new("owned"), 12345);
+        assert!(
+            cmd.get_envs().any(|(key, value)| key == "ERL_EPMD_PORT"
+                && value == Some(std::ffi::OsStr::new("12345")))
+        );
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args.windows(2).any(|pair| pair == ["-start_epmd", "false"]));
     }
 }
 
@@ -1355,9 +1247,6 @@ pub(crate) fn assemble_node_fixture(
 
     Ok(OtpFixture {
         _node: node_guard,
-        // The EPMD daemon is owned by the per-binary `SHARED_EPMD` static
-        // (single-node path) or by `OtpClusterFixture` (cluster path);
-        // individual fixtures never own it.
         _epmd: None,
         epmd_port,
         node_name,
@@ -1384,12 +1273,8 @@ impl OtpFixture {
     /// is set) panic instead, so a broken release row cannot silently
     /// pass.
     ///
-    /// Within a single test binary, all `OtpFixture::start` calls share
-    /// one `epmd` daemon (see `SHARED_EPMD`). The daemon is spawned on
-    /// the first call and reused for every subsequent call in the same
-    /// binary; the `Drop` of individual fixtures no longer kills `epmd`.
-    /// The cluster path ([`OtpFixture::start_cluster`]) is excluded: it
-    /// owns its own `EpmdGuard` for cluster-scoped isolation.
+    /// Each fixture owns its foreground epmd and drops it after its node.
+    /// Cluster fixtures instead own one epmd for all cluster members.
     pub fn start(spec: &OtpNodeSpec) -> Option<Self> {
         if !epmd_available_for(spec.otp_version.as_deref())
             || !erl_available_for(spec.otp_version.as_deref())
@@ -1407,56 +1292,21 @@ impl OtpFixture {
         let _guard = FIXTURE_START_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Obtain (or initialise) the per-binary shared EPMD instance.
-        //
-        // First call: `SHARED_EPMD` is empty. `FIXTURE_START_LOCK` prevents a
-        // concurrent thread from racing here -- by the time the lock is
-        // released, either the OnceLock is set or we return `None`.
-        //
-        // Coordinator handshake: if `xtask test-epmd start` wrote a live port
-        // file, borrow that daemon (`External`, no guard -> we never kill it).
-        // Every failure mode -- file absent, unreadable, malformed, or the
-        // liveness probe failing -- falls through to spawning our own daemon
-        // (`Owned`), exactly as before the coordinator existed. Plain
-        // `cargo test` (no port file) always spawns-own.
-        //
-        // Subsequent calls: `SHARED_EPMD` is already set; read the port and
-        // proceed without spawning.
-        //
-        // The cluster path bypasses this static entirely; it spawns its own
-        // `EpmdGuard` inside `start_cluster` for cluster-scoped isolation.
-        let epmd_port = if let Some(shared) = SHARED_EPMD.get() {
-            shared.port()
-        } else {
-            let shared = match external_shared_epmd() {
-                Some(port) => SharedEpmd::External(port),
-                None => match spawn_epmd_with_retries(spec.otp_version.as_deref()) {
-                    Some(guard) => SharedEpmd::Owned(guard),
-                    None => {
-                        return fixture_unavailable(
-                            spec,
-                            format!(
-                                "failed to spawn epmd after {EPMD_START_RETRIES} attempts \
-                                 (cross-binary EPMD port contention)"
-                            ),
-                        );
-                    }
-                },
-            };
-            let port = shared.port();
-            // `set` is infallible here: we hold `FIXTURE_START_LOCK` and
-            // verified `get()` returned `None` just above.
-            let _ = SHARED_EPMD.set(shared);
-            port
+        let epmd = match spawn_epmd_with_retries(spec.otp_version.as_deref()) {
+            Some(epmd) => epmd,
+            None => return fixture_unavailable(spec, "failed to spawn owned epmd"),
         };
+        let epmd_port = epmd.port();
         let spawned = match spawn_node_on_epmd(spec, epmd_port) {
             Ok(s) => s,
             Err(msg) => return fixture_unavailable(spec, msg),
         };
-        let fixture = match assemble_node_fixture(spawned, epmd_port) {
+        let mut fixture = match assemble_node_fixture(spawned, epmd_port) {
             Ok(f) => f,
             Err(msg) => return fixture_unavailable(spec, msg),
         };
+
+        fixture._epmd = Some(epmd);
 
         // EPMD readiness confirms net_kernel is listening, but the
         // application_controller's running set is populated slightly
@@ -2297,30 +2147,9 @@ impl OtpFixture {
     }
 }
 
-/// Probe whether `epmd` is actually bound and responding on `port`.
-///
-/// Used by [`EpmdGuard::start_with_version`] immediately after spawning
-/// the daemon to detect the cross-binary EPMD port-contention race:
-/// `epmd -daemon` double-forks, so our `Child` handle is the already-
-/// exited launcher process. If another test binary has already bound
-/// `port`, our daemon exits silently with `EADDRINUSE`; the `Child`
-/// exit status looks identical to a healthy start. The only reliable
-/// signal is whether `port` accepts TCP connections within a short
-/// budget.
-///
-/// Sends a `port_please` request for a sentinel name that will never
-/// be registered (`_erly_probe_`). An `Ok(NotFound)` reply means epmd
-/// is up and accepting requests. A TCP-connect failure within the
-/// 200ms budget means our daemon lost the bind race; the caller should
-/// retry with a fresh `free_port()`.
-///
-/// A successful connection to ANOTHER process's epmd (the collision
-/// scenario) is treated as healthy here -- the `OtpFixture::start`
-/// retry loop handles the rare case where both processes picked the
-/// same port AND our epmd happened not to get its turn first.
+/// Check that an epmd answers on this port. The caller separately checks
+/// its own child is alive; a response alone does not prove ownership.
 fn probe_epmd_bound(port: u16) -> bool {
-    use erly_epmd_blocking::EpmdBlockingError;
-
     let opts = erly_epmd_blocking::ConnectOptions {
         port,
         address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
@@ -2332,40 +2161,7 @@ fn probe_epmd_bound(port: u16) -> bool {
         read_timeout: Duration::from_millis(200),
         write_timeout: Duration::from_millis(200),
     };
-    // Retry for up to ~300 ms to give the daemon time to finish its
-    // double-fork and start listening.  The inner loop attempts a
-    // connection every 20 ms; 15 attempts covers 300 ms of wall time.
-    let deadline = Instant::now() + Duration::from_millis(300);
-    loop {
-        match erly_epmd_blocking::port_please("_erly_probe_", "127.0.0.1", &opts) {
-            // Any response (Found or NotFound) means the daemon is up.
-            Ok(_) => return true,
-            // Connection refused: daemon still starting. Retry.
-            Err(EpmdBlockingError::Connect { ref source, .. })
-                if source.kind() == std::io::ErrorKind::ConnectionRefused =>
-            {
-                // transient -- daemon is still in its fork/exec sequence
-            }
-            // OS-level timeout or would-block on a slow machine. Retry.
-            Err(EpmdBlockingError::Timeout { .. }) => {}
-            Err(EpmdBlockingError::Read { ref source })
-            | Err(EpmdBlockingError::Write { ref source })
-                if source.kind() == std::io::ErrorKind::WouldBlock
-                    || source.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                // transient
-            }
-            // Anything else (Resolve, NoAddress, Decode, Closed, ...)
-            // indicates a persistent failure; report as not bound.
-            Err(_) => return false,
-        }
-        if Instant::now() >= deadline {
-            // Exhausted budget without a successful connection.
-            // The daemon did not bind (or is unreachably slow).
-            return false;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+    erly_epmd_blocking::port_please("_erly_probe_", "127.0.0.1", &opts).is_ok()
 }
 
 /// Poll EPMD on `epmd_port` for `short_name` registration with a
@@ -2881,5 +2677,35 @@ mod cluster_spec_builder_tests {
         assert_eq!(cluster.node_specs[0].short_name, "node_0");
         assert_eq!(cluster.node_specs[1].short_name, "node_1");
         assert_eq!(cluster.node_specs[2].short_name, "node_2");
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    #[test]
+    fn a_node_whose_epmd_is_gone_starts_none() {
+        let epmd = EpmdGuard::start(free_port().unwrap()).expect("start epmd");
+        let port = epmd.port();
+        drop(epmd);
+        let mut child = node_command(&OtpNodeSpec::new("missing_epmd"), port)
+            .args(["-eval", "timer:sleep(infinity)."])
+            .env("ERL_CRASH_DUMP_SECONDS", "0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let exited = child.try_wait().unwrap().is_some();
+        if !exited {
+            child.kill().unwrap();
+        }
+        child.wait().unwrap();
+        assert!(exited, "node without epmd must exit within 10 s");
+        assert!(!probe_epmd_bound(port), "node started an unowned epmd");
     }
 }

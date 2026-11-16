@@ -35,10 +35,6 @@ erly-etf = { path = "../erly-etf", version = "0.1.0" }
 erly-rpc = { path = "../erly-rpc", version = "0.1.0" }
 erly-rpc-blocking = { path = "../erly-rpc-blocking", version = "0.1.0" }
 erly-companion-beams = { path = "../erly-companion-beams", version = "0.1.0" }
-# Workspace EPMD coordinator (internal test infra): the `SHARED_EPMD`
-# init reads its port file to reuse one preflight-owned `epmd -daemon`
-# instead of spawning (and leaking) one per test binary.
-erly-test-epmd = { path = "../erly-test-epmd", version = "0.1.0" }
 tempfile = { workspace = true }
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros"], optional = true }
 

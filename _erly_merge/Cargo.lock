@@ -2644,7 +2644,6 @@ dependencies = [
  "erly-rpc",
  "erly-rpc-blocking",
  "erly-symbols",
- "erly-test-epmd",
  "rustls",
  "rustls-pki-types",
  "tempfile",
