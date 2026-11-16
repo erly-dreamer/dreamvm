@@ -3198,10 +3198,6 @@ name = "erly-term-hash"
 version = "0.1.0"
 
 [[package]]
-name = "erly-test-epmd"
-version = "0.1.0"
-
-[[package]]
 name = "erly-trace-blocking"
 version = "0.1.0"
 dependencies = [
@@ -6678,7 +6674,6 @@ dependencies = [
  "erly-spec",
  "erly-spec-lower",
  "erly-symbols",
- "erly-test-epmd",
  "erly-types",
  "md-5",
  "serde",

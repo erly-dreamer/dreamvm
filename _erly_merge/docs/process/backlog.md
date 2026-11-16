@@ -868,52 +868,14 @@ dreamvm's ADR numbering, which collides with this repo's ADR 0035
   **Trigger:** the next real change to `erly-erl-term`'s number lexer,
   or a consumer hitting a based float in a `sys.config`.
 
-- **realotp tests: cross-binary EPMD port contention residual.** Within
-  a single test binary, `FIXTURE_START_LOCK` serialises and the
-  `SHARED_EPMD` OnceLock collapses N spawns to 1. Cross-binary spawn
-  contention (M binaries each spawning one EPMD, each retried up to 5x)
-  is significantly reduced but not eliminated. Surfaced again during
-  the 2026-06 sweep when low-`pids.max` environments hit `EAGAIN` on
-  fork/exec mid-preflight (~3600 leaked epmd processes accumulated
-  across sessions ate the cgroup pid budget).
-
-  **Mechanism (verified 2026-06 by reading EpmdGuard's Drop):** the
-  `Drop` impl for `EpmdGuard` calls `epmd -port X -kill` + `child.kill()`
-  + `child.wait()` (graceful + SIGKILL fallback + reap), which is
-  correct shape. But `SHARED_EPMD` is `OnceLock<EpmdGuard>` -- a
-  `static`. **Rust does not call `Drop` on statics at process exit**;
-  the destructor is dead code. The doc comment on `SHARED_EPMD`
-  acknowledges "the static is never dropped until the OS reclaims
-  the process," but `epmd -daemon` daemonizes (forks + detaches), so
-  when the test binary exits, the daemonized epmd is reparented to
-  init and survives. No cleanup pass runs unless an external process
-  issues `epmd -kill` or `kill <pid>`. This is the leak source.
-
-  **Decided direction (workspace-coordinator):** a small
-  `erly-test-epmd` xtask subcommand launched by `xtask preflight`
-  owns one EPMD on a port written to `target/erly-test-epmd.port`;
-  test binaries read the port file via the `SHARED_EPMD` init path,
-  falling back to spawn-own when the file is absent (preserves
-  `cargo test` outside preflight). The system-EPMD-on-4369 alternative
-  was declined: depending on a daemon outside the test process is
-  hostile to CI sandboxing and to environments where 4369 is already
-  bound. The Drop-on-static problem is avoided by having `xtask
-  preflight` own the EPMD lifecycle explicitly (start on entry, kill
-  on exit), rather than relying on Rust-level RAII through a static.
-  Chunk shape: new `xtask test-epmd start/stop`, port-file handshake
-  in `crates/erly-otp-harness/src/lib.rs`'s `SHARED_EPMD` init,
-  explicit `xtask preflight` start/stop bracket.
-
-  **Audit follow-up (low-priority):** the EpmdGuard's Drop impl is
-  dead code at present -- a static lifetime defeats it. Either
-  delete the Drop (acknowledge the leak by design until the
-  coordinator ships) or extract the Guard to a non-static slot used
-  by the cluster-path EpmdGuard (which IS short-lived and DOES
-  benefit from Drop). The cluster-path's existing `EpmdGuard` use
-  is the canonical short-lived shape.
-  **Trigger:** the retry budget is exhausted in a preflight run, or
-  cross-binary residual surfaces in CI in a way the current
-  mitigation cannot absorb.
+- **realotp fixture process ownership.** Single-node fixtures now own
+  a foreground epmd; clusters own one for their members. Guards kill
+  and reap only their own children by PID. Nodes pick their own dist
+  port and receive `-start_epmd false`. Linux kept children are forked
+  on a process-lifetime thread with a parent-death SIGKILL; other
+  platforms rely on Drop. No coordinator or port file is used.
+  Older runs may have left daemon processes behind; the harness does
+  not discover or stop processes it did not start.
 
 - **`erly-erldist-tls-tokio::TlsConnectOptions::alive_resolution`
   default flipped to `Decline` (was accept-by-default).** The audit fix

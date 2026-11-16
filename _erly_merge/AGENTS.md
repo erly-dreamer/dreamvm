@@ -480,20 +480,14 @@ expensive mistakes.
   worth the setup cost for a one-off sweep.
 
 - **Environment cgroup `pids.max` ceiling masquerades as preflight
-  flakiness.** When the test environment's per-user / per-cgroup pid
-  ceiling is tight (we saw 4096 in this environment), parallel BEAM
-  spawns during `just preflight` hit `EAGAIN` on
-  fork/exec and the workspace nextest stage logs `execfail` /
-  `Resource temporarily unavailable (os error 11)`. `cargo doc`'s
-  rustdoc threadpool panics with the same root cause (`threadpool::
-  spawn_in_pool`'s internal `unwrap`). Mitigations during a session:
-  `pkill -9 epmd; pkill -9 beam` between preflights, plus
-  `CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4 just preflight`. The
-  permanent fix is the `erly-test-epmd` workspace-coordinator
-  backlog item, which collapses the per-binary EPMD spawn count
-  from `O(M binaries)` to `O(1)`. Note the symptom is *not* a
-  regression in your code; check `cat /sys/fs/cgroup/pids.current`
-  before assuming so.
+  flakiness.** A tight pid budget can make BEAM spawns fail with
+  `EAGAIN` and rustdoc thread creation panic. Check
+  `/sys/fs/cgroup/pids.current` before assuming a code regression.
+  Use `CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4 just preflight`
+  to limit concurrency. The OTP harness owns foreground epmd and erl
+  children and kills them by PID on Drop; Linux also kills them on
+  test-process death. Other helpers and older runs may still leak
+  daemons. Stop only processes this session started, by their PID.
 
 - **Splitting mutation BIFs out of a codec into a ghost `-control`
   crate.** A sans-io codec wrapping OTP module M must include all

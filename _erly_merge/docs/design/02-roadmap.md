@@ -666,7 +666,6 @@ when the crate actually lands. Scope docs at
 | `erly-cluster-mutate`         | 6    | --    | ready (v0.1) |
 | `erly-authorization`          | 6    | --    | anticipated |
 | `erly-rollout`                | 9    | 11    | anticipated |
-| `erly-test-epmd` (internal)    | --   | --    | ready (v0.1, `publish = false`) |
 
 Pair rows (`+ -blocking`) are ADR-0017 sans-io / `-blocking`
 pairs (broadened by ADR 0029 to triplets when a `-tokio` sibling

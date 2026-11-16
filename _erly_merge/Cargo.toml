@@ -153,9 +153,6 @@ members = [
     "crates/erly-system-info-blocking",
     "crates/erly-system-info-tokio",
     "crates/erly-otp-harness",
-    # Workspace EPMD coordinator (test-infra; no runtime consumers,
-    # excluded from the layer map).
-    "crates/erly-test-epmd",
     "crates/erly-companion-beams",
     "crates/erly-dialect",
     "crates/erly-types",
@@ -181,8 +178,7 @@ edition = "2024"
 # conformance`), which downstream projects dev-depend on -- inherit
 # this via `publish.workspace = true`. Genuinely-internal tooling that
 # is never consumed as a library opts OUT explicitly with
-# `publish = false`: `xtask` (build-time task runner) and
-# `erly-test-epmd` (erly's own EPMD test coordinator).
+# `publish = false`: `xtask` (build-time task runner).
 publish = true
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dreamvm/erly"
