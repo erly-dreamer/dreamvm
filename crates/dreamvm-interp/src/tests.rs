@@ -8319,22 +8319,17 @@ fn real_arithmetic_inline_build_fits_and_retains_exact_capacity_miss() {
                     .publish_into(&mut prior);
             }
             process.x_regs[3] = prior;
-            // BigInt is supported by the canonical nonmoving tail writer.
-            // Three records admit four slots and typed spare record bytes;
-            // four records leave no descriptor slot for the overflow sum.
-            let record_count = if fitting { 3 } else { 4 };
-            let plan = dreamvm_term::PreparedTermBuildCohortPlan::build(0, |builder, _| {
-                let mut values = Vec::with_capacity(record_count);
-                for index in 0..record_count {
-                    let value = num_bigint::BigInt::from(dreamvm_term::fixnum::FIXNUM_MAX)
-                        + num_bigint::BigInt::from(index + 1);
-                    values.push(builder.bigint(value)?);
-                }
-                builder.select_cohort_results(&values)
+            // The prior tuple uses two Young words in the fitting case.
+            // Leave the overflow BigInt's three physical words (header,
+            // sign, limb) there; otherwise fill all 128 Young words.
+            let arity = if fitting { 122 } else { 127 };
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.small(7)?;
+                let tuple = builder.tuple(&vec![value; arity])?;
+                builder.select_result(tuple)
             })
-            .unwrap()
-            .into_transaction_plan();
-            let built = scope
+            .unwrap();
+            scope
                 .prepare_term_build(
                     &activation.lease,
                     plan,
@@ -8352,16 +8347,12 @@ fn real_arithmetic_inline_build_fits_and_retains_exact_capacity_miss() {
                         Ok::<_, core::convert::Infallible>(roots)
                     },
                 )
-                .unwrap_or_else(|_| panic!("original BigInt reserve admission"))
+                .unwrap_or_else(|_| panic!("original Young word reserve admission"))
                 .build()
                 .unwrap()
                 .into_parts()
                 .0
-                .into_cohort()
-                .unwrap();
-            for (index, value) in built.into_values().enumerate() {
-                value.publish_into(&mut process.x_regs[index + 4]);
-            }
+                .publish_into(&mut process.x_regs[4]);
             process.x_regs[0] = scope.small(dreamvm_term::fixnum::FIXNUM_MAX).unwrap();
             process.x_regs[1] = process.x_regs[0];
             prior = process.x_regs[3];
@@ -8396,16 +8387,14 @@ fn real_arithmetic_inline_build_fits_and_retains_exact_capacity_miss() {
                     invocation,
                 }) = result
                 else {
-                    panic!(
-                        "full original descriptor capacity retains the prepared arithmetic miss"
-                    );
+                    panic!("full original Young word capacity retains the arithmetic cursor miss");
                 };
                 let request = request.restore();
                 assert!(process.prepare_resident_stateless_bif(&request).is_ok());
                 assert!(matches!(
                     &invocation,
                     ResidentStatelessBifInvocation::Synchronous {
-                        terminal: ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(_),
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnYoungCursor(_),
                         ..
                     }
                 ));
@@ -8414,9 +8403,33 @@ fn real_arithmetic_inline_build_fits_and_retains_exact_capacity_miss() {
         });
         if let Some(invocation) = pending {
             heap.with_term_scope(|mut scope| {
-                // A fresh lexical loan transports this exact receipt,
-                // not a reconstructed callback or portable build plan.
                 use crate::resident_owner_transfer::Custody;
+                // An unsettled cursor remains bound to its active thread.
+                assert!(matches!(
+                    invocation.prepare(&mut scope, &activation.lease),
+                    Err(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::ThreadBound)
+                ));
+                let ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnYoungCursor(writer),
+                    retained_pins,
+                } = invocation
+                else {
+                    panic!("the arithmetic miss retains its cursor writer");
+                };
+                let dreamvm_bif_traits::NativeYoungCursorFallback::Build(plan) =
+                    writer.into_fallback()
+                else {
+                    panic!("the arithmetic cursor retains its build fallback");
+                };
+                let invocation = ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnBuild {
+                        arguments: ResidentBuildArgumentSelection::Explicit(Box::new([])),
+                        pins: Box::new([]),
+                        plan,
+                    },
+                    retained_pins,
+                };
+                // The original source-free fallback can cross custody.
                 let (forward, inverse) = invocation.prepare(&mut scope, &activation.lease).unwrap();
                 let flight = invocation.withdraw(forward);
                 ResidentStatelessBifInvocation::validate_restore(
@@ -8429,7 +8442,7 @@ fn real_arithmetic_inline_build_fits_and_retains_exact_capacity_miss() {
                 assert!(matches!(
                     restored,
                     ResidentStatelessBifInvocation::Synchronous {
-                        terminal: ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(_),
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnBuild { .. },
                         ..
                     }
                 ));

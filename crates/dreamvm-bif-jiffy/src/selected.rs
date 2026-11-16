@@ -213,6 +213,8 @@ pub fn bif_decode2_selected<'call>(
     NativeOutcome::YieldingBifStart(JiffySeed::start(Operation::Decode, Some(1)))
 }
 
+// Complete at most one byte-bounded jiffy slice synchronously. Its reduction
+// receipt may exhaust the caller's turn, leaving preemption to the dispatcher.
 const FAST_SLICE_BYTES_MAX: usize = DEFAULT_BYTES_PER_RED as usize * REDUCTIONS_PER_SLICE;
 const FAST_ENCODE_MAX_NODES: usize = 8_192;
 const FAST_ENCODE_MAX_DEPTH: usize = 128;
@@ -710,10 +712,8 @@ fn try_fast_encode<'call>(
     } else {
         EncodeOptions::default()
     };
-    let rem_bytes = (call.reductions_remaining() as usize)
-        .saturating_add(10)
-        .saturating_mul(options.bytes_per_red as usize);
-    let byte_limit = FAST_SLICE_BYTES_MAX.min(rem_bytes);
+    let slice_bytes = (options.bytes_per_red as usize).saturating_mul(REDUCTIONS_PER_SLICE);
+    let byte_limit = FAST_SLICE_BYTES_MAX.min(slice_bytes);
     let mut out = Vec::new();
     out.try_reserve(4096.min(byte_limit)).ok()?;
     let mut state = FastEncodeState {
@@ -730,9 +730,6 @@ fn try_fast_encode<'call>(
     }
     let reductions = slice_reductions(state.out.len(), options.bytes_per_red);
     let extra = reductions.saturating_sub(10);
-    if extra > call.reductions_remaining() {
-        return None;
-    }
     let outcome = call.return_binary(args, state.out).ok()?;
     if extra > 0 {
         call.charge_extra_reductions(extra);
@@ -1375,10 +1372,8 @@ fn try_fast_decode<'call>(
         FastDecodeOptions::default()
     };
 
-    let rem_bytes = (call.reductions_remaining() as usize)
-        .saturating_add(10)
-        .saturating_mul(options.bytes_per_red as usize);
-    let byte_limit = FAST_SLICE_BYTES_MAX.min(rem_bytes);
+    let slice_bytes = (options.bytes_per_red as usize).saturating_mul(REDUCTIONS_PER_SLICE);
+    let byte_limit = FAST_SLICE_BYTES_MAX.min(slice_bytes);
     let supports_cursor = call.supports_young_cursor();
 
     let parsed = args
@@ -1596,9 +1591,6 @@ fn try_fast_decode<'call>(
     let (byte_len, ops, arena, trailer, mut min_direct_words, mut cold_slots) = parsed;
     let reductions = slice_reductions(byte_len, options.bytes_per_red);
     let extra = reductions.saturating_sub(10);
-    if extra > call.reductions_remaining() {
-        return None;
-    }
 
     let null_atom = options.null_atom;
     let with_trailer = options.return_trailer && !trailer.is_empty();
@@ -3680,8 +3672,23 @@ mod tests {
             }
         }
 
+        #[derive(Default)]
         struct CursorBackend {
             writer: Option<Box<dyn NativeYoungCursorWriter>>,
+            plan: Option<dreamvm_term::PreparedTermBuildPlan>,
+            without_cursor: bool,
+        }
+        impl CursorBackend {
+            fn take_plan(&mut self) -> dreamvm_term::PreparedTermBuildPlan {
+                if let Some(writer) = self.writer.take() {
+                    let NativeYoungCursorFallback::Build(plan) = writer.into_fallback() else {
+                        panic!("completed cursor retains its result plan");
+                    };
+                    plan
+                } else {
+                    self.plan.take().expect("native build installed")
+                }
+            }
         }
         impl NativeCallBackend for CursorBackend {
             fn retain_pin(
@@ -3697,7 +3704,7 @@ mod tests {
                 false
             }
             fn supports_young_cursor(&self) -> bool {
-                true
+                !self.without_cursor
             }
             fn install_return_young_cursor(
                 &mut self,
@@ -3713,12 +3720,14 @@ mod tests {
                 &mut self,
                 _: &[usize],
                 _: Vec<usize>,
-                _: dreamvm_term::PreparedTermBuildPlan,
+                plan: dreamvm_term::PreparedTermBuildPlan,
             ) -> Result<(), NativeCallBackendRejection> {
-                Err(NativeCallBackendRejection::Invariant)
+                assert!(self.writer.is_none() && self.plan.is_none());
+                self.plan = Some(plan);
+                Ok(())
             }
             fn reductions_remaining(&self) -> u32 {
-                4000
+                100
             }
             fn install_exception(
                 &mut self,
@@ -3761,6 +3770,118 @@ mod tests {
                 .exported_root
         };
 
+        // A 23,501-byte single-slice array completes even near turn exhaustion.
+        // Its event count also exceeds 4,000, while byte work stays bounded.
+        let document = format!("[{}]", vec!["1000"; 4700].join(","));
+        assert_eq!(document.len(), 23_501);
+        let extra = slice_reductions(document.len(), DEFAULT_BYTES_PER_RED) - 10;
+        for without_cursor in [false, true] {
+            let mut owner = RegionSetOwner::new_with_capacity(&lease, 65536, 64).unwrap();
+            let input = build_word(
+                &mut owner,
+                &lease,
+                &intern_name,
+                dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                    let binary =
+                        builder.binary(OwnedBinaryBytes::from_vec(document.as_bytes().to_vec()))?;
+                    builder.select_result(binary)
+                })
+                .unwrap(),
+            );
+            let options = build_word(
+                &mut owner,
+                &lease,
+                &intern_name,
+                dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                    let name = builder.atom(erly_symbols::Atom::known("bytes_per_red"))?;
+                    let count = builder.small(1)?;
+                    let option = builder.tuple(&[name, count])?;
+                    let nil = builder.nil()?;
+                    let list = builder.cons(option, nil)?;
+                    builder.select_result(list)
+                })
+                .unwrap(),
+            );
+            let mut input_args = OwnerArgs {
+                owner: RefCell::new(owner),
+                lease: &lease,
+                args: vec![input, options],
+            };
+            let mut backend = CursorBackend {
+                without_cursor,
+                ..CursorBackend::default()
+            };
+            {
+                let brand = NativeCallBrand::new();
+                let args = BifArgs::from_scope(TermScope::from_backend(&brand, &input_args));
+                let mut call = NativeCall::from_backend(&brand, &mut backend);
+                assert_eq!(call.reductions_remaining(), 100);
+                try_fast_decode(&mut call, args, false).expect("single-slice fast decode");
+                assert_eq!(call.reductions_remaining(), 0);
+                assert_eq!(call.take_extra_reductions(), extra);
+                assert_eq!(call.take_extra_reductions(), 0);
+            }
+            assert_eq!(backend.writer.is_some(), !without_cursor);
+            let decoded = build_word(
+                &mut input_args.owner.borrow_mut(),
+                &lease,
+                &intern_name,
+                backend.take_plan(),
+            );
+            {
+                let brand = NativeCallBrand::new();
+                let args = BifArgs::from_scope(TermScope::from_backend(&brand, &input_args));
+                let mut call = NativeCall::from_backend(&brand, &mut backend);
+                assert!(matches!(
+                    bif_decode2_selected_shim(&mut call, args),
+                    NativeOutcome::YieldingBifStart(_)
+                ));
+                assert_eq!(call.take_extra_reductions(), 0);
+            }
+            assert!(backend.writer.is_none() && backend.plan.is_none());
+            input_args.args[0] = decoded;
+            {
+                let brand = NativeCallBrand::new();
+                let args = BifArgs::from_scope(TermScope::from_backend(&brand, &input_args));
+                let mut call = NativeCall::from_backend(&brand, &mut backend);
+                assert_eq!(call.reductions_remaining(), 100);
+                try_fast_encode(&mut call, args, false).expect("single-slice fast encode");
+                assert_eq!(call.reductions_remaining(), 0);
+                assert_eq!(call.take_extra_reductions(), extra);
+                assert_eq!(call.take_extra_reductions(), 0);
+            }
+            assert_eq!(backend.writer.is_some(), !without_cursor);
+            let encoded = build_word(
+                &mut input_args.owner.borrow_mut(),
+                &lease,
+                &intern_name,
+                backend.take_plan(),
+            );
+            input_args
+                .owner
+                .borrow()
+                .with_term_ref(&lease, encoded, |term| {
+                    assert_eq!(
+                        term.with_binary_bytes(|bytes| bytes.to_vec())
+                            .unwrap()
+                            .unwrap(),
+                        document.as_bytes()
+                    );
+                })
+                .unwrap();
+            {
+                let brand = NativeCallBrand::new();
+                let args = BifArgs::from_scope(TermScope::from_backend(&brand, &input_args));
+                let mut call = NativeCall::from_backend(&brand, &mut backend);
+                assert!(matches!(
+                    bif_encode2_selected_shim(&mut call, args),
+                    NativeOutcome::YieldingBifStart(_)
+                ));
+                assert_eq!(call.take_extra_reductions(), 0);
+            }
+            assert!(backend.writer.is_none() && backend.plan.is_none());
+        }
+
         let json_bytes =
             br#"{"a":1,"b":[true,null,"hello\n",3.5],"a":2,"big":123456789012345678901234567890}  tail"#
                 .to_vec();
@@ -3794,7 +3915,7 @@ mod tests {
             lease: &lease,
             args: vec![input_word, opts_word],
         };
-        let mut backend = CursorBackend { writer: None };
+        let mut backend = CursorBackend::default();
         {
             let brand = NativeCallBrand::new();
             let scope = TermScope::from_backend(&brand, &args_owner);
@@ -3904,7 +4025,7 @@ mod tests {
             lease: &lease,
             args: vec![extracted_map],
         };
-        let mut enc_backend = CursorBackend { writer: None };
+        let mut enc_backend = CursorBackend::default();
         {
             let brand = NativeCallBrand::new();
             let scope = TermScope::from_backend(&brand, &enc_owner);
@@ -3986,7 +4107,7 @@ mod tests {
             lease: &lease,
             args: vec![map_input, map_opts],
         };
-        let mut backend = CursorBackend { writer: None };
+        let mut backend = CursorBackend::default();
         {
             let brand = NativeCallBrand::new();
             let args = BifArgs::from_scope(TermScope::from_backend(&brand, &map_args));
@@ -4050,7 +4171,7 @@ mod tests {
                 lease: &lease,
                 args: vec![input],
             };
-            let mut backend = CursorBackend { writer: None };
+            let mut backend = CursorBackend::default();
             {
                 let brand = NativeCallBrand::new();
                 let args = BifArgs::from_scope(TermScope::from_backend(&brand, &input_args));
