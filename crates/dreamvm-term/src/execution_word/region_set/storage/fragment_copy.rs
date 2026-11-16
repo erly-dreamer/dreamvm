@@ -84,8 +84,8 @@ use crate::execution_word::persistent_map_store::{
     module_literal_fragment_persistent_root, module_literal_nested_persistent_root,
 };
 use crate::execution_word::structural_fragment::{
-    FragmentBigIntSign, FragmentNumericProjection, FragmentObjectShape,
-    FragmentProjectionRejection, ResolvedFragmentRoot,
+    FragmentNumericProjection, FragmentObjectShape, FragmentProjectionRejection,
+    ResolvedFragmentRoot,
 };
 use crate::execution_word::{
     DecodedFragmentStorageWord, FragmentStorageWord, FragmentStorageWordError,
@@ -1268,45 +1268,6 @@ pub(super) fn fragment_float_bits(
     }
 }
 
-fn prepare_fragment_bigint_descriptor(
-    source: &FragmentHeapCopySource,
-    root: ResolvedFragmentRoot,
-) -> Result<PreparedFragmentDescriptor, FragmentHeapCopyRejection> {
-    Ok(
-        match source
-            .storage()
-            .numeric_projection(root)
-            .map_err(FragmentHeapCopyRejection::Projection)?
-        {
-            FragmentNumericProjection::FloatBits(_) => {
-                return Err(FragmentHeapCopyRejection::InvalidNumeric);
-            }
-            FragmentNumericProjection::BigInt { sign, limbs } => {
-                let mut copied = Vec::new();
-                copied
-                    .try_reserve_exact(limbs.len())
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                if !has_exact_capacity(&copied, limbs.len()) {
-                    return Err(FragmentHeapCopyRejection::Allocation);
-                }
-                copied.extend(limbs.iter());
-                let sign = match sign {
-                    FragmentBigIntSign::Positive => ResidentBigIntSign::Positive,
-                    FragmentBigIntSign::Negative => ResidentBigIntSign::Negative,
-                };
-                PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::BigInt(
-                    ResidentBigIntDescriptor::new(
-                        sign,
-                        finish_exact_box(copied, limbs.len())
-                            .map_err(|_| FragmentHeapCopyRejection::Allocation)?,
-                    )
-                    .map_err(|_| FragmentHeapCopyRejection::InvalidNumeric)?,
-                ))
-            }
-        },
-    )
-}
-
 struct FragmentMessageOccurrences {
     first_fields: PlanBox<usize>,
     children: PlanBox<Option<usize>>,
@@ -1975,8 +1936,7 @@ impl FragmentCopyPlan {
             let needs_descriptor = match root.shape() {
                 FragmentObjectShape::Pid => fragment_local_pid(source, *root)?.is_none(),
                 FragmentObjectShape::Ref => fragment_local_ref(source, *root)?.is_none(),
-                FragmentObjectShape::BigInt
-                | FragmentObjectShape::Port
+                FragmentObjectShape::Port
                 | FragmentObjectShape::Fun
                 | FragmentObjectShape::NativeRecord
                 | FragmentObjectShape::Resource
@@ -2528,6 +2488,30 @@ impl FragmentCopyPlan {
                         kind: DirectKind::Boxed,
                     }
                 }
+                FragmentObjectShape::BigInt => {
+                    let (_, limbs) = fragment_bigint_projection(source, root)?;
+                    let physical_words = limbs
+                        .len()
+                        .checked_add(2)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let semantic_words = normalized_bigint_heap_words(limbs.len())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let index = first_direct_index
+                        .checked_add(direct_words)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    direct_words = direct_words
+                        .checked_add(physical_words)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    if LiveB5Source::literal_origin_for_fragment(source, root).is_none() {
+                        imported_allocation_words = imported_allocation_words
+                            .checked_add(semantic_words)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    }
+                    FragmentCopyPlacement::Direct {
+                        index,
+                        kind: DirectKind::Boxed,
+                    }
+                }
                 FragmentObjectShape::Float => {
                     fragment_float_bits(source, root)?;
                     let index = first_direct_index
@@ -2669,8 +2653,7 @@ impl FragmentCopyPlan {
                         }
                     }
                 }
-                FragmentObjectShape::BigInt
-                | FragmentObjectShape::Ref
+                FragmentObjectShape::Ref
                 | FragmentObjectShape::Port
                 | FragmentObjectShape::Pid
                 | FragmentObjectShape::Fun
@@ -2682,11 +2665,8 @@ impl FragmentCopyPlan {
                         .checked_add(descriptor_inputs.len())
                         .ok_or(FragmentHeapCopyRejection::Capacity)?;
                     let input = match root.shape() {
-                        FragmentObjectShape::BigInt => {
-                            prepare_fragment_bigint_descriptor(source, root)?
-                        }
-                        FragmentObjectShape::Float => {
-                            unreachable!("finite floats use direct placement")
+                        FragmentObjectShape::BigInt | FragmentObjectShape::Float => {
+                            unreachable!("numeric scalars use direct placement")
                         }
                         FragmentObjectShape::Ref
                         | FragmentObjectShape::Port
@@ -2968,10 +2948,6 @@ impl FragmentCopyPlan {
                         // Ref, PID, Port and Fun already charge their qualified
                         // identity or carrier above.
                         let words = match &input {
-                            PreparedFragmentDescriptor::Resident(
-                                ResidentDescriptorInput::BigInt(integer),
-                            ) => normalized_bigint_heap_words(integer.limbs.len())
-                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
                             PreparedFragmentDescriptor::Resident(
                                 ResidentDescriptorInput::MagicRef(_)
                                 | ResidentDescriptorInput::Resource(_),
@@ -4827,6 +4803,16 @@ impl FragmentCopyPlan {
                         words: payload.physical_words(),
                         ..Default::default()
                     }
+                } else if object.root.shape() == FragmentObjectShape::BigInt {
+                    let (_, limbs) = fragment_bigint_projection(source, object.root)?;
+                    FragmentMessageExtent {
+                        objects: 1,
+                        words: limbs
+                            .len()
+                            .checked_add(2)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                        ..Default::default()
+                    }
                 } else if object.root.shape() == FragmentObjectShape::Float {
                     fragment_float_bits(source, object.root)?;
                     FragmentMessageExtent {
@@ -4983,8 +4969,11 @@ impl FragmentCopyPlan {
                         FragmentNumericProjection::BigInt { limbs, .. } => (
                             normalized_bigint_heap_words(limbs.len())
                                 .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                            limbs
+                                .len()
+                                .checked_add(2)
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
                             0,
-                            1,
                         ),
                         FragmentNumericProjection::FloatBits(_) => {
                             (FLOAT_HEAP_WORDS, FLOAT_HEAP_WORDS, 0)
@@ -5347,15 +5336,21 @@ impl FragmentCopyPlan {
             } else if object.reused.is_none()
                 && matches!(object.root.shape(), FragmentObjectShape::BigInt)
             {
-                object.placement = FragmentCopyPlacement::Cold {
-                    zero_based_slot: first_descriptor
-                        .checked_add(descriptors.len())
+                let (_, limbs) = fragment_bigint_projection(source, object.root)?;
+                object.placement = FragmentCopyPlacement::Direct {
+                    index: first_direct
+                        .checked_add(starts.len())
                         .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                    kind: DirectKind::Boxed,
                 };
-                descriptors.push(Some(prepare_fragment_bigint_descriptor(
-                    source,
-                    object.root,
-                )?));
+                starts.push(DirectStartShape::Boxed);
+                starts.extend(core::iter::repeat_n(
+                    DirectStartShape::Interior,
+                    limbs
+                        .len()
+                        .checked_add(1)
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                ));
             } else if object.reused.is_none()
                 && matches!(
                     object.placement,

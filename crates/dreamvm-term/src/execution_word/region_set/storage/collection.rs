@@ -2979,6 +2979,10 @@ impl RegionSetOwner {
                     };
                     let family = object_family(header.kind());
                     let binary = match b5_family_admission(family) {
+                        B5FamilyAdmission::DirectBigInt => {
+                            source.direct_bigint_view(space, source_index, header)?;
+                            None
+                        }
                         B5FamilyAdmission::DirectFloat => {
                             source.direct_float_bits(space, source_index, header)?;
                             None
@@ -3190,12 +3194,6 @@ impl RegionSetOwner {
             let mut binary_generation = None;
             match plan.kind {
                 DescriptorRecordKind::Vacant => unreachable!("vacant slots are not retained"),
-                DescriptorRecordKind::ResidentBigInt => {
-                    record
-                        .big_int()
-                        .validate()
-                        .map_err(DescriptorPayloadRejection::BigInt)?;
-                }
                 DescriptorRecordKind::ResidentRef
                 | DescriptorRecordKind::ResidentPort
                 | DescriptorRecordKind::ResidentResource
@@ -4541,7 +4539,8 @@ fn enqueue_public_literal_area_value(
     if cold_kind.is_none()
         && !matches!(
             view.shape(),
-            FragmentObjectShape::Float
+            FragmentObjectShape::BigInt
+                | FragmentObjectShape::Float
                 | FragmentObjectShape::Ref
                 | FragmentObjectShape::Cons
                 | FragmentObjectShape::Tuple
@@ -4596,6 +4595,28 @@ fn enqueue_public_literal_area_value(
         };
         if let Some((id, serial)) = local {
             return forwarding.insert_local_pid(reference, slot.generation, id, serial);
+        }
+    }
+    if view.shape() == FragmentObjectShape::BigInt {
+        let FragmentNumericProjection::BigInt { sign, limbs } = view
+            .area()
+            .fragment_storage()
+            .numeric_projection(view.root())
+            .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
+        else {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
+        };
+        let limb_count = limbs.len();
+        let low = limbs
+            .get(0)
+            .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+        let high = limbs
+            .get(limb_count.saturating_sub(1))
+            .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+        validate_canonical_bigint_bounds(sign, limb_count, low, high)
+            .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
+        if view.physical_words() != limb_count + 2 {
+            return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
         }
     }
     if view.shape() == FragmentObjectShape::Float {
@@ -4711,7 +4732,6 @@ fn literal_area_binary_physical_words(
 
 fn literal_area_cold_record_kind(shape: FragmentObjectShape) -> Option<DescriptorRecordKind> {
     Some(match shape {
-        FragmentObjectShape::BigInt => DescriptorRecordKind::ResidentBigInt,
         FragmentObjectShape::Ref => DescriptorRecordKind::ResidentRef,
         FragmentObjectShape::Port => DescriptorRecordKind::ResidentPort,
         FragmentObjectShape::Pid => DescriptorRecordKind::ResidentPid,
@@ -4719,7 +4739,8 @@ fn literal_area_cold_record_kind(shape: FragmentObjectShape) -> Option<Descripto
         FragmentObjectShape::NativeRecord => DescriptorRecordKind::ResidentNativeRecord,
         FragmentObjectShape::Resource => DescriptorRecordKind::ResidentResource,
         FragmentObjectShape::MagicRef => DescriptorRecordKind::ResidentMagicRef,
-        FragmentObjectShape::Float
+        FragmentObjectShape::BigInt
+        | FragmentObjectShape::Float
         | FragmentObjectShape::Cons
         | FragmentObjectShape::Tuple
         | FragmentObjectShape::FlatMap
@@ -5245,34 +5266,6 @@ pub(super) fn initialize_collected_literal_area_descriptors(
         }
         faults.check(RelocationFaultPoint::BeforeDescriptorAllocation(slot + 1))?;
         let record = match view.shape() {
-            FragmentObjectShape::BigInt => {
-                let FragmentNumericProjection::BigInt { sign, limbs } = backing
-                    .numeric_projection(root)
-                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?
-                else {
-                    return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
-                };
-                let mut copied = Vec::new();
-                copied
-                    .try_reserve_exact(limbs.len())
-                    .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
-                if !has_exact_capacity(&copied, limbs.len()) {
-                    return Err(B5RelocationRejection::TraversalAllocationFailure);
-                }
-                copied.extend(limbs.iter());
-                let sign = match sign {
-                    FragmentBigIntSign::Positive => ResidentBigIntSign::Positive,
-                    FragmentBigIntSign::Negative => ResidentBigIntSign::Negative,
-                };
-                ResidentDescriptorInput::BigInt(
-                    ResidentBigIntDescriptor::new(
-                        sign,
-                        finish_exact_box(copied, limbs.len())
-                            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?,
-                    )
-                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?,
-                )
-            }
             FragmentObjectShape::Ref | FragmentObjectShape::Port | FragmentObjectShape::Pid => {
                 let identity = match owner
                     .clone_external_identity_for_portable(root)
@@ -5569,6 +5562,13 @@ fn direct_object_heap_words_with_purpose(
             let payload = source.direct_ref_payload(space, index, header)?;
             if end != index + payload.physical_words() {
                 return Err(B5RelocationRejection::InvalidDirectRef { space, index });
+            }
+            return Ok(payload.semantic_words());
+        }
+        if kind == ObjectKind::BigInt {
+            let payload = source.direct_bigint_view(space, index, header)?;
+            if end != index + payload.physical_words() {
+                return Err(B5RelocationRejection::InvalidDirectBigInt { space, index });
             }
             return Ok(payload.semantic_words());
         }
@@ -8119,8 +8119,7 @@ pub(super) fn semantic_heap_observation(
                 // Remaining selected families use their qualified projection below.
                 if !matches!(
                     plan.kind,
-                    DescriptorRecordKind::ResidentBigInt
-                        | DescriptorRecordKind::ResidentRef
+                    DescriptorRecordKind::ResidentRef
                         | DescriptorRecordKind::ResidentPort
                         | DescriptorRecordKind::ResidentPid
                         | DescriptorRecordKind::ResidentBinaryLease
@@ -8142,10 +8141,6 @@ pub(super) fn semantic_heap_observation(
                 let value = owner
                     .project_descriptor_at_checked_locus(reference, slot, plan.kind, record)?;
                 let count = match value {
-                    ResidentDescriptorView::BigInt(integer) => {
-                        normalized_bigint_heap_words(integer.limbs.len())
-                            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?
-                    }
                     ResidentDescriptorView::Ref(value) => {
                         usize::try_from(value.identity.beam_heap_words()).unwrap()
                     }

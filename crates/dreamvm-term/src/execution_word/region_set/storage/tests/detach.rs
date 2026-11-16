@@ -699,7 +699,7 @@ fn production_b5_inverse_detach_round_trips_every_descriptor_family() {
     ));
     assert!(matches!(
         roots[4].decode().unwrap(),
-        DecodedExecutionWord::External(_)
+        DecodedExecutionWord::Direct(_)
     ));
     numeric
         .with_owner_term_ref(roots[3], |term| {
@@ -709,20 +709,16 @@ fn production_b5_inverse_detach_round_trips_every_descriptor_family() {
             );
         })
         .unwrap();
-    match numeric
-        .project_descriptor(
-            numeric
-                .descriptor_reference(NonZeroU32::new(1).unwrap())
-                .unwrap(),
-        )
-        .unwrap()
-    {
-        ResidentDescriptorView::BigInt(value) => {
-            assert_eq!(value.sign, ResidentBigIntSign::Negative);
-            assert_eq!(value.limbs.as_ref(), &[9, 1]);
-        }
-        _ => panic!("the round-trip must preserve BigInt descriptor kind"),
-    }
+    numeric
+        .with_owner_term_ref(roots[4], |term| {
+            assert_eq!(
+                term.direct_bigint_view()
+                    .unwrap()
+                    .map(|view| (view.sign, view.iter_limbs().collect::<Vec<_>>())),
+                Some((ResidentBigIntSign::Negative, vec![9_u64, 1]))
+            );
+        })
+        .unwrap();
     numeric.close();
 
     let (local_identity, roots) =

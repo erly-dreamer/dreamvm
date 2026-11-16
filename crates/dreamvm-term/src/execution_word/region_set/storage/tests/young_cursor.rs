@@ -20,10 +20,10 @@ fn alloc_cold_integer(
     cursor: &mut YoungCursor<'_>,
     seed: u64,
 ) -> Result<ExecutionWord, YoungAllocError> {
-    let ResidentDescriptorInput::BigInt(record) = cold_integer(seed) else {
+    let ResidentDescriptorInput::Port(record) = cold_integer(seed) else {
         unreachable!()
     };
-    cursor.alloc_cold_record(ColdRecord::BigInt(record))
+    cursor.alloc_cold_record(ColdRecord::Port(record))
 }
 
 #[test]
@@ -933,8 +933,16 @@ fn young_cursor_measured_cold_admission_grows_empty_and_full_directories() {
     let third = build_young(&mut segment, |cursor| alloc_cold_integer(cursor, 3))
         .unwrap()
         .unwrap();
-    segment.with_term_ref(roots[0], |term| assert!(matches!(term.as_number().unwrap(), Some(RegionSetNumber::BigInt(value)) if value == NumBigInt::from((1_u64 << 60) | 1)))).unwrap();
-    segment.with_term_ref(third, |term| assert!(matches!(term.as_number().unwrap(), Some(RegionSetNumber::BigInt(value)) if value == NumBigInt::from((1_u64 << 60) | 3)))).unwrap();
+    segment
+        .with_term_ref(roots[0], |term| {
+            assert_eq!(term.as_port().unwrap().map(|p| p.id()), Some(1))
+        })
+        .unwrap();
+    segment
+        .with_term_ref(third, |term| {
+            assert_eq!(term.as_port().unwrap().map(|p| p.id()), Some(3))
+        })
+        .unwrap();
     let (DecodedExecutionWord::External(old), DecodedExecutionWord::External(new)) =
         (second.decode().unwrap(), third.decode().unwrap())
     else {

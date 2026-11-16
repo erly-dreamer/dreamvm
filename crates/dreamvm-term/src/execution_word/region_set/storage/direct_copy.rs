@@ -1279,6 +1279,18 @@ fn expand_message_graph(
                                 identity: Ref::from_internal(source.core.vm.clone(), payload.ids()),
                             }
                         }
+                        FragmentObjectShape::BigInt => {
+                            let header =
+                                LiveRegionSemanticSource::direct_header(source, space, index)
+                                    .map_err(|_| invalid())?;
+                            let view = source
+                                .direct_bigint_view(space, index, header)
+                                .map_err(|_| invalid())?;
+                            TermBuildNode::BigInt {
+                                sign: view.sign,
+                                limbs: view.to_boxed_limbs()?,
+                            }
+                        }
                         FragmentObjectShape::Float => {
                             let header =
                                 LiveRegionSemanticSource::direct_header(source, space, index)
@@ -1420,18 +1432,6 @@ fn expand_message_graph(
                                 identity, payload,
                             )),
                         }
-                    }
-                    DescriptorRecordKind::ResidentBigInt => {
-                        let (sign, limbs) = reader
-                            .with_term_ref(word, |term| match term.external_descriptor() {
-                                Ok(Some(ResidentDescriptorView::BigInt(value))) => {
-                                    Some((value.sign, Box::<[u64]>::from(&value.limbs[..])))
-                                }
-                                _ => None,
-                            })
-                            .map_err(|_| invalid())?
-                            .ok_or_else(invalid)?;
-                        TermBuildNode::BigInt { sign, limbs }
                     }
                     DescriptorRecordKind::ResidentMatchContext => {
                         let (binary, bit_position, bit_end) = reader

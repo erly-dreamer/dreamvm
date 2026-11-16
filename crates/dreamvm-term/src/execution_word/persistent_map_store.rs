@@ -1032,6 +1032,10 @@ pub(super) enum CanonicalBigInt<'source> {
         negative: bool,
         limbs: FragmentBigIntLimbs<'source>,
     },
+    Direct {
+        negative: bool,
+        limbs: &'source [super::ObjectStorageWord],
+    },
     Borrowed {
         negative: bool,
         limbs: &'source [u64],
@@ -1079,6 +1083,24 @@ impl<'source> CanonicalBigInt<'source> {
         Ok(Self::Fragment { negative, limbs })
     }
 
+    pub(super) fn from_direct(
+        sign: FragmentBigIntSign,
+        limbs: &'source [super::ObjectStorageWord],
+    ) -> Result<Self, PersistentMapRejection> {
+        let negative = matches!(sign, FragmentBigIntSign::Negative);
+        let high = limbs
+            .last()
+            .map(|word| word.raw())
+            .filter(|high| *high != 0)
+            .ok_or(PersistentMapRejection::NonCanonicalBoxedInteger)?;
+        let low = limbs
+            .first()
+            .map(|word| word.raw())
+            .ok_or(PersistentMapRejection::NonCanonicalBoxedInteger)?;
+        Self::validate_range(negative, limbs.len(), low, high)?;
+        Ok(Self::Direct { negative, limbs })
+    }
+
     pub(super) fn from_borrowed(
         negative: bool,
         limbs: &'source [u64],
@@ -1119,8 +1141,9 @@ impl<'source> CanonicalBigInt<'source> {
     pub(super) fn negative(self) -> bool {
         match self {
             Self::NumBigInt(value) => matches!(value.sign(), NumBigIntSign::Minus),
-            Self::Fragment { negative, .. } => negative,
-            Self::Borrowed { negative, .. } => negative,
+            Self::Fragment { negative, .. }
+            | Self::Direct { negative, .. }
+            | Self::Borrowed { negative, .. } => negative,
         }
     }
 
@@ -1128,6 +1151,7 @@ impl<'source> CanonicalBigInt<'source> {
         match self {
             Self::NumBigInt(value) => value.iter_u64_digits().len(),
             Self::Fragment { limbs, .. } => limbs.len(),
+            Self::Direct { limbs, .. } => limbs.len(),
             Self::Borrowed { limbs, .. } => limbs.len(),
         }
     }
@@ -1136,6 +1160,7 @@ impl<'source> CanonicalBigInt<'source> {
         match self {
             Self::NumBigInt(value) => value.iter_u64_digits().nth(index),
             Self::Fragment { limbs, .. } => limbs.get(index),
+            Self::Direct { limbs, .. } => limbs.get(index).map(|word| word.raw()),
             Self::Borrowed { limbs, .. } => limbs.get(index).copied(),
         }
     }
@@ -1176,6 +1201,9 @@ impl<'source> CanonicalBigInt<'source> {
                 CanonicalBigInt::NumBigInt(value) => magnitude(value.iter_u64_digits())?,
                 CanonicalBigInt::Fragment { limbs, .. } => {
                     indexed_magnitude(limbs.len(), |index| limbs.get(index))?
+                }
+                CanonicalBigInt::Direct { limbs, .. } => {
+                    magnitude(limbs.iter().map(|word| word.raw()))?
                 }
                 CanonicalBigInt::Borrowed { limbs, .. } => magnitude(limbs.iter().copied())?,
             };
@@ -1225,6 +1253,12 @@ impl<'source> CanonicalBigInt<'source> {
                 CanonicalBigInt::Fragment { limbs, .. } => {
                     indexed_magnitude(limbs.len(), |index| limbs.get(index))?
                 }
+                CanonicalBigInt::Direct { limbs, .. } => magnitude(
+                    limbs
+                        .iter()
+                        .map(|word| word.raw())
+                        .flat_map(|limb| [limb as u32, (limb >> 32) as u32]),
+                )?,
                 CanonicalBigInt::Borrowed { limbs, .. } => magnitude(
                     limbs
                         .iter()
@@ -1272,6 +1306,28 @@ impl PartialEq for CanonicalBigInt<'_> {
             (Self::Borrowed { limbs: left, .. }, Self::Borrowed { limbs: right, .. }) => {
                 left == right
             }
+            (Self::Direct { limbs: left, .. }, Self::Direct { limbs: right, .. }) => left
+                .iter()
+                .map(|w| w.raw())
+                .eq(right.iter().map(|w| w.raw())),
+            (Self::Direct { limbs: left, .. }, Self::NumBigInt(right)) => {
+                left.iter().map(|w| w.raw()).eq(right.iter_u64_digits())
+            }
+            (Self::NumBigInt(left), Self::Direct { limbs: right, .. }) => {
+                left.iter_u64_digits().eq(right.iter().map(|w| w.raw()))
+            }
+            (Self::Direct { limbs: left, .. }, Self::Fragment { limbs: right, .. }) => {
+                left.iter().map(|w| w.raw()).eq(right.iter())
+            }
+            (Self::Fragment { limbs: left, .. }, Self::Direct { limbs: right, .. }) => {
+                left.iter().eq(right.iter().map(|w| w.raw()))
+            }
+            (Self::Direct { limbs: left, .. }, Self::Borrowed { limbs: right, .. }) => {
+                left.iter().map(|w| w.raw()).eq(right.iter().copied())
+            }
+            (Self::Borrowed { limbs: left, .. }, Self::Direct { limbs: right, .. }) => {
+                left.iter().copied().eq(right.iter().map(|w| w.raw()))
+            }
         }
     }
 }
@@ -1291,6 +1347,11 @@ impl Hash for CanonicalBigInt<'_> {
             Self::Fragment { limbs, .. } => {
                 for limb in limbs.iter() {
                     limb.hash(state);
+                }
+            }
+            Self::Direct { limbs, .. } => {
+                for word in limbs {
+                    word.raw().hash(state);
                 }
             }
             Self::Borrowed { limbs, .. } => {
@@ -6533,6 +6594,22 @@ fn compare_bigints(left: CanonicalBigInt<'_>, right: CanonicalBigInt<'_>) -> Ord
                             CanonicalBigInt::Borrowed { limbs: left, .. },
                             CanonicalBigInt::Borrowed { limbs: right, .. },
                         ) => left.iter().rev().cmp(right.iter().rev()),
+                        (
+                            CanonicalBigInt::Direct { limbs: left, .. },
+                            CanonicalBigInt::Direct { limbs: right, .. },
+                        ) => left
+                            .iter()
+                            .rev()
+                            .map(|w| w.raw())
+                            .cmp(right.iter().rev().map(|w| w.raw())),
+                        (CanonicalBigInt::Direct { .. }, _)
+                        | (_, CanonicalBigInt::Direct { .. }) => (0..left.limb_count())
+                            .rev()
+                            .find_map(|index| match left.limb(index).cmp(&right.limb(index)) {
+                                Ordering::Equal => None,
+                                order => Some(order),
+                            })
+                            .unwrap_or(Ordering::Equal),
                     });
             if negative {
                 magnitude.reverse()
@@ -7480,6 +7557,10 @@ impl<Object: Copy + Eq + Hash> OwnedSemanticPairCursor<Object> {
         match bigint {
             CanonicalBigInt::Fragment { limbs, .. } => limbs
                 .get(index)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection),
+            CanonicalBigInt::Direct { limbs, .. } => limbs
+                .get(index)
+                .map(|word| word.raw())
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection),
             CanonicalBigInt::Borrowed { limbs, .. } => limbs
                 .get(index)

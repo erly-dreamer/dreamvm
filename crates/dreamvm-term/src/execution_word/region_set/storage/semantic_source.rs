@@ -882,6 +882,17 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                                     )?,
                                 )))
                             }
+                            ObjectKind::BigInt => {
+                                let view = self
+                                    .source
+                                    .direct_bigint_view(space, start, header)
+                                    .map_err(|_| {
+                                        PersistentMapRejection::InvalidFragmentProjection
+                                    })?;
+                                Ok(SemanticValue::Scalar(SemanticScalar::BigInt(
+                                    CanonicalBigInt::from_direct(view.sign, view.limb_words)?,
+                                )))
+                            }
                             ObjectKind::Float => {
                                 let bits = self
                                     .source
@@ -1000,12 +1011,6 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
         projected: Result<ResidentDescriptorView<'value>, B5ProjectionRejection>,
     ) -> Result<SemanticValue<'value, LiveSemanticObject>, PersistentMapRejection> {
         match projected {
-            Ok(ResidentDescriptorView::BigInt(value)) => Ok(SemanticValue::Scalar(
-                SemanticScalar::BigInt(CanonicalBigInt::from_borrowed(
-                    value.sign == ResidentBigIntSign::Negative,
-                    &value.limbs,
-                )?),
-            )),
             Ok(ResidentDescriptorView::Ref(value)) => {
                 Ok(SemanticValue::Scalar(SemanticScalar::CanonicalIdentity({
                     let (node, creation) = self.local_wire_identity()?;

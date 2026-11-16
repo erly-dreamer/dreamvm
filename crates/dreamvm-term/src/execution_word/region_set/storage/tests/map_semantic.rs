@@ -329,27 +329,19 @@ fn map_update_rooted_hash_rejects_role_switch_before_resuming_work() {
         )
         .unwrap();
     let capability = qualification.lexical_semantic_capability();
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![
-                Some(big_int(
-                    ResidentBigIntSign::Positive,
-                    &[0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 7],
-                )),
-                Some(big_int(
-                    ResidentBigIntSign::Positive,
-                    &[0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 9],
-                )),
-            ]
-            .into_boxed_slice(),
-            descriptor_capacity: 2,
-        },
-    )
-    .unwrap();
-    let mut roots = vec![external_word(1), external_word(2)];
+    let (mut owner, mut roots) = direct_bigint_owner(
+        &domain,
+        &[
+            (
+                ResidentBigIntSign::Positive,
+                &[0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 7],
+            ),
+            (
+                ResidentBigIntSign::Positive,
+                &[0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 9],
+            ),
+        ],
+    );
     for (key, value) in [(1, 10), (2, 20)] {
         let map = append_canonical_map_fields(
             &mut owner,
@@ -1942,27 +1934,22 @@ fn operand_local_exact_hash_matches_store_stream_and_repeats_capacity_need() {
         )
         .unwrap();
     let capability = qualification.lexical_semantic_capability();
-    let mut owner = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(big_int(
-                ResidentBigIntSign::Positive,
-                &[0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 7],
-            ))]
-            .into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
+    let (mut owner, big_roots) = direct_bigint_owner(
+        &domain,
+        &[(
+            ResidentBigIntSign::Positive,
+            &[0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 7],
+        )],
+    );
+    let mut big_roots = big_roots;
+    let big_root = big_roots[0];
     let map = append_canonical_map_fields(
         &mut owner,
         &domain,
-        &mut Vec::new(),
+        &mut big_roots,
         &[
             ExecutionWord::small(1).unwrap(),
-            external_word(1),
+            big_root,
             ExecutionWord::small(10).unwrap(),
             ExecutionWord::nil(),
         ],
@@ -3353,18 +3340,9 @@ fn operand_local_arithmetic_order_is_bounded_and_keeps_map_keys_exact() {
     );
     empty.close();
 
-    let resident_big = RegionSetOwner::build(
-        &domain.lease,
-        FreshB5Input {
-            young: FreshDirectInput::empty(),
-            old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(big_int(ResidentBigIntSign::Positive, &[128, 1]))]
-                .into_boxed_slice(),
-            descriptor_capacity: 1,
-        },
-    )
-    .unwrap();
-    let resident_big_word = ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap();
+    let (resident_big, resident_big_roots) =
+        direct_bigint_owner(&domain, &[(ResidentBigIntSign::Positive, &[128, 1])]);
+    let resident_big_word = resident_big_roots[0];
     let two_pow_64 = activate(
         &domain,
         &EtfTerm::Float(erly_etf::EtfFloat::try_from(18_446_744_073_709_551_616.0).unwrap()),

@@ -632,6 +632,15 @@ impl RegionSetTermReadLoan<'_> {
                                 .bit_len,
                         })
                     }
+                    ObjectKind::BigInt => {
+                        let view = source
+                            .direct_bigint_view(space, start, header)
+                            .map_err(|_| invalid())?;
+                        Ok(RegionSetEtfEncodeStep::BigInt {
+                            sign: view.sign,
+                            limb_count: view.limb_count(),
+                        })
+                    }
                     ObjectKind::Float => {
                         let bits = source
                             .direct_float_bits(space, start, header)
@@ -744,19 +753,6 @@ impl RegionSetTermReadLoan<'_> {
                         .project_descriptor_in_source(qualified, Some(source))
                         .map_err(|_| invalid())?
                     {
-                        ResidentDescriptorView::BigInt(bigint) => {
-                            let negative = bigint.sign == ResidentBigIntSign::Negative;
-                            CanonicalBigInt::from_borrowed(negative, &bigint.limbs)
-                                .map_err(|_| invalid())?;
-                            Ok(RegionSetEtfEncodeStep::BigInt {
-                                sign: if negative {
-                                    FragmentBigIntSign::Negative
-                                } else {
-                                    FragmentBigIntSign::Positive
-                                },
-                                limb_count: bigint.limbs.len(),
-                            })
-                        }
                         ResidentDescriptorView::Ref(descriptor) => {
                             SemanticLocalIdentity::reference(descriptor.identity.ids())
                                 .map_err(|_| invalid())?;

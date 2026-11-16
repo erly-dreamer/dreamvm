@@ -2983,7 +2983,6 @@ impl RegionSetOwner {
             Some(PreparedFragmentDescriptor::Resident(
                 ResidentDescriptorInput::Pid(_)
                 | ResidentDescriptorInput::Ref(_)
-                | ResidentDescriptorInput::BigInt(_)
                 | ResidentDescriptorInput::LiteralArea(_),
             )) => true,
             Some(PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::BinaryLease(
@@ -3051,7 +3050,9 @@ impl RegionSetOwner {
                         FragmentObjectShape::Pid,
                         FragmentCopyPlacement::LocalPid { .. }
                     ) | (
-                        FragmentObjectShape::Float | FragmentObjectShape::Ref,
+                        FragmentObjectShape::BigInt
+                            | FragmentObjectShape::Float
+                            | FragmentObjectShape::Ref,
                         FragmentCopyPlacement::Direct {
                             kind: DirectKind::Boxed,
                             ..
@@ -3081,9 +3082,7 @@ impl RegionSetOwner {
                             ..
                         }
                     ) | (
-                        FragmentObjectShape::Pid
-                            | FragmentObjectShape::Ref
-                            | FragmentObjectShape::BigInt,
+                        FragmentObjectShape::Pid | FragmentObjectShape::Ref,
                         FragmentCopyPlacement::Cold { .. }
                     )
                 )
@@ -3109,9 +3108,7 @@ impl RegionSetOwner {
             matches!(
                 input,
                 Some(PreparedFragmentDescriptor::Resident(
-                    ResidentDescriptorInput::Pid(_)
-                        | ResidentDescriptorInput::Ref(_)
-                        | ResidentDescriptorInput::BigInt(_)
+                    ResidentDescriptorInput::Pid(_) | ResidentDescriptorInput::Ref(_)
                 ))
             )
         }) && plan.binary_inputs.iter().all(Option::is_none)
@@ -3125,7 +3122,9 @@ impl RegionSetOwner {
                                 FragmentObjectShape::Pid,
                                 FragmentCopyPlacement::LocalPid { .. }
                             ) | (
-                                FragmentObjectShape::Float | FragmentObjectShape::Ref,
+                                FragmentObjectShape::BigInt
+                                    | FragmentObjectShape::Float
+                                    | FragmentObjectShape::Ref,
                                 FragmentCopyPlacement::Direct {
                                     kind: DirectKind::Boxed,
                                     ..
@@ -3155,10 +3154,7 @@ impl RegionSetOwner {
                                     ..
                                 }
                             ) | (
-                                FragmentObjectShape::Pid
-                                    | FragmentObjectShape::Ref
-                                    | FragmentObjectShape::Float
-                                    | FragmentObjectShape::BigInt,
+                                FragmentObjectShape::Pid | FragmentObjectShape::Ref,
                                 FragmentCopyPlacement::Cold { .. }
                             )
                         )))
@@ -3430,6 +3426,28 @@ impl RegionSetOwner {
                         [..payload.physical_words()]
                         .iter()
                         .copied()
+                    {
+                        words.push(word);
+                        copy_faults
+                            .check(FragmentHeapCopyFaultPoint::AfterImportedWord(words.len()))?;
+                    }
+                    continue;
+                }
+                if object.root.shape() == FragmentObjectShape::BigInt {
+                    if kind != DirectKind::Boxed {
+                        return Err(FragmentHeapCopyRejection::InvalidNumeric);
+                    }
+                    let (sign, limbs) = fragment_bigint_projection(fragment, object.root)?;
+                    let payload_words = limbs
+                        .len()
+                        .checked_add(1)
+                        .and_then(|words| u64::try_from(words).ok())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let header = ObjectStorageWord::header(ObjectKind::BigInt, payload_words)
+                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                    for word in [header, ObjectStorageWord::from_raw(sign as u64)]
+                        .into_iter()
+                        .chain(limbs.iter().map(ObjectStorageWord::from_raw))
                     {
                         words.push(word);
                         copy_faults
@@ -4537,10 +4555,7 @@ impl RegionSetOwner {
                         TermBuildNode::Fun { .. } => {
                             record_kinds.push(DescriptorRecordKind::ResidentFun);
                         }
-                        TermBuildNode::BigInt { .. } => {
-                            record_kinds.push(DescriptorRecordKind::ResidentBigInt);
-                        }
-                        TermBuildNode::Float { .. } => {}
+                        TermBuildNode::BigInt { .. } | TermBuildNode::Float { .. } => {}
                         TermBuildNode::NativeRecord { .. }
                         | TermBuildNode::NativeRecordUpdate { .. } => {
                             record_kinds.push(DescriptorRecordKind::ResidentNativeRecord);

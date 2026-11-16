@@ -355,6 +355,11 @@ fn visit_internal_refs_in_source(
                             words[..len].copy_from_slice(&ids[..len]);
                             visit(words);
                         }
+                        ObjectKind::BigInt => {
+                            source
+                                .direct_bigint_view(space, start, header)
+                                .map_err(|_| malformed())?;
+                        }
                         ObjectKind::Float => {
                             source
                                 .direct_float_bits(space, start, header)
@@ -498,7 +503,6 @@ fn visit_internal_refs_in_source(
                             push_word(&mut stack, context.source, false)?;
                         }
                         DescriptorRecordKind::Vacant
-                        | DescriptorRecordKind::ResidentBigInt
                         | DescriptorRecordKind::ResidentMagicRef
                         | DescriptorRecordKind::ResidentPort
                         | DescriptorRecordKind::ResidentResource
@@ -1868,6 +1872,12 @@ impl<'owner> RegionSetTermRef<'owner> {
                                 .map_err(|_| invalid())?;
                             LexicalTermClass::Reference
                         }
+                        ObjectKind::BigInt => {
+                            source
+                                .direct_bigint_view(space, start, header)
+                                .map_err(|_| invalid())?;
+                            LexicalTermClass::Integer
+                        }
                         ObjectKind::Float => {
                             source
                                 .direct_float_bits(space, start, header)
@@ -1933,13 +1943,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                     .project_descriptor_in_source(qualified, Some(source))
                     .map_err(|_| invalid())?
                 {
-                    ResidentDescriptorView::BigInt(value) => {
-                        CanonicalBigInt::from_borrowed(
-                            value.sign == ResidentBigIntSign::Negative,
-                            &value.limbs,
-                        )?;
-                        LexicalTermClass::Integer
-                    }
                     ResidentDescriptorView::Ref(value) => {
                         SemanticLocalIdentity::reference(value.identity.ids())?;
                         LexicalTermClass::Reference
@@ -3807,6 +3810,41 @@ impl<'owner> RegionSetTermRef<'owner> {
         })
     }
 
+    pub(super) fn direct_bigint_view(
+        &self,
+    ) -> Result<Option<DirectBigIntView<'owner>>, RegionSetTermProjectionRejection> {
+        let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+        let DecodedExecutionWord::Direct(reference) =
+            self.word.decode().map_err(|_| malformed())?
+        else {
+            return Ok(None);
+        };
+        if reference.kind() != DirectKind::Boxed {
+            return Ok(None);
+        }
+        let project = |source: &LiveB5Source<'owner>| {
+            let (space, start, _) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| malformed())?;
+            let header = LiveRegionSemanticSource::direct_header(source, space, start)
+                .map_err(|_| malformed())?;
+            if header.kind() != ObjectKind::BigInt {
+                return Ok(None);
+            }
+            source
+                .direct_bigint_view(space, start, header)
+                .map(Some)
+                .map_err(|_| malformed())
+        };
+        if let Some(source) = self.source {
+            project(source)
+        } else {
+            let source =
+                LiveB5Source::open_region_set_detach(self.owner).map_err(|_| malformed())?;
+            project(&source)
+        }
+    }
+
     /// Project one finite number into host-owned scalar vocabulary.
     ///
     /// # Errors
@@ -3863,35 +3901,34 @@ impl<'owner> RegionSetTermRef<'owner> {
         })? {
             return Ok(number);
         }
+        if let Some(value) = self.direct_bigint_view()? {
+            let digit_count = value
+                .limb_count()
+                .checked_mul(2)
+                .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+            let mut digits = Vec::new();
+            digits
+                .try_reserve_exact(digit_count)
+                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+            for limb in value.iter_limbs() {
+                digits.push(limb as u32);
+                digits.push((limb >> 32) as u32);
+            }
+            while digits.last() == Some(&0) {
+                digits.pop();
+            }
+            let sign = match value.sign {
+                ResidentBigIntSign::Positive => NumBigIntSign::Plus,
+                ResidentBigIntSign::Negative => NumBigIntSign::Minus,
+            };
+            return Ok(Some(RegionSetNumber::BigInt(NumBigInt::from_slice(
+                sign, &digits,
+            ))));
+        }
         let Some(descriptor) = self.external_descriptor()? else {
             return Ok(None);
         };
         match descriptor {
-            ResidentDescriptorView::BigInt(value) => {
-                let digit_count = value
-                    .limbs
-                    .len()
-                    .checked_mul(2)
-                    .ok_or(RegionSetTermProjectionRejection::Allocation)?;
-                let mut digits = Vec::new();
-                digits
-                    .try_reserve_exact(digit_count)
-                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-                for limb in value.limbs.iter().copied() {
-                    digits.push(limb as u32);
-                    digits.push((limb >> 32) as u32);
-                }
-                while digits.last() == Some(&0) {
-                    digits.pop();
-                }
-                let sign = match value.sign {
-                    ResidentBigIntSign::Positive => NumBigIntSign::Plus,
-                    ResidentBigIntSign::Negative => NumBigIntSign::Minus,
-                };
-                Ok(Some(RegionSetNumber::BigInt(NumBigInt::from_slice(
-                    sign, &digits,
-                ))))
-            }
             ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::MagicRef(_)
             | ResidentDescriptorView::Port(_)
@@ -3966,39 +4003,23 @@ impl<'owner> RegionSetTermRef<'owner> {
         })? {
             return Ok(value);
         }
-        Ok(match self.external_descriptor()? {
-            Some(ResidentDescriptorView::BigInt(value)) => {
-                let Some(magnitude) = (value.limbs.len() == 1).then(|| value.limbs[0]) else {
-                    return Ok(match value.sign {
-                        ResidentBigIntSign::Positive => {
-                            RegionSetIntegerSignMagnitude::PositiveOverflow
-                        }
-                        ResidentBigIntSign::Negative => {
-                            RegionSetIntegerSignMagnitude::NegativeOverflow
-                        }
-                    });
-                };
-                match value.sign {
-                    ResidentBigIntSign::Positive => {
-                        RegionSetIntegerSignMagnitude::Nonnegative(magnitude)
-                    }
-                    ResidentBigIntSign::Negative => {
-                        RegionSetIntegerSignMagnitude::Negative(magnitude)
-                    }
+        if let Some(value) = self.direct_bigint_view()? {
+            let Some(magnitude) = (value.limb_count() == 1).then(|| value.limb_words[0].raw())
+            else {
+                return Ok(match value.sign {
+                    ResidentBigIntSign::Positive => RegionSetIntegerSignMagnitude::PositiveOverflow,
+                    ResidentBigIntSign::Negative => RegionSetIntegerSignMagnitude::NegativeOverflow,
+                });
+            };
+            return Ok(match value.sign {
+                ResidentBigIntSign::Positive => {
+                    RegionSetIntegerSignMagnitude::Nonnegative(magnitude)
                 }
-            }
-            Some(
-                ResidentDescriptorView::Ref(_)
-                | ResidentDescriptorView::MagicRef(_)
-                | ResidentDescriptorView::Port(_)
-                | ResidentDescriptorView::Resource(_)
-                | ResidentDescriptorView::Pid(_)
-                | ResidentDescriptorView::BinaryLease(_)
-                | ResidentDescriptorView::MatchContext(_)
-                | ResidentDescriptorView::NativeRecord(_),
-            )
-            | None => RegionSetIntegerSignMagnitude::NotInteger,
-        })
+                ResidentBigIntSign::Negative => RegionSetIntegerSignMagnitude::Negative(magnitude),
+            });
+        }
+        let _ = self.external_descriptor()?;
+        Ok(RegionSetIntegerSignMagnitude::NotInteger)
     }
 
     /// Copy a bounded little-endian magnitude window from one integer.
@@ -4043,15 +4064,16 @@ impl<'owner> RegionSetTermRef<'owner> {
         })? {
             return Ok(length);
         }
-        let Some(ResidentDescriptorView::BigInt(value)) = self.external_descriptor()? else {
-            return Ok(None);
-        };
-        let limbs = value.limbs.as_ref();
-        if let Some(remaining) = limbs.get(start..) {
-            let copied = remaining.len().min(destination.len());
-            destination[..copied].copy_from_slice(&remaining[..copied]);
+        if let Some(value) = self.direct_bigint_view()? {
+            if let Some(remaining) = value.limb_words.get(start..) {
+                for (target, word) in destination.iter_mut().zip(remaining.iter()) {
+                    *target = word.raw();
+                }
+            }
+            return Ok(Some(value.limb_count()));
         }
-        Ok(Some(limbs.len()))
+        let _ = self.external_descriptor()?;
+        Ok(None)
     }
 
     pub(super) fn is_positive_integer(&self) -> Result<bool, RegionSetTermProjectionRejection> {
@@ -4075,11 +4097,11 @@ impl<'owner> RegionSetTermRef<'owner> {
         })? {
             return Ok(positive);
         }
-        Ok(matches!(
-            self.external_descriptor()?,
-            Some(ResidentDescriptorView::BigInt(value))
-                if value.sign == ResidentBigIntSign::Positive
-        ))
+        if let Some(value) = self.direct_bigint_view()? {
+            return Ok(value.sign == ResidentBigIntSign::Positive);
+        }
+        let _ = self.external_descriptor()?;
+        Ok(false)
     }
 
     /// Project the process-wide atom registry index encoded by an immediate.
@@ -4148,8 +4170,7 @@ impl<'owner> RegionSetTermRef<'owner> {
         Ok(match self.external_descriptor()? {
             Some(ResidentDescriptorView::Port(descriptor)) => Some(descriptor.identity.clone()),
             Some(
-                ResidentDescriptorView::BigInt(_)
-                | ResidentDescriptorView::Ref(_)
+                ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::MagicRef(_)
                 | ResidentDescriptorView::Resource(_)
                 | ResidentDescriptorView::Pid(_)
@@ -4200,8 +4221,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 descriptor.payload.downcast_ref::<ResourceRef>().cloned()
             }
             Some(
-                ResidentDescriptorView::BigInt(_)
-                | ResidentDescriptorView::Ref(_)
+                ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Pid(_)
                 | ResidentDescriptorView::BinaryLease(_)
@@ -4273,8 +4293,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 .downcast_ref::<ResourceRef>()
                 .map(|resource| read(resource.type_name(), resource.as_erased_any())),
             Some(
-                ResidentDescriptorView::BigInt(_)
-                | ResidentDescriptorView::Ref(_)
+                ResidentDescriptorView::Ref(_)
                 | ResidentDescriptorView::Port(_)
                 | ResidentDescriptorView::Pid(_)
                 | ResidentDescriptorView::BinaryLease(_)
@@ -4362,9 +4381,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 | ResidentSelectValScalar::Other => false,
             },
             ResidentSelectValScalar::BigInt(case) => match source {
-                ResidentSelectValScalar::BigInt(source) => {
-                    source.sign == case.sign && source.limbs == case.limbs
-                }
+                ResidentSelectValScalar::BigInt(source) => source == case,
                 ResidentSelectValScalar::Small(_)
                 | ResidentSelectValScalar::Float(_)
                 | ResidentSelectValScalar::Atom(_)
@@ -4401,20 +4418,11 @@ impl<'owner> RegionSetTermRef<'owner> {
         if let Some(bits) = self.direct_float_bits()? {
             return Ok(ResidentSelectValScalar::Float(bits));
         }
-        Ok(match self.external_descriptor()? {
-            Some(ResidentDescriptorView::BigInt(value)) => ResidentSelectValScalar::BigInt(value),
-            Some(
-                ResidentDescriptorView::Ref(_)
-                | ResidentDescriptorView::MagicRef(_)
-                | ResidentDescriptorView::Port(_)
-                | ResidentDescriptorView::Resource(_)
-                | ResidentDescriptorView::Pid(_)
-                | ResidentDescriptorView::BinaryLease(_)
-                | ResidentDescriptorView::MatchContext(_)
-                | ResidentDescriptorView::NativeRecord(_),
-            )
-            | None => ResidentSelectValScalar::Other,
-        })
+        if let Some(view) = self.direct_bigint_view()? {
+            return Ok(ResidentSelectValScalar::BigInt(view));
+        }
+        let _ = self.external_descriptor()?;
+        Ok(ResidentSelectValScalar::Other)
     }
 
     /// Compare two lexical resident roots with BEAM `=:=` semantics.
@@ -6118,6 +6126,37 @@ impl<'owner> RegionSetTermRef<'owner> {
                                                 return Ok(None);
                                             }
                                         }
+                                        ObjectKind::BigInt => {
+                                            let view = source
+                                                .direct_bigint_view(space, start, header)
+                                                .map_err(|_| malformed())?;
+                                            if !push_event(
+                                                &mut stream,
+                                                PortableHashEvent::BeginBigInteger {
+                                                    negative: view.is_negative(),
+                                                    limb_count: view.limb_count(),
+                                                },
+                                                &mut work,
+                                            )? {
+                                                return Ok(None);
+                                            }
+                                            for limb in view.iter_limbs() {
+                                                if !push_event(
+                                                    &mut stream,
+                                                    PortableHashEvent::BigIntegerLimb(limb),
+                                                    &mut work,
+                                                )? {
+                                                    return Ok(None);
+                                                }
+                                            }
+                                            if !push_event(
+                                                &mut stream,
+                                                PortableHashEvent::EndBigInteger,
+                                                &mut work,
+                                            )? {
+                                                return Ok(None);
+                                            }
+                                        }
                                         ObjectKind::Float => {
                                             let bits = source
                                                 .direct_float_bits(space, start, header)
@@ -6217,41 +6256,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                             )
                             .map_err(map_live_semantic_rejection)?;
                             match descriptor.kind {
-                                DescriptorRecordKind::ResidentBigInt => {
-                                    let ResidentDescriptorView::BigInt(value) = self
-                                        .owner
-                                        .project_descriptor_in_source(descriptor, Some(source))
-                                        .map_err(|_| malformed())?
-                                    else {
-                                        return Err(malformed());
-                                    };
-                                    if !push_event(
-                                        &mut stream,
-                                        PortableHashEvent::BeginBigInteger {
-                                            negative: value.sign == ResidentBigIntSign::Negative,
-                                            limb_count: value.limbs.len(),
-                                        },
-                                        &mut work,
-                                    )? {
-                                        return Ok(None);
-                                    }
-                                    for &limb in value.limbs.iter() {
-                                        if !push_event(
-                                            &mut stream,
-                                            PortableHashEvent::BigIntegerLimb(limb),
-                                            &mut work,
-                                        )? {
-                                            return Ok(None);
-                                        }
-                                    }
-                                    if !push_event(
-                                        &mut stream,
-                                        PortableHashEvent::EndBigInteger,
-                                        &mut work,
-                                    )? {
-                                        return Ok(None);
-                                    }
-                                }
                                 DescriptorRecordKind::ResidentPid => {
                                     let ResidentDescriptorView::Pid(value) = self
                                         .owner
@@ -6769,7 +6773,6 @@ impl<'owner> RegionSetTermRef<'owner> {
         match descriptor {
             ResidentDescriptorView::Ref(descriptor) => Ok(Some(read(&descriptor.identity))),
             ResidentDescriptorView::MagicRef(_)
-            | ResidentDescriptorView::BigInt(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
@@ -6880,7 +6883,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                 Ok(Some(read(&descriptor.identity, &descriptor.payload)))
             }
             ResidentDescriptorView::Ref(_)
-            | ResidentDescriptorView::BigInt(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::Pid(_)
@@ -6952,7 +6954,6 @@ impl<'owner> RegionSetTermRef<'owner> {
             ResidentDescriptorView::Pid(descriptor) => Ok(Some(read(&descriptor.identity))),
             ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::MagicRef(_)
-            | ResidentDescriptorView::BigInt(_)
             | ResidentDescriptorView::Port(_)
             | ResidentDescriptorView::Resource(_)
             | ResidentDescriptorView::BinaryLease(_)

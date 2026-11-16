@@ -1479,6 +1479,23 @@ impl TermBuildNode {
                     .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 Ok(placement)
             }
+            Self::BigInt { sign, limbs } => {
+                validate_canonical_bigint_slice(*sign, limbs)
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                let placement = TermBuildNodePlacement::Direct {
+                    offset: *direct_words,
+                    kind: DirectKind::Boxed,
+                };
+                *direct_words = direct_words
+                    .checked_add(
+                        limbs
+                            .len()
+                            .checked_add(2)
+                            .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                    )
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                Ok(placement)
+            }
             Self::Float { bits } => {
                 if !f64::from_bits(*bits).is_finite() {
                     return Err(RegionSetTermBuildRejection::Capacity);

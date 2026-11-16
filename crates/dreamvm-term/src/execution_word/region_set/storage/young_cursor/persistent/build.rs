@@ -245,25 +245,28 @@ impl YoungCursor<'_> {
         if let Some(value) = layout.small {
             return self.small(value);
         }
-        self.next_cold_slot()?;
-        let mut limbs = Vec::new();
-        limbs
-            .try_reserve_exact(layout.limbs)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        for bytes in digits[..layout.bytes].chunks(8) {
-            let mut limb = [0; 8];
-            limb[..bytes.len()].copy_from_slice(bytes);
-            limbs.push(u64::from_le_bytes(limb));
-        }
-        let limbs = finish_exact_box(limbs, layout.limbs)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let sign = if negative {
             ResidentBigIntSign::Negative
         } else {
             ResidentBigIntSign::Positive
         };
-        let record = ResidentBigIntDescriptor::new(sign, limbs).map_err(invalid)?;
-        self.alloc_cold_record(ColdRecord::BigInt(record))
+        if layout.limbs == 0 || layout.bytes == 0 {
+            return Err(invalid(()));
+        }
+        let limb_at = |chunk: &[u8]| {
+            let mut limb = [0; 8];
+            limb[..chunk.len()].copy_from_slice(chunk);
+            u64::from_le_bytes(limb)
+        };
+        let low = limb_at(&digits[..layout.bytes.min(8)]);
+        let high_start = (layout.limbs - 1) * 8;
+        let high = limb_at(&digits[high_start..layout.bytes]);
+        validate_canonical_bigint_bounds(sign, layout.limbs, low, high).map_err(invalid)?;
+        self.alloc_validated_bigint_iter(
+            sign,
+            layout.limbs,
+            digits[..layout.bytes].chunks(8).map(limb_at),
+        )
     }
 
     pub(super) fn begin_stream_build<'a>(

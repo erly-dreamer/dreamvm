@@ -3113,7 +3113,7 @@ pub(super) fn fragment_heap_copy_faults_preserve_destination_and_retire_source()
         let projection = owner_projection_state(&owner);
         let roots = vec![ExecutionWord::small(91).unwrap()].into_boxed_slice();
         let roots_ptr = roots.as_ptr();
-        let fragment = fragments.sealed_alias_numeric_graph();
+        let fragment = fragments.sealed_local_identity_graph();
         let transit = owner
             .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
             .unwrap();
@@ -4367,25 +4367,21 @@ pub(super) fn fragment_heap_copy_preserves_aliases_and_numeric_payloads() {
             );
         })
         .unwrap();
-    match success.exported_roots[4].decode().unwrap() {
-        DecodedExecutionWord::External(reference) => match success
-            .owner
-            .project_descriptor(
-                success
-                    .owner
-                    .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
-                    .unwrap(),
-            )
-            .unwrap()
-        {
-            ResidentDescriptorView::BigInt(value) => {
-                assert_eq!(value.sign, ResidentBigIntSign::Negative);
-                assert_eq!(value.limbs.as_ref(), &[9, 1]);
-            }
-            _ => panic!("bignum must retain its typed descriptor"),
-        },
-        _ => panic!("bignum must be cold"),
-    }
+    assert!(matches!(
+        success.exported_roots[4].decode().unwrap(),
+        DecodedExecutionWord::Direct(_)
+    ));
+    success
+        .owner
+        .with_owner_term_ref(success.exported_roots[4], |term| {
+            assert_eq!(
+                term.direct_bigint_view()
+                    .unwrap()
+                    .map(|view| (view.sign, view.iter_limbs().collect::<Vec<_>>())),
+                Some((ResidentBigIntSign::Negative, vec![9_u64, 1]))
+            );
+        })
+        .unwrap();
     drop(success.owner);
 }
 
@@ -5045,25 +5041,21 @@ pub(super) fn fragment_heap_copy_uses_full_segment_and_offset_loci() {
     assert_eq!(first_alias, second_alias);
     assert_eq!(first_alias, success.exported_roots[2]);
     assert_ne!(nested_bigint, success.exported_roots[0]);
-    let DecodedExecutionWord::External(reference) = nested_bigint.decode().unwrap() else {
-        panic!("the same-offset second-segment bignum must remain cold");
-    };
-    match success
+    assert!(matches!(
+        nested_bigint.decode().unwrap(),
+        DecodedExecutionWord::Direct(_)
+    ));
+    success
         .owner
-        .project_descriptor(
-            success
-                .owner
-                .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
-                .unwrap(),
-        )
-        .unwrap()
-    {
-        ResidentDescriptorView::BigInt(value) => {
-            assert_eq!(value.sign, ResidentBigIntSign::Positive);
-            assert_eq!(value.limbs.as_ref(), &[17, 3]);
-        }
-        _ => panic!("the nested second-segment value must be a bignum"),
-    }
+        .with_owner_term_ref(nested_bigint, |term| {
+            assert_eq!(
+                term.direct_bigint_view()
+                    .unwrap()
+                    .map(|view| (view.sign, view.iter_limbs().collect::<Vec<_>>())),
+                Some((ResidentBigIntSign::Positive, vec![17_u64, 3]))
+            );
+        })
+        .unwrap();
     drop(success.owner);
 }
 
@@ -5710,8 +5702,8 @@ fn fragment_heap_copy_preserves_inhabited_destination_and_root_cohort() {
         )
         .unwrap()
     {
-        ResidentDescriptorView::BigInt(value) => {
-            assert_eq!(value.limbs.as_ref(), &[(1_u64 << 60) | 1])
+        ResidentDescriptorView::Port(value) => {
+            assert_eq!(value.identity.id(), 1);
         }
         _ => panic!("existing cold root must preserve its descriptor"),
     }
@@ -5730,7 +5722,7 @@ fn fragment_heap_copy_catches_unwind_after_drop_bearing_record() {
     let projection = owner_projection_state(&owner);
     let roots = vec![ExecutionWord::small(12).unwrap()].into_boxed_slice();
     let roots_ptr = roots.as_ptr();
-    let fragment = fragments.sealed_alias_numeric_graph();
+    let fragment = fragments.sealed_local_identity_graph();
     let transit = owner
         .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
         .unwrap();
@@ -5824,8 +5816,7 @@ fn draft_rollback_contains_real_descriptor_and_nested_fragment_panics() {
         FreshB5Input {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
-            resident_descriptors: vec![Some(big_int(ResidentBigIntSign::Positive, &[7, 1]))]
-                .into_boxed_slice(),
+            resident_descriptors: vec![Some(cold_integer(7))].into_boxed_slice(),
             descriptor_capacity: 3,
         },
     )

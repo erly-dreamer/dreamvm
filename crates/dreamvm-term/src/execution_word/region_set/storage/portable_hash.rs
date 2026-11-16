@@ -920,6 +920,32 @@ impl RegionSetOwner {
                                                 work_charged
                                             );
                                         }
+                                        ObjectKind::BigInt => {
+                                            let view = live
+                                                .direct_bigint_view(space, start, header)
+                                                .map_err(portable_hash_projection)?;
+                                            let count = view.limb_count();
+                                            need_traversal!(
+                                                2,
+                                                RegionSetPortableHashWork::Resident(root),
+                                                work_charged
+                                            );
+                                            session.work.push(RegionSetPortableHashWork::EndBigInt);
+                                            session.work.push(
+                                                RegionSetPortableHashWork::BigIntLimbs {
+                                                    source: root,
+                                                    next: 0,
+                                                    count,
+                                                },
+                                            );
+                                            emit!(
+                                                PortableHashEvent::BeginBigInteger {
+                                                    negative: view.is_negative(),
+                                                    limb_count: count,
+                                                },
+                                                work_charged
+                                            );
+                                        }
                                         ObjectKind::Float => {
                                             let bits = live
                                                 .direct_float_bits(space, start, header)
@@ -1113,33 +1139,6 @@ impl RegionSetOwner {
                             )
                             .map_err(portable_hash_projection)?;
                             match descriptor.kind {
-                                DescriptorRecordKind::ResidentBigInt => {
-                                    let ResidentDescriptorView::BigInt(value) = self
-                                        .project_descriptor_in_source(descriptor, Some(&live))
-                                        .map_err(portable_hash_projection)?
-                                    else {
-                                        return Err(RegionSetPortableHashRejection::Projection);
-                                    };
-                                    let count = value.limbs.len();
-                                    need_traversal!(
-                                        2,
-                                        RegionSetPortableHashWork::Resident(root),
-                                        work_charged
-                                    );
-                                    session.work.push(RegionSetPortableHashWork::EndBigInt);
-                                    session.work.push(RegionSetPortableHashWork::BigIntLimbs {
-                                        source: root,
-                                        next: 0,
-                                        count,
-                                    });
-                                    emit!(
-                                        PortableHashEvent::BeginBigInteger {
-                                            negative: value.sign == ResidentBigIntSign::Negative,
-                                            limb_count: count,
-                                        },
-                                        work_charged
-                                    );
-                                }
                                 DescriptorRecordKind::ResidentRef
                                 | DescriptorRecordKind::ResidentMagicRef => {
                                     let identity = match self
@@ -1471,25 +1470,26 @@ impl RegionSetOwner {
                     let word = session
                         .word(source)
                         .ok_or(RegionSetPortableHashRejection::Projection)?;
-                    let DecodedExecutionWord::External(reference) =
+                    let DecodedExecutionWord::Direct(reference) =
                         word.decode().map_err(portable_hash_projection)?
                     else {
                         return Err(RegionSetPortableHashRejection::Projection);
                     };
                     let live = LiveB5Source::open_region_set_detach(self)
                         .map_err(portable_hash_projection)?;
-                    let descriptor =
-                        LiveRegionSemanticSource::qualified_descriptor(self, &live, reference)
-                            .map_err(portable_hash_projection)?;
-                    let ResidentDescriptorView::BigInt(value) = self
-                        .project_descriptor_in_source(descriptor, Some(&live))
+                    let (space, start, DirectKind::Boxed) = live
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
                         .map_err(portable_hash_projection)?
                     else {
                         return Err(RegionSetPortableHashRejection::Projection);
                     };
-                    let limb = *value
-                        .limbs
-                        .get(next)
+                    let header = LiveRegionSemanticSource::direct_header(&live, space, start)
+                        .map_err(portable_hash_projection)?;
+                    let view = live
+                        .direct_bigint_view(space, start, header)
+                        .map_err(portable_hash_projection)?;
+                    let limb = view
+                        .limb(next)
                         .ok_or(RegionSetPortableHashRejection::Projection)?;
                     if next + 1 < count {
                         session.work.push(RegionSetPortableHashWork::BigIntLimbs {

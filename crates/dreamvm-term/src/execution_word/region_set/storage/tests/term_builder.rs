@@ -110,11 +110,18 @@ fn canonical_integer_build_reports_boxed_heap_words() {
                 plan,
             )
             .unwrap();
-        assert_eq!(commit.constructed_words, 0);
+        assert_eq!(
+            commit.constructed_words,
+            if expected_words == 0 {
+                0
+            } else {
+                expected_words + 1
+            }
+        );
         assert_eq!(
             owner_projection_state(&owner).descriptor.cold_len,
-            usize::from(expected_words != 0),
-            "canonical integer object for {value}",
+            0,
+            "canonical integer object for {value} uses direct words without cold descriptors",
         );
         assert_eq!(
             commit.allocation_words, expected_words,
@@ -307,7 +314,11 @@ fn incoming_fragment_receipt_uses_reused_cold_generation_through_collection() {
     assert_eq!(owner.live_header().unwrap().free_cold_slots.len(), 1);
 
     let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-        let value = builder.integer_from_magnitude(false, &[1_u64 << 60])?;
+        let value = builder.port(Port::external(erly_symbols::Port::new(
+            Atom::known("cold-port@identity.test"),
+            99,
+            0,
+        )))?;
         builder.select_result(value)
     })
     .unwrap()
@@ -355,7 +366,7 @@ fn incoming_fragment_receipt_uses_reused_cold_generation_through_collection() {
         let (slot, plan, _) = source.record_pointer(0).unwrap();
         assert_eq!(slot.generation, reused_generation);
         assert_eq!(slot.placement, HeapObjectPlacement::Fragment);
-        assert_eq!(plan.kind, DescriptorRecordKind::ResidentBigInt);
+        assert_eq!(plan.kind, DescriptorRecordKind::ResidentPort);
         let mut cold_count = 0;
         literal_area_scan::visit_fragment_allocations(
             &source,
@@ -540,7 +551,7 @@ fn moving_message_fragment_reserves_cold_custody_before_commit() {
             let (slot, plan, _) = source.record_pointer(index).unwrap();
             assert_eq!(slot.generation, generation);
             assert_eq!(slot.placement, HeapObjectPlacement::Fragment);
-            assert_eq!(plan.kind, DescriptorRecordKind::ResidentBigInt);
+            assert_eq!(plan.kind, DescriptorRecordKind::ResidentPort);
         } else {
             assert!(allocation.is_some());
         }
@@ -572,7 +583,7 @@ fn moving_message_fragment_reserves_cold_custody_before_commit() {
                     &spans,
                 )
                 .unwrap();
-            assert_eq!(gross.young_words - visible.young_words, 4);
+            assert_eq!(gross.young_words - visible.young_words, 6);
             for kind in [
                 RegionSetCollectionKind::Minor,
                 RegionSetCollectionKind::Full,
@@ -592,7 +603,7 @@ fn moving_message_fragment_reserves_cold_custody_before_commit() {
                             Some(RegionSetCollectionRootSelection::Placements(&placements)),
                             &spans,
                             |excluded| {
-                                assert_eq!(excluded.young_fragment_words_before, 4);
+                                assert_eq!(excluded.young_fragment_words_before, 6);
                                 false
                             },
                             |_| unreachable!("refused collection has no layout"),
@@ -4778,7 +4789,7 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
                 commit.allocation_words as u64, flat,
                 "OTP flat size, shape {shape}"
             );
-            let occurrences = [0, 0, 0, 0, 0, 0, 2, 1][usize::try_from(shape).unwrap()];
+            let occurrences = 0;
             assert_eq!(
                 receiver.occupied_cold_record_words() - cold_before,
                 occurrences * size_of::<physical::ColdRecord>().div_ceil(BEAM_WORD_BYTES),
@@ -4802,9 +4813,8 @@ fn lexical_peer_message_copy_materializes_identity_records_per_occurrence() {
         (words(0), words(1), words(2), words(3), words(4)),
         (0, 0, 0, 0, 0)
     );
-    // Floats use direct words; each bignum occurrence retains a cold seat.
-    assert_eq!(words(5), 0);
-    assert!(words(6) > 0 && words(7) > 0);
+    // Floats and bignums use direct words without cold seats.
+    assert_eq!((words(5), words(6), words(7)), (0, 0, 0));
 }
 
 /// A message holding inline binaries copies them straight into the receiver,

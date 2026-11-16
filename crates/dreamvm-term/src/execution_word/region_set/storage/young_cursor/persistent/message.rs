@@ -235,6 +235,13 @@ fn describe_message_node(
                         .direct_ref_payload(space, index, header)
                         .map_err(map_term_build_relocation_rejection)?
                         .semantic_words()
+                } else if fields.shape == FragmentObjectShape::BigInt {
+                    let header = LiveRegionSemanticSource::direct_header(source, space, index)
+                        .map_err(|_| bad())?;
+                    source
+                        .direct_bigint_view(space, index, header)
+                        .map_err(map_term_build_relocation_rejection)?
+                        .semantic_words()
                 } else {
                     node.direct_words
                 };
@@ -335,10 +342,6 @@ fn describe_message_node(
             ) {
                 node.source_work = fields
                     .field_count
-                    .checked_add(1)
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
-            } else if plan.kind == DescriptorRecordKind::ResidentBigInt {
-                node.source_work = ordinary
                     .checked_add(1)
                     .ok_or(RegionSetTermBuildRejection::Capacity)?;
             }
@@ -619,6 +622,34 @@ impl<'a> MessageSource<'a> {
                     return cursor
                         .alloc_float(f64::from_bits(bits))
                         .map(CopyStep::Value);
+                } else if fields.shape == FragmentObjectShape::BigInt {
+                    let mut inline_limbs = [0_u64; 16];
+                    let (sign, inline_len, spilled) = self.reader.read(cursor, |source| {
+                        let RegionSetDetachCoordinate::Direct { space, index } = fields.coordinate
+                        else {
+                            return Err(invalid(()));
+                        };
+                        let header = LiveRegionSemanticSource::direct_header(source, space, index)
+                            .map_err(invalid)?;
+                        let view = source
+                            .direct_bigint_view(space, index, header)
+                            .map_err(invalid)?;
+                        let len = view.limb_count();
+                        if len <= inline_limbs.len() {
+                            for (dst, limb) in inline_limbs[..len].iter_mut().zip(view.iter_limbs())
+                            {
+                                *dst = limb;
+                            }
+                            Ok((view.sign, len, None))
+                        } else {
+                            Ok((view.sign, 0, Some(view.to_boxed_limbs()?)))
+                        }
+                    })?;
+                    let limbs = match &spilled {
+                        Some(boxed) => &boxed[..],
+                        None => &inline_limbs[..inline_len],
+                    };
+                    return cursor.alloc_bigint_limbs(sign, limbs).map(CopyStep::Value);
                 } else {
                     return Err(invalid(()));
                 };
@@ -671,22 +702,6 @@ impl<'a> MessageSource<'a> {
                         return Err(invalid(()));
                     }
                     Ok(match kind {
-                        DescriptorRecordKind::ResidentBigInt => {
-                            let integer = record.big_int();
-                            let mut limbs = Vec::new();
-                            limbs
-                                .try_reserve_exact(integer.limbs.len())
-                                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                            limbs.extend_from_slice(&integer.limbs);
-                            ColdRecord::BigInt(
-                                ResidentBigIntDescriptor::new(
-                                    integer.sign,
-                                    finish_exact_box(limbs, integer.limbs.len())
-                                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
-                                )
-                                .map_err(invalid)?,
-                            )
-                        }
                         DescriptorRecordKind::ResidentRef => ColdRecord::prepare(
                             ResidentDescriptorInput::Ref(ResidentRefDescriptor {
                                 identity: record.reference().identity.clone(),

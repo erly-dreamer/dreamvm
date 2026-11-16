@@ -834,30 +834,6 @@ fn detached_node_word(
             .map_err(RegionSetFragmentDetachRejection::Word)
         };
         return match (node.shape, plan.kind) {
-            (FragmentObjectShape::BigInt, DescriptorRecordKind::ResidentBigInt) => {
-                let descriptor = record.big_int();
-                descriptor.validate().map_err(|_| invalid())?;
-                match word {
-                    0 => header(
-                        ObjectKind::BigInt,
-                        descriptor
-                            .limbs
-                            .len()
-                            .checked_add(1)
-                            .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
-                    ),
-                    1 => Ok(scalar(match descriptor.sign {
-                        ResidentBigIntSign::Positive => FragmentBigIntSign::Positive,
-                        ResidentBigIntSign::Negative => FragmentBigIntSign::Negative,
-                    } as u64)),
-                    _ => descriptor
-                        .limbs
-                        .get(word - 2)
-                        .copied()
-                        .map(scalar)
-                        .ok_or_else(invalid),
-                }
-            }
             (FragmentObjectShape::Ref, DescriptorRecordKind::ResidentRef) => {
                 let descriptor = record.reference();
                 match node.manifest {
@@ -1019,6 +995,29 @@ fn detached_node_word(
                 .copied()
                 .map(|id| FragmentStorageWord::from_region_set_scalar(u64::from(id)))
                 .ok_or_else(invalid)
+        };
+    }
+    if node.shape == FragmentObjectShape::BigInt {
+        let (space, start) = node.direct_coordinate()?;
+        let header = LiveRegionSemanticSource::direct_header(resident, space, start)
+            .map_err(|_| invalid())?;
+        let payload = resident
+            .direct_bigint_view(space, start, header)
+            .map_err(|_| invalid())?;
+        return match word {
+            0 => FragmentStorageWord::from_region_set_header(
+                ObjectKind::BigInt,
+                u64::try_from(payload.limb_count() + 1)
+                    .map_err(|_| RegionSetFragmentDetachRejection::Capacity)?,
+            )
+            .map_err(RegionSetFragmentDetachRejection::Word),
+            1 => Ok(FragmentStorageWord::from_region_set_scalar(
+                payload.sign as u64,
+            )),
+            _ => payload
+                .limb(word - 2)
+                .map(FragmentStorageWord::from_region_set_scalar)
+                .ok_or_else(invalid),
         };
     }
     if node.shape == FragmentObjectShape::Float {
@@ -1476,26 +1475,29 @@ mod tests {
         let (domain, lease) = runtime.claim_term_domain_owner().unwrap();
         let mut words = vec![ObjectStorageWord::execution(ExecutionWord::nil()); WIDTH + 1];
         words[0] = ObjectStorageWord::header(ObjectKind::Tuple, WIDTH as u64).unwrap();
-        let mut starts = vec![DirectStartShape::Interior; WIDTH + 1];
+        let bigint_start = words.len();
+        words.push(ObjectStorageWord::header(ObjectKind::BigInt, (WIDTH + 1) as u64).unwrap());
+        words.push(ObjectStorageWord::from_raw(
+            FragmentBigIntSign::Positive as u64,
+        ));
+        words.extend(core::iter::repeat_n(
+            ObjectStorageWord::from_raw(u64::MAX),
+            WIDTH,
+        ));
+        let mut starts = vec![DirectStartShape::Interior; words.len()];
         starts[0] = DirectStartShape::Boxed;
+        starts[bigint_start] = DirectStartShape::Boxed;
         let owner = RegionSetOwner::build(
             &lease,
             FreshB5Input {
                 young: FreshDirectInput {
+                    capacity: words.len(),
                     words: words.into_boxed_slice(),
                     starts: starts.into_boxed_slice(),
-                    capacity: WIDTH + 1,
                 },
                 old: FreshDirectInput::empty(),
-                resident_descriptors: vec![Some(ResidentDescriptorInput::BigInt(
-                    ResidentBigIntDescriptor::new(
-                        ResidentBigIntSign::Positive,
-                        vec![u64::MAX; WIDTH].into_boxed_slice(),
-                    )
-                    .unwrap(),
-                ))]
-                .into_boxed_slice(),
-                descriptor_capacity: 1,
+                resident_descriptors: Box::new([]),
+                descriptor_capacity: 0,
             },
         )
         .unwrap();
@@ -1503,7 +1505,9 @@ mod tests {
             owner
                 .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
                 .unwrap(),
-            ExecutionWord::external(ExternalKind::Boxed, 1, 0).unwrap(),
+            owner
+                .direct_execution_word_for_test(DirectSpace::Young, bigint_start, DirectKind::Boxed)
+                .unwrap(),
         ];
         let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
         let faults = RegionSetFragmentDetachFaultSelector::default();

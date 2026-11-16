@@ -658,6 +658,53 @@ impl<'seg> YoungCursor<'seg> {
         Ok(word)
     }
 
+    pub(super) fn alloc_bigint_limbs(
+        &mut self,
+        sign: crate::execution_word::FragmentBigIntSign,
+        limbs: &[u64],
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        validate_canonical_bigint_slice(sign, limbs)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        self.alloc_validated_bigint_iter(sign, limbs.len(), limbs.iter().copied())
+    }
+
+    pub(super) fn alloc_validated_bigint_iter(
+        &mut self,
+        sign: crate::execution_word::FragmentBigIntSign,
+        limb_count: usize,
+        limbs: impl Iterator<Item = u64>,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        let payload_words = limb_count
+            .checked_add(1)
+            .and_then(|words| u64::try_from(words).ok())
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let physical_words = limb_count
+            .checked_add(2)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let semantic_words = normalized_bigint_heap_words(limb_count)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let header = ObjectStorageWord::header(ObjectKind::BigInt, payload_words)
+            .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        let (start, word) = self.reserve(physical_words, DirectStartShape::Boxed)?;
+        let dst = &mut self.core_mut().young.words[start..start + physical_words];
+        dst[0] = header;
+        dst[1] = ObjectStorageWord::from_raw(sign as u64);
+        let mut written = 0usize;
+        for limb in limbs {
+            if written >= limb_count {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+            }
+            dst[2 + written] = ObjectStorageWord::from_raw(limb);
+            written += 1;
+        }
+        if written != limb_count {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        self.account(semantic_words)?;
+        self.incomplete -= 1;
+        Ok(word)
+    }
+
     /// Allocate one local `MakeFun3` closure directly into a reserved cold slot.
     ///
     /// # Errors

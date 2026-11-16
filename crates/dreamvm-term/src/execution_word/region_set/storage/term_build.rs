@@ -3221,19 +3221,13 @@ impl<'build> GraphTermBuilder<'build> {
                         .checked_add(1)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                 }
-                TermBuildNode::BigInt { .. } => {
-                    placements.push(TermBuildNodePlacement::Cold {
-                        ordinal: cold_descriptors,
-                    });
-                    cold_descriptors = cold_descriptors
-                        .checked_add(1)
-                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                TermBuildNode::BigInt { .. } | TermBuildNode::Float { .. } => {
+                    placements.push(node.selected_seal_placement(
+                        &mut direct_words,
+                        &mut cold_descriptors,
+                        &mut young_binary_words,
+                    )?)
                 }
-                TermBuildNode::Float { .. } => placements.push(node.selected_seal_placement(
-                    &mut direct_words,
-                    &mut cold_descriptors,
-                    &mut young_binary_words,
-                )?),
                 TermBuildNode::HamtMap { .. } => placements.push(node.selected_seal_placement(
                     &mut direct_words,
                     &mut cold_descriptors,
@@ -3369,7 +3363,13 @@ impl<'build> GraphTermBuilder<'build> {
                 | TermBuildNode::Resource { .. }
                 | TermBuildNode::Pid { .. }
                 | TermBuildNode::Fun { .. } => continue,
-                TermBuildNode::BigInt { .. } => continue,
+                TermBuildNode::BigInt { limbs, .. } => (
+                    DirectStartShape::Boxed,
+                    limbs
+                        .len()
+                        .checked_add(2)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                ),
                 TermBuildNode::Float { .. } => (DirectStartShape::Boxed, FLOAT_HEAP_WORDS),
                 TermBuildNode::HamtMap { route, .. } => {
                     let base = starts.len();

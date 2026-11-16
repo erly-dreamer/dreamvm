@@ -3902,16 +3902,65 @@ fn atom(name: &str) -> AtomIndex {
     )
 }
 
-fn big_int(sign: ResidentBigIntSign, limbs: &[u64]) -> ResidentDescriptorInput {
-    ResidentDescriptorInput::BigInt(
-        ResidentBigIntDescriptor::new(sign, limbs.to_vec().into_boxed_slice()).unwrap(),
-    )
+// A real inline cold leaf for tests of descriptor custody and reuse.
+// BigInt and Float semantic tests construct direct boxed leaves instead.
+fn cold_integer(seed: u64) -> ResidentDescriptorInput {
+    ResidentDescriptorInput::Port(ResidentPortDescriptor {
+        identity: Port::external(erly_symbols::Port::new(
+            Atom::known("cold-port@identity.test"),
+            seed,
+            0,
+        )),
+    })
 }
 
-// A real two-word cold integer for tests of descriptor custody and reuse.
-// Float semantic tests construct direct boxed leaves instead.
-fn cold_integer(seed: u64) -> ResidentDescriptorInput {
-    big_int(ResidentBigIntSign::Positive, &[(1_u64 << 60) | seed])
+fn direct_bigint_words(sign: ResidentBigIntSign, limbs: &[u64]) -> Vec<ObjectStorageWord> {
+    validate_canonical_bigint_slice(sign, limbs).expect("canonical test bigint");
+    let proof = execution_word_proof();
+    let mut words = Vec::with_capacity(limbs.len() + 2);
+    words.push(
+        ObjectStorageWord::header(ObjectKind::BigInt, u64::try_from(limbs.len() + 1).unwrap())
+            .unwrap(),
+    );
+    words.push(ObjectStorageWord::from_raw(
+        proof.fragment_bigint_sign(sign).raw(),
+    ));
+    for &limb in limbs {
+        words.push(ObjectStorageWord::from_raw(
+            proof.fragment_bigint_limb(limb).raw(),
+        ));
+    }
+    words
+}
+
+fn direct_bigint_owner(
+    domain: &Domain,
+    values: &[(ResidentBigIntSign, &[u64])],
+) -> (RegionSetOwner, Vec<ExecutionWord>) {
+    let mut young = FreshDirectInput::empty();
+    let indices = values
+        .iter()
+        .map(|(sign, limbs)| append_direct_object(&mut young, direct_bigint_words(*sign, limbs)))
+        .collect::<Vec<_>>();
+    let owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 0,
+        },
+    )
+    .unwrap();
+    let roots = indices
+        .into_iter()
+        .map(|index| {
+            owner
+                .direct_execution_word_for_test(DirectSpace::Young, index, DirectKind::Boxed)
+                .unwrap()
+        })
+        .collect();
+    (owner, roots)
 }
 
 fn direct_float_words(value: f64) -> [ObjectStorageWord; 2] {
@@ -4567,14 +4616,17 @@ fn inhabited_input() -> FreshB5Input {
 }
 
 fn all_admitted_input(domain: &Domain) -> FreshB5Input {
-    let mut young = direct_input_with_capacity(4, 16, DirectStartShape::Boxed);
+    let mut young = direct_input_with_capacity(4, 23, DirectStartShape::Boxed);
     append_direct_object(&mut young, inline_binary_words(ObjectKind::Binary, 0, &[]));
+    append_direct_object(
+        &mut young,
+        direct_bigint_words(ResidentBigIntSign::Negative, &[0x1234, 0x5678]),
+    );
+    append_direct_object(&mut young, direct_float_words(-12.5));
     FreshB5Input {
         young,
-        old: direct_input_with_capacity(2, 18, DirectStartShape::Cons),
+        old: direct_input_with_capacity(2, 25, DirectStartShape::Cons),
         resident_descriptors: vec![
-            Some(big_int(ResidentBigIntSign::Negative, &[0x1234, 0x5678])),
-            Some(cold_integer(42)),
             Some(reference(domain, [7, 8, 9])),
             Some(magic_reference(domain, [10, 11, 12])),
             Some(fun(domain, vec![nil_word(), nil_word()].into_boxed_slice())),
@@ -4592,7 +4644,7 @@ fn all_admitted_input(domain: &Domain) -> FreshB5Input {
             Some(native_record(2)),
         ]
         .into_boxed_slice(),
-        descriptor_capacity: 12,
+        descriptor_capacity: 10,
     }
 }
 
@@ -4603,9 +4655,9 @@ const RELOCATION_GROWTH: B5Growth = B5Growth {
 };
 
 const ALL_ADMITTED_GROWTH: B5Growth = B5Growth {
-    young_capacity: 20,
-    old_capacity: 22,
-    cold_capacity: 14,
+    young_capacity: 27,
+    old_capacity: 29,
+    cold_capacity: 12,
 };
 
 fn external_word(one_based_slot: u32) -> ExecutionWord {
@@ -4685,7 +4737,7 @@ fn collection_fixture(domain: &Domain) -> CollectionFixture {
         young: direct_input_with_capacity(6, 8, DirectStartShape::Cons),
         old: FreshDirectInput::empty(),
         resident_descriptors: vec![
-            Some(big_int(ResidentBigIntSign::Positive, &[u64::MAX])),
+            Some(cold_integer(99)),
             Some(cold_compound(4)),
             Some(resource(unreachable_resource)),
             Some(native_record(2)),
@@ -4805,20 +4857,24 @@ fn all_admitted_relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[Exe
     let old = owner
         .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
         .unwrap();
-    let big_int = external_word(1);
-    let float = external_word(2);
-    let reference = external_word(3);
-    let magic_reference = external_word(4);
-    let fun = external_word(5);
-    let port = external_word(6);
-    let resource = external_word(7);
-    let pid = external_word(8);
-    let legacy_flat_map = external_word(9);
     let binary = owner
         .direct_execution_word_for_test(DirectSpace::Young, 4, DirectKind::Boxed)
         .unwrap();
-    let match_context = external_word(11);
-    let native_record = external_word(12);
+    let big_int = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 7, DirectKind::Boxed)
+        .unwrap();
+    let float = owner
+        .direct_execution_word_for_test(DirectSpace::Young, 11, DirectKind::Boxed)
+        .unwrap();
+    let reference = external_word(1);
+    let magic_reference = external_word(2);
+    let fun = external_word(3);
+    let port = external_word(4);
+    let resource = external_word(5);
+    let pid = external_word(6);
+    let legacy_flat_map = external_word(7);
+    let match_context = external_word(9);
+    let native_record = external_word(10);
 
     owner
         .overwrite_direct_execution_for_test(DirectSpace::Young, 1, old)
@@ -4836,31 +4892,31 @@ fn all_admitted_relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[Exe
         .overwrite_direct_execution_for_test(DirectSpace::Old, 1, native_record)
         .unwrap();
     owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(5).unwrap(), 0, young)
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(3).unwrap(), 0, young)
         .unwrap();
     owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(5).unwrap(), 1, old)
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(3).unwrap(), 1, old)
         .unwrap();
     owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 0, old)
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(7).unwrap(), 0, old)
         .unwrap();
     owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 1, big_int)
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(7).unwrap(), 1, big_int)
         .unwrap();
     owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 2, native_record)
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(7).unwrap(), 2, native_record)
         .unwrap();
     owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 3, legacy_flat_map)
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(7).unwrap(), 3, legacy_flat_map)
         .unwrap();
     owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(11).unwrap(), 0, binary)
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(9).unwrap(), 0, binary)
         .unwrap();
     owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(12).unwrap(), 0, young)
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(10).unwrap(), 0, young)
         .unwrap();
     owner
-        .overwrite_descriptor_child_for_test(NonZeroU32::new(12).unwrap(), 1, legacy_flat_map)
+        .overwrite_descriptor_child_for_test(NonZeroU32::new(10).unwrap(), 1, legacy_flat_map)
         .unwrap();
 
     let DecodedExecutionWord::Direct(direct_reference) = direct_map.decode().unwrap() else {
@@ -5138,11 +5194,6 @@ enum DescriptorProjectionState {
         age: HeapObjectAge,
         placement: HeapObjectPlacement,
     },
-    BigInt {
-        reference: DescriptorReference,
-        sign: ResidentBigIntSign,
-        limbs: Box<[u64]>,
-    },
     Ref {
         reference: DescriptorReference,
         identity: Ref,
@@ -5283,11 +5334,6 @@ fn owner_projection_state(owner: &RegionSetOwner) -> OwnerProjectionState {
             continue;
         }
         descriptors.push(match owner.project_descriptor(reference).unwrap() {
-            ResidentDescriptorView::BigInt(descriptor) => DescriptorProjectionState::BigInt {
-                reference,
-                sign: descriptor.sign,
-                limbs: descriptor.limbs.clone(),
-            },
             ResidentDescriptorView::Ref(descriptor) => DescriptorProjectionState::Ref {
                 reference,
                 identity: descriptor.identity.clone(),

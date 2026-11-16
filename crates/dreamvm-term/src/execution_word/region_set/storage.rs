@@ -98,7 +98,12 @@ use map_allocation::{
     build_direct_hamt_point_change, direct_hamt_point_route, direct_hamt_point_route_from_node,
     prepare_direct_hamt_route,
 };
+mod direct_bigint;
 mod lexical_semantic;
+use direct_bigint::{
+    DirectBigIntView, fragment_bigint_projection, initialize_term_build_bigint,
+    validate_canonical_bigint_bounds, validate_canonical_bigint_slice,
+};
 mod local_ref;
 use local_ref::LocalRefPayload;
 mod literal_area_object;
@@ -473,38 +478,7 @@ impl ResidentChildren {
     }
 }
 
-/// Canonical sign retained by the temporary typed bignum descriptor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-enum ResidentBigIntSign {
-    Positive = 1,
-    Negative = 2,
-}
-
-/// Exact temporary owner for one normalized bignum magnitude.
-#[repr(C)]
-struct ResidentBigIntDescriptor {
-    limbs: Box<[u64]>,
-    sign: ResidentBigIntSign,
-}
-
-impl ResidentBigIntDescriptor {
-    fn new(sign: ResidentBigIntSign, limbs: Box<[u64]>) -> Result<Self, DescriptorInputRejection> {
-        let descriptor = Self { limbs, sign };
-        descriptor
-            .validate()
-            .map_err(DescriptorInputRejection::BigInt)?;
-        Ok(descriptor)
-    }
-
-    fn validate(&self) -> Result<(), BigIntPayloadRejection> {
-        match self.limbs.last() {
-            None => Err(BigIntPayloadRejection::EmptyMagnitude),
-            Some(0) => Err(BigIntPayloadRejection::LeadingZeroLimb),
-            Some(_) => Ok(()),
-        }
-    }
-}
+type ResidentBigIntSign = crate::execution_word::FragmentBigIntSign;
 
 fn normalized_bigint_heap_words(limbs: usize) -> Option<usize> {
     // OTP big.h BIG_NEED_SIZE: one header and the normalized ErtsDigit limbs.
@@ -1384,7 +1358,6 @@ impl<'source> ResidentNativeRecordDefinition<'source> {
 /// Publication derives each record kind from its variant; no stored kind
 /// or byte locator duplicates that authority.
 enum ResidentDescriptorInput {
-    BigInt(ResidentBigIntDescriptor),
     Ref(ResidentRefDescriptor),
     MagicRef(ContainedMagicRefDescriptor),
     Port(ResidentPortDescriptor),
@@ -1400,7 +1373,6 @@ enum ResidentDescriptorInput {
 impl ResidentDescriptorInput {
     const fn kind(&self) -> DescriptorRecordKind {
         match self {
-            Self::BigInt(_) => DescriptorRecordKind::ResidentBigInt,
             Self::Ref(_) => DescriptorRecordKind::ResidentRef,
             Self::MagicRef(_) => DescriptorRecordKind::ResidentMagicRef,
             Self::Port(_) => DescriptorRecordKind::ResidentPort,
@@ -1423,7 +1395,6 @@ impl ResidentDescriptorInput {
 )]
 enum DescriptorRecordKind {
     Vacant = 0x80,
-    ResidentBigInt = 0x81,
     ResidentRef = 0x83,
     ResidentMagicRef = 0x84,
     ResidentFun = 0x85,
@@ -1437,9 +1408,8 @@ enum DescriptorRecordKind {
 }
 
 impl DescriptorRecordKind {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 11] = [
         Self::Vacant,
-        Self::ResidentBigInt,
         Self::ResidentRef,
         Self::ResidentMagicRef,
         Self::ResidentFun,
@@ -1455,7 +1425,6 @@ impl DescriptorRecordKind {
     const fn layout(self) -> Layout {
         match self {
             Self::Vacant => Layout::new::<()>(),
-            Self::ResidentBigInt => Layout::new::<ResidentBigIntDescriptor>(),
             Self::ResidentRef => Layout::new::<ResidentRefDescriptor>(),
             Self::ResidentMagicRef => Layout::new::<ResidentMagicRefDescriptor>(),
             Self::ResidentFun => Layout::new::<ResidentFunDescriptor>(),
@@ -1476,6 +1445,7 @@ enum B5FamilyAdmission {
     Immediate,
     DirectCons,
     DirectTuple,
+    DirectBigInt,
     DirectFloat,
     DirectRef,
     DirectFlatMap,
@@ -1488,9 +1458,7 @@ const fn b5_family_admission(family: TermFamily) -> B5FamilyAdmission {
     match family {
         TermFamily::Immediate => B5FamilyAdmission::Immediate,
         TermFamily::Cons => B5FamilyAdmission::DirectCons,
-        TermFamily::BigInt => {
-            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentBigInt)
-        }
+        TermFamily::BigInt => B5FamilyAdmission::DirectBigInt,
         TermFamily::Float => B5FamilyAdmission::DirectFloat,
         TermFamily::Ref => B5FamilyAdmission::DirectRef,
         TermFamily::MagicRef => {
@@ -1604,7 +1572,6 @@ impl HeapObjectAge {
 const _: () = {
     assert!(size_of::<DescriptorSlotGeneration>() == 8);
     assert!(size_of::<ResidentChildren>() == 16);
-    assert!(size_of::<ResidentBigIntDescriptor>() == 24);
     assert!(size_of::<ResidentRefDescriptor>() == 40);
     assert!(size_of::<MagicPayload>() == 32);
     assert!(size_of::<ResidentMagicRefDescriptor>() == 80);
@@ -1737,7 +1704,6 @@ const fn assert_published_storage_is_send(kind: DescriptorRecordKind) {
 
     match kind {
         DescriptorRecordKind::Vacant => assert_send::<()>(),
-        DescriptorRecordKind::ResidentBigInt => assert_send::<ResidentBigIntDescriptor>(),
         DescriptorRecordKind::ResidentRef => assert_send::<ResidentRefDescriptor>(),
         DescriptorRecordKind::ResidentMagicRef => assert_send::<ResidentMagicRefDescriptor>(),
         DescriptorRecordKind::ResidentFun => assert_send::<ResidentFunDescriptor>(),
@@ -5715,7 +5681,7 @@ pub enum RegionSetIntegerSignMagnitude {
 
 enum ResidentSelectValScalar<'owner> {
     Small(i64),
-    BigInt(&'owner ResidentBigIntDescriptor),
+    BigInt(DirectBigIntView<'owner>),
     Float(u64),
     Atom(u32),
     Other,
@@ -7955,18 +7921,6 @@ impl<'owner> LiveB5Source<'owner> {
             DescriptorRecordKind::Vacant => {
                 return Err(B5RelocationRejection::ExternalSlotOutOfBounds { location });
             }
-            DescriptorRecordKind::ResidentBigInt => {
-                // SAFETY: the trusted slot kind and exact record plan select
-                // the concrete initialized payload.
-                let payload = record.big_int();
-                if self.domain_pinned {
-                    debug_assert!(payload.validate().is_ok());
-                } else {
-                    payload
-                        .validate()
-                        .map_err(DescriptorPayloadRejection::BigInt)?;
-                }
-            }
             DescriptorRecordKind::ResidentRef => {
                 // SAFETY: same trusted concrete-record premise. Borrowing the
                 // typed identity proves that its retained lease remains live.
@@ -8853,14 +8807,12 @@ enum DirectRelocationTail {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DescriptorInputRejection {
-    BigInt(BigIntPayloadRejection),
     MatchContext(MatchContextPayloadRejection),
     NativeRecordDefinitionMissing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DescriptorPayloadRejection {
-    BigInt(BigIntPayloadRejection),
     MagicRef(MagicRefDescriptorRejection),
     InvalidFun,
     BinaryLease(BinaryOwnerLeaseRejection),
@@ -8903,6 +8855,7 @@ enum MatchContextPayloadRejection {
 enum BigIntPayloadRejection {
     EmptyMagnitude,
     LeadingZeroLimb,
+    SmallRangeMagnitude,
 }
 
 #[derive(Debug)]
@@ -9018,6 +8971,10 @@ enum B5RelocationRejection {
         index: usize,
     },
     InvalidDirectFloat {
+        space: DirectSpace,
+        index: usize,
+    },
+    InvalidDirectBigInt {
         space: DirectSpace,
         index: usize,
     },
@@ -9159,6 +9116,7 @@ fn map_root_storage_rejection(rejection: B5RelocationRejection) -> RegionRootVal
         | B5RelocationRejection::Build(_)
         | B5RelocationRejection::CapacityShrink { .. }
         | B5RelocationRejection::NoCapacityGrowth
+        | B5RelocationRejection::InvalidDirectBigInt { .. }
         | B5RelocationRejection::InvalidDirectFloat { .. }
         | B5RelocationRejection::InvalidDirectRef { .. }
         | B5RelocationRejection::TraversalAllocationFailure
@@ -9489,7 +9447,6 @@ fn test_lifecycle() -> TestLifecycleSnapshot {
 
 // Move-only preparation carriers dispatched by the same checked tail writer.
 enum PreparedTermBuildTailRecord {
-    PendingBigInt { node_index: usize },
     Resident(ColdRecord),
 }
 
@@ -9861,7 +9818,6 @@ fn remap_prepared_term_build_tail_slots(
             Ok::<_, RegionSetTermBuildRejection>(())
         };
         match record {
-            PreparedTermBuildTailRecord::PendingBigInt { .. } => {}
             PreparedTermBuildTailRecord::Resident(record) => match record {
                 ColdRecord::Fun(record) => {
                     for word in &mut record.children.slots {
@@ -12710,9 +12666,6 @@ impl RegionSetOwner {
                     .expect("every prepared tail record is filled before publication")
                 {
                     PreparedTermBuildTailRecord::Resident(record) => record,
-                    PreparedTermBuildTailRecord::PendingBigInt { .. } => {
-                        unreachable!("pending bigint limbs move before tail publication")
-                    }
                 };
                 write_resident_descriptor_record_at(core, *plan, record)
                     .expect("the prepared record retains its checked slot and kind");
@@ -13421,10 +13374,7 @@ impl RegionSetOwner {
                 TermBuildNode::Fun { .. } => {
                     record_kinds.push(DescriptorRecordKind::ResidentFun);
                 }
-                TermBuildNode::BigInt { .. } => {
-                    record_kinds.push(DescriptorRecordKind::ResidentBigInt);
-                }
-                TermBuildNode::Float { .. } => {}
+                TermBuildNode::BigInt { .. } | TermBuildNode::Float { .. } => {}
                 TermBuildNode::NativeRecord { .. } | TermBuildNode::NativeRecordUpdate { .. } => {
                     record_kinds.push(DescriptorRecordKind::ResidentNativeRecord);
                 }
@@ -13875,20 +13825,13 @@ impl RegionSetOwner {
                         &mut work,
                     )?;
                 }
-                TermBuildNode::BigInt { .. } => {
-                    let destination_index =
-                        cold_descriptor_destination(placement, source.descriptor.cold_len)?;
-                    let TermBuildNode::BigInt { sign, limbs } = &mut plan.nodes[node_index] else {
-                        unreachable!("the selected node retains its bigint family");
-                    };
-                    let record = ResidentDescriptorInput::BigInt(
-                        ResidentBigIntDescriptor::new(*sign, core::mem::take(limbs))
-                            .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-                    );
-                    install_initial_term_build_descriptor(
+                TermBuildNode::BigInt { sign, limbs } => {
+                    initialize_term_build_bigint(
                         &mut draft,
-                        destination_index,
-                        record,
+                        source.descriptor.young_len,
+                        placement,
+                        *sign,
+                        limbs,
                         &faults,
                     )?;
                 }
@@ -14510,15 +14453,6 @@ impl RegionSetOwner {
         }
         match observed_kind {
             DescriptorRecordKind::Vacant => Err(B5ProjectionRejection::SlotOutOfBounds),
-            DescriptorRecordKind::ResidentBigInt => {
-                // SAFETY: the qualified slot kind, exact checked record start,
-                // alignment, and complete extent select this concrete type.
-                let descriptor = record.big_int();
-                descriptor
-                    .validate()
-                    .map_err(DescriptorPayloadRejection::BigInt)?;
-                Ok(ResidentDescriptorView::BigInt(descriptor))
-            }
             DescriptorRecordKind::ResidentRef => {
                 // SAFETY: same qualified concrete-record premise.
                 Ok(ResidentDescriptorView::Ref(record.reference()))
@@ -15022,7 +14956,6 @@ struct ValidatedBinaryWindow {
 }
 
 enum ResidentDescriptorView<'owner> {
-    BigInt(&'owner ResidentBigIntDescriptor),
     Ref(&'owner ResidentRefDescriptor),
     MagicRef(&'owner ResidentMagicRefDescriptor),
     Port(&'owner ResidentPortDescriptor),
@@ -15640,6 +15573,10 @@ fn initialize_relocated_direct_space(
                 };
                 let family = object_family(header.kind());
                 let binary_window = match b5_family_admission(family) {
+                    B5FamilyAdmission::DirectBigInt => {
+                        source.direct_bigint_view(space, index, header)?;
+                        None
+                    }
                     B5FamilyAdmission::DirectFloat => {
                         source.direct_float_bits(space, index, header)?;
                         None
@@ -15683,7 +15620,10 @@ fn initialize_relocated_direct_space(
                     src_direct.validate_interior_range(space, index + 1, end)?;
                     let payload_len = end - (index + 1);
                     if binary_window.is_some()
-                        || matches!(family, TermFamily::Float | TermFamily::Ref)
+                        || matches!(
+                            family,
+                            TermFamily::BigInt | TermFamily::Float | TermFamily::Ref
+                        )
                     {
                         let dst_words = &mut draft.core_mut().direct_mut(space).words[index..end];
                         dst_words.copy_from_slice(&src_direct.words[index..end]);
@@ -15732,7 +15672,10 @@ fn initialize_relocated_direct_space(
                             });
                         }
                         if binary_window.is_some()
-                            || matches!(family, TermFamily::Float | TermFamily::Ref)
+                            || matches!(
+                                family,
+                                TermFamily::BigInt | TermFamily::Float | TermFamily::Ref
+                            )
                             || (family == TermFamily::FlatMap && field_index == index + 1)
                         {
                             write_relocated_direct_word(
@@ -16032,6 +15975,10 @@ fn initialize_collected_direct_space(
                 };
                 let family = object_family(header.kind());
                 let binary = match b5_family_admission(family) {
+                    B5FamilyAdmission::DirectBigInt => {
+                        source.direct_bigint_view(space, source_index, header)?;
+                        None
+                    }
                     B5FamilyAdmission::DirectFloat => {
                         source.direct_float_bits(space, source_index, header)?;
                         None
@@ -16089,8 +16036,11 @@ fn initialize_collected_direct_space(
                                 )?
                             }
                         }
-                    } else if matches!(family, TermFamily::Float | TermFamily::Ref)
-                        || (family == TermFamily::FlatMap && field_index == source_index + 1)
+                    } else if matches!(
+                        family,
+                        TermFamily::BigInt | TermFamily::Float | TermFamily::Ref
+                    ) || (family == TermFamily::FlatMap
+                        && field_index == source_index + 1)
                     {
                         source.word(space, field_index)?
                     } else {
@@ -16466,32 +16416,6 @@ fn initialize_relocated_descriptors(
             continue;
         }
         let record = match source_plan.kind {
-            DescriptorRecordKind::ResidentBigInt => {
-                // SAFETY: the validated source plan selects this complete
-                // concrete record for the duration of the source borrow.
-                let source_descriptor = source_record.big_int();
-                source_descriptor
-                    .validate()
-                    .map_err(DescriptorPayloadRejection::BigInt)?;
-                let mut limbs = Vec::new();
-                limbs
-                    .try_reserve_exact(source_descriptor.limbs.len())
-                    .map_err(|_| B5RelocationRejection::DescriptorAllocationFailure {
-                        one_based_slot,
-                    })?;
-                if !has_exact_capacity(&limbs, source_descriptor.limbs.len()) {
-                    return Err(B5RelocationRejection::DescriptorAllocationFailure {
-                        one_based_slot,
-                    });
-                }
-                limbs.extend_from_slice(&source_descriptor.limbs);
-                ResidentDescriptorInput::BigInt(ResidentBigIntDescriptor {
-                    limbs: finish_exact_box(limbs, source_descriptor.limbs.len()).map_err(
-                        |_| B5RelocationRejection::DescriptorAllocationFailure { one_based_slot },
-                    )?,
-                    sign: source_descriptor.sign,
-                })
-            }
             DescriptorRecordKind::ResidentRef => {
                 // SAFETY: same validated concrete-record premise. Cloning the
                 // exact identity retains its VM or external-incarnation lease.
@@ -18932,17 +18856,15 @@ fn initialize_term_build_nodes(
                     work,
                 )?;
             }
-            TermBuildNode::BigInt { .. } => {
-                let destination_index =
-                    cold_descriptor_destination(placement, first_descriptor_index)?;
-                let TermBuildNode::BigInt { sign, limbs } = &mut plan.nodes[node_index] else {
-                    unreachable!("the selected node retains its bigint family");
-                };
-                let record = ResidentDescriptorInput::BigInt(
-                    ResidentBigIntDescriptor::new(*sign, core::mem::take(limbs))
-                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-                );
-                install_initial_term_build_descriptor(draft, destination_index, record, faults)?;
+            TermBuildNode::BigInt { sign, limbs } => {
+                initialize_term_build_bigint(
+                    draft,
+                    first_direct_index,
+                    placement,
+                    *sign,
+                    limbs,
+                    faults,
+                )?;
             }
             TermBuildNode::Float { bits } => {
                 initialize_term_build_float(draft, first_direct_index, placement, *bits, faults)?;
@@ -19425,6 +19347,43 @@ fn initialize_fragment_copy_objects(
                         [..payload.physical_words()]
                         .iter()
                         .copied()
+                        .enumerate()
+                    {
+                        let destination = index
+                            .checked_add(offset)
+                            .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                        write_relocated_direct_word(
+                            draft,
+                            DirectSpace::Young,
+                            destination,
+                            word,
+                            &RelocationFaultSelector::default(),
+                        )
+                        .map_err(map_fragment_relocation_rejection)?;
+                        copy_faults.check(FragmentHeapCopyFaultPoint::AfterImportedWord(
+                            destination
+                                .checked_sub(source.descriptor.young_len)
+                                .and_then(|index| index.checked_add(1))
+                                .ok_or(FragmentHeapCopyRejection::Capacity)?,
+                        ))?;
+                    }
+                    continue;
+                }
+                if object.root.shape() == FragmentObjectShape::BigInt {
+                    if kind != DirectKind::Boxed {
+                        return Err(FragmentHeapCopyRejection::InvalidNumeric);
+                    }
+                    let (sign, limbs) = fragment_bigint_projection(fragment, object.root)?;
+                    let payload_words = limbs
+                        .len()
+                        .checked_add(1)
+                        .and_then(|words| u64::try_from(words).ok())
+                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                    let header = ObjectStorageWord::header(ObjectKind::BigInt, payload_words)
+                        .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+                    for (offset, word) in [header, ObjectStorageWord::from_raw(sign as u64)]
+                        .into_iter()
+                        .chain(limbs.iter().map(ObjectStorageWord::from_raw))
                         .enumerate()
                     {
                         let destination = index
@@ -20886,24 +20845,6 @@ fn detach_descriptor_plan(
         DescriptorRecordKind::Vacant => {
             Err(RegionSetFragmentDetachRejection::OwnerStorageInvariant)
         }
-        DescriptorRecordKind::ResidentBigInt => {
-            // SAFETY: the qualified slot and exact record kind select one
-            // initialized BigInt descriptor for the lifetime of `source`.
-            let descriptor = record.big_int();
-            descriptor
-                .validate()
-                .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
-            Ok(RegionSetDetachDescriptorPlan {
-                shape: FragmentObjectShape::BigInt,
-                fragment_span: descriptor
-                    .limbs
-                    .len()
-                    .checked_add(2)
-                    .ok_or(RegionSetFragmentDetachRejection::Capacity)?,
-                manifest: None,
-                field_count: 0,
-            })
-        }
         DescriptorRecordKind::ResidentRef => {
             // SAFETY: the qualified slot and exact record kind select one
             // initialized ordinary Ref descriptor for the lifetime of `source`.
@@ -22154,6 +22095,9 @@ fn extend_b5_reachability(
                         };
                         let family = object_family(header.kind());
                         match b5_family_admission(family) {
+                            B5FamilyAdmission::DirectBigInt => {
+                                source.direct_bigint_view(space, index, header)?;
+                            }
                             B5FamilyAdmission::DirectFloat => {
                                 source.direct_float_bits(space, index, header)?;
                             }
@@ -22366,14 +22310,6 @@ fn extend_b5_reachability(
                 match plan.kind {
                     DescriptorRecordKind::Vacant => {
                         unreachable!("a vacant descriptor cannot be marked as a root")
-                    }
-                    DescriptorRecordKind::ResidentBigInt => {
-                        // SAFETY: checked record kind and extent select this
-                        // complete initialized payload.
-                        let integer = record.big_int();
-                        integer
-                            .validate()
-                            .map_err(DescriptorPayloadRejection::BigInt)?;
                     }
                     DescriptorRecordKind::ResidentRef
                     | DescriptorRecordKind::ResidentPort
@@ -22649,16 +22585,6 @@ fn reachable_cold_heap_words(
         if is_marked && !is_literal {
             let (slot, plan, record) = source.record_pointer(index)?;
             let count = match plan.kind {
-                DescriptorRecordKind::ResidentBigInt => {
-                    let integer = record.big_int();
-                    integer
-                        .validate()
-                        .map_err(DescriptorPayloadRejection::BigInt)?;
-                    Some(
-                        normalized_bigint_heap_words(integer.limbs.len())
-                            .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
-                    )
-                }
                 DescriptorRecordKind::ResidentRef => {
                     let descriptor = record.reference();
                     Some(
@@ -22769,14 +22695,6 @@ fn b5_trace_traversal_bound(
         let (_, plan, record) = source.record_pointer(index)?;
         let children = match plan.kind {
             DescriptorRecordKind::Vacant => 0,
-            DescriptorRecordKind::ResidentBigInt => {
-                // SAFETY: checked concrete-record premise.
-                record
-                    .big_int()
-                    .validate()
-                    .map_err(DescriptorPayloadRejection::BigInt)?;
-                0
-            }
             DescriptorRecordKind::ResidentRef
             | DescriptorRecordKind::ResidentPort
             | DescriptorRecordKind::ResidentResource

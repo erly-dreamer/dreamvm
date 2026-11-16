@@ -196,6 +196,18 @@ fn traverse(
                                                 )?;
                                         }
                                     }
+                                    B5FamilyAdmission::DirectBigInt => {
+                                        let payload = source
+                                            .direct_bigint_view(space, index, header)
+                                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                                        if count_words {
+                                            *total_words = total_words
+                                                .checked_add(payload.semantic_words() as u64)
+                                                .ok_or(
+                                                    RegionSetTermProjectionRejection::Allocation,
+                                                )?;
+                                        }
+                                    }
                                     B5FamilyAdmission::DirectFloat => {
                                         source.direct_float_bits(space, index, header)
                                             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
@@ -405,18 +417,6 @@ fn traverse(
                             continue;
                         }
                         match plan.kind {
-                            DescriptorRecordKind::ResidentBigInt => {
-                                if count_words {
-                                    let integer = record.big_int();
-                                    let bigint_words = u64::try_from(integer.limbs.len())
-                                        .ok()
-                                        .and_then(|w| w.checked_add(1))
-                                        .ok_or(RegionSetTermProjectionRejection::Allocation)?;
-                                    *total_words = total_words
-                                        .checked_add(bigint_words)
-                                        .ok_or(RegionSetTermProjectionRejection::Allocation)?;
-                                }
-                            }
                             DescriptorRecordKind::ResidentRef => {
                                 if count_words {
                                     let desc = record.reference();

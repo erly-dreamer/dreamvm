@@ -272,6 +272,13 @@ pub(super) fn begin_node(
                     .direct_ref_payload(space, index, header)
                     .map_err(|_| invalid())?
                     .semantic_words()
+            } else if node.shape == FragmentObjectShape::BigInt {
+                let header = LiveRegionSemanticSource::direct_header(source, space, index)
+                    .map_err(|_| invalid())?;
+                source
+                    .direct_bigint_view(space, index, header)
+                    .map_err(|_| invalid())?
+                    .semantic_words()
             } else {
                 node.fragment_span
             }
@@ -347,7 +354,6 @@ pub(super) fn begin_node(
                 DescriptorRecordKind::ResidentMagicRef | DescriptorRecordKind::ResidentResource => {
                     ERTS_MAGIC_REF_WORDS
                 }
-                DescriptorRecordKind::ResidentBigInt => record.big_int().limbs.len() + 1,
                 DescriptorRecordKind::ResidentFun => {
                     literal = record.fun().carrier == FunCarrier::GlobalExport;
                     record

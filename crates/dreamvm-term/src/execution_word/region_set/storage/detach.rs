@@ -440,6 +440,18 @@ pub(super) fn detach_direct_plan(
                         binary_window: None,
                     })
                 }
+                ObjectKind::BigInt => {
+                    let payload = source
+                        .direct_bigint_view(space, index, header)
+                        .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
+                    Ok(RegionSetDetachDirectPlan {
+                        shape: FragmentObjectShape::BigInt,
+                        source_span: payload.physical_words(),
+                        fragment_span: payload.physical_words(),
+                        field_count: 0,
+                        binary_window: None,
+                    })
+                }
                 ObjectKind::Float => {
                     source
                         .direct_float_bits(space, index, header)

@@ -675,12 +675,16 @@ impl RegionSetTermRef<'_> {
             let equal = match &immediate {
                 Some(imm) => imm.matches(key_word)?,
                 None => match resident_key_word {
-                    Some(probe_word) => exact_equality::equal_resident_direct(
+                    Some(probe_word) => match exact_equality::equal_resident_direct_bounded(
                         self.owner,
                         &socket.live.source,
                         key_word,
                         probe_word,
-                    )?,
+                        work,
+                    )? {
+                        None => return Ok(RegionSetInlineMapQuery::Undecided),
+                        Some(equal) => equal,
+                    },
                     None => {
                         let stored = socket.word_value(key_word)?;
                         match semantic_values_equal_bounded(
@@ -751,12 +755,13 @@ impl RegionSetTermRef<'_> {
                 .candidate_key(&socket.live.source, candidate)
                 .map_err(map_direct_hamt_semantic_rejection)?;
             let matched = if let Some(probe_word) = resident_key_word {
-                Some(exact_equality::equal_resident_direct(
+                exact_equality::equal_resident_direct_bounded(
                     self.owner,
                     &socket.live.source,
                     candidate_word,
                     probe_word,
-                )?)
+                    work,
+                )?
             } else {
                 let stored = socket.word_value(candidate_word)?;
                 semantic_values_equal_bounded(

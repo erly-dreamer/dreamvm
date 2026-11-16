@@ -2298,7 +2298,7 @@ fn fitting_cold_literal_cohort_uses_vacancies_and_preserves_compound_aliases() {
     ));
     let header = owner.live_header().unwrap();
     assert_eq!(header.descriptor.cold_len, 3);
-    assert_eq!(header.free_cold_slots.len(), 2);
+    assert_eq!(header.free_cold_slots.len(), 3);
     results.push(commit.exported_root);
     assert_heap_stock_matches_census(&owner);
     // The two separately detached float roots each contribute two
@@ -2335,7 +2335,12 @@ fn fitting_ets_row_build_reuses_vacant_imported_and_generated_cold_slots() {
         young_binary_words: 11,
         old_binary_words: 13,
     };
-    let pid = domain.vm.mint_pid(17, 19).unwrap();
+    let pid = Pid::external(erly_symbols::Pid::new(
+        Atom::known("imported-cold@copy.test"),
+        17,
+        19,
+        31,
+    ));
     let integer = (NumBigInt::from(1_u8) << 100_u32) + NumBigInt::from(23_u8);
     let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let row = PreparedTermBuildPlan::build(0, |builder, _| {
@@ -2549,7 +2554,12 @@ fn fused_flat_map_remaps_generated_key_and_value_into_reused_cold_slots() {
     let domain = Domain::new();
     let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
     let imported_plan = PreparedTermBuildPlan::build(0, |builder, _| {
-        let imported = builder.integer_from_magnitude(false, &[(1_u64 << 60) | 1])?;
+        let imported = builder.pid(Pid::external(erly_symbols::Pid::new(
+            Atom::known("imported-cold@copy.test"),
+            1,
+            0,
+            31,
+        )))?;
         builder.select_result(imported)
     })
     .unwrap()
@@ -8901,8 +8911,8 @@ fn incoming_cold_message_duplicates_integer_edges_and_uses_complete_fit() {
         assert_eq!(observation.young_fragment_words, fragments);
         assert_eq!(
             receiver.generation_word_lens().0,
-            3,
-            "cold objects add no filler words"
+            if message { 11 } else { 7 },
+            "direct bignums occupy inline header, sign, and limb words"
         );
         receiver
             .with_term_ref(&domain.lease, commit.exported_roots[0], |term| {

@@ -291,6 +291,16 @@ impl RegionSetOwner {
                                         )
                                     }));
                             }
+                            ObjectKind::BigInt => {
+                                let valid = LiveB5Source::from_qualified_core(core)
+                                    .direct_bigint_view(space, start, header)
+                                    .is_ok();
+                                return Ok(if valid {
+                                    Ok(LexicalTermClass::Integer)
+                                } else {
+                                    Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                                });
+                            }
                             ObjectKind::Float => {
                                 let valid = header.payload_words() == 1
                                     && start

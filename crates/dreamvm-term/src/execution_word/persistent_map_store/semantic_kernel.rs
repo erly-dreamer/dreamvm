@@ -47,6 +47,11 @@ fn shifted_u64_matches_bigint(value: CanonicalBigInt<'_>, significand: u64, shif
         CanonicalBigInt::Fragment { limbs, .. } => {
             (0..limbs.len()).all(|index| limbs.get(index) == Some(expected_limb(index)))
         }
+        CanonicalBigInt::Direct { limbs, .. } => limbs
+            .iter()
+            .map(|word| word.raw())
+            .enumerate()
+            .all(|(index, limb)| limb == expected_limb(index)),
         CanonicalBigInt::Borrowed { limbs, .. } => limbs
             .iter()
             .copied()

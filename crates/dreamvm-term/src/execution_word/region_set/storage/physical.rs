@@ -12,7 +12,6 @@ use super::*;
 /// One published payload authority. Only measured outlier payloads use boxes.
 pub(super) enum ColdRecord {
     Vacant,
-    BigInt(ResidentBigIntDescriptor),
     ExternalRef(ControlBox<ResidentRefDescriptor, OriginAllocator>),
     MagicRef(ControlBox<ContainedMagicRefDescriptor, OriginAllocator>),
     Port(ResidentPortDescriptor),
@@ -36,7 +35,6 @@ impl ColdRecord {
         allocator: &OriginAllocator,
     ) -> Result<Self, B5BuildRejection> {
         Ok(match input {
-            ResidentDescriptorInput::BigInt(record) => Self::BigInt(record),
             ResidentDescriptorInput::Ref(record) => {
                 if record.identity.is_internal() {
                     return Err(B5BuildRejection::InternalRefDescriptor);
@@ -88,7 +86,6 @@ impl ColdRecord {
     pub(super) fn kind(&self) -> DescriptorRecordKind {
         match self {
             Self::Vacant => DescriptorRecordKind::Vacant,
-            Self::BigInt(_) => DescriptorRecordKind::ResidentBigInt,
             Self::ExternalRef(_) => DescriptorRecordKind::ResidentRef,
             Self::MagicRef(_) => DescriptorRecordKind::ResidentMagicRef,
             Self::Port(_) => DescriptorRecordKind::ResidentPort,
@@ -127,8 +124,6 @@ impl ColdRecord {
     pub(super) fn ordinary_heap_words(&self) -> Result<usize, B5RelocationRejection> {
         Ok(match self {
             Self::Vacant => 0,
-            Self::BigInt(record) => normalized_bigint_heap_words(record.limbs.len())
-                .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
             Self::ExternalRef(record) => usize::try_from(record.identity.beam_heap_words())
                 .map_err(|_| B5RelocationRejection::TraversalBoundExceeded)?,
             Self::Port(record) => usize::try_from(record.identity.beam_heap_words())
@@ -153,13 +148,6 @@ impl ColdRecord {
                 .ok_or(B5RelocationRejection::TraversalBoundExceeded)?,
             Self::BinaryLease(_) | Self::WritableBinaryLease(_) | Self::LiteralArea(_) => 0,
         })
-    }
-
-    pub(super) fn big_int(&self) -> &ResidentBigIntDescriptor {
-        match self {
-            Self::BigInt(record) => record,
-            _ => panic!("a qualified record retains its BigInt kind"),
-        }
     }
 
     pub(super) fn reference(&self) -> &ResidentRefDescriptor {

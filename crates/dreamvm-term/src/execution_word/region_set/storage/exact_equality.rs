@@ -1135,6 +1135,7 @@ fn equal<'a>(
 enum DirectEqualityValue<'a> {
     Cons(&'a [ObjectStorageWord]),
     Tuple(&'a [ObjectStorageWord]),
+    BigInt(DirectBigIntView<'a>),
     Float(u64),
     Reference(LocalRefPayload),
     Binary {
@@ -1265,6 +1266,11 @@ fn direct_other_equality_value<'a>(
 ) -> Result<Option<DirectEqualityValue<'a>>, PersistentMapRejection> {
     let bad = || PersistentMapRejection::InvalidFragmentProjection;
     Ok(Some(match header.kind() {
+        ObjectKind::BigInt => DirectEqualityValue::BigInt(
+            source
+                .direct_bigint_view(space, start, header)
+                .map_err(|_| bad())?,
+        ),
         ObjectKind::Float => DirectEqualityValue::Float(
             source
                 .direct_float_bits(space, start, header)
@@ -1327,12 +1333,58 @@ fn equal_resident_pair<'a>(
     )
 }
 
+fn equal_resident_pair_bounded<'a>(
+    owner: &'a RegionSetOwner,
+    source: &'a LiveB5Source<'a>,
+    left: ExecutionWord,
+    right: ExecutionWord,
+    work: &mut crate::execution_word::persistent_map_store::InlineWork,
+) -> Result<Option<bool>, PersistentMapRejection> {
+    use crate::execution_word::persistent_map_store::ExactMapKeySemanticSource;
+    let left_source = SocketMessageSource {
+        live: LiveRegionSemanticSource::from_open_source(owner, source, left)?,
+    };
+    let right_source = SocketMessageSource {
+        live: LiveRegionSemanticSource::from_open_source(owner, source, right)?,
+    };
+    let left_root = left_source.root_value()?;
+    let right_root = right_source.root_value()?;
+    crate::execution_word::persistent_map_store::semantic_values_equal_bounded(
+        &left_source,
+        left_root,
+        &right_source,
+        right_root,
+        SemanticEquality::Exact,
+        work,
+    )
+}
+
 pub(super) fn equal_resident_direct<'a>(
+    owner: &'a RegionSetOwner,
+    source: &'a LiveB5Source<'a>,
+    left: ExecutionWord,
+    right: ExecutionWord,
+) -> Result<bool, PersistentMapRejection> {
+    Ok(equal_resident_direct_inner(owner, source, left, right, None)?.expect("unbounded"))
+}
+
+pub(super) fn equal_resident_direct_bounded<'a>(
+    owner: &'a RegionSetOwner,
+    source: &'a LiveB5Source<'a>,
+    left: ExecutionWord,
+    right: ExecutionWord,
+    work: &mut crate::execution_word::persistent_map_store::InlineWork,
+) -> Result<Option<bool>, PersistentMapRejection> {
+    equal_resident_direct_inner(owner, source, left, right, Some(work))
+}
+
+fn equal_resident_direct_inner<'a>(
     owner: &'a RegionSetOwner,
     source: &'a LiveB5Source<'a>,
     mut left: ExecutionWord,
     mut right: ExecutionWord,
-) -> Result<bool, PersistentMapRejection> {
+    mut work: Option<&mut crate::execution_word::persistent_map_store::InlineWork>,
+) -> Result<Option<bool>, PersistentMapRejection> {
     #[cfg(feature = "test-observability")]
     crate::storage_access_observation::note_exact_comparison();
     source
@@ -1342,6 +1394,11 @@ pub(super) fn equal_resident_direct<'a>(
     // continuation. Decode each field when reached, preserving rejection order.
     let mut fields = smallvec::SmallVec::<[(&[ObjectStorageWord], &[ObjectStorageWord]); 8]>::new();
     'outer: loop {
+        if let Some(work) = work.as_deref_mut()
+            && !work.charge(1)
+        {
+            return Ok(None);
+        }
         #[cfg(feature = "test-observability")]
         crate::storage_access_observation::note_exact_pair();
         let mut children = None;
@@ -1355,12 +1412,20 @@ pub(super) fn equal_resident_direct<'a>(
                 (Some(DirectEqualityValue::Cons(a)), Some(DirectEqualityValue::Cons(b)))
                 | (Some(DirectEqualityValue::Tuple(a)), Some(DirectEqualityValue::Tuple(b))) => {
                     if a.len() != b.len() {
-                        return Ok(false);
+                        return Ok(Some(false));
+                    }
+                    if let Some(work) = work.as_deref_mut()
+                        && !work.charge(a.len())
+                    {
+                        return Ok(None);
                     }
                     if left != right && !a.is_empty() {
                         children = Some((a, b));
                     }
                     true
+                }
+                (Some(DirectEqualityValue::BigInt(a)), Some(DirectEqualityValue::BigInt(b))) => {
+                    a == b
                 }
                 (Some(DirectEqualityValue::Float(a)), Some(DirectEqualityValue::Float(b))) => {
                     a == b
@@ -1384,6 +1449,11 @@ pub(super) fn equal_resident_direct<'a>(
                         words: b,
                     }),
                 ) => {
+                    if let Some(work) = work.as_deref_mut()
+                        && !work.charge(usize::try_from(a_bits / 512).unwrap_or(usize::MAX))
+                    {
+                        return Ok(None);
+                    }
                     a_bits == b_bits
                         && a.iter()
                             .map(|word| word.raw())
@@ -1392,7 +1462,14 @@ pub(super) fn equal_resident_direct<'a>(
                 (
                     Some(DirectEqualityValue::LeasedBinaryBytes(a)),
                     Some(DirectEqualityValue::LeasedBinaryBytes(b)),
-                ) => a == b,
+                ) => {
+                    if let Some(work) = work.as_deref_mut()
+                        && !work.charge(a.len() / 64)
+                    {
+                        return Ok(None);
+                    }
+                    a == b
+                }
                 (
                     Some(DirectEqualityValue::Binary { bit_len, words }),
                     Some(DirectEqualityValue::LeasedBinaryBytes(bytes)),
@@ -1400,25 +1477,45 @@ pub(super) fn equal_resident_direct<'a>(
                 | (
                     Some(DirectEqualityValue::LeasedBinaryBytes(bytes)),
                     Some(DirectEqualityValue::Binary { bit_len, words }),
-                ) => inline_binary_words_equal_bytes(bit_len, words, bytes),
+                ) => {
+                    if let Some(work) = work.as_deref_mut()
+                        && !work.charge(bytes.len() / 64)
+                    {
+                        return Ok(None);
+                    }
+                    inline_binary_words_equal_bytes(bit_len, words, bytes)
+                }
                 (Some(_), Some(_)) => false,
-                _ => equal_resident_pair(owner, source, left, right)?,
+                _ => match work.as_deref_mut() {
+                    Some(work) => {
+                        match equal_resident_pair_bounded(owner, source, left, right, work)? {
+                            Some(eq) => eq,
+                            None => return Ok(None),
+                        }
+                    }
+                    None => equal_resident_pair(owner, source, left, right)?,
+                },
             }
         };
         if !same {
-            return Ok(false);
+            return Ok(Some(false));
         }
         let mut active = match children {
             Some(pair) => pair,
             None => match fields.pop() {
                 Some(pair) => pair,
-                None => return Ok(true),
+                None => return Ok(Some(true)),
             },
         };
         loop {
             let (a, b) = active;
             let mut idx = 0;
             while idx < a.len() {
+                if let Some(work) = work.as_deref_mut()
+                    && !work.charge(1)
+                {
+                    return Ok(None);
+                }
                 let la = a[idx]
                     .decode_execution()
                     .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?;
@@ -1429,7 +1526,7 @@ pub(super) fn equal_resident_direct<'a>(
                     #[cfg(feature = "test-observability")]
                     crate::storage_access_observation::note_exact_pair();
                     if !eq {
-                        return Ok(false);
+                        return Ok(Some(false));
                     }
                     idx += 1;
                     continue;
@@ -1455,7 +1552,7 @@ pub(super) fn equal_resident_direct<'a>(
             }
             match fields.pop() {
                 Some(pair) => active = pair,
-                None => return Ok(true),
+                None => return Ok(Some(true)),
             }
         }
     }

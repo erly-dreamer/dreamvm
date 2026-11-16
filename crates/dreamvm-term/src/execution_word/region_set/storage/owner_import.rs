@@ -3873,9 +3873,6 @@ impl RegionSetOwner {
                 Some(PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::Ref(_))) => {
                     DescriptorRecordKind::ResidentRef
                 }
-                Some(PreparedFragmentDescriptor::Resident(ResidentDescriptorInput::BigInt(_))) => {
-                    DescriptorRecordKind::ResidentBigInt
-                }
                 Some(PreparedFragmentDescriptor::Resident(
                     ResidentDescriptorInput::LiteralArea(_),
                 )) => DescriptorRecordKind::ResidentLiteralArea,
@@ -3954,7 +3951,6 @@ impl RegionSetOwner {
                     Some(PreparedFragmentDescriptor::Resident(
                         record @ (ResidentDescriptorInput::Pid(_)
                         | ResidentDescriptorInput::Ref(_)
-                        | ResidentDescriptorInput::BigInt(_)
                         | ResidentDescriptorInput::LiteralArea(_)
                         | ResidentDescriptorInput::BinaryLease(_)),
                     )) => record,

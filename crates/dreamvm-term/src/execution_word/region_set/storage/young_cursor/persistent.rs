@@ -13,8 +13,8 @@ use crate::execution_word::fragment_lifecycle::{
 use crate::execution_word::persistent_map::{PersistentRoot, PersistentRootProjection};
 use crate::execution_word::persistent_map_store::PersistentMapStore;
 use crate::execution_word::structural_fragment::{
-    FragmentBackingV1, FragmentBigIntSign, FragmentNumericProjection,
-    FragmentStructuralHamtNodeKind, FragmentStructuralMapProjection, ResolvedFragmentRoot,
+    FragmentBackingV1, FragmentNumericProjection, FragmentStructuralHamtNodeKind,
+    FragmentStructuralMapProjection, ResolvedFragmentRoot,
 };
 use crate::otp_hamt::{Entry, OtpHamtHashChild, OtpHamtHashNode, OtpHamtHashNodeTag};
 use crate::vm_identity::LocalIdentityMaterialization;
@@ -1118,31 +1118,21 @@ impl YoungCursor<'_> {
         let (backing, _) = source.projection().map_err(invalid)?;
         match resolved.shape() {
             FragmentObjectShape::Float | FragmentObjectShape::BigInt => {
-                let record = match backing.numeric_projection(resolved).map_err(invalid)? {
+                match backing.numeric_projection(resolved).map_err(invalid)? {
                     FragmentNumericProjection::FloatBits(bits) => {
-                        return self.alloc_float(f64::from_bits(bits));
+                        self.alloc_float(f64::from_bits(bits))
                     }
                     FragmentNumericProjection::BigInt { sign, limbs } => {
-                        let mut copied = Vec::new();
-                        copied
-                            .try_reserve_exact(limbs.len())
-                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                        copied.extend(limbs.iter());
-                        let sign = match sign {
-                            FragmentBigIntSign::Positive => ResidentBigIntSign::Positive,
-                            FragmentBigIntSign::Negative => ResidentBigIntSign::Negative,
-                        };
-                        ColdRecord::BigInt(
-                            ResidentBigIntDescriptor::new(
-                                sign,
-                                finish_exact_box(copied, limbs.len())
-                                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
-                            )
-                            .map_err(invalid)?,
-                        )
+                        let limb_count = limbs.len();
+                        let low = limbs.get(0).ok_or_else(|| invalid(()))?;
+                        let high = limbs
+                            .get(limb_count.saturating_sub(1))
+                            .ok_or_else(|| invalid(()))?;
+                        validate_canonical_bigint_bounds(sign, limb_count, low, high)
+                            .map_err(invalid)?;
+                        self.alloc_validated_bigint_iter(sign, limb_count, limbs.iter())
                     }
-                };
-                self.alloc_cold_record(record)
+                }
             }
             FragmentObjectShape::Ref | FragmentObjectShape::Pid | FragmentObjectShape::Port => {
                 let identity = match source

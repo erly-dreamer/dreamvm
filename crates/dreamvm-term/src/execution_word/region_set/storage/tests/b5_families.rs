@@ -304,7 +304,6 @@ fn b5_safe_core_owns_initialized_buffers_and_typed_cold_seats() {
         ($($ty:ty),+ $(,)?) => { $(eprintln!("safe_variant {}={}", stringify!($ty), size_of::<$ty>());)+ };
     }
     report_size!(
-        ResidentBigIntDescriptor,
         ResidentRefDescriptor,
         ResidentMagicRefDescriptor,
         ContainedMagicRefDescriptor,
@@ -534,7 +533,7 @@ fn b5_family_admission_is_exhaustive_and_fresh_input_covers_available_records() 
         [
             B5FamilyAdmission::Immediate,
             B5FamilyAdmission::DirectCons,
-            B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentBigInt,),
+            B5FamilyAdmission::DirectBigInt,
             B5FamilyAdmission::DirectFloat,
             B5FamilyAdmission::DirectRef,
             B5FamilyAdmission::ResidentDescriptor(DescriptorRecordKind::ResidentMagicRef,),
@@ -561,8 +560,6 @@ fn b5_family_admission_is_exhaustive_and_fresh_input_covers_available_records() 
             .map(|record| record.kind)
             .collect::<Vec<_>>(),
         [
-            DescriptorRecordKind::ResidentBigInt,
-            DescriptorRecordKind::ResidentBigInt,
             DescriptorRecordKind::ResidentRef,
             DescriptorRecordKind::ResidentMagicRef,
             DescriptorRecordKind::ResidentFun,
@@ -844,7 +841,7 @@ fn b5_magic_ref_foreign_internal_preflight_uses_dense_physical_slot() {
             foreign.vm.mint_ref_words(&[71]).unwrap(),
             payload,
         ));
-        let integer = Some(big_int(ResidentBigIntSign::Positive, &[7]));
+        let integer = Some(cold_integer(7));
         let descriptors = if magic_slot == 0 {
             vec![magic, integer]
         } else {
@@ -1148,7 +1145,7 @@ fn b5_magic_ref_hostile_unreachable_and_terminal_retirement_are_contained() {
                     domain.vm.mint_ref_words(&[95]).unwrap(),
                     payload,
                 )),
-                Some(big_int(ResidentBigIntSign::Positive, &[17])),
+                Some(cold_integer(17)),
             ]
             .into_boxed_slice(),
             descriptor_capacity: 3,
@@ -1537,11 +1534,8 @@ fn b5_miri_resource_grow_collect_and_receiver_loss_preserve_exact_arc() {
         FreshB5Input {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
-            resident_descriptors: vec![
-                Some(big_int(ResidentBigIntSign::Positive, &[5])),
-                Some(resource(resource_ref)),
-            ]
-            .into_boxed_slice(),
+            resident_descriptors: vec![Some(cold_integer(5)), Some(resource(resource_ref))]
+                .into_boxed_slice(),
             descriptor_capacity: 2,
         },
     )
@@ -1747,11 +1741,8 @@ fn b5_resource_unreachable_retirement_contains_hostile_final_drop() {
         FreshB5Input {
             young: FreshDirectInput::empty(),
             old: FreshDirectInput::empty(),
-            resident_descriptors: vec![
-                Some(resource(resource_ref)),
-                Some(big_int(ResidentBigIntSign::Positive, &[17])),
-            ]
-            .into_boxed_slice(),
+            resident_descriptors: vec![Some(resource(resource_ref)), Some(cold_integer(17))]
+                .into_boxed_slice(),
             descriptor_capacity: 3,
         },
     )
