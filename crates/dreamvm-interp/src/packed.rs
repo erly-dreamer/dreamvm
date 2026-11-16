@@ -284,6 +284,26 @@ impl Dispatcher<'_, '_, '_> {
                 opcode = instruction.opcode();
             }
             let mut next_ip = *ip + 1;
+            let tail_pair = if matches!(opcode, PackedOpcode::CallLast | PackedOpcode::CallExtLast)
+            {
+                if !executed
+                    || debugger_entry_pending
+                    || coverage_instrumented
+                    || *steps + 1 >= SLOT_STEP_CAP - 1
+                {
+                    return Ok(executed);
+                }
+                let Some(pair) = bytecode.call_last(instruction.source()) else {
+                    return Ok(executed);
+                };
+                if self.process.y_top < usize::from(pair.1) {
+                    return Ok(executed);
+                }
+                next_ip += 1;
+                Some(pair)
+            } else {
+                None
+            };
             let mut check_pressure = false;
             let mut check_postlude = false;
             match opcode {
@@ -1026,10 +1046,10 @@ impl Dispatcher<'_, '_, '_> {
                         return Ok(executed);
                     }
                 }
-                PackedOpcode::Call | PackedOpcode::CallOnly => {
-                    let arity_u16 = instruction.source() as u16;
+                PackedOpcode::Call | PackedOpcode::CallOnly | PackedOpcode::CallLast => {
+                    let arity_u16 = tail_pair.map_or(instruction.source() as u16, |p| p.0);
                     let arity = u32::from(arity_u16);
-                    let target = instruction.target();
+                    let target = tail_pair.map_or(instruction.target(), |p| p.2 as usize);
                     if !mod_state.plain_local_entries
                         || !burst_call_idle
                         || !Self::packed_target_is_terminal_cached(
@@ -1041,6 +1061,14 @@ impl Dispatcher<'_, '_, '_> {
                         )
                     {
                         return Ok(executed);
+                    }
+                    if let Some((_, dealloc, _)) = tail_pair {
+                        self.process.deallocate_frame_with_slot(
+                            alloc_slot,
+                            usize::from(dealloc),
+                            true,
+                            y_scrub_pending,
+                        );
                     }
                     if opcode == PackedOpcode::Call {
                         let new_frame = (next_ip, self.process.y_top, self.process.stack_words);
@@ -1060,11 +1088,11 @@ impl Dispatcher<'_, '_, '_> {
                     *fcalls -= 1;
                     next_ip = target;
                 }
-                PackedOpcode::CallExt | PackedOpcode::CallExtOnly => {
-                    let arity_u16 = instruction.source() as u16;
+                PackedOpcode::CallExt | PackedOpcode::CallExtOnly | PackedOpcode::CallExtLast => {
+                    let arity_u16 = tail_pair.map_or(instruction.source() as u16, |p| p.0);
                     let arity = u32::from(arity_u16);
-                    let import_index = instruction.target();
-                    let is_tail = opcode == PackedOpcode::CallExtOnly;
+                    let import_index = tail_pair.map_or(instruction.target(), |p| p.2 as usize);
+                    let is_tail = opcode != PackedOpcode::CallExt;
                     if dispatch_trace_enabled
                         || call_trace_frontier_armed
                         || !has_code_server
@@ -1079,6 +1107,7 @@ impl Dispatcher<'_, '_, '_> {
                     if route_word != 1 {
                         enum PackedSpecialImport {
                             PersistentGet,
+                            ProcessReverse(dreamvm_process::ProcessBifIndex, u32),
                             Ets(u8),
                             StaticBif(BifRef, dreamvm_bif_erlang::SelectedInlineStatelessBif),
                         }
@@ -1088,6 +1117,27 @@ impl Dispatcher<'_, '_, '_> {
                             ) => Some(PackedSpecialImport::PersistentGet),
                             import_route::ImportRoute::Ets(kind @ 1..=4) => {
                                 Some(PackedSpecialImport::Ets(kind))
+                            }
+                            import_route::ImportRoute::Process(index, _)
+                                if arity == 2 && mod_state.literal_vm_matches =>
+                            {
+                                self.proc_ctx.as_deref().and_then(|ctx| {
+                                    let index =
+                                        ctx.process_bif_table.selected_index(index as usize)?;
+                                    let entry = ctx.process_bif_table.entry_view(index.slot())?;
+                                    if (entry.module, entry.function, entry.arity)
+                                        != ("lists", "reverse", 2)
+                                        || entry.native_impl != "dreamvm-bif-lists"
+                                    {
+                                        return None;
+                                    }
+                                    // Only fixed cost rows can bypass their cost callback.
+                                    let raw = match entry.selected_cost_model {
+                                        dreamvm_bif_traits::BifCostModel::Constant(raw) => raw,
+                                        _ => return None,
+                                    };
+                                    Some(PackedSpecialImport::ProcessReverse(index, raw))
+                                })
                             }
                             import_route::ImportRoute::Static(bif)
                                 if mod_state.literal_vm_matches =>
@@ -1149,9 +1199,42 @@ impl Dispatcher<'_, '_, '_> {
                         if force_gc || received_fragment_words != 0 {
                             return Ok(executed);
                         }
+                        if self.process.x_regs.is_empty() {
+                            return Ok(executed);
+                        }
                         let mut trial_fcalls = *fcalls - 1;
                         let mut trial_virt = self.process.virtual_reduction_adjustment;
                         let result_word = match special {
+                            PackedSpecialImport::ProcessReverse(index, raw) => {
+                                let table = self
+                                    .proc_ctx
+                                    .as_deref()
+                                    .expect("qualified process table")
+                                    .process_bif_table;
+                                let mut charge = Self::scale_inline_bif_reductions(
+                                    table.external_call_body_cost(index, raw),
+                                );
+                                if is_tail
+                                    && table.saved_call_dispatch(index)
+                                        == Some(dreamvm_bif_erlang::SavedCallDispatch::Ordinary)
+                                {
+                                    charge =
+                                        charge.saturating_add(Self::scale_inline_bif_reductions(
+                                            StandardCost::cost(&Instruction::Return),
+                                        ));
+                                }
+                                trial_fcalls = trial_fcalls.saturating_sub(charge);
+                                let Some(&list) = self.process.x_regs.first() else {
+                                    return Ok(executed);
+                                };
+                                let Some(&tail) = self.process.x_regs.get(1) else {
+                                    return Ok(executed);
+                                };
+                                scope
+                                    .try_alloc_reverse_list_with_slot(alloc_slot, list, tail, 39)
+                                    .ok()
+                                    .flatten()
+                            }
                             PackedSpecialImport::PersistentGet => self
                                 .try_packed_persistent_term_get_with_scope(
                                     scope,
@@ -1182,10 +1265,15 @@ impl Dispatcher<'_, '_, '_> {
                         let Some(word) = result_word else {
                             return Ok(executed);
                         };
-                        let Some(slot) = self.process.x_regs.get_mut(0) else {
-                            return Ok(executed);
-                        };
-                        *slot = word;
+                        if let Some((_, dealloc, _)) = tail_pair {
+                            self.process.deallocate_frame_with_slot(
+                                alloc_slot,
+                                usize::from(dealloc),
+                                true,
+                                y_scrub_pending,
+                            );
+                        }
+                        self.process.x_regs[0] = word;
                         if non_nil_x_bound == 0 {
                             non_nil_x_bound = 1;
                         }
@@ -1248,6 +1336,14 @@ impl Dispatcher<'_, '_, '_> {
                             }
                         }
                         if scope.is_bin_vheap_full() {
+                            if tail_pair.is_some() {
+                                *steps += 1;
+                                #[cfg(feature = "test-observability")]
+                                {
+                                    dispatch_observation::note_instruction();
+                                    dispatch_observation::note_packed_instruction();
+                                }
+                            }
                             *ip = next_ip;
                             *steps += 1;
                             #[cfg(feature = "test-observability")]
@@ -1293,6 +1389,14 @@ impl Dispatcher<'_, '_, '_> {
                             .map(|c| c.entry_ip)
                             && self.process.code_load_epoch().load() == epoch_before
                         {
+                            if let Some((_, dealloc, _)) = tail_pair {
+                                self.process.deallocate_frame_with_slot(
+                                    alloc_slot,
+                                    usize::from(dealloc),
+                                    true,
+                                    y_scrub_pending,
+                                );
+                            }
                             if !is_tail {
                                 let new_frame =
                                     (next_ip, self.process.y_top, self.process.stack_words);
@@ -1330,6 +1434,14 @@ impl Dispatcher<'_, '_, '_> {
                                     prev_ip,
                                     prev_y_top,
                                     prev_stack_words,
+                                );
+                            }
+                            if let Some((_, dealloc, _)) = tail_pair {
+                                self.process.deallocate_frame_with_slot(
+                                    alloc_slot,
+                                    usize::from(dealloc),
+                                    true,
+                                    y_scrub_pending,
                                 );
                             }
                             let (_, target_owner) = peer_owner_slot
@@ -1386,6 +1498,9 @@ impl Dispatcher<'_, '_, '_> {
                                 arity,
                                 next_ip,
                                 is_tail,
+                                tail_pair.map(|p| usize::from(p.1)),
+                                alloc_slot,
+                                y_scrub_pending,
                                 initial_mod_ptr,
                                 &mut mod_state,
                                 &mut saved_initial_lit_slot,
@@ -2263,6 +2378,14 @@ impl Dispatcher<'_, '_, '_> {
                 }
                 PackedOpcode::ColdIr => return Ok(executed),
             }
+            if tail_pair.is_some() {
+                *steps += 1;
+                #[cfg(feature = "test-observability")]
+                {
+                    dispatch_observation::note_instruction();
+                    dispatch_observation::note_packed_instruction();
+                }
+            }
             *ip = next_ip;
             *steps += 1;
             #[cfg(feature = "test-observability")]
@@ -2855,6 +2978,9 @@ impl Dispatcher<'_, '_, '_> {
         arity: u32,
         return_ip: usize,
         is_tail: bool,
+        tail_dealloc: Option<usize>,
+        alloc_slot: dreamvm_gc::YoungAllocSlot<'_>,
+        y_scrub_pending: &mut bool,
         initial_mod_ptr: usize,
         mod_state: &mut PackedBurstModuleState,
         saved_initial_lit_slot: &mut Option<Option<u32>>,
@@ -2888,6 +3014,10 @@ impl Dispatcher<'_, '_, '_> {
                     epoch: epoch_before,
                     entry_ip,
                 });
+            }
+            if let Some(dealloc) = tail_dealloc {
+                self.process
+                    .deallocate_frame_with_slot(alloc_slot, dealloc, true, y_scrub_pending);
             }
             if !is_tail {
                 self.process.push_plain_return_frame(return_ip, None);
@@ -2935,6 +3065,10 @@ impl Dispatcher<'_, '_, '_> {
 
         if matches!(mod_state.selection, PackedModuleSelection::Initial) {
             *saved_initial_lit_slot = mod_state.literal_slot;
+        }
+        if let Some(dealloc) = tail_dealloc {
+            self.process
+                .deallocate_frame_with_slot(alloc_slot, dealloc, true, y_scrub_pending);
         }
         if is_tail {
             self.enter_tail_module(target_owner);

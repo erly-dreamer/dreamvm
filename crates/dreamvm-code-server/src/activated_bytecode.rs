@@ -145,6 +145,10 @@ pub enum PackedOpcode {
     LoopRecEnd = 64,
     /// Execute an idle-trace `RemoveMessage` in scope.
     RemoveMessage = 65,
+    /// Source-atomic deallocation followed by a local tail call.
+    CallLast = 66,
+    /// Source-atomic deallocation followed by an external tail call.
+    CallExtLast = 67,
 }
 
 /// One process-independent source for a compact operand.
@@ -403,6 +407,8 @@ impl PackedOpcode {
             63 => Self::LoopRec,
             64 => Self::LoopRecEnd,
             65 => Self::RemoveMessage,
+            66 => Self::CallLast,
+            67 => Self::CallExtLast,
             _ => Self::ColdIr,
         }
     }
@@ -410,7 +416,7 @@ impl PackedOpcode {
 
 const _: () = {
     let mut b = 1_u8;
-    while b <= PackedOpcode::RemoveMessage as u8 {
+    while b <= PackedOpcode::CallExtLast as u8 {
         assert!(PackedOpcode::from_byte(b) as u8 == b);
         b += 1;
     }
@@ -760,6 +766,7 @@ impl PackedInsn {
 #[doc(hidden)]
 pub struct ActivatedBytecode {
     instructions: Box<[PackedInsn]>,
+    call_lasts: Box<[(u16, u16, u32)]>,
     nomination_refusals: Box<[AtomicU8]>,
     immediates: Box<[dreamvm_term::ExecutionWord]>,
     literal_roots: Box<[dreamvm_term::PublicLiteralAreaRoot]>,
@@ -1722,9 +1729,7 @@ impl ActivatedBytecode {
                     })
                 }
                 Instruction::CallExt { arity, dest } | Instruction::CallExtOnly { arity, dest }
-                    if u16::try_from(*arity).is_ok()
-                        && *arity == dest.arity
-                        && dest.bif_slot.is_none() =>
+                    if u16::try_from(*arity).is_ok() && *arity == dest.arity =>
                 {
                     match dest.import_index {
                         Some(import_idx) if (import_idx as usize) < module.instructions.len() => {
@@ -2039,6 +2044,32 @@ impl ActivatedBytecode {
             };
             instructions.push(packed);
         }
+        // The loader preserves call_last and call_ext_last as source-atomic
+        // Deallocate + CallOnly/CallExtOnly pairs. Keep both source offsets;
+        // only their first fetch carries the combined execution recipe.
+        let mut call_lasts = Vec::new();
+        for ip in 0..instructions.len().saturating_sub(1) {
+            let first = instructions[ip];
+            let second = instructions[ip + 1];
+            if first.opcode() != PackedOpcode::Deallocate || !first.source_atomic() {
+                continue;
+            }
+            let opcode = match second.opcode() {
+                PackedOpcode::CallOnly => PackedOpcode::CallLast,
+                PackedOpcode::CallExtOnly => PackedOpcode::CallExtLast,
+                _ => continue,
+            };
+            let Ok(index) = u16::try_from(call_lasts.len()) else {
+                continue;
+            };
+            call_lasts.try_reserve(1).map_err(|_| allocation())?;
+            call_lasts.push((
+                second.source() as u16,
+                first.source() as u16,
+                second.target() as u32,
+            ));
+            instructions[ip] = PackedInsn::registers(opcode, index, 0);
+        }
         let mut nomination_refusals = Vec::new();
         nomination_refusals
             .try_reserve_exact(module.functions.len())
@@ -2046,6 +2077,7 @@ impl ActivatedBytecode {
         nomination_refusals.resize_with(module.functions.len(), || AtomicU8::new(0));
         Ok(Self {
             instructions: instructions.into_boxed_slice(),
+            call_lasts: call_lasts.into_boxed_slice(),
             nomination_refusals: nomination_refusals.into_boxed_slice(),
             immediates: immediates.into_boxed_slice(),
             literal_roots: literal_roots.into_boxed_slice(),
@@ -2068,6 +2100,12 @@ impl ActivatedBytecode {
             make_funs: make_funs.into_boxed_slice(),
             fun_env_operands: fun_env_operands.into_boxed_slice(),
         })
+    }
+
+    /// Resolve a source-atomic tail pair as (arity, deallocation, target).
+    #[inline]
+    pub fn call_last(&self, index: usize) -> Option<(u16, u16, u32)> {
+        self.call_lasts.get(index).copied()
     }
 
     /// Borrow the compact instruction slice directly.

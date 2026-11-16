@@ -110,6 +110,7 @@ impl ProcessImpl {
         context: &dreamvm_process::ProcessTermContext<'_>,
         table: &dreamvm_bif_erlang::ProcessBifTable,
         process: &mut dreamvm_process::ProcessBifContext<'_>,
+        young_cursor_out: &mut Option<Box<dyn dreamvm_bif_traits::NativeYoungCursorWriter>>,
     ) -> Result<
         (
             ResidentStatelessBifInvocation,
@@ -154,6 +155,8 @@ impl ProcessImpl {
         // Only this original process-call binding can recognize self/0. The
         // unit recipe never retains or transports a PID to another heap.
         call_backend.current_pid = Some(caller);
+        call_backend.allow_young_cursor = true;
+        call_backend.reductions_remaining = (*fcalls).max(0) as u32;
         let transaction = (|| {
             let asynchronous = {
                 let term_backend = DirectProcessBifTermBackend { arguments, context };
@@ -218,10 +221,18 @@ impl ProcessImpl {
             let invocation = match asynchronous {
                 Some(invocation) => invocation,
                 None => {
-                    let terminal = call_backend
-                        .terminal
-                        .take()
-                        .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                    // Keep this private writer out of scheduler terminal enums.
+                    // The dispatcher must settle it or replace this placeholder
+                    // with its fallback before publishing any completion.
+                    let terminal = if let Some(writer) = call_backend.young_cursor_writer.take() {
+                        *young_cursor_out = Some(writer);
+                        ResidentStatelessBifStagedTerminal::ReturnNil
+                    } else {
+                        call_backend
+                            .terminal
+                            .take()
+                            .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                    };
                     ResidentStatelessBifInvocation::Synchronous {
                         terminal,
                         retained_pins: std::mem::take(&mut call_backend.retained_pins),
@@ -262,6 +273,32 @@ impl ProcessImpl {
         drop(call_backend);
         gates.settle_retirement_gate();
         transaction
+    }
+
+    /// Convert an uninstalled private cursor before any scheduler handoff.
+    pub(crate) fn direct_process_bif_cursor_fallback(
+        writer: Box<dyn dreamvm_bif_traits::NativeYoungCursorWriter>,
+    ) -> ResidentStatelessBifInvocation {
+        use dreamvm_bif_traits::NativeYoungCursorFallback;
+        let terminal = match writer.into_fallback() {
+            NativeYoungCursorFallback::Yielding(start) => {
+                return ResidentStatelessBifInvocation::Yielding(start);
+            }
+            NativeYoungCursorFallback::Exception(spec) => {
+                ResidentStatelessBifStagedTerminal::Exception { spec, value: None }
+            }
+            NativeYoungCursorFallback::Build(plan) => {
+                ResidentStatelessBifStagedTerminal::ReturnBuild {
+                    arguments: ResidentBuildArgumentSelection::Explicit(Box::new([])),
+                    pins: Box::new([]),
+                    plan,
+                }
+            }
+        };
+        ResidentStatelessBifInvocation::Synchronous {
+            terminal,
+            retained_pins: Vec::new(),
+        }
     }
 
     fn direct_process_bif_state_matches(&self, call: &ResidentProcessBifCall) -> bool {
@@ -1515,16 +1552,29 @@ impl ProcessImpl {
         &self,
         call: &ResidentProcessBifCall,
         owner: &ExecutionModuleDispatchBorrow,
+        allow_tail_cursor: bool,
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_direct_process_bif_invocation(call, owner)?;
-        if call.tail
-            || call.continuation_ip.is_none()
-            || !matches!(
+        let valid_tail = allow_tail_cursor
+            && call.tail
+            && call.continuation_ip.is_none()
+            && matches!(
                 call.site,
-                ResidentStatelessBifSite::CallExt
-                    | ResidentStatelessBifSite::Bif
-                    | ResidentStatelessBifSite::GcBif
+                ResidentStatelessBifSite::CallExtOnly
+                    | ResidentStatelessBifSite::TailApply
+                    | ResidentStatelessBifSite::NifStartBifIntercept
             )
+            && !self.direct_tail_return_pending
+            && !self.direct_tail_return_after_yielding;
+        if !valid_tail
+            && (call.tail
+                || call.continuation_ip.is_none()
+                || !matches!(
+                    call.site,
+                    ResidentStatelessBifSite::CallExt
+                        | ResidentStatelessBifSite::Bif
+                        | ResidentStatelessBifSite::GcBif
+                ))
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }

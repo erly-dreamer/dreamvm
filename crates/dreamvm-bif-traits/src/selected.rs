@@ -2383,16 +2383,9 @@ impl NativeYoungCursorWriter for OwnedBinaryYoungCursorWriter {
         let Some(bytes) = self.bytes.as_ref() else {
             return Ok(NativeYoungCursorOutcome::Fallback);
         };
-        let word = if bytes.len() <= 64 {
-            ctx.cursor.alloc_heap_binary(bytes)?
-        } else {
-            let owned = self.bytes.take().expect("checked above");
-            let bit_len = u64::try_from(owned.len())
-                .ok()
-                .and_then(|len| len.checked_mul(8))
-                .ok_or(RegionSetTermBuildRejection::Capacity)?;
-            ctx.cursor.alloc_owned_heap_bitstring(owned, bit_len)?
-        };
+        // Keep the source until the complete cursor transaction commits. Even
+        // a late cold-seat or tuple refusal must retain a usable fallback.
+        let word = ctx.cursor.alloc_heap_binary(bytes)?;
         Ok(NativeYoungCursorOutcome::Return {
             word,
             extra_reductions: 0,
@@ -2442,26 +2435,8 @@ impl NativeYoungCursorWriter for OwnedBinaryPairYoungCursorWriter {
         let (Some(first), Some(second)) = (self.first.as_ref(), self.second.as_ref()) else {
             return Ok(NativeYoungCursorOutcome::Fallback);
         };
-        let w1 = if first.len() <= 64 {
-            ctx.cursor.alloc_heap_binary(first)?
-        } else {
-            let owned = self.first.take().expect("checked above");
-            let bit_len = u64::try_from(owned.len())
-                .ok()
-                .and_then(|len| len.checked_mul(8))
-                .ok_or(RegionSetTermBuildRejection::Capacity)?;
-            ctx.cursor.alloc_owned_heap_bitstring(owned, bit_len)?
-        };
-        let w2 = if second.len() <= 64 {
-            ctx.cursor.alloc_heap_binary(second)?
-        } else {
-            let owned = self.second.take().expect("checked above");
-            let bit_len = u64::try_from(owned.len())
-                .ok()
-                .and_then(|len| len.checked_mul(8))
-                .ok_or(RegionSetTermBuildRejection::Capacity)?;
-            ctx.cursor.alloc_owned_heap_bitstring(owned, bit_len)?
-        };
+        let w1 = ctx.cursor.alloc_heap_binary(first)?;
+        let w2 = ctx.cursor.alloc_heap_binary(second)?;
         let tuple = ctx.cursor.alloc_tuple_from_slice(&[w1, w2])?;
         Ok(NativeYoungCursorOutcome::Return {
             word: tuple,
@@ -3887,5 +3862,174 @@ pub struct BifRegistration {
 inventory::collect!(BifRegistration);
 
 #[cfg(test)]
-#[path = "selected_tests.rs"]
-mod tests;
+mod tests {
+    include!("selected_tests.rs");
+
+    #[derive(Default)]
+    struct CursorCall {
+        writer: Option<Box<dyn NativeYoungCursorWriter>>,
+    }
+
+    impl NativeCallBackend for CursorCall {
+        fn retain_pin(
+            &mut self,
+            _: RegionSetPinnedTerm,
+        ) -> Result<usize, NativeCallBackendRejection> {
+            Err(NativeCallBackendRejection::Invariant)
+        }
+        fn install_return_term(&mut self, _: RegionSetPinnedTerm) -> bool {
+            false
+        }
+        fn install_return_argument(&mut self, _: usize) -> bool {
+            false
+        }
+        fn install_return_build(
+            &mut self,
+            _: &[usize],
+            _: Vec<usize>,
+            _: PreparedTermBuildPlan,
+        ) -> Result<(), NativeCallBackendRejection> {
+            Err(NativeCallBackendRejection::Invariant)
+        }
+        fn install_exception(&mut self, _: ExceptionSpec, _: Option<RegionSetPinnedTerm>) -> bool {
+            false
+        }
+        fn supports_young_cursor(&self) -> bool {
+            self.writer.is_none()
+        }
+        fn install_return_young_cursor(
+            &mut self,
+            writer: Box<dyn NativeYoungCursorWriter>,
+        ) -> bool {
+            self.writer = Some(writer);
+            true
+        }
+    }
+
+    #[test]
+    fn young_cursor_binary_returns_preserve_buffers_after_out_of_space() {
+        use dreamvm_term::{
+            RegionSetOwner, RegionSetSegmentState, VmIdentityDomain, VmIdentityRuntimeOwner,
+        };
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        for lengths in [
+            vec![64],
+            vec![65],
+            vec![64, 64],
+            vec![65, 65],
+            vec![64, 65],
+            vec![65, 64],
+        ] {
+            for exhaust in [false, true] {
+                let mut backend = CursorCall::default();
+                let expected: Vec<Vec<u8>> = lengths
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &len)| vec![i as u8 + 17; len])
+                    .collect();
+                {
+                    let brand = NativeCallBrand::new();
+                    let scope = TermScope::from_backend(&brand, &EmptyArgs);
+                    let args = BifArgs::from_scope(scope);
+                    let mut call = NativeCall::from_backend(&brand, &mut backend);
+                    if expected.len() == 1 {
+                        call.return_binary(args, expected[0].clone()).unwrap();
+                    } else {
+                        call.return_binary_pair(args, expected[0].clone(), expected[1].clone())
+                            .unwrap();
+                    }
+                }
+                let mut writer = backend.writer.take().unwrap();
+                let mut owner = RegionSetOwner::new_with_capacity(&lease, 512, 64).unwrap();
+                let nil = owner.nil_word();
+                let empty_tuple = owner.empty_tuple_word();
+                let mut state = RegionSetSegmentState::default();
+                let mut segment = owner.open_segment(&mut state);
+                let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+                let mut available = 0;
+                while cursor.alloc_cons(nil, nil).is_ok() {
+                    available += 2;
+                }
+                drop(cursor);
+                let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+                if exhaust {
+                    // Leave enough room for both binary payloads, but refuse
+                    // the final pair tuple after those allocations succeed.
+                    let leave = writer.capacity_hint().0.saturating_sub(2);
+                    for _ in 0..(available - leave).div_ceil(2) {
+                        cursor.alloc_cons(nil, nil).unwrap();
+                    }
+                }
+                let mut intern = |_: &str| -> Result<
+                    dreamvm_term::AtomIndex,
+                    RegionSetTermBuildRejection,
+                > { unreachable!() };
+                let outcome = writer.write(&mut NativeYoungCursorContext {
+                    cursor: &mut cursor,
+                    args: &[],
+                    nil,
+                    empty_tuple,
+                    intern_atom: &mut intern,
+                });
+                let word = if exhaust {
+                    assert!(matches!(
+                        outcome,
+                        Err(dreamvm_term::YoungAllocError::OutOfSpace { .. })
+                    ));
+                    drop(cursor);
+                    drop(segment);
+                    let NativeYoungCursorFallback::Build(plan) = writer.into_fallback() else {
+                        panic!("a capacity miss retains both original byte buffers");
+                    };
+                    let prepared = plan
+                        .prepare_same_vm_process_term_build(
+                            |_| -> Result<dreamvm_term::AtomIndex, core::convert::Infallible> {
+                                unreachable!()
+                            },
+                            dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                                0,
+                                Box::new([]),
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    owner
+                        .install_prepared_term_build(
+                            &lease,
+                            Box::new([]),
+                            dreamvm_term::RegionSetFragmentInstallVHeapBase::default(),
+                            prepared,
+                        )
+                        .unwrap()
+                        .exported_root
+                } else {
+                    let NativeYoungCursorOutcome::Return { word, .. } = outcome.unwrap() else {
+                        panic!("fitting result")
+                    };
+                    cursor.commit().unwrap();
+                    drop(segment);
+                    word
+                };
+                for (index, bytes) in expected.iter().enumerate() {
+                    let mut binary = word;
+                    if expected.len() == 2 {
+                        assert!(
+                            owner
+                                .project_owner_tuple_element_into(word, index, &mut binary)
+                                .unwrap()
+                        );
+                    }
+                    owner
+                        .with_term_ref(&lease, binary, |value| {
+                            value
+                                .with_binary_bytes(|actual| assert_eq!(actual, bytes))
+                                .unwrap()
+                                .unwrap();
+                        })
+                        .unwrap();
+                }
+            }
+        }
+    }
+}

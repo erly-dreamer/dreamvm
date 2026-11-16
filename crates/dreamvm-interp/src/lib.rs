@@ -20424,6 +20424,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 resume_ip: self.process.ip,
             });
         }
+        let mut young_cursor_writer = None;
         let invocation = (|| {
             let ctx = self
                 .proc_ctx
@@ -20554,6 +20555,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 term_context,
                 table,
                 &mut process,
+                &mut young_cursor_writer,
             )
         })();
         match invocation {
@@ -20561,7 +20563,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 debug_assert!(effect.is_none());
                 Err(InterpError::ProcessBifNotHandled)
             }
-            Ok((invocation, effect)) => {
+            Ok((mut invocation, effect)) => {
+                if matches!(
+                    effect,
+                    Some(
+                        dreamvm_process::SelectedProcessBifEffect::ProcessFlagRequest { .. }
+                            | dreamvm_process::SelectedProcessBifEffect::RustlerCall(_)
+                    )
+                ) && let Some(writer) = young_cursor_writer.take()
+                {
+                    invocation = ProcessImpl::direct_process_bif_cursor_fallback(writer);
+                }
                 if let Some(dreamvm_process::SelectedProcessBifEffect::ProcessFlagRequest {
                     target,
                     requester,
@@ -20629,10 +20641,22 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     )?;
                 }
                 let mut invocation = Some(invocation);
-                if let Some(step) =
-                    self.try_fitting_process_bif_result(retained, &mut invocation, effect.as_ref())
-                {
-                    return Ok(step);
+                if let Some(step) = self.try_fitting_process_bif_result(
+                    retained,
+                    &mut invocation,
+                    effect.as_ref(),
+                    &mut young_cursor_writer,
+                ) {
+                    return if matches!(step, DispatchStep::Continue)
+                        && self.process.direct_tail_return_pending
+                    {
+                        self.consume_in_turn_direct_tail_return()
+                    } else {
+                        Ok(step)
+                    };
+                }
+                if let Some(writer) = young_cursor_writer.take() {
+                    invocation = Some(ProcessImpl::direct_process_bif_cursor_fallback(writer));
                 }
                 Err(self
                     .process
@@ -20654,6 +20678,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         retained: &mut Option<ResidentProcessBifCall>,
         invocation: &mut Option<ResidentStatelessBifInvocation>,
         effect: Option<&dreamvm_process::SelectedProcessBifEffect>,
+        young_cursor_writer: &mut Option<Box<dyn dreamvm_bif_traits::NativeYoungCursorWriter>>,
     ) -> Option<DispatchStep> {
         if effect.is_some_and(|effect| {
             !matches!(
@@ -20669,7 +20694,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let owner = self.cur_module.owner().dispatch_borrow();
         if self
             .process
-            .prepare_fitting_direct_process_bif_return(call, &owner)
+            .prepare_fitting_direct_process_bif_return(call, &owner, young_cursor_writer.is_some())
             .is_err()
         {
             return None;
@@ -20717,6 +20742,36 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 });
                 false
             };
+            if let Some(writer) = young_cursor_writer.as_deref_mut() {
+                let call = retained.as_ref().expect("one original process call");
+                match process.try_build_direct_process_bif_young_cursor(call, writer, scope, atoms)
+                {
+                    Ok((built, extra)) => {
+                        process.charge_raw_reductions(extra);
+                        let call = retained.take().expect("one prevalidated process result");
+                        let mut word = process.nil_word;
+                        built.publish_into(&mut word);
+                        process
+                            .publish_validated_direct_process_bif_word(&call, word)
+                            .expect("the fitting destination remains valid");
+                        process
+                            .advance_validated_direct_process_bif_call(&call)
+                            .expect("the fitting continuation remains valid");
+                        young_cursor_writer.take();
+                        return true;
+                    }
+                    Err(Some((spec, extra))) => {
+                        process.charge_raw_reductions(extra);
+                        young_cursor_writer.take();
+                        return restore(
+                            invocation,
+                            ResidentStatelessBifStagedTerminal::Exception { spec, value: None },
+                            retained_pins,
+                        );
+                    }
+                    Err(None) => return restore(invocation, terminal, retained_pins),
+                }
+            }
             match terminal {
                 ResidentStatelessBifStagedTerminal::ReturnAtom(atom) => {
                     let word = atoms

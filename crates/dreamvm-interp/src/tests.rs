@@ -13242,3 +13242,666 @@ fn inline_lists_reverse_2_handles_single_pass_bounds_and_fallbacks() {
     let (step, _, _) = run_reverse(&[], None, Some(42), 777);
     assert!(step.is_none());
 }
+
+#[cfg(target_pointer_width = "64")]
+fn warm_young_cursor_test_heap(
+    heap: &mut dreamvm_gc::ProcessHeap,
+    lease: &dreamvm_term::SchedulerTermLease,
+) {
+    heap.with_term_scope(|mut scope| {
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let nil = builder.nil()?;
+            let mut list = nil;
+            for _ in 0..128 {
+                list = builder.cons(nil, list)?;
+            }
+            builder.select_result(list)
+        })
+        .unwrap();
+        drop(
+            scope
+                .prepare_term_build(
+                    lease,
+                    plan,
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+    });
+    heap.collect_with_region_root_inventory(
+        lease,
+        dreamvm_term::RegionSetCollectionKind::Full,
+        |_| {
+            Ok::<_, core::convert::Infallible>((
+                dreamvm_gc::Rootset::with_capacity(0),
+                dreamvm_gc::ProcessRegionPostCollection::none(),
+            ))
+        },
+    )
+    .unwrap();
+}
+
+struct DirectProcessCursorProbe {
+    cells: usize,
+}
+
+impl dreamvm_bif_traits::NativeYoungCursorWriter for DirectProcessCursorProbe {
+    fn capacity_hint(&self) -> (usize, usize) {
+        (self.cells * 2, 0)
+    }
+    fn write(
+        &mut self,
+        context: &mut dreamvm_bif_traits::NativeYoungCursorContext<'_, '_>,
+    ) -> Result<dreamvm_bif_traits::NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
+        let mut word = context.nil;
+        for _ in 0..self.cells {
+            word = context.cursor.alloc_cons(context.args[0], word)?;
+        }
+        Ok(dreamvm_bif_traits::NativeYoungCursorOutcome::Return {
+            word,
+            extra_reductions: if self.cells == 8 { 7 } else { 0 },
+        })
+    }
+    fn into_fallback(self: Box<Self>) -> dreamvm_bif_traits::NativeYoungCursorFallback {
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(self.cells as i64)?;
+            let mut list = builder.nil()?;
+            for _ in 0..self.cells {
+                list = builder.cons(value, list)?;
+            }
+            builder.select_result(list)
+        })
+        .unwrap();
+        dreamvm_bif_traits::NativeYoungCursorFallback::Build(plan)
+    }
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "direct_cursor_probe",
+    name = "list",
+    arity = 1,
+    cost = 3,
+    wants_process = true
+)]
+fn direct_process_cursor_probe<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    _process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    assert!(
+        call.supports_young_cursor(),
+        "the direct process binding enables cursor results"
+    );
+    let cells = args
+        .with_term_ref(0, |value| value.as_small())
+        .unwrap()
+        .unwrap() as usize;
+    call.try_return_young_cursor(args, || Box::new(DirectProcessCursorProbe { cells }))
+        .unwrap()
+        .expect("the vacant direct backend accepts its writer")
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn direct_process_bif_young_cursor_fits_and_retains_build_after_capacity_miss() {
+    let atoms = Arc::new(make_atom_table());
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+    let domain = activation
+        .server
+        .lock()
+        .unwrap()
+        .vm_identity_domain()
+        .clone();
+    let portable = lower_test_module(dreamvm_test_fixtures::fixture_bytes("arith"), &bifs);
+    let module = activation.publish(
+        Arc::new(portable),
+        dreamvm_loader::LoadedModuleInfo {
+            name: Atom::known("arith"),
+            md5: [0; 16],
+            on_load: None,
+        },
+        None,
+    );
+    let providers = ProcessBifTable::new();
+    let index = providers
+        .selected_index(providers.lookup("direct_cursor_probe", "list", 1).unwrap())
+        .unwrap();
+    let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+        Arc::clone(&atoms),
+        Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+        Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+        dreamvm_process::ProcessLimit::DEFAULT,
+        domain.clone(),
+        activation._term_owner.acquire_scheduler_lease().unwrap(),
+    );
+    for (cells, tail) in [(8, false), (8, true), (600, false), (600, true)] {
+        let mut heap =
+            dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 512).unwrap();
+        warm_young_cursor_test_heap(&mut heap, &activation.lease);
+        let mut process = heap.with_term_scope(|scope| {
+            Process::new_in_term_scope(domain.mint_pid(1, 0).unwrap(), scope)
+        });
+        process.x_regs[0] = dreamvm_term::execution_word_proof().small(cells).unwrap();
+        process.fcalls = 100;
+        if tail {
+            process.push_plain_return_frame(73, None);
+        }
+        let completion = heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let services = crate::resident::lexical::TestBifServices::new();
+            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &services);
+            context.term_context = Some(&terms);
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
+            let call = dispatcher
+                .process
+                .prepare_direct_process_bif_call(
+                    index,
+                    if tail {
+                        ResidentStatelessBifSite::CallExtOnly
+                    } else {
+                        ResidentStatelessBifSite::CallExt
+                    },
+                    Register::X(0),
+                    Label::NO_FAIL,
+                    tail,
+                    dispatcher.cur_module.owner().dispatch_borrow(),
+                    1,
+                )
+                .unwrap();
+            let result =
+                dispatcher.dispatch_direct_process_bif_retaining_call(&mut Some(call), false, None);
+            if cells == 8 {
+                assert!(
+                    matches!(result, Ok(DispatchStep::Continue)),
+                    "direct result: {result:?}"
+                );
+                assert_eq!(dispatcher.process.ip, if tail { 73 } else { 1 });
+                assert!(!dispatcher.process.direct_tail_return_pending);
+                assert_eq!(dispatcher.process.fcalls, 90);
+                assert!(dispatcher.process.take_process_bif_completion().is_none());
+                dispatcher.save_dispatch_module();
+                None
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(InterpError::ProcessBifSettlementReady)
+                ));
+                dispatcher.save_dispatch_module();
+                Some(dispatcher.process.take_process_bif_completion().unwrap())
+            }
+        });
+        if let Some(completion) = completion {
+            let ResidentStatelessBifInvocation::Synchronous {
+                terminal:
+                    ResidentStatelessBifStagedTerminal::ReturnBuild {
+                        plan,
+                        arguments,
+                        pins,
+                    },
+                retained_pins,
+            } = completion.invocation
+            else {
+                panic!("a capacity miss retains the original build recipe")
+            };
+            assert!(arguments.is_empty() && pins.is_empty() && retained_pins.is_empty());
+            heap.collect_with_region_root_inventory(
+                &activation.lease,
+                dreamvm_term::RegionSetCollectionKind::Full,
+                |admission| {
+                    let mut roots = dreamvm_gc::Rootset::with_capacity(1);
+                    admission.admit(process.x_regs[0]).unwrap();
+                    roots.push(&mut process.x_regs[0]);
+                    Ok::<_, core::convert::Infallible>((
+                        roots,
+                        dreamvm_gc::ProcessRegionPostCollection::none(),
+                    ))
+                },
+            )
+            .unwrap();
+            heap.with_term_scope(|mut scope| {
+                let built = scope
+                    .prepare_term_build(
+                        &activation.lease,
+                        plan,
+                        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                            0,
+                            Box::new([]),
+                        )
+                        .unwrap(),
+                        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                        |_| {
+                            Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(
+                                0,
+                            ))
+                        },
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .into_parts()
+                    .0;
+                process
+                    .finish_direct_process_bif_return_build(completion.call, built)
+                    .unwrap();
+            });
+        }
+        heap.with_term_scope(|mut scope| {
+            scope
+                .with_term_ref(process.x_regs[0], |value| {
+                    assert_eq!(value.bounded_structural_len(1000).unwrap(), cells as u32);
+                })
+                .unwrap();
+        });
+    }
+}
+
+/// Real BEAM lowering supplies source provenance; refusal must leave the
+/// original deallocation source and complete frame for canonical dispatch.
+#[cfg(all(target_pointer_width = "64", not(feature = "scoped-transaction-jit")))]
+#[test]
+fn packed_call_last_and_call_ext_last_commit_frames_only_after_admission() {
+    use dreamvm_code_server::PackedOpcode;
+    let atoms = Arc::new(make_atom_table());
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+    let domain = activation
+        .server
+        .lock()
+        .unwrap()
+        .vm_identity_domain()
+        .clone();
+    let mut publish = |fixture: &str| {
+        let portable = lower_test_module(dreamvm_test_fixtures::fixture_bytes(fixture), &bifs);
+        let info = dreamvm_loader::LoadedModuleInfo {
+            name: portable.module_name().clone(),
+            md5: [0; 16],
+            on_load: None,
+        };
+        activation.publish(Arc::new(portable), info, None)
+    };
+    let local = publish("bif_reduction_cost");
+    let external = publish("convergence_hosted_application");
+    let target = publish("convergence_mixed_target");
+    let providers = ProcessBifTable::new();
+    let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+        Arc::clone(&atoms),
+        Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+        Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+        dreamvm_process::ProcessLimit::DEFAULT,
+        domain.clone(),
+        activation._term_owner.acquire_scheduler_lease().unwrap(),
+    );
+    let vm = dreamvm_bif_erlang::VmRegistries::new().unwrap();
+    for (module, opcode) in [
+        (&local, PackedOpcode::CallLast),
+        (&external, PackedOpcode::CallExtLast),
+    ] {
+        let (site, arity, dealloc, destination) = module
+            .bytecode()
+            .instructions()
+            .iter()
+            .enumerate()
+            .filter(|(_, insn)| insn.opcode() == opcode)
+            .find_map(|(site, insn)| {
+                let (arity, dealloc, destination) = module.bytecode().call_last(insn.source())?;
+                if dealloc != 2 || site == 0 {
+                    return None;
+                }
+                if opcode == PackedOpcode::CallLast {
+                    if module.bytecode().instructions()[site - 1].opcode() != PackedOpcode::MoveYX {
+                        return None;
+                    }
+                } else {
+                    let import = module.call_import_by_index(destination as usize)?;
+                    let dest = import.import_target();
+                    if module.atom(dest.module)?.atom().as_str() != "convergence_mixed_target"
+                        || module.atom(dest.function)?.atom().as_str() != "nested_error_inner"
+                    {
+                        return None;
+                    }
+                }
+                Some((site, arity, dealloc, destination))
+            })
+            .expect("the committed fixture contains the source-atomic tail pair");
+        assert!(
+            module
+                .module()
+                .is_source_atomic_tail_call_deallocation(site)
+        );
+        assert_eq!(
+            module.bytecode().instructions()[site + 1].opcode(),
+            if opcode == PackedOpcode::CallLast {
+                PackedOpcode::CallOnly
+            } else {
+                PackedOpcode::CallExtOnly
+            }
+        );
+        for admitted in [false, true] {
+            let mut process = test_process(domain.mint_pid(1, 0).unwrap());
+            let marker = dreamvm_term::execution_word_proof().small(71).unwrap();
+            process.y_stack = vec![marker; usize::from(dealloc) + 2];
+            process.y_top = process.y_stack.len();
+            process.stack_words = usize::from(dealloc) + 4;
+            process.x_regs[0] = marker;
+            process.ip = site - 1;
+            process.push_return_frame(ReturnFrame {
+                return_ip: 73,
+                return_module: None,
+                caller_y_top: 2,
+                caller_stack_words: 3,
+                retained_y_ceiling: 2,
+                return_attachment: None,
+                native_caller: None,
+                #[cfg(feature = "scoped-transaction-jit")]
+                transaction_caller: false,
+            });
+            if opcode == PackedOpcode::CallLast && !admitted {
+                process.save_calls_depth = Some(1);
+            }
+            if opcode == PackedOpcode::CallExtLast {
+                let import = module.call_import_by_index(destination as usize).unwrap();
+                import.record_route(if admitted { 1 } else { 0 });
+            }
+            let services = crate::resident::lexical::TestBifServices::new();
+            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &services);
+            context.vm_registries = Some(&vm);
+            context.code_server = Some(&activation.server);
+            let mut dispatcher = test_dispatcher(&mut process, module, &bifs, Some(&mut context));
+            if opcode == PackedOpcode::CallExtLast {
+                module
+                    .call_import_by_index(destination as usize)
+                    .unwrap()
+                    .record_native_resolution(dispatcher.process.code_load_epoch().load());
+            }
+            let mut borrow = dispatcher.cur_module.owner().dispatch_borrow();
+            let mut ip = site - 1;
+            let mut fcalls = 100;
+            let mut steps = SLOT_STEP_CAP - 4;
+            assert!(
+                dispatcher
+                    .run_turn(&mut borrow, &mut ip, &mut fcalls, &mut steps)
+                    .unwrap()
+            );
+            if admitted {
+                assert_eq!(
+                    fcalls, 99,
+                    "one call debit covers both original IR coordinates"
+                );
+                assert_eq!(steps, SLOT_STEP_CAP - 1);
+                assert_eq!(dispatcher.process.y_top, 2);
+                assert_eq!(dispatcher.process.stack_words, 3);
+                assert_eq!(&dispatcher.process.y_stack[..2], &[marker, marker]);
+                assert!(
+                    dispatcher.process.y_stack[2..]
+                        .iter()
+                        .all(|word| *word == dispatcher.process.nil_word)
+                );
+                assert_eq!(dispatcher.process.call_stack.len(), 1);
+                assert_eq!(dispatcher.process.call_stack[0].caller_y_top, 2);
+                assert_eq!(dispatcher.process.call_stack[0].caller_stack_words, 3);
+                if opcode == PackedOpcode::CallLast {
+                    assert_eq!(ip, destination as usize);
+                } else {
+                    assert!(
+                        dispatcher
+                            .cur_module
+                            .owner()
+                            .activated_module()
+                            .module()
+                            .module_name()
+                            == target.module().module_name()
+                    );
+                    assert_eq!(
+                        ip,
+                        target
+                            .module()
+                            .resolve_function(&Atom::known("nested_error_inner"), u32::from(arity))
+                            .unwrap()
+                    );
+                }
+            } else {
+                assert_eq!(ip, site, "canonical execution resumes at Deallocate");
+                assert_eq!(fcalls, 100);
+                assert_eq!(dispatcher.process.y_top, usize::from(dealloc) + 2);
+                assert_eq!(dispatcher.process.stack_words, usize::from(dealloc) + 4);
+                assert!(
+                    dispatcher
+                        .process
+                        .y_stack
+                        .iter()
+                        .all(|word| *word == marker)
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(target_pointer_width = "64", not(feature = "scoped-transaction-jit")))]
+#[test]
+fn packed_lists_reverse_real_import_preserves_reductions_and_fallback_source() {
+    use dreamvm_code_server::PackedOpcode;
+    let atoms = Arc::new(make_atom_table());
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let providers = ProcessBifTable::new();
+    let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+    let domain = activation
+        .server
+        .lock()
+        .unwrap()
+        .vm_identity_domain()
+        .clone();
+    let portable = lower_test_module(
+        dreamvm_test_fixtures::otp_fixture_bytes("lists").unwrap(),
+        &bifs,
+    );
+    let module = activation.publish(
+        Arc::new(portable),
+        dreamvm_loader::LoadedModuleInfo {
+            name: Atom::known("lists"),
+            md5: [0; 16],
+            on_load: None,
+        },
+        None,
+    );
+    let (site, import, bif) = module
+        .module()
+        .instructions
+        .iter()
+        .enumerate()
+        .find_map(|(site, instr)| {
+            let Instruction::CallExtOnly { arity: 2, dest } = instr else {
+                return None;
+            };
+            if module.module().atom(dest.function)?.as_str() != "reverse" {
+                return None;
+            }
+            Some((site, module.call_import(dest)?, dest.bif_ref()?))
+        })
+        .unwrap();
+    assert_eq!(
+        module.bytecode().instructions()[site].opcode(),
+        PackedOpcode::CallExtOnly
+    );
+    import.record_route(import_route::ImportRoute::Static(bif).encode());
+    let vm = dreamvm_bif_erlang::VmRegistries::new().unwrap();
+    let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+        Arc::clone(&atoms),
+        Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+        Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+        dreamvm_process::ProcessLimit::DEFAULT,
+        domain.clone(),
+        activation._term_owner.acquire_scheduler_lease().unwrap(),
+    );
+    for (cells, improper) in [(0, false), (8, false), (39, false), (40, false), (8, true)] {
+        let mut heap =
+            dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 8192).unwrap();
+        warm_young_cursor_test_heap(&mut heap, &activation.lease);
+        let mut process = heap.with_term_scope(|scope| {
+            Process::new_in_term_scope(domain.mint_pid(1, 0).unwrap(), scope)
+        });
+        heap.with_term_scope(|mut scope| {
+            let tail = scope.small(99).unwrap();
+            let mut original = scope.nil();
+            scope
+                .with_young_built_term(cells * 2, 0, |cursor| {
+                    let mut list = if improper { tail } else { process.nil_word };
+                    for value in (0..cells).rev() {
+                        let head = cursor.small(value as i64)?;
+                        list = cursor.alloc_cons(head, list)?;
+                    }
+                    Ok(list)
+                })
+                .unwrap()
+                .unwrap()
+                .publish_into(&mut original);
+            process.x_regs[0] = original;
+            process.x_regs[1] = tail;
+            process.ip = site - 1;
+            process.push_plain_return_frame(73, None);
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let services = crate::resident::lexical::TestBifServices::new();
+            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &services);
+            context.term_context = Some(&terms);
+            context.vm_registries = Some(&vm);
+            context.code_server = Some(&activation.server);
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
+            let mut borrow = dispatcher.cur_module.owner().dispatch_borrow();
+            let mut ip = site - 1;
+            let mut fcalls = 100;
+            let mut steps = SLOT_STEP_CAP - 3;
+            assert!(
+                dispatcher
+                    .run_turn(&mut borrow, &mut ip, &mut fcalls, &mut steps)
+                    .unwrap()
+            );
+            if cells == 40 || improper {
+                assert_eq!(ip, site);
+                assert_eq!(fcalls, 100);
+                assert_eq!(dispatcher.process.x_regs[0], original);
+                assert_eq!(dispatcher.process.call_stack.len(), 1);
+            } else {
+                assert_eq!(ip, 73);
+                assert_eq!(
+                    fcalls, 98,
+                    "entry and light-BIF return each cost one reduction"
+                );
+                assert!(dispatcher.process.call_stack.is_empty());
+                let mut list = dispatcher.process.x_regs[0];
+                for expected in (0..cells).rev() {
+                    let mut head = dispatcher.process.nil_word;
+                    assert!(matches!(
+                        terms.project_list_cell_into(&mut list, &mut head).unwrap(),
+                        dreamvm_term::RegionSetResidentListCell::Cons
+                    ));
+                    terms
+                        .with_term_ref(head, &mut |value| {
+                            assert_eq!(value.as_small(), Some(expected as i64))
+                        })
+                        .unwrap();
+                }
+                assert_eq!(list, tail);
+            }
+        });
+    }
+}
+
+#[cfg(all(target_pointer_width = "64", not(feature = "scoped-transaction-jit")))]
+#[test]
+fn packed_phash2_real_import_matches_pinned_otp() {
+    use dreamvm_code_server::PackedOpcode;
+    let atoms = Arc::new(make_atom_table());
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let providers = ProcessBifTable::new();
+    let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+    let domain = activation
+        .server
+        .lock()
+        .unwrap()
+        .vm_identity_domain()
+        .clone();
+    let portable = lower_test_module(
+        dreamvm_test_fixtures::fixture_bytes("bif_reduction_cost"),
+        &bifs,
+    );
+    let info = dreamvm_loader::LoadedModuleInfo {
+        name: portable.module_name().clone(),
+        md5: [0; 16],
+        on_load: None,
+    };
+    let module = activation.publish(Arc::new(portable), info, None);
+    let (site, import, bif) = module
+        .module()
+        .instructions
+        .iter()
+        .enumerate()
+        .find_map(|(site, instruction)| {
+            let Instruction::CallExt { arity: 1, dest } = instruction else {
+                return None;
+            };
+            if module.module().atom(dest.function)?.as_str() != "phash2" {
+                return None;
+            }
+            Some((site, module.call_import(dest)?, dest.bif_ref()?))
+        })
+        .unwrap();
+    assert_eq!(
+        module.bytecode().instructions()[site].opcode(),
+        PackedOpcode::CallExt
+    );
+    import.record_route(import_route::ImportRoute::Static(bif).encode());
+    let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+        Arc::clone(&atoms),
+        Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+        Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+        dreamvm_process::ProcessLimit::DEFAULT,
+        domain.clone(),
+        activation._term_owner.acquire_scheduler_lease().unwrap(),
+    );
+    let vm = dreamvm_bif_erlang::VmRegistries::new().unwrap();
+    let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&activation.lease).unwrap();
+    warm_young_cursor_test_heap(&mut heap, &activation.lease);
+    let mut process = heap
+        .with_term_scope(|scope| Process::new_in_term_scope(domain.mint_pid(1, 0).unwrap(), scope));
+    process.x_regs[0] = dreamvm_term::execution_word_proof().small(42).unwrap();
+    process.ip = site - 1;
+    heap.with_term_scope(|mut scope| {
+        let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+        let services = crate::resident::lexical::TestBifServices::new();
+        let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &services);
+        context.term_context = Some(&terms);
+        context.vm_registries = Some(&vm);
+        context.code_server = Some(&activation.server);
+        let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
+        let mut borrow = dispatcher.cur_module.owner().dispatch_borrow();
+        let mut ip = site - 1;
+        let mut fcalls = 100;
+        let mut steps = SLOT_STEP_CAP - 3;
+        assert!(
+            dispatcher
+                .run_turn(&mut borrow, &mut ip, &mut fcalls, &mut steps)
+                .unwrap()
+        );
+        assert_eq!(ip, site + 1);
+        assert_eq!(fcalls, 99);
+        // OTP 29.0.5: erlang:phash2(42).
+        terms
+            .with_term_ref(dispatcher.process.x_regs[0], &mut |value| {
+                assert_eq!(value.as_small(), Some(30_328_728))
+            })
+            .unwrap();
+    });
+}

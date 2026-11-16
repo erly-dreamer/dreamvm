@@ -958,13 +958,85 @@ fn alloc_map_in_cursor(
     })
 }
 
+// Postfix operations describe whole subtrees. Omit discarded duplicate
+// members before constructing a plan, whose nodes must all be reachable.
+fn retained_decode_ops(
+    ops: &[FastDecodeOp],
+) -> Result<Vec<bool>, dreamvm_term::RegionSetTermBuildRejection> {
+    use dreamvm_term::RegionSetTermBuildRejection as Rejection;
+    let mut starts = Vec::new();
+    let mut roots = Vec::new();
+    let mut retained = Vec::new();
+    starts
+        .try_reserve_exact(ops.len())
+        .map_err(|_| Rejection::Allocation)?;
+    roots
+        .try_reserve_exact(ops.len())
+        .map_err(|_| Rejection::Allocation)?;
+    retained
+        .try_reserve_exact(ops.len())
+        .map_err(|_| Rejection::Allocation)?;
+    retained.resize(ops.len(), true);
+    for (index, op) in ops.iter().enumerate() {
+        let children = match op {
+            FastDecodeOp::CloseArray(len) => *len,
+            FastDecodeOp::CloseMap { pairs, .. } | FastDecodeOp::CloseProplist { pairs, .. } => {
+                pairs.checked_mul(2).ok_or(Rejection::Capacity)?
+            }
+            _ => 0,
+        };
+        let remaining = roots
+            .len()
+            .checked_sub(children)
+            .ok_or(Rejection::InvalidBuiltTerm)?;
+        let start = if children == 0 {
+            index
+        } else {
+            starts[roots[remaining]]
+        };
+        roots.truncate(remaining);
+        roots.push(index);
+        starts.push(start);
+    }
+    if roots.len() != 1 {
+        return Err(Rejection::InvalidBuiltTerm);
+    }
+    for (index, op) in ops.iter().enumerate().rev() {
+        if !retained[index] {
+            continue;
+        }
+        if let FastDecodeOp::CloseMap {
+            pairs,
+            keep: Some(keep),
+        }
+        | FastDecodeOp::CloseProplist {
+            pairs,
+            keep: Some(keep),
+        } = op
+        {
+            let mut end = index;
+            for pair in (0..*pairs).rev() {
+                let value = end.checked_sub(1).ok_or(Rejection::InvalidBuiltTerm)?;
+                let key = starts[value]
+                    .checked_sub(1)
+                    .ok_or(Rejection::InvalidBuiltTerm)?;
+                let start = starts[key];
+                if !keep.get(pair).copied().unwrap_or(true) {
+                    retained[start..end].fill(false);
+                }
+                end = start;
+            }
+        }
+    }
+    Ok(retained)
+}
+
 struct JiffyDecodeYoungWriter {
     ops: Vec<FastDecodeOp>,
     arena: Vec<u8>,
     trailer: Vec<u8>,
     null_atom: erly_symbols::Atom,
     with_trailer: bool,
-    has_options: bool,
     extra_reductions: u32,
     min_direct_words: usize,
     cold_slots: usize,
@@ -1108,10 +1180,150 @@ impl NativeYoungCursorWriter for JiffyDecodeYoungWriter {
     }
 
     fn into_fallback(self: Box<Self>) -> NativeYoungCursorFallback {
-        NativeYoungCursorFallback::Yielding(JiffySeed::start(
-            Operation::Decode,
-            self.has_options.then_some(1),
-        ))
+        // Cursor rollback leaves the completed parse intact. Build its result
+        // under the ordinary complete-root installer without parsing again.
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+            let retained = retained_decode_ops(&self.ops)?;
+            let operation_count = self.ops.len();
+            let largest_key_work = self
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    FastDecodeOp::String(slice) => Some(slice.len as usize + 2),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(2);
+            let mut stack = Vec::new();
+            for (index, op) in self.ops.into_iter().enumerate() {
+                if !retained[index] {
+                    continue;
+                }
+                match op {
+                    FastDecodeOp::Null => stack.push(builder.atom(self.null_atom.clone())?),
+                    FastDecodeOp::True => {
+                        stack.push(builder.atom(erly_symbols::Atom::known("true"))?)
+                    }
+                    FastDecodeOp::False => {
+                        stack.push(builder.atom(erly_symbols::Atom::known("false"))?)
+                    }
+                    FastDecodeOp::String(slice) => stack.push(builder.binary(
+                        OwnedBinaryBytes::from_vec(slice.as_bytes(&self.arena).to_vec()),
+                    )?),
+                    FastDecodeOp::Int(value) => stack.push(builder.signed_integer(value)?),
+                    FastDecodeOp::BigInt(slice) => {
+                        let value = NumBigInt::parse_bytes(slice.as_bytes(&self.arena), 10)
+                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        stack.push(builder.bigint(value)?)
+                    }
+                    FastDecodeOp::Float(value) => stack.push(builder.float(value)?),
+                    FastDecodeOp::CloseArray(len) => {
+                        let start = stack
+                            .len()
+                            .checked_sub(len)
+                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let mut tail = builder.nil()?;
+                        for &item in stack[start..].iter().rev() {
+                            tail = builder.cons(item, tail)?;
+                        }
+                        stack.truncate(start);
+                        stack.push(tail);
+                    }
+                    FastDecodeOp::CloseMap { pairs, keep } => {
+                        let pairs = keep.as_deref().map_or(pairs, |flags| {
+                            (0..pairs)
+                                .filter(|&index| flags.get(index).copied().unwrap_or(true))
+                                .count()
+                        });
+                        let start = stack
+                            .len()
+                            .checked_sub(pairs.saturating_mul(2))
+                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let mut entries = Vec::new();
+                        entries
+                            .try_reserve_exact(pairs)
+                            .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+                        for entry in stack[start..].chunks_exact(2) {
+                            entries.push((entry[0], entry[1]));
+                        }
+                        // Canonical plans bound comparisons by the product of
+                        // key work, and census every earlier built value too.
+                        let rounds = (pairs.max(1).ilog2() as usize).saturating_add(2);
+                        let comparisons = pairs.saturating_mul(rounds);
+                        let work = comparisons
+                            .saturating_mul(largest_key_work.saturating_mul(largest_key_work))
+                            .saturating_add(self.arena.len().saturating_mul(64))
+                            .saturating_add(pairs.saturating_mul(1024))
+                            .saturating_add(operation_count.saturating_mul(64));
+                        let workspace = self
+                            .arena
+                            .len()
+                            .saturating_mul(16)
+                            .saturating_add(operation_count.saturating_mul(256))
+                            .saturating_add(8192);
+                        let map = if entries.is_empty() {
+                            builder.ordered_atom_map(&[])?
+                        } else {
+                            builder.canonical_map(
+                                &entries,
+                                dreamvm_term::CanonicalMapBuildBudget::new(
+                                    pairs,
+                                    comparisons,
+                                    work,
+                                    workspace,
+                                ),
+                            )?
+                        };
+                        stack.truncate(start);
+                        stack.push(map);
+                    }
+                    FastDecodeOp::CloseProplist { pairs, keep } => {
+                        let pairs = keep.as_deref().map_or(pairs, |flags| {
+                            (0..pairs)
+                                .filter(|&index| flags.get(index).copied().unwrap_or(true))
+                                .count()
+                        });
+                        let consumed = pairs.saturating_mul(2);
+                        let start = stack
+                            .len()
+                            .checked_sub(consumed)
+                            .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        let mut list = builder.nil()?;
+                        for entry in stack[start..].chunks_exact(2).rev() {
+                            let pair = builder.tuple(&[entry[0], entry[1]])?;
+                            list = builder.cons(pair, list)?;
+                        }
+                        stack.truncate(start);
+                        let obj = builder.tuple(&[list])?;
+                        stack.push(obj);
+                    }
+                }
+            }
+            if stack.len() != 1 {
+                return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let result = stack[0];
+            if self.with_trailer {
+                let tag = builder.atom(erly_symbols::Atom::known("has_trailer"))?;
+                let trailer_bin = builder.binary(OwnedBinaryBytes::from_vec(self.trailer))?;
+                let wrapped = builder.tuple(&[tag, result, trailer_bin])?;
+                builder.select_result(wrapped)
+            } else {
+                builder.select_result(result)
+            }
+        });
+        match plan {
+            Ok(plan) => NativeYoungCursorFallback::Build(plan),
+            Err(
+                dreamvm_term::RegionSetTermBuildRejection::Allocation
+                | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+            ) => {
+                NativeYoungCursorFallback::Exception(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
+            }
+            Err(_) => {
+                NativeYoungCursorFallback::Exception(dreamvm_bif_traits::ExceptionSpec::RustPanic)
+            }
+        }
     }
 }
 
@@ -1203,9 +1415,21 @@ fn try_fast_decode<'call>(
                                     string_cost(s.len, &mut min_words, &mut cold_slots);
                                     FastDecodeOp::String(s)
                                 }
-                                ArenaScalar::Int(v) => FastDecodeOp::Int(v),
+                                ArenaScalar::Int(v) => {
+                                    if !(dreamvm_term::fixnum::FIXNUM_MIN
+                                        ..=dreamvm_term::fixnum::FIXNUM_MAX)
+                                        .contains(&v)
+                                    {
+                                        min_words = min_words.saturating_add(3);
+                                    }
+                                    FastDecodeOp::Int(v)
+                                }
                                 ArenaScalar::BigInt(s) => {
-                                    cold_slots = cold_slots.saturating_add(1);
+                                    // BigInts occupy initialized young words, not a
+                                    // cold record. Decimal digits conservatively
+                                    // need at most four bits each, plus the header.
+                                    let limbs = (s.len as usize).div_ceil(16);
+                                    min_words = min_words.saturating_add(2 + limbs);
                                     FastDecodeOp::BigInt(s)
                                 }
                                 ArenaScalar::Float(v) => {
@@ -1350,6 +1574,9 @@ fn try_fast_decode<'call>(
     }
 
     if supports_cursor {
+        // Parsing is complete. Pay its receipt once for either cursor or
+        // prepared-plan settlement; capacity refusal does not replay parsing.
+        call.charge_extra_reductions(extra);
         let mut ops_opt = Some(ops);
         let mut arena_opt = Some(arena);
         let mut trailer_opt = Some(trailer);
@@ -1361,15 +1588,19 @@ fn try_fast_decode<'call>(
                 trailer: trailer_opt.take().expect("invoked once"),
                 null_atom: null_opt.take().expect("invoked once"),
                 with_trailer,
-                has_options,
-                extra_reductions: extra,
+                extra_reductions: 0,
                 min_direct_words,
                 cold_slots,
             })
         }) {
             return Some(outcome);
         }
-        let ops = ops_opt?;
+        let Some(ops) = ops_opt else {
+            return Some(
+                call.raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
+                    .expect("a refused cursor leaves its exception terminal vacant"),
+            );
+        };
         let arena = arena_opt?;
         let trailer = trailer_opt?;
         let null_atom = null_opt?;
@@ -1381,7 +1612,7 @@ fn try_fast_decode<'call>(
             trailer,
             null_atom,
             with_trailer,
-            extra,
+            0,
         );
     }
 
@@ -3546,7 +3777,7 @@ mod tests {
             flat_map_entries: &mut noop_flat,
         };
         assert!(writer.prepare(&mut prep));
-        let (cursor_outcome, _) = {
+        let (cursor_outcome, report) = {
             let mut seg_state = RegionSetSegmentState::default();
             let mut seg = owner.open_segment(&mut seg_state);
             seg.with_young_cursor(|cursor| {
@@ -3564,31 +3795,62 @@ mod tests {
             .unwrap()
             .unwrap()
         };
+        assert!(
+            report.physical_words <= writer.capacity_hint().0,
+            "the mixed document hint covers inline integer storage"
+        );
         let NativeYoungCursorOutcome::Return { word: decoded, .. } = cursor_outcome else {
             panic!("expected direct YoungCursor return from jiffy decode");
         };
 
+        // Exhaust a second cursor after direct success. The same completed
+        // parse must still produce a source-free fallback plan after rollback.
+        {
+            let mut state = RegionSetSegmentState::default();
+            let mut segment = owner.open_segment(&mut state);
+            let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+            while cursor.alloc_cons(nil, nil).is_ok() {}
+            let mut intern_cb =
+                |name: &str| Ok::<_, RegionSetTermBuildRejection>(intern_name(name));
+            assert!(matches!(
+                writer.write(&mut NativeYoungCursorContext {
+                    cursor: &mut cursor,
+                    args: &[input_word, opts_word],
+                    nil,
+                    empty_tuple,
+                    intern_atom: &mut intern_cb,
+                }),
+                Err(dreamvm_term::YoungAllocError::OutOfSpace { .. })
+            ));
+        }
+        let NativeYoungCursorFallback::Build(plan) = writer.into_fallback() else {
+            panic!("the original completed document retains a fallback build");
+        };
+        let mut fallback_owner = RegionSetOwner::new_with_capacity(&lease, 8192, 64).unwrap();
+        let fallback = build_word(&mut fallback_owner, &lease, &intern_name, plan);
         let mut extracted_map = nil;
-        owner
-            .with_term_ref(&lease, decoded, |term| {
-                term.with_tuple(|t| {
-                    assert_eq!(t.arity(), 3);
-                    let tail = t
-                        .with_element(2, |e| e.with_binary_bytes(|b| b.to_vec()))
-                        .unwrap()
+        for (read_owner, result) in [(&owner, decoded), (&fallback_owner, fallback)] {
+            read_owner
+                .with_term_ref(&lease, result, |term| {
+                    term.with_tuple(|t| {
+                        assert_eq!(t.arity(), 3);
+                        let tail = t
+                            .with_element(2, |e| e.with_binary_bytes(|b| b.to_vec()))
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(tail.as_deref(), Some(b"tail".as_slice()));
+                        t.with_element(1, |m| {
+                            assert_eq!(
+                                m.class().unwrap(),
+                                dreamvm_term::LexicalTermClass::Map { pairs: 3 }
+                            );
+                        })
                         .unwrap();
-                    assert_eq!(tail.as_deref(), Some(b"tail".as_slice()));
-                    t.with_element(1, |m| {
-                        assert_eq!(
-                            m.class().unwrap(),
-                            dreamvm_term::LexicalTermClass::Map { pairs: 3 }
-                        );
                     })
                     .unwrap();
                 })
                 .unwrap();
-            })
-            .unwrap();
+        }
         {
             let mut seg_state = RegionSetSegmentState::default();
             let seg = owner.open_segment(&mut seg_state);
@@ -3648,5 +3910,91 @@ mod tests {
                 assert!(s.contains(r#""hello\n""#), "encoded json: {s}");
             })
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cursor_fallback_tests {
+    use super::*;
+
+    #[test]
+    fn young_cursor_fallback_prunes_duplicate_subtrees_and_budgets_whole_document() {
+        use dreamvm_term::{RegionSetOwner, VmIdentityDomain, VmIdentityRuntimeOwner};
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        for as_map in [false, true] {
+            let mut ops = Vec::new();
+            ops.extend((0..3000).map(|_| FastDecodeOp::Int(0)));
+            ops.push(FastDecodeOp::CloseArray(3000));
+            let mut arena = vec![b'x'; 2000];
+            arena[1999] = b'y';
+            let key_a = StringSlice {
+                start: 0,
+                len: 1000,
+            };
+            let key_b = StringSlice {
+                start: 1000,
+                len: 1000,
+            };
+            ops.extend([
+                FastDecodeOp::String(key_a),
+                FastDecodeOp::Int(1),
+                FastDecodeOp::Int(2),
+                FastDecodeOp::CloseArray(2),
+                FastDecodeOp::String(key_b),
+                FastDecodeOp::Int(0),
+                FastDecodeOp::String(key_a),
+                FastDecodeOp::Int(3),
+            ]);
+            let keep = Some(vec![false, true, true]);
+            ops.push(if as_map {
+                FastDecodeOp::CloseMap { pairs: 3, keep }
+            } else {
+                FastDecodeOp::CloseProplist { pairs: 3, keep }
+            });
+            ops.push(FastDecodeOp::CloseArray(2));
+            let writer = Box::new(JiffyDecodeYoungWriter {
+                ops,
+                arena,
+                trailer: Vec::new(),
+                null_atom: erly_symbols::Atom::known("null"),
+                with_trailer: false,
+                extra_reductions: 0,
+                min_direct_words: 0,
+                cold_slots: 0,
+            });
+            let NativeYoungCursorFallback::Build(plan) = writer.into_fallback() else {
+                panic!("discarded compound values and long keys retain a complete plan");
+            };
+            let prepared = plan
+                .prepare_same_vm_process_term_build(
+                    |atom| {
+                        Ok::<_, core::convert::Infallible>(
+                            dreamvm_term::atom_registry::intern_atom(&atom),
+                        )
+                    },
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let mut owner = RegionSetOwner::new_with_capacity(&lease, 16384, 64).unwrap();
+            let word = owner
+                .install_prepared_term_build(
+                    &lease,
+                    Box::new([]),
+                    dreamvm_term::RegionSetFragmentInstallVHeapBase::default(),
+                    prepared,
+                )
+                .unwrap()
+                .exported_root;
+            owner
+                .with_term_ref(&lease, word, |value| {
+                    assert_eq!(value.bounded_structural_len(4).unwrap(), 2)
+                })
+                .unwrap();
+        }
     }
 }

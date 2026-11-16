@@ -1155,23 +1155,15 @@ impl dreamvm_bif_traits::NativeYoungCursorWriter for ZstdCodecYoungWriter {
         ctx: &mut dreamvm_bif_traits::NativeYoungCursorContext<'_, '_>,
     ) -> Result<dreamvm_bif_traits::NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
         use dreamvm_bif_traits::NativeYoungCursorOutcome;
-        use dreamvm_term::{ExecutionWord, RegionSetTermBuildRejection};
+        use dreamvm_term::ExecutionWord;
 
-        let Some(outcome) = self.outcome.take() else {
+        let Some(outcome) = self.outcome.as_ref() else {
             return Ok(NativeYoungCursorOutcome::Fallback);
         };
         let alloc_bin = |cursor: &mut dreamvm_term::YoungCursor<'_>,
-                         bytes: Vec<u8>|
+                         bytes: &[u8]|
          -> Result<ExecutionWord, dreamvm_term::YoungAllocError> {
-            if bytes.len() <= 64 {
-                cursor.alloc_heap_binary(&bytes)
-            } else {
-                let bit_len = u64::try_from(bytes.len())
-                    .ok()
-                    .and_then(|len| len.checked_mul(8))
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                cursor.alloc_owned_heap_bitstring(bytes, bit_len)
-            }
+            cursor.alloc_heap_binary(bytes)
         };
         let word = match outcome {
             CodecOutcome::ContinueRem { remainder, output } => {
@@ -1291,20 +1283,27 @@ fn try_fast_stream<'call, C: OwnedStreamingContext>(
             )));
         }
     };
+    if extra_reductions > 0 {
+        call.charge_extra_reductions(extra_reductions);
+    }
     let mut outcome_opt = Some(outcome);
     if let Ok(Some(native_outcome)) = call.try_return_young_cursor(args, || {
         Box::new(ZstdCodecYoungWriter {
             outcome: outcome_opt.take(),
-            extra_reductions,
+            extra_reductions: 0,
         })
     }) {
         return Some(native_outcome);
     }
-    let outcome = outcome_opt?;
-    if extra_reductions > 0 {
-        call.charge_extra_reductions(extra_reductions);
-    }
-    call.return_built(args, &[], move |builder| {
+    let Some(outcome) = outcome_opt else {
+        // Streaming has already advanced the resource. A backend refusal must
+        // become a terminal, never replay the operation on the same input.
+        return Some(
+            call.raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
+                .expect("a refused cursor leaves the exception terminal vacant"),
+        );
+    };
+    let built = call.return_built(args, &[], move |builder| {
         let term = match outcome {
             CodecOutcome::ContinueRem { remainder, output } => {
                 let tag = builder.atom(erly_symbols::Atom::known("continue"))?;
@@ -1329,8 +1328,11 @@ fn try_fast_stream<'call, C: OwnedStreamingContext>(
             }
         };
         builder.select(term)
-    })
-    .ok()
+    });
+    Some(built.unwrap_or_else(|_| {
+        call.raise(dreamvm_bif_traits::ExceptionSpec::SystemLimit)
+            .expect("a refused build leaves the exception terminal vacant")
+    }))
 }
 
 #[dreamvm_bif_macro::bif(
@@ -1747,5 +1749,98 @@ mod tests {
         drop(resource);
         drop(reference);
         assert_eq!(CompressCtx::live_count().load(Ordering::Relaxed), before);
+    }
+}
+
+#[cfg(test)]
+mod young_cursor_tests {
+    use super::*;
+    use dreamvm_bif_traits::{
+        NativeYoungCursorContext, NativeYoungCursorFallback, NativeYoungCursorWriter,
+    };
+    use dreamvm_term::{
+        RegionSetOwner, RegionSetSegmentState, VmIdentityDomain, VmIdentityRuntimeOwner,
+    };
+
+    #[test]
+    fn young_cursor_stream_outcome_survives_late_tuple_space_refusal() {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let expected = [vec![19; 64], vec![23; 65]];
+        let mut writer = Box::new(ZstdCodecYoungWriter {
+            outcome: Some(CodecOutcome::ContinueRem {
+                remainder: expected[0].clone(),
+                output: expected[1].clone(),
+            }),
+            extra_reductions: 0,
+        });
+        let mut owner = RegionSetOwner::new_with_capacity(&lease, 512, 64).unwrap();
+        let nil = owner.nil_word();
+        let empty_tuple = owner.empty_tuple_word();
+        {
+            let mut state = RegionSetSegmentState::default();
+            let mut segment = owner.open_segment(&mut state);
+            let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+            let mut available = 0;
+            while cursor.alloc_cons(nil, nil).is_ok() {
+                available += 2;
+            }
+            drop(cursor);
+            let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+            let leave = writer.capacity_hint().0 - 2;
+            for _ in 0..(available - leave).div_ceil(2) {
+                cursor.alloc_cons(nil, nil).unwrap();
+            }
+            let mut intern = |name: &str| Ok(dreamvm_term::atom_registry::intern(name));
+            assert!(matches!(
+                writer.write(&mut NativeYoungCursorContext {
+                    cursor: &mut cursor,
+                    args: &[],
+                    nil,
+                    empty_tuple,
+                    intern_atom: &mut intern,
+                }),
+                Err(dreamvm_term::YoungAllocError::OutOfSpace { .. })
+            ));
+        }
+        let NativeYoungCursorFallback::Build(plan) = writer.into_fallback() else {
+            panic!("the completed stream result remains available after rollback");
+        };
+        let prepared = plan
+            .prepare_same_vm_process_term_build(
+                |atom| {
+                    Ok::<_, core::convert::Infallible>(dreamvm_term::atom_registry::intern_atom(
+                        &atom,
+                    ))
+                },
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap(),
+            )
+            .unwrap();
+        let result = owner
+            .install_prepared_term_build(
+                &lease,
+                Box::new([]),
+                dreamvm_term::RegionSetFragmentInstallVHeapBase::default(),
+                prepared,
+            )
+            .unwrap()
+            .exported_root;
+        for (index, bytes) in expected.iter().enumerate() {
+            let mut binary = nil;
+            assert!(
+                owner
+                    .project_owner_tuple_element_into(result, index + 1, &mut binary)
+                    .unwrap()
+            );
+            owner
+                .with_term_ref(&lease, binary, |value| {
+                    value
+                        .with_binary_bytes(|actual| assert_eq!(actual, bytes))
+                        .unwrap()
+                        .unwrap()
+                })
+                .unwrap();
+        }
     }
 }

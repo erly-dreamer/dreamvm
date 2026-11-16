@@ -720,11 +720,11 @@ pub(crate) struct ResidentStatelessBifCallBackend<'call, 'sender> {
     pub(crate) retained_pins: Vec<Option<RegionSetPinnedTerm>>,
     pub(crate) terminal: Option<ResidentStatelessBifStagedTerminal>,
     pub(crate) direct_fixed_atoms: bool,
-    reductions_remaining: u32,
+    pub(crate) reductions_remaining: u32,
     prepared_fixed_atom: Option<erly_symbols::Atom>,
     next_handle_slot: usize,
-    allow_young_cursor: bool,
-    young_cursor_writer: Option<Box<dyn dreamvm_bif_traits::NativeYoungCursorWriter>>,
+    pub(crate) allow_young_cursor: bool,
+    pub(crate) young_cursor_writer: Option<Box<dyn dreamvm_bif_traits::NativeYoungCursorWriter>>,
 }
 
 impl<'call, 'sender> ResidentStatelessBifCallBackend<'call, 'sender> {
@@ -3305,5 +3305,89 @@ mod current_pid_tests {
         ));
         assert!(backend.retained_pins.is_empty());
         assert!(!backend.install_return_current_pid(&pid));
+    }
+}
+
+impl ProcessImpl {
+    /// Build a direct process result after its lexical argument read closes.
+    /// Every failed transaction retains the writer for ordinary settlement.
+    pub(crate) fn try_build_direct_process_bif_young_cursor(
+        &self,
+        call: &ResidentProcessBifCall,
+        writer: &mut dyn dreamvm_bif_traits::NativeYoungCursorWriter,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        atoms: &dreamvm_atom_table::AtomTable,
+    ) -> Result<(dreamvm_gc::ProcessBuiltTerm, u32), Option<(ExceptionSpec, u32)>> {
+        use dreamvm_bif_traits::{
+            NativeYoungCursorContext, NativeYoungCursorOutcome, NativeYoungCursorPrepare,
+        };
+        let args = if let Some(target) = call.materialized_target {
+            let holder = self
+                .gates
+                .resident_stateless_bif()
+                .as_ref()
+                .filter(|holder| holder.generation == target.generation)
+                .ok_or(None)?;
+            holder.arguments.as_ref()
+        } else {
+            self.x_regs.get(..call.argument_count).ok_or(None)?
+        };
+        let nil = scope.nil();
+        let empty_tuple = scope.empty_tuple();
+        let mut flat_map_entries =
+            |map, keys: &mut [ProcessWord; 32], values: &mut [ProcessWord; 32]| {
+                read_flat_map_entries_on_scope(scope, map, keys, values)
+            };
+        if !writer.prepare(&mut NativeYoungCursorPrepare {
+            args,
+            nil,
+            flat_map_entries: &mut flat_map_entries,
+        }) {
+            return Err(None);
+        }
+        let (words, cold) = writer.capacity_hint();
+        let mut extra = 0;
+        let mut exception = None;
+        let built = scope.with_young_built_term(words, cold, |cursor| {
+            let mut intern = |name: &str| {
+                atoms
+                    .intern(name)
+                    .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)
+            };
+            let mut context = NativeYoungCursorContext {
+                cursor,
+                args,
+                nil,
+                empty_tuple,
+                intern_atom: &mut intern,
+            };
+            match writer.write(&mut context)? {
+                NativeYoungCursorOutcome::Return {
+                    word,
+                    extra_reductions,
+                } => {
+                    extra = extra_reductions;
+                    Ok(word)
+                }
+                NativeYoungCursorOutcome::Exception {
+                    spec,
+                    extra_reductions,
+                } => {
+                    exception = Some((spec, extra_reductions));
+                    Err(dreamvm_term::YoungAllocError::OutOfSpace { needed_words: 0 })
+                }
+                NativeYoungCursorOutcome::Fallback => {
+                    Err(dreamvm_term::YoungAllocError::OutOfSpace { needed_words: 0 })
+                }
+            }
+        });
+        match built {
+            Ok(Some(built)) => {
+                let (_, occupied) = scope.young_allocation_pressure_base();
+                dreamvm_term::refresh_young_alloc_occupancy(occupied);
+                Ok((built, extra))
+            }
+            _ => Err(exception),
+        }
     }
 }
