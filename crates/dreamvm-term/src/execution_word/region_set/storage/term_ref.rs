@@ -3865,7 +3865,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 }
                 let source =
                     LiveB5Source::open_region_set_detach(self.owner).map_err(|_| malformed())?;
-                return run(&source);
+                run(&source)
             }
             DecodedExecutionWord::External(reference)
                 if reference.kind() == ExternalKind::Boxed =>
@@ -3928,7 +3928,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 }
                 let source =
                     LiveB5Source::open_region_set_detach(self.owner).map_err(|_| malformed())?;
-                return run(&source);
+                run(&source)
             }
             _ => {
                 let _ = self.external_descriptor()?;
@@ -4620,7 +4620,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// Lend one whole-byte resident binary for this callback invocation.
     ///
     /// A byte-aligned resident lease is borrowed directly from its exact
-    /// owner. An unaligned lease and an immutable literal-area binary use
+    /// owner, including immutable literal-area backing. An unaligned lease uses
     /// call-local aligned storage. Inline binary bytes use bounded call-local
     /// storage because they are packed into semantic words. A whole-byte
     /// match-context view uses call-local aligned storage. Partial bitstrings and non-binary values
@@ -4674,6 +4674,61 @@ impl<'owner> RegionSetTermRef<'owner> {
         let reference = match decoded {
             DecodedExecutionWord::Direct(reference) => reference,
             DecodedExecutionWord::External(reference) => {
+                // Resolve immutable literal backing under the live owner without
+                // opening a general semantic source or normalizing into a Vec.
+                if reference.kind() == ExternalKind::Boxed
+                    && let Ok(core) = self.owner.live_header()
+                    && core.validate_geometry().is_ok()
+                    && let Some(slot) = reference
+                        .owner_slot()
+                        .checked_sub(1)
+                        .and_then(|index| core.cold.get(index as usize))
+                    && let ColdRecord::LiteralArea(area) = &slot.record
+                    && let Some((root, _)) = area.resolve_public_external_root_and_words(reference)
+                    && root.shape() == FragmentObjectShape::Binary
+                    && let Some(selected) = area.select_internal_root(root)
+                    && let Ok(projection) = selected.joined_binary_projection(root)
+                    && validate_fragment_binary_projection(&projection).is_ok()
+                {
+                    match projection {
+                        JoinedFragmentBinaryProjection::Leased {
+                            bit_start,
+                            bit_len,
+                            owner,
+                            ..
+                        } if bit_start.is_multiple_of(8) => {
+                            let byte_start = usize::try_from(bit_start / 8)
+                                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                            let byte_len = usize::try_from(bit_len / 8)
+                                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                            let Some(end) = requested_start
+                                .checked_add(requested_len.unwrap_or(byte_len))
+                                .filter(|&end| end <= byte_len)
+                            else {
+                                return Ok(None);
+                            };
+                            return Ok(Some(read(
+                                &owner.accessible_bytes()
+                                    [byte_start + requested_start..byte_start + end],
+                            )));
+                        }
+                        JoinedFragmentBinaryProjection::Inline { bit_len, data, .. } => {
+                            let byte_len = (bit_len / 8) as usize;
+                            let Some(end) = requested_start
+                                .checked_add(requested_len.unwrap_or(byte_len))
+                                .filter(|&end| end <= byte_len)
+                            else {
+                                return Ok(None);
+                            };
+                            let mut bytes = [0_u8; 64];
+                            for (chunk, word) in bytes.chunks_mut(8).zip(data) {
+                                chunk.copy_from_slice(&word.scalar_payload_bits().to_be_bytes());
+                            }
+                            return Ok(Some(read(&bytes[requested_start..end])));
+                        }
+                        _ => {}
+                    }
+                }
                 let mut read = Some(read);
                 let mut literal_area = false;
                 let area_result = self.with_published_source(|source| {

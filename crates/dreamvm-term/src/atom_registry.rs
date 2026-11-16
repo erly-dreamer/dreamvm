@@ -351,6 +351,11 @@ impl AtomRegistry {
 
     /// Return the canonical 24-bit registry index for `name` without cloning
     /// [`AtomIndex`] (`Arc<str>`) when already interned.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name` is invalid, the registry is full, or a registry lock
+    /// is poisoned.
     #[inline]
     pub fn intern_index(&self, name: &str) -> u32 {
         let shard = &self.interns[self.shard_index(name)];

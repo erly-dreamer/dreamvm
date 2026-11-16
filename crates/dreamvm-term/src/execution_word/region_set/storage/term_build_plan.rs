@@ -1798,6 +1798,10 @@ impl PreparedTermBuildPlan {
     ///
     /// Returns the callback's build rejection or a final reachability,
     /// capacity, geometry, or result-selection rejection from plan sealing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the build callback panics.
     pub fn build(
         local_root_count: usize,
         build: impl for<'build> FnOnce(

@@ -102,6 +102,9 @@ fn literal_area_aligned_byte_copy_rejects_partial_byte_extents() {
     let cases = [
         (EtfTerm::Binary(Vec::new()), Some(Vec::new())),
         (EtfTerm::Binary(vec![0xa5, 0x12]), Some(vec![0xa5, 0x12])),
+        (EtfTerm::Binary(vec![0x69; 9]), Some(vec![0x69; 9])),
+        (EtfTerm::Binary(vec![0x69; 64]), Some(vec![0x69; 64])),
+        (EtfTerm::Binary(vec![0x69; 65]), Some(vec![0x69; 65])),
         (EtfTerm::Binary(vec![0x69; 128]), Some(vec![0x69; 128])),
         (
             EtfTerm::BitBinary(erly_etf::BitBinary::new(vec![0x80], 1).unwrap()),
@@ -153,6 +156,42 @@ fn literal_area_aligned_byte_copy_rejects_partial_byte_extents() {
             retained.as_ref().map(|input| input.as_bytes()),
             expected.as_deref()
         );
+        owner
+            .with_owner_term_ref(*root, |term| {
+                let (result, allocations) =
+                    crate::with_binary_window_normalization_allocation_failure(|| {
+                        term.with_binary_bytes(|bytes| {
+                            assert_eq!(Some(bytes), expected.as_deref());
+                            if bytes.len() > 64 {
+                                assert_eq!(
+                                    bytes.as_ptr(),
+                                    retained.as_ref().unwrap().as_bytes().as_ptr()
+                                );
+                            }
+                        })
+                    });
+                assert_eq!(result.unwrap(), expected.as_ref().map(|_| ()));
+                assert_eq!(allocations, 0);
+                if let Some(bytes) = expected {
+                    for (start, len) in [(0, bytes.len()), (bytes.len(), 0), (0, 0)] {
+                        assert_eq!(
+                            term.with_binary_window(start, len, |part| part.to_vec())
+                                .unwrap(),
+                            Some(bytes[start..start + len].to_vec())
+                        );
+                    }
+                    for (start, len) in [(bytes.len(), 1), (usize::MAX, 1)] {
+                        assert_eq!(
+                            term.with_binary_window(start, len, |_| panic!(
+                                "out-of-range callback"
+                            ))
+                            .unwrap(),
+                            None
+                        );
+                    }
+                }
+            })
+            .unwrap();
         assert_eq!(
             owner
                 .with_owner_term_ref(*root, |term| term.copy_aligned_bitstring_bytes())

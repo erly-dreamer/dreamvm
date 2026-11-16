@@ -571,12 +571,16 @@ impl MinorCollectionDraft {
                 source.core,
                 faults,
                 work,
-                |index, word| {
-                    *draft
+                |index, words| {
+                    let end = index
+                        .checked_add(words.len())
+                        .ok_or(B5ProjectionRejection::IndexOutOfBounds)?;
+                    draft
                         .young
                         .words
-                        .get_mut(index)
-                        .ok_or(B5ProjectionRejection::IndexOutOfBounds)? = word;
+                        .get_mut(index..end)
+                        .ok_or(B5ProjectionRejection::IndexOutOfBounds)?
+                        .copy_from_slice(words);
                     Ok(())
                 },
             ),
@@ -2670,13 +2674,17 @@ impl RegionSetOwner {
             draft.destination_core(source),
             faults,
             &mut work,
-            |destination_index, word| {
+            |destination_index, words| {
                 let local_index = destination_index
                     .checked_sub(source.descriptor.old_len)
                     .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
-                *promoted_words
-                    .get_mut(local_index)
-                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)? = word;
+                let end = local_index
+                    .checked_add(words.len())
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                promoted_words
+                    .get_mut(local_index..end)
+                    .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?
+                    .copy_from_slice(words);
                 Ok(())
             },
         )?;
@@ -2875,7 +2883,7 @@ impl RegionSetOwner {
         destination: &RegionSetCore,
         faults: &RelocationFaultSelector,
         work: &mut B5RelocationWork,
-        mut write: impl FnMut(usize, ObjectStorageWord) -> Result<(), B5RelocationRejection>,
+        mut write: impl FnMut(usize, &[ObjectStorageWord]) -> Result<(), B5RelocationRejection>,
     ) -> Result<(), B5RelocationRejection> {
         let space = direct.source_space;
         let mut destination_index = direct.destination_offset;
@@ -2908,7 +2916,7 @@ impl RegionSetOwner {
                         )
                     },
                     |_, index, word| {
-                        write(index, word)?;
+                        write(index, core::slice::from_ref(&word))?;
                         faults.check(match direct.destination_space {
                             DirectSpace::Young => RelocationFaultPoint::AfterYoungWord(index + 1),
                             DirectSpace::Old => RelocationFaultPoint::AfterOldWord(index + 1),
@@ -2948,7 +2956,10 @@ impl RegionSetOwner {
                             collection,
                             work,
                         )?;
-                        write(destination_index, ObjectStorageWord::execution(rewritten))?;
+                        write(
+                            destination_index,
+                            core::slice::from_ref(&ObjectStorageWord::execution(rewritten)),
+                        )?;
                         destination_index += 1;
                         work.interior_words_rewritten = work
                             .interior_words_rewritten
@@ -3024,7 +3035,7 @@ impl RegionSetOwner {
                     {
                         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
                     }
-                    write(destination_index, stored)?;
+                    write(destination_index, core::slice::from_ref(&stored))?;
                     destination_index += 1;
                     faults.check(match direct.destination_space {
                         DirectSpace::Young => {
@@ -3032,6 +3043,26 @@ impl RegionSetOwner {
                         }
                         DirectSpace::Old => RelocationFaultPoint::AfterOldWord(destination_index),
                     })?;
+                    // These validated leaves contain raw payloads, never child words.
+                    // Armed faults retain every original word checkpoint below.
+                    if matches!(
+                        family,
+                        TermFamily::BigInt | TermFamily::Float | TermFamily::Ref
+                    ) && !faults.has_any_fault()
+                    {
+                        let payload = owner_read::direct_live_words(source.core, space)
+                            .and_then(|words| words.get(source_index + 1..end))
+                            .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                        write(destination_index, payload)?;
+                        destination_index = destination_index
+                            .checked_add(payload.len())
+                            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                        work.interior_words_rewritten = work
+                            .interior_words_rewritten
+                            .checked_add(payload.len())
+                            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                        continue;
+                    }
                     for field_index in source_index + 1..end {
                         let rewritten_word = if let Some(window) = binary {
                             match window {
@@ -3079,7 +3110,7 @@ impl RegionSetOwner {
                                 work,
                             )?)
                         };
-                        write(destination_index, rewritten_word)?;
+                        write(destination_index, core::slice::from_ref(&rewritten_word))?;
                         destination_index += 1;
                         work.interior_words_rewritten = work
                             .interior_words_rewritten

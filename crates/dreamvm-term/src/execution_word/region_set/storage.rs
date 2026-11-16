@@ -12664,12 +12664,9 @@ impl RegionSetOwner {
             for (plan, record, slot) in records.iter_mut() {
                 assert_eq!(slot.age, HeapObjectAge::Fresh);
                 slot.placement = placement;
-                let record = match record
+                let PreparedTermBuildTailRecord::Resident(record) = record
                     .take()
-                    .expect("every prepared tail record is filled before publication")
-                {
-                    PreparedTermBuildTailRecord::Resident(record) => record,
-                };
+                    .expect("every prepared tail record is filled before publication");
                 write_resident_descriptor_record_at(core, *plan, record)
                     .expect("the prepared record retains its checked slot and kind");
                 let generation = core.cold[plan.index].generation;
@@ -16022,6 +16019,33 @@ fn initialize_collected_direct_space(
                     faults,
                 )?;
                 destination_index += 1;
+                // Raw leaves need no child rewrite. Keep the original word
+                // checkpoints whenever a relocation fault is armed.
+                if matches!(
+                    family,
+                    TermFamily::BigInt | TermFamily::Float | TermFamily::Ref
+                ) && !faults.has_any_fault()
+                {
+                    let payload = owner_read::direct_live_words(source.core, space)
+                        .and_then(|words| words.get(source_index + 1..end))
+                        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?;
+                    let destination_end = destination_index
+                        .checked_add(payload.len())
+                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                    draft
+                        .core_mut()
+                        .direct_mut(direct.destination_space)
+                        .words
+                        .get_mut(destination_index..destination_end)
+                        .ok_or(B5RelocationRejection::CandidateReachabilityMismatch)?
+                        .copy_from_slice(payload);
+                    destination_index = destination_end;
+                    work.interior_words_rewritten = work
+                        .interior_words_rewritten
+                        .checked_add(payload.len())
+                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                    continue;
+                }
                 for field_index in source_index + 1..end {
                     let destination_word = if let Some(window) = binary {
                         match window {

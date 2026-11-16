@@ -498,12 +498,177 @@ fn mix_inline_binary_ihash(
     Some(())
 }
 
+// Cache only the common shallow key shape within this immutable lookup. Each
+// tuple is qualified once; candidate comparisons reuse the decoded probe.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SmallProbeScalar {
+    Immediate(u64),
+    EmptyTuple,
+    Float(u64),
+}
+
+impl SmallProbeScalar {
+    fn from_node(node: ClassifiedNode<'_>) -> Option<Self> {
+        if let Some(word) = node.otp_immediate_word() {
+            return Some(Self::Immediate(word));
+        }
+        match node {
+            ClassifiedNode::EmptyTuple => Some(Self::EmptyTuple),
+            ClassifiedNode::Float(bits) => Some(Self::Float(bits)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn mix(self, hasher: &mut OtpInternalHasher) {
+        match self {
+            Self::Immediate(word) => hasher.mix_immediate(word),
+            Self::EmptyTuple => {
+                hasher.mix_alpha(IHASH_TYPE_TUPLE);
+                hasher.mix_beta(0);
+            }
+            Self::Float(bits) => {
+                hasher.mix_alpha(IHASH_TYPE_FLOAT);
+                hasher.mix_beta(bits);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SmallProbeField {
+    Scalar(SmallProbeScalar),
+    Tuple {
+        fields: [SmallProbeScalar; 4],
+        len: usize,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "bounded decoded tuple storage stays on the stack without heap allocation"
+)]
+enum SmallProbe {
+    Scalar(SmallProbeScalar),
+    Tuple {
+        fields: [SmallProbeField; 4],
+        len: usize,
+    },
+}
+
+const UNUSED_SMALL_SCALAR: SmallProbeScalar = SmallProbeScalar::EmptyTuple;
+
+impl SmallProbe {
+    #[inline]
+    fn read(source: &LiveB5Source<'_>, value: ProbeValueRef<'_>) -> Option<Self> {
+        let node = classify_probe_ref(source, value)?;
+        if let Some(scalar) = SmallProbeScalar::from_node(node) {
+            return Some(Self::Scalar(scalar));
+        }
+        let ClassifiedNode::Tuple(tuple) = node else {
+            return None;
+        };
+        let len = tuple.len();
+        if len > 4 {
+            return None;
+        }
+        let mut fields = [SmallProbeField::Scalar(UNUSED_SMALL_SCALAR); 4];
+        for (index, field) in fields[..len].iter_mut().enumerate() {
+            let node = classify_probe_ref(source, tuple.get(index)?)?;
+            *field = if let Some(scalar) = SmallProbeScalar::from_node(node) {
+                SmallProbeField::Scalar(scalar)
+            } else {
+                let ClassifiedNode::Tuple(tuple) = node else {
+                    return None;
+                };
+                let len = tuple.len();
+                if len > 4 {
+                    return None;
+                }
+                let mut fields = [UNUSED_SMALL_SCALAR; 4];
+                for (index, field) in fields[..len].iter_mut().enumerate() {
+                    *field = SmallProbeScalar::from_node(classify_probe_ref(
+                        source,
+                        tuple.get(index)?,
+                    )?)?;
+                }
+                SmallProbeField::Tuple { fields, len }
+            };
+        }
+        Some(Self::Tuple { fields, len })
+    }
+
+    fn hash(self) -> u64 {
+        if let Self::Scalar(SmallProbeScalar::Immediate(word)) = self {
+            return otp_ihash_mix64(word);
+        }
+        let mut hasher = OtpInternalHasher::new(0);
+        match self {
+            Self::Scalar(scalar) => scalar.mix(&mut hasher),
+            Self::Tuple { fields, len } => {
+                hasher.mix_alpha(IHASH_TYPE_TUPLE);
+                hasher.mix_beta(len as u64);
+                mix_small_tuple_fields(&mut hasher, &fields[..len]);
+            }
+        }
+        hasher.finish()
+    }
+}
+
+// OTP mixes array-element markers in field order, but visits deferred compound
+// fields after the remaining siblings, in reverse order. Recursion is bounded
+// by the four fields of this already decoded small tuple.
+fn mix_small_tuple_fields(hasher: &mut OtpInternalHasher, fields: &[SmallProbeField]) {
+    let Some((first, rest)) = fields.split_first() else {
+        return;
+    };
+    if let SmallProbeField::Scalar(SmallProbeScalar::Immediate(word)) = first {
+        hasher.mix_immediate(*word);
+        mix_small_tuple_fields(hasher, rest);
+        return;
+    }
+    if !rest.is_empty() {
+        hasher.mix_alpha(IHASH_TYPE_ARRAY_ELEMENT);
+        mix_small_tuple_fields(hasher, rest);
+    }
+    match *first {
+        SmallProbeField::Scalar(scalar) => scalar.mix(hasher),
+        SmallProbeField::Tuple { fields, len } => {
+            hasher.mix_alpha(IHASH_TYPE_TUPLE);
+            hasher.mix_beta(len as u64);
+            // All descendants here are scalar. Non-immediates are deferred in
+            // the same order as compound tuple fields.
+            let fields = fields.map(SmallProbeField::Scalar);
+            mix_small_tuple_fields(hasher, &fields[..len]);
+        }
+    }
+}
+
+struct PreparedProbe<'a> {
+    value: ProbeValueRef<'a>,
+    small: Option<SmallProbe>,
+}
+
+impl<'a> PreparedProbe<'a> {
+    fn new(source: &LiveB5Source<'_>, value: ProbeValueRef<'a>) -> Self {
+        Self {
+            value,
+            small: SmallProbe::read(source, value),
+        }
+    }
+}
+
 /// Compute OTP's 64-bit internal map key hash directly over `RegionSetCore` /
 /// `ResidentLiteralArea` storage without heap allocation or `ColdSlot` binding.
 fn direct_otp_internal_hash_bounded<'a>(
     source: &'a LiveB5Source<'a>,
-    root_ref: ProbeValueRef<'a>,
+    probe: &PreparedProbe<'a>,
 ) -> Option<u64> {
+    if let Some(small) = probe.small {
+        return Some(small.hash());
+    }
+    let root_ref = probe.value;
     #[derive(Clone, Copy)]
     enum Task<'a> {
         Value(ProbeValueRef<'a>),
@@ -767,8 +932,14 @@ fn inline_words_eq_bytes(byte_len: usize, words: &[ObjectStorageWord], bytes: &[
 fn direct_exact_equal_bounded<'a>(
     source: &'a LiveB5Source<'a>,
     left_word: ExecutionWord,
-    right_root: ProbeValueRef<'a>,
+    probe: &PreparedProbe<'a>,
 ) -> Option<bool> {
+    if let Some(right) = probe.small
+        && let Some(left) = SmallProbe::read(source, ProbeValueRef::Word(left_word))
+    {
+        return Some(left == right);
+    }
+    let right_root = probe.value;
     #[derive(Clone, Copy)]
     enum EqTask<'a> {
         Pair(ProbeValueRef<'a>, ProbeValueRef<'a>),
@@ -781,10 +952,9 @@ fn direct_exact_equal_bounded<'a>(
 
     if let ProbeValueRef::Word(rw) = right_root
         && left_word == rw
+        && let Ok(Some(true)) = exact_equality::compare_same_source_immediates(left_word, rw)
     {
-        if let Ok(Some(true)) = exact_equality::compare_same_source_immediates(left_word, rw) {
-            return Some(true);
-        }
+        return Some(true);
     }
 
     let mut stack = [EqTask::Pair(ProbeValueRef::Word(left_word), right_root); MAX_FAST_STACK];
@@ -1046,6 +1216,7 @@ pub(super) fn exact_map_lookup_in_owner(
                     if keys_fields.len() != pair_count {
                         return DirectMapLookupOutcome::Fallback;
                     }
+                    let probe = PreparedProbe::new(&source, probe_ref);
                     for i in 0..pair_count {
                         let Some(ProbeValueRef::Word(cand_key)) = keys_fields.get(i) else {
                             let Some(cand_ref) = keys_fields.get(i) else {
@@ -1066,7 +1237,7 @@ pub(super) fn exact_map_lookup_in_owner(
                             else {
                                 return DirectMapLookupOutcome::Fallback;
                             };
-                            match direct_exact_equal_bounded(&source, cand_word, probe_ref) {
+                            match direct_exact_equal_bounded(&source, cand_word, &probe) {
                                 Some(true) => {
                                     let Some(val_word) = live_words
                                         .get(start + 3 + i)
@@ -1083,7 +1254,7 @@ pub(super) fn exact_map_lookup_in_owner(
                                 None => return DirectMapLookupOutcome::Fallback,
                             }
                         };
-                        match direct_exact_equal_bounded(&source, cand_key, probe_ref) {
+                        match direct_exact_equal_bounded(&source, cand_key, &probe) {
                             Some(true) => {
                                 let Some(val_word) = live_words
                                     .get(start + 3 + i)
@@ -1103,7 +1274,8 @@ pub(super) fn exact_map_lookup_in_owner(
                     DirectMapLookupOutcome::Absent
                 }
                 DirectMapAllocationKind::HamtHead { .. } => {
-                    let Some(hash) = direct_otp_internal_hash_bounded(&source, probe_ref) else {
+                    let probe = PreparedProbe::new(&source, probe_ref);
+                    let Some(hash) = direct_otp_internal_hash_bounded(&source, &probe) else {
                         return DirectMapLookupOutcome::Fallback;
                     };
                     let root = DirectHamtNodeRef::Process {
@@ -1122,7 +1294,7 @@ pub(super) fn exact_map_lookup_in_owner(
                         let Ok(cand_key) = route.candidate_key(&source, idx) else {
                             return DirectMapLookupOutcome::Fallback;
                         };
-                        match direct_exact_equal_bounded(&source, cand_key, probe_ref) {
+                        match direct_exact_equal_bounded(&source, cand_key, &probe) {
                             Some(true) => {
                                 if !want_value {
                                     return DirectMapLookupOutcome::Matched(None);
@@ -1186,13 +1358,14 @@ pub(super) fn exact_map_lookup_in_owner(
             {
                 return DirectMapLookupOutcome::Fallback;
             }
+            let probe = PreparedProbe::new(&source, probe_ref);
             for i in 0..pair_count {
                 let Ok(Some(cand_key)) =
                     keys_view.public_value_at(i + 1, RelocationWordLocation::Root(0))
                 else {
                     return DirectMapLookupOutcome::Fallback;
                 };
-                match direct_exact_equal_bounded(&source, cand_key, probe_ref) {
+                match direct_exact_equal_bounded(&source, cand_key, &probe) {
                     Some(true) => {
                         if !want_value {
                             return DirectMapLookupOutcome::Matched(None);
@@ -1721,4 +1894,274 @@ pub(super) fn try_alloc_reverse_list_in_owner(
         )?;
     }
     Ok(Some((acc, len * 2)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ModuleLiteralActivationIdentity, ModuleLiteralInput, VmIdentityDomain,
+        VmIdentityRuntimeOwner,
+    };
+    use core::num::NonZeroU64;
+    use erly_etf::Term as EtfTerm;
+    use erly_symbols::Atom;
+
+    fn with_owner(test: impl FnOnce(&SchedulerTermLease, &mut RegionSetOwner)) {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 4096;
+        let mut owner = RegionSetOwner::build(
+            &lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                descriptor_capacity: 8,
+            },
+        )
+        .unwrap();
+        test(&lease, &mut owner);
+        owner.close();
+        domain.begin_close();
+    }
+
+    #[test]
+    fn bounded_internal_hash_matches_semantic_stream_for_scalars_tuples_and_lists() {
+        with_owner(|_, owner| {
+            let mut state = RegionSetSegmentState::default();
+            let mut segment = owner.open_segment(&mut state);
+            let a =
+                ExecutionWord::atom(crate::atom_registry::intern_atom(&Atom::known("a")).index())
+                    .unwrap();
+            let b =
+                ExecutionWord::atom(crate::atom_registry::intern_atom(&Atom::known("b")).index())
+                    .unwrap();
+            let c =
+                ExecutionWord::atom(crate::atom_registry::intern_atom(&Atom::known("c")).index())
+                    .unwrap();
+            let one = ExecutionWord::small(1).unwrap();
+            let two = ExecutionWord::small(2).unwrap();
+            let three = ExecutionWord::small(3).unwrap();
+            let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+            let pos_zero = cursor.alloc_float(0.0).unwrap();
+            let neg_zero = cursor.alloc_float(-0.0).unwrap();
+            let bigint = cursor
+                .alloc_bigint_limbs(FragmentBigIntSign::Negative, &[7, 9, 11])
+                .unwrap();
+            let first = cursor.alloc_tuple_from_slice(&[one, a]).unwrap();
+            let second = cursor.alloc_tuple_from_slice(&[two, b]).unwrap();
+            let third = cursor.alloc_tuple_from_slice(&[three, c]).unwrap();
+            let inner = cursor.alloc_tuple_from_slice(&[second, third]).unwrap();
+            let nested = cursor.alloc_tuple_from_slice(&[first, inner]).unwrap();
+            let shallow = cursor.alloc_tuple_from_slice(&[a, third]).unwrap();
+            let multi = cursor
+                .alloc_tuple_from_slice(&[first, second, third])
+                .unwrap();
+            let float_tuple = cursor
+                .alloc_tuple_from_slice(&[pos_zero, first, neg_zero])
+                .unwrap();
+            let mut hello = ExecutionWord::nil();
+            for byte in b"hello".iter().rev() {
+                hello = cursor
+                    .alloc_cons(ExecutionWord::small(i64::from(*byte)).unwrap(), hello)
+                    .unwrap();
+            }
+            let pair = cursor.alloc_tuple_from_slice(&[one, two]).unwrap();
+            let improper = cursor
+                .alloc_cons(ExecutionWord::small(300).unwrap(), b)
+                .unwrap();
+            let improper = cursor.alloc_cons(pair, improper).unwrap();
+            let improper = cursor.alloc_cons(a, improper).unwrap();
+            cursor.commit().unwrap();
+            let source = LiveB5Source::from_qualified_core(segment.owner().live_header().unwrap());
+            for word in [
+                one,
+                a,
+                ExecutionWord::nil(),
+                ExecutionWord::local_pid(7, 9).unwrap(),
+                ExecutionWord::empty_tuple(),
+                pos_zero,
+                neg_zero,
+                nested,
+                shallow,
+                multi,
+                float_tuple,
+                hello,
+                improper,
+                bigint,
+            ] {
+                let probe = PreparedProbe::new(&source, ProbeValueRef::Word(word));
+                let semantic =
+                    LiveRegionSemanticSource::from_open_source(segment.owner(), &source, word)
+                        .unwrap();
+                let expected = crate::execution_word::otp_internal_hash::otp_internal_hash_source(
+                    &semantic,
+                    semantic.root_value().unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    direct_otp_internal_hash_bounded(&source, &probe),
+                    Some(expected),
+                    "{word:?}"
+                );
+                assert_eq!(
+                    direct_exact_equal_bounded(&source, word, &probe),
+                    Some(true)
+                );
+            }
+            let plus = PreparedProbe::new(&source, ProbeValueRef::Word(pos_zero));
+            let minus = PreparedProbe::new(&source, ProbeValueRef::Word(neg_zero));
+            assert_ne!(
+                direct_otp_internal_hash_bounded(&source, &plus),
+                direct_otp_internal_hash_bounded(&source, &minus)
+            );
+            assert_eq!(
+                direct_exact_equal_bounded(&source, pos_zero, &minus),
+                Some(false)
+            );
+        });
+    }
+
+    fn stage_key<'build>(
+        builder: &mut TermBuilder<'build>,
+        index: i64,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let v = builder.atom(Atom::known("v"))?;
+        let a = builder.atom(Atom::known("a"))?;
+        let i = builder.small(index)?;
+        let inner = builder.tuple(&[i, a])?;
+        builder.tuple(&[v, inner])
+    }
+
+    #[test]
+    fn bounded_hamt_resident_and_unbound_literal_probes_preserve_cold_directory() {
+        with_owner(|lease, owner| {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let pairs = (0..40)
+                    .map(|index| Ok((stage_key(builder, index)?, builder.small(index)?)))
+                    .collect::<Result<Vec<_>, RegionSetTermBuildRejection>>()?;
+                let map = builder.canonical_map(
+                    &pairs,
+                    CanonicalMapBuildBudget::new(
+                        40,
+                        4096,
+                        100_000_000,
+                        MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                    ),
+                )?;
+                let mut roots = vec![map];
+                for index in 0..=40 {
+                    roots.push(stage_key(builder, index)?);
+                }
+                let tuple = builder.tuple(&roots)?;
+                builder.select_result(tuple)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build(
+                |atom| Ok::<_, core::convert::Infallible>(crate::atom_registry::intern_atom(&atom)),
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+            )
+            .unwrap();
+            let root = owner
+                .install_prepared_term_build(
+                    lease,
+                    Box::new([]),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    plan,
+                )
+                .unwrap()
+                .exported_root;
+            let words = owner
+                .with_owner_term_ref(root, |tuple| {
+                    (0..42)
+                        .map(|index| {
+                            tuple
+                                .with_tuple_element(index, |term| term.word)
+                                .unwrap()
+                                .unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap();
+            let literals = (0..=40)
+                .map(|index| {
+                    EtfTerm::Tuple(vec![
+                        EtfTerm::Atom(Atom::known("v")),
+                        EtfTerm::Tuple(vec![
+                            EtfTerm::Integer(index),
+                            EtfTerm::Atom(Atom::known("a")),
+                        ]),
+                    ])
+                })
+                .collect::<Vec<_>>();
+            let inputs = literals
+                .iter()
+                .map(ModuleLiteralInput::etf)
+                .collect::<Vec<_>>();
+            let cohort = lease
+                .activate_module_literal_image(
+                    &inputs,
+                    ModuleLiteralActivationIdentity::new(
+                        NonZeroU64::new(1).unwrap(),
+                        NonZeroU64::new(1).unwrap(),
+                    ),
+                    |atom| {
+                        Ok::<_, core::convert::Infallible>(crate::atom_registry::intern_atom(&atom))
+                    },
+                )
+                .unwrap();
+            let area = cohort.resident_literal_area().unwrap();
+            let mut state = RegionSetSegmentState::default();
+            let segment = owner.open_segment(&mut state);
+            let before = segment.owner().live_header().unwrap().cold.len();
+            for index in 0..=40 {
+                let root = cohort
+                    .public_literal_area_root(&cohort.roles()[index])
+                    .unwrap();
+                let expected = if index < 40 {
+                    DirectMapLookupOutcome::Matched(Some(
+                        ExecutionWord::small(index as i64).unwrap(),
+                    ))
+                } else {
+                    DirectMapLookupOutcome::Absent
+                };
+                for key in [
+                    DirectMapProbeKey::Resident(words[index + 1]),
+                    DirectMapProbeKey::UnboundLiteral { area, root },
+                ] {
+                    assert_eq!(
+                        segment.exact_map_lookup_bounded(words[0], key, true),
+                        expected
+                    );
+                }
+                segment
+                    .with_term_ref_pair(words[0], words[index + 1], |map, key| {
+                        let expected = if index < 40 {
+                            RegionSetInlineMapQuery::Present(Some(
+                                ExecutionWord::small(index as i64).unwrap(),
+                            ))
+                        } else {
+                            RegionSetInlineMapQuery::Absent
+                        };
+                        assert_eq!(
+                            map.exact_map_query_bounded(RegionSetInlineMapKey::Resident(&key)),
+                            expected
+                        );
+                    })
+                    .unwrap();
+                assert_eq!(segment.owner().live_header().unwrap().cold.len(), before);
+                assert!(
+                    segment
+                        .owner()
+                        .live_header()
+                        .unwrap()
+                        .cold
+                        .iter()
+                        .all(|slot| !matches!(slot.record, ColdRecord::LiteralArea(_)))
+                );
+            }
+        });
+    }
 }

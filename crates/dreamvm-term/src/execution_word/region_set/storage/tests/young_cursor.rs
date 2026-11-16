@@ -2417,3 +2417,162 @@ fn young_cursor_alloc_byte_list_and_drain_prefix_roundtrip() {
 
     owner.close();
 }
+
+#[test]
+fn segment_exact_equality_compares_bigints_and_binary_windows_in_nested_slices() {
+    let domain = Domain::new();
+    let mut young = FreshDirectInput::empty();
+    let short_views = [8, 9].map(|offset| {
+        append_direct_object(
+            &mut young,
+            leased_binary_words(
+                ObjectKind::Binary,
+                offset * 8,
+                32 * 8,
+                1,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        )
+    });
+    young.capacity = 512;
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            // Copied iovec backing keeps small subwindows leased; ordinary
+            // alloc_sub_binary normalizes them to inline HeapBinary storage.
+            resident_descriptors: Box::new([Some(ResidentDescriptorInput::BinaryLease(
+                ResidentBinaryLeaseDescriptor::from_validated_owner(
+                    BinaryLeaseGeneration::Young,
+                    BinaryOwnerLease::try_from_iovec_copied_bytes((32_u8..160).collect()).unwrap(),
+                ),
+            ))]),
+            descriptor_capacity: 8,
+        },
+    )
+    .unwrap();
+    let [short_sub, short_unequal] = short_views.map(|index| {
+        owner
+            .direct_execution_word_for_test(DirectSpace::Young, index, DirectKind::Boxed)
+            .unwrap()
+    });
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    let pairs = build_young(&mut segment, |cursor| {
+        let mut pairs = Vec::new();
+        let a = cursor.alloc_bigint_limbs(ResidentBigIntSign::Positive, &[7, 9])?;
+        let b = cursor.alloc_bigint_limbs(ResidentBigIntSign::Positive, &[7, 9])?;
+        let c = cursor.alloc_bigint_limbs(ResidentBigIntSign::Negative, &[7, 9])?;
+        let d = cursor.alloc_bigint_limbs(ResidentBigIntSign::Positive, &[8, 9])?;
+        pairs.extend([(a, b, true), (a, c, false), (a, d, false)]);
+        let bytes: Vec<u8> = (0..192).map(|i| i as u8).collect();
+        let backing = cursor.alloc_owned_heap_bitstring(bytes.clone(), 192 * 8)?;
+        let leased = cursor.alloc_owned_heap_bitstring(bytes[32..160].to_vec(), 128 * 8)?;
+        let sub = cursor.alloc_sub_binary(backing, 32, 128)?;
+        let unequal = cursor.alloc_sub_binary(backing, 31, 128)?;
+        pairs.extend([(leased, sub, true), (leased, unequal, false)]);
+        let inline = cursor.alloc_heap_binary(&bytes[40..72])?;
+        pairs.extend([(inline, short_sub, true), (inline, short_unequal, false)]);
+        let leaves = pairs.clone();
+        for (left, right, equal) in leaves {
+            let a = cursor.alloc_tuple_from_slice(&[left, nil_word()])?;
+            let b = cursor.alloc_tuple_from_slice(&[right, nil_word()])?;
+            pairs.push((a, b, equal));
+            // Two compound siblings enter the branching-slice continuation.
+            let a = cursor.alloc_tuple_from_slice(&[a, a])?;
+            let b = cursor.alloc_tuple_from_slice(&[b, b])?;
+            pairs.push((a, b, equal));
+        }
+        Ok(pairs)
+    })
+    .unwrap()
+    .unwrap();
+    for (left, right, equal) in pairs {
+        assert_ne!(left, right);
+        assert_eq!(segment.exact_equal_words(left, right), Ok(Ok(equal)));
+        assert_eq!(segment.exact_equal_words(right, left), Ok(Ok(equal)));
+    }
+}
+
+#[test]
+fn large_bigint_minor_slice_copy_preserves_limbs_and_word_faults() {
+    let domain = Domain::new();
+    let limbs = (1..=11_500).collect::<Vec<u64>>();
+    // A full prefix uses the growing draft; spare space uses retained Young.
+    for capacity in [limbs.len() + 2, 12_000] {
+        let mut young = FreshDirectInput::empty();
+        let start = append_direct_object(
+            &mut young,
+            direct_bigint_words(ResidentBigIntSign::Negative, &limbs),
+        );
+        young.capacity = capacity;
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let mut roots = [owner
+            .direct_execution_word_for_test(DirectSpace::Young, start, DirectKind::Boxed)
+            .unwrap()];
+        // First retain the Fresh payload in Young, then copy its survivor to Old.
+        for promoted in [false, true] {
+            let before = owner_projection_state(&owner);
+            for index in [1, 2, 5751, 11_502] {
+                let fault = if promoted {
+                    RelocationFaultPoint::AfterOldWord(index)
+                } else {
+                    RelocationFaultPoint::AfterYoungWord(index)
+                };
+                let result = owner.prepare_stopped_collection_with_admission(
+                    Some(&domain.lease),
+                    &roots,
+                    B5CollectionMode::Minor,
+                    None,
+                    &RelocationFaultSelector::selected(fault),
+                    |_| true,
+                    |_| capacity,
+                );
+                assert!(
+                    matches!(result, Err(B5RelocationRejection::Injected(observed)) if observed == fault)
+                );
+                assert_eq!(owner_projection_state(&owner), before);
+            }
+            owner
+                .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Minor, &mut roots)
+                .unwrap();
+            owner
+                .with_owner_term_ref(roots[0], |term| {
+                    let mut copied = vec![0; limbs.len()];
+                    assert_eq!(
+                        term.copy_integer_limb_window(0, &mut copied).unwrap(),
+                        Some(limbs.len())
+                    );
+                    assert_eq!(copied, limbs);
+                    assert_eq!(
+                        term.integer_sign_magnitude().unwrap(),
+                        RegionSetIntegerSignMagnitude::NegativeOverflow
+                    );
+                })
+                .unwrap();
+        }
+        owner
+            .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+            .unwrap();
+        owner
+            .with_owner_term_ref(roots[0], |term| {
+                let mut copied = vec![0; limbs.len()];
+                assert_eq!(
+                    term.copy_integer_limb_window(0, &mut copied).unwrap(),
+                    Some(limbs.len())
+                );
+                assert_eq!(copied, limbs);
+            })
+            .unwrap();
+    }
+}

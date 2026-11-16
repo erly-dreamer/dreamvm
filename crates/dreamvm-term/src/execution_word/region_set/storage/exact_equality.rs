@@ -1713,6 +1713,19 @@ fn equal_resident_cold_pair_in_core(
         direct_equality_value(&source, left)?,
         direct_equality_value(&source, right)?,
     ) {
+        (Some(DirectEqualityValue::BigInt(a)), Some(DirectEqualityValue::BigInt(b))) => Ok(a == b),
+        (
+            Some(DirectEqualityValue::LeasedBinaryBytes(a)),
+            Some(DirectEqualityValue::LeasedBinaryBytes(b)),
+        ) => Ok(a == b),
+        (
+            Some(DirectEqualityValue::Binary { bit_len, words }),
+            Some(DirectEqualityValue::LeasedBinaryBytes(bytes)),
+        )
+        | (
+            Some(DirectEqualityValue::LeasedBinaryBytes(bytes)),
+            Some(DirectEqualityValue::Binary { bit_len, words }),
+        ) => Ok(inline_binary_words_equal_bytes(bit_len, words, bytes)),
         (Some(DirectEqualityValue::Float(a)), Some(DirectEqualityValue::Float(b))) => Ok(a == b),
         (Some(DirectEqualityValue::Reference(a)), Some(DirectEqualityValue::Reference(b))) => Ok(
             crate::execution_word::persistent_map_store::compare_reference_words(a.ids(), b.ids())

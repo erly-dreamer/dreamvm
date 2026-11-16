@@ -391,6 +391,24 @@ impl RegionSetTermRef<'_> {
                 if !core::ptr::eq(self.owner, key.owner) {
                     return RegionSetInlineMapQuery::Undecided;
                 }
+                if let Ok(core) = self.owner.live_header()
+                    && core.validate_geometry().is_ok()
+                {
+                    match direct_fast_ops::exact_map_lookup_in_owner(
+                        self.owner,
+                        core,
+                        self.word,
+                        DirectMapProbeKey::Resident(key.word),
+                        true,
+                    ) {
+                        DirectMapLookupOutcome::Matched(Some(value)) => {
+                            return RegionSetInlineMapQuery::Present(Some(value));
+                        }
+                        DirectMapLookupOutcome::Absent => return RegionSetInlineMapQuery::Absent,
+                        DirectMapLookupOutcome::Fallback
+                        | DirectMapLookupOutcome::Matched(None) => {}
+                    }
+                }
                 self.semantic_source().and_then(|map_live| {
                     let socket = SocketMessageSource { live: map_live };
                     let key_live = LiveRegionSemanticSource::from_open_source(

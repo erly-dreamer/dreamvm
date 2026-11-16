@@ -26,6 +26,10 @@ impl PreparedTermBuildCohortPlan {
     ///
     /// # Errors
     /// Returns the ordinary graph, allocation, or result-selection rejection.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the build callback panics.
     pub fn build(
         local_root_count: usize,
         build: impl for<'build> FnOnce(
