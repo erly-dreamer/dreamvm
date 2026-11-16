@@ -85,7 +85,8 @@ fn prepare_autoload_with_cache(
     bif_table: Arc<dreamvm_bif_erlang::BifTable>,
     cache: &Arc<crate::code_service::PreparedModuleCache>,
 ) -> Result<PreparedModule, AutoloadCompletion> {
-    let slot = cache.slot(&path, module.atom(), &bif_table);
+    cache.maybe_prewarm_for_trigger(&path, module.atom(), &bif_table);
+    let slot = cache.lookup_slot(&path, module.atom());
     if let Some(ready) = slot.as_ref().and_then(|slot| slot.ready()) {
         return Ok(ready.into_autoload());
     }
@@ -964,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn warmed_sibling_autoload_reuses_ir_and_defers_live_atom_admission() {
+    fn prewarm_sibling_autoload_reuses_ir_and_defers_live_atom_admission() {
         use std::io::Write;
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for name in ["factorial", "compressed_loader"] {
@@ -999,10 +1000,11 @@ mod tests {
             &cache,
         )
         .unwrap_or_else(|_| panic!("real demand fixture prepares"));
+        cache.assert_no_prewarm_for_test();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let ready = loop {
             // Reoffer if another VM temporarily owns the global worker cap.
-            cache.slot(&path, sibling.atom(), &bifs);
+            cache.prewarm_modules(&path, &["compressed_loader"], &bifs);
             if let Some(ready) = cache.ready_embedded(&path, sibling.atom()) {
                 break ready;
             }

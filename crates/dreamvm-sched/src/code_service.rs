@@ -500,6 +500,76 @@ pub(crate) struct PreparedCandidate {
 
 // Portable candidates carry no VM atom admission, literal activation or code
 // publication. Bound retained entries and background concurrency per VM.
+const ELIXIR_STARTUP_PREWARM_COHORT: &[&str] = &[
+    // Heaviest IR/literal modules & immediate Elixir boot spine first:
+    "unicode_util",
+    "elixir_parser",
+    "elixir_expand",
+    "Elixir.Enum",
+    "Elixir.Kernel",
+    "erl_scan",
+    "elixir_tokenizer",
+    "epp",
+    "string",
+    "Elixir.Code",
+    "Elixir.Kernel.CLI",
+    "Elixir.Module.ParallelChecker",
+    // Core `:elixir` application & compiler/eval support:
+    "elixir_config",
+    "elixir_sup",
+    "elixir_code_server",
+    "elixir_erl",
+    "elixir_erl_pass",
+    "elixir_erl_clauses",
+    "elixir_erl_var",
+    "elixir_dispatch",
+    "elixir_env",
+    "elixir_utils",
+    "elixir_interpolation",
+    "elixir_aliases",
+    "elixir_rewrite",
+    "elixir_fn",
+    "elixir_clauses",
+    "elixir_def",
+    "elixir_locals",
+    "elixir_overridable",
+    "elixir_import",
+    // Standard Elixir runtime & Logger startup modules:
+    "Elixir.Application",
+    "Elixir.Supervisor",
+    "Elixir.Supervisor.Default",
+    "Elixir.Keyword",
+    "Elixir.Access",
+    "Elixir.Map",
+    "Elixir.List",
+    "Elixir.List.Chars",
+    "Elixir.String.Chars",
+    "Elixir.Inspect",
+    "Elixir.Inspect.Algebra",
+    "Elixir.Inspect.Opts",
+    "Elixir.Macro",
+    "Elixir.URI",
+    "Elixir.Path",
+    "Elixir.System",
+    "Elixir.IO",
+    "Elixir.IO.ANSI",
+    "Elixir.Process",
+    "Elixir.GenServer",
+    "Elixir.Registry",
+    "Elixir.Logger",
+    "Elixir.Logger.App",
+    "Elixir.Logger.BackendSupervisor",
+    "Elixir.Logger.Formatter",
+    "Elixir.Logger.Handler",
+    "Elixir.Logger.Utils",
+    "Elixir.Regex",
+    "re",
+    "ordsets",
+    "eval_bits",
+    "erl_anno",
+    "erl_internal",
+];
+
 const PREWARM_DIRECTORY_LIMIT: usize = 256;
 const PREWARM_CANDIDATE_LIMIT: usize = 1024;
 const PREWARM_SOURCE_BYTES_LIMIT: usize = 32 * 1024 * 1024;
@@ -572,6 +642,8 @@ struct PreparedModuleState {
 #[derive(Default)]
 pub(crate) struct PreparedModuleCache {
     state: Mutex<PreparedModuleState>,
+    populated: AtomicBool,
+    elixir_prewarmed: AtomicBool,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -594,15 +666,26 @@ impl Drop for PrewarmWorker {
 }
 
 impl PreparedModuleCache {
+    #[cfg(test)]
+    pub(crate) fn assert_no_prewarm_for_test(&self) {
+        assert!(!self.populated.load(Ordering::Acquire));
+        assert!(!self.elixir_prewarmed.load(Ordering::Acquire));
+        let state = self.state.lock().unwrap();
+        assert_eq!(state.candidates, 0);
+        assert_eq!(state.workers, 0);
+        assert!(state.pending.is_empty());
+        assert!(state.directories.is_empty());
+    }
+
     pub(crate) fn ready_embedded(
         &self,
         path: &CodePath,
         module: &Atom,
     ) -> Option<PreparedCandidate> {
-        if self.cancelled.load(Ordering::Acquire) {
+        if !self.populated.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire) {
             return None;
         }
-        let (archive, filename) = path.leading_embedded_module(module)?;
+        let (archive, filename) = path.selected_embedded_module(module)?;
         // Directory discovery and worker admission may be busy on another
         // thread. A scheduler fast probe never waits behind that work.
         let state = self.state.try_lock().ok()?;
@@ -613,19 +696,15 @@ impl PreparedModuleCache {
         directory.entries.get(module.as_str())?.ready()
     }
 
-    pub(crate) fn slot(
-        self: &Arc<Self>,
+    /// Resolve only the selected source. Loose user directories are demand-only.
+    fn selected_source(
         path: &CodePath,
         module: &Atom,
-        bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
-    ) -> Option<Arc<PreparedModuleSlot>> {
+    ) -> Option<(PreparedDirectorySource, PathBuf)> {
         let (archive, filename) = match path.selected_embedded_module(module) {
             Some((archive, filename)) => (Some(archive), filename),
             None => {
                 let filename = path.which(module)?;
-                // Only runtime-style lib/<application>/ebin directories are
-                // speculated on disk. Ordinary loose test/user directories
-                // keep their existing demand-only behavior.
                 let dir = filename.parent()?;
                 if dir.file_name()? != "ebin"
                     || dir.parent()?.parent()?.file_name()? != "lib"
@@ -640,74 +719,109 @@ impl PreparedModuleCache {
             archive,
             dir: filename.parent()?.to_path_buf(),
         };
-        let mut state = self
+        Some((source, filename))
+    }
+
+    /// Demand lookups never enumerate siblings, insert slots or start workers.
+    pub(crate) fn lookup_slot(
+        &self,
+        path: &CodePath,
+        module: &Atom,
+    ) -> Option<Arc<PreparedModuleSlot>> {
+        if !self.populated.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let (source, _) = Self::selected_source(path, module)?;
+        let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.cancelled.load(Ordering::Acquire) {
             return None;
         }
-        if let Some(directory) = state
-            .directories
-            .iter()
-            .find(|entry| entry.source == source)
-        {
-            let slot = directory.entries.get(module.as_str()).cloned();
-            self.start_workers(&mut state, bif_table);
-            return slot;
-        }
-        let limit = PREWARM_DIRECTORY_LIMIT.min(PREWARM_CANDIDATE_LIMIT - state.candidates);
-        if limit == 0 {
-            return None;
-        }
-        let mut names = match &source.archive {
-            Some(archive) => path.embedded_module_siblings(archive, &source.dir, limit),
-            None => {
-                let mut names: Vec<_> = std::fs::read_dir(&source.dir)
-                    .ok()?
-                    .filter_map(Result::ok)
-                    .filter_map(|entry| {
-                        entry
-                            .file_name()
-                            .to_str()?
-                            .strip_suffix(".beam")
-                            .map(str::to_owned)
-                    })
-                    .take(PREWARM_DIRECTORY_LIMIT)
-                    .collect();
-                names.sort_unstable();
-                names.truncate(limit);
-                names
-            }
-        };
-        if !names.iter().any(|name| name == module.as_str()) {
-            names.truncate(limit - 1);
-            names.push(module.as_str().to_owned());
-        }
-        let mut entries = HashMap::new();
-        for name in names {
-            let slot = Arc::new(PreparedModuleSlot {
-                source: source.clone(),
-                filename: source.dir.join(format!("{name}.beam")),
-                ready: OnceLock::new(),
-            });
-            // The demand worker retains its own embedded member after normal
-            // resolution. Disk members need the worker's byte snapshot too.
-            if source.archive.is_none() || name != module.as_str() {
-                state.pending.push_back(PrewarmJob {
-                    module: name.clone(),
-                    slot: Arc::clone(&slot),
-                });
-            }
-            entries.insert(name, slot);
-        }
-        let slot = entries.get(module.as_str()).cloned();
-        state.candidates += entries.len();
         state
             .directories
-            .push(PreparedDirectory { source, entries });
+            .iter()
+            .find(|entry| entry.source == source)?
+            .entries
+            .get(module.as_str())
+            .cloned()
+    }
+
+    pub(crate) fn maybe_prewarm_for_trigger(
+        self: &Arc<Self>,
+        path: &CodePath,
+        module: &Atom,
+        bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
+    ) {
+        if module.as_str() == "elixir" && !self.elixir_prewarmed.swap(true, Ordering::AcqRel) {
+            self.prewarm_modules(path, ELIXIR_STARTUP_PREWARM_COHORT, bif_table);
+        }
+    }
+
+    /// Queue only explicitly requested members, preserving boot-critical order.
+    pub(crate) fn prewarm_modules(
+        self: &Arc<Self>,
+        path: &CodePath,
+        names: &[&str],
+        bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
+    ) {
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        for name in names {
+            if state.candidates == PREWARM_CANDIDATE_LIMIT {
+                break;
+            }
+            let Ok(module) = Atom::from_utf8(name.as_bytes()) else {
+                continue;
+            };
+            let Some((source, filename)) = Self::selected_source(path, &module) else {
+                continue;
+            };
+            let index = match state
+                .directories
+                .iter()
+                .position(|entry| entry.source == source)
+            {
+                Some(index) => index,
+                None => {
+                    state.directories.push(PreparedDirectory {
+                        source: source.clone(),
+                        entries: HashMap::new(),
+                    });
+                    state.directories.len() - 1
+                }
+            };
+            let directory = &mut state.directories[index];
+            if directory.entries.len() == PREWARM_DIRECTORY_LIMIT
+                || directory.entries.contains_key(*name)
+            {
+                continue;
+            }
+            let slot = Arc::new(PreparedModuleSlot {
+                source,
+                filename,
+                ready: OnceLock::new(),
+            });
+            directory
+                .entries
+                .insert((*name).to_owned(), Arc::clone(&slot));
+            state.candidates += 1;
+            state.pending.push_back(PrewarmJob {
+                module: (*name).to_owned(),
+                slot,
+            });
+            self.populated.store(true, Ordering::Release);
+        }
         self.start_workers(&mut state, bif_table);
-        slot
     }
 
     fn start_workers(
@@ -2372,11 +2486,12 @@ fn prepare_operation(
                     reductions,
                 )));
             }
+            prepared_cache.maybe_prewarm_for_trigger(&path, &module, &bif_table);
             match resolved_candidate_with_slot(
                 module.clone(),
                 &path,
                 &bif_table,
-                prepared_cache.slot(&path, &module, &bif_table),
+                prepared_cache.lookup_slot(&path, &module),
             ) {
                 Ok(candidate) => Ok(PreparedCodeOperation::Single {
                     kind: SingleLoadKind::Ensure,
@@ -2470,7 +2585,7 @@ fn prepare_operation(
                     module.clone(),
                     &path,
                     &bif_table,
-                    prepared_cache.slot(&path, &module, &bif_table),
+                    prepared_cache.lookup_slot(&path, &module),
                 );
                 (module, result)
             })
@@ -2507,7 +2622,7 @@ fn prepare_operation(
                     module.clone(),
                     &path,
                     &bif_table,
-                    prepared_cache.slot(&path, &module, &bif_table),
+                    prepared_cache.lookup_slot(&path, &module),
                 );
                 (module, result)
             });
@@ -6251,18 +6366,89 @@ mod tests {
     }
 
     #[test]
+    fn prewarm_passive_lookup_and_non_elixir_trigger_leave_cache_empty() {
+        let archive = prewarm_archive(&[("lib/demo/ebin/factorial.beam", b"unused")]);
+        let mut path = CodePath::from_dirs([PathBuf::from(archive.root()).join("lib/demo/ebin")]);
+        path.add_embedded_archive(archive);
+        let cache = Arc::new(PreparedModuleCache::default());
+        let module = Atom::from_utf8(b"factorial").unwrap();
+        let bifs = Arc::new(dreamvm_bif_erlang::BifTable::new());
+        cache.maybe_prewarm_for_trigger(&path, &module, &bifs);
+        // Holding the mutex proves empty-cache probes do not take it.
+        {
+            let _state = cache.state.lock().unwrap();
+            assert!(cache.lookup_slot(&path, &module).is_none());
+            assert!(cache.ready_embedded(&path, &module).is_none());
+        }
+        cache.assert_no_prewarm_for_test();
+    }
+
+    #[test]
+    fn prewarm_elixir_trigger_queues_only_startup_cohort_in_order_once() {
+        let names: Vec<_> = ELIXIR_STARTUP_PREWARM_COHORT
+            .iter()
+            .chain(["elixir", "dets", "qlc"].iter())
+            .map(|name| format!("lib/demo/ebin/{name}.beam"))
+            .collect();
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), b"unused".as_slice()))
+            .collect();
+        let archive = prewarm_archive(&entries);
+        let mut path = CodePath::from_dirs([
+            PathBuf::from("."),
+            PathBuf::from(archive.root()).join("lib/demo/ebin"),
+        ]);
+        path.add_embedded_archive(archive);
+        let cache = Arc::new(PreparedModuleCache::default());
+        // Keep the queue visible without racing real preparation workers.
+        cache.state.lock().unwrap().workers = PREWARM_WORKERS;
+        let trigger = Atom::from_utf8(b"elixir").unwrap();
+        let bifs = Arc::new(dreamvm_bif_erlang::BifTable::new());
+        cache.maybe_prewarm_for_trigger(&path, &trigger, &bifs);
+        // A new selected archive must not trigger a second startup cohort.
+        path.add_embedded_archive(prewarm_archive(&entries));
+        cache.maybe_prewarm_for_trigger(&path, &trigger, &bifs);
+        let mut state = cache.state.lock().unwrap();
+        assert_eq!(state.candidates, ELIXIR_STARTUP_PREWARM_COHORT.len());
+        assert_eq!(
+            state
+                .pending
+                .iter()
+                .map(|job| job.module.as_str())
+                .collect::<Vec<_>>(),
+            ELIXIR_STARTUP_PREWARM_COHORT
+        );
+        state.workers = 0;
+        drop(state);
+        assert!(cache.lookup_slot(&path, &trigger).is_none());
+        let unused = Atom::from_utf8(b"dets").unwrap();
+        assert!(cache.lookup_slot(&path, &unused).is_none());
+    }
+
+    #[test]
     fn prewarm_embedded_reuses_portable_ir_without_atom_admission_or_publication() {
         let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
         let archive = prewarm_archive(&[("lib/demo/ebin/factorial.beam", bytes)]);
         let dir = PathBuf::from(archive.root()).join("lib/demo/ebin");
-        let mut path = CodePath::from_dirs([dir.clone()]);
+        let mut path = CodePath::from_dirs([PathBuf::from("."), dir.clone()]);
         path.add_embedded_archive(archive.clone());
         let cache = Arc::new(PreparedModuleCache::default());
         let atoms = dreamvm_atom_table::AtomTable::default();
         let before = atoms.len();
         let bifs = Arc::new(dreamvm_bif_erlang::BifTable::new());
         let module = Atom::from_utf8(b"factorial").unwrap();
-        let slot = cache.slot(&path, &module, &bifs).unwrap();
+        cache.prewarm_modules(&path, &["factorial"], &bifs);
+        let slot = cache.lookup_slot(&path, &module).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while slot.ready().is_none() {
+            cache.prewarm_modules(&path, &["factorial"], &bifs);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "explicit member prepares"
+            );
+            std::thread::yield_now();
+        }
         let first = resolved_candidate_with_slot(module.clone(), &path, &bifs, Some(slot)).unwrap();
         let hit = cache.ready_embedded(&path, &module).unwrap();
         assert!(Arc::ptr_eq(&first.candidate, &hit.candidate));
@@ -6285,7 +6471,7 @@ mod tests {
                 module.clone(),
                 &path,
                 &bifs,
-                cache.slot(&path, &module, &bifs)
+                cache.lookup_slot(&path, &module)
             ),
             Err("badfile")
         ));
@@ -6316,7 +6502,8 @@ mod tests {
         let module = Atom::from_utf8(b"factorial").unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let (slot, ready) = loop {
-            let slot = cache.slot(&path, &module, &bifs).unwrap();
+            cache.prewarm_modules(&path, &["factorial", "compressed_loader"], &bifs);
+            let slot = cache.lookup_slot(&path, &module).unwrap();
             if let Some(ready) = slot.ready() {
                 break (slot, ready);
             }
@@ -6405,7 +6592,12 @@ mod tests {
         let cache = Arc::clone(&queue.prepared);
         let module = Atom::from_utf8(b"member_0").unwrap();
         let bifs = Arc::new(dreamvm_bif_erlang::BifTable::new());
-        assert!(cache.slot(&path, &module, &bifs).is_some());
+        let members: Vec<_> = (0..PREWARM_DIRECTORY_LIMIT + 20)
+            .map(|index| format!("member_{index}"))
+            .collect();
+        let members: Vec<_> = members.iter().map(String::as_str).collect();
+        cache.prewarm_modules(&path, &members, &bifs);
+        assert!(cache.lookup_slot(&path, &module).is_some());
         {
             let state = cache.state.lock().unwrap();
             assert_eq!(state.candidates, PREWARM_DIRECTORY_LIMIT);
@@ -6413,12 +6605,58 @@ mod tests {
         }
         drop(queue);
         assert!(cache.cancelled.load(Ordering::Acquire));
-        assert!(cache.slot(&path, &module, &bifs).is_none());
+        {
+            let _state = cache.state.lock().unwrap();
+            assert!(cache.lookup_slot(&path, &module).is_none());
+            assert!(cache.ready_embedded(&path, &module).is_none());
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while cache.state.lock().unwrap().workers != 0 && std::time::Instant::now() < deadline {
             std::thread::yield_now();
         }
         assert_eq!(cache.state.lock().unwrap().workers, 0);
+    }
+
+    #[test]
+    fn prewarm_bounds_total_admission_across_directories() {
+        let names: Vec<_> = (0..PREWARM_CANDIDATE_LIMIT + PREWARM_DIRECTORY_LIMIT)
+            .map(|index| format!("member_{index}"))
+            .collect();
+        let filenames: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                format!(
+                    "lib/demo_{}/ebin/{name}.beam",
+                    index / PREWARM_DIRECTORY_LIMIT
+                )
+            })
+            .collect();
+        let entries: Vec<_> = filenames
+            .iter()
+            .map(|name| (name.as_str(), b"unused".as_slice()))
+            .collect();
+        let archive = prewarm_archive(&entries);
+        let mut path = CodePath::from_dirs(
+            (0..=PREWARM_CANDIDATE_LIMIT / PREWARM_DIRECTORY_LIMIT)
+                .map(|index| PathBuf::from(archive.root()).join(format!("lib/demo_{index}/ebin"))),
+        );
+        path.add_embedded_archive(archive);
+        let cache = Arc::new(PreparedModuleCache::default());
+        cache.state.lock().unwrap().workers = PREWARM_WORKERS;
+        let bifs = Arc::new(dreamvm_bif_erlang::BifTable::new());
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        cache.prewarm_modules(&path, &names, &bifs);
+        let mut state = cache.state.lock().unwrap();
+        assert_eq!(state.candidates, PREWARM_CANDIDATE_LIMIT);
+        assert_eq!(state.pending.len(), PREWARM_CANDIDATE_LIMIT);
+        assert!(
+            state
+                .directories
+                .iter()
+                .all(|directory| directory.entries.len() <= PREWARM_DIRECTORY_LIMIT)
+        );
+        state.workers = 0;
     }
 
     #[derive(Default)]

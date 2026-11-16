@@ -132,7 +132,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Reclaim occupied Young before reserving a source-free cursor result.
     /// Max-heap and traced collections keep the ordinary scheduler GC lane.
-    fn prepare_running_young_cursor(
+    pub(super) fn prepare_running_young_cursor(
         &mut self,
         task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,

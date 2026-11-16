@@ -1203,6 +1203,51 @@ pub(crate) enum ResidentMessageBuildRecipe {
 }
 
 impl ResidentMessageBuildRecipe {
+    /// Build scalar timeout envelopes without a plan or complete-root admission.
+    /// Cursor refusal rolls back, leaving the recipe available to the builder.
+    fn try_build_young_timeout(
+        &self,
+        heap: &mut ProcessTermScope<'_>,
+        atoms: &dreamvm_atom_table::AtomTable,
+    ) -> Result<Option<dreamvm_gc::ProcessBuiltTerm>, RegionSetTermBuildRejection> {
+        let Self::Timeout {
+            envelope_ref,
+            message,
+        } = self
+        else {
+            return Ok(None);
+        };
+        if !envelope_ref.is_internal() {
+            return Ok(None);
+        }
+        let timeout = atoms
+            .intern("timeout")
+            .ok()
+            .and_then(|atom| heap.atom(&atom).ok());
+        let message = if message.is_portable_nil() {
+            Some(heap.nil())
+        } else if message.is_portable_empty_tuple() {
+            Some(heap.empty_tuple())
+        } else if let Some(value) = message.as_portable_small() {
+            dreamvm_term::execution_word_proof().small(value).ok()
+        } else if let Some(atom) = message.as_portable_atom() {
+            atoms
+                .intern(atom.as_str())
+                .ok()
+                .and_then(|atom| heap.atom(&atom).ok())
+        } else {
+            None
+        };
+        let (Some(timeout), Some(message)) = (timeout, message) else {
+            return Ok(None);
+        };
+        heap.with_young_built_term(9, 0, |cursor| {
+            let reference = cursor.alloc_reference(envelope_ref)?;
+            let fields = [timeout, reference, message];
+            cursor.alloc_tuple_with(fields.len(), |_, index| Ok(fields[index]))
+        })
+    }
+
     pub(crate) fn prepare_plan(self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
         self.prepare_message_plan(false)
     }

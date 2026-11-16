@@ -1797,7 +1797,30 @@ impl PrevalidatedResidentInboxPublication {
                     }
                 }
             }
-            ResidentStagedMessageSource::NativeRecipe(recipe) => {
+            ResidentStagedMessageSource::NativeRecipe(recipe) => 'install_recipe: {
+                if !priority && incoming_message_allocation.is_none() {
+                    match recipe.try_build_young_timeout(heap, atoms) {
+                        Ok(Some(built)) => {
+                            built.publish_into(&mut payload);
+                            break 'install_recipe false;
+                        }
+                        Err(RegionSetTermBuildRejection::EncodeFenced) => {
+                            return Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                                failure: ResidentInboxPublicationRetry::EncodeFenced,
+                                message: restore_prevalidated_message(
+                                    credit,
+                                    ResidentStagedMessageSource::NativeRecipe(recipe),
+                                    token,
+                                    priority,
+                                    from,
+                                ),
+                            });
+                        }
+                        // Capacity, identity and atom misses retain the ordinary
+                        // complete-root transaction and its exact retry source.
+                        Ok(None) | Err(_) => {}
+                    }
+                }
                 let source = ResidentStagedMessageSource::NativeRecipe(recipe.clone());
                 let prepared_plan = match (*recipe).prepare_plan() {
                     Ok(plan) => plan,
@@ -5179,6 +5202,191 @@ impl Inbox {
 #[cfg(test)]
 mod routed_fragment_tests {
     use super::*;
+
+    #[test]
+    fn inbox_timeout_installs_scalars_directly_and_keeps_capacity_and_priority_fallbacks() {
+        for (warm, priority) in [(true, false), (false, false), (true, true)] {
+            for (index, message) in [
+                OwnedTerm::portable_nil(),
+                OwnedTerm::portable_empty_tuple(),
+                OwnedTerm::portable_small(-7).unwrap(),
+                OwnedTerm::portable_atom(erly_symbols::Atom::known("ok")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let atoms = Arc::new(dreamvm_atom_table::AtomTable::default());
+                let table = crate::ProcessTable::new(Arc::clone(&atoms));
+                let lease = table.term_domain_lease();
+                let reference = table.identity_domain().mint_ref([42, 0, 0]).unwrap();
+                let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+                if warm {
+                    heap.with_term_scope(|mut scope| {
+                        scope
+                            .ensure_young_cursor_capacity_with_inventory(lease, 9, 0, false, |_| {
+                                Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0))
+                            })
+                            .unwrap_or_else(|_| {
+                                panic!("the empty heap admits its cursor capacity")
+                            });
+                    });
+                }
+                let mut staged = ResidentStagedMessage::try_from_selected_timer_payload(
+                    dreamvm_timer::SelectedTimerMessage::DeferredTimeout {
+                        envelope_ref: reference.clone(),
+                        message,
+                    },
+                )
+                .unwrap();
+                staged.priority = priority;
+                let mut inbox = Inbox::new();
+                let prepared = inbox
+                    .prepare_resident_message_publication(
+                        dreamvm_term::execution_word_proof().nil(),
+                        staged,
+                        InboxMessageDataMode::OnHeap,
+                    )
+                    .unwrap();
+                let prepared = inbox
+                    .prevalidate_resident_message_publication(prepared)
+                    .unwrap();
+                let admissions = Cell::new(0);
+                let committed = heap.with_term_scope(|mut scope| {
+                    prepared
+                        .install_for_scheduler_terminal(&mut scope, lease, None, &atoms, |_| {
+                            admissions.set(admissions.get() + 1);
+                            Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0))
+                        })
+                        .unwrap_or_else(|_| panic!("the scalar timeout installs"))
+                });
+                assert_eq!(admissions.get(), usize::from(!warm || priority));
+                inbox
+                    .prepare_scheduler_resident_inbox_postcommit(committed)
+                    .publish();
+                assert_eq!(inbox.message_len(), 1);
+                let mut root = dreamvm_term::execution_word_proof().nil();
+                inbox.visit_roots_mut(|_, word| root = *word).retain();
+                heap.with_term_scope(|mut scope| {
+                    scope
+                        .with_term_ref(root, |tuple| {
+                            assert_eq!(tuple.tuple_arity().unwrap(), Some(3));
+                            assert_eq!(
+                                tuple
+                                    .with_tuple_element(0, |field| field.as_atom().unwrap())
+                                    .unwrap(),
+                                Some(Some(erly_symbols::Atom::known("timeout")))
+                            );
+                            assert_eq!(
+                                tuple
+                                    .with_tuple_element(1, |field| field
+                                        .with_ordinary_ref(|value| value == &reference)
+                                        .unwrap())
+                                    .unwrap(),
+                                Some(Some(true))
+                            );
+                            assert!(
+                                tuple
+                                    .with_tuple_element(2, |field| match index {
+                                        0 => field.is_nil(),
+                                        1 => field.tuple_arity().unwrap() == Some(0),
+                                        2 => field.as_small() == Some(-7),
+                                        3 =>
+                                            field.as_atom().unwrap()
+                                                == Some(erly_symbols::Atom::known("ok")),
+                                        _ => unreachable!(),
+                                    })
+                                    .unwrap()
+                                    .unwrap()
+                            );
+                        })
+                        .unwrap();
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn inbox_timeout_encode_fence_retains_recipe_for_retry() {
+        let atoms = Arc::new(dreamvm_atom_table::AtomTable::default());
+        let table = crate::ProcessTable::new(Arc::clone(&atoms));
+        let lease = table.term_domain_lease();
+        let reference = table.identity_domain().mint_ref([43, 0, 0]).unwrap();
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+        let serial = NonZeroU64::new(1).unwrap();
+        let claim =
+            heap.with_term_scope(|mut scope| scope.arm_encode_fence(lease, serial).unwrap());
+        let before = heap.observation();
+        let mut inbox = Inbox::new();
+        let staged = ResidentStagedMessage::try_from_selected_timer_payload(
+            dreamvm_timer::SelectedTimerMessage::DeferredTimeout {
+                envelope_ref: reference.clone(),
+                message: OwnedTerm::portable_small(7).unwrap(),
+            },
+        )
+        .unwrap();
+        let prepared = inbox
+            .prepare_resident_message_publication(
+                dreamvm_term::execution_word_proof().nil(),
+                staged,
+                InboxMessageDataMode::OnHeap,
+            )
+            .unwrap();
+        let prepared = inbox
+            .prevalidate_resident_message_publication(prepared)
+            .unwrap();
+        let message = heap.with_term_scope(|mut scope| {
+            let failed = prepared.install_for_scheduler_terminal(
+                &mut scope,
+                lease,
+                None,
+                &atoms,
+                |_| -> Result<Rootset<'_>, ()> { panic!("a fenced timeout must not admit roots") },
+            );
+            let Err(ResidentInboxPublicationInstallFailure::RetryMessage {
+                failure: ResidentInboxPublicationRetry::EncodeFenced,
+                message,
+            }) = failed
+            else {
+                panic!("a fenced timeout retains its message")
+            };
+            message
+        });
+        assert_eq!(heap.observation(), before);
+        assert_eq!(inbox.message_len(), 0);
+        let ResidentStagedMessageSource::NativeRecipe(recipe) = &message.source else {
+            panic!("the retry retains its recipe")
+        };
+        assert!(
+            matches!(&**recipe, ResidentMessageBuildRecipe::Timeout { envelope_ref, message }
+            if envelope_ref == &reference && message.as_portable_small() == Some(7))
+        );
+        heap.with_term_scope(|mut scope| {
+            scope.release_encode_fence(lease, serial, &claim).unwrap()
+        });
+        let prepared = inbox
+            .prepare_resident_message_publication(
+                dreamvm_term::execution_word_proof().nil(),
+                message,
+                InboxMessageDataMode::OnHeap,
+            )
+            .unwrap();
+        let prepared = inbox
+            .prevalidate_resident_message_publication(prepared)
+            .unwrap();
+        let committed = heap.with_term_scope(|mut scope| {
+            prepared
+                .install_for_scheduler_terminal(&mut scope, lease, None, &atoms, |_| {
+                    Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0))
+                })
+                .unwrap_or_else(|_| {
+                    panic!("the retained timeout installs after releasing its fence")
+                })
+        });
+        inbox
+            .prepare_scheduler_resident_inbox_postcommit(committed)
+            .publish();
+        assert_eq!(inbox.message_len(), 1);
+    }
 
     #[test]
     fn selected_placement_survives_import_retry_and_mode_change() {

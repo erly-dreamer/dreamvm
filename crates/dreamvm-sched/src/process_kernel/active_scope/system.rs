@@ -730,13 +730,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 payload,
                 request.kind,
             )?;
-            // The local wheel reference fits directly in Young. A physical miss
-            // rejoins the complete-root builder before the timer is published.
+            // The detached payload and call metadata retain no untracked words.
+            // Collection uses the same complete task/resident inventory as the
+            // fallback builder, before the timer or its return is published.
             let build = (|| {
-                if let Some(built) = heap_scope
-                    .with_young_built_term(5, 0, |cursor| cursor.alloc_reference(&timer_ref))
-                    .map_err(|_| Failure::TerminalInstall)?
+                if !dreamvm_gc::young_alloc_pressure()
+                    && let Some(built) = heap_scope
+                        .with_young_built_term(5, 0, |cursor| cursor.alloc_reference(&timer_ref))
+                        .map_err(|_| Failure::TerminalInstall)?
                 {
+                    let (_, occupied) = heap_scope.young_allocation_pressure_base();
+                    dreamvm_term::refresh_young_alloc_occupancy(occupied);
+                    return Ok(RunningResidentStatelessBuild {
+                        built,
+                        retirement_incident: false,
+                    });
+                }
+                if self
+                    .prepare_running_young_cursor(task, heap_scope, 5, 0)
+                    .is_ok()
+                    && let Some(built) = heap_scope
+                        .with_young_built_term(5, 0, |cursor| cursor.alloc_reference(&timer_ref))
+                        .map_err(|_| Failure::TerminalInstall)?
+                {
+                    let (_, occupied) = heap_scope.young_allocation_pressure_base();
+                    dreamvm_term::refresh_young_alloc_occupancy(occupied);
                     return Ok(RunningResidentStatelessBuild {
                         built,
                         retirement_incident: false,
