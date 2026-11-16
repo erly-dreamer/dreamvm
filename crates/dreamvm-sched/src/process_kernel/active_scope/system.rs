@@ -473,22 +473,55 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
         let now = dreamvm_timer::now_ms();
         let remaining = self.context.state.timers().read(&reference, now);
-        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
-            if !roots.is_empty() {
-                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        match (info, remaining) {
+            (false, _) | (true, None) => {
+                let atom = self
+                    .context
+                    .state
+                    .atom_table()
+                    .intern(if info { "false" } else { "ok" })
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                task.interp
+                    .finish_direct_process_bif_return_atom(heap_scope, call, &atom)?;
             }
-            let value = match (info, remaining) {
-                (false, _) => builder.atom(erly_symbols::Atom::known("ok"))?,
-                (true, Some(ms)) => builder.unsigned_integer(ms)?,
-                (true, None) => builder.atom(erly_symbols::Atom::known("false"))?,
-            };
-            builder.select_result(value)
-        })
-        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        let RunningResidentStatelessBuild {
-            built,
-            retirement_incident,
-        } = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+            (true, Some(ms)) => {
+                if let Ok(small) = i64::try_from(ms)
+                    && heap_scope.small(small).is_ok()
+                {
+                    task.interp
+                        .finish_direct_process_bif_return_small(heap_scope, call, small)?;
+                } else {
+                    let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+                        if !roots.is_empty() {
+                            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                        }
+                        let value = builder.unsigned_integer(ms)?;
+                        builder.select_result(value)
+                    })
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    let RunningResidentStatelessBuild {
+                        built,
+                        retirement_incident,
+                    } = self.build_running_resident_stateless_term(
+                        task,
+                        heap_scope,
+                        plan,
+                        Vec::new(),
+                    )?;
+                    task.interp
+                        .finish_direct_process_bif_return_build(call, built)
+                        .expect(
+                            "a leased timer-access BIF retains its prepared return destination",
+                        );
+                    report_running_resident_stateless_build_retirement(
+                        retirement_incident,
+                        "timer-access",
+                    );
+                }
+            }
+        }
+        // Every fallible result step precedes cancellation. The return and
+        // wheel mutation share this nonyielding, exclusive scheduler scope.
         if cancel {
             let cancelled = self.context.state.timers_mut().cancel(&reference, now);
             assert_eq!(
@@ -496,10 +529,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 "one scheduler owns a local timer through its BIF return build"
             );
         }
-        task.interp
-            .finish_direct_process_bif_return_build(call, built)
-            .expect("a leased timer-access BIF retains its prepared return destination");
-        report_running_resident_stateless_build_retirement(retirement_incident, "timer-access");
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
@@ -734,7 +763,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             };
             if let Err((_reference, _destination, payload)) =
-                self.context.state.commit_selected_timer(
+                self.context.state.commit_selected_timer_message(
                     timer_ref.clone(),
                     request.deadline,
                     request.destination,

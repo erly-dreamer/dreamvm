@@ -2,78 +2,97 @@
 
 use crate::process_kernel::*;
 
-// Both name timers and recipient-owned PID timers seal the same wrapper
-// before publication, retaining one detached message graph through refusal.
+// Compound messages seal their wrapper before publication. Portable scalar
+// messages retain the original public reference for recipient-side wrapping.
 #[cfg(feature = "beam")]
 pub(crate) fn build_selected_timer_payload(
     state: &dreamvm_process::ProcessState,
     timer_ref: &DreamRef,
     payload: dreamvm_term::OwnedTerm,
     kind: dreamvm_timer::DeliveryKind,
-) -> Result<dreamvm_term::OwnedTerm, dreamvm_interp::ResidentStatelessBifFailure> {
+) -> Result<dreamvm_timer::SelectedTimerMessage, dreamvm_interp::ResidentStatelessBifFailure> {
     use dreamvm_interp::ResidentStatelessBifFailure;
-    Ok(if kind == dreamvm_timer::DeliveryKind::Wrapped {
-        // OTP erl_hl_timer.c seals {timeout, Ref, Msg} before creating
-        // the timer. The detached source retains the exact application
-        // graph; this private same-VM build cannot move resident roots.
-        let recipe = match dreamvm_nif::EncodeRecipe::try_from_owned((
-            erly_symbols::Atom::known("timeout"),
-            timer_ref,
-            payload,
-        )) {
-            Ok(recipe) => recipe,
-            Err(failure) => {
-                for role in failure.owned_roles {
-                    if let Some(incident) = retire_selected_send_values(role) {
+    if kind == dreamvm_timer::DeliveryKind::Wrapped
+        && (payload.is_portable_nil()
+            || payload.is_portable_empty_tuple()
+            || payload.as_portable_small().is_some()
+            || payload.as_portable_atom().is_some())
+    {
+        // Admit the only new atom before publishing the timer. All message
+        // identities are already qualified, and no compound encoding can fail.
+        state
+            .atom_table()
+            .intern("timeout")
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        return Ok(dreamvm_timer::SelectedTimerMessage::DeferredTimeout {
+            envelope_ref: timer_ref.clone(),
+            message: payload,
+        });
+    }
+    Ok(dreamvm_timer::SelectedTimerMessage::Term(
+        if kind == dreamvm_timer::DeliveryKind::Wrapped {
+            // OTP erl_hl_timer.c seals {timeout, Ref, Msg} before creating
+            // the timer. The detached source retains the exact application
+            // graph; this private same-VM build cannot move resident roots.
+            let recipe = match dreamvm_nif::EncodeRecipe::try_from_owned((
+                erly_symbols::Atom::known("timeout"),
+                timer_ref,
+                payload,
+            )) {
+                Ok(recipe) => recipe,
+                Err(failure) => {
+                    for role in failure.owned_roles {
+                        if let Some(incident) = retire_selected_send_values(role) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    if let Some(incident) = retire_selected_send_values(failure.source.2) {
                         crate::host_attachment::retire_panic_contained(incident);
                     }
+                    return Err(ResidentStatelessBifFailure::TerminalInstall);
                 }
-                if let Some(incident) = retire_selected_send_values(failure.source.2) {
-                    crate::host_attachment::retire_panic_contained(incident);
+            };
+            let (owned, plan) = recipe.into_parts();
+            match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                state.term_domain_lease(),
+                owned,
+                plan,
+                |atom: erly_symbols::Atom| state.atom_table().intern(atom.as_str()),
+            ) {
+                Ok((payload, retirement_incident)) => {
+                    report_running_resident_stateless_build_retirement(
+                        retirement_incident,
+                        "start-timer-envelope",
+                    );
+                    payload
                 }
-                return Err(ResidentStatelessBifFailure::TerminalInstall);
-            }
-        };
-        let (owned, plan) = recipe.into_parts();
-        match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
-            state.term_domain_lease(),
-            owned,
-            plan,
-            |atom: erly_symbols::Atom| state.atom_table().intern(atom.as_str()),
-        ) {
-            Ok((payload, retirement_incident)) => {
-                report_running_resident_stateless_build_retirement(
-                    retirement_incident,
-                    "start-timer-envelope",
-                );
-                payload
-            }
-            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
-                // This synchronous BIF terminal consumes precommit
-                // refusal; no timer or return reference is published.
-                for role in owned {
-                    if let Some(incident) = retire_selected_send_values(role) {
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                    // This synchronous BIF terminal consumes precommit
+                    // refusal; no timer or return reference is published.
+                    for role in owned {
+                        if let Some(incident) = retire_selected_send_values(role) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    if let Some(incident) = retire_selected_send_values(plan) {
                         crate::host_attachment::retire_panic_contained(incident);
                     }
+                    return Err(ResidentStatelessBifFailure::TerminalInstall);
                 }
-                if let Some(incident) = retire_selected_send_values(plan) {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-                return Err(ResidentStatelessBifFailure::TerminalInstall);
-            }
-            Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
-                retirement_incident,
-            }) => {
-                report_running_resident_stateless_build_retirement(
+                Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
                     retirement_incident,
-                    "start-timer-envelope",
-                );
-                return Err(ResidentStatelessBifFailure::TerminalInstall);
+                }) => {
+                    report_running_resident_stateless_build_retirement(
+                        retirement_incident,
+                        "start-timer-envelope",
+                    );
+                    return Err(ResidentStatelessBifFailure::TerminalInstall);
+                }
             }
-        }
-    } else {
-        payload
-    })
+        } else {
+            payload
+        },
+    ))
 }
 
 /// One selected timer removed from the wheel but not yet fully settled.
@@ -89,13 +108,13 @@ pub(crate) struct PendingSelectedTimerDelivery {
 pub(crate) enum PendingSelectedTimerDeliveryState {
     Due {
         destination: dreamvm_timer::SelectedTimerDestination,
-        payload: Option<dreamvm_term::OwnedTerm>,
+        payload: Option<dreamvm_timer::SelectedTimerMessage>,
         timer_ref: DreamRef,
         kind: dreamvm_timer::DeliveryKind,
     },
     Resolved {
         target: DreamPid,
-        payload: dreamvm_term::OwnedTerm,
+        payload: dreamvm_timer::SelectedTimerMessage,
     },
     Routed {
         route: dreamvm_process::PreparedResidentDeliveryRoute,
@@ -1064,5 +1083,121 @@ impl ProcessKernel {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(all(test, feature = "beam"))]
+mod scalar_timer_tests {
+    use super::*;
+
+    #[test]
+    fn scalar_timer_envelopes_build_in_recipient_and_keep_original_ref() {
+        for kind in [
+            dreamvm_timer::DeliveryKind::Wrapped,
+            dreamvm_timer::DeliveryKind::Bare,
+        ] {
+            for (payload, expected) in [
+                (OwnedTerm::portable_nil(), erly_etf::Term::Nil),
+                (
+                    OwnedTerm::portable_empty_tuple(),
+                    erly_etf::Term::Tuple(vec![]),
+                ),
+                (
+                    OwnedTerm::portable_small(42).unwrap(),
+                    erly_etf::Term::SmallInteger(42),
+                ),
+                (
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("ok")),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+                ),
+            ] {
+                let mut scheduler = crate::Scheduler::new(
+                    AtomTable::default(),
+                    dreamvm_bif_erlang::BifTable::new(),
+                )
+                .unwrap();
+                let pid = scheduler.test_admit_resident(SpawnOpts::default());
+                let reference = scheduler.kernel.state.reserve_selected_timer_ref();
+                scheduler
+                    .kernel
+                    .state
+                    .reserve_selected_timer_insertion()
+                    .unwrap();
+                let payload = build_selected_timer_payload(
+                    &scheduler.kernel.state,
+                    &reference,
+                    payload,
+                    kind,
+                )
+                .unwrap();
+                assert_eq!(
+                    matches!(
+                        payload,
+                        dreamvm_timer::SelectedTimerMessage::DeferredTimeout { .. }
+                    ),
+                    kind == dreamvm_timer::DeliveryKind::Wrapped
+                );
+                scheduler
+                    .kernel
+                    .state
+                    .commit_selected_timer_message(
+                        reference.clone(),
+                        100,
+                        dreamvm_timer::SelectedTimerDestination::Pid(pid.clone()),
+                        payload,
+                        kind,
+                    )
+                    .unwrap();
+                let paused = scheduler
+                    .kernel
+                    .state
+                    .timers_mut()
+                    .take_selected_for_pause(&reference, &pid, 30)
+                    .unwrap();
+                scheduler
+                    .kernel
+                    .state
+                    .reserve_selected_timer_insertion()
+                    .unwrap();
+                let replacement = scheduler
+                    .kernel
+                    .state
+                    .timers_mut()
+                    .commit_selected_rearm(paused, 1000)
+                    .unwrap();
+                assert_ne!(reference, replacement);
+                assert_eq!(scheduler.test_expire_timers(1070), 1);
+                let mut received = None;
+                for _ in 0..64 {
+                    scheduler.test_drain_resident_signal_wakeups();
+                    match scheduler.test_take_mailbox_message(&pid) {
+                        Ok(Some(message)) => {
+                            received = Some(message);
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(
+                            crate::process_kernel::SelectedFileDeviceMailboxTakeFailure::Source(
+                                dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
+                            ),
+                        ) => {}
+                        Err(failure) => panic!("timer delivery failed: {failure:?}"),
+                    }
+                }
+                let received =
+                    dreamvm_etf::owned_to_etf(received.expect("one timer message")).unwrap();
+                let expected = if kind == dreamvm_timer::DeliveryKind::Wrapped {
+                    erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Atom(erly_symbols::Atom::known("timeout")),
+                        erly_etf::Term::Reference(reference.to_erly()),
+                        expected,
+                    ])
+                } else {
+                    expected
+                };
+                assert_eq!(received, expected);
+                assert!(scheduler.test_take_mailbox_message(&pid).unwrap().is_none());
+            }
+        }
     }
 }

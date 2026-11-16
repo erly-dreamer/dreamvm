@@ -717,6 +717,31 @@ impl ProcessImpl {
         argument: usize,
     ) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
         let word = self.direct_process_bif_argument_word(call, argument)?;
+        scope
+            .validate_guarded_resident_inbox_domain(lease)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        // Portable immediates have no graph or retirement owner to detach.
+        // Qualify them with the same domain and tag proof as completed returns.
+        let immediate = match dreamvm_term::execution_word_proof().classify(word) {
+            Ok(dreamvm_term::DecodedExecutionWord::Nil) => {
+                Some(dreamvm_term::OwnedTerm::portable_nil())
+            }
+            Ok(dreamvm_term::DecodedExecutionWord::EmptyTuple) => {
+                Some(dreamvm_term::OwnedTerm::portable_empty_tuple())
+            }
+            Ok(dreamvm_term::DecodedExecutionWord::Small(small)) => {
+                dreamvm_term::OwnedTerm::portable_small(small).ok()
+            }
+            Ok(dreamvm_term::DecodedExecutionWord::Atom(index)) => {
+                dreamvm_term::atom_registry::resolve(index).map(|entry| {
+                    dreamvm_term::OwnedTerm::portable_atom(entry.atom_index().atom().clone())
+                })
+            }
+            _ => None,
+        };
+        if let Some(immediate) = immediate {
+            return Ok(immediate);
+        }
         let mut retirement = None;
         let result = scope
             .detach_owned_term(lease, word, &mut retirement)

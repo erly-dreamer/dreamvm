@@ -2854,9 +2854,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             };
 
             {
-                if !resident.select_ready_startup_terminal() {
-                    return Err(ResidentTerminalPrepareError::StartupOwnedReasonRequired);
-                }
+                resident.select_halted_startup_terminal();
                 prepared.startup_selected = true;
             }
         }
@@ -4216,3 +4214,89 @@ pub(crate) mod snapshot_association_perf;
 
 #[cfg(all(test, feature = "beam"))]
 mod self_timer_tests;
+
+#[cfg(all(test, feature = "beam"))]
+mod startup_halt_tests {
+    use super::*;
+
+    #[test]
+    fn startup_halt_completes_unfinished_and_ready_residents() {
+        std::thread::Builder::new()
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                for unfinished in [true, false] {
+                    for entry in ["halt_default", "halt_zero"] {
+                        let mut bifs = dreamvm_bif_erlang::BifTable::new();
+                        bifs.extend_process_bif_resolver();
+                        let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs)
+                            .expect("qualified test VM clock");
+                        let environment = scheduler.arc_environment();
+                        let mut fixture = None;
+                        for bytes in [
+                            dreamvm_test_fixtures::otp_fixture_bytes("erlang").unwrap(),
+                            dreamvm_test_fixtures::fixture_bytes("standalone_entry_status"),
+                        ] {
+                            let beam = dreamvm_loader::parse_beam(bytes).unwrap();
+                            let module =
+                                dreamvm_ir::lower(&beam, environment.bifs.bif_table.as_ref())
+                                    .unwrap();
+                            fixture = Some(
+                                scheduler
+                                    .activate_portable_module(Arc::new(module))
+                                    .unwrap(),
+                            );
+                        }
+                        let function = scheduler.atom_table().intern(entry).unwrap();
+                        let selected_entry = scheduler
+                            .prepare_selected_direct_entry(function, &[])
+                            .unwrap();
+                        let pid = scheduler.spawn_activated_module(
+                            fixture.unwrap(),
+                            selected_entry,
+                            SpawnOpts::default(),
+                        );
+                        let directory = scheduler.kernel.state.pid_directory_handle();
+                        let generation = directory.directory_generation(&pid).unwrap();
+                        let cleanup = crate::spawn_child::ExactChildCleanup::new(
+                            pid.clone(),
+                            generation,
+                            crate::spawn_child::ChildExecutionKind::BeamIntent,
+                        );
+                        let ticket = cleanup.completion_ticket();
+                        scheduler.kernel.residents.claim_current_thread().unwrap();
+                        let mut lease =
+                            scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+                        if unfinished {
+                            lease.body_mut().startup_cleanup = Some(cleanup);
+                        } else {
+                            // Ready startup has already relinquished this baton.
+                            cleanup.complete();
+                        }
+                        lease.restore_origin().unwrap();
+                        let mut halted = false;
+                        for _ in 0..32 {
+                            match scheduler.run_one() {
+                                crate::RunResult::HaltRequested(code) => {
+                                    assert_eq!(code, 0);
+                                    halted = true;
+                                    break;
+                                }
+                                crate::RunResult::Yielded(_) | crate::RunResult::Drained => {}
+                                other => panic!("unexpected startup halt result: {other:?}"),
+                            }
+                        }
+                        assert!(halted, "the real halt BIF selects its terminal");
+                        assert!(
+                            ticket.is_completed(),
+                            "physical close completes the original startup baton"
+                        );
+                        assert!(directory.directory_generation(&pid).is_none());
+                        assert!(!scheduler.kernel.contains_resident(&pid));
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}

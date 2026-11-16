@@ -1189,7 +1189,72 @@ enum ResidentStagedMessageSource {
     Owned(Vec<dreamvm_term::OwnedTerm>),
     PortableSmall(dreamvm_term::PortableSmallMessage),
     SameOwner(SameOwnerInboxArrival),
-    NativeRecipe(Box<dreamvm_resources::OwnedMessageBuildRecipe>),
+    NativeRecipe(Box<ResidentMessageBuildRecipe>),
+}
+
+/// Recipient-side messages share the existing retained build transaction.
+#[derive(Clone, Debug)]
+pub(crate) enum ResidentMessageBuildRecipe {
+    Native(dreamvm_resources::OwnedMessageBuildRecipe),
+    Timeout {
+        envelope_ref: Ref,
+        message: OwnedTerm,
+    },
+}
+
+impl ResidentMessageBuildRecipe {
+    pub(crate) fn prepare_plan(self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        self.prepare_message_plan(false)
+    }
+
+    pub(crate) fn prepare_deferred_message_plan(
+        self,
+    ) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        self.prepare_message_plan(true)
+    }
+
+    fn prepare_message_plan(
+        self,
+        deferred: bool,
+    ) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+        match self {
+            Self::Native(recipe) => {
+                if deferred {
+                    recipe.prepare_deferred_message_plan()
+                } else {
+                    recipe.prepare_plan()
+                }
+            }
+            Self::Timeout {
+                envelope_ref,
+                message,
+            } => PreparedTermBuildPlan::build(0, move |builder, roots| {
+                if !roots.is_empty() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                let timeout = builder.atom(erly_symbols::Atom::known("timeout"))?;
+                let reference = builder.reference(envelope_ref)?;
+                let message = if message.is_portable_nil() {
+                    builder.nil()?
+                } else if message.is_portable_empty_tuple() {
+                    builder.tuple(&[])?
+                } else if let Some(value) = message.as_portable_small() {
+                    builder.small(value)?
+                } else if let Some(atom) = message.as_portable_atom() {
+                    builder.atom(atom.clone())?
+                } else {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                };
+                let tuple = builder.tuple(&[timeout, reference, message])?;
+                let result = if deferred {
+                    builder.tuple(&[tuple])?
+                } else {
+                    tuple
+                };
+                builder.select_result(result)
+            }),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1240,14 +1305,16 @@ impl ResidentStagedMessage {
     ) -> Self {
         Self {
             source: ResidentStagedMessageSource::NativeRecipe(Box::new(
-                dreamvm_resources::OwnedMessageBuildRecipe::SocketRegistry {
-                    action: if add {
-                        dreamvm_resources::SocketRegistryAction::Add
-                    } else {
-                        dreamvm_resources::SocketRegistryAction::Delete
+                ResidentMessageBuildRecipe::Native(
+                    dreamvm_resources::OwnedMessageBuildRecipe::SocketRegistry {
+                        action: if add {
+                            dreamvm_resources::SocketRegistryAction::Add
+                        } else {
+                            dreamvm_resources::SocketRegistryAction::Delete
+                        },
+                        socket,
                     },
-                    socket,
-                },
+                ),
             )),
             token: ResidentStagedSeqTrace::Preserve,
             priority: false,
@@ -1279,21 +1346,39 @@ impl ResidentStagedMessage {
         }
     }
 
-    /// Retain one selected timer payload for ordinary mailbox publication.
+    /// Retain one selected timer message for ordinary mailbox publication.
     ///
-    /// Timer delivery preserves the destination process's current sequential
-    /// trace token. The returned recipe therefore owns exactly one canonical
-    /// payload and carries no sender-side label or token mutation.
+    /// Timer delivery preserves the destination's sequential trace token. A
+    /// deferred scalar timeout builds its tuple directly in the recipient heap,
+    /// retaining the original envelope reference across suspension and retries.
     #[doc(hidden)]
     pub fn try_from_selected_timer_payload(
-        payload: dreamvm_term::OwnedTerm,
-    ) -> Result<Self, dreamvm_term::OwnedTerm> {
-        Self::try_from_selected_system_payload(
-            payload,
-            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
-                "clock_service",
-            )),
-        )
+        payload: dreamvm_timer::SelectedTimerMessage,
+    ) -> Result<Self, dreamvm_timer::SelectedTimerMessage> {
+        let from = dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
+            "clock_service",
+        ));
+        match payload {
+            dreamvm_timer::SelectedTimerMessage::Term(payload) => {
+                Self::try_from_selected_system_payload(payload, from)
+                    .map_err(dreamvm_timer::SelectedTimerMessage::Term)
+            }
+            dreamvm_timer::SelectedTimerMessage::DeferredTimeout {
+                envelope_ref,
+                message,
+            } => Ok(Self {
+                source: ResidentStagedMessageSource::NativeRecipe(Box::new(
+                    ResidentMessageBuildRecipe::Timeout {
+                        envelope_ref,
+                        message,
+                    },
+                )),
+                token: ResidentStagedSeqTrace::Preserve,
+                priority: false,
+                from,
+                accepted_placement: None,
+            }),
+        }
     }
 
     /// Couple one compact portable small message to tokenless local-send delivery.
@@ -1341,14 +1426,16 @@ impl ResidentStagedMessage {
         Vec<OwnedTerm>,
         ResidentStagedSeqTrace,
         dreamvm_resources::SelectedMessageFrom,
-        Option<dreamvm_resources::OwnedMessageBuildRecipe>,
+        Option<ResidentMessageBuildRecipe>,
     ) {
         let (roles, registry) = match self.source {
             ResidentStagedMessageSource::Owned(roles) => (roles, None),
             ResidentStagedMessageSource::PortableSmall(small) => (
                 Vec::new(),
-                Some(dreamvm_resources::OwnedMessageBuildRecipe::PortableSmall(
-                    std::sync::Arc::new(small),
+                Some(ResidentMessageBuildRecipe::Native(
+                    dreamvm_resources::OwnedMessageBuildRecipe::PortableSmall(std::sync::Arc::new(
+                        small,
+                    )),
                 )),
             ),
             ResidentStagedMessageSource::NativeRecipe(recipe) => (Vec::new(), Some(*recipe)),

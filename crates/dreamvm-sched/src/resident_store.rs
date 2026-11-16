@@ -12323,6 +12323,18 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
         true
     }
 
+    /// Interrupt an unfinished initializer while retaining its physical-close
+    /// baton. A runtime which already won readiness needs no startup cleanup.
+    #[cfg(feature = "beam")]
+    pub(crate) fn select_halted_startup_terminal(&mut self) {
+        if !self.select_ready_startup_terminal() {
+            self.startup_cleanup
+                .as_ref()
+                .expect("an unfinished initializer retains its physical-close baton")
+                .interrupt_selected_reason();
+        }
+    }
+
     fn addresses_pid(&self, pid: &Pid) -> bool {
         ResidentKey::from_pid_with_runtime(&self.store.identity_domain, pid, self.runtime_owner)
             == Some(self.address.key)

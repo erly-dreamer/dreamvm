@@ -271,6 +271,51 @@ mod selected_tests {
     }
 
     #[test]
+    fn deferred_timeout_keeps_public_reference_through_repeated_pause_and_rearm() {
+        let mut wheel = timer_wheel();
+        let recipient = wheel.identity_domain.mint_pid(17, 0).unwrap();
+        let original = wheel.reserve_selected_ref();
+        wheel.reserve_selected_insertion().unwrap();
+        wheel
+            .commit_selected_message(
+                original.clone(),
+                100,
+                SelectedTimerDestination::Pid(recipient.clone()),
+                SelectedTimerMessage::DeferredTimeout {
+                    envelope_ref: original.clone(),
+                    message: OwnedTerm::portable_atom(Atom::known("ok")),
+                },
+                DeliveryKind::Wrapped,
+            )
+            .unwrap();
+        let mut current = original.clone();
+        for now in [10, 20, 30] {
+            let paused = wheel
+                .take_selected_for_pause(&current, &recipient, now)
+                .unwrap();
+            assert_eq!(wheel.read(&current, now), None);
+            wheel.reserve_selected_insertion().unwrap();
+            let next = wheel.commit_selected_rearm(paused, now + 1).unwrap();
+            assert_ne!(next, current);
+            current = next;
+        }
+        let (_, payload, fired_ref, kind) = wheel.take_next_expired(103).unwrap().into_parts();
+        assert_eq!(fired_ref, current);
+        assert_ne!(fired_ref, original);
+        assert_eq!(kind, DeliveryKind::Wrapped);
+        let Some(SelectedTimerMessage::DeferredTimeout {
+            envelope_ref,
+            message,
+        }) = payload
+        else {
+            panic!("rearm preserves deferred timeout custody");
+        };
+        assert_eq!(envelope_ref, original);
+        assert_eq!(message.as_portable_atom(), Some(&Atom::known("ok")));
+        assert!(wheel.take_next_expired(u64::MAX).is_none());
+    }
+
+    #[test]
     fn selected_pause_cannot_revive_fired_or_cancelled_deadlines() {
         let mut wheel = timer_wheel();
         let recipient = wheel.identity_domain.mint_pid(17, 0).unwrap();
@@ -350,6 +395,23 @@ pub enum SelectedTimerDestination {
     Name(Atom),
 }
 
+/// Detached message custody retained unchanged through pause and rearm.
+///
+/// A deferred timeout carries its public envelope reference separately from
+/// the wheel reference, which changes when the recipient resumes. Its message
+/// is a portable scalar whose envelope can be built in the recipient heap.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum SelectedTimerMessage {
+    /// An already prepared message, including an eagerly sealed timeout tuple.
+    Term(OwnedTerm),
+    /// A scalar timeout message awaiting recipient-side tuple construction.
+    DeferredTimeout {
+        envelope_ref: Ref,
+        message: OwnedTerm,
+    },
+}
+
 /// One selected timer removed from the wheel at its deadline.
 #[derive(Debug)]
 #[doc(hidden)]
@@ -368,7 +430,7 @@ impl FiredTimer {
         mut self,
     ) -> (
         SelectedTimerDestination,
-        Option<OwnedTerm>,
+        Option<SelectedTimerMessage>,
         Ref,
         DeliveryKind,
     ) {
@@ -464,7 +526,7 @@ impl std::fmt::Display for TimerRefError {
 impl std::error::Error for TimerRefError {}
 
 /// Contained canonical timer body outside every resident heap.
-struct SelectedTimerPayload(Option<OwnedTerm>);
+struct SelectedTimerPayload(Option<SelectedTimerMessage>);
 
 impl std::fmt::Debug for SelectedTimerPayload {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -475,11 +537,11 @@ impl std::fmt::Debug for SelectedTimerPayload {
 }
 
 impl SelectedTimerPayload {
-    fn new(source: OwnedTerm) -> Self {
+    fn new(source: SelectedTimerMessage) -> Self {
         Self(Some(source))
     }
 
-    fn into_inner(mut self) -> OwnedTerm {
+    fn into_inner(mut self) -> SelectedTimerMessage {
         self.0
             .take()
             .expect("a selected timer payload remains installed")
@@ -876,6 +938,35 @@ impl TimerWheel {
         payload: OwnedTerm,
         kind: DeliveryKind,
     ) -> Result<(), (Ref, SelectedTimerDestination, OwnedTerm)> {
+        self.commit_selected_message(
+            timer_ref,
+            deadline,
+            destination,
+            SelectedTimerMessage::Term(payload),
+            kind,
+        )
+        .map_err(|(reference, destination, payload)| {
+            let SelectedTimerMessage::Term(payload) = payload else {
+                unreachable!("an eager message keeps its original payload on refusal");
+            };
+            (reference, destination, payload)
+        })
+    }
+
+    /// Install an eager message or deferred scalar envelope without allocation.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the exact timer source without allocating a replacement owner"
+    )]
+    pub fn commit_selected_message(
+        &mut self,
+        timer_ref: Ref,
+        deadline: u64,
+        destination: SelectedTimerDestination,
+        payload: SelectedTimerMessage,
+        kind: DeliveryKind,
+    ) -> Result<(), (Ref, SelectedTimerDestination, SelectedTimerMessage)> {
         if timer_ref.local_parts(&self.identity_domain).is_none()
             || !matches!(kind, DeliveryKind::Wrapped | DeliveryKind::Bare)
             || self.entries.capacity() == self.entries.len()

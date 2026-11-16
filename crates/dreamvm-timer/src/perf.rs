@@ -197,6 +197,13 @@ fn churn_fixed_work() {
 
 #[test]
 fn sparse_rebuild_admits_both_stores_before_moving_live_payloads() {
+    fn eager_payload(message: &SelectedTimerMessage) -> &OwnedTerm {
+        let SelectedTimerMessage::Term(payload) = message else {
+            panic!("the compaction fixture retains its eager message");
+        };
+        payload
+    }
+
     for fail_map in [true, false] {
         let (mut wheel, live, stale) = fixture(4096, 1);
         // Restore a historically sparse map even if fixture cancellation
@@ -226,6 +233,7 @@ fn sparse_rebuild_admits_both_stores_before_moving_live_payloads() {
             .unwrap()
             .0
             .as_ref()
+            .map(eager_payload)
             .unwrap() as *const OwnedTerm;
         let mut heap_admitted = false;
         wheel.compact_stale_slots_with(
@@ -251,6 +259,7 @@ fn sparse_rebuild_admits_both_stores_before_moving_live_payloads() {
                 .unwrap()
                 .0
                 .as_ref()
+                .map(eager_payload)
                 .unwrap() as *const OwnedTerm,
             payload_before
         );
@@ -259,10 +268,8 @@ fn sparse_rebuild_admits_both_stores_before_moving_live_payloads() {
         assert_eq!(wheel.take_next_expired(1000).unwrap().timer_ref, live[0]);
         let fired = wheel.take_next_expired(1000).unwrap();
         assert_eq!(fired.timer_ref, message);
-        assert_eq!(
-            fired.payload.unwrap().into_inner().as_portable_small(),
-            Some(43)
-        );
+        let payload = fired.payload.unwrap().into_inner();
+        assert_eq!(eager_payload(&payload).as_portable_small(), Some(43));
         assert!(wheel.take_next_expired(2000).is_none());
     }
 }

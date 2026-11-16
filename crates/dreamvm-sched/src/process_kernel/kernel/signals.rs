@@ -4826,7 +4826,7 @@ impl ProcessKernel {
                             }
                         };
                         if let Err((_reference, _destination, payload)) =
-                            self.state.commit_selected_timer(
+                            self.state.commit_selected_timer_message(
                                 reference.clone(),
                                 deadline,
                                 dreamvm_timer::SelectedTimerDestination::Pid(pid.clone()),

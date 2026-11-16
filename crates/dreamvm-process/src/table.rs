@@ -13429,6 +13429,31 @@ impl ProcessState {
             .commit_selected(timer_ref, deadline, destination, payload, kind)
     }
 
+    /// Commit a detached message or deferred scalar timeout envelope.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the exact timer source without allocating a replacement owner"
+    )]
+    pub fn commit_selected_timer_message(
+        &mut self,
+        timer_ref: DreamRef,
+        deadline: u64,
+        destination: dreamvm_timer::SelectedTimerDestination,
+        payload: dreamvm_timer::SelectedTimerMessage,
+        kind: dreamvm_timer::DeliveryKind,
+    ) -> Result<
+        (),
+        (
+            DreamRef,
+            dreamvm_timer::SelectedTimerDestination,
+            dreamvm_timer::SelectedTimerMessage,
+        ),
+    > {
+        self.timers
+            .commit_selected_message(timer_ref, deadline, destination, payload, kind)
+    }
+
     /// Remove and return every scheduler-local timer due at `now`.
     ///
     /// This operation owns only detached timer-wheel state. The concrete

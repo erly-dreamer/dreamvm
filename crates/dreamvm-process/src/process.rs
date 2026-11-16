@@ -4465,7 +4465,7 @@ impl DeferredMessageEntry {
 enum DeferredMessageRecipe {
     Signal(ResidentSignalFoldSnapshot),
     Message,
-    NativeRecipe(dreamvm_resources::OwnedMessageBuildRecipe),
+    NativeRecipe(crate::inbox::ResidentMessageBuildRecipe),
 }
 
 struct DeferredSignalMessageBuilder {
