@@ -10,7 +10,8 @@
 //! Files are keyed by normalized paths relative to the virtual root, with `/`
 //! separators. A lookup strips the root and reads the remaining ZIP entry. The
 //! central directory is parsed once and cached; each entry is inflated on
-//! demand.
+//! demand. Independent readers allow concurrent entry inflation without holding
+//! the reader-pool lock.
 //!
 //! # Compression
 //!
@@ -25,7 +26,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use sha2::{Digest, Sha256};
 
@@ -34,6 +35,7 @@ static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use crate::archive_entry::read_archive_entry;
 use crate::code_path::{ModuleReadError, ModuleReadErrorKind, ModuleSourceKind};
+use crate::runtime_bundle::RuntimeArchiveError;
 
 /// The sentinel virtual OTP root for the embedded set.
 ///
@@ -69,6 +71,41 @@ impl AsRef<[u8]> for BlobBytes {
 
 /// The cached, parsed-once ZIP reader over the embedded blob.
 pub(crate) type CachedArchive = zip::ZipArchive<Cursor<BlobBytes>>;
+
+/// Readers share immutable ZIP metadata, but have independent cursor positions.
+struct CachedArchivePool {
+    primary: CachedArchive,
+    idle: Vec<CachedArchive>,
+}
+
+/// Returns a reader to the pool even when entry reading fails or unwinds.
+struct ArchiveReader<'a> {
+    pool: &'a Mutex<CachedArchivePool>,
+    archive: Option<CachedArchive>,
+}
+
+impl std::ops::Deref for ArchiveReader<'_> {
+    type Target = CachedArchive;
+
+    fn deref(&self) -> &Self::Target {
+        self.archive.as_ref().expect("checked-out archive reader")
+    }
+}
+
+impl std::ops::DerefMut for ArchiveReader<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.archive.as_mut().expect("checked-out archive reader")
+    }
+}
+
+impl Drop for ArchiveReader<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.idle
+                .push(self.archive.take().expect("checked-out archive reader"));
+        }
+    }
+}
 
 /// Render bytes as lowercase hex into one exactly-sized allocation.
 ///
@@ -155,15 +192,13 @@ pub struct EmbeddedArchive {
     sha256: Arc<OnceLock<[u8; 32]>>,
     /// The ZIP central directory, parsed once and shared across clones.
     ///
-    /// Lazily initialized so construction stays cheap and a never-read handle
-    /// never parses. The `Mutex` serialises reads (one entry inflate at a
-    /// time); boot module loads are effectively sequential and the lock is held
-    /// only for the single `read_to_end` of one entry. A parse failure is
-    /// cached so typed module resolution can report it without parsing the
-    /// malformed blob again.
-    archive: Arc<
-        std::sync::OnceLock<Result<std::sync::Mutex<CachedArchive>, CachedEmbeddedArchiveError>>,
-    >,
+    /// Entry reads hold the pool mutex only for checkout and return. Each
+    /// checked-out reader inflates independently. Parse failures are cached too.
+    archive: Arc<OnceLock<Result<Mutex<CachedArchivePool>, CachedEmbeddedArchiveError>>>,
+    /// Runtime layout validation is shared by every clone of this handle.
+    runtime_validation: Arc<OnceLock<Result<(), RuntimeArchiveError>>>,
+    /// Sorted relative application stems, reused when installing code paths.
+    lib_ebin_apps: Arc<OnceLock<Vec<Box<str>>>>,
     /// Per-archive source parse count for regression tests.
     /// Clones share this counter exactly as they share [`Self::archive`].
     #[cfg(test)]
@@ -182,13 +217,22 @@ enum CachedEmbeddedArchiveAccessError {
     Poisoned,
 }
 
-/// Failure to clone the shared parsed archive for independent traversal.
+/// Failure to access the shared parsed archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParsedEmbeddedArchiveError {
     /// The cached central-directory parse failed.
     Unreadable(String),
     /// The cached reader mutex was poisoned.
     Poisoned,
+}
+
+fn parsed_archive_error(error: CachedEmbeddedArchiveAccessError) -> ParsedEmbeddedArchiveError {
+    match error {
+        CachedEmbeddedArchiveAccessError::Archive(error) => {
+            ParsedEmbeddedArchiveError::Unreadable(error.detail)
+        }
+        CachedEmbeddedArchiveAccessError::Poisoned => ParsedEmbeddedArchiveError::Poisoned,
+    }
 }
 
 fn cached_archive_error(error: zip::result::ZipError) -> CachedEmbeddedArchiveError {
@@ -241,7 +285,9 @@ impl EmbeddedArchive {
             root: root.into(),
             blob: Arc::new(bytes.into()),
             sha256: Arc::new(OnceLock::new()),
-            archive: Arc::new(std::sync::OnceLock::new()),
+            archive: Arc::new(OnceLock::new()),
+            runtime_validation: Arc::new(OnceLock::new()),
+            lib_ebin_apps: Arc::new(OnceLock::new()),
             #[cfg(test)]
             parse_count: Arc::new(AtomicUsize::new(0)),
         }
@@ -283,43 +329,84 @@ impl EmbeddedArchive {
         self.parse_source_archive().map_err(|error| error.detail)
     }
 
-    fn archive_cell(&self) -> &Result<std::sync::Mutex<CachedArchive>, CachedEmbeddedArchiveError> {
-        self.archive
-            .get_or_init(|| self.parse_source_archive().map(std::sync::Mutex::new))
+    fn archive_cell(&self) -> &Result<Mutex<CachedArchivePool>, CachedEmbeddedArchiveError> {
+        self.archive.get_or_init(|| {
+            self.parse_source_archive().map(|primary| {
+                Mutex::new(CachedArchivePool {
+                    primary,
+                    idle: Vec::new(),
+                })
+            })
+        })
     }
 
-    fn lock_archive(
-        &self,
-    ) -> Result<std::sync::MutexGuard<'_, CachedArchive>, CachedEmbeddedArchiveAccessError> {
+    fn archive_pool(&self) -> Result<&Mutex<CachedArchivePool>, CachedEmbeddedArchiveAccessError> {
         self.archive_cell()
             .as_ref()
-            .map_err(|error| CachedEmbeddedArchiveAccessError::Archive(error.clone()))?
-            .lock()
-            .map_err(|_| CachedEmbeddedArchiveAccessError::Poisoned)
+            .map_err(|error| CachedEmbeddedArchiveAccessError::Archive(error.clone()))
     }
 
-    /// Run `f` against the parsed-once ZIP archive, initializing it on first use.
-    /// Returns `None` if the blob is malformed or `f` returns `None`.
+    fn checkout_archive(&self) -> Result<ArchiveReader<'_>, CachedEmbeddedArchiveAccessError> {
+        let pool = self.archive_pool()?;
+        let archive = {
+            let mut guard = pool
+                .lock()
+                .map_err(|_| CachedEmbeddedArchiveAccessError::Poisoned)?;
+            // zip 0.6 shares central-directory metadata in an Arc. Keep a
+            // template for pool growth; sequential reads reuse the first clone.
+            guard.idle.pop().unwrap_or_else(|| guard.primary.clone())
+        };
+        Ok(ArchiveReader {
+            pool,
+            archive: Some(archive),
+        })
+    }
+
+    /// Run `f` using an independent reader without holding the pool lock.
     fn with_archive<R>(&self, f: impl FnOnce(&mut CachedArchive) -> Option<R>) -> Option<R> {
-        let mut guard = self.lock_archive().ok()?;
-        f(&mut guard)
+        let mut reader = self.checkout_archive().ok()?;
+        f(&mut reader)
+    }
+
+    /// Traverse the primary reader without cloning it. Runtime validation uses
+    /// this once, before installing paths; subsequent calls use its cached result.
+    pub(crate) fn with_parsed_archive<R>(
+        &self,
+        f: impl FnOnce(&mut CachedArchive) -> R,
+    ) -> Result<R, ParsedEmbeddedArchiveError> {
+        let pool = self.archive_pool().map_err(parsed_archive_error)?;
+        let mut guard = pool
+            .lock()
+            .map_err(|_| ParsedEmbeddedArchiveError::Poisoned)?;
+        Ok(f(&mut guard.primary))
     }
 
     /// Clone the parsed-once ZIP reader for an independent traversal.
-    ///
-    /// `ZipArchive::clone` shares its parsed central-directory metadata while
-    /// cloning the cheap blob-backed cursor. The mutex is released before the
-    /// caller scans entries, so runtime validation does not block lookups for
-    /// the duration of the scan.
     pub(crate) fn parsed_archive(&self) -> Result<CachedArchive, ParsedEmbeddedArchiveError> {
-        self.lock_archive()
-            .map(|archive| archive.clone())
-            .map_err(|error| match error {
-                CachedEmbeddedArchiveAccessError::Archive(error) => {
-                    ParsedEmbeddedArchiveError::Unreadable(error.detail)
+        self.with_parsed_archive(|archive| archive.clone())
+    }
+
+    pub(crate) fn validate_runtime(&self) -> Result<(), RuntimeArchiveError> {
+        self.runtime_validation
+            .get_or_init(|| crate::runtime_bundle::validate_runtime_archive(self))
+            .clone()
+    }
+
+    pub(crate) fn cache_lib_ebin_apps(&self, zip: &CachedArchive) -> &[Box<str>] {
+        self.lib_ebin_apps.get_or_init(|| {
+            let mut apps = std::collections::BTreeSet::new();
+            for name in zip.file_names() {
+                let mut parts = name.split('/');
+                if parts.next() != Some("lib") {
+                    continue;
                 }
-                CachedEmbeddedArchiveAccessError::Poisoned => ParsedEmbeddedArchiveError::Poisoned,
-            })
+                let Some(app) = parts.next() else { continue };
+                if parts.next() == Some("ebin") && parts.next().is_some() {
+                    apps.insert(app);
+                }
+            }
+            apps.into_iter().map(Box::from).collect()
+        })
     }
 
     #[cfg(test)]
@@ -387,7 +474,7 @@ impl EmbeddedArchive {
             return Ok(None);
         };
         let source = PathBuf::from(self.root.as_ref());
-        let mut archive = self.lock_archive().map_err(|error| match error {
+        let mut archive = self.checkout_archive().map_err(|error| match error {
             CachedEmbeddedArchiveAccessError::Archive(error) => ModuleReadError {
                 source_kind: ModuleSourceKind::EmbeddedArchive,
                 path: source.clone(),
@@ -534,30 +621,16 @@ impl EmbeddedArchive {
     /// them) exactly as it does for a discovered on-disk install, so kernel /
     /// stdlib / etc. resolve on first reference.
     pub fn lib_ebin_dirs(&self) -> Vec<std::path::PathBuf> {
-        self.with_archive(|zip| {
-            let mut apps = std::collections::BTreeSet::new();
-            for name in zip.file_names() {
-                // Match `lib/<app>/ebin/<file>` -> `lib/<app>/ebin`. Walking the
-                // components without collecting them keeps a full OTP archive's
-                // tens of thousands of entries from each allocating a vector
-                // that is read three times and dropped.
-                let mut parts = name.split('/');
-                if parts.next() != Some("lib") {
-                    continue;
-                }
-                let Some(app) = parts.next() else { continue };
-                if parts.next() != Some("ebin") || parts.next().is_none() {
-                    continue;
-                }
-                apps.insert(app);
-            }
-            Some(
-                apps.into_iter()
-                    .map(|app| Path::new(self.root.as_ref()).join(format!("lib/{app}/ebin")))
-                    .collect(),
-            )
-        })
-        .unwrap_or_default()
+        let to_paths = |apps: &[Box<str>]| {
+            apps.iter()
+                .map(|app| Path::new(self.root.as_ref()).join(format!("lib/{app}/ebin")))
+                .collect()
+        };
+        if let Some(apps) = self.lib_ebin_apps.get() {
+            return to_paths(apps);
+        }
+        self.with_archive(|zip| Some(to_paths(self.cache_lib_ebin_apps(zip))))
+            .unwrap_or_default()
     }
 
     /// List the immediate children of the virtual directory `dir` (the
@@ -892,6 +965,153 @@ mod tests {
             "clones share the parsed archive"
         );
         assert_eq!(clone.parse_count(), 1, "clones share the parse counter");
+    }
+
+    fn mixed_compression_archive() -> (EmbeddedArchive, Vec<Vec<u8>>) {
+        let payloads: Vec<Vec<u8>> = (0..8)
+            .map(|entry| (0..131_072).map(|offset| (offset + entry) as u8).collect())
+            .collect();
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (index, payload) in payloads.iter().enumerate() {
+            let compression = if index % 2 == 0 {
+                zip::CompressionMethod::Deflated
+            } else {
+                zip::CompressionMethod::Stored
+            };
+            writer
+                .start_file(
+                    format!("lib/test/ebin/module{index}.beam"),
+                    zip::write::FileOptions::default().compression_method(compression),
+                )
+                .unwrap();
+            writer.write_all(payload).unwrap();
+        }
+        let bytes = writer.finish().unwrap().into_inner();
+        (
+            EmbeddedArchive::from_zip_bytes(bytes, EMBEDDED_OTP_ROOT),
+            payloads,
+        )
+    }
+
+    #[test]
+    fn concurrent_module_reads_share_one_parse_for_stored_and_deflated_entries() {
+        let (archive, payloads) = mixed_compression_archive();
+        let start = std::sync::Barrier::new(8);
+        let dir = Path::new(EMBEDDED_OTP_ROOT).join("lib/test/ebin");
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let archive = archive.clone();
+                let (start, dir, payloads) = (&start, &dir, &payloads);
+                scope.spawn(move || {
+                    start.wait();
+                    for iteration in 0..16 {
+                        for (index, expected) in payloads.iter().enumerate() {
+                            let module = format!("module{index}");
+                            let bytes = if (thread + iteration + index) % 2 == 0 {
+                                archive.resolve_module_bytes(dir, &module).unwrap()
+                            } else {
+                                archive.read_module_bytes(dir, &module)
+                            };
+                            assert_eq!(bytes.as_deref(), Some(expected.as_slice()));
+                        }
+                    }
+                    assert_eq!(archive.parse_count(), 1);
+                });
+            }
+        });
+        assert_eq!(archive.parse_count(), 1);
+    }
+
+    #[test]
+    fn reader_pool_allows_simultaneous_checkouts_and_reuses_returned_readers() {
+        let (archive, payloads) = mixed_compression_archive();
+        let checked_out = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for (index, expected) in payloads.iter().enumerate() {
+                let (archive, checked_out) = (&archive, &checked_out);
+                scope.spawn(move || {
+                    let mut reader = archive.checkout_archive().unwrap();
+                    // Every thread must hold a reader at once, before any can
+                    // return it. Holding the pool lock across a read deadlocks.
+                    checked_out.wait();
+                    let mut file = reader
+                        .by_name(&format!("lib/test/ebin/module{index}.beam"))
+                        .unwrap();
+                    let size = file.size();
+                    assert_eq!(read_archive_entry(&mut file, size).unwrap(), *expected);
+                });
+            }
+        });
+        let pool = archive.archive_pool().unwrap();
+        assert_eq!(pool.lock().unwrap().idle.len(), 8);
+        for _ in 0..16 {
+            let _reader = archive.checkout_archive().unwrap();
+            assert_eq!(pool.lock().unwrap().idle.len(), 7);
+        }
+        assert_eq!(pool.lock().unwrap().idle.len(), 8);
+        assert_eq!(archive.parse_count(), 1);
+    }
+
+    #[test]
+    fn reader_returns_to_pool_after_missing_entry_or_unwind() {
+        let (archive, payloads) = mixed_compression_archive();
+        assert!(archive.read_entry("missing").is_none());
+        assert_eq!(
+            archive.archive_pool().unwrap().lock().unwrap().idle.len(),
+            1
+        );
+        let panic = std::panic::catch_unwind(|| {
+            let _reader = archive.checkout_archive().unwrap();
+            panic!("unwind outside the pool lock");
+        });
+        assert!(panic.is_err());
+        assert_eq!(
+            archive.archive_pool().unwrap().lock().unwrap().idle.len(),
+            1
+        );
+        assert_eq!(
+            archive.read_entry("lib/test/ebin/module0.beam"),
+            Some(payloads[0].clone())
+        );
+        assert_eq!(archive.parse_count(), 1);
+    }
+
+    #[test]
+    fn elixir_validation_progresses_while_otp_reader_is_locked() {
+        use crate::{ApplicationBundle, RuntimeBundle, RuntimeProfile};
+        let (otp, _) = mixed_compression_archive();
+        let elixir = EmbeddedArchive::from_zip_bytes(
+            make_zip(&[("lib/elixir/ebin/Elixir.Enum.beam", b"ELIXIR")]),
+            EMBEDDED_ELIXIR_ROOT,
+        );
+        std::thread::scope(|scope| {
+            let (worker, progressed) = otp
+                .with_parsed_archive(|_| {
+                    let worker = scope.spawn(|| {
+                        RuntimeBundle::from_archives(
+                            RuntimeProfile::Elixir,
+                            Some(otp.clone()),
+                            Some(elixir.clone()),
+                            ApplicationBundle::empty(),
+                        )
+                    });
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while elixir.runtime_validation.get().is_none()
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    (worker, elixir.runtime_validation.get().is_some())
+                })
+                .unwrap();
+            worker.join().unwrap().unwrap();
+            assert!(
+                progressed,
+                "Elixir validation must not wait for the OTP reader"
+            );
+        });
+        assert_eq!(otp.parse_count(), 1);
+        assert_eq!(elixir.parse_count(), 1);
     }
 
     #[test]
