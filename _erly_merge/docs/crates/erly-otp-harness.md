@@ -256,10 +256,9 @@ impl OtpNodeSpec {
 /// share the cluster's guard. Drop kills and reaps nodes before epmd.
 pub struct OtpFixture { /* private; holds OtpNodeGuard and EpmdGuard */ }
 
-
 impl OtpFixture {
-    /// Boot erl per `spec`, registering it at the per-binary shared
-    /// `epmd` daemon. Returns `None` when the toolchain is not
+    /// Boot erl per `spec`, registering it at the fixture's own
+    /// foreground `epmd`. Returns `None` when the toolchain is not
     /// available (CI without OTP installed) or the readiness probe
     /// times out. Both shapes are pre-existing realotp behaviour: skip
     /// the test instead of failing.

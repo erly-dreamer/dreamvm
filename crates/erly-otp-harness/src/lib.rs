@@ -10,8 +10,7 @@
 //! [`OtpFixture::start`] boots a fresh `erl` node with its own
 //! foreground `epmd`, polls EPMD until the node has registered,
 //! waits for `kernel` and `stdlib` to enter the running set, and
-//! exposes the connection primitives (cookie, dist port, handshake
-//! identity) a test needs to talk to the peer over the Erlang
+//! exposes the connection primitives (cookie and handshake identity) a test needs to talk to the peer over the Erlang
 //! distribution protocol. It returns `None` when `epmd` or `erl` are
 //! missing from `PATH`, so test binaries self-skip on machines without
 //! OTP installed.
@@ -1012,16 +1011,18 @@ pub struct OtpFixture {
     pub(crate) _tls_conf_tempdir: Option<tempfile::TempDir>,
 }
 
-/// Spawn a fresh foreground `epmd` with retries.
+/// Maximum number of foreground epmd startup attempts.
+pub(crate) const EPMD_START_RETRIES: u32 = 5;
+
+/// Spawn an owned foreground epmd, retrying on fresh ports.
 ///
-/// Tries up to `EPMD_START_RETRIES` times, each time allocating a fresh
-/// free port via `free_port()`. Returns `Some(guard)` on the first
-/// successful bind-and-probe; returns `None` after all attempts fail.
+/// Returns a guard only after epmd answers and its child stays alive
+/// through the settle interval. A taken port makes the child exit;
+/// retry with a fresh `free_port()` up to `EPMD_START_RETRIES` times.
+/// Returns `None` after all attempts fail.
 ///
 /// Must be called while `FIXTURE_START_LOCK` is held. `otp_version`
 /// selects the toolchain (`None` = PATH lookup).
-pub(crate) const EPMD_START_RETRIES: u32 = 5;
-
 pub(crate) fn spawn_epmd_with_retries(otp_version: Option<&str>) -> Option<EpmdGuard> {
     for attempt in 0..EPMD_START_RETRIES {
         let ep = match free_port() {
