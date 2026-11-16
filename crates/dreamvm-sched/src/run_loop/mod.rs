@@ -73,6 +73,183 @@ const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
 
 const SELECTED_NATIVE_APPLY_RETRY_DELAY_MS: u64 = 1;
 
+// No resident word, Task borrow or resource owner crosses retirement.
+// Logical budget accounting remains with the original Task. Only its
+// physical slice identity, trace and timing state cross retirement.
+type SameSlotContinuation = (
+    DreamPid,
+    crate::resident_store::ResidentAddress,
+    bool,
+    std::time::Duration,
+    u32,
+    usize,
+    Option<Option<SelectedSystemMonitorMfa>>,
+);
+
+type ColdNativeRetirement = (
+    Option<Box<dyn crate::SelectedNativeContinuation>>,
+    crate::process_kernel::NativeStepOutcome,
+    u32,
+);
+
+/// Rare post-slot effects and retries, allocated lazily behind a single
+/// `RefCell<Option<Box<Self>>>` so ordinary actor turns pay only a 16-byte
+/// stack slot and zero initialization work.
+#[derive(Default)]
+struct ColdPostSlotEffects {
+    system_task_retry: Option<DreamPid>,
+    nif_init_retry: Option<DreamPid>,
+    nif_init_retirement: Option<(DreamPid, dreamvm_interp::ResidentCodeMutationRetirement)>,
+    ets_candidate_retirement: Option<(DreamPid, OwnedTerm)>,
+    ets_clear_retirement: Option<(DreamPid, dreamvm_interp::ResidentEtsClearRetirementOwner)>,
+    on_load_trace_retirement: Option<(
+        DreamPid,
+        dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement,
+    )>,
+    lexical_semantic_retry: Option<(DreamPid, u8)>,
+    receive_removal_retry: Option<(DreamPid, u8)>,
+    signal_service: Option<DreamPid>,
+    send_trace_callback: Option<DreamPid>,
+    call_trace_callback: Option<DreamPid>,
+    name_trace_callback: Option<DreamPid>,
+    rootless_trace_callback: Option<DreamPid>,
+    classic_birth_callback: Option<SelectedClassicPostlease>,
+    process_info_probe: Option<DreamPid>,
+    process_info_probe_retirement:
+        Option<(DreamPid, crate::process_info_probe::PendingResidentProcessInfoProbe)>,
+    system_task_containment: Option<(DreamPid, crate::host_attachment::HostPanic)>,
+    introspect_retirement: Option<(DreamPid, crate::process_kernel::SelectedIntrospectCompletion)>,
+    on_load_terminal_effect: Option<crate::task::OnLoadCoordinatorTerminalEffect>,
+    native_step: Option<dreamvm_interp::NativeLocalCallEntryRequest>,
+    native_retirement: Option<ColdNativeRetirement>,
+    next_same_slot: Option<SameSlotContinuation>,
+}
+
+impl ColdPostSlotEffects {
+    #[cold]
+    #[inline(never)]
+    fn alloc_boxed() -> Box<Self> {
+        Box::new(Self::default())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ColdPidEffectKind {
+    SystemTaskRetry,
+    NifInitRetry,
+    SignalService,
+    SendTraceCallback,
+    CallTraceCallback,
+    NameTraceCallback,
+    RootlessTraceCallback,
+    ProcessInfoProbe,
+}
+
+#[cold]
+#[inline(never)]
+fn stage_cold_pid_effect(
+    cell: &std::cell::RefCell<Option<Box<ColdPostSlotEffects>>>,
+    kind: ColdPidEffectKind,
+    pid: &DreamPid,
+) {
+    let mut guard = cell.borrow_mut();
+    let effects = guard.get_or_insert_with(ColdPostSlotEffects::alloc_boxed);
+    let cloned = pid.clone();
+    match kind {
+        ColdPidEffectKind::SystemTaskRetry => effects.system_task_retry = Some(cloned),
+        ColdPidEffectKind::NifInitRetry => effects.nif_init_retry = Some(cloned),
+        ColdPidEffectKind::SignalService => effects.signal_service = Some(cloned),
+        ColdPidEffectKind::SendTraceCallback => effects.send_trace_callback = Some(cloned),
+        ColdPidEffectKind::CallTraceCallback => effects.call_trace_callback = Some(cloned),
+        ColdPidEffectKind::NameTraceCallback => effects.name_trace_callback = Some(cloned),
+        ColdPidEffectKind::RootlessTraceCallback => effects.rootless_trace_callback = Some(cloned),
+        ColdPidEffectKind::ProcessInfoProbe => effects.process_info_probe = Some(cloned),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn stage_cold_retry_effect(
+    cell: &std::cell::RefCell<Option<Box<ColdPostSlotEffects>>>,
+    is_receive_removal: bool,
+    pid: &DreamPid,
+    attempt: u8,
+) {
+    let mut guard = cell.borrow_mut();
+    let effects = guard.get_or_insert_with(ColdPostSlotEffects::alloc_boxed);
+    let entry = Some((pid.clone(), attempt));
+    if is_receive_removal {
+        effects.receive_removal_retry = entry;
+    } else {
+        effects.lexical_semantic_retry = entry;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn stage_cold_classic_birth_callback(
+    cell: &std::cell::RefCell<Option<Box<ColdPostSlotEffects>>>,
+    callback: SelectedClassicPostlease,
+) {
+    let mut guard = cell.borrow_mut();
+    let effects = guard.get_or_insert_with(ColdPostSlotEffects::alloc_boxed);
+    effects.classic_birth_callback = Some(callback);
+}
+
+#[inline]
+fn clear_cold_receive_removal_retry(
+    cell: &std::cell::RefCell<Option<Box<ColdPostSlotEffects>>>,
+) {
+    if let Some(effects) = cell.borrow_mut().as_deref_mut() {
+        effects.receive_removal_retry = None;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn emit_slot_long_schedule(
+    vm_registries: &dreamvm_bif_erlang::vm_registries::VmRegistries,
+    identity_domain: &dreamvm_term::VmIdentityDomain,
+    system_monitor_sender: &dreamvm_node_substrate::HostOpSender,
+    erl_pid: &DreamPid,
+    slot_elapsed: std::time::Duration,
+    in_mfa: &Option<Option<SelectedSystemMonitorMfa>>,
+    out_mfa: &Option<Option<SelectedSystemMonitorMfa>>,
+) {
+    match dreamvm_bif_erlang::trace::system_monitor_sessions_on(vm_registries) {
+        Ok(sessions) => {
+            for (_, snap) in sessions {
+                let Some(mon_pid) = snap.pid else {
+                    continue;
+                };
+                if snap.long_schedule_ms == 0
+                    || slot_elapsed <= std::time::Duration::from_millis(snap.long_schedule_ms)
+                {
+                    continue;
+                }
+                mon_pid
+                    .local_parts(identity_domain)
+                    .expect("system monitor target must belong to this VM");
+                let event = SelectedSystemMonitorEvent::LongSchedule {
+                    process: erl_pid.clone(),
+                    elapsed_ms: slot_elapsed.as_millis() as u64,
+                    in_mfa: in_mfa.as_ref().cloned().flatten(),
+                    out_mfa: out_mfa.as_ref().cloned().flatten(),
+                };
+                let _ = queue_selected_system_monitor_event(
+                    system_monitor_sender,
+                    &mon_pid,
+                    event,
+                );
+            }
+        }
+        Err(_) => tracing::error!(
+            target: "dreamvm_sched::system_monitor",
+            "system-monitor long-schedule session snapshot capacity refused"
+        ),
+    }
+}
+
 // Keep the large retirement receipts in this one frame instead of repeating
 // their temporary storage at every finish_slot expansion. The seats carry
 // them past the resident lease; retirement still happens after restoration.
@@ -80,35 +257,32 @@ const SELECTED_NATIVE_APPLY_RETRY_DELAY_MS: u64 = 1;
 fn collect_slot_retirements(
     interp: &mut ProcessImpl,
     pid: &DreamPid,
-    on_load: &std::cell::RefCell<
-        Option<(
-            DreamPid,
-            dreamvm_bif_erlang::trace::SelectedOnLoadTraceRetirement,
-        )>,
-    >,
-    ets_clear: &std::cell::RefCell<
-        Option<(DreamPid, dreamvm_interp::ResidentEtsClearRetirementOwner)>,
-    >,
-    ets_candidate: &std::cell::RefCell<Option<(DreamPid, OwnedTerm)>>,
-    code_mutation: &std::cell::RefCell<
-        Option<(DreamPid, dreamvm_interp::ResidentCodeMutationRetirement)>,
-    >,
+    cold_effects: &std::cell::RefCell<Option<Box<ColdPostSlotEffects>>>,
 ) {
-    if let Some(retirement) = interp.take_on_load_trace_retirement() {
-        assert!(on_load.borrow().is_none());
-        on_load.replace(Some((pid.clone(), retirement)));
+    let on_load = interp.take_on_load_trace_retirement();
+    let ets_clear = interp.take_ets_clear_retirement();
+    let ets_candidate = interp.take_ets_candidate_retirement();
+    let code_mutation = interp.take_resident_code_mutation_retirement();
+    if on_load.is_none() && ets_clear.is_none() && ets_candidate.is_none() && code_mutation.is_none() {
+        return;
     }
-    if let Some(retirement) = interp.take_ets_clear_retirement() {
-        assert!(ets_clear.borrow().is_none());
-        ets_clear.replace(Some((pid.clone(), retirement)));
+    let mut guard = cold_effects.borrow_mut();
+    let effects = guard.get_or_insert_with(ColdPostSlotEffects::alloc_boxed);
+    if let Some(retirement) = on_load {
+        assert!(effects.on_load_trace_retirement.is_none());
+        effects.on_load_trace_retirement = Some((pid.clone(), retirement));
     }
-    if let Some(retirement) = interp.take_ets_candidate_retirement() {
-        assert!(ets_candidate.borrow().is_none());
-        ets_candidate.replace(Some((pid.clone(), retirement)));
+    if let Some(retirement) = ets_clear {
+        assert!(effects.ets_clear_retirement.is_none());
+        effects.ets_clear_retirement = Some((pid.clone(), retirement));
     }
-    if let Some(retirement) = interp.take_resident_code_mutation_retirement() {
-        assert!(code_mutation.borrow().is_none());
-        code_mutation.replace(Some((pid.clone(), retirement)));
+    if let Some(retirement) = ets_candidate {
+        assert!(effects.ets_candidate_retirement.is_none());
+        effects.ets_candidate_retirement = Some((pid.clone(), retirement));
+    }
+    if let Some(retirement) = code_mutation {
+        assert!(effects.nif_init_retirement.is_none());
+        effects.nif_init_retirement = Some((pid.clone(), retirement));
     }
 }
 
@@ -1586,11 +1760,13 @@ impl Default for RunningGcSnapshot {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn settle_restored_native_outcome(
     outcome: crate::process_kernel::NativeStepOutcome,
     pid: &DreamPid,
-    incident: &mut Option<crate::PendingSelectedSlotIncident>,
-) -> Option<crate::process_kernel::NativeStepOutcome> {
+    incident: &mut Option<Box<crate::PendingSelectedSlotIncident>>,
+) -> Option<Box<crate::process_kernel::NativeStepOutcome>> {
     match outcome {
         crate::process_kernel::NativeStepOutcome::ContinueBytecode => None,
         crate::process_kernel::NativeStepOutcome::FrameworkPanic { payload, displaced } => {
@@ -1604,10 +1780,10 @@ fn settle_restored_native_outcome(
             // The existing incident Drop contains an independent control
             // retirement panic before the original primary incident is seated.
             drop(incident.take());
-            *incident = Some(crate::PendingSelectedSlotIncident::new(
+            *incident = Some(Box::new(crate::PendingSelectedSlotIncident::new(
                 pid.clone(),
                 payload,
-            ));
+            )));
             None
         }
         crate::process_kernel::NativeStepOutcome::ProtocolFailure { displaced } => {
@@ -1616,16 +1792,138 @@ fn settle_restored_native_outcome(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(displaced)))
             {
                 drop(incident.take());
-                *incident = Some(crate::PendingSelectedSlotIncident::new(
+                *incident = Some(Box::new(crate::PendingSelectedSlotIncident::new(
                     pid.clone(),
                     payload,
-                ));
+                )));
                 return None;
             }
-            Some(crate::process_kernel::NativeStepOutcome::ProtocolFailure { displaced: None })
+            Some(Box::new(
+                crate::process_kernel::NativeStepOutcome::ProtocolFailure { displaced: None },
+            ))
         }
-        outcome => Some(outcome),
+        outcome => Some(Box::new(outcome)),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn settle_cold_next_same_slot(
+    kernel: &mut crate::process_kernel::ProcessKernel,
+    query_environment: &std::sync::Arc<crate::Environment>,
+    process_accounting: &dreamvm_alloc::AccountingContext,
+    driven_ok: bool,
+    cold: &mut ColdPostSlotEffects,
+    same_slot_incident: &mut Option<Box<crate::PendingSelectedSlotIncident>>,
+    same_slot_native_settlement: &mut Option<Box<crate::process_kernel::NativeStepOutcome>>,
+) -> Box<SameSlotContinuation> {
+    let mut continuation = Box::new(
+        cold.next_same_slot
+            .take()
+            .expect("checked next_same_slot exists"),
+    );
+    if let Err(incident) = kernel.retire_marked_native_callers(&continuation.0) {
+        same_slot_incident.get_or_insert_with(|| {
+            Box::new(crate::PendingSelectedSlotIncident::new(
+                continuation.0.clone(),
+                incident,
+            ))
+        });
+    }
+    if let Some(request) = cold.native_step.take() {
+        assert!(driven_ok);
+        let scope = process_accounting.enter();
+        let timing_on = dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(
+            &query_environment.vm_registries,
+        );
+        let started = timing_on.then(std::time::Instant::now);
+        continuation.4 = request.slot_steps();
+        let outcome = kernel
+            .drive_native_local_call(
+                &continuation.0,
+                continuation.1,
+                query_environment,
+                request,
+                &mut continuation.5,
+            )
+            .expect("a native boundary retains its exact selected resident");
+        drop(scope);
+        if let Some(started) = started {
+            continuation.3 += started.elapsed();
+        }
+        *same_slot_native_settlement = settle_restored_native_outcome(
+            outcome,
+            &continuation.0,
+            same_slot_incident,
+        );
+        return continuation;
+    }
+    if let Some((retirement, outcome, _slot_steps)) = cold.native_retirement.take() {
+        assert!(driven_ok);
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retirement)))
+        {
+            same_slot_incident.get_or_insert_with(|| {
+                Box::new(crate::PendingSelectedSlotIncident::new(
+                    continuation.0.clone(),
+                    incident,
+                ))
+            });
+        }
+        *same_slot_native_settlement = settle_restored_native_outcome(
+            outcome,
+            &continuation.0,
+            same_slot_incident,
+        );
+        return continuation;
+    }
+    assert!(
+        driven_ok,
+        "the exact selected lease restores before source retirement"
+    );
+    let (_, retirement) = cold
+        .nif_init_retirement
+        .take()
+        .expect("a restored cleanup stop retains one source receipt");
+    // drive_selected_beam consumed restore_origin. No Store lease,
+    // resident loan, heap projection or code guard remains here.
+    if let Err(incident) = retirement.retire() {
+        same_slot_incident.get_or_insert_with(|| {
+            Box::new(crate::PendingSelectedSlotIncident::new(
+                continuation.0.clone(),
+                incident,
+            ))
+        });
+    }
+    continuation
+}
+
+#[cold]
+#[inline(never)]
+fn report_interpreter_fault(task: &Task, erl_pid: &DreamPid, other_err: InterpError) -> ! {
+    // Interpreter fault (framework invariant violation).
+    // Fail fast per docs/stewardship/resilience.md.
+    let dispatch_module = task
+        .interp
+        .current_dispatch_activated_module()
+        .map(|module| module.module().module_name().as_str().to_string());
+    let entry_module = task
+        .interp
+        .module
+        .as_ref()
+        .map(|module| module.module().module_name().as_str().to_string());
+    let active_module = task.interp.current_dispatch_activated_module();
+    let instr_desc = active_module
+        .and_then(|module| module.module().instructions.get(task.interp.ip))
+        .map(|instruction| format!("{instruction:?}"))
+        .unwrap_or_else(|| "<no-instr>".into());
+    let ip = task.interp.ip;
+    let y_stack_len = task.interp.y_top;
+    let call_depth = task.interp.call_stack.len();
+    panic!(
+        "interpreter fault in process {:?} at ip={ip} dispatch_module={:?} entry_module={:?} y_stack_len={y_stack_len} call_depth={call_depth} instr={instr_desc}: {:?}",
+        erl_pid, dispatch_module, entry_module, other_err
+    );
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -6399,21 +6697,10 @@ impl Scheduler {
         // PID across inner stale-lane retries; the process owns the exact
         // future and the pending index owns its publication.
         let mut selected_trap_retry_exclusions = Vec::new();
-        // No resident word, Task borrow or resource owner crosses retirement.
-        // Logical budget accounting remains with the original Task. Only its
-        // physical slice identity, trace and timing state cross retirement.
-        type SameSlotContinuation = (
-            dreamvm_term::Pid,
-            crate::resident_store::ResidentAddress,
-            bool,
-            std::time::Duration,
-            u32,
-            usize,
-            Option<Option<SelectedSystemMonitorMfa>>,
-        );
-        let mut same_slot: Option<SameSlotContinuation> = None;
-        let mut same_slot_incident: Option<crate::PendingSelectedSlotIncident> = None;
-        let mut same_slot_native_settlement = None;
+        let mut same_slot: Option<Box<SameSlotContinuation>> = None;
+        let mut same_slot_incident: Option<Box<crate::PendingSelectedSlotIncident>> = None;
+        let mut same_slot_native_settlement: Option<Box<crate::process_kernel::NativeStepOutcome>> =
+            None;
         #[cfg(feature = "scoped-transaction-jit")]
         let mut same_slot_completed_source = None;
 
@@ -6855,31 +7142,9 @@ impl Scheduler {
                 .context(dreamvm_alloc::AllocationCategory::Processes);
             let (kernel, slot) = self.split_beam_slot_driver();
 
-            let selected_system_task_retry = std::cell::RefCell::new(None);
-            let selected_nif_init_retry = std::cell::RefCell::new(None);
-            let selected_nif_init_retirement = std::cell::RefCell::new(None);
             let selected_fitting_send_retirement = std::cell::RefCell::new(None);
-            let selected_ets_candidate_retirement = std::cell::RefCell::new(None);
-            let selected_ets_clear_retirement = std::cell::RefCell::new(None);
-            let selected_on_load_trace_retirement = std::cell::RefCell::new(None);
-
-            let selected_lexical_semantic_retry = std::cell::RefCell::new(None);
-
-            let selected_receive_removal_retry = std::cell::RefCell::new(None);
-
-            let selected_signal_service = std::cell::RefCell::new(None);
-            let selected_send_trace_callback = std::cell::RefCell::new(None);
-            let selected_call_trace_callback = std::cell::RefCell::new(None);
-            let selected_name_trace_callback = std::cell::RefCell::new(None);
-            let selected_rootless_trace_callback = std::cell::RefCell::new(None);
-            let selected_classic_birth_callback = std::cell::RefCell::new(None);
-            let selected_process_info_probe = std::cell::RefCell::new(None);
-            let selected_process_info_probe_retirement = std::cell::RefCell::new(None);
-
-            let selected_system_task_containment = std::cell::RefCell::new(None);
-
-            let selected_introspect_retirement = std::cell::RefCell::new(None);
-            let on_load_terminal_effect = std::cell::RefCell::new(None);
+            let cold_effects: std::cell::RefCell<Option<Box<ColdPostSlotEffects>>> =
+                std::cell::RefCell::new(None);
             let selected_schedule_out_retained = std::cell::Cell::new(false);
             let selected_gc_start_trace = std::cell::Cell::new(false);
             let selected_turn_completion = std::cell::Cell::new(crate::BeamTurnCompletion::Service);
@@ -6889,12 +7154,9 @@ impl Scheduler {
             let restored_completed_source = same_slot_completed_source.take();
             #[cfg(feature = "scoped-transaction-jit")]
             let retiring_completed_source = std::cell::Cell::new(None);
-            let mut native_settlement = same_slot_native_settlement.take();
-            let native_step = std::cell::RefCell::new(None);
-            let native_retirement = std::cell::RefCell::new(None);
+            let mut native_settlement = same_slot_native_settlement.take().map(|b| *b);
             let resuming_incident = same_slot_incident.is_some();
             let restore_origin = std::cell::Cell::new(false);
-            let next_same_slot = std::cell::RefCell::new(None);
             let identity_runtime_owner = slot.identity_runtime_owner;
             let slot = std::cell::RefCell::new(slot);
             let halt_cleanup =
@@ -6973,171 +7235,20 @@ impl Scheduler {
                         }
                     }};
                 }
+                let mut run_epilogue = true;
+                let slot_result: RunResult = 'slot_body: {
                 macro_rules! finish_slot {
                     ($result:expr) => {{
-                        let result = $result;
-                        finish_turn_classification!();
-                        if matches!(
-                            task.pending_resident_materialization.as_ref(),
-                            Some(crate::task::PendingResidentMaterialization::Send(_))
-                        ) {
-                            selected_send_trace_callback
-                                .replace(Some(active_kernel.process().pid.clone()));
-                        }
-
-                        if matches!(
-                            task.pending_resident_materialization.as_ref(),
-                            Some(
-                                crate::task::PendingResidentMaterialization::CallTrace(_)
-                                    | crate::task::PendingResidentMaterialization::ExceptionFrom(_)
-                            )
-                        ) {
-                            selected_call_trace_callback
-                                .replace(Some(active_kernel.process().pid.clone()));
-                        }
-
-                        if matches!(
-                            task.pending_resident_materialization.as_ref(),
-                            Some(crate::task::PendingResidentMaterialization::RootlessTrace(
-                                _
-                            ))
-                        ) {
-                            selected_rootless_trace_callback
-                                .replace(Some(active_kernel.process().pid.clone()));
-                        }
-
-                        if matches!(
-                            task.pending_resident_materialization.as_ref(),
-                            Some(crate::task::PendingResidentMaterialization::NameRegistry(_))
-                        ) {
-                            selected_name_trace_callback
-                                .replace(Some(active_kernel.process().pid.clone()));
-                        }
-                        collect_slot_retirements(
-                            &mut task.interp,
-                            &active_kernel.process().pid,
-                            &selected_on_load_trace_retirement,
-                            &selected_ets_clear_retirement,
-                            &selected_ets_candidate_retirement,
-                            &selected_nif_init_retirement,
-                        );
-                        if schedule_trace_armed {
-                            selected_schedule_out_retained.set(slot.retain_schedule_out(
-                                &active_kernel,
-                                task,
-                                resuming_incident,
-                            ));
-                        }
-                        if task.process_apply_parent.as_ref().is_some_and(|parent| {
-                            matches!(
-                                parent[0].result,
-                                Some(crate::task::ProcessApplySettlement::Terminal { .. })
-                            )
-                        }) {
-                            selected_receive_removal_retry.replace(None);
-                            if matches!(&post_effect, PostBeamSlotEffect::None) {
-                                post_effect = PostBeamSlotEffect::ApplyResult {
-                                    pid: active_kernel.process().pid.clone(),
-                                    result: OwnedTerm::portable_nil(),
-                                };
-                            } else {
-                                assert!(
-                                    matches!(&post_effect, PostBeamSlotEffect::ApplyResult { .. }),
-                                    "a terminal parent retains only its original restore effect"
-                                );
-                            }
-                        }
-                        if active_kernel.has_selected_terminal() {
-                            // A receive candidate can request post-slot
-                            // removal before the same iteration selects this
-                            // resident's terminal. The terminal owns the
-                            // resident from here on, so no later Service may
-                            // re-lease its closing directory generation.
-                            selected_receive_removal_retry.replace(None);
-                        }
-                        if active_kernel.has_selected_terminal()
-                            && let Some(effect) =
-                                task.take_on_load_terminal_effect(if on_load_returned {
-                                    crate::task::OnLoadCoordinatorTerminalOutcome::Returned
-                                } else {
-                                    crate::task::OnLoadCoordinatorTerminalOutcome::Terminated
-                                })
-                        {
-                            on_load_terminal_effect.replace(Some(effect));
-                        }
-                        fold_slot_reductions!();
-                        if selected_turn_completion.get() == crate::BeamTurnCompletion::ScheduleOut
-                            || active_kernel.has_selected_terminal()
-                        {
-                            task.reduction_accounting.close();
-                        }
-                        if let Some(seat) = gc_retry_seat.take() {
-                            slot.pending_profile_events.restore_gc_retry_seat(seat);
-                        }
-                        selected_gc_start_trace.set(
-                            active_kernel
-                                .gc_seat()
-                                .as_ref()
-                                .and_then(|seat| seat[0].as_ref())
-                                .is_some_and(PendingGc::has_trace),
-                        );
-                        return (result, post_effect);
-                    }};
-                }
-
-                macro_rules! emit_slot_long_schedule {
-                    ($elapsed:expr, $in_mfa:expr, $out_mfa:expr) => {{
-            if let Some(slot_elapsed) = $elapsed {
-                // Check long_schedule threshold.
-                // Uses sub-ms precision: `slot_elapsed` is a `Duration`; threshold
-                // is stored in ms. OTP fires when `diff > threshold`; with
-                // zero means the selected option is disabled.
-
-                match dreamvm_bif_erlang::trace::system_monitor_sessions_on(
-                    &slot.env.vm_registries,
-                ) {
-                    Ok(sessions) => {
-                        for (_, snap) in sessions {
-                            let Some(mon_pid) = snap.pid else {
-                                continue;
-                            };
-                            if snap.long_schedule_ms == 0
-                                || slot_elapsed
-                                    <= std::time::Duration::from_millis(snap.long_schedule_ms)
-                            {
-                                continue;
-                            }
-                            mon_pid
-                                .local_parts(active_kernel.identity_domain())
-                                .expect("system monitor target must belong to this VM");
-                            let event = SelectedSystemMonitorEvent::LongSchedule {
-                                process: erl_pid.clone(),
-                                elapsed_ms: slot_elapsed.as_millis() as u64,
-                                in_mfa: ($in_mfa).as_ref().cloned().flatten(),
-                                out_mfa: ($out_mfa).as_ref().cloned().flatten(),
-                            };
-                            let _ = queue_selected_system_monitor_event(
-                                active_kernel.system_monitor_sender(),
-                                &mon_pid,
-                                event,
-                            );
-                        }
-                    }
-                    Err(_) => tracing::error!(
-                        target: "dreamvm_sched::system_monitor",
-                        "system-monitor long-schedule session snapshot capacity refused"
-                    ),
-                }
-
-            }
-
+                        break 'slot_body $result;
                     }};
                 }
 
                 // A close callback can publish global halt while the lease is
                 // released. Finish the existing slot edges and reductions, but
                 // do not execute another instruction after that publication.
-                if (dispatch_halted || resuming_incident) && resuming_slot.is_some() {
+                if (dispatch_halted || resuming_incident)
+                    && let Some(resuming_state) = resuming_slot.as_ref()
+                {
                     // No signal or opcode producer runs after cleanup selected
                     // containment or immediate halt. Preserve the ordinary
                     // terminal profile edge and accumulated slot timing first.
@@ -7160,21 +7271,22 @@ impl Scheduler {
                             slot.pending_profile_events.push(event);
                         }
                     }
-                    let mfa = long_schedule_timing_on.then(|| {
+                    if long_schedule_timing_on {
                         let module = task
                             .interp
                             .current_dispatch_activated_module()
                             .unwrap_or(task.module.as_ref());
-                        selected_system_monitor_mfa_at_ip(module, task.interp.ip)
-                    });
-                    emit_slot_long_schedule!(
-                        long_schedule_timing_on.then(|| resuming_slot
-                            .as_ref()
-                            .expect("cleanup epilogue retains its slot")
-                            .3),
-                        pre_long_schedule_mfa,
-                        mfa
-                    );
+                        let mfa = Some(selected_system_monitor_mfa_at_ip(module, task.interp.ip));
+                        emit_slot_long_schedule(
+                            &slot.env.vm_registries,
+                            active_kernel.identity_domain(),
+                            active_kernel.system_monitor_sender(),
+                            &erl_pid,
+                            resuming_state.3,
+                            &pre_long_schedule_mfa,
+                            &mfa,
+                        );
+                    }
                     finish_slot!(if resuming_incident {
                         RunResult::Waiting(erl_pid)
                     } else {
@@ -7240,7 +7352,7 @@ impl Scheduler {
                 // enter the retained task. Service still owns queued controls.
                 if active_kernel.process().has_suspend_hold() {
                     active_kernel.process_mut().status = ProcessStatus::Suspended;
-                    selected_signal_service.replace(Some(erl_pid.clone()));
+                    stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SignalService, &erl_pid);
                     finish_slot!(RunResult::Waiting(erl_pid));
                 }
                 if task.process_apply_parent.as_ref().is_some_and(|parent| {
@@ -7254,7 +7366,7 @@ impl Scheduler {
                     // original conversion Service retries. Its return is
                     // already owned by the parent; no bytecode may run again.
                     active_kernel.process_mut().status = ProcessStatus::Waiting;
-                    selected_signal_service.replace(Some(erl_pid.clone()));
+                    stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SignalService, &erl_pid);
                     finish_slot!(RunResult::Waiting(erl_pid));
                 }
                 // Admit the unique empty terminal cohort before any instruction or
@@ -7384,7 +7496,7 @@ impl Scheduler {
                         let process = active_kernel.process_mut();
                         process.status = ProcessStatus::Waiting;
                         process.synchronous_port_call = true;
-                        selected_system_task_retry.replace(Some(erl_pid.clone()));
+                        stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SystemTaskRetry, &erl_pid);
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
 
@@ -7450,7 +7562,7 @@ impl Scheduler {
                         let process = active_kernel.process_mut();
                         process.status = ProcessStatus::Waiting;
                         process.synchronous_port_call = true;
-                        selected_signal_service.replace(Some(erl_pid.clone()));
+                        stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SignalService, &erl_pid);
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
                     let gc_purpose_live = active_kernel
@@ -7461,7 +7573,7 @@ impl Scheduler {
                         let process = active_kernel.process_mut();
                         process.status = ProcessStatus::Waiting;
                         process.synchronous_port_call = true;
-                        selected_signal_service.replace(Some(erl_pid.clone()));
+                        stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SignalService, &erl_pid);
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
                     if !heap_scope.is_encode_fenced()
@@ -7470,7 +7582,7 @@ impl Scheduler {
                         let process = active_kernel.process_mut();
                         process.status = ProcessStatus::Waiting;
                         process.synchronous_port_call = true;
-                        selected_signal_service.replace(Some(erl_pid.clone()));
+                        stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SignalService, &erl_pid);
                         finish_slot!(RunResult::Waiting(erl_pid));
                     }
                     let completed_gc_waiting = {
@@ -7486,7 +7598,7 @@ impl Scheduler {
                             .complete_running_selected_system_gc(task, &mut heap_scope)
                             .is_err()
                     {
-                        selected_system_task_retry.replace(Some(erl_pid.clone()));
+                        stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SystemTaskRetry, &erl_pid);
                     }
                     if !heap_scope.is_encode_fenced()
                         && !gc_purpose_live
@@ -7507,8 +7619,10 @@ impl Scheduler {
                                     let process = active_kernel.process_mut();
                                     process.status = ProcessStatus::Waiting;
                                     process.synchronous_port_call = true;
-                                    selected_system_task_containment
-                                        .replace(Some((erl_pid.clone(), incident)));
+                                    cold_effects
+                                        .borrow_mut()
+                                        .get_or_insert_with(ColdPostSlotEffects::alloc_boxed)
+                                        .system_task_containment = Some((erl_pid.clone(), incident));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                             }
@@ -7516,7 +7630,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = true;
-                                selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SystemTaskRetry, &erl_pid);
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                         }
@@ -7574,8 +7688,10 @@ impl Scheduler {
                             )
                     {
                         Ok(Some(completion)) => {
-                            selected_introspect_retirement
-                                .replace(Some((erl_pid.clone(), completion)));
+                            cold_effects
+                                .borrow_mut()
+                                .get_or_insert_with(ColdPostSlotEffects::alloc_boxed)
+                                .introspect_retirement = Some((erl_pid.clone(), completion));
                             if resume_target {
                                 active_kernel.process_mut().status = ProcessStatus::Waiting;
                                 active_kernel.with_resident_ops(
@@ -7594,7 +7710,7 @@ impl Scheduler {
                             if active_kernel.required_inbox_prefix_ready()
                                 || !active_kernel.process().pending_introspect_is_empty()
                             {
-                                selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SystemTaskRetry, &erl_pid);
                             }
                             finish_slot!(RunResult::Waiting(erl_pid));
                         }
@@ -7605,7 +7721,7 @@ impl Scheduler {
                             } else {
                                 observed_status
                             };
-                            selected_system_task_retry.replace(Some(erl_pid.clone()));
+                            stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SystemTaskRetry, &erl_pid);
                             finish_slot!(RunResult::Waiting(erl_pid));
                         }
                         Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Fatal) => {
@@ -7634,7 +7750,7 @@ impl Scheduler {
                                 // never unwind after accepting this service
                                 // boundary or let unrelated BEAM code run.
                                 active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SystemTaskRetry, &erl_pid);
                             }
                             finish_slot!(RunResult::Waiting(erl_pid));
                         }
@@ -7990,7 +8106,7 @@ impl Scheduler {
                             // Retain the prepared hibernate continuation while its
                             // exact owner folds the arrival prefix, including fatal exits.
                             active_kernel.process_mut().status = ProcessStatus::Waiting;
-                            selected_signal_service.replace(Some(erl_pid.clone()));
+                            stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SignalService, &erl_pid);
                             finish_slot!(RunResult::Waiting(erl_pid));
                         }
                         if let Some(continuation) = task.pending_hibernate_collection {
@@ -8336,7 +8452,7 @@ impl Scheduler {
                                     ));
                                     if allocation_retry {
                                         active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                        selected_nif_init_retry.replace(Some(erl_pid.clone()));
+                                        stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::NifInitRetry, &erl_pid);
                                         finish_slot!(RunResult::Waiting(erl_pid));
                                     }
                                     break (
@@ -8353,7 +8469,7 @@ impl Scheduler {
                                     let process = active_kernel.process_mut();
                                     process.status = ProcessStatus::Waiting;
                                     process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
-                                    selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Datagram(erl_pid.clone())));
+                                    stage_cold_classic_birth_callback(&cold_effects, SelectedClassicPostlease::Datagram(erl_pid.clone()));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 PendingResidentMaterializationAttempt::ClassicDatagramPostlease(pending) => {
@@ -8361,7 +8477,7 @@ impl Scheduler {
                                     let process = active_kernel.process_mut();
                                     process.status = ProcessStatus::Waiting;
                                     process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
-                                    selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Datagram(erl_pid.clone())));
+                                    stage_cold_classic_birth_callback(&cold_effects, SelectedClassicPostlease::Datagram(erl_pid.clone()));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 PendingResidentMaterializationAttempt::PrimitiveConnectPostlease(pending) => {
@@ -8369,13 +8485,13 @@ impl Scheduler {
                                     let process = active_kernel.process_mut();
                                     process.status = ProcessStatus::Waiting;
                                     process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
-                                    selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Primitive(erl_pid.clone())));
+                                    stage_cold_classic_birth_callback(&cold_effects, SelectedClassicPostlease::Primitive(erl_pid.clone()));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 PendingResidentMaterializationAttempt::ProcessInfoProbePostlease(pending) => {
                                     task.pending_resident_materialization.set(Some(PendingResidentMaterialization::ProcessInfoProbe(pending)));
                                     active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                    selected_process_info_probe.replace(Some(erl_pid.clone()));
+                                    stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::ProcessInfoProbe, &erl_pid);
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 PendingResidentMaterializationAttempt::ProcessInfoProbeSignalYield => {
@@ -8387,7 +8503,10 @@ impl Scheduler {
                                     );
                                 }
                                 PendingResidentMaterializationAttempt::ProcessInfoProbeFatal { pending, failure } => {
-                                    selected_process_info_probe_retirement.replace(Some((erl_pid.clone(), pending)));
+                                    cold_effects
+                                        .borrow_mut()
+                                        .get_or_insert_with(ColdPostSlotEffects::alloc_boxed)
+                                        .process_info_probe_retirement = Some((erl_pid.clone(), pending));
                                     break (
                                         Err(InterpError::StatelessBifDispatchFailed(failure)),
                                         slot.take_default_message_wakes(), slot.take_default_signal_wakes(),
@@ -8404,13 +8523,13 @@ impl Scheduler {
                                         ProcessStatus::Waiting
                                     };
                                     process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
-                                    selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::PortHome(erl_pid.clone())));
+                                    stage_cold_classic_birth_callback(&cold_effects, SelectedClassicPostlease::PortHome(erl_pid.clone()));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 PendingResidentMaterializationAttempt::NativeSpawnPostlease(pending) => {
                                     task.pending_resident_materialization.set(Some(PendingResidentMaterialization::NativeSpawn(pending)));
                                     active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                    selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
+                                    stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::RootlessTraceCallback, &erl_pid);
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 PendingResidentMaterializationAttempt::ClassicBirthPostlease(pending) => {
@@ -8419,7 +8538,7 @@ impl Scheduler {
                                     let process = active_kernel.process_mut();
                                     process.status = ProcessStatus::Waiting;
                                     process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
-                                    selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Birth(erl_pid.clone())));
+                                    stage_cold_classic_birth_callback(&cold_effects, SelectedClassicPostlease::Birth(erl_pid.clone()));
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 PendingResidentMaterializationAttempt::SpawnPostpublication(containment) => {
@@ -8434,7 +8553,7 @@ impl Scheduler {
                                 }
                                 PendingResidentMaterializationAttempt::Retry(request) => {
                                     if matches!(&request, PendingResidentMaterialization::LocalSpawn(_)) {
-                                        selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
+                                        stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::RootlessTraceCallback, &erl_pid);
                                     }
                                     if matches!(
                                         &request,
@@ -8445,8 +8564,7 @@ impl Scheduler {
                                             .unwrap_or(0)
                                             .saturating_add(1)
                                             .max(1);
-                                        selected_receive_removal_retry
-                                            .replace(Some((erl_pid.clone(), attempt)));
+                                        stage_cold_retry_effect(&cold_effects, true, &erl_pid, attempt);
                                     }
                                     let awaiting_online = matches!(
                                         &request,
@@ -8520,7 +8638,7 @@ impl Scheduler {
                             let process = active_kernel.process_mut();
                             process.status = ProcessStatus::Waiting;
                             process.synchronous_port_call = true;
-                            selected_signal_service.replace(Some(erl_pid.clone()));
+                            stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SignalService, &erl_pid);
                             finish_slot!(RunResult::Waiting(erl_pid));
                         }
                         if task.interp.has_resident_yielding_bif() {
@@ -8707,13 +8825,16 @@ impl Scheduler {
                                     )
                                 )
                             {
-                                native_retirement.replace(Some((
+                                cold_effects
+                                    .borrow_mut()
+                                    .get_or_insert_with(ColdPostSlotEffects::alloc_boxed)
+                                    .native_retirement = Some((
                                     retirement,
                                     native_settlement.take().expect("published native outcome"),
                                     resuming_slot
                                         .as_ref()
                                         .map_or(0, |state| state.4),
-                                )));
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -9367,13 +9488,16 @@ impl Scheduler {
                                     )
                                 )
                             {
-                                native_retirement.replace(Some((
+                                cold_effects
+                                    .borrow_mut()
+                                    .get_or_insert_with(ColdPostSlotEffects::alloc_boxed)
+                                    .native_retirement = Some((
                                     retirement,
                                     native_settlement
                                         .take()
                                         .expect("published native context outcome"),
                                     slot_steps,
-                                )));
+                                ));
                                 break (
                                     Err(InterpError::Yielded {
                                         resume_ip: task.interp.ip,
@@ -9442,7 +9566,7 @@ impl Scheduler {
                                     | Err(InterpError::SelectedTraceSemanticService { .. })
                             )
                         {
-                            selected_receive_removal_retry.replace(Some((erl_pid.clone(), 0)));
+                            stage_cold_retry_effect(&cold_effects, true, &erl_pid, 0);
                         } else if !task.interp.has_active_resident_receive_candidate() {
                             let _ = active_kernel.complete_receive_removal_service();
                         }
@@ -9540,8 +9664,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = true;
-                                selected_lexical_semantic_retry
-                                    .replace(Some((erl_pid.clone(), attempt)));
+                                stage_cold_retry_effect(&cold_effects, false, &erl_pid, attempt);
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Err(InterpError::LexicalSemanticRootRequested {
@@ -9629,8 +9752,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = true;
-                                selected_lexical_semantic_retry
-                                    .replace(Some((erl_pid.clone(), attempt)));
+                                stage_cold_retry_effect(&cold_effects, false, &erl_pid, attempt);
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Err(InterpError::LexicalSemanticService {
@@ -9654,8 +9776,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = true;
-                                selected_lexical_semantic_retry
-                                    .replace(Some((erl_pid.clone(), attempt)));
+                                stage_cold_retry_effect(&cold_effects, false, &erl_pid, attempt);
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Err(InterpError::SelectedTraceSemanticService {
@@ -9735,8 +9856,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = true;
-                                selected_lexical_semantic_retry
-                                    .replace(Some((erl_pid.clone(), attempt)));
+                                stage_cold_retry_effect(&cold_effects, false, &erl_pid, attempt);
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Err(InterpError::LexicalSemanticFailure(_)) => {
@@ -9774,8 +9894,7 @@ impl Scheduler {
                                     0
                                 };
                                 active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                selected_receive_removal_retry
-                                    .replace(Some((erl_pid.clone(), attempt)));
+                                stage_cold_retry_effect(&cold_effects, true, &erl_pid, attempt);
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Ok(return_value) => {
@@ -9908,8 +10027,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = true;
-                                selected_lexical_semantic_retry
-                                    .replace(Some((erl_pid.clone(), attempt)));
+                                stage_cold_retry_effect(&cold_effects, false, &erl_pid, attempt);
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             crate::process_kernel::RunningMapUpdateSettlement::ExceptionFatal(
@@ -10077,7 +10195,7 @@ impl Scheduler {
                                         if allocation_retry {
                                             active_kernel.process_mut().status =
                                                 ProcessStatus::Waiting;
-                                            selected_nif_init_retry.replace(Some(erl_pid.clone()));
+                                            stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::NifInitRetry, &erl_pid);
                                             finish_slot!(RunResult::Waiting(erl_pid));
                                         }
                                         break (
@@ -10211,7 +10329,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
-                                selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::PortHome(erl_pid.clone())));
+                                stage_cold_classic_birth_callback(&cold_effects, SelectedClassicPostlease::PortHome(erl_pid.clone()));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             crate::process_kernel::RunningResidentSendSettlement::PrimitivePortConnect(pending) => {
@@ -10219,7 +10337,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
-                                selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Primitive(erl_pid.clone())));
+                                stage_cold_classic_birth_callback(&cold_effects, SelectedClassicPostlease::Primitive(erl_pid.clone()));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             crate::process_kernel::RunningResidentSendSettlement::Installed(
@@ -10421,8 +10539,7 @@ impl Scheduler {
                                             .unwrap_or(0)
                                             .saturating_add(1)
                                             .max(1);
-                                        selected_receive_removal_retry
-                                            .replace(Some((erl_pid.clone(), attempt)));
+                                        stage_cold_retry_effect(&cold_effects, true, &erl_pid, attempt);
                                         task.pending_resident_materialization.set(Some(
                                             PendingResidentMaterialization::ReceiveRemoval(pending),
                                         ));
@@ -10681,18 +10798,18 @@ impl Scheduler {
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::NativeSpawn(pending)) => {
                                 task.pending_resident_materialization.set(Some(PendingResidentMaterialization::NativeSpawn(pending)));
                                 active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
+                                stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::RootlessTraceCallback, &erl_pid);
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::LocalSpawn(pending)) => {
                                 task.pending_resident_materialization.set(Some(PendingResidentMaterialization::LocalSpawn(pending)));
-                                selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
+                                stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::RootlessTraceCallback, &erl_pid);
                                 finish_slot!(RunResult::Yielded(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::ProcessInfoProbe(pending)) => {
                                 task.pending_resident_materialization.set(Some(PendingResidentMaterialization::ProcessInfoProbe(pending)));
                                 active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                selected_process_info_probe.replace(Some(erl_pid.clone()));
+                                stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::ProcessInfoProbe, &erl_pid);
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedProcessBifSettlement::NameRegistry(pending)) => {
@@ -10929,7 +11046,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
-                                selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Primitive(erl_pid.clone())));
+                                stage_cold_classic_birth_callback(&cold_effects, SelectedClassicPostlease::Primitive(erl_pid.clone()));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::PortHome(pending)) => {
@@ -10938,7 +11055,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
-                                selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::PortHome(erl_pid.clone())));
+                                stage_cold_classic_birth_callback(&cold_effects, SelectedClassicPostlease::PortHome(erl_pid.clone()));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::ClassicBirth(pending)) => {
@@ -10947,7 +11064,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = process.busy_port_wait.is_none() && process.pending_trap.is_none();
-                                selected_classic_birth_callback.replace(Some(SelectedClassicPostlease::Birth(erl_pid.clone())));
+                                stage_cold_classic_birth_callback(&cold_effects, SelectedClassicPostlease::Birth(erl_pid.clone()));
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::Retry { request }) => {
@@ -10966,7 +11083,7 @@ impl Scheduler {
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::RootlessTrace(pending)) => {
                                 task.pending_resident_materialization.set(Some(
                                     PendingResidentMaterialization::RootlessTrace(pending)));
-                                selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
+                                stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::RootlessTraceCallback, &erl_pid);
                                 finish_slot!(RunResult::Yielded(erl_pid));
                             }
                             Ok(crate::process_kernel::RunningSelectedPortSettlement::Continue) => {
@@ -11081,8 +11198,10 @@ impl Scheduler {
                             )
                         {
                             Ok(Some(completion)) => {
-                                selected_introspect_retirement
-                                    .replace(Some((erl_pid.clone(), completion)));
+                                cold_effects
+                                    .borrow_mut()
+                                    .get_or_insert_with(ColdPostSlotEffects::alloc_boxed)
+                                    .introspect_retirement = Some((erl_pid.clone(), completion));
                                 if resume_target {
                                     active_kernel.process_mut().status = ProcessStatus::Waiting;
                                     active_kernel.with_resident_ops(
@@ -11099,7 +11218,7 @@ impl Scheduler {
                                 if active_kernel.required_inbox_prefix_ready()
                                     || !active_kernel.process().pending_introspect_is_empty()
                                 {
-                                    selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                    stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SystemTaskRetry, &erl_pid);
                                 }
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
@@ -11118,7 +11237,7 @@ impl Scheduler {
                                 } else {
                                     observed_status
                                 };
-                                selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SystemTaskRetry, &erl_pid);
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Err(
@@ -11148,7 +11267,7 @@ impl Scheduler {
                                     // barrier until owner-exit preparation can
                                     // conserve its reply and source carrier.
                                     active_kernel.process_mut().status = ProcessStatus::Waiting;
-                                    selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                    stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SystemTaskRetry, &erl_pid);
                                 }
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
@@ -11173,7 +11292,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = true;
-                                selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SystemTaskRetry, &erl_pid);
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Err(InterpError::ResidentInternalSystemTaskAdmissionFailed) => {
@@ -11188,7 +11307,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = true;
-                                selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SystemTaskRetry, &erl_pid);
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Err(InterpError::ResidentInternalSystemTaskServiceBoundary) => {
@@ -11203,7 +11322,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = true;
-                                selected_system_task_retry.replace(Some(erl_pid.clone()));
+                                stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SystemTaskRetry, &erl_pid);
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Err(InterpError::ResidentSignalServiceBoundary) => {
@@ -11220,7 +11339,7 @@ impl Scheduler {
                                 let process = active_kernel.process_mut();
                                 process.status = ProcessStatus::Waiting;
                                 process.synchronous_port_call = true;
-                                selected_signal_service.replace(Some(erl_pid.clone()));
+                                stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SignalService, &erl_pid);
                                 finish_slot!(RunResult::Waiting(erl_pid));
                             }
                             Err(InterpError::ResidentExceptionUnwindRequested { request }) => {
@@ -11357,14 +11476,19 @@ impl Scheduler {
                             dreamvm_interp::NativeLocalCallEntryMode::Direct,
                             "Direct entry stays in the original Dispatcher slot"
                         );
-                        native_step.replace(Some(request));
+                        cold_effects
+                            .borrow_mut()
+                            .get_or_insert_with(ColdPostSlotEffects::alloc_boxed)
+                            .native_step = Some(request);
                         Err(InterpError::Yielded {
                             resume_ip: task.interp.ip,
                         })
                     }
                     other => other,
                 };
-                if native_step.borrow().is_some() || native_retirement.borrow().is_some() {
+                if cold_effects.borrow().as_deref().is_some_and(|cold| {
+                    cold.native_step.is_some() || cold.native_retirement.is_some()
+                }) {
                     assert!(!active_kernel.has_selected_terminal());
                     assert!(!resuming_gc);
                     assert!(matches!(&post_effect, PostBeamSlotEffect::None));
@@ -11373,18 +11497,21 @@ impl Scheduler {
                     if let Some(seat) = gc_retry_seat.take() {
                         slot.pending_profile_events.restore_gc_retry_seat(seat);
                     }
-                    let slot_steps = native_step
-                        .borrow()
+                    let mut cold_guard = cold_effects.borrow_mut();
+                    let cold = cold_guard
+                        .as_deref_mut()
+                        .expect("checked cold effects exist");
+                    let slot_steps = cold
+                        .native_step
                         .as_ref()
                         .map(|request| request.slot_steps())
                         .or_else(|| {
-                            native_retirement
-                                .borrow()
+                            cold.native_retirement
                                 .as_ref()
                                 .map(|(_, _, steps)| *steps)
                         })
                         .unwrap_or_else(|| slot_steps.get());
-                    next_same_slot.replace(Some((
+                    cold.next_same_slot = Some((
                         erl_pid.clone(),
                         active_kernel.schedule_resident_address(),
                         schedule_trace_armed,
@@ -11395,7 +11522,7 @@ impl Scheduler {
                         slot_steps,
                         zero_charge_lexical_root_admissions,
                         pre_long_schedule_mfa.clone(),
-                    )));
+                    ));
                     restore_origin.set(true);
                     return (RunResult::Yielded(erl_pid), post_effect);
                 }
@@ -11416,15 +11543,17 @@ impl Scheduler {
                         .interp
                         .take_resident_code_mutation_retirement()
                         .expect("the cleanup stop retains its exact immutable cohort");
-                    assert!(selected_nif_init_retirement.borrow().is_none());
-                    selected_nif_init_retirement.replace(Some((erl_pid.clone(), retirement)));
+                    let mut cold_guard = cold_effects.borrow_mut();
+                    let cold = cold_guard.get_or_insert_with(ColdPostSlotEffects::alloc_boxed);
+                    assert!(cold.nif_init_retirement.is_none());
+                    cold.nif_init_retirement = Some((erl_pid.clone(), retirement));
                     if let Some(seat) = gc_retry_seat.take() {
                         slot.pending_profile_events.restore_gc_retry_seat(seat);
                     }
                     let prior_elapsed = resuming_slot
                         .as_ref()
                         .map_or(std::time::Duration::ZERO, |state| state.3);
-                    next_same_slot.replace(Some((
+                    cold.next_same_slot = Some((
                         erl_pid.clone(),
                         active_kernel.schedule_resident_address(),
                         schedule_trace_armed,
@@ -11432,7 +11561,7 @@ impl Scheduler {
                         slot_steps.get(),
                         zero_charge_lexical_root_admissions,
                         pre_long_schedule_mfa.clone(),
-                    )));
+                    ));
                     #[cfg(feature = "scoped-transaction-jit")]
                     retiring_completed_source.set(
                         completed_source
@@ -11548,11 +11677,17 @@ impl Scheduler {
                     // `erts_system_monitor_long_schedule` after each process context-out.
                     // The `in_fp` / `out_fp` MFA pointers are used for `{in,...}/{out,...}`;
                     // DREAM captures `in` at schedule-in and `out` at schedule-out.
-                    emit_slot_long_schedule!(
-                        long_schedule_timing_on.then_some(slot_elapsed).flatten(),
-                        pre_long_schedule_mfa,
-                        post_long_schedule_mfa
-                    );
+                    if let Some(elapsed) = long_schedule_timing_on.then_some(slot_elapsed).flatten() {
+                        emit_slot_long_schedule(
+                            &slot.env.vm_registries,
+                            active_kernel.identity_domain(),
+                            active_kernel.system_monitor_sender(),
+                            &erl_pid,
+                            elapsed,
+                            &pre_long_schedule_mfa,
+                            &post_long_schedule_mfa,
+                        );
+                    }
 
                     // system_monitor({long_message_queue, {Off, On}}) hook (observability O3).
                     //
@@ -12406,7 +12541,7 @@ impl Scheduler {
                             .complete_running_selected_system_gc(task, &mut heap_scope)
                             .is_err()
                     {
-                        selected_system_task_retry.replace(Some(erl_pid.clone()));
+                        stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SystemTaskRetry, &erl_pid);
                     }
 
                     // A successful system-GC notification is causally after the
@@ -12593,42 +12728,40 @@ impl Scheduler {
                     }
                 }
 
-                collect_slot_retirements(
-                    &mut task.interp,
-                    &erl_pid,
-                    &selected_on_load_trace_retirement,
-                    &selected_ets_clear_retirement,
-                    &selected_ets_candidate_retirement,
-                    &selected_nif_init_retirement,
-                );
-                if matches!(
-                    task.pending_resident_materialization.as_ref(),
-                    Some(
+                collect_slot_retirements(&mut task.interp, &erl_pid, &cold_effects);
+                if let Some(pending) = task.pending_resident_materialization.as_ref() {
+                    match pending {
                         crate::task::PendingResidentMaterialization::CallTrace(_)
-                            | crate::task::PendingResidentMaterialization::ExceptionFrom(_)
-                    )
-                ) {
-                    selected_call_trace_callback.replace(Some(erl_pid.clone()));
-                }
-                if matches!(
-                    task.pending_resident_materialization.as_ref(),
-                    Some(crate::task::PendingResidentMaterialization::Send(_))
-                ) {
-                    selected_send_trace_callback.replace(Some(erl_pid.clone()));
-                }
-                if matches!(
-                    task.pending_resident_materialization.as_ref(),
-                    Some(crate::task::PendingResidentMaterialization::RootlessTrace(
-                        _
-                    ))
-                ) {
-                    selected_rootless_trace_callback.replace(Some(erl_pid.clone()));
-                }
-                if matches!(
-                    task.pending_resident_materialization.as_ref(),
-                    Some(crate::task::PendingResidentMaterialization::NameRegistry(_))
-                ) {
-                    selected_name_trace_callback.replace(Some(erl_pid.clone()));
+                        | crate::task::PendingResidentMaterialization::ExceptionFrom(_) => {
+                            stage_cold_pid_effect(
+                                &cold_effects,
+                                ColdPidEffectKind::CallTraceCallback,
+                                &erl_pid,
+                            );
+                        }
+                        crate::task::PendingResidentMaterialization::Send(_) => {
+                            stage_cold_pid_effect(
+                                &cold_effects,
+                                ColdPidEffectKind::SendTraceCallback,
+                                &erl_pid,
+                            );
+                        }
+                        crate::task::PendingResidentMaterialization::RootlessTrace(_) => {
+                            stage_cold_pid_effect(
+                                &cold_effects,
+                                ColdPidEffectKind::RootlessTraceCallback,
+                                &erl_pid,
+                            );
+                        }
+                        crate::task::PendingResidentMaterialization::NameRegistry(_) => {
+                            stage_cold_pid_effect(
+                                &cold_effects,
+                                ColdPidEffectKind::NameTraceCallback,
+                                &erl_pid,
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 let slot_result = match result {
                     Ok(_return_value) => {
@@ -12716,10 +12849,12 @@ impl Scheduler {
                         }
                         if task.pending_resident_materialization.is_none()
                             && active_kernel.process().pending_trap.is_none()
-                            && selected_call_trace_callback.borrow().is_none()
-                            && selected_send_trace_callback.borrow().is_none()
-                            && selected_name_trace_callback.borrow().is_none()
-                            && selected_rootless_trace_callback.borrow().is_none()
+                            && cold_effects.borrow().as_deref().is_none_or(|cold| {
+                                cold.call_trace_callback.is_none()
+                                    && cold.send_trace_callback.is_none()
+                                    && cold.name_trace_callback.is_none()
+                                    && cold.rootless_trace_callback.is_none()
+                            })
                         {
                             task.pending_resident_materialization
                                 .release_empty_to_spare(
@@ -12782,10 +12917,12 @@ impl Scheduler {
                         }
                         if task.pending_resident_materialization.is_none()
                             && active_kernel.process().pending_trap.is_none()
-                            && selected_call_trace_callback.borrow().is_none()
-                            && selected_send_trace_callback.borrow().is_none()
-                            && selected_name_trace_callback.borrow().is_none()
-                            && selected_rootless_trace_callback.borrow().is_none()
+                            && cold_effects.borrow().as_deref().is_none_or(|cold| {
+                                cold.call_trace_callback.is_none()
+                                    && cold.send_trace_callback.is_none()
+                                    && cold.name_trace_callback.is_none()
+                                    && cold.rootless_trace_callback.is_none()
+                            })
                         {
                             task.pending_resident_materialization
                                 .release_empty_to_spare(
@@ -12967,9 +13104,9 @@ impl Scheduler {
                             continuation,
                         );
                         if active_kernel.has_required_inbox_prefix() {
-                            selected_signal_service.replace(Some(erl_pid.clone()));
+                            stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SignalService, &erl_pid);
                         } else if active_kernel.process().has_pending_signals() {
-                            selected_system_task_retry.replace(Some(erl_pid.clone()));
+                            stage_cold_pid_effect(&cold_effects, ColdPidEffectKind::SystemTaskRetry, &erl_pid);
                         }
                         parked
                     }
@@ -13073,49 +13210,101 @@ impl Scheduler {
                         RunResult::Exited(erl_pid, crate::SchedulerExitReason::Normal, result)
                     }
                     Err(other_err) => {
-                        // Interpreter fault (framework invariant violation).
-                        // Fail fast per docs/stewardship/resilience.md.
-                        let dispatch_module = task
-                            .interp
-                            .current_dispatch_activated_module()
-                            .map(|module| module.module().module_name().as_str().to_string());
-                        let entry_module = task
-                            .interp
-                            .module
-                            .as_ref()
-                            .map(|module| module.module().module_name().as_str().to_string());
-                        let active_module = task.interp.current_dispatch_activated_module();
-                        let instr_desc = active_module
-                            .and_then(|module| module.module().instructions.get(task.interp.ip))
-                            .map(|instruction| format!("{instruction:?}"))
-                            .unwrap_or_else(|| "<no-instr>".into());
-                        let ip = task.interp.ip;
-                        let y_stack_len = task.interp.y_top;
-                        let call_depth = task.interp.call_stack.len();
-                        panic!(
-                            "interpreter fault in process {:?} at ip={ip} dispatch_module={:?} entry_module={:?} y_stack_len={y_stack_len} call_depth={call_depth} instr={instr_desc}: {:?}",
-                            erl_pid, dispatch_module, entry_module, other_err
-                        );
+                        report_interpreter_fault(task, &erl_pid, other_err);
                     }
                 };
-
-                if active_kernel.has_selected_terminal() {
-                    // Some selected terminal paths finish through the common
-                    // slot tail instead of `finish_slot!`. A receive candidate
-                    // sampled earlier in this same slot cannot outlive that
-                    // terminal selection: post-slot Service nomination would
-                    // otherwise try to re-lease the resident after its directory
-                    // generation has entered Closing.
-                    selected_receive_removal_retry.replace(None);
+                run_epilogue = false;
+                slot_result
+                };
+                finish_turn_classification!();
+                if run_epilogue {
+                    if let Some(pending) = task.pending_resident_materialization.as_ref() {
+                        let pid = &active_kernel.process().pid;
+                        match pending {
+                            crate::task::PendingResidentMaterialization::Send(_) => {
+                                stage_cold_pid_effect(
+                                    &cold_effects,
+                                    ColdPidEffectKind::SendTraceCallback,
+                                    pid,
+                                );
+                            }
+                            crate::task::PendingResidentMaterialization::CallTrace(_)
+                            | crate::task::PendingResidentMaterialization::ExceptionFrom(_) => {
+                                stage_cold_pid_effect(
+                                    &cold_effects,
+                                    ColdPidEffectKind::CallTraceCallback,
+                                    pid,
+                                );
+                            }
+                            crate::task::PendingResidentMaterialization::RootlessTrace(_) => {
+                                stage_cold_pid_effect(
+                                    &cold_effects,
+                                    ColdPidEffectKind::RootlessTraceCallback,
+                                    pid,
+                                );
+                            }
+                            crate::task::PendingResidentMaterialization::NameRegistry(_) => {
+                                stage_cold_pid_effect(
+                                    &cold_effects,
+                                    ColdPidEffectKind::NameTraceCallback,
+                                    pid,
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    collect_slot_retirements(
+                        &mut task.interp,
+                        &active_kernel.process().pid,
+                        &cold_effects,
+                    );
+                    if schedule_trace_armed {
+                        selected_schedule_out_retained.set(slot.retain_schedule_out(
+                            &active_kernel,
+                            task,
+                            resuming_incident,
+                        ));
+                    }
+                    if task.process_apply_parent.as_ref().is_some_and(|parent| {
+                        matches!(
+                            parent[0].result,
+                            Some(crate::task::ProcessApplySettlement::Terminal { .. })
+                        )
+                    }) {
+                        clear_cold_receive_removal_retry(&cold_effects);
+                        if matches!(&post_effect, PostBeamSlotEffect::None) {
+                            post_effect = PostBeamSlotEffect::ApplyResult {
+                                pid: active_kernel.process().pid.clone(),
+                                result: OwnedTerm::portable_nil(),
+                            };
+                        } else {
+                            assert!(
+                                matches!(&post_effect, PostBeamSlotEffect::ApplyResult { .. }),
+                                "a terminal parent retains only its original restore effect"
+                            );
+                        }
+                    }
+                    if let Some(seat) = gc_retry_seat.take() {
+                        slot.pending_profile_events.restore_gc_retry_seat(seat);
+                    }
                 }
-                if active_kernel.has_selected_terminal()
-                    && let Some(effect) = task.take_on_load_terminal_effect(if on_load_returned {
+                if active_kernel.has_selected_terminal() {
+                    // A receive candidate can request post-slot
+                    // removal before the same iteration selects this
+                    // resident's terminal. The terminal owns the
+                    // resident from here on, so no later Service may
+                    // re-lease its closing directory generation.
+                    clear_cold_receive_removal_retry(&cold_effects);
+                    if let Some(effect) = task.take_on_load_terminal_effect(if on_load_returned {
                         crate::task::OnLoadCoordinatorTerminalOutcome::Returned
                     } else {
                         crate::task::OnLoadCoordinatorTerminalOutcome::Terminated
-                    })
-                {
-                    on_load_terminal_effect.replace(Some(effect));
+                    }) {
+                        cold_effects
+                            .borrow_mut()
+                            .get_or_insert_with(ColdPostSlotEffects::alloc_boxed)
+                            .on_load_terminal_effect = Some(effect);
+                    }
                 }
                 selected_gc_start_trace.set(
                     active_kernel
@@ -13124,7 +13313,6 @@ impl Scheduler {
                         .and_then(|seat| seat[0].as_ref())
                         .is_some_and(PendingGc::has_trace),
                 );
-                finish_turn_classification!();
                 fold_slot_reductions!();
                 if selected_turn_completion.get() == crate::BeamTurnCompletion::ScheduleOut
                     || active_kernel.has_selected_terminal()
@@ -13179,84 +13367,32 @@ impl Scheduler {
             if let Some((pid, retirement)) = selected_fitting_send_retirement.borrow_mut().take()
                 && let Err(incident) = retirement.retire()
             {
-                same_slot_incident
-                    .get_or_insert(crate::PendingSelectedSlotIncident::new(pid, incident));
+                same_slot_incident.get_or_insert_with(|| {
+                    Box::new(crate::PendingSelectedSlotIncident::new(pid, incident))
+                });
             }
-            if let Some(mut continuation) = next_same_slot.borrow_mut().take() {
-                if let Err(incident) = kernel.retire_marked_native_callers(&continuation.0) {
-                    same_slot_incident.get_or_insert(crate::PendingSelectedSlotIncident::new(
-                        continuation.0.clone(),
-                        incident,
-                    ));
-                }
-                if let Some(request) = native_step.borrow_mut().take() {
-                    assert!(matches!(&driven, Ok(Some(_))));
-                    let scope = process_accounting.enter();
-                    let timing_on = dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(
-                        &query_environment.vm_registries,
-                    );
-                    let started = timing_on.then(std::time::Instant::now);
-                    continuation.4 = request.slot_steps();
-                    let outcome = kernel
-                        .drive_native_local_call(
-                            &continuation.0,
-                            continuation.1,
-                            query_environment,
-                            request,
-                            &mut continuation.5,
-                        )
-                        .expect("a native boundary retains its exact selected resident");
-                    drop(scope);
-                    if let Some(started) = started {
-                        continuation.3 += started.elapsed();
-                    }
-                    same_slot_native_settlement = settle_restored_native_outcome(
-                        outcome,
-                        &continuation.0,
-                        &mut same_slot_incident,
-                    );
-                    same_slot = Some(continuation);
-                    continue;
-                }
-                if let Some((retirement, outcome, _slot_steps)) =
-                    native_retirement.borrow_mut().take()
-                {
-                    assert!(matches!(&driven, Ok(Some(_))));
-                    if let Err(incident) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retirement)))
-                    {
-                        same_slot_incident.get_or_insert(crate::PendingSelectedSlotIncident::new(
-                            continuation.0.clone(),
-                            incident,
-                        ));
-                    }
-                    same_slot_native_settlement = settle_restored_native_outcome(
-                        outcome,
-                        &continuation.0,
-                        &mut same_slot_incident,
-                    );
-                    same_slot = Some(continuation);
-                    continue;
-                }
-                assert!(
+            let mut cold_effects = cold_effects.into_inner();
+            if cold_effects
+                .as_deref()
+                .is_some_and(|cold| cold.next_same_slot.is_some())
+            {
+                let cold = cold_effects
+                    .as_deref_mut()
+                    .expect("checked cold effects exist");
+                let continuation = settle_cold_next_same_slot(
+                    kernel,
+                    query_environment,
+                    &process_accounting,
                     matches!(&driven, Ok(Some(_))),
-                    "the exact selected lease restores before source retirement"
+                    cold,
+                    &mut same_slot_incident,
+                    &mut same_slot_native_settlement,
                 );
-                let (_, retirement) = selected_nif_init_retirement
-                    .borrow_mut()
-                    .take()
-                    .expect("a restored cleanup stop retains one source receipt");
-                // drive_selected_beam consumed restore_origin. No Store lease,
-                // resident loan, heap projection or code guard remains here.
-                if let Err(incident) = retirement.retire() {
-                    same_slot_incident.get_or_insert(crate::PendingSelectedSlotIncident::new(
-                        continuation.0.clone(),
-                        incident,
-                    ));
-                }
                 #[cfg(feature = "scoped-transaction-jit")]
-                if same_slot_incident.is_none() {
-                    same_slot_completed_source = retiring_completed_source.take();
+                if same_slot_incident.is_none()
+                    && let Some(source) = retiring_completed_source.take()
+                {
+                    same_slot_completed_source = Some(source);
                 }
                 same_slot = Some(continuation);
                 continue;
@@ -13279,49 +13415,6 @@ impl Scheduler {
                 Err(error) => panic!("resident Store dequeue failed: {error:?}"),
             };
 
-            // The target request cannot be retired or its continuation run
-            // until its detached result has acquired ordinary message roots.
-            // Refusal restores the same first request before later lifecycle
-            // effects, without publishing a partial reply.
-            if let Some((pid, completion)) = selected_introspect_retirement.borrow_mut().take() {
-                match self
-                    .kernel
-                    .prepare_selected_introspect_completion(&pid, completion)
-                {
-                    Ok(completion) => {
-                        let settled = self.kernel.with_resident_owner(|owner| {
-                            crate::process_kernel::commit_selected_introspect_completion(
-                                owner, completion,
-                            )
-                        });
-                        if let Err(incident) = settled {
-                            self.terminate_process_immediately_with_incident(
-                                &pid,
-                                ExitReason::SystemLimit,
-                                incident,
-                            );
-                        }
-                    }
-                    Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Retry) => {
-                        self.nominate_selected_resident_service(&pid, 0);
-                    }
-                    Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Fatal) => {
-                        self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
-                    }
-                    Err(
-                        crate::process_kernel::SelectedIntrospectTargetBuildFailure::Contained(
-                            incident,
-                        ),
-                    ) => {
-                        self.terminate_process_immediately_with_incident(
-                            &pid,
-                            ExitReason::SystemLimit,
-                            incident,
-                        );
-                    }
-                }
-            }
-
             // Frame materialization and crossed-frame cancellation only mark
             // the original parked controls. Take each owner through the Task,
             // restore that short task loan, then retire its executable lease.
@@ -13343,201 +13436,23 @@ impl Scheduler {
                 );
             }
 
-            // Atomic clear retains both source snapshot and displaced version
-            // until the exact running lease and resident borrow have ended.
-            if let Some((pid, retirement)) = selected_ets_clear_retirement.borrow_mut().take() {
-                let (token, result) = retirement.retire_and_reuse();
-                let returned = match self.kernel.restore_selected_ets_retirement_token(
-                    &pid,
-                    driven.prepared_terminal.as_ref(),
-                    token,
-                ) {
-                    Ok(token) => token,
-                    Err((error, token)) => {
-                        // The token is empty and retains no user owner. It
-                        // leaves this short lease through the typed return.
-                        drop(token);
-                        if let Err(incident) = result {
-                            std::panic::resume_unwind(incident);
-                        }
-                        panic!("ETS cleanup token membership restoration failed: {error:?}");
-                    }
-                };
-                // A completed/closed holder does not need the empty admission.
-                drop(returned);
-                if let Err(incident) = result {
-                    self.terminate_process_immediately_with_incident(
-                        &pid,
-                        ExitReason::SystemLimit,
-                        incident,
-                    );
-                }
-            }
-
-            // The original detached row pins evaluator aliases until the
-            // exact running lease has ended. Retire it before any later row
-            // service or callback can run, including on terminal outcomes.
-            if let Some((pid, retirement)) = selected_ets_candidate_retirement.borrow_mut().take()
-                && let Err(incident) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retirement)))
-            {
-                self.terminate_process_immediately_with_incident(
-                    &pid,
-                    ExitReason::SystemLimit,
-                    incident,
-                );
-            }
-
-            if let Some((pid, retirement)) = selected_on_load_trace_retirement.borrow_mut().take()
-                && let Err(incident) = retirement.retire()
-            {
-                self.terminate_process_immediately_with_incident(
-                    &pid,
-                    ExitReason::SystemLimit,
-                    incident,
-                );
-            }
-
-            if let Some((pid, retirement)) = selected_nif_init_retirement.borrow_mut().take()
-                && let Err(incident) = retirement.retire()
-            {
-                self.terminate_process_immediately_with_incident(
-                    &pid,
-                    ExitReason::SystemLimit,
-                    incident,
-                );
-            }
-
-            if let Some(pid) = selected_call_trace_callback.borrow_mut().take() {
-                self.drive_selected_call_trace_callback(&pid);
-            }
-
-            if let Some(pid) = selected_send_trace_callback.borrow_mut().take() {
-                self.drive_selected_send_trace_callback(&pid);
-            }
-
-            if let Some((pid, pending)) = selected_process_info_probe_retirement.borrow_mut().take()
-                && let Err(incident) = pending.retire()
-            {
-                self.terminate_process_immediately_with_incident(
-                    &pid,
-                    ExitReason::SystemLimit,
-                    incident,
-                );
-            }
-            if let Some(pid) = selected_process_info_probe.borrow_mut().take() {
-                self.kernel.advance_process_info_probe(
-                    &pid,
-                    &self.env.bifs.process_bif_table,
-                    &self.io.port_table,
-                );
-            }
-
-            if let Some(callback) = selected_classic_birth_callback.borrow_mut().take() {
-                let (pid, progress) = match callback {
-                    SelectedClassicPostlease::PortHome(pid) => {
-                        let progress = if let Some(source) = self
-                            .kernel
-                            .take_immediate_selected_port_command(&pid, &self.io.port_table)
-                        {
-                            self.apply_original_home_port_request(source);
-                            Some(Ok(false))
-                        } else {
-                            self.kernel
-                                .advance_selected_port_home(&pid, &mut self.io.port_table)
-                        };
-                        (pid, progress)
-                    }
-                    SelectedClassicPostlease::Primitive(pid) => {
-                        let progress = self.kernel.advance_selected_primitive_port_connect(&pid);
-                        (pid, progress)
-                    }
-                    SelectedClassicPostlease::Birth(pid) => {
-                        let progress = self.kernel.advance_selected_classic_birth(
-                            &pid,
-                            &mut self.io.port_table,
-                            Arc::clone(&self.env.inet_monitor_registry),
-                        );
-                        (pid, progress)
-                    }
-                    SelectedClassicPostlease::Datagram(pid) => {
-                        let progress = self.kernel.advance_selected_classic_datagram(&pid);
-                        (pid, progress)
-                    }
-                };
-                match progress {
-                    Some(Ok(true)) => self.nominate_selected_lexical_semantic_service(&pid, 0),
-                    Some(Err(incident)) => self.terminate_process_immediately_with_incident(
-                        &pid,
-                        ExitReason::SystemLimit,
-                        incident,
-                    ),
-                    Some(Ok(false)) | None => {}
-                }
-            }
-
-            if let Some(pid) = selected_rootless_trace_callback.borrow_mut().take() {
-                let completion = self
-                    .kernel
-                    .advance_selected_native_spawn(&pid, self.env.as_ref())
-                    .or_else(|| {
-                        self.kernel
-                            .advance_selected_local_spawn(&pid, &mut self.io.port_table)
-                    });
-                match completion.or_else(|| {
-                    self.kernel
-                        .advance_selected_rootless_trace(&pid, &mut self.io.port_table)
-                }) {
-                    Some(Ok(true)) => self.nominate_selected_resident_service(&pid, 0),
-                    Some(Err(incident)) => self.terminate_process_immediately_with_incident(
-                        &pid,
-                        ExitReason::SystemLimit,
-                        incident,
-                    ),
-                    Some(Ok(false)) | None => {}
-                }
-            }
-
-            if let Some(pid) = selected_name_trace_callback.borrow_mut().take() {
-                self.drive_selected_name_trace_callback(&pid);
-            }
             if let Some(delay) = driven.owner_exit_retry_delay_ms {
                 self.schedule_timer_wake(delay);
             }
 
-            if let Some((pid, incident)) = selected_system_task_containment.borrow_mut().take() {
-                self.terminate_process_immediately_with_incident(
-                    &pid,
-                    ExitReason::SystemLimit,
-                    incident,
-                );
-            }
-
-            if let Some(pid) = selected_system_task_retry.borrow_mut().take() {
-                self.nominate_selected_resident_service(&pid, 0);
-            }
-            if let Some(pid) = selected_nif_init_retry.borrow_mut().take() {
-                self.nominate_selected_resident_service(&pid, 1);
-            }
-
-            if let Some((pid, attempt)) = selected_lexical_semantic_retry.borrow_mut().take() {
-                self.nominate_selected_lexical_semantic_service(&pid, attempt);
-            }
-
-            if let Some((pid, attempt)) = selected_receive_removal_retry.borrow_mut().take() {
-                self.nominate_selected_receive_removal_service(&pid, attempt);
-            }
-
-            if let Some(pid) = selected_signal_service.borrow_mut().take() {
-                self.nominate_selected_resident_service(&pid, 0);
-            }
+            let on_load_effect = if let Some(mut cold) = cold_effects {
+                self.settle_cold_post_slot_effects(&mut cold, driven.prepared_terminal.as_ref());
+                cold.on_load_terminal_effect.take()
+            } else {
+                None
+            };
 
             let completed = crate::PendingSelectedCompletedSlot {
                 turn_completion: selected_turn_completion.get(),
                 driven,
-                on_load_effect: on_load_terminal_effect.borrow_mut().take(),
+                on_load_effect,
                 gc_start_trace_pending: selected_gc_start_trace.get(),
-                cleanup_incident: same_slot_incident.take(),
+                cleanup_incident: same_slot_incident.take().map(|b| *b),
             };
             if selected_schedule_out_retained.get() || completed.cleanup_incident.is_some() {
                 self.pending_profile_events.push_completed_slot(completed);
@@ -13551,6 +13466,241 @@ impl Scheduler {
                 return self.finish_selected_system_slot(completed);
             }
             return self.finish_selected_system_slot(completed);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn settle_cold_post_slot_effects(
+        &mut self,
+        cold: &mut ColdPostSlotEffects,
+        prepared_terminal: Option<&crate::process_kernel::PreparedSelectedResidentTerminal>,
+    ) {
+        // The target request cannot be retired or its continuation run
+        // until its detached result has acquired ordinary message roots.
+        // Refusal restores the same first request before later lifecycle
+        // effects, without publishing a partial reply.
+        if let Some((pid, completion)) = cold.introspect_retirement.take() {
+            match self
+                .kernel
+                .prepare_selected_introspect_completion(&pid, completion)
+            {
+                Ok(completion) => {
+                    let settled = self.kernel.with_resident_owner(|owner| {
+                        crate::process_kernel::commit_selected_introspect_completion(
+                            owner, completion,
+                        )
+                    });
+                    if let Err(incident) = settled {
+                        self.terminate_process_immediately_with_incident(
+                            &pid,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                    }
+                }
+                Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Retry) => {
+                    self.nominate_selected_resident_service(&pid, 0);
+                }
+                Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Fatal) => {
+                    self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
+                }
+                Err(crate::process_kernel::SelectedIntrospectTargetBuildFailure::Contained(
+                    incident,
+                )) => {
+                    self.terminate_process_immediately_with_incident(
+                        &pid,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                }
+            }
+        }
+
+        // Atomic clear retains both source snapshot and displaced version
+        // until the exact running lease and resident borrow have ended.
+        if let Some((pid, retirement)) = cold.ets_clear_retirement.take() {
+            let (token, result) = retirement.retire_and_reuse();
+            let returned = match self.kernel.restore_selected_ets_retirement_token(
+                &pid,
+                prepared_terminal,
+                token,
+            ) {
+                Ok(token) => token,
+                Err((error, token)) => {
+                    // The token is empty and retains no user owner. It
+                    // leaves this short lease through the typed return.
+                    drop(token);
+                    if let Err(incident) = result {
+                        std::panic::resume_unwind(incident);
+                    }
+                    panic!("ETS cleanup token membership restoration failed: {error:?}");
+                }
+            };
+            // A completed/closed holder does not need the empty admission.
+            drop(returned);
+            if let Err(incident) = result {
+                self.terminate_process_immediately_with_incident(
+                    &pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+            }
+        }
+
+        // The original detached row pins evaluator aliases until the
+        // exact running lease has ended. Retire it before any later row
+        // service or callback can run, including on terminal outcomes.
+        if let Some((pid, retirement)) = cold.ets_candidate_retirement.take()
+            && let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retirement)))
+        {
+            self.terminate_process_immediately_with_incident(
+                &pid,
+                ExitReason::SystemLimit,
+                incident,
+            );
+        }
+
+        if let Some((pid, retirement)) = cold.on_load_trace_retirement.take()
+            && let Err(incident) = retirement.retire()
+        {
+            self.terminate_process_immediately_with_incident(
+                &pid,
+                ExitReason::SystemLimit,
+                incident,
+            );
+        }
+
+        if let Some((pid, retirement)) = cold.nif_init_retirement.take()
+            && let Err(incident) = retirement.retire()
+        {
+            self.terminate_process_immediately_with_incident(
+                &pid,
+                ExitReason::SystemLimit,
+                incident,
+            );
+        }
+
+        if let Some(pid) = cold.call_trace_callback.take() {
+            self.drive_selected_call_trace_callback(&pid);
+        }
+
+        if let Some(pid) = cold.send_trace_callback.take() {
+            self.drive_selected_send_trace_callback(&pid);
+        }
+
+        if let Some((pid, pending)) = cold.process_info_probe_retirement.take()
+            && let Err(incident) = pending.retire()
+        {
+            self.terminate_process_immediately_with_incident(
+                &pid,
+                ExitReason::SystemLimit,
+                incident,
+            );
+        }
+        if let Some(pid) = cold.process_info_probe.take() {
+            self.kernel.advance_process_info_probe(
+                &pid,
+                &self.env.bifs.process_bif_table,
+                &self.io.port_table,
+            );
+        }
+
+        if let Some(callback) = cold.classic_birth_callback.take() {
+            let (pid, progress) = match callback {
+                SelectedClassicPostlease::PortHome(pid) => {
+                    let progress = if let Some(source) = self
+                        .kernel
+                        .take_immediate_selected_port_command(&pid, &self.io.port_table)
+                    {
+                        self.apply_original_home_port_request(source);
+                        Some(Ok(false))
+                    } else {
+                        self.kernel
+                            .advance_selected_port_home(&pid, &mut self.io.port_table)
+                    };
+                    (pid, progress)
+                }
+                SelectedClassicPostlease::Primitive(pid) => {
+                    let progress = self.kernel.advance_selected_primitive_port_connect(&pid);
+                    (pid, progress)
+                }
+                SelectedClassicPostlease::Birth(pid) => {
+                    let progress = self.kernel.advance_selected_classic_birth(
+                        &pid,
+                        &mut self.io.port_table,
+                        Arc::clone(&self.env.inet_monitor_registry),
+                    );
+                    (pid, progress)
+                }
+                SelectedClassicPostlease::Datagram(pid) => {
+                    let progress = self.kernel.advance_selected_classic_datagram(&pid);
+                    (pid, progress)
+                }
+            };
+            match progress {
+                Some(Ok(true)) => self.nominate_selected_lexical_semantic_service(&pid, 0),
+                Some(Err(incident)) => self.terminate_process_immediately_with_incident(
+                    &pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                ),
+                Some(Ok(false)) | None => {}
+            }
+        }
+
+        if let Some(pid) = cold.rootless_trace_callback.take() {
+            let completion = self
+                .kernel
+                .advance_selected_native_spawn(&pid, self.env.as_ref())
+                .or_else(|| {
+                    self.kernel
+                        .advance_selected_local_spawn(&pid, &mut self.io.port_table)
+                });
+            match completion.or_else(|| {
+                self.kernel
+                    .advance_selected_rootless_trace(&pid, &mut self.io.port_table)
+            }) {
+                Some(Ok(true)) => self.nominate_selected_resident_service(&pid, 0),
+                Some(Err(incident)) => self.terminate_process_immediately_with_incident(
+                    &pid,
+                    ExitReason::SystemLimit,
+                    incident,
+                ),
+                Some(Ok(false)) | None => {}
+            }
+        }
+
+        if let Some(pid) = cold.name_trace_callback.take() {
+            self.drive_selected_name_trace_callback(&pid);
+        }
+
+        if let Some((pid, incident)) = cold.system_task_containment.take() {
+            self.terminate_process_immediately_with_incident(
+                &pid,
+                ExitReason::SystemLimit,
+                incident,
+            );
+        }
+
+        if let Some(pid) = cold.system_task_retry.take() {
+            self.nominate_selected_resident_service(&pid, 0);
+        }
+        if let Some(pid) = cold.nif_init_retry.take() {
+            self.nominate_selected_resident_service(&pid, 1);
+        }
+
+        if let Some((pid, attempt)) = cold.lexical_semantic_retry.take() {
+            self.nominate_selected_lexical_semantic_service(&pid, attempt);
+        }
+
+        if let Some((pid, attempt)) = cold.receive_removal_retry.take() {
+            self.nominate_selected_receive_removal_service(&pid, attempt);
+        }
+
+        if let Some(pid) = cold.signal_service.take() {
+            self.nominate_selected_resident_service(&pid, 0);
         }
     }
 

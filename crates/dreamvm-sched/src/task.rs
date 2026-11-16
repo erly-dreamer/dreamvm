@@ -4537,6 +4537,7 @@ impl Task {
     /// boundary. An absent workspace is significant: the first semantic
     /// instruction must run far enough to request fallible workspace
     /// preparation from the scheduler.
+    #[inline]
     pub(crate) fn with_optional_lexical_semantic_workspace<R, F>(&mut self, lend: F) -> R
     where
         F: for<'scope> FnOnce(
@@ -4557,6 +4558,7 @@ impl Task {
         lend(interp, workspace, module)
     }
 
+    #[inline(always)]
     pub(crate) fn with_lexical_semantic_workspace_slot<R, F>(&mut self, lend: F) -> R
     where
         F: for<'scope> FnOnce(
