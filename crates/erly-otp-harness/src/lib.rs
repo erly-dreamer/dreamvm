@@ -1169,6 +1169,37 @@ pub(crate) fn check_coverage_support(spec: &OtpNodeSpec) -> Result<(), String> {
     }
 }
 
+fn node_command(spec: &OtpNodeSpec, epmd_port: u16) -> Command {
+    // ERL_EPMD_PORT is read by erlexec.c's add_epmd_port() and injected
+    // as -epmd_port automatically; passing the flag explicitly alongside
+    // the env var is redundant.
+    let mut cmd = otp_command_for(spec.otp_version.as_deref(), "erl");
+    cmd.env("ERL_EPMD_PORT", epmd_port.to_string())
+        .arg("-name")
+        .arg(format!("{}@127.0.0.1", spec.short_name))
+        .arg("-setcookie")
+        .arg(&spec.cookie)
+        .arg("-noshell")
+        .arg("-noinput");
+    if let Some(secs) = spec.net_ticktime {
+        cmd.arg("-kernel").arg("net_ticktime").arg(secs.to_string());
+    }
+    cmd
+}
+
+#[cfg(test)]
+mod node_command_tests {
+    use super::*;
+
+    #[test]
+    fn a_node_command_pins_no_dist_port() {
+        let cmd = node_command(&OtpNodeSpec::new("pinless"), 12345);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(!args.contains(&std::ffi::OsStr::new("inet_dist_listen_min")));
+        assert!(!args.contains(&std::ffi::OsStr::new("inet_dist_listen_max")));
+    }
+}
+
 /// Build the `erl` command for one node, stage its companion / TLS
 /// tempdirs, and spawn the child against the already-running EPMD at
 /// `epmd_port`.
@@ -1176,20 +1207,12 @@ pub(crate) fn check_coverage_support(spec: &OtpNodeSpec) -> Result<(), String> {
 /// Every per-node field on [`OtpNodeSpec`] flows through verbatim:
 /// `otp_version` (selects the toolchain), `cookie`, `eval`,
 /// `net_ticktime`, `extra_pa`, `with_companion_library`, and `tls`.
-/// Must be called while `FIXTURE_START_LOCK` is held -- the dist-port
-/// allocation and the spawn have to be atomic relative to other
-/// concurrent fixture starts. Does not poll EPMD; that is
+/// Must be called while `FIXTURE_START_LOCK` is held. Does not poll EPMD; that is
 /// [`assemble_node_fixture`]'s job, deliberately outside the lock.
 pub(crate) fn spawn_node_on_epmd(
     spec: &OtpNodeSpec,
     epmd_port: u16,
 ) -> Result<SpawnedNode, String> {
-    let dist_port = free_port().map_err(|e| {
-        format!(
-            "failed to allocate dist port for `{}`: {e}",
-            spec.short_name
-        )
-    })?;
     let node_name = format!("{}@127.0.0.1", spec.short_name);
 
     // Companion library: if requested, write the OTP-major-matched
@@ -1237,26 +1260,7 @@ pub(crate) fn spawn_node_on_epmd(
         None
     };
 
-    // ERL_EPMD_PORT is read by erlexec.c's add_epmd_port() and injected
-    // as -epmd_port automatically; passing the flag explicitly alongside
-    // the env var is redundant.
-    let mut cmd = otp_command_for(spec.otp_version.as_deref(), "erl");
-    cmd.env("ERL_EPMD_PORT", epmd_port.to_string())
-        .arg("-name")
-        .arg(&node_name)
-        .arg("-setcookie")
-        .arg(&spec.cookie)
-        .arg("-noshell")
-        .arg("-noinput")
-        .arg("-kernel")
-        .arg("inet_dist_listen_min")
-        .arg(dist_port.to_string())
-        .arg("-kernel")
-        .arg("inet_dist_listen_max")
-        .arg(dist_port.to_string());
-    if let Some(secs) = spec.net_ticktime {
-        cmd.arg("-kernel").arg("net_ticktime").arg(secs.to_string());
-    }
+    let mut cmd = node_command(spec, epmd_port);
     // Companion tempdir goes first so that erly_companion is
     // resolved before any user-supplied extra_pa paths.
     if let Some(ref tmpdir) = companion_tempdir {
