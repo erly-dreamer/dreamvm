@@ -978,7 +978,7 @@ fn is_badarg_badrpc_reason(reason: &Term) -> bool {
         Term::Atom(a) => a.as_str() == "badarg",
         Term::Tuple(elems) => match elems.as_slice() {
             [Term::Atom(exit), Term::Atom(a)] => exit.as_str() == "EXIT" && a.as_str() == "badarg",
-            [Term::Atom(exit), inner @ Term::Tuple(inner_elems)] => {
+            [Term::Atom(exit), Term::Tuple(inner_elems)] => {
                 exit.as_str() == "EXIT"
                     && matches!(
                         inner_elems.first(),
