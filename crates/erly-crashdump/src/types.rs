@@ -1316,6 +1316,50 @@ pub struct StackRegisters {
     pub frames: Vec<Vec<StackRegister>>,
 }
 
+/// A dump reference's node and zero-padded external-format id words.
+/// Creation is omitted because the dump's reference text does not carry it.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RefKey {
+    /// Originating node.
+    pub node: erly_symbols::Atom,
+    /// Id words in external-format order, padded with zeros.
+    pub ids: [u32; 5],
+}
+
+impl RefKey {
+    /// Read OTP's `#Ref<C.wN..w0>` form for channel zero only.
+    /// Remote channels, malformed text and all-zero placeholders have no key.
+    pub fn from_text(text: &str, local_node: &erly_symbols::Atom) -> Option<Self> {
+        let inner = text.strip_prefix("#Ref<")?.strip_suffix('>')?;
+        let (channel, words) = inner.split_once('.')?;
+        if channel.parse::<u32>().ok()? != 0 {
+            return None;
+        }
+        let mut ids = [0; 5];
+        for (i, word) in words.rsplit('.').enumerate() {
+            *ids.get_mut(i)? = word.parse().ok()?;
+        }
+        if ids == [0; 5] {
+            return None;
+        }
+        Some(Self {
+            node: local_node.clone(),
+            ids,
+        })
+    }
+
+    /// Build a key from a reference decoded from external format.
+    pub fn from_ref(reference: &erly_symbols::Ref) -> Self {
+        let mut ids = [0; 5];
+        ids[..reference.ids().len()].copy_from_slice(reference.ids());
+        Self {
+            node: reference.node().clone(),
+            ids,
+        }
+    }
+}
+
 /// One anonymous-fun entry from a `=fun` section.
 ///
 /// The emulator emits one section per loaded fun, with module + uniq +

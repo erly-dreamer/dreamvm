@@ -107,7 +107,7 @@ mod types;
 // The identity types the parsed dump's own fields carry: process and
 // scheduler entries hold `Pid`s, port entries `Port`s, the distribution
 // summary `NodeName`s, and every module / function name is an `Atom`.
-pub use erly_symbols::{Atom, NodeName, Pid, Port};
+pub use erly_symbols::{Atom, NodeName, Pid, Port, Ref};
 
 pub use build::CrashDumpBuilder;
 pub use error::CrashDumpError;
@@ -119,7 +119,7 @@ pub use types::{
     FunEntry, HeapEntry, LiteralArea, LoadedModuleEntry, LoadedModulesSummary, MapData, MemoryInfo,
     MfaArgs, MfaArgsKind, MonitorTarget, ParseWarning, PersistentTermEntry, PortEntry, PortFlag,
     PortState, PortSummary, ProcessDictionary, ProcessEntry, ProcessHeap, ProcessMessages,
-    ProcessStack, ProcessState, ProcessSummary, SavedCall, SchedulerInfo, StackFrame,
+    ProcessStack, ProcessState, ProcessSummary, RefKey, SavedCall, SchedulerInfo, StackFrame,
     StackRegister, StackRegisters, TermValue, TimerEntry, VHeapUnused, WarningTag,
 };
 

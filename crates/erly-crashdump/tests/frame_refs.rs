@@ -86,3 +86,41 @@ fn registers_without_frames_and_truncated_body() {
     assert_eq!(registers.top[1].value, "A3:foo");
     assert!(registers.frames.is_empty());
 }
+
+#[test]
+fn reference_keys_match_external_word_order() {
+    use erly_crashdump::{Atom, RefKey};
+    use erly_symbols::Ref;
+    let node = Atom::known("slow_ledger@127.0.0.1");
+    let text = "#Ref<0.0.23811.1208664848.1816723457.166320>";
+    let ids = [166320, 1816723457, 1208664848, 23811, 0];
+    let key = RefKey::from_text(text, &node).unwrap();
+    assert_eq!(key.ids, ids);
+    assert_eq!(key.node, node);
+    for creation in [1794734912, 0, 42] {
+        assert_eq!(
+            key,
+            RefKey::from_ref(&Ref::new(node.clone(), creation, &ids).unwrap())
+        );
+    }
+    let older = Ref::new(node.clone(), 7, &[123, 456, 789]).unwrap();
+    assert_eq!(
+        RefKey::from_text("#Ref<0.789.456.123>", &node),
+        Some(RefKey::from_ref(&older))
+    );
+    assert_ne!(
+        key,
+        RefKey::from_ref(&Ref::new(Atom::known("other@host"), 0, &ids).unwrap())
+    );
+    for text in [
+        "#Ref<5.1.2.3>",
+        "#Ref<0.0.0.0>",
+        "#Ref<0>",
+        "#Ref<0.1.2.3.4.5.6>",
+        "#Ref<0.x.2.3>",
+        "#Ref<0.4294967296>",
+        "not a reference",
+    ] {
+        assert!(RefKey::from_text(text, &node).is_none(), "{text}");
+    }
+}

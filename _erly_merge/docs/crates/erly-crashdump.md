@@ -1039,3 +1039,12 @@ written. `StackRegisters { top: Vec<StackRegister>, frames:
 Vec<Vec<StackRegister>> }` separates the top registers from the groups
 after each existing stack frame. Missing sections return `None`; partial
 sections keep the registers read. Heap pointers remain unresolved.
+
+### Reference keys
+
+`RefKey { node: Atom, ids: [u32; 5] }` compares references across dump
+text and external format. `from_text(text, local_node) -> Option<RefKey>`
+reverses OTP's written id words, rejecting remote channels and all-zero
+placeholders. `from_ref(&Ref) -> RefKey` pads the encoded words with zeros.
+Creation is absent from the text and is excluded from equality. The crate
+re-exports `Ref` alongside the other identity types.
