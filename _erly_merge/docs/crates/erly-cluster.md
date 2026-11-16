@@ -471,9 +471,16 @@ would require passing an external fun reference across the wire
 OTP versions. The `Session::system_info` method issues N sequential
 round trips and assembles `SystemInfo`. Its `timeout` is a per-key
 round-trip budget, not a total aggregate deadline; a slow peer can take
-up to `keys.len() * timeout` before the wrapper returns. This is the
-simpler, correct choice for v0.1; fun-passing batching can be
-revisited if the N-call latency becomes a problem in practice.
+up to `keys.len() * timeout` before the wrapper returns. A key the peer
+rejects with a `badarg` exception (`{badrpc, badarg}`,
+`{badrpc, {'EXIT', badarg}}` or `{badrpc, {'EXIT', {badarg, _}}}`)
+leaves the corresponding `SystemInfo` field absent (`None`) and does
+not abort the slice: a count the node did not give is absence, not a
+zero. Every other error (`Timeout`, `NodeDown`, `BadReply`, or any
+other `badrpc` reason) returns `Err` immediately without querying the
+remaining keys. This is the simpler, correct choice for v0.1;
+fun-passing batching can be revisited if the N-call latency becomes a
+problem in practice.
 
 `MemorySnapshot` mirrors `erlang:memory/0`'s keylist:
 `total`, `processes`, `processes_used`, `system`, `atom`,

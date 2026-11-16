@@ -511,6 +511,13 @@ impl<'a, A: Adapter> Session<'a, A> {
     /// per-round-trip budget, not a total aggregate budget for the whole
     /// slice; in the worst case the call may wait up to `keys.len() *
     /// timeout`.
+    ///
+    /// A key the peer rejects with a `badarg` exception (`{badrpc, badarg}`,
+    /// `{badrpc, {'EXIT', badarg}}` or `{badrpc, {'EXIT', {badarg, _}}}`)
+    /// leaves that field absent on the returned `SystemInfo` and does not
+    /// abort the slice; every other error (`Timeout`, `NodeDown`,
+    /// `BadReply`, any other `badrpc` reason) returns `Err` immediately
+    /// without querying the remaining keys.
     pub fn system_info(
         &mut self,
         keys: &[system::SystemInfoKey],
@@ -518,8 +525,14 @@ impl<'a, A: Adapter> Session<'a, A> {
     ) -> Result<system::SystemInfo, SessionError<A::Error>> {
         let mut info = system::SystemInfo::default();
         for key in keys {
-            let value = self.system_info_one(key.clone(), timeout)?;
-            erly_system_info::apply_system_info_value(&mut info, key, value);
+            match self.system_info_one(key.clone(), timeout) {
+                Ok(value) => erly_system_info::apply_system_info_value(&mut info, key, value),
+                Err(SessionError::BadRpc(reason)) if is_badarg_badrpc_reason(&reason) => {
+                    // The peer rejected this key: the field was never read,
+                    // so it stays None and the remaining keys still answer.
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(info)
     }
@@ -953,6 +966,29 @@ fn observe_close_reason(events: &[DistEvent]) -> Option<erly_erldist::NodeDownRe
         DistEvent::Closed { reason } => Some(reason.clone()),
         _ => None,
     })
+}
+
+/// Whether a `{badrpc, Reason}` reason is OTP's `badarg` exception,
+/// structurally: the bare atom, `{'EXIT', badarg}` or
+/// `{'EXIT', {badarg, Stack}}`, the shapes `rpc:call/4` + `catch`
+/// produce. A `badarg` atom deeper inside the term (e.g. as a module
+/// name in an `undef` stacktrace) does not match.
+fn is_badarg_badrpc_reason(reason: &Term) -> bool {
+    match reason {
+        Term::Atom(a) => a.as_str() == "badarg",
+        Term::Tuple(elems) => match elems.as_slice() {
+            [Term::Atom(exit), Term::Atom(a)] => exit.as_str() == "EXIT" && a.as_str() == "badarg",
+            [Term::Atom(exit), inner @ Term::Tuple(inner_elems)] => {
+                exit.as_str() == "EXIT"
+                    && matches!(
+                        inner_elems.first(),
+                        Some(Term::Atom(a)) if a.as_str() == "badarg"
+                    )
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn companion_atom() -> erly_symbols::Atom {

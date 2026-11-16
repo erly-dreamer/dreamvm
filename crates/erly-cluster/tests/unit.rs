@@ -2594,3 +2594,164 @@ mod session_companion_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Session::system_info tolerates per-key badarg badrpc replies
+// ---------------------------------------------------------------------------
+
+mod session_system_info_badrpc {
+    use erly_cluster::{Session, SessionError};
+    use erly_etf::Term;
+    use erly_otp_harness::mock::MockAdapter;
+    use erly_rpc::{LocalCaller, Rpc};
+    use erly_symbols::{Atom, NodeName};
+    use erly_system_info::SystemInfoKey;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn test_rpc() -> Rpc {
+        let caller =
+            LocalCaller::try_from_raw(NodeName::parse("erly@host").expect("valid node name"), 7)
+                .expect("nonzero literal");
+        Rpc::new(caller, false)
+    }
+
+    fn keys() -> [SystemInfoKey; 3] {
+        [
+            SystemInfoKey::OtpRelease,
+            SystemInfoKey::ProcessCount,
+            SystemInfoKey::SchedulersOnline,
+        ]
+    }
+
+    fn otp_release_reply() -> Term {
+        Term::Binary(b"29".to_vec())
+    }
+
+    fn schedulers_online_reply() -> Term {
+        Term::SmallInteger(8)
+    }
+
+    fn sent_count(sent: &Arc<Mutex<Vec<erly_erldist::DistMessage>>>) -> usize {
+        sent.lock().expect("sent lock").len()
+    }
+
+    fn make_list(items: Vec<Term>) -> Term {
+        if items.is_empty() {
+            Term::Nil
+        } else {
+            Term::List {
+                elements: items,
+                tail: Box::new(Term::Nil),
+            }
+        }
+    }
+
+    fn tuple2(a: Term, b: Term) -> Term {
+        Term::Tuple(vec![a, b])
+    }
+
+    fn tuple4(a: Term, b: Term, c: Term, d: Term) -> Term {
+        Term::Tuple(vec![a, b, c, d])
+    }
+
+    /// A `badarg` exception reason, in each of the shapes OTP's
+    /// `rpc:call/4` + `catch` produce: `{badrpc, {'EXIT', {badarg, []}}}`,
+    /// `{badrpc, {'EXIT', badarg}}` and `{badrpc, badarg}`.
+    #[test]
+    fn badarg_rejected_key_stays_none_and_remaining_keys_answer() {
+        for badarg_reply in [
+            tuple2(
+                Term::Atom(Atom::known("badrpc")),
+                tuple2(
+                    Term::Atom(Atom::known("EXIT")),
+                    tuple2(Term::Atom(Atom::known("badarg")), make_list(vec![])),
+                ),
+            ),
+            tuple2(
+                Term::Atom(Atom::known("badrpc")),
+                Term::Atom(Atom::known("badarg")),
+            ),
+            tuple2(
+                Term::Atom(Atom::known("badrpc")),
+                tuple2(
+                    Term::Atom(Atom::known("EXIT")),
+                    Term::Atom(Atom::known("badarg")),
+                ),
+            ),
+        ] {
+            let mut rpc = test_rpc();
+            let replies = vec![otp_release_reply(), badarg_reply, schedulers_online_reply()];
+            let (mut adapter, sent) = MockAdapter::new(replies);
+            let mut session = Session::new(&mut rpc, &mut adapter);
+
+            let info = session
+                .system_info(&keys(), Duration::from_secs(1))
+                .expect("badarg on one key must not abort the slice");
+            assert_eq!(info.otp_release, Some("29".to_owned()));
+            assert_eq!(info.process_count, None);
+            assert_eq!(info.schedulers_online, Some(8));
+            assert_eq!(sent_count(&sent), 3, "every key in the slice is queried");
+        }
+    }
+
+    /// Not badarg shapes: `{badrpc, nodedown}`, an `undef` exception whose
+    /// stacktrace merely names `badarg`, and a malformed non-badrpc reply
+    /// each abort the whole call without querying later keys.
+    #[test]
+    fn other_errors_and_malformed_replies_short_circuit() {
+        let nodedown = tuple2(
+            Term::Atom(Atom::known("badrpc")),
+            Term::Atom(Atom::known("nodedown")),
+        );
+        let undef_with_badarg_in_stack = tuple2(
+            Term::Atom(Atom::known("badrpc")),
+            tuple2(
+                Term::Atom(Atom::known("EXIT")),
+                tuple2(
+                    Term::Atom(Atom::known("undef")),
+                    make_list(vec![tuple4(
+                        Term::Atom(Atom::known("badarg")),
+                        Term::Atom(Atom::known("f")),
+                        make_list(vec![]),
+                        make_list(vec![]),
+                    )]),
+                ),
+            ),
+        );
+        for second_reply in [nodedown, undef_with_badarg_in_stack] {
+            let mut rpc = test_rpc();
+            let replies = vec![otp_release_reply(), second_reply, schedulers_online_reply()];
+            let (mut adapter, sent) = MockAdapter::new(replies);
+            let mut session = Session::new(&mut rpc, &mut adapter);
+
+            let err = session
+                .system_info(&keys(), Duration::from_secs(1))
+                .expect_err("non-badarg badrpc must abort the slice");
+            assert!(
+                matches!(err, SessionError::BadRpc(_)),
+                "expected BadRpc, got {err:?}"
+            );
+            assert_eq!(sent_count(&sent), 2, "the 3rd key must not be sent");
+        }
+
+        // A malformed reply for ProcessCount is BadReply, never coerced to None.
+        let mut rpc = test_rpc();
+        let replies = vec![
+            otp_release_reply(),
+            Term::Atom(Atom::known("oops")),
+            schedulers_online_reply(),
+        ];
+        let (mut adapter, sent) = MockAdapter::new(replies);
+        let mut session = Session::new(&mut rpc, &mut adapter);
+
+        let err = session
+            .system_info(&keys(), Duration::from_secs(1))
+            .expect_err("malformed reply must abort the slice");
+        assert!(
+            matches!(err, SessionError::BadReply { .. }),
+            "expected BadReply, got {err:?}"
+        );
+        assert_eq!(sent_count(&sent), 2);
+    }
+}
