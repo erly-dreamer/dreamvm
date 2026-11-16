@@ -2274,3 +2274,99 @@ fn check_partial_atomic_publication(joined: bool) {
     }
     permission.release().unwrap();
 }
+
+#[test]
+fn parallel_batch_preparation_preserves_first_failure_and_aborts_mixed_claims() {
+    let mut owner = ActivationHarness::new();
+    let foreign = ActivationHarness::new();
+    let names = [
+        atom("parallel_first"),
+        atom("parallel_second"),
+        atom("parallel_third"),
+    ];
+    let reserve = |owner: &mut ActivationHarness| {
+        owner
+            .server
+            .reserve_module_activation_batch(
+                names
+                    .iter()
+                    .map(|name| portable_module(name.as_str(), "run"))
+                    .map(|(module, info)| (module, info, None))
+                    .collect(),
+            )
+            .unwrap()
+    };
+    let mut batch = reserve(&mut owner);
+    // Distinct failures distinguish authored order from worker completion order.
+    batch.claims[0].domain = CodeServerVmDomain {
+        identity: foreign.server.vm_identity_domain().clone(),
+        atoms: Arc::clone(&foreign.atoms),
+    };
+    batch.claims[1]
+        .control
+        .resolve(ModuleActivationResolution::Aborted);
+    let rejected = match batch.prepare_all(&owner.lease) {
+        Ok(_) => panic!("the first authored failure rejects the batch"),
+        Err(rejected) => rejected,
+    };
+    assert!(matches!(
+        rejected.failure(),
+        ModuleActivationBatchPreparationFailure::Activation(
+            ModuleActivationFailure::ForeignVmLease
+        )
+    ));
+    let (_, mut batch) = rejected.into_failure_and_batch();
+    owner
+        .server
+        .abort_module_activation_batch(&mut batch)
+        .unwrap();
+    drop(batch);
+    assert!(
+        names
+            .iter()
+            .all(|name| owner.server.module_activation_retry(name).is_none())
+    );
+
+    let mut batch = reserve(&mut owner);
+    let retries: Vec<_> = names
+        .iter()
+        .map(|name| owner.server.module_activation_retry(name).unwrap())
+        .collect();
+    let lease = owner.lease.scoped_module_activation_lease();
+    let (first, later) = batch.claims.split_at_mut(1);
+    // Force the later success to exist before the earlier failure, without
+    // depending on OS scheduling or the host's available worker count.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| later[0].prepare_activation_scoped(lease).unwrap())
+            .join()
+            .unwrap();
+        first[0]
+            .control
+            .resolve(ModuleActivationResolution::Aborted);
+        assert!(matches!(
+            first[0].prepare_activation_scoped(lease),
+            Err(ModuleActivationFailure::TerminalReservation { .. })
+        ));
+    });
+    assert!(batch.claims[1].activated.is_some());
+    owner
+        .server
+        .abort_module_activation_batch(&mut batch)
+        .unwrap();
+    assert!(
+        retries
+            .iter()
+            .all(|retry| retry.current_resolution() == Some(ModuleActivationResolution::Aborted))
+    );
+    drop(batch);
+    let activated = reserve(&mut owner).prepare_all(&owner.lease).unwrap();
+    assert_eq!(activated.candidates.len(), names.len());
+    assert!(
+        activated
+            .candidates
+            .iter()
+            .zip(&names)
+            .all(|(candidate, name)| &candidate.module_name == name)
+    );
+}

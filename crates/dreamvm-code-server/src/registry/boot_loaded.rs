@@ -205,6 +205,73 @@ impl CodeServer {
         }))
     }
 
+    /// Prepare all notices and reserve their combined publication capacity.
+    /// Positions and tokens have the same authored order. No notice publishes
+    /// until the entire callable cohort is committed.
+    ///
+    /// # Errors
+    /// Returns the single-notice refusals or rejects unequal cohort lengths.
+    pub fn prepare_boot_loaded_notifications(
+        &mut self,
+        tokens: &[StagedModuleToken],
+        positions: &[BootLoadPosition],
+    ) -> Result<Vec<BootLoadedNotification>, BootLoadedRejection> {
+        if tokens.len() != positions.len() {
+            return Err(BootLoadedRejection::Invariant);
+        }
+        let mut notices = Vec::new();
+        notices
+            .try_reserve_exact(tokens.len())
+            .map_err(|_| BootLoadedRejection::Allocation)?;
+        let mut count = 0usize;
+        for (token, position) in tokens.iter().zip(positions) {
+            if let Some(notice) = self.prepare_boot_loaded_notification(token, position)? {
+                count = count
+                    .checked_add(notice.entries.len())
+                    .ok_or(BootLoadedRejection::Allocation)?;
+                notices.push(notice);
+            }
+        }
+        self.boot_loaded
+            .try_reserve(count)
+            .map_err(|_| BootLoadedRejection::Allocation)?;
+        Ok(notices)
+    }
+
+    /// Publish a complete reserved notification cohort after callable commit.
+    ///
+    /// # Errors
+    /// Rejects invalid generations or insufficient storage before any notice
+    /// is appended.
+    pub fn commit_boot_loaded_notifications(
+        &mut self,
+        notices: Vec<BootLoadedNotification>,
+    ) -> Result<(), BootLoadedRejection> {
+        let mut count = 0usize;
+        for notice in &notices {
+            if notice.server != self.code_server_id
+                || notice.entries.is_empty()
+                || self
+                    .modules
+                    .get(&notice.entries[0].entry.module)
+                    .and_then(|entry| entry.callable())
+                    .is_none_or(|callable| callable.identity.generation != notice.generation)
+            {
+                return Err(BootLoadedRejection::Invariant);
+            }
+            count = count
+                .checked_add(notice.entries.len())
+                .ok_or(BootLoadedRejection::Allocation)?;
+        }
+        if self.boot_loaded.capacity() - self.boot_loaded.len() < count {
+            return Err(BootLoadedRejection::Invariant);
+        }
+        for notice in notices {
+            self.boot_loaded.extend(notice.entries);
+        }
+        Ok(())
+    }
+
     /// Publish preallocated notices under the same module-publication lock.
     ///
     /// # Errors

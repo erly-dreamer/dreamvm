@@ -529,7 +529,17 @@ pub(crate) enum SingleLoadKind {
     LoadBinaryAutoPurge,
 }
 
+// Speculative preparation may finish out of order. Admission, reduction
+// receipts, hooks and publication still walk the authored script prefix.
+pub(crate) struct BootLoadState {
+    remaining: VecDeque<(Atom, Result<Option<PreparedCandidate>, &'static str>)>,
+    ready: Vec<PreparedCandidate>,
+    positions: Vec<dreamvm_code_server::BootLoadPosition>,
+    reductions: u32,
+}
+
 pub(crate) enum PreparedCodeOperation {
+    BootMany(BootLoadState),
     Reply(CodeServiceReply),
     Single {
         kind: SingleLoadKind,
@@ -596,6 +606,11 @@ pub(crate) enum PreparedCodeOperation {
 #[cfg(feature = "test-observability")]
 fn prepared_module_count(operation: &Result<PreparedCodeOperation, String>) -> usize {
     match operation {
+        Ok(PreparedCodeOperation::BootMany(state)) => state
+            .remaining
+            .iter()
+            .filter(|(_, result)| matches!(result, Ok(Some(_))))
+            .count(),
         Ok(PreparedCodeOperation::Single { .. }) => 1,
         Ok(PreparedCodeOperation::EnsureMany { candidates, .. })
         | Ok(PreparedCodeOperation::Atomic { candidates, .. })
@@ -628,6 +643,8 @@ struct ActiveOperation {
     origin_notify: Arc<tokio::sync::Notify>,
     boot_origin: Option<dreamvm_interp::BootLoadOrigin>,
     boot_position: Option<dreamvm_code_server::BootLoadPosition>,
+    boot_batch_positions: Vec<dreamvm_code_server::BootLoadPosition>,
+    boot_reductions: u32,
     phase: ActivePhase,
     permission: Option<dreamvm_code_server::CodePermission>,
     #[cfg(feature = "test-observability")]
@@ -659,6 +676,7 @@ enum ActivePhase {
 }
 
 enum PendingActivation {
+    BootMany(BootLoadState),
     OnLoadTerminal {
         candidate: Arc<StagedModuleToken>,
         runner: Option<DreamPid>,
@@ -726,6 +744,10 @@ fn module_activation_retry_future(retry: ModuleActivationRetry) -> ModuleActivat
 }
 
 enum OnLoadContinuation {
+    BootMany {
+        module: Atom,
+        state: BootLoadState,
+    },
     Single {
         success: CodeServiceValue,
         failure: CodeServiceValue,
@@ -1817,6 +1839,57 @@ fn prepare_query(
     }
 }
 
+// Preparation runs outside the code lane's registry lock. Keep output order
+// independent of worker completion order, including all reported failures.
+fn parallel_map_indexed<T: Send, R: Send>(
+    items: Vec<T>,
+    f: impl Fn(usize, T) -> R + Sync,
+) -> Vec<R> {
+    if items.len() < 2 {
+        return items
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| f(index, item))
+            .collect();
+    }
+    let workers = items.len().min(
+        std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(8),
+    );
+    let allocation_context = dreamvm_alloc::capture_context();
+    let results = Mutex::new((0..items.len()).map(|_| None).collect::<Vec<_>>());
+    let queue = Mutex::new(items.into_iter().enumerate());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let f = &f;
+            let queue = &queue;
+            let results = &results;
+            let allocation_context = &allocation_context;
+            scope.spawn(move || {
+                let _allocation_scope = allocation_context.as_ref().map(|context| context.enter());
+                loop {
+                    let next = queue
+                        .lock()
+                        .expect("preparation queue is not poisoned")
+                        .next();
+                    let Some((index, item)) = next else { break };
+                    let result = f(index, item);
+                    results
+                        .lock()
+                        .expect("preparation results are not poisoned")[index] = Some(result);
+                }
+            });
+        }
+    });
+    results
+        .into_inner()
+        .expect("preparation results are not poisoned")
+        .into_iter()
+        .map(|result| result.expect("every preparation worker joined"))
+        .collect()
+}
+
 // Observation and operation kind name the existing lock measurements without
 // changing the independently owned production preparation inputs.
 #[cfg_attr(feature = "test-observability", allow(clippy::too_many_arguments))]
@@ -1954,19 +2027,54 @@ fn prepare_operation(
                 ))),
             }
         }
+        CodeServiceOperation::BootEnsureModulesLoaded { modules, .. } => {
+            let mut seen = HashSet::new();
+            let unloaded = {
+                let server = code_server_lock!(code_server, observation, observation_kind);
+                modules
+                    .iter()
+                    .filter(|module| seen.insert((*module).clone()) && !server.is_loaded(module))
+                    .cloned()
+                    .collect()
+            };
+            let mut prepared: HashMap<_, _> = parallel_map_indexed(unloaded, |_, module| {
+                let result = resolved_candidate(module.clone(), &path, &atom_table, &bif_table);
+                (module, result)
+            })
+            .into_iter()
+            .collect();
+            let remaining = modules
+                .into_iter()
+                .map(|module| {
+                    let result = prepared
+                        .remove(&module)
+                        .map_or(Ok(None), |result| result.map(Some));
+                    (module, result)
+                })
+                .collect();
+            Ok(PreparedCodeOperation::BootMany(BootLoadState {
+                remaining,
+                ready: Vec::new(),
+                positions: Vec::new(),
+                reductions: 0,
+            }))
+        }
         CodeServiceOperation::EnsureModulesLoaded(modules) => {
             let mut candidates = Vec::new();
             let mut errors = Vec::new();
             let mut modules = modules;
             modules.sort_by(|left, right| left.as_str().cmp(right.as_str()));
             modules.dedup();
-            for module in modules {
-                reductions = reductions.saturating_add(1);
-                if code_server_lock!(code_server, observation, observation_kind).is_loaded(&module)
-                {
-                    continue;
-                }
-                match resolved_candidate(module.clone(), &path, &atom_table, &bif_table) {
+            reductions = modules.len() as u32;
+            modules.retain(|module| {
+                !code_server_lock!(code_server, observation, observation_kind).is_loaded(module)
+            });
+            let prepared = parallel_map_indexed(modules, |_, module| {
+                let result = resolved_candidate(module.clone(), &path, &atom_table, &bif_table);
+                (module, result)
+            });
+            for (module, result) in prepared {
+                match result {
                     Ok(candidate) => candidates.push(candidate),
                     Err(reason) => errors.push((module, reason)),
                 }
@@ -2025,8 +2133,8 @@ fn prepare_atomic_inputs(
     inputs.sort_by_key(|input| matches!(input, AtomicLoadInput::Module(_)));
     let mut candidates = Vec::new();
     let mut errors = Vec::new();
-    for input in inputs {
-        reductions = reductions.saturating_add(1);
+    reductions = inputs.len() as u32;
+    let prepared = parallel_map_indexed(inputs, |_, input| {
         let (module, prepared) = match input {
             AtomicLoadInput::Module(module) => {
                 let prepared = resolved_candidate(module.clone(), path, atom_table, bif_table);
@@ -2042,6 +2150,9 @@ fn prepare_atomic_inputs(
                 (module, prepared)
             }
         };
+        (module, prepared)
+    });
+    for (module, prepared) in prepared {
         match prepared {
             Ok(candidate) => candidates.push(candidate),
             Err(reason) => errors.push((module, reason)),
@@ -2103,22 +2214,29 @@ fn prepare_finish_loading_handles(
             ));
         }
     };
-    let mut reductions = 0u32;
-    for (module, bytes, instrumented, coverage_mode) in claim.prepared() {
-        reductions = reductions.saturating_add(1);
-        match prepare_candidate(
-            module.clone(),
-            LoadedFilename::Atom("preloaded".to_owned()),
-            bytes,
-            atom_table,
-            bif_table,
-        ) {
-            Ok(mut candidate) => {
+    let reductions = claim.prepared().len() as u32;
+    let prepared = parallel_map_indexed(
+        claim.prepared().collect(),
+        |_, (module, bytes, instrumented, coverage_mode)| {
+            let result = prepare_candidate(
+                module.clone(),
+                LoadedFilename::Atom("preloaded".to_owned()),
+                bytes,
+                atom_table,
+                bif_table,
+            )
+            .map(|mut candidate| {
                 candidate.line_breakpoint_instrumented = Some(*instrumented);
                 candidate.coverage_mode = Some(*coverage_mode);
-                candidates.push(candidate);
-            }
-            Err(reason) => errors.push((module.clone(), reason)),
+                candidate
+            });
+            (module.clone(), result)
+        },
+    );
+    for (module, result) in prepared {
+        match result {
+            Ok(candidate) => candidates.push(candidate),
+            Err(reason) => errors.push((module, reason)),
         }
     }
     if !errors.is_empty() {
@@ -2208,8 +2326,7 @@ impl Scheduler {
                 modules.push((module.clone(), Vec::new(), Vec::new()));
             }
         }
-        dreamvm_bif_erlang::trace::prepare_selected_module_trace_publication(vm, &modules)
-            .map(Some)
+        dreamvm_bif_erlang::trace::prepare_selected_module_trace_publication(vm, &modules).map(Some)
     }
 
     fn retire_on_load_trace_admission(
@@ -2305,7 +2422,11 @@ impl Scheduler {
                     &[(module.clone(), on_load)],
                 ) {
                     Ok(trace) => trace,
-                    Err(_) => return ModuleActivationAttempt::Rejected(vec![StageModuleError::ActivationStorage]),
+                    Err(_) => {
+                        return ModuleActivationAttempt::Rejected(vec![
+                            StageModuleError::ActivationStorage,
+                        ]);
+                    }
                 };
                 let token = match server.stage_module(
                     Arc::clone(&candidate.candidate),
@@ -2552,12 +2673,16 @@ impl Scheduler {
                     self.env.code_service_observation,
                     self.active_code_service_observation_kind()
                 );
-                let trace = match Self::prepare_on_load_trace_admission(
-                    &self.env.vm_registries, &metadata,
-                ) {
-                    Ok(trace) => trace,
-                    Err(_) => return ModuleActivationAttempt::Rejected(vec![StageModuleError::ActivationStorage]),
-                };
+                let trace =
+                    match Self::prepare_on_load_trace_admission(&self.env.vm_registries, &metadata)
+                    {
+                        Ok(trace) => trace,
+                        Err(_) => {
+                            return ModuleActivationAttempt::Rejected(vec![
+                                StageModuleError::ActivationStorage,
+                            ]);
+                        }
+                    };
                 let tokens = match server.stage_modules_atomically(activation_inputs) {
                     Ok(tokens) => tokens,
                     Err(StageModuleError::ActivationReserved { module }) => {
@@ -2586,9 +2711,8 @@ impl Scheduler {
                         let activated = server
                             .acquire_pending_for_on_load(&token)
                             .expect("each default batch token retains its activated pending owner");
-                        let instrumented = candidate
-                            .line_breakpoint_instrumented
-                            .unwrap_or_else(|| {
+                        let instrumented =
+                            candidate.line_breakpoint_instrumented.unwrap_or_else(|| {
                                 self.env.vm_registries.debugger_line_breakpoints_enabled()
                             });
                         activated.set_line_breakpoint_instrumented(instrumented);
@@ -2839,24 +2963,19 @@ impl Scheduler {
             self.env.code_service_observation,
             self.active_code_service_observation_kind()
         );
-        let boot_notice = if self
+        let boot_notices = if let Some(active) = self
             .code_operations
             .active
             .as_ref()
-            .is_some_and(|active| active.boot_origin.is_some())
+            .filter(|active| active.boot_origin.is_some())
         {
-            if activated.len() != 1 {
-                return Err("boot prim-load published a non-single cohort".into());
-            }
-            match server.prepare_boot_loaded_notification(
-                &tokens[0],
-                self.code_operations
-                    .active
-                    .as_ref()
-                    .and_then(|active| active.boot_position.as_ref())
-                    .expect("boot origin retains its script position"),
-            ) {
-                Ok(notice) => notice,
+            let positions = if let Some(position) = active.boot_position.as_ref() {
+                std::slice::from_ref(position)
+            } else {
+                &active.boot_batch_positions
+            };
+            match server.prepare_boot_loaded_notifications(&tokens, positions) {
+                Ok(notices) => notices,
                 Err(error) => {
                     for token in tokens {
                         let _ = server.abort_staged_module(token);
@@ -2865,7 +2984,7 @@ impl Scheduler {
                 }
             }
         } else {
-            None
+            Vec::new()
         };
         let prepared_registration = match self
             .env
@@ -2903,11 +3022,9 @@ impl Scheduler {
                     return Err(error.to_string());
                 }
             };
-        if let Some(notice) = boot_notice {
-            server
-                .commit_boot_loaded_notification(notice)
-                .expect("reserved boot-loaded notice joins its exact module publication");
-        }
+        server
+            .commit_boot_loaded_notifications(boot_notices)
+            .expect("reserved boot-loaded notices join their exact module publication");
         for (module, missing) in diagnostics {
             self.env
                 .native_imports
@@ -3030,29 +3147,31 @@ impl Scheduler {
                 .complete(self.id, queued.id);
             return;
         }
-        let boot_origin =
-            if let CodeServiceOperation::BootEnsureLoaded { origin, .. } = &queued.operation {
-                let snapshot = self.env.modules.acquire_current_dispatch_snapshot();
-                if !snapshot
-                    .dispatch
-                    .values()
-                    .any(|module| origin.matches(module))
-                {
-                    let _ = queued.reply.send(code_reply(
-                        Err(code_service_exception("stale boot-load origin")),
-                        0,
-                    ));
-                    self.env
-                        .code_operations
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .complete(self.id, queued.id);
-                    return;
-                }
-                Some(origin.retain())
-            } else {
-                None
-            };
+        let boot_origin = if let CodeServiceOperation::BootEnsureLoaded { origin, .. }
+        | CodeServiceOperation::BootEnsureModulesLoaded { origin, .. } =
+            &queued.operation
+        {
+            let snapshot = self.env.modules.acquire_current_dispatch_snapshot();
+            if !snapshot
+                .dispatch
+                .values()
+                .any(|module| origin.matches(module))
+            {
+                let _ = queued.reply.send(code_reply(
+                    Err(code_service_exception("stale boot-load origin")),
+                    0,
+                ));
+                self.env
+                    .code_operations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .complete(self.id, queued.id);
+                return;
+            }
+            Some(origin.retain())
+        } else {
+            None
+        };
         let boot_position =
             if let CodeServiceOperation::BootEnsureLoaded { module, .. } = &queued.operation {
                 let position = self
@@ -3099,6 +3218,8 @@ impl Scheduler {
             origin_notify: queued.origin_notify,
             boot_origin,
             boot_position,
+            boot_batch_positions: Vec::new(),
+            boot_reductions: 0,
             phase,
             permission: None,
             #[cfg(feature = "test-observability")]
@@ -3199,6 +3320,7 @@ impl Scheduler {
             return;
         };
         match pending {
+            PendingActivation::BootMany(state) => self.install_boot_many(state),
             PendingActivation::OnLoadTerminal {
                 candidate,
                 runner,
@@ -3566,6 +3688,15 @@ impl Scheduler {
             return;
         };
         match operation {
+            PreparedCodeOperation::BootMany(mut state) => {
+                state.reductions = self
+                    .code_operations
+                    .active
+                    .as_ref()
+                    .expect("active boot operation")
+                    .boot_reductions;
+                self.install_boot_many(state);
+            }
             PreparedCodeOperation::Reply(reply) => self.finish_code_operation(reply),
             PreparedCodeOperation::StickDir {
                 modules,
@@ -3756,6 +3887,21 @@ impl Scheduler {
                 return Err(system_limit_code_service_failure());
             }
         };
+        let boot_notice = match (token.as_ref(), self.code_operations.active.as_ref()) {
+            (Some(token), Some(active)) if active.boot_origin.is_some() => {
+                match server.prepare_boot_loaded_notification(
+                    token,
+                    active
+                        .boot_position
+                        .as_ref()
+                        .expect("hook retains its authored boot position"),
+                ) {
+                    Ok(notice) => notice,
+                    Err(_) => return Err(system_limit_code_service_failure()),
+                }
+            }
+            _ => None,
+        };
         let link_publication = server.suspend_call_link_admission();
         let committed = match token {
             Some(token) => {
@@ -3777,6 +3923,11 @@ impl Scheduler {
                 return Err(badarg_code_service_failure());
             }
         };
+        if let Some(notice) = boot_notice {
+            server
+                .commit_boot_loaded_notification(notice)
+                .expect("reserved on-load boot notice joins callable publication");
+        }
         let current = server
             .current_module(&module)
             .expect("the exact pending on-load commit installs current dispatch authority");
@@ -4203,6 +4354,169 @@ impl Scheduler {
             }
             dreamvm_interp::LoadBinaryPurgeDecision::Waiting => {
                 unreachable!("waiting decision returned above")
+            }
+        }
+    }
+
+    fn install_boot_many(&mut self, state: BootLoadState) {
+        let Some(PendingActivation::BootMany(mut state)) =
+            self.admit_code_publication(PendingActivation::BootMany(state))
+        else {
+            return;
+        };
+        loop {
+            // An unresolved duplicate ends a normal chunk.
+            // Hooks and preparation failures also wait for the earlier prefix.
+            // A reservation retry retains the exact admitted chunk. Later
+            // authored positions wait until that chunk reaches publication.
+            if state.ready.is_empty() {
+                while let Some((module, result)) = state.remaining.front() {
+                    let barrier = match result {
+                        Ok(Some(candidate)) => {
+                            let server = self
+                                .env
+                                .code_server
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            candidate.info.on_load.is_some()
+                                || server.module_activation_retry(module).is_some()
+                                || server.pending_module(module).is_some()
+                                || server.is_sticky(module)
+                                || !server.can_load(module)
+                                || self.check_code_candidate(&candidate.candidate).is_err()
+                        }
+                        Ok(None) => !self
+                            .env
+                            .code_server
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_loaded(module),
+                        Err(_) => true,
+                    };
+                    if !state.ready.is_empty() && (state.ready[0].info.on_load.is_some() || barrier)
+                    {
+                        break;
+                    }
+                    let (module, result) =
+                        state.remaining.pop_front().expect("observed boot member");
+                    let position = self
+                        .env
+                        .code_server
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .admit_boot_load_position(&module);
+                    let position = match position {
+                        Ok(position) => position,
+                        Err(error) => {
+                            self.finish_code_operation(code_reply(
+                                Err(code_service_exception(&format!(
+                                    "invalid boot-load script position: {error:?}"
+                                ))),
+                                state.reductions,
+                            ));
+                            return;
+                        }
+                    };
+                    state.reductions = state.reductions.saturating_add(1);
+                    if self
+                        .env
+                        .code_server
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_loaded(&module)
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(Some(candidate)) => {
+                            state.positions.push(position);
+                            state.ready.push(candidate);
+                            if barrier {
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(reason) => {
+                            self.finish_code_operation(code_reply(
+                                Ok(error_list(vec![(module, reason)])),
+                                state.reductions,
+                            ));
+                            return;
+                        }
+                    }
+                }
+            }
+            if state.ready.is_empty() {
+                self.finish_code_operation(code_reply(Ok(atom("ok")), state.reductions));
+                return;
+            }
+            for candidate in &state.ready {
+                if let Err(error) = self.check_code_candidate(&candidate.candidate) {
+                    self.finish_code_operation(code_reply(
+                        Ok(self.native_import_error_term(&error)),
+                        state.reductions,
+                    ));
+                    return;
+                }
+            }
+            let staged = match self.activate_code_candidate_batch(&state.ready) {
+                ModuleActivationAttempt::Staged(staged) => staged,
+                ModuleActivationAttempt::Retry(retry) => {
+                    self.await_module_activation(retry, PendingActivation::BootMany(state));
+                    return;
+                }
+                ModuleActivationAttempt::Rejected(errors) => {
+                    let error = errors
+                        .first()
+                        .expect("rejected boot activation names a cause");
+                    let outcome = if stage_module_error_is_system_limit(error) {
+                        Err(system_limit_code_service_failure())
+                    } else {
+                        Ok(error_list(vec![(
+                            stage_module_error_module(error)
+                                .expect("module failure")
+                                .clone(),
+                            stage_module_error_reason(error),
+                        )]))
+                    };
+                    self.finish_code_operation(code_reply(outcome, state.reductions));
+                    return;
+                }
+                #[cfg(target_pointer_width = "64")]
+                ModuleActivationAttempt::Failed(outcome) => {
+                    self.finish_code_operation(code_reply(outcome, state.reductions));
+                    return;
+                }
+            };
+            state.ready.clear();
+            let active = self
+                .code_operations
+                .active
+                .as_mut()
+                .expect("boot operation stays active");
+            active.boot_position = None;
+            active.boot_batch_positions = std::mem::take(&mut state.positions);
+            if staged.len() == 1 && staged[0].on_load.is_some() {
+                let candidate = staged.into_iter().next().expect("one hook");
+                let module = candidate.module;
+                active.boot_position = active.boot_batch_positions.pop();
+                let reductions = state.reductions;
+                self.start_on_load_coordinator(
+                    module.clone(),
+                    candidate.token,
+                    OnLoadContinuation::BootMany { module, state },
+                    reductions,
+                );
+                return;
+            }
+            if let Err(error) =
+                self.commit_code_service_candidates(self.active_code_permission(), staged)
+            {
+                self.finish_code_operation(code_reply(
+                    Err(code_service_exception(&error)),
+                    state.reductions,
+                ));
+                return;
             }
         }
     }
@@ -5114,6 +5428,43 @@ impl Scheduler {
             crate::host_attachment::retire_panic_contained(incident);
         }
         match continuation {
+            OnLoadContinuation::BootMany { module, state } => {
+                match publication {
+                    Some(Ok(result)) if code_value_is_true(&result) => {
+                        active.boot_position = None;
+                        active.boot_batch_positions.clear();
+                        // Hooks may load or delete later modules, or change
+                        // the code path. Refresh the remaining authored tail
+                        // on the ordinary off-thread preparation owner.
+                        active.boot_reductions = state.reductions;
+                        let operation = CodeServiceOperation::BootEnsureModulesLoaded {
+                            modules: state
+                                .remaining
+                                .into_iter()
+                                .map(|(module, _)| module)
+                                .collect(),
+                            origin: active
+                                .boot_origin
+                                .as_ref()
+                                .expect("retained boot origin")
+                                .retain(),
+                        };
+                        let id = active.id;
+                        self.code_operations.active = Some(active);
+                        self.submit_code_operation(id, operation);
+                    }
+                    Some(Err(error)) => self
+                        .complete_taken_code_operation(active, code_reply(Err(error), reductions)),
+                    _ => self.complete_taken_code_operation(
+                        active,
+                        code_reply(
+                            Ok(error_list(vec![(module, "on_load_failure")])),
+                            reductions,
+                        ),
+                    ),
+                }
+            }
+
             OnLoadContinuation::Single { success, failure } => {
                 let outcome = match publication {
                     Some(Ok(result)) if code_value_is_true(&result) => Ok(success),
@@ -5467,6 +5818,33 @@ mod tests {
     }
 
     #[test]
+    fn parallel_preparation_preserves_index_order_and_singleton_thread() {
+        let caller = std::thread::current().id();
+        assert_eq!(
+            parallel_map_indexed(vec![7], |index, item| {
+                assert_eq!(std::thread::current().id(), caller);
+                (index, item)
+            }),
+            vec![(0, 7)]
+        );
+        let visits = std::sync::atomic::AtomicUsize::new(0);
+        let results = parallel_map_indexed((0..128).collect(), |index, item| {
+            if index % 3 == 0 {
+                std::thread::yield_now();
+            }
+            visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (index, item * item)
+        });
+        assert_eq!(
+            results,
+            (0..128)
+                .map(|index| (index, index * index))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(visits.load(std::sync::atomic::Ordering::Relaxed), 128);
+    }
+
+    #[test]
     fn selected_code_reply_dtos_build_every_result_family_and_raise() {
         let module = Atom::known("selected_code_module");
         let values = vec![
@@ -5585,6 +5963,8 @@ mod tests {
                 origin_notify: queued.origin_notify,
                 boot_origin: None,
                 boot_position: None,
+                boot_batch_positions: Vec::new(),
+                boot_reductions: 0,
                 phase: ActivePhase::PreparingFinishLoading,
                 permission: None,
                 #[cfg(feature = "test-observability")]
@@ -5748,10 +6128,7 @@ mod tests {
             queue
                 .lock()
                 .unwrap()
-                .claim(
-                    SchedulerId::FIRST,
-                    &Arc::new(tokio::sync::Notify::new()),
-                )
+                .claim(SchedulerId::FIRST, &Arc::new(tokio::sync::Notify::new()),)
                 .is_none(),
             "a closed queued receiver is removed before claim"
         );

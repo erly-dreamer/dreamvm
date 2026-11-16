@@ -7,8 +7,9 @@
 //!
 //! The supported directives follow `init.erl::eval_script`:
 //!
-//! - `primLoad(mods)` -> `code:ensure_loaded/1` per module through the
-//!   scheduler-owned code service and module-keyed on-load protocol.
+//! - `primLoad(mods)` -> one `code:ensure_modules_loaded/1` cohort through the
+//!   scheduler-owned code service. Normal modules prepare and activate in
+//!   parallel; authored positions and on-load barriers retain script order.
 //! - `kernelProcess(name, mfa)` -> apply the start MFA and accept `{ok, Pid}`,
 //!   `{ok, Pid, _}`, a bare pid, or `ignore`, as
 //!   `init.erl::start_in_kernel/5` does. The started MFA owns registration.
@@ -990,7 +991,7 @@ pub(crate) fn classify_boot_drain(
     if scheduler.has_active_autoload() {
         return BootDrainDisposition::Wait {
             waiter: BootWaiter::Autoload,
-            park: BootDrainPark::Sleep(1),
+            park: BootDrainPark::IdleWake(1),
             budget: BootDrainBudget::Retry {
                 reset_ms_waits: false,
             },
@@ -2309,6 +2310,245 @@ mod tests {
         ));
         std::fs::create_dir_all(&p).expect("mkdir tmp");
         p
+    }
+
+    #[test]
+    fn boot_parallel_prim_load_preserves_order_hooks_status_and_failure_prefix() {
+        std::thread::Builder::new()
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                let erlc = erlc_path().expect("pinned OTP compiler");
+                let dir = unique_tmpdir("parallel-prim-load");
+                for name in ["boot_parallel_z", "boot_parallel_a", "boot_parallel_later"] {
+                    compile(
+                        &erlc,
+                        &dir,
+                        name,
+                        &format!("-module({name}).\n-export([go/0]).\ngo() -> ok.\n"),
+                    );
+                }
+                compile(
+                    &erlc,
+                    &dir,
+                    "boot_parallel_hook",
+                    r#"
+-module(boot_parallel_hook).
+-on_load(init/0).
+-export([go/0]).
+init() ->
+    ok = boot_parallel_z:go(),
+    ok = boot_parallel_a:go(),
+    false = erlang:function_exported(boot_parallel_later, go, 0),
+    ok.
+go() -> ok.
+"#,
+                );
+                compile(
+                    &erlc,
+                    &dir,
+                    "boot_parallel_observer",
+                    r#"
+-module(boot_parallel_observer).
+-export([go/0, complete/0]).
+go() ->
+    {starting, parallel_phase} = init:get_status(),
+    ok = boot_parallel_hook:go(),
+    ok = boot_parallel_later:go().
+complete() ->
+    {started, parallel_phase} = init:get_status(),
+    true = unregister(erl_prim_loader),
+    {ok, _} = erl_prim_loader:start(),
+    {ok, _} = code_server:start_link(["/", embedded]),
+    Loaded = code:all_loaded(),
+    true = lists:keymember(boot_parallel_z, 1, Loaded),
+    true = lists:keymember(boot_parallel_a, 1, Loaded),
+    true = lists:keymember(boot_parallel_hook, 1, Loaded),
+    true = lists:keymember(boot_parallel_later, 1, Loaded),
+    ok.
+"#,
+                );
+                let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new()).unwrap();
+                load_io_dependencies(&mut scheduler);
+                seed_otp_stdlib_code_path(&scheduler);
+                scheduler.code_path_mut().add_patha(dir.clone());
+                BootExecutor::new(&mut scheduler)
+                    .run(&apply_script("dreamvm_user_io", "ensure_init_relay"))
+                    .unwrap();
+                admit_boot_init_identity(&mut scheduler).unwrap();
+                let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+                let erts = std::fs::read_dir(otp.root().join("lib")).unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.file_name().unwrap().to_string_lossy().starts_with("erts-"))
+                    .unwrap();
+                load_beam(&mut scheduler, &erts.join("ebin"), "erl_prim_loader");
+                let names = [
+                    "boot_parallel_z",
+                    "boot_parallel_a",
+                    "boot_parallel_z",
+                    "boot_parallel_hook",
+                    "boot_parallel_later",
+                    "boot_parallel_observer",
+                ];
+                let mut script = apply_script("boot_parallel_observer", "go");
+                script.instructions.insert(
+                    0,
+                    BootInstruction::PrimLoad(names.iter().map(|name| Atom::known(name)).collect()),
+                );
+                script.instructions.insert(
+                    0,
+                    BootInstruction::Progress(erly_etf::Term::Atom(Atom::known("parallel_phase"))),
+                );
+                BootExecutor::new(&mut scheduler)
+                    .with_init_status_lifecycle()
+                    .run(&script)
+                    .unwrap_or_else(|error| panic!("{error}"));
+                let mut server = scheduler.env.code_server.lock().unwrap();
+                let claim = server.claim_boot_loaded().unwrap();
+                let notified: Vec<_> = claim
+                    .entries()
+                    .map(|entry| entry.module.as_str().to_owned())
+                    .collect();
+                assert_eq!(
+                    notified,
+                    [
+                        "boot_parallel_hook",
+                        "boot_parallel_z",
+                        "boot_parallel_a",
+                        "boot_parallel_hook",
+                        "boot_parallel_later",
+                        "boot_parallel_observer"
+                    ]
+                );
+                assert!(claim.entries().all(|entry| entry.filename == dir.join(format!("{}.beam", entry.module.as_str()))));
+                server.cancel_boot_loaded_claim(claim).unwrap();
+                drop(server);
+                BootExecutor::new(&mut scheduler)
+                    .run(&apply_script("boot_parallel_observer", "complete"))
+                    .unwrap_or_else(|error| panic!("{error}"));
+
+                let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new()).unwrap();
+                scheduler.code_path_mut().add_pathz(dir.clone());
+                let mut script = apply_script("boot_parallel_a", "go");
+                script.instructions = vec![BootInstruction::PrimLoad(
+                    [
+                        "boot_parallel_z",
+                        "boot_missing_z",
+                        "boot_missing_a",
+                        "boot_parallel_a",
+                    ]
+                    .iter()
+                    .map(|name| Atom::known(name))
+                    .collect(),
+                )];
+                match BootExecutor::new(&mut scheduler).run(&script).unwrap_err() {
+                    BootExecError::PrimLoad { module, reason } => {
+                        assert_eq!(module, "boot_missing_z");
+                        assert_eq!(
+                            dreamvm_etf::owned_to_etf(reason).unwrap(),
+                            erly_etf::Term::Atom(Atom::known("nofile"))
+                        );
+                    }
+                    error => panic!("expected the first authored missing module: {error:?}"),
+                }
+                let mut server = scheduler.env.code_server.lock().unwrap();
+                assert!(server.is_loaded(&Atom::known("boot_parallel_z")));
+                assert!(!server.is_loaded(&Atom::known("boot_parallel_a")));
+                let claim = server.claim_boot_loaded().unwrap();
+                assert_eq!(
+                    claim
+                        .entries()
+                        .map(|entry| entry.module.clone())
+                        .collect::<Vec<_>>(),
+                    vec![Atom::known("boot_parallel_z")]
+                );
+                server.cancel_boot_loaded_claim(claim).unwrap();
+                drop(server);
+                let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new()).unwrap();
+                scheduler.code_path_mut().add_pathz(dir.clone());
+                load_beam(&mut scheduler, &dir, "boot_parallel_z");
+                let mut script = apply_script("boot_parallel_a", "go");
+                script.instructions.clear();
+                BootExecutor::new(&mut scheduler).run(&script).unwrap();
+                let epoch = scheduler.env.modules.code_load_epoch();
+                let before = epoch.load();
+                let modules = ["boot_parallel_a", "boot_parallel_z", "boot_parallel_later"]
+                    .map(Atom::known).to_vec();
+                let callable_updates = {
+                    let server = scheduler.env.code_server.lock().unwrap();
+                    modules.iter().filter(|module| !server.is_loaded(module)).count() as u64
+                };
+                script.instructions = vec![BootInstruction::PrimLoad(modules)];
+                BootExecutor::new(&mut scheduler).run(&script).unwrap();
+                // ModuleEntry::set_callable advances this shared invalidation
+                // epoch for each new callable. The remaining debit must be
+                // exactly one dispatch-snapshot publication for the cohort.
+                assert_eq!(
+                    epoch.load() - before - callable_updates, 1,
+                    "normal cohort has one generation publication, including already-loaded positions"
+                );
+                let mut server = scheduler.env.code_server.lock().unwrap();
+                let claim = server.claim_boot_loaded().unwrap();
+                assert_eq!(
+                    claim.entries().map(|entry| entry.module.clone()).collect::<Vec<_>>(),
+                    vec![Atom::known("boot_parallel_a"), Atom::known("boot_parallel_later")]
+                );
+                server.cancel_boot_loaded_claim(claim).unwrap();
+                drop(server);
+                compile(
+                    &erlc, &dir, "boot_parallel_reloader", r#"
+-module(boot_parallel_reloader).
+-on_load(init/0).
+-export([go/0]).
+init() -> true = code:delete(boot_parallel_z), ok.
+go() -> ok.
+"#);
+                let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new()).unwrap();
+                scheduler.code_path_mut().add_pathz(dir.clone());
+                load_beam(&mut scheduler, &dir, "boot_parallel_z");
+                script.instructions = vec![BootInstruction::PrimLoad(
+                    ["boot_parallel_reloader", "boot_parallel_z"]
+                        .iter().map(|name| Atom::known(name)).collect()
+                )];
+                BootExecutor::new(&mut scheduler).run(&script).unwrap();
+                assert!(
+                    scheduler.env.code_server.lock().unwrap().is_loaded(&Atom::known("boot_parallel_z")),
+                    "hook deletion refreshes an initially loaded tail member"
+                );
+
+                compile(
+                    &erlc, &dir, "boot_parallel_bad_hook", r#"
+-module(boot_parallel_bad_hook).
+-on_load(init/0).
+-export([go/0]).
+init() -> rejected.
+go() -> ok.
+"#);
+                let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new()).unwrap();
+                scheduler.code_path_mut().add_pathz(dir.clone());
+                script.instructions = vec![BootInstruction::PrimLoad(
+                    ["boot_parallel_z", "boot_parallel_bad_hook", "boot_parallel_a"]
+                        .iter().map(|name| Atom::known(name)).collect()
+                )];
+                match BootExecutor::new(&mut scheduler).run(&script).unwrap_err() {
+                    BootExecError::PrimLoad { module, reason } => {
+                        assert_eq!(module, "boot_parallel_bad_hook");
+                        assert_eq!(
+                            dreamvm_etf::owned_to_etf(reason).unwrap(),
+                            erly_etf::Term::Atom(Atom::known("on_load_failure"))
+                        );
+                    }
+                    error => panic!("expected the failing hook: {error:?}"),
+                }
+                let server = scheduler.env.code_server.lock().unwrap();
+                assert!(server.is_loaded(&Atom::known("boot_parallel_z")));
+                assert!(!server.is_loaded(&Atom::known("boot_parallel_bad_hook")));
+                assert!(!server.is_loaded(&Atom::known("boot_parallel_a")));
+                drop(server);
+                std::fs::remove_dir_all(dir).unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     fn load_beam(

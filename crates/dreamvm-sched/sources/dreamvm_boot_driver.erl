@@ -213,11 +213,11 @@ publish_boot_status(Init, Update) when is_pid(Init) ->
 
 load_modules([]) ->
     ok;
-load_modules([M | Rest]) ->
-    case code:ensure_loaded(M) of
-        {module, M} ->
-            load_modules(Rest);
-        {error, Reason} ->
+load_modules(Modules) ->
+    case code:ensure_modules_loaded(Modules) of
+        ok ->
+            ok;
+        {error, [{M, Reason} | _]} ->
             exit({boot_failed, {prim_load, M, Reason}})
     end.
 

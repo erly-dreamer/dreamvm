@@ -17287,7 +17287,27 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             if module_name == "code" && func_name == "ensure_modules_loaded" && arity == 1 {
                 let terms = self.proc_ctx.as_deref()?.term_context?;
                 let modules = decode_selected_atom_list(terms, self.process.x_regs[0]).ok()?;
-                Some(CodeServiceOperation::EnsureModulesLoaded(modules))
+                Some(
+                    if self.cur_module.module_name().as_str() == "dreamvm_boot_driver"
+                        && self
+                            .cur_module
+                            .function_at_ip(self.process.ip)
+                            .is_some_and(|function| {
+                                function.arity == 1
+                                    && self.cur_module.atom(function.name).atom().as_str()
+                                        == "load_modules"
+                            })
+                    {
+                        CodeServiceOperation::BootEnsureModulesLoaded {
+                            modules,
+                            origin: code_service::BootLoadOrigin::new(
+                                self.cur_module.owner().dispatch_borrow(),
+                            ),
+                        }
+                    } else {
+                        CodeServiceOperation::EnsureModulesLoaded(modules)
+                    },
+                )
             } else {
                 None
             };

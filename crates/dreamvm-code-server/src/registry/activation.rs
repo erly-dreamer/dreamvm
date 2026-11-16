@@ -415,6 +415,20 @@ impl ModuleActivationClaim {
         &mut self,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), ModuleActivationFailure> {
+        self.prepare_activation_scoped(lease.scoped_module_activation_lease())
+    }
+
+    /// Prepare under the original scheduler lease's joined activation scope.
+    ///
+    /// # Errors
+    /// Returns the same exact activation failures as `prepare_activation`.
+    ///
+    /// # Panics
+    /// Panics if the claim was transferred or prepared twice.
+    pub fn prepare_activation_scoped(
+        &mut self,
+        lease: dreamvm_term::ScopedModuleActivationLease<'_>,
+    ) -> Result<(), ModuleActivationFailure> {
         assert!(
             self.owns_reservation,
             "a transferred module activation claim cannot prepare"
@@ -610,17 +624,64 @@ impl ModuleActivationBatchClaim {
     ///
     /// Returns an owner-bearing rejection when any member fails activation or
     /// the private batch state is incomplete.
+    ///
+    /// # Panics
+    /// Propagates a worker panic after every scoped worker has joined.
     pub fn prepare_all(
         mut self,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<ActivatedModuleBatchClaim, ModuleActivationBatchPreparationRejection> {
-        for claim in &mut self.claims {
-            if let Err(error) = claim.prepare_activation(lease) {
-                return Err(ModuleActivationBatchPreparationRejection {
-                    failure: ModuleActivationBatchPreparationFailure::Activation(error),
-                    batch: self,
-                });
-            }
+        let failure = if self.claims.len() < 2 {
+            self.claims
+                .iter_mut()
+                .find_map(|claim| claim.prepare_activation(lease).err())
+        } else {
+            let workers = self.claims.len().min(
+                std::thread::available_parallelism()
+                    .map_or(4, |n| n.get())
+                    .min(8),
+            );
+            let lease = lease.scoped_module_activation_lease();
+            let allocation_context = lease.allocation_context();
+            let first_error = std::sync::atomic::AtomicUsize::new(usize::MAX);
+            let queue = std::sync::Mutex::new(self.claims.iter_mut().enumerate());
+            let failure = std::sync::Mutex::new(None);
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| {
+                        let _allocation_scope =
+                            allocation_context.as_ref().map(|context| context.enter());
+                        loop {
+                            let next = queue
+                                .lock()
+                                .expect("activation queue is not poisoned")
+                                .next();
+                            let Some((index, claim)) = next else { break };
+                            if index > first_error.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if let Err(error) = claim.prepare_activation_scoped(lease) {
+                                first_error.fetch_min(index, Ordering::Relaxed);
+                                let mut failure =
+                                    failure.lock().expect("activation failure is not poisoned");
+                                if failure.as_ref().is_none_or(|(earlier, _)| index < *earlier) {
+                                    *failure = Some((index, error));
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            failure
+                .into_inner()
+                .expect("activation failure is not poisoned")
+                .map(|(_, error)| error)
+        };
+        if let Some(error) = failure {
+            return Err(ModuleActivationBatchPreparationRejection {
+                failure: ModuleActivationBatchPreparationFailure::Activation(error),
+                batch: self,
+            });
         }
 
         while let Some(claim) = self.claims.pop() {

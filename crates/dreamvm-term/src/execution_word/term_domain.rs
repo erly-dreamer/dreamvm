@@ -636,7 +636,53 @@ pub struct SchedulerTermLease {
     _not_sync: PhantomData<std::cell::Cell<()>>,
 }
 
+/// A shared activation scope borrowing an original scheduler lease.
+/// Scoped workers join before the scheduler lease can move or retire.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct ScopedModuleActivationLease<'lease> {
+    state: &'lease Arc<TermDomainState>,
+}
+
+impl ScopedModuleActivationLease<'_> {
+    /// Capture the caller's allocation category for joined activation workers.
+    #[doc(hidden)]
+    pub fn allocation_context(&self) -> Option<dreamvm_alloc::AccountingContext> {
+        dreamvm_alloc::capture_context()
+    }
+
+    /// Compare the exact destination VM without creating another lease.
+    pub fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
+        self.state.vm.same_vm(vm)
+    }
+    fn build_module_literal_fragment(
+        &self,
+        proof: ValidatedFragmentStorageProof,
+        entries: Box<[ModuleLiteralManifestEntry]>,
+    ) -> Result<LocalFragmentBuilding, FragmentBuildRejection> {
+        if self
+            .state
+            .phase_atomic
+            .load(std::sync::atomic::Ordering::Acquire)
+            != PHASE_OPEN
+        {
+            return Err(FragmentBuildRejection::DomainClosed);
+        }
+        let manifest = self
+            .state
+            .fragment_domain
+            .module_literal_manifest(entries)?;
+        self.state.fragment_domain.begin_local(proof, manifest)
+    }
+}
+
 impl SchedulerTermLease {
+    /// Lend only module activation authority to joined scoped workers.
+    #[doc(hidden)]
+    pub fn scoped_module_activation_lease(&self) -> ScopedModuleActivationLease<'_> {
+        ScopedModuleActivationLease { state: &self.state }
+    }
+
     pub(super) fn vm_identity_domain(&self) -> VmIdentityDomain {
         self.state.vm.clone()
     }
@@ -1074,26 +1120,6 @@ impl SchedulerTermLease {
         self.state
             .fragment_domain
             .seal_region_set_detach(proof, entries)
-    }
-
-    fn build_module_literal_fragment(
-        &self,
-        proof: ValidatedFragmentStorageProof,
-        entries: Box<[ModuleLiteralManifestEntry]>,
-    ) -> Result<LocalFragmentBuilding, FragmentBuildRejection> {
-        if self
-            .state
-            .phase_atomic
-            .load(std::sync::atomic::Ordering::Acquire)
-            != PHASE_OPEN
-        {
-            return Err(FragmentBuildRejection::DomainClosed);
-        }
-        let manifest = self
-            .state
-            .fragment_domain
-            .module_literal_manifest(entries)?;
-        self.state.fragment_domain.begin_local(proof, manifest)
     }
 
     #[cfg(test)]

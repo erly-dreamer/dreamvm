@@ -298,8 +298,8 @@ pub use term_domain::{
     ModuleLiteralLocalFun, ModuleLiteralValueBatchPreparationRejection,
     PreparedModuleLiteralValueBatch, PublicLiteralAreaRoot, RegionOwnerGeneration,
     RustPanicReasonBuildRejection, SchedulerTermLease, SchedulerTermLeaseRejection,
-    TermDomainClockRejection, TermDomainLifecycleSnapshot, TermDomainOwner, TermPublicationPhase,
-    TermScopeEpoch,
+    ScopedModuleActivationLease, TermDomainClockRejection, TermDomainLifecycleSnapshot,
+    TermDomainOwner, TermPublicationPhase, TermScopeEpoch,
 };
 
 const TAG_BITS: u32 = 3;

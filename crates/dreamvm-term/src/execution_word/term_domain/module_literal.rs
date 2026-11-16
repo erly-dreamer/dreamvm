@@ -55,7 +55,7 @@ use super::super::{
     StructuralFragmentSealRejection, UniqueFragmentIdentity, WordCount, WordOffset,
     execution_word_proof, prepare_activated_module_literal_hamt_cohort,
 };
-use super::SchedulerTermLease;
+use super::{SchedulerTermLease, ScopedModuleActivationLease};
 
 #[cfg(test)]
 use super::super::persistent_map::PersistentMapPairRoot;
@@ -2034,7 +2034,7 @@ type ModuleHamtLayout = HamtRouteLayout;
 type ModuleHamtNode = HamtRouteNode;
 
 struct ModuleLiteralPlanner<'image, 'lease, Resolve> {
-    lease: &'lease SchedulerTermLease,
+    lease: ScopedModuleActivationLease<'lease>,
     resolver: Resolve,
     atoms: HashMap<Atom, AtomIndex>,
     nodes: Vec<PlannedNode<'image>>,
@@ -2054,7 +2054,7 @@ impl<'image, 'lease, Resolve> ModuleLiteralPlanner<'image, 'lease, Resolve>
 where
     Resolve: AtomResolver,
 {
-    fn new(lease: &'lease SchedulerTermLease, resolver: Resolve) -> Self {
+    fn new(lease: ScopedModuleActivationLease<'lease>, resolver: Resolve) -> Self {
         Self {
             lease,
             resolver,
@@ -3521,38 +3521,21 @@ where
                 }
                 _ => ModuleLiteralActivationRejection::MapSemantics,
             })?;
-        let area_words = super::super::persistent_map_store::module_literal_area_words(&semantic)
+        let area_words = semantic
+            .module_literal_area_and_root_words()
             .map_err(|rejection| match rejection {
-            PersistentMapRejection::Storage { .. }
-            | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
-                ModuleLiteralActivationRejection::Allocation
-            }
-            _ => ModuleLiteralActivationRejection::MapSemantics,
-        })?;
-        let per_root_words = if area_words.is_some() {
-            let mut words = empty_exact_vec(roots.len())?;
-            for index in 0..roots.len() {
-                let root_words =
-                    super::super::persistent_map_store::module_literal_root_words(&semantic, index)
-                        .map_err(|rejection| match rejection {
-                            PersistentMapRejection::Storage { .. }
-                            | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
-                                ModuleLiteralActivationRejection::Allocation
-                            }
-                            _ => ModuleLiteralActivationRejection::MapSemantics,
-                        })?;
-                let Some(root_words) = root_words else {
-                    return Err(ModuleLiteralActivationRejection::MapSemantics);
-                };
-                words.push(root_words);
-            }
-            Some(words.into_boxed_slice())
-        } else {
-            None
-        };
-        let area = if let (Some(original_semantic_words), Some(per_root_words)) =
-            (area_words, per_root_words)
-        {
+                PersistentMapRejection::Storage { .. }
+                | PersistentMapRejection::SemanticWorkspaceLimit { .. } => {
+                    ModuleLiteralActivationRejection::Allocation
+                }
+                _ => ModuleLiteralActivationRejection::MapSemantics,
+            })?;
+        let area = if let Some((original_semantic_words, per_root_words)) = area_words {
+            // The area retains the original public Fragment-root prefix;
+            // inline roles and private HAMT Store roots remain forest-only.
+            let mut per_root_words = per_root_words.into_vec();
+            per_root_words.truncate(roots.len());
+            let per_root_words = per_root_words.into_boxed_slice();
             let mut area_roots = empty_exact_vec(roots.len())?;
             area_roots.extend(roots.iter().cloned());
             Some(
@@ -3869,7 +3852,57 @@ fn exact_boxed<T, Error>(
     Ok(exact_vec(source)?.into_boxed_slice())
 }
 
+impl ScopedModuleActivationLease<'_> {
+    /// Activate the public image and private actual record definition roots.
+    ///
+    /// Private roots share the exact immutable activation and remain outside
+    /// the portable image prefix. They retain literal storage, not code leases.
+    ///
+    /// # Errors
+    /// Returns the same complete activation refusals as the image-only method.
+    #[doc(hidden)]
+    pub fn activate_module_literal_image_with_record_definitions<'image, Resolve>(
+        &self,
+        inputs: &[ModuleLiteralInput<'image>],
+        definitions: &'image [EtfTerm],
+        activation: ModuleLiteralActivationIdentity,
+        resolve_atom: Resolve,
+    ) -> Result<ActivatedModuleLiteralCohort, ModuleLiteralActivationRejection<Resolve::Error>>
+    where
+        Resolve: AtomResolver,
+    {
+        ModuleLiteralPlanner::new(*self, resolve_atom).finish(inputs, definitions, activation)
+    }
+}
+
 impl SchedulerTermLease {
+    /// Activate the public image and private actual record definition roots.
+    ///
+    /// Private roots share the exact immutable activation and remain outside
+    /// the portable image prefix. They retain literal storage, not code leases.
+    ///
+    /// # Errors
+    /// Returns the same complete activation refusals as the image-only method.
+    #[doc(hidden)]
+    pub fn activate_module_literal_image_with_record_definitions<'image, Resolve>(
+        &self,
+        inputs: &[ModuleLiteralInput<'image>],
+        definitions: &'image [EtfTerm],
+        activation: ModuleLiteralActivationIdentity,
+        resolve_atom: Resolve,
+    ) -> Result<ActivatedModuleLiteralCohort, ModuleLiteralActivationRejection<Resolve::Error>>
+    where
+        Resolve: AtomResolver,
+    {
+        self.scoped_module_activation_lease()
+            .activate_module_literal_image_with_record_definitions(
+                inputs,
+                definitions,
+                activation,
+                resolve_atom,
+            )
+    }
+
     /// Activate one complete portable module term image in this exact VM.
     ///
     /// Atom and identity resolution, graph planning, manifest construction,
@@ -3892,28 +3925,11 @@ impl SchedulerTermLease {
     where
         Resolve: AtomResolver,
     {
-        ModuleLiteralPlanner::new(self, resolve_atom).finish(inputs, &[], activation)
-    }
-
-    /// Activate the public image and private actual record definition roots.
-    ///
-    /// Private roots share the exact immutable activation and remain outside
-    /// the portable image prefix. They retain literal storage, not code leases.
-    ///
-    /// # Errors
-    /// Returns the same complete activation refusals as the image-only method.
-    #[doc(hidden)]
-    pub fn activate_module_literal_image_with_record_definitions<'image, Resolve>(
-        &self,
-        inputs: &[ModuleLiteralInput<'image>],
-        definitions: &'image [EtfTerm],
-        activation: ModuleLiteralActivationIdentity,
-        resolve_atom: Resolve,
-    ) -> Result<ActivatedModuleLiteralCohort, ModuleLiteralActivationRejection<Resolve::Error>>
-    where
-        Resolve: AtomResolver,
-    {
-        ModuleLiteralPlanner::new(self, resolve_atom).finish(inputs, definitions, activation)
+        ModuleLiteralPlanner::new(self.scoped_module_activation_lease(), resolve_atom).finish(
+            inputs,
+            &[],
+            activation,
+        )
     }
 
     /// Construct the actual tuple graph for one admitted module definition.
@@ -4008,6 +4024,88 @@ mod tests {
     }
 
     #[test]
+    fn module_literal_area_and_root_words_reuses_scratch_without_changing_sizes() {
+        let (_runtime, _owner, lease) = term_domain();
+        let nested = EtfTerm::Tuple(vec![EtfTerm::Map(
+            (0_u8..40)
+                .map(|key| {
+                    (
+                        EtfTerm::SmallInteger(key),
+                        EtfTerm::Tuple(vec![EtfTerm::SmallInteger(key)]),
+                    )
+                })
+                .collect(),
+        )]);
+        let inline = EtfTerm::SmallInteger(7);
+        let cohort = lease
+            .activate_module_literal_image(
+                &[
+                    ModuleLiteralInput::etf(&nested),
+                    ModuleLiteralInput::etf(&inline),
+                ],
+                activation_identity(),
+                resolve_atom,
+            )
+            .unwrap();
+        let mut roots =
+            vec![PersistentRoot::from_module_literal_fragment(cohort.state.roots[0].clone()); 2];
+        roots.push(PersistentRoot::inline(PortableImmediate::small(7).unwrap()));
+        let stores = cohort
+            .state
+            .hamts
+            .as_ref()
+            .map_or(&[][..], |hamts| hamts.stores());
+        // Retain the same explicit Store-root suffix as the module planner.
+        roots.extend(stores.iter().cloned().map(|store| {
+            PersistentRoot::from_nested_store_edge(PersistentNestedStoreEdge::from_shared(store))
+        }));
+        let forest = PersistentSemanticForest::from_module_literal_roots(roots, stores).unwrap();
+        let (area, roots) = forest
+            .module_literal_area_and_root_words()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            Some(area),
+            super::super::super::persistent_map_store::module_literal_area_words(&forest).unwrap()
+        );
+        for (index, words) in roots.iter().enumerate() {
+            assert_eq!(
+                Some(*words),
+                super::super::super::persistent_map_store::module_literal_root_words(
+                    &forest, index
+                )
+                .unwrap()
+            );
+        }
+        assert_eq!(roots[0], roots[1]);
+        assert_eq!(roots[2], 0);
+        // Store roots add their own source-qualified allocations. Check the
+        // once-only physical Fragment property separately from those Stores.
+        let plain = EtfTerm::Tuple(vec![EtfTerm::Tuple(vec![EtfTerm::SmallInteger(7)])]);
+        let plain = lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&plain)],
+                activation_identity(),
+                resolve_atom,
+            )
+            .unwrap();
+        let forest = PersistentSemanticForest::from_module_literal_roots(
+            vec![PersistentRoot::from_module_literal_fragment(plain.state.roots[0].clone()); 2],
+            &[],
+        )
+        .unwrap();
+        let (area, roots) = forest
+            .module_literal_area_and_root_words()
+            .unwrap()
+            .unwrap();
+        assert_eq!(roots[0], roots[1]);
+        assert_eq!(
+            area, roots[0],
+            "shared roots count their original graph once"
+        );
+    }
+
+    #[test]
     fn native_record_atom_work_reservation_refuses_before_graph_construction() {
         let (_runtime, _owner, lease) = term_domain();
         let record = EtfTerm::NativeRecord(Box::new(NativeRecord {
@@ -4026,10 +4124,11 @@ mod tests {
         let inputs = [ModuleLiteralInput::etf(&record)];
         let before = lease.fragment_lifecycle_snapshot_for_test();
         let mut visited = Vec::new();
-        let mut planner = ModuleLiteralPlanner::new(&lease, |atom: Atom| {
-            visited.push(atom.clone());
-            resolve_atom(atom)
-        });
+        let mut planner =
+            ModuleLiteralPlanner::new(lease.scoped_module_activation_lease(), |atom: Atom| {
+                visited.push(atom.clone());
+                resolve_atom(atom)
+            });
         RESERVATION_FAILURE_AFTER.with(|fault| fault.set(Some(1)));
         let result = planner.resolve_atoms(&inputs);
         RESERVATION_FAILURE_AFTER.with(|fault| fault.set(None));
@@ -4055,7 +4154,7 @@ mod tests {
         // Retry the same source: metadata names retain reverse visitation and
         // field values retain forward visitation after the stack unwinds.
         let mut visited = Vec::new();
-        ModuleLiteralPlanner::new(&lease, |atom: Atom| {
+        ModuleLiteralPlanner::new(lease.scoped_module_activation_lease(), |atom: Atom| {
             visited.push(atom.clone());
             resolve_atom(atom)
         })

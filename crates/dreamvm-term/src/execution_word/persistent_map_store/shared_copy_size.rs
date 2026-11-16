@@ -73,6 +73,7 @@ pub(in crate::execution_word) fn persistent_literal_area_words(
 /// source-qualified traversal and shared-allocation accounting as a persistent
 /// binding. A `None` result means at least one graph family cannot be copied by
 /// the current complete literal-release path.
+#[allow(dead_code)]
 pub(in crate::execution_word) fn module_literal_area_words(
     forest: &PersistentSemanticForest,
 ) -> Result<Option<u64>, PersistentMapRejection> {
@@ -87,6 +88,7 @@ pub(in crate::execution_word) fn module_literal_area_words(
 
 /// Count one original root independently, preserving source-qualified map
 /// lineage while matching the semantic size of a repeated literal occurrence.
+#[allow(dead_code)]
 pub(in crate::execution_word) fn module_literal_root_words(
     forest: &PersistentSemanticForest,
     root_index: usize,
@@ -106,6 +108,71 @@ pub(in crate::execution_word) fn module_literal_root_words(
     )
 }
 
+#[derive(Default)]
+struct LiteralAreaWordsScratch<'root> {
+    pending: Vec<Work<'root>>,
+    visits: HashMap<(UniqueFragmentIdentity, ResolvedFragmentRoot), Visit>,
+    binary_carriers: HashSet<(UniqueFragmentIdentity, ResolvedFragmentRoot)>,
+    visited_stores: HashSet<PersistentNestedStoreIdentity>,
+    visited_hamt_allocations: HashSet<OtpHamtAllocationIdentity>,
+}
+
+type ModuleLiteralWordSizes = Option<(u64, Box<[u64]>)>;
+
+impl PersistentSemanticForest {
+    pub(in crate::execution_word) fn module_literal_area_and_root_words(
+        &self,
+    ) -> Result<ModuleLiteralWordSizes, PersistentMapRejection> {
+        module_literal_area_and_root_words(self)
+    }
+}
+
+pub(in crate::execution_word) fn module_literal_area_and_root_words(
+    forest: &PersistentSemanticForest,
+) -> Result<ModuleLiteralWordSizes, PersistentMapRejection> {
+    let mut scratch = LiteralAreaWordsScratch::default();
+    let Some(area) = literal_area_words_with_scratch(
+        forest,
+        0,
+        0,
+        forest.roots.len(),
+        LiteralAreaPurpose::ModuleLiteral,
+        &mut scratch,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut roots = Vec::new();
+    roots
+        .try_reserve_exact(forest.roots.len())
+        .map_err(|_| PersistentMapRejection::Storage {
+            stage: "module literal root sizes",
+        })?;
+    for index in 0..forest.roots.len() {
+        let words = if matches!(
+            forest.roots[index].project()?,
+            PersistentRootProjection::Inline(_)
+        ) {
+            0
+        } else {
+            let Some(words) = literal_area_words_with_scratch(
+                forest,
+                0,
+                index,
+                index + 1,
+                LiteralAreaPurpose::ModuleLiteral,
+                &mut scratch,
+            )?
+            else {
+                return Ok(None);
+            };
+            words
+        };
+        roots.push(words);
+    }
+    Ok(Some((area, roots.into_boxed_slice())))
+}
+
 fn literal_area_words(
     forest: &PersistentSemanticForest,
     enclosing_words: u64,
@@ -113,11 +180,40 @@ fn literal_area_words(
     root_end: usize,
     purpose: LiteralAreaPurpose,
 ) -> Result<Option<u64>, PersistentMapRejection> {
+    literal_area_words_with_scratch(
+        forest,
+        enclosing_words,
+        root_start,
+        root_end,
+        purpose,
+        &mut LiteralAreaWordsScratch::default(),
+    )
+}
+
+fn literal_area_words_with_scratch<'root>(
+    forest: &'root PersistentSemanticForest,
+    enclosing_words: u64,
+    root_start: usize,
+    root_end: usize,
+    purpose: LiteralAreaPurpose,
+    scratch: &mut LiteralAreaWordsScratch<'root>,
+) -> Result<Option<u64>, PersistentMapRejection> {
     if root_start > root_end || root_end > forest.roots.len() {
         return Err(PersistentMapRejection::InvalidFragmentProjection);
     }
     let mut words = enclosing_words;
-    let mut pending = Vec::new();
+    let LiteralAreaWordsScratch {
+        pending,
+        visits,
+        binary_carriers,
+        visited_stores,
+        visited_hamt_allocations,
+    } = scratch;
+    pending.clear();
+    visits.clear();
+    binary_carriers.clear();
+    visited_stores.clear();
+    visited_hamt_allocations.clear();
     pending
         .try_reserve_exact(root_end - root_start)
         .map_err(|_| PersistentMapRejection::Storage {
@@ -129,10 +225,6 @@ fn literal_area_words(
             .rev()
             .map(Work::Root),
     );
-    let mut visits = HashMap::new();
-    let mut binary_carriers = HashSet::new();
-    let mut visited_stores = HashSet::new();
-    let mut visited_hamt_allocations = HashSet::new();
     while let Some(work) = pending.pop() {
         let (root, resolved) = match work {
             Work::Complete(identity, resolved) => {
@@ -151,9 +243,9 @@ fn literal_area_words(
                     words = words
                         .checked_add(schedule_store_allocations(
                             store,
-                            &mut visited_stores,
-                            &mut visited_hamt_allocations,
-                            &mut pending,
+                            visited_stores,
+                            visited_hamt_allocations,
+                            pending,
                         )?)
                         .ok_or(PersistentMapRejection::CounterOverflow)?;
                     continue;
@@ -333,9 +425,9 @@ fn literal_area_words(
             words = words
                 .checked_add(schedule_store_allocations(
                     store,
-                    &mut visited_stores,
-                    &mut visited_hamt_allocations,
-                    &mut pending,
+                    visited_stores,
+                    visited_hamt_allocations,
+                    pending,
                 )?)
                 .ok_or(PersistentMapRejection::CounterOverflow)?;
         }

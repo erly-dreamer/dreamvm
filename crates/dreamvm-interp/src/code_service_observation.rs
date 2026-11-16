@@ -941,7 +941,9 @@ impl CodeServiceOperation {
             Self::EnsureLoaded(_) | Self::BootEnsureLoaded { .. } => {
                 CodeServiceOperationKind::EnsureLoaded
             }
-            Self::EnsureModulesLoaded(_) => CodeServiceOperationKind::EnsureModulesLoaded,
+            Self::EnsureModulesLoaded(_) | Self::BootEnsureModulesLoaded { .. } => {
+                CodeServiceOperationKind::EnsureModulesLoaded
+            }
             Self::LoadFile(_) => CodeServiceOperationKind::LoadFile,
             Self::LoadAbs { .. } => CodeServiceOperationKind::LoadAbs,
             Self::LoadBinary { .. } => CodeServiceOperationKind::LoadBinary,
@@ -982,7 +984,9 @@ impl CodeServiceOperation {
             | Self::LoadFile(_)
             | Self::LoadAbs { .. }
             | Self::LoadBinary { .. } => 1,
-            Self::EnsureModulesLoaded(modules) => modules.len(),
+            Self::EnsureModulesLoaded(modules) | Self::BootEnsureModulesLoaded { modules, .. } => {
+                modules.len()
+            }
             Self::AtomicLoad(inputs) => inputs.len(),
 
             Self::FinishLoading { handles, .. } => handles.len(),

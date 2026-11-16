@@ -562,6 +562,13 @@ pub enum CodeServiceOperation {
         /// Exact issuing loaded-module authority.
         origin: BootLoadOrigin,
     },
+    /// Authored `primLoad` cohort issued by the retained boot driver.
+    BootEnsureModulesLoaded {
+        /// Module names in exact script order, including repetitions.
+        modules: Vec<Atom>,
+        /// Exact issuing loaded-module authority.
+        origin: BootLoadOrigin,
+    },
     /// `code:ensure_modules_loaded/1`.
     EnsureModulesLoaded(Vec<Atom>),
     /// `code:load_file/1`: resolve the module through the code path.
