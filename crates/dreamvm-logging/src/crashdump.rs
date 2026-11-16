@@ -710,14 +710,13 @@ fn render_otp_text(dump: &CrashDump) -> String {
             sleep_info_flags: String::new(),
             sleep_info_aux_work: String::new(),
             current_port: None,
-            run_queue_max_length: 0,
-            run_queue_high_length: 0,
+            run_queue_max_length: None,
+            run_queue_high_length: None,
             run_queue_normal_length: s
                 .run_queue_len
-                .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
-                .unwrap_or(0),
-            run_queue_low_length: 0,
-            run_queue_port_length: 0,
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+            run_queue_low_length: None,
+            run_queue_port_length: None,
             run_queue_flags: String::new(),
             current_process: s
                 .current_process
@@ -1103,6 +1102,33 @@ mod tests {
         assert_eq!(zero.message_queue_length, Some(0));
         assert_eq!(zero.reductions, Some(0));
         assert_eq!(zero.heap_total_words, Some(0));
+    }
+
+    #[test]
+    fn scheduler_without_run_queue_len_omits_queue_lines() {
+        // A scheduler whose tracked normal length is unknown renders no
+        // Run Queue * Length: lines at all; a present length renders
+        // only the normal line, never the other four as invented 0s.
+        let mut dump = representative_dump();
+        dump.schedulers[0].run_queue_len = None;
+        let text = crashdump_to_text(&dump);
+        for key in [
+            "Run Queue Normal Length:",
+            "Run Queue Max Length:",
+            "Run Queue High Length:",
+            "Run Queue Low Length:",
+            "Run Queue Port Length:",
+        ] {
+            assert!(!text.contains(key), "invented {key}: {text}");
+        }
+
+        dump.schedulers[0].run_queue_len = Some(0);
+        let text = crashdump_to_text(&dump);
+        assert!(text.contains("Run Queue Normal Length: 0"), "{text}");
+        assert!(!text.contains("Run Queue Max Length:"), "{text}");
+        assert!(!text.contains("Run Queue High Length:"), "{text}");
+        assert!(!text.contains("Run Queue Low Length:"), "{text}");
+        assert!(!text.contains("Run Queue Port Length:"), "{text}");
     }
 
     #[test]
