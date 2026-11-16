@@ -1,5 +1,7 @@
 //! Bounded selected ETF encoding over canonical owned terms.
 
+#![forbid(unsafe_code)]
+
 use dreamvm_term::{
     DeferredMagicReferenceSave, FragmentBigIntSign, FunKind, MagicPayload, OwnedTerm,
     OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermFunHeader, OwnedTermVisitCursor,
@@ -78,6 +80,7 @@ impl From<EtfError> for SelectedEtfEncodeFailure {
 
 /// Validated options consumed by one selected ETF encode stream.
 #[doc(hidden)]
+#[derive(Clone)]
 pub struct SelectedEtfEncodeOptions {
     minor_version: SelectedEtfMinorVersion,
     local_domain: Option<VmIdentityDomain>,
@@ -121,6 +124,18 @@ impl SelectedEtfEncodeOptions {
             local_domain,
             compression,
         })
+    }
+
+    /// Whether both policies describe the same uncompressed, nonlocal wire
+    /// format, allowing one emission to replace size traversal and emission.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn matches_uncompressed_nonlocal(&self, other: &Self) -> bool {
+        self.local_domain.is_none()
+            && other.local_domain.is_none()
+            && self.compression == SelectedEtfCompression::Disabled
+            && other.compression == SelectedEtfCompression::Disabled
+            && self.minor_version == other.minor_version
     }
 
     fn has_contiguous_output(&self) -> bool {
@@ -1935,6 +1950,21 @@ impl SelectedEtfEncodeStream {
             shape_frames: Vec::new(),
             root_values: 0,
         }
+    }
+
+    /// Keep bounded contiguous output in one growing buffer without an exact
+    /// size reservation. The wire limit bounds admission of each event.
+    ///
+    /// # Errors
+    /// Rejects allocation failure while preparing the version prefix.
+    #[doc(hidden)]
+    pub fn keep_single_buffer(&mut self) -> Result<(), SelectedEtfEncodeFailure> {
+        if !self.visitor.size_only && !self.iovec_layout && self.options.has_contiguous_output() {
+            self.visitor.single_buffer_unsplit = true;
+            self.visitor.max_len = self.visitor.max_len.min(self.wire_limit.saturating_sub(1));
+            self.visitor.ensure_contiguous_prefix()?;
+        }
+        Ok(())
     }
 
     /// Pre-reserve single-buffer storage after an exact sizing pass.

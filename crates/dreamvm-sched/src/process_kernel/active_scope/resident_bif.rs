@@ -1,5 +1,7 @@
 //! ETS, persistent_term and stateless resident BIF settlement on the active slot.
 
+#![forbid(unsafe_code)]
+
 use crate::process_kernel::*;
 
 /// One lexical lifecycle notification. It lends no task or heap capability.
@@ -140,7 +142,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         if self.process().flags.max_heap_size.is_some()
             || self.process().flags.gc_request.is_some()
-            || dreamvm_gc::young_alloc_pressure()
             || self.process().has_pending_persistent_literal_release()
             || self.process().has_deferred_message_builders()
             || self.process().flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_GC != 0
@@ -148,7 +149,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return Err(Failure::TerminalInstall);
         }
         let before = heap_scope.observation();
-        if before.young_len > 0 && !heap_scope.has_young_cursor_capacity(words) {
+        let pressure = dreamvm_gc::young_alloc_pressure();
+        if before.young_len > 0 && (!heap_scope.has_young_cursor_capacity(words) || pressure) {
             let kind = if !before.has_collected
                 || before.minor_escalates
                 || before.old_len.saturating_add(before.young_survivor_len) > before.old_limit
@@ -206,6 +208,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 })
                 .map_err(|_| Failure::RootInventory)?
                 .map_err(|_| Failure::TerminalInstall)?;
+            #[cfg(test)]
+            if pressure {
+                cursor_tests::observe_pressure_collection();
+            }
             task.interp
                 .charge_reductions(u32::try_from(commit.reduction_cost).unwrap_or(u32::MAX));
             let (limit, occupied) = heap_scope.young_allocation_pressure_base();
@@ -222,7 +228,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             );
         }
         self.ensure_running_young_cursor_capacity(task, heap_scope, words, cold)
-            .map_err(|_| Failure::TerminalInstall)
+            .map_err(|_| Failure::TerminalInstall)?;
+        if before.young_len == 0 && dreamvm_gc::young_alloc_pressure() {
+            let (limit, occupied) = heap_scope.young_allocation_pressure_base();
+            if occupied < limit {
+                dreamvm_gc::arm_alloc_pressure_cap(limit, occupied);
+            }
+        }
+        Ok(())
     }
 
     /// Resume one selected CPU continuation while its process remains
@@ -4690,10 +4703,15 @@ pub(crate) mod cursor_tests {
         native_returns: usize,
         native_fallbacks: usize,
         etf_returns: usize,
+        pressure_collections: usize,
     }
 
     thread_local! {
         static OBSERVED: std::cell::RefCell<CursorObservations> = Default::default();
+    }
+
+    pub(super) fn observe_pressure_collection() {
+        OBSERVED.with_borrow_mut(|observed| observed.pressure_collections += 1);
     }
 
     pub(super) fn observe_native_return() {
@@ -4813,6 +4831,175 @@ pub(crate) mod cursor_tests {
             }
         }
         OBSERVED.with_borrow_mut(core::mem::take)
+    }
+
+    #[test]
+    fn resident_bif_jiffy_direct_loop_collects_under_young_pressure() {
+        use erly_etf::Term;
+        let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
+        otp.require_pinned_version().unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "dreamvm-jiffy-cursor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("jiffy_cursor_loop.erl");
+        std::fs::write(
+            &source,
+            r#"
+            -module(jiffy_cursor_loop).
+            -export([run/2]).
+            run(1, Json) -> jiffy:decode(Json);
+            run(N, Json) ->
+                jiffy:decode(Json),
+                run(N - 1, Json).
+        "#,
+        )
+        .unwrap();
+        assert!(
+            std::process::Command::new(otp.executable("erlc").unwrap())
+                .arg("-o")
+                .arg(&directory)
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let beam = std::fs::read(directory.join("jiffy_cursor_loop.beam")).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        std::thread::Builder::new()
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let _entered = runtime.enter();
+                drop(dreamvm_test_harness::Harness::new());
+                let mut bifs = dreamvm_bif_erlang::BifTable::new();
+                bifs.extend_process_bif_resolver();
+                let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+                let erlang =
+                    dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
+                        .unwrap();
+                let erlang =
+                    dreamvm_ir::lower(&erlang, scheduler.env.bifs.bif_table.as_ref()).unwrap();
+                scheduler
+                    .activate_portable_module(Arc::new(erlang))
+                    .unwrap();
+                let parsed = dreamvm_loader::parse_beam(&beam).unwrap();
+                let lowered =
+                    dreamvm_ir::lower(&parsed, scheduler.env.bifs.bif_table.as_ref()).unwrap();
+                let module = scheduler
+                    .activate_portable_module(Arc::new(lowered))
+                    .unwrap();
+                let expected = Term::List {
+                    elements: vec![Term::SmallInteger(1); 10_200],
+                    tail: Box::new(Term::Nil),
+                };
+                let json = format!("[{}]", vec!["1"; 10_200].join(",")).into_bytes();
+                let entry = scheduler
+                    .prepare_selected_direct_entry(
+                        scheduler.atom_table().intern("run").unwrap(),
+                        &[Term::Integer(16), Term::Binary(json)],
+                    )
+                    .unwrap();
+                let caller = scheduler.spawn_activated_module(
+                    module,
+                    entry,
+                    dreamvm_process::SpawnOpts::default(),
+                );
+                let scheduler_metrics = scheduler.env.vm_registries.runtime_metrics.clone();
+                let address = scheduler
+                    .kernel
+                    .residents
+                    .observe(&caller)
+                    .unwrap()
+                    .unwrap();
+                let limit = std::sync::atomic::AtomicU64::new(0);
+                OBSERVED.with_borrow_mut(|observed| *observed = CursorObservations::default());
+                scheduler
+                    .kernel
+                    .drive_selected_beam(
+                        None,
+                        usize::MAX,
+                        Some((&caller, address)),
+                        false,
+                        &Cell::new(true),
+                        &limit,
+                        None,
+                        |scope| {
+                            let (task, mut heap, mut resident, _) = scope.into_parts();
+                            assert!(resident.process().flags.max_heap_size.is_none());
+                            assert_eq!(
+                                resident.process().flags.effective_trace_flags()
+                                    & dreamvm_trace::flags::TRACE_GC,
+                                0
+                            );
+                            assert!(heap.observation().young_len < 233);
+                            assert!(heap.observation().young_len > 0);
+                            // Reproduce a latched soft cap with spare physical
+                            // capacity. The real running inventory must collect
+                            // it even without a capacity miss. Schedule-out can
+                            // otherwise clear pressure before this guard runs.
+                            let (_, occupied) = heap.young_allocation_pressure_base();
+                            dreamvm_gc::arm_alloc_pressure_cap(1, occupied);
+                            assert!(dreamvm_gc::young_alloc_pressure());
+                            resident
+                                .prepare_running_young_cursor(task, &mut heap, 0, 0)
+                                .expect(
+                                    "pressure is serviceable by the complete running inventory",
+                                );
+                            assert!(!dreamvm_gc::young_alloc_pressure());
+                            // Give the direct CallExt/CallOnly loop ample logical
+                            // allowance instead of exhausting its reduction budget.
+                            task.reduction_accounting
+                                .begin_turn(&mut task.interp, &scheduler_metrics);
+                            task.interp.fcalls = 1_000_000;
+                        },
+                        |_, _, _| {},
+                    )
+                    .unwrap()
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(60);
+                loop {
+                    assert!(Instant::now() < deadline, "direct cursor loop deadline");
+                    match scheduler.run_one() {
+                        crate::RunResult::Exited(
+                            pid,
+                            crate::SchedulerExitReason::Normal,
+                            value,
+                        ) if pid == caller => {
+                            assert_eq!(dreamvm_etf::owned_to_etf(value).unwrap(), expected);
+                            break;
+                        }
+                        crate::RunResult::Exception(pid, failure) => {
+                            panic!("direct cursor loop {pid:?}: {failure:?}")
+                        }
+                        crate::RunResult::Drained => scheduler.park_for_io_public(1),
+                        _ => {}
+                    }
+                }
+                let observed = OBSERVED.with_borrow_mut(core::mem::take);
+                assert!(
+                    observed.native_returns > 1,
+                    "cursor retries cross collections: returns={}, fallbacks={}",
+                    observed.native_returns,
+                    observed.native_fallbacks
+                );
+                assert!(
+                    observed.pressure_collections > 0,
+                    "latched pressure is collected in the cursor lane"
+                );
+                assert_eq!(observed.native_fallbacks, 0, "no GraphTermBuilder fallback");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

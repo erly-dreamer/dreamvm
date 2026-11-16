@@ -1,5 +1,7 @@
 //! ETF frames retain inert coordinates under the original process heap fence.
 
+#![forbid(unsafe_code)]
+
 use super::*;
 use dreamvm_etf::{SelectedEtfEncodeEvent as Event, SelectedEtfEncodeStream};
 use dreamvm_term::{
@@ -791,6 +793,33 @@ pub(super) fn advance_bounded(
     max_batch: usize,
     steps_used: &mut usize,
 ) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
+    advance_bounded_inner(
+        reader,
+        stream,
+        frames,
+        scattered,
+        size_only,
+        deterministic,
+        units,
+        max_batch,
+        steps_used,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn advance_bounded_inner(
+    reader: &Reader<'_>,
+    stream: &mut SelectedEtfEncodeStream,
+    frames: &mut Vec<Frame>,
+    scattered: &mut Vec<SelectedEtfIovecSource>,
+    size_only: bool,
+    deterministic: bool,
+    units: &mut i64,
+    max_batch: usize,
+    steps_used: &mut usize,
+    mut largest_binary: Option<&mut usize>,
+) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
     *steps_used = 1;
     let batch_limit = max_batch.clamp(1, 64);
     if frames.capacity() - frames.len() < 2 && frames.try_reserve(2).is_err() {
@@ -820,6 +849,10 @@ pub(super) fn advance_bounded(
                     return Ok(result);
                 }
                 Step::Binary { bit_len } => {
+                    if let Some(largest) = largest_binary.as_mut() {
+                        **largest = (**largest)
+                            .max(usize::try_from(bit_len.div_ceil(8)).unwrap_or(usize::MAX));
+                    }
                     if !stream.uses_iovec_layout() && bit_len.is_multiple_of(8) {
                         if size_only {
                             let byte_len = usize::try_from(bit_len / 8)
@@ -895,6 +928,10 @@ pub(super) fn advance_bounded(
                     Step::Binary { bit_len }
                         if bit_len.is_multiple_of(8) && !stream.uses_iovec_layout() =>
                     {
+                        if let Some(largest) = largest_binary.as_mut() {
+                            **largest =
+                                (**largest).max(usize::try_from(bit_len / 8).unwrap_or(usize::MAX));
+                        }
                         if size_only {
                             let byte_len = usize::try_from(bit_len / 8)
                                 .map_err(|_| YieldingResumeFailure::Projection)?;
@@ -1213,6 +1250,40 @@ pub(super) fn synchronous_bounded(
     remaining: u32,
     max_steps: usize,
 ) -> Option<(Vec<u8>, u32)> {
+    if sizing_options.matches_uncompressed_nonlocal(&options) {
+        match synchronous_single_pass(
+            reader,
+            source.try_clone().ok()?,
+            options.clone(),
+            deterministic,
+            remaining,
+            max_steps,
+        )? {
+            SinglePass::Complete(bytes, reductions) => return Some((bytes, reductions)),
+            SinglePass::Reference => {}
+        }
+    }
+    synchronous_two_pass(
+        reader,
+        source,
+        sizing_options,
+        options,
+        deterministic,
+        remaining,
+        max_steps,
+    )
+}
+
+/// Reference path for local/compressed output and precise allowance edges.
+fn synchronous_two_pass(
+    reader: &Reader<'_>,
+    source: Value,
+    sizing_options: dreamvm_etf::SelectedEtfEncodeOptions,
+    options: dreamvm_etf::SelectedEtfEncodeOptions,
+    deterministic: bool,
+    remaining: u32,
+    max_steps: usize,
+) -> Option<(Vec<u8>, u32)> {
     use dreamvm_etf::{SelectedEtfEncodeFinishWork as Work, SelectedEtfEncodedBytes};
     let after_base = remaining.saturating_sub(1);
     let initial = (i64::from(after_base) * 32).min(65_536);
@@ -1374,6 +1445,148 @@ pub(super) fn synchronous_bounded(
                 Some((bytes, reductions))
             }
         };
+    }
+}
+
+enum SinglePass {
+    Complete(Vec<u8>, u32),
+    Reference,
+}
+
+/// Emit once while reconstructing the reference size and encode receipts.
+/// A conservative admission keeps all reference entry/bitmap checks positive
+/// and all binary copies uncharged. Edges rejoin the exact two-pass path.
+fn synchronous_single_pass(
+    reader: &Reader<'_>,
+    source: Value,
+    options: dreamvm_etf::SelectedEtfEncodeOptions,
+    deterministic: bool,
+    remaining: u32,
+    max_steps: usize,
+) -> Option<SinglePass> {
+    let after_base = remaining.saturating_sub(1);
+    let initial = (i64::from(after_base) * 32).min(65_536);
+    if initial <= 0 {
+        return None;
+    }
+    let byte_envelope = usize::try_from(initial).ok()?.checked_mul(16)?;
+    let mut stream = SelectedEtfEncodeStream::new(options, byte_envelope);
+    stream.keep_single_buffer().ok()?;
+    let mut frames = Vec::new();
+    frames
+        .try_reserve(32)
+        .or_else(|_| frames.try_reserve(1))
+        .ok()?;
+    frames.push(Frame::Value(source));
+    let mut scattered = Vec::new();
+    let mut entry_paid = true;
+    let mut sizing_units = 1i64; // Encoding's root entry is prepaid.
+    let mut encode_units = 0i64;
+    let mut steps = 0usize;
+    let mut largest_binary = 0usize;
+    loop {
+        if let Some(Frame::Cold(cold)) = frames.last()
+            && matches!(
+                cold[0],
+                ColdFrame::MapCollect { .. } | ColdFrame::MapSort { .. }
+            )
+        {
+            // Size traversal does not sort. Retain the map's separate sort
+            // receipt and host limit rather than estimate data-dependent work.
+            return Some(SinglePass::Reference);
+        }
+        if steps >= max_steps && !frames.is_empty() {
+            return Some(SinglePass::Reference);
+        }
+        let scanning_string = matches!(frames.last(), Some(Frame::ListScan { .. }));
+        let mut units = i64::MAX;
+        if !admit_entry(&frames, false, &mut entry_paid, &mut units) {
+            return None;
+        }
+        let mut step_work = 1;
+        let result = advance_bounded_inner(
+            reader,
+            &mut stream,
+            &mut frames,
+            &mut scattered,
+            false,
+            deterministic,
+            &mut units,
+            64,
+            &mut step_work,
+            Some(&mut largest_binary),
+        )
+        .ok()?;
+        let debit = i64::MAX - units;
+        encode_units += debit;
+        sizing_units += debit;
+        if scanning_string && let Some(Frame::ListEmit { remaining, .. }) = frames.last() {
+            let bytes = i64::try_from(*remaining).ok()?;
+            sizing_units -= bytes - bytes / 2;
+        }
+        // Both reference passes can finish with zero after a string debit,
+        // but entry and bitmap admission are strict. Leave those edges to
+        // the reference rather than making a speculative success visible.
+        if sizing_units >= initial || sizing_units + encode_units >= initial {
+            return Some(SinglePass::Reference);
+        }
+        match result {
+            SelectedEtfEncodeAdvance::Advanced => steps = steps.saturating_add(step_work),
+            SelectedEtfEncodeAdvance::Complete => break,
+            // A bignum can shrink its tentative LARGE_BIG_EXT header at
+            // completion. Let exact sizing resolve a temporary byte-cap miss.
+            SelectedEtfEncodeAdvance::SystemLimit | SelectedEtfEncodeAdvance::Badarg => {
+                return Some(SinglePass::Reference);
+            }
+            _ => return None,
+        }
+    }
+    let mut finish = stream.finish().ok()?;
+    let encoded = loop {
+        let (encoded, _) = finish.resume_in_place(byte_envelope).ok()?;
+        if let Some(encoded) = encoded {
+            break encoded;
+        }
+    };
+    let size = encoded.wire_len();
+    let simple = size <= 64;
+    let left = initial - sizing_units - encode_units;
+    if steps.saturating_add(1) > max_steps
+        || (!simple
+            && (initial - sizing_units < sizing_units
+                || left <= 1
+                || largest_binary > usize::try_from(left).ok()?.saturating_mul(8)))
+    {
+        return Some(SinglePass::Reference);
+    }
+    // The encoding step count bounds the size walker: scalar payload and
+    // ListEmit steps disappear there, and the positive allowance preserves
+    // identical tuple/list batching. The largest binary fits even the final
+    // allowance, so none can enter the reference's budget-dependent copy lane.
+    let reductions = if simple {
+        2
+    } else {
+        1 + SelectedEtfEncodeBudget::Active {
+            initial,
+            remaining: left,
+            trap_reductions: after_base,
+        }
+        .completed_reductions()
+    };
+    let (bytes, magic, segments) = encoded.into_buffered_iovec_parts();
+    if !segments.is_empty()
+        || !matches!(
+            magic.take_next(),
+            dreamvm_etf::SelectedEtfMagicSaveStep::Complete
+        )
+    {
+        return None;
+    }
+    match bytes {
+        dreamvm_etf::SelectedEtfEncodedBytes::Buffer(bytes) => {
+            Some(SinglePass::Complete(bytes, reductions))
+        }
+        dreamvm_etf::SelectedEtfEncodedBytes::Chunks(_) => None,
     }
 }
 

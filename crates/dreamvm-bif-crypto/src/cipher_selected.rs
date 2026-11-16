@@ -3,6 +3,8 @@
 //! State here owns only bytes and cipher schedules. The lexical BIF adapter
 //! projects arguments, installs results, and holds resources.
 
+#![forbid(unsafe_code)]
+
 use std::any::Any;
 use std::sync::{Arc, Mutex};
 
@@ -3087,6 +3089,75 @@ where
     }
 }
 
+/// Fused AES-GCM for the standard nonce and full tag. Other wire shapes
+/// retain the generic GCM construction, including its length/error contract.
+fn aes_gcm_ring_fast(
+    key: &[u8],
+    iv: &[u8],
+    data: &[u8],
+    aad: &[u8],
+    tag: &AeadTag<'_>,
+) -> Result<Option<AeadOutput>, CipherFailure> {
+    use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+    let algorithm = match key.len() {
+        16 => &aead::AES_128_GCM,
+        32 => &aead::AES_256_GCM,
+        _ => return Ok(None),
+    };
+    if !matches!(tag, AeadTag::Length(16))
+        && !matches!(tag, AeadTag::Bytes(expected) if expected.len() == 16)
+    {
+        return Ok(None);
+    }
+    let Ok(nonce) = Nonce::try_assume_unique_for_key(iv) else {
+        return Ok(None);
+    };
+    // ring's gcm::Context::new also rejects unrepresentable AAD bit lengths.
+    // Outside its complete input domain, Unspecified is not an auth verdict.
+    if (aad.len() as u64) > u64::MAX / 8
+        || (matches!(tag, AeadTag::Bytes(_)) && (data.len() as u64) > (1u64 << 36) - 64)
+    {
+        return Ok(None);
+    }
+    let Ok(key) = UnboundKey::new(algorithm, key) else {
+        return Ok(None);
+    };
+    let key = LessSafeKey::new(key);
+    match tag {
+        AeadTag::Length(_) => {
+            let mut ciphertext = Vec::new();
+            ciphertext
+                .try_reserve_exact(data.len())
+                .map_err(|_| CipherFailure::Allocation)?;
+            ciphertext.extend_from_slice(data);
+            let Ok(tag) = key.seal_in_place_separate_tag(nonce, Aad::from(aad), &mut ciphertext)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(AeadOutput::Encrypted {
+                ciphertext,
+                tag: tag.as_ref().to_vec(),
+            }))
+        }
+        AeadTag::Bytes(expected) => {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(
+                data.len()
+                    .checked_add(16)
+                    .ok_or(CipherFailure::Allocation)?,
+            )
+            .map_err(|_| CipherFailure::Allocation)?;
+            buf.extend_from_slice(data);
+            buf.extend_from_slice(expected);
+            if key.open_in_place(nonce, Aad::from(aad), &mut buf).is_err() {
+                return Ok(Some(AeadOutput::AuthenticationFailed));
+            }
+            buf.truncate(data.len());
+            Ok(Some(AeadOutput::Plain(buf)))
+        }
+    }
+}
+
 fn aead_run(
     name: &str,
     key: &[u8],
@@ -3104,6 +3175,11 @@ fn aead_run(
         CipherFamily::Aead(algo) => algo,
         _ => return Err(invalid()),
     };
+    if matches!(algo, AeadAlgorithm::AesGcm)
+        && let Some(output) = aes_gcm_ring_fast(key, iv, data, aad, tag)?
+    {
+        return Ok(output);
+    }
     match algo {
         AeadAlgorithm::AesGcm => match key.len() {
             16 => gcm_op::<aes::Aes128>(key, iv, data, aad, tag),
@@ -3955,6 +4031,99 @@ mod gcm_pipeline_tests {
             rows.next().is_none(),
             "consume every independent oracle row"
         );
+    }
+
+    #[test]
+    fn ring_gcm_matches_generic_bytes_and_authentication() {
+        for key_len in [16, 32] {
+            let key = vec![0x37; key_len];
+            let iv = [0x19; 12];
+            for size in [0, 1, 15, 16, 17, 127, 1025, 8193] {
+                let data: Vec<_> = (0..size).map(|n| n as u8).collect();
+                for aad in [&[][..], &b"authenticated metadata"[..]] {
+                    let tag = AeadTag::Length(16);
+                    let reference = if key_len == 16 {
+                        gcm_op::<aes::Aes128>(&key, &iv, &data, aad, &tag)
+                    } else {
+                        gcm_op::<aes::Aes256>(&key, &iv, &data, aad, &tag)
+                    }
+                    .unwrap();
+                    let AeadOutput::Encrypted {
+                        ciphertext: expected,
+                        tag: expected_tag,
+                    } = reference
+                    else {
+                        panic!("encrypt");
+                    };
+                    let AeadOutput::Encrypted { ciphertext, tag } =
+                        aes_gcm_ring_fast(&key, &iv, &data, aad, &tag)
+                            .unwrap()
+                            .unwrap()
+                    else {
+                        panic!("fast encrypt");
+                    };
+                    assert_eq!(ciphertext, expected);
+                    assert_eq!(tag, expected_tag);
+                    let AeadOutput::Plain(plain) =
+                        aes_gcm_ring_fast(&key, &iv, &ciphertext, aad, &AeadTag::Bytes(&tag))
+                            .unwrap()
+                            .unwrap()
+                    else {
+                        panic!("fast decrypt");
+                    };
+                    assert_eq!(plain, data);
+                    let mut bad_tag = tag.clone();
+                    bad_tag[0] ^= 1;
+                    let bad_aad = [aad, &[1]].concat();
+                    let mut bad_ciphertext = ciphertext.clone();
+                    if let Some(byte) = bad_ciphertext.first_mut() {
+                        *byte ^= 1;
+                    }
+                    for (data, aad, tag) in [
+                        (&ciphertext[..], aad, &bad_tag[..]),
+                        (&ciphertext[..], &bad_aad[..], &tag[..]),
+                        (&bad_ciphertext[..], aad, &tag[..]),
+                    ]
+                    .into_iter()
+                    .take(if size == 0 { 2 } else { 3 })
+                    {
+                        assert!(matches!(
+                            aes_gcm_ring_fast(&key, &iv, data, aad, &AeadTag::Bytes(tag)).unwrap(),
+                            Some(AeadOutput::AuthenticationFailed)
+                        ));
+                        let reference = if key_len == 16 {
+                            gcm_op::<aes::Aes128>(&key, &iv, data, aad, &AeadTag::Bytes(tag))
+                        } else {
+                            gcm_op::<aes::Aes256>(&key, &iv, data, aad, &AeadTag::Bytes(tag))
+                        }
+                        .unwrap();
+                        assert!(matches!(reference, AeadOutput::AuthenticationFailed));
+                    }
+                }
+            }
+        }
+        for key_len in [16, 24, 32] {
+            let key = vec![0; key_len];
+            for iv_len in [0, 8, 12, 16] {
+                for tag_len in [1, 12, 15, 16, 17] {
+                    if key_len != 24 && iv_len == 12 && tag_len == 16 {
+                        continue;
+                    }
+                    let iv = vec![0; iv_len];
+                    let tag = vec![0; tag_len];
+                    assert!(
+                        aes_gcm_ring_fast(&key, &iv, &[], &[], &AeadTag::Length(tag_len))
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert!(
+                        aes_gcm_ring_fast(&key, &iv, &[], &[], &AeadTag::Bytes(&tag))
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+            }
+        }
     }
 
     fn counter_wrap<C: BlockEncrypt<BlockSize = aes::cipher::consts::U16> + KeyInit>(key: &[u8]) {

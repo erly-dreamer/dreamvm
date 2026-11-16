@@ -639,3 +639,117 @@ fn term_to_binary_medium_list_uses_one_synchronous_budget() {
         })
         .unwrap();
 }
+
+#[test]
+fn single_pass_matches_two_pass_bytes_reductions_and_refusals() {
+    use dreamvm_etf::{MinorVersion, SelectedEtfCompression, SelectedEtfEncodeOptions};
+    use erly_etf::{BitBinary, Term};
+    use erly_symbols::Atom;
+
+    let list = |elements, tail| Term::List {
+        elements,
+        tail: Box::new(tail),
+    };
+    let mut values = vec![
+        Term::Nil,
+        Term::SmallInteger(7),
+        Term::Tuple(vec![Term::SmallInteger(1); 31]),
+        Term::Tuple(vec![Term::SmallInteger(1); 32]),
+        list(vec![Term::SmallInteger(65); 17], Term::Nil),
+        list(vec![Term::SmallInteger(65); 62], Term::Nil),
+        list(vec![Term::SmallInteger(65); 257], Term::Nil),
+        list(vec![Term::Integer(1000); 75], Term::Nil),
+        list(vec![Term::SmallInteger(65); 7], Term::Integer(1000)),
+        list(vec![Term::SmallInteger(65), Term::Integer(1000)], Term::Nil),
+        Term::Tuple(vec![Term::Binary(vec![9; 8192]), Term::Integer(1000)]),
+        Term::Binary(vec![9; 58]),
+        Term::Binary(vec![9; 59]),
+        Term::Binary(vec![9; 63]),
+        Term::Binary(vec![9; 8192]),
+        Term::BitBinary(BitBinary::new(vec![0xa8; 75], 5).unwrap()),
+        Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: vec![0xa7; 33],
+        }),
+        map(3),
+        map(100),
+        Term::new_fun(erly_etf::NewFun {
+            size: 0,
+            arity: 1,
+            uniq: [7; 16],
+            index: 11,
+            module: Atom::known("single_pass_fun"),
+            old_index: 13,
+            old_uniq: 17,
+            pid: erly_symbols::Pid::new(Atom::known("creator@single_pass.test"), 1, 0, 0),
+            free_vars: vec![list(vec![Term::Integer(1000); 40], Term::Nil)],
+        }),
+        Term::native_record(erly_etf::NativeRecord {
+            module: Atom::known("single_pass_record"),
+            name: Atom::known("row"),
+            is_exported: true,
+            fields: vec![
+                (Atom::known("a"), Term::Integer(1000)),
+                (Atom::known("b"), Term::Binary(vec![3; 70])),
+            ],
+        }),
+    ];
+    for digits in [248, 249, 255, 256, 508, 509, 510, 511, 512] {
+        values.push(Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Negative,
+            digits: vec![0xa7; digits],
+        }));
+    }
+    values.push(Term::Tuple(vec![
+        Term::Binary(vec![3; 246]),
+        Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Positive,
+            digits: vec![0xa7; 255],
+        }),
+    ]));
+    values.push(list(
+        (0..7000)
+            .map(|n| Term::Tuple(vec![Term::Integer(n + 256), Term::Binary(vec![7; 16])]))
+            .collect(),
+        Term::Nil,
+    ));
+    for (case, value) in values.iter().enumerate() {
+        let resident = resident::Resident::new(std::slice::from_ref(value));
+        resident.owner.with_term_ref(&resident.lease, resident.words[0], |term| {
+            term.with_etf_encode_reader(|reader, source| {
+                for deterministic in [false, true] {
+                    for minor in [MinorVersion::V0, MinorVersion::V2] {
+                        let options = || SelectedEtfEncodeOptions::new(minor, deterministic, None, SelectedEtfCompression::Disabled).unwrap();
+                        if deterministic && matches!(value, Term::Map(pairs) if pairs.len() > 16) {
+                            // sort::MapSort includes the actual pair allocation
+                            // address in each partition pivot. Separate reference
+                            // invocations can therefore bill different work even
+                            // with identical inputs. Prove this frame declines
+                            // single emission, then compare its canonical bytes.
+                            assert!(matches!(
+                                synchronous_single_pass(reader, source.try_clone().unwrap(), options(), true, 4000, 65_536),
+                                Some(SinglePass::Reference)
+                            ));
+                            let (actual, _) = synchronous_bounded(reader, source.try_clone().unwrap(), options(), options(), true, 4000, 65_536).unwrap();
+                            let (expected, _) = synchronous_two_pass(reader, source.try_clone().unwrap(), options(), options(), true, 4000, 65_536).unwrap();
+                            assert_eq!(actual, expected, "deterministic HAMT reference bytes");
+                            continue;
+                        }
+                        for remaining in (1..=96).chain(1308..=1320).chain([2049, 4000]) {
+                            for max_steps in [0, 1, 2, 3, 4, 5, 16, 63, 64, 65, 65_536, usize::MAX] {
+                                let expected = synchronous_two_pass(reader, source.try_clone().unwrap(), options(), options(), deterministic, remaining, max_steps);
+                                let actual = synchronous_bounded(reader, source.try_clone().unwrap(), options(), options(), deterministic, remaining, max_steps);
+                                assert_eq!(actual, expected, "case={case}, deterministic={deterministic}, minor={minor:?}, remaining={remaining}, max_steps={max_steps}");
+                            }
+                        }
+                        if !deterministic {
+                            let expected = synchronous_two_pass(reader, source.try_clone().unwrap(), options(), options(), false, 4000, 65_536).unwrap();
+                            let SinglePass::Complete(bytes, reductions) = synchronous_single_pass(reader, source.try_clone().unwrap(), options(), false, 4000, 65_536).expect("single emission succeeds") else { panic!("case {case} unexpectedly needs size traversal"); };
+                            assert_eq!((bytes, reductions), expected, "single emission case {case}");
+                        }
+                    }
+                }
+            }).unwrap()
+        }).unwrap();
+    }
+}
