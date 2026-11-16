@@ -2,6 +2,56 @@
 
 use crate::*;
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "completed move-only invocation must leave the lender without allocating"
+)]
+pub(crate) enum InlineYoungCursorSettlement {
+    Direct,
+    Replay,
+    Pending(ResidentStatelessBifInvocation),
+}
+
+fn read_flat_map_entries_on_scope(
+    scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    map_word: dreamvm_term::ExecutionWord,
+    keys_out: &mut [dreamvm_term::ExecutionWord; 32],
+    values_out: &mut [dreamvm_term::ExecutionWord; 32],
+) -> Option<usize> {
+    let mut keys_tuple = scope.nil();
+    if !scope
+        .project_flat_map_keys_into(map_word, &mut keys_tuple)
+        .ok()?
+    {
+        return None;
+    }
+    if keys_tuple == scope.empty_tuple() {
+        return Some(0);
+    }
+    let arity = scope
+        .with_term_ref(keys_tuple, |term| term.tuple_arity())
+        .ok()?
+        .ok()??;
+    if arity == 0 || arity > 32 {
+        return None;
+    }
+    for (index, slot) in keys_out[..arity].iter_mut().enumerate() {
+        if !scope
+            .project_tuple_element_into(keys_tuple, index, slot)
+            .ok()?
+        {
+            return None;
+        }
+    }
+    match scope
+        .flat_map_lookup_immediates(map_word, &keys_out[..arity], Some(&mut values_out[..arity]))
+        .ok()?
+    {
+        dreamvm_term::FlatMapImmediateLookup::Matched => Some(arity),
+        _ => None,
+    }
+}
+
 /// Exact interpreter route that requested one selected stateless BIF.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -673,6 +723,8 @@ pub(crate) struct ResidentStatelessBifCallBackend<'call, 'sender> {
     reductions_remaining: u32,
     prepared_fixed_atom: Option<erly_symbols::Atom>,
     next_handle_slot: usize,
+    allow_young_cursor: bool,
+    young_cursor_writer: Option<Box<dyn dreamvm_bif_traits::NativeYoungCursorWriter>>,
 }
 
 impl<'call, 'sender> ResidentStatelessBifCallBackend<'call, 'sender> {
@@ -689,6 +741,8 @@ impl<'call, 'sender> ResidentStatelessBifCallBackend<'call, 'sender> {
             reductions_remaining: 0,
             prepared_fixed_atom: None,
             next_handle_slot: 0,
+            allow_young_cursor: false,
+            young_cursor_writer: None,
         }
     }
 
@@ -711,6 +765,8 @@ impl<'call, 'sender> ResidentStatelessBifCallBackend<'call, 'sender> {
             reductions_remaining: 0,
             prepared_fixed_atom,
             next_handle_slot: 0,
+            allow_young_cursor: false,
+            young_cursor_writer: None,
         }
     }
 }
@@ -738,7 +794,7 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_, '_> {
         options: dreamvm_error::YieldingEtfDecodeOptions,
         has_options: bool,
     ) -> bool {
-        if self.terminal.is_some() {
+        if self.terminal.is_some() || self.young_cursor_writer.is_some() {
             return false;
         }
         self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnEtfDecode {
@@ -746,6 +802,21 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_, '_> {
             options,
             has_options,
         });
+        true
+    }
+
+    fn supports_young_cursor(&self) -> bool {
+        self.allow_young_cursor && self.terminal.is_none() && self.young_cursor_writer.is_none()
+    }
+
+    fn install_return_young_cursor(
+        &mut self,
+        writer: Box<dyn dreamvm_bif_traits::NativeYoungCursorWriter>,
+    ) -> bool {
+        if !self.supports_young_cursor() {
+            return false;
+        }
+        self.young_cursor_writer = Some(writer);
         true
     }
 
@@ -1932,6 +2003,7 @@ impl ProcessImpl {
             prepared_scope,
             socket_registry_sender,
             false,
+            None,
         )
     }
 
@@ -1954,6 +2026,7 @@ impl ProcessImpl {
         mut prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
         socket_registry_sender: Option<&mut dyn dreamvm_bif_traits::NativeSocketRegistrySender>,
         allow_direct_atoms: bool,
+        young_cursor_out: Option<&mut Option<Box<dyn dreamvm_bif_traits::NativeYoungCursorWriter>>>,
     ) -> Result<ResidentStatelessBifInvocation, ResidentStatelessBifFailure> {
         let brand = NativeCallBrand::new();
         let term_scope = TermScope::from_backend(&brand, term_backend);
@@ -2027,6 +2100,8 @@ impl ProcessImpl {
         );
         call_backend.direct_fixed_atoms =
             allow_direct_atoms && call_backend.prepared_fixed_atom.is_none();
+        call_backend.allow_young_cursor =
+            young_cursor_out.is_some() && call_backend.prepared_fixed_atom.is_none();
         call_backend.socket_registry_sender = socket_registry_sender;
         call_backend.reductions_remaining = (*fcalls).max(0) as u32;
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
@@ -2091,6 +2166,7 @@ impl ProcessImpl {
                 // Only a refusal before terminal/effect admission can enter the
                 // original loaded body. Published callback work is never replayed.
                 if call_backend.terminal.is_some()
+                    || call_backend.young_cursor_writer.is_some()
                     || !call_backend.retained_pins.is_empty()
                     || call_backend
                         .trace_session_retirement
@@ -2107,6 +2183,15 @@ impl ProcessImpl {
             }
             Some(invocation) => invocation,
             None => {
+                if let Some(writer) = call_backend.young_cursor_writer.take()
+                    && let Some(out) = young_cursor_out
+                {
+                    *out = Some(writer);
+                    return Ok(ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnNil,
+                        retained_pins: call_backend.retained_pins,
+                    });
+                }
                 let terminal = call_backend
                     .terminal
                     .take()
@@ -2120,6 +2205,7 @@ impl ProcessImpl {
         Ok(invocation)
     }
 
+    #[cfg(test)]
     #[allow(
         clippy::type_complexity,
         reason = "an absent pre-invocation attempt differs from the exact target, callback outcome, and prepared fixed result"
@@ -2130,6 +2216,32 @@ impl ProcessImpl {
         context: &dreamvm_process::ProcessTermContext<'_>,
         table: &dreamvm_bif_erlang::BifTable,
         atom_table: &dreamvm_atom_table::AtomTable,
+    ) -> Result<
+        Option<(
+            PreparedResidentStatelessBifTarget,
+            ResidentStatelessBifInvocation,
+            Option<(erly_symbols::Atom, dreamvm_term::ExecutionWord)>,
+        )>,
+        ResidentStatelessBifFailure,
+    > {
+        self.invoke_resident_stateless_bif_in_context_with_cursor(
+            request, context, table, atom_table, None,
+        )
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "an absent pre-invocation attempt differs from the exact target, callback outcome, and prepared fixed result"
+    )]
+    pub(crate) fn invoke_resident_stateless_bif_in_context_with_cursor(
+        &mut self,
+        request: &mut ResidentStatelessBifRequest,
+        context: &dreamvm_process::ProcessTermContext<'_>,
+        table: &dreamvm_bif_erlang::BifTable,
+        atom_table: &dreamvm_atom_table::AtomTable,
+        mut young_cursor_out: Option<
+            &mut Option<Box<dyn dreamvm_bif_traits::NativeYoungCursorWriter>>,
+        >,
     ) -> Result<
         Option<(
             PreparedResidentStatelessBifTarget,
@@ -2227,6 +2339,7 @@ impl ProcessImpl {
                             None,
                             None,
                             prepared_fixed_atom.is_none(),
+                            young_cursor_out.as_deref_mut(),
                         )
                     })
                 }))
@@ -2273,10 +2386,238 @@ impl ProcessImpl {
                     None,
                     None,
                     prepared_fixed_atom.is_none(),
+                    young_cursor_out,
                 )
             })?
         };
         Ok(Some((target, invocation, prepared_fixed_atom)))
+    }
+
+    pub(crate) fn settle_inline_young_cursor(
+        &mut self,
+        request: &mut ResidentStatelessBifRequest,
+        target: PreparedResidentStatelessBifTarget,
+        mut writer: Box<dyn dreamvm_bif_traits::NativeYoungCursorWriter>,
+        context: &dreamvm_process::ProcessTermContext<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        atoms: &dreamvm_atom_table::AtomTable,
+    ) -> Result<InlineYoungCursorSettlement, ResidentStatelessBifFailure> {
+        use dreamvm_bif_traits::{
+            NativeYoungCursorContext, NativeYoungCursorFallback, NativeYoungCursorOutcome,
+            NativeYoungCursorPrepare,
+        };
+        use dreamvm_term::{RegionSetTermBuildRejection, YoungAllocError};
+
+        enum CursorExit {
+            Returned {
+                extra_reductions: u32,
+            },
+            Exception {
+                spec: ExceptionSpec,
+                extra_reductions: u32,
+            },
+            Fallback,
+        }
+
+        let can_direct = request.inline_admission.as_ref().is_some_and(|admission| {
+            request.site == ResidentStatelessBifSite::CallExt
+                && !request.tail
+                && request.resume_ip == self.ip
+                && self.gates.resident_stateless_bif().is_none()
+                && self.stateless_vacant.is_none()
+                && admission.is_rootless_and_unmodified(self.nil_word)
+                && admission.arguments.len() <= self.x_regs.len()
+        });
+
+        let mut exit = CursorExit::Fallback;
+        let built = {
+            let args: &[dreamvm_term::ExecutionWord] =
+                if let Some(admission) = request.inline_admission.as_ref() {
+                    self.x_regs
+                        .get(..admission.arguments.len())
+                        .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+                } else {
+                    let holder = self
+                        .gates
+                        .resident_stateless_bif()
+                        .as_ref()
+                        .filter(|holder| {
+                            holder.generation == target.generation && holder.terminal.is_none()
+                        })
+                        .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                    &holder.arguments
+                };
+            context.with_current_scope(|scope| {
+                let nil = scope.nil();
+                let empty_tuple = scope.empty_tuple();
+                let mut flat_map_entries =
+                    |map_word,
+                     keys_out: &mut [dreamvm_term::ExecutionWord; 32],
+                     values_out: &mut [dreamvm_term::ExecutionWord; 32]| {
+                        read_flat_map_entries_on_scope(scope, map_word, keys_out, values_out)
+                    };
+                let prepared = writer.prepare(&mut NativeYoungCursorPrepare {
+                    args,
+                    nil,
+                    flat_map_entries: &mut flat_map_entries,
+                });
+                if !prepared {
+                    return Ok(None);
+                }
+                let (min_words, cold_slots) = writer.capacity_hint();
+                let res = scope.with_young_built_term(min_words, cold_slots, |cursor| {
+                    let mut intern = |name: &str| {
+                        atoms
+                            .intern(name)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)
+                    };
+                    let mut ctx = NativeYoungCursorContext {
+                        cursor,
+                        args,
+                        nil,
+                        empty_tuple,
+                        intern_atom: &mut intern,
+                    };
+                    match writer.write(&mut ctx)? {
+                        NativeYoungCursorOutcome::Return {
+                            word,
+                            extra_reductions,
+                        } => {
+                            exit = CursorExit::Returned { extra_reductions };
+                            Ok(word)
+                        }
+                        NativeYoungCursorOutcome::Exception {
+                            spec,
+                            extra_reductions,
+                        } => {
+                            exit = CursorExit::Exception {
+                                spec,
+                                extra_reductions,
+                            };
+                            Err(YoungAllocError::OutOfSpace { needed_words: 0 })
+                        }
+                        NativeYoungCursorOutcome::Fallback => {
+                            exit = CursorExit::Fallback;
+                            Err(YoungAllocError::OutOfSpace { needed_words: 0 })
+                        }
+                    }
+                });
+                if matches!(res, Ok(Some(_))) {
+                    let (_, occupied) = scope.young_allocation_pressure_base();
+                    dreamvm_term::refresh_young_alloc_occupancy(occupied);
+                }
+                res
+            })
+        };
+
+        match (built, exit) {
+            (Ok(Some(built)), CursorExit::Returned { extra_reductions }) => {
+                if extra_reductions > 0 {
+                    self.charge_raw_reductions(extra_reductions);
+                }
+                if can_direct {
+                    let mut result_word = self.nil_word;
+                    built.publish_into(&mut result_word);
+                    if self
+                        .write_process_word(request.destination, result_word)
+                        .is_ok()
+                    {
+                        let admission = request
+                            .inline_admission
+                            .take()
+                            .expect("validated rootless admission remains request-owned");
+                        self.stateless_vacant = Some(admission.into_vacant_storage());
+                        return Ok(InlineYoungCursorSettlement::Direct);
+                    }
+                    self.publish_resident_stateless_bif_inline_admission(request)?;
+                    let holder = self
+                        .gates
+                        .resident_stateless_bif_mut()
+                        .as_mut()
+                        .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+                    if holder.generation != target.generation || holder.terminal.is_some() {
+                        return Err(ResidentStatelessBifFailure::StaleRequest);
+                    }
+                    holder.result = result_word;
+                    holder.terminal = Some(ResidentStatelessBifTerminal::Return);
+                    return Ok(InlineYoungCursorSettlement::Replay);
+                }
+                self.publish_resident_stateless_bif_inline_admission(request)?;
+                self.finish_resident_stateless_bif_return_build(target, built)?;
+                Ok(InlineYoungCursorSettlement::Replay)
+            }
+            (
+                _,
+                CursorExit::Exception {
+                    spec,
+                    extra_reductions,
+                },
+            ) => {
+                if extra_reductions > 0 {
+                    self.charge_raw_reductions(extra_reductions);
+                }
+                self.publish_resident_stateless_bif_inline_admission(request)?;
+                Ok(InlineYoungCursorSettlement::Pending(
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::Exception {
+                            spec,
+                            value: None,
+                        },
+                        retained_pins: Vec::new(),
+                    },
+                ))
+            }
+            (Err(RegionSetTermBuildRejection::Capacity), _) => {
+                self.publish_resident_stateless_bif_inline_admission(request)?;
+                Ok(InlineYoungCursorSettlement::Pending(
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::Exception {
+                            spec: ExceptionSpec::SystemLimit,
+                            value: None,
+                        },
+                        retained_pins: Vec::new(),
+                    },
+                ))
+            }
+            _ => {
+                self.publish_resident_stateless_bif_inline_admission(request)?;
+                match writer.into_fallback() {
+                    NativeYoungCursorFallback::Yielding(start) => {
+                        self.finish_resident_stateless_bif_yielding(target, start)?;
+                        Ok(InlineYoungCursorSettlement::Replay)
+                    }
+                    NativeYoungCursorFallback::Exception(spec) => {
+                        Ok(InlineYoungCursorSettlement::Pending(
+                            ResidentStatelessBifInvocation::Synchronous {
+                                terminal: ResidentStatelessBifStagedTerminal::Exception {
+                                    spec,
+                                    value: None,
+                                },
+                                retained_pins: Vec::new(),
+                            },
+                        ))
+                    }
+                    NativeYoungCursorFallback::Build(plan) => {
+                        let invocation = ResidentStatelessBifInvocation::Synchronous {
+                            terminal: ResidentStatelessBifStagedTerminal::ReturnBuild {
+                                arguments: ResidentBuildArgumentSelection::Explicit(Box::new([])),
+                                pins: Box::new([]),
+                                plan,
+                            },
+                            retained_pins: Vec::new(),
+                        };
+                        match self.settle_inline_stateless_build(
+                            target, invocation, context, lease, atoms,
+                        )? {
+                            None => Ok(InlineYoungCursorSettlement::Replay),
+                            Some(invocation) => {
+                                Ok(InlineYoungCursorSettlement::Pending(invocation))
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Attempt the codec-only result after its argument read closes. General

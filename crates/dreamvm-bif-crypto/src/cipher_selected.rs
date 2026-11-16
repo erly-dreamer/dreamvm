@@ -2380,7 +2380,7 @@ pub fn bif_ng_crypto_update_nif_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let data = match read_cipher_data(args, 1) {
+    let data = match read_cipher_data_with_limit(args, 1, i32::MAX as usize) {
         Ok(data) if data.len() <= i32::MAX as usize => data,
         Ok(_) => return raise(call, api_badarg(745, 1, "too long data")),
         Err(CipherFailure::Badarg) => return raise(call, api_badarg(745, 1, "expected binary")),
@@ -3127,13 +3127,7 @@ fn return_aead<'call>(
             return_binary(call, args, ciphertext)
         }
         AeadOutput::Encrypted { ciphertext, tag } => {
-            let result = call.return_built(args, &[], move |builder| {
-                let ciphertext = builder.binary(ciphertext)?;
-                let tag = builder.binary(tag)?;
-                let result = builder.tuple(&[ciphertext, tag])?;
-                builder.select(result)
-            });
-            match result {
+            match call.return_binary_pair(args, ciphertext, tag) {
                 Ok(outcome) => outcome,
                 Err(rejection) => raise_install(call, rejection),
             }

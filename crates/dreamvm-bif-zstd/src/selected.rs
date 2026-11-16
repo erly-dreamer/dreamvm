@@ -127,6 +127,7 @@ impl Operation {
 struct ZstdSeed {
     operation: Operation,
     owner: Option<Pid>,
+    precomputed_error: Option<String>,
 }
 
 impl ZstdSeed {
@@ -134,6 +135,15 @@ impl ZstdSeed {
         YieldingBifStart::new(Self {
             operation,
             owner: owning_pid_attribution(),
+            precomputed_error: None,
+        })
+    }
+
+    fn zstd_error(operation: Operation, message: String) -> YieldingBifStart {
+        YieldingBifStart::new(Self {
+            operation,
+            owner: owning_pid_attribution(),
+            precomputed_error: Some(message),
         })
     }
 }
@@ -155,20 +165,25 @@ impl YieldingBifSeed for ZstdSeed {
         if !snapshots.is_empty() || roots.len() != self.operation.arity() {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
-        let collector = self.operation.byte_input().map(|(index, mode)| {
-            ByteCollector::new(
-                *roots
-                    .get(index)
-                    .expect("a byte argument belongs to the operation arity"),
-                mode,
-            )
-        });
+        let collector = if self.precomputed_error.is_none() {
+            self.operation.byte_input().map(|(index, mode)| {
+                ByteCollector::new(
+                    *roots
+                        .get(index)
+                        .expect("a byte argument belongs to the operation arity"),
+                    mode,
+                )
+            })
+        } else {
+            None
+        };
         Ok(Box::new(ZstdContinuation {
             operation: self.operation,
             owner: self.owner,
             roots: roots.to_vec().into_boxed_slice(),
             collector,
             bytes: None,
+            precomputed_error: self.precomputed_error,
         }))
     }
 }
@@ -323,6 +338,7 @@ struct ZstdContinuation {
     roots: Box<[YieldingRootId]>,
     collector: Option<ByteCollector>,
     bytes: Option<Vec<u8>>,
+    precomputed_error: Option<String>,
 }
 
 enum ZstdValue {
@@ -1092,11 +1108,229 @@ impl YieldingBifContinuation for ZstdContinuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if let Some(message) = self.precomputed_error.take() {
+            return raise_zstd(context, message);
+        }
         if let Some(step) = self.finish_collection(context)? {
             return Ok(step);
         }
         self.run(context)
     }
+}
+
+struct ZstdCodecYoungWriter {
+    outcome: Option<CodecOutcome>,
+    extra_reductions: u32,
+}
+
+impl dreamvm_bif_traits::NativeYoungCursorWriter for ZstdCodecYoungWriter {
+    fn capacity_hint(&self) -> (usize, usize) {
+        let bin_cost = |len: usize| -> (usize, usize) {
+            if len <= 64 {
+                (3 + len.div_ceil(8), 0)
+            } else {
+                (6, 1)
+            }
+        };
+        match self.outcome.as_ref() {
+            Some(CodecOutcome::ContinueRem { remainder, output }) => {
+                let (w1, c1) = bin_cost(remainder.len());
+                let (w2, c2) = bin_cost(output.len());
+                (w1 + w2 + 4, c1 + c2)
+            }
+            Some(
+                CodecOutcome::Continue { output }
+                | CodecOutcome::Flush { output }
+                | CodecOutcome::Done { output },
+            ) => {
+                let (w, c) = bin_cost(output.len());
+                (w + 3, c)
+            }
+            None => (0, 0),
+        }
+    }
+
+    fn write(
+        &mut self,
+        ctx: &mut dreamvm_bif_traits::NativeYoungCursorContext<'_, '_>,
+    ) -> Result<dreamvm_bif_traits::NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
+        use dreamvm_bif_traits::NativeYoungCursorOutcome;
+        use dreamvm_term::{ExecutionWord, RegionSetTermBuildRejection};
+
+        let Some(outcome) = self.outcome.take() else {
+            return Ok(NativeYoungCursorOutcome::Fallback);
+        };
+        let alloc_bin = |cursor: &mut dreamvm_term::YoungCursor<'_>,
+                         bytes: Vec<u8>|
+         -> Result<ExecutionWord, dreamvm_term::YoungAllocError> {
+            if bytes.len() <= 64 {
+                cursor.alloc_heap_binary(&bytes)
+            } else {
+                let bit_len = u64::try_from(bytes.len())
+                    .ok()
+                    .and_then(|len| len.checked_mul(8))
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                cursor.alloc_owned_heap_bitstring(bytes, bit_len)
+            }
+        };
+        let word = match outcome {
+            CodecOutcome::ContinueRem { remainder, output } => {
+                let tag = ctx.atom("continue")?;
+                let rem = alloc_bin(ctx.cursor, remainder)?;
+                let out = alloc_bin(ctx.cursor, output)?;
+                ctx.cursor.alloc_tuple_from_slice(&[tag, rem, out])?
+            }
+            CodecOutcome::Continue { output } => {
+                let tag = ctx.atom("continue")?;
+                let out = alloc_bin(ctx.cursor, output)?;
+                ctx.cursor.alloc_tuple_from_slice(&[tag, out])?
+            }
+            CodecOutcome::Flush { output } => {
+                let tag = ctx.atom("flush")?;
+                let out = alloc_bin(ctx.cursor, output)?;
+                ctx.cursor.alloc_tuple_from_slice(&[tag, out])?
+            }
+            CodecOutcome::Done { output } => {
+                let tag = ctx.atom("done")?;
+                let out = alloc_bin(ctx.cursor, output)?;
+                ctx.cursor.alloc_tuple_from_slice(&[tag, out])?
+            }
+        };
+        Ok(NativeYoungCursorOutcome::Return {
+            word,
+            extra_reductions: self.extra_reductions,
+        })
+    }
+
+    fn into_fallback(mut self: Box<Self>) -> dreamvm_bif_traits::NativeYoungCursorFallback {
+        let Some(outcome) = self.outcome.take() else {
+            return dreamvm_bif_traits::NativeYoungCursorFallback::Exception(
+                dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+            );
+        };
+        match dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let val = build_value(builder, ZstdValue::Codec(outcome))?;
+            builder.select_result(val)
+        }) {
+            Ok(plan) => dreamvm_bif_traits::NativeYoungCursorFallback::Build(plan),
+            Err(
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+            ) => dreamvm_bif_traits::NativeYoungCursorFallback::Exception(
+                dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+            ),
+            Err(_) => dreamvm_bif_traits::NativeYoungCursorFallback::Exception(
+                dreamvm_bif_traits::ExceptionSpec::RustPanic,
+            ),
+        }
+    }
+}
+
+fn try_fast_stream<'call, C: OwnedStreamingContext>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    operation: Operation,
+) -> Option<NativeOutcome<'call>> {
+    use dreamvm_term::LexicalTermClass;
+
+    if !call.supports_young_cursor() {
+        return None;
+    }
+    let reference = args
+        .with_term_ref(0, |v| v.retain_resource())
+        .ok()?
+        .ok()??;
+    let resource = Resource::<C>::from_resource_ref(&reference).ok()?;
+    if resource.is_closed() {
+        return None;
+    }
+    let caller = owning_pid_attribution();
+    let owner_ok = resource
+        .with_value(|ctx| {
+            !matches!((ctx.owner(), caller.as_ref()), (Some(expected), Some(actual)) if expected != actual)
+        })
+        .ok()?;
+    if !owner_ok {
+        return None;
+    }
+    let directive = args.with_term_ref(2, |v| v.as_small()).ok()??;
+    let directive = EndDirective::from_i64(directive)?;
+
+    const FAST_STREAM_MAX_BYTES: usize = 256 * 1024;
+    let rem_budget = call.reductions_remaining();
+    let max_bytes = FAST_STREAM_MAX_BYTES.min(
+        (rem_budget as usize)
+            .saturating_add(1)
+            .saturating_mul(16_384),
+    );
+    let mut input_len = 0usize;
+    let streamed = args
+        .with_term_ref(1, |value| {
+            if !matches!(value.class()?, LexicalTermClass::Binary { .. }) {
+                return Ok(None);
+            }
+            value.with_binary_bytes(|bytes| {
+                if bytes.len() > max_bytes {
+                    return None;
+                }
+                input_len = bytes.len();
+                Some(resource.with_value_mut(|ctx| ctx.stream(bytes, directive)))
+            })
+        })
+        .ok()?
+        .ok()?;
+    let result = streamed??.ok()?;
+    let extra_reductions = u32::try_from(input_len / 16_384)
+        .unwrap_or(u32::MAX)
+        .min(rem_budget);
+
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return Some(NativeOutcome::YieldingBifStart(ZstdSeed::zstd_error(
+                operation, error.0,
+            )));
+        }
+    };
+    let mut outcome_opt = Some(outcome);
+    if let Ok(Some(native_outcome)) = call.try_return_young_cursor(args, || {
+        Box::new(ZstdCodecYoungWriter {
+            outcome: outcome_opt.take(),
+            extra_reductions,
+        })
+    }) {
+        return Some(native_outcome);
+    }
+    let outcome = outcome_opt?;
+    if extra_reductions > 0 {
+        call.charge_extra_reductions(extra_reductions);
+    }
+    call.return_built(args, &[], move |builder| {
+        let term = match outcome {
+            CodecOutcome::ContinueRem { remainder, output } => {
+                let tag = builder.atom(erly_symbols::Atom::known("continue"))?;
+                let rem = builder.binary(remainder)?;
+                let out = builder.binary(output)?;
+                builder.tuple(&[tag, rem, out])?
+            }
+            CodecOutcome::Continue { output } => {
+                let tag = builder.atom(erly_symbols::Atom::known("continue"))?;
+                let out = builder.binary(output)?;
+                builder.tuple(&[tag, out])?
+            }
+            CodecOutcome::Flush { output } => {
+                let tag = builder.atom(erly_symbols::Atom::known("flush"))?;
+                let out = builder.binary(output)?;
+                builder.tuple(&[tag, out])?
+            }
+            CodecOutcome::Done { output } => {
+                let tag = builder.atom(erly_symbols::Atom::known("done"))?;
+                let out = builder.binary(output)?;
+                builder.tuple(&[tag, out])?
+            }
+        };
+        builder.select(term)
+    })
+    .ok()
 }
 
 #[dreamvm_bif_macro::bif(
@@ -1185,9 +1419,12 @@ pub fn set_pledged_src_size_nif_selected<'call>(
     charge_owner = "continuation"
 )]
 pub fn compress_stream_nif_selected<'call>(
-    _: &mut NativeCall<'call>,
-    _: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
+    if let Some(outcome) = try_fast_stream::<CompressCtx>(call, args, Operation::CompressStream) {
+        return outcome;
+    }
     NativeOutcome::YieldingBifStart(ZstdSeed::start(Operation::CompressStream))
 }
 #[dreamvm_bif_macro::bif(
@@ -1289,9 +1526,13 @@ pub fn get_decompress_parameter_nif_selected<'call>(
     charge_owner = "continuation"
 )]
 pub fn decompress_stream_nif_selected<'call>(
-    _: &mut NativeCall<'call>,
-    _: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
+    if let Some(outcome) = try_fast_stream::<DecompressCtx>(call, args, Operation::DecompressStream)
+    {
+        return outcome;
+    }
     NativeOutcome::YieldingBifStart(ZstdSeed::start(Operation::DecompressStream))
 }
 #[dreamvm_bif_macro::bif(

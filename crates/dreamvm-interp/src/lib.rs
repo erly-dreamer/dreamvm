@@ -20846,13 +20846,15 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             })
             && let Some(context) = ctx.term_context
         {
+            let mut young_cursor_writer = None;
             let invocation = self
                 .process
-                .invoke_resident_stateless_bif_in_context(
+                .invoke_resident_stateless_bif_in_context_with_cursor(
                     request,
                     context,
                     self.bif_table,
                     ctx.atom_table,
+                    Some(&mut young_cursor_writer),
                 )
                 .map_err(InterpError::StatelessBifDispatchFailed)?;
             #[cfg(test)]
@@ -20861,6 +20863,37 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     self.test_inline_stateless_bif_invocations.saturating_add(1);
             }
             if let Some((target, invocation, prepared_fixed_atom)) = invocation {
+                if let Some(writer) = young_cursor_writer {
+                    let atoms = ctx.atom_table;
+                    let outcome = ctx
+                        .resident_ops
+                        .with_term_domain_lease(|lease| {
+                            self.process.settle_inline_young_cursor(
+                                request, target, writer, context, lease, atoms,
+                            )
+                        })
+                        .map_err(InterpError::StatelessBifDispatchFailed)?;
+                    #[cfg(test)]
+                    if matches!(
+                        outcome,
+                        resident::stateless_bif::InlineYoungCursorSettlement::Direct
+                    ) {
+                        self.test_inline_stateless_bif_direct_completions = self
+                            .test_inline_stateless_bif_direct_completions
+                            .saturating_add(1);
+                    }
+                    return Ok(match outcome {
+                        resident::stateless_bif::InlineYoungCursorSettlement::Direct => {
+                            InlineStatelessBifSettlement::Direct
+                        }
+                        resident::stateless_bif::InlineYoungCursorSettlement::Replay => {
+                            InlineStatelessBifSettlement::Replay
+                        }
+                        resident::stateless_bif::InlineYoungCursorSettlement::Pending(
+                            invocation,
+                        ) => InlineStatelessBifSettlement::Pending(invocation),
+                    });
+                }
                 if self
                     .process
                     .try_finish_inline_stateless_bif_rootless_return(

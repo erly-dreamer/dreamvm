@@ -195,12 +195,7 @@ fn return_binary_pair<'call>(
     public: Vec<u8>,
     private: Vec<u8>,
 ) -> NativeOutcome<'call> {
-    match call.return_built(args, &[], |builder| {
-        let public = builder.binary(public)?;
-        let private = builder.binary(private)?;
-        let pair = builder.tuple(&[public, private])?;
-        builder.select(pair)
-    }) {
+    match call.return_binary_pair(args, public, private) {
         Ok(outcome) => outcome,
         Err(error) => raise(call, error.into()),
     }

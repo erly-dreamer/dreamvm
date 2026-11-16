@@ -2103,6 +2103,261 @@ pub trait NativeSocketRegistrySender {
     fn commit(&mut self) -> std::thread::Result<()>;
 }
 
+/// Outcome returned by a [`NativeYoungCursorWriter`] inside the post-read
+/// `YoungCursor` transaction.
+#[doc(hidden)]
+pub enum NativeYoungCursorOutcome {
+    /// Constructed a return word directly on the young heap.
+    Return {
+        word: dreamvm_term::ExecutionWord,
+        extra_reductions: u32,
+    },
+    /// Raise an exception without constructing a return term.
+    Exception {
+        spec: ExceptionSpec,
+        extra_reductions: u32,
+    },
+    /// The writer declined or ran out of capacity; invoke `into_fallback`.
+    Fallback,
+}
+
+/// Fallback terminal produced when a [`NativeYoungCursorWriter`] cannot finish
+/// synchronously inside the post-read `YoungCursor` loan.
+#[doc(hidden)]
+pub enum NativeYoungCursorFallback {
+    Yielding(YieldingBifStart),
+    Build(PreparedTermBuildPlan),
+    Exception(ExceptionSpec),
+}
+
+type FlatMapEntriesReader<'a> = &'a mut dyn FnMut(
+    dreamvm_term::ExecutionWord,
+    &mut [dreamvm_term::ExecutionWord; 32],
+    &mut [dreamvm_term::ExecutionWord; 32],
+) -> Option<usize>;
+
+/// Read-only resident inspection context available before opening `YoungCursor`.
+#[doc(hidden)]
+pub struct NativeYoungCursorPrepare<'a> {
+    pub args: &'a [dreamvm_term::ExecutionWord],
+    pub nil: dreamvm_term::ExecutionWord,
+    pub flat_map_entries: FlatMapEntriesReader<'a>,
+}
+
+/// Mutable `YoungCursor` context passed to [`NativeYoungCursorWriter::write`]
+/// after the `BifArgs` read loan closes.
+#[doc(hidden)]
+pub struct NativeYoungCursorContext<'a, 'seg> {
+    pub cursor: &'a mut dreamvm_term::YoungCursor<'seg>,
+    pub args: &'a [dreamvm_term::ExecutionWord],
+    pub nil: dreamvm_term::ExecutionWord,
+    pub empty_tuple: dreamvm_term::ExecutionWord,
+    pub intern_atom:
+        &'a mut dyn FnMut(&str) -> Result<dreamvm_term::AtomIndex, RegionSetTermBuildRejection>,
+}
+
+impl NativeYoungCursorContext<'_, '_> {
+    /// Intern and materialize an atom word directly on `YoungCursor`.
+    ///
+    /// # Errors
+    /// Returns [`dreamvm_term::YoungAllocError`] if atom admission or cursor
+    /// construction fails.
+    pub fn atom(
+        &mut self,
+        name: &str,
+    ) -> Result<dreamvm_term::ExecutionWord, dreamvm_term::YoungAllocError> {
+        let idx = (self.intern_atom)(name)?;
+        struct SingleAtom<'a>(&'a dreamvm_term::AtomIndex);
+        impl dreamvm_term::YoungBuildSource for SingleAtom<'_> {
+            fn next(
+                &mut self,
+                _depth: u32,
+            ) -> Result<dreamvm_term::YoungBuildEvent<'_>, dreamvm_term::YoungAllocError>
+            {
+                Ok(dreamvm_term::YoungBuildEvent::Atom(self.0))
+            }
+        }
+        self.cursor.build_from_source(&mut SingleAtom(&idx))
+    }
+
+    /// Construct an empty map directly on `YoungCursor`.
+    ///
+    /// # Errors
+    /// Returns [`dreamvm_term::YoungAllocError`] if young capacity is exhausted.
+    pub fn empty_map(
+        &mut self,
+    ) -> Result<dreamvm_term::ExecutionWord, dreamvm_term::YoungAllocError> {
+        self.cursor
+            .alloc_flat_map(self.empty_tuple, 0, |_, _| unreachable!())
+    }
+
+    /// Whether `word` is a canonical immediate with value-identity equality
+    /// (`Small`, `Atom`, `Nil`, `EmptyTuple`).
+    pub fn is_immediate_exact_key(&self, word: dreamvm_term::ExecutionWord) -> bool {
+        if word == self.nil || word == self.empty_tuple {
+            return true;
+        }
+        self.cursor
+            .with_term_ref(word, |term| {
+                term.as_small().is_some() || term.atom_registry_index().is_some()
+            })
+            .unwrap_or(false)
+    }
+}
+
+/// Post-read `YoungCursor` writer staged by a stateless BIF body and settled
+/// once the `BifArgs` read loan closes.
+#[doc(hidden)]
+pub trait NativeYoungCursorWriter {
+    /// Minimum direct young words and cold slots needed (hint for preflight).
+    fn capacity_hint(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    /// Optional read-only preparation before opening `YoungCursor`.
+    /// Returning `false` aborts to `into_fallback`.
+    fn prepare(&mut self, _prep: &mut NativeYoungCursorPrepare<'_>) -> bool {
+        true
+    }
+
+    /// Materialize the result directly on `YoungCursor`.
+    /// Must leave `self` intact for `into_fallback` on `OutOfSpace` or `Fallback`.
+    fn write(
+        &mut self,
+        ctx: &mut NativeYoungCursorContext<'_, '_>,
+    ) -> Result<NativeYoungCursorOutcome, dreamvm_term::YoungAllocError>;
+
+    /// Produce a fallback when `prepare` returns `false` or `write` returns
+    /// `Fallback` / `OutOfSpace`.
+    fn into_fallback(self: Box<Self>) -> NativeYoungCursorFallback;
+}
+
+struct OwnedBinaryYoungCursorWriter {
+    bytes: Option<Vec<u8>>,
+}
+
+impl NativeYoungCursorWriter for OwnedBinaryYoungCursorWriter {
+    fn capacity_hint(&self) -> (usize, usize) {
+        let len = self.bytes.as_ref().map_or(0, Vec::len);
+        if len <= 64 {
+            (3 + len.div_ceil(8), 0)
+        } else {
+            (6, 1)
+        }
+    }
+
+    fn write(
+        &mut self,
+        ctx: &mut NativeYoungCursorContext<'_, '_>,
+    ) -> Result<NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
+        let Some(bytes) = self.bytes.as_ref() else {
+            return Ok(NativeYoungCursorOutcome::Fallback);
+        };
+        let word = if bytes.len() <= 64 {
+            ctx.cursor.alloc_heap_binary(bytes)?
+        } else {
+            let owned = self.bytes.take().expect("checked above");
+            let bit_len = u64::try_from(owned.len())
+                .ok()
+                .and_then(|len| len.checked_mul(8))
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            ctx.cursor.alloc_owned_heap_bitstring(owned, bit_len)?
+        };
+        Ok(NativeYoungCursorOutcome::Return {
+            word,
+            extra_reductions: 0,
+        })
+    }
+
+    fn into_fallback(mut self: Box<Self>) -> NativeYoungCursorFallback {
+        let Some(bytes) = self.bytes.take() else {
+            return NativeYoungCursorFallback::Exception(ExceptionSpec::SystemLimit);
+        };
+        match PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
+            builder.select_result(value)
+        }) {
+            Ok(plan) => NativeYoungCursorFallback::Build(plan),
+            Err(
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+            ) => NativeYoungCursorFallback::Exception(ExceptionSpec::SystemLimit),
+            Err(_) => NativeYoungCursorFallback::Exception(ExceptionSpec::RustPanic),
+        }
+    }
+}
+
+struct OwnedBinaryPairYoungCursorWriter {
+    first: Option<Vec<u8>>,
+    second: Option<Vec<u8>>,
+}
+
+impl NativeYoungCursorWriter for OwnedBinaryPairYoungCursorWriter {
+    fn capacity_hint(&self) -> (usize, usize) {
+        let bin_cost = |len: usize| -> (usize, usize) {
+            if len <= 64 {
+                (3 + len.div_ceil(8), 0)
+            } else {
+                (6, 1)
+            }
+        };
+        let (w1, c1) = bin_cost(self.first.as_ref().map_or(0, Vec::len));
+        let (w2, c2) = bin_cost(self.second.as_ref().map_or(0, Vec::len));
+        (w1 + w2 + 3, c1 + c2)
+    }
+
+    fn write(
+        &mut self,
+        ctx: &mut NativeYoungCursorContext<'_, '_>,
+    ) -> Result<NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
+        let (Some(first), Some(second)) = (self.first.as_ref(), self.second.as_ref()) else {
+            return Ok(NativeYoungCursorOutcome::Fallback);
+        };
+        let w1 = if first.len() <= 64 {
+            ctx.cursor.alloc_heap_binary(first)?
+        } else {
+            let owned = self.first.take().expect("checked above");
+            let bit_len = u64::try_from(owned.len())
+                .ok()
+                .and_then(|len| len.checked_mul(8))
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            ctx.cursor.alloc_owned_heap_bitstring(owned, bit_len)?
+        };
+        let w2 = if second.len() <= 64 {
+            ctx.cursor.alloc_heap_binary(second)?
+        } else {
+            let owned = self.second.take().expect("checked above");
+            let bit_len = u64::try_from(owned.len())
+                .ok()
+                .and_then(|len| len.checked_mul(8))
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            ctx.cursor.alloc_owned_heap_bitstring(owned, bit_len)?
+        };
+        let tuple = ctx.cursor.alloc_tuple_from_slice(&[w1, w2])?;
+        Ok(NativeYoungCursorOutcome::Return {
+            word: tuple,
+            extra_reductions: 0,
+        })
+    }
+
+    fn into_fallback(mut self: Box<Self>) -> NativeYoungCursorFallback {
+        let (Some(first), Some(second)) = (self.first.take(), self.second.take()) else {
+            return NativeYoungCursorFallback::Exception(ExceptionSpec::SystemLimit);
+        };
+        match PreparedTermBuildPlan::build(0, |builder, _| {
+            let first = builder.binary(OwnedBinaryBytes::from_vec(first))?;
+            let second = builder.binary(OwnedBinaryBytes::from_vec(second))?;
+            let pair = builder.tuple(&[first, second])?;
+            builder.select_result(pair)
+        }) {
+            Ok(plan) => NativeYoungCursorFallback::Build(plan),
+            Err(
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+            ) => NativeYoungCursorFallback::Exception(ExceptionSpec::SystemLimit),
+            Err(_) => NativeYoungCursorFallback::Exception(ExceptionSpec::RustPanic),
+        }
+    }
+}
+
 /// Erased implementation seam for unpublished return and exception terminals.
 ///
 /// Implementations stage into owner-minted private holders. Publication occurs
@@ -2124,6 +2379,17 @@ pub trait NativeCallBackend {
         _options: dreamvm_error::YieldingEtfDecodeOptions,
         _has_options: bool,
     ) -> bool {
+        false
+    }
+
+    /// Whether this backend supports post-read `YoungCursor` construction.
+    fn supports_young_cursor(&self) -> bool {
+        false
+    }
+
+    /// Stage a post-read `YoungCursor` writer after the `BifArgs` read loan closes.
+    /// A declined backend leaves the terminal untouched.
+    fn install_return_young_cursor(&mut self, _writer: Box<dyn NativeYoungCursorWriter>) -> bool {
         false
     }
 
@@ -2786,6 +3052,43 @@ impl<'call> NativeCall<'call> {
         })))
     }
 
+    /// Whether this call's backend supports post-read `YoungCursor` writers.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn supports_young_cursor(&self) -> bool {
+        self.backend.supports_young_cursor()
+    }
+
+    /// Stage a post-read `YoungCursor` writer if the backend supports it.
+    ///
+    /// Returns `Ok(None)` without invoking `make_writer` or mutating state
+    /// when the backend declines `YoungCursor` (e.g., standalone mock tests).
+    ///
+    /// # Errors
+    /// Rejects a foreign call brand or an already installed terminal.
+    #[doc(hidden)]
+    pub fn try_return_young_cursor(
+        &mut self,
+        args: BifArgs<'call>,
+        make_writer: impl FnOnce() -> Box<dyn NativeYoungCursorWriter>,
+    ) -> Result<Option<NativeOutcome<'call>>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, args.scope.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        if !self.backend.supports_young_cursor() {
+            return Ok(None);
+        }
+        let writer = make_writer();
+        if !self.backend.install_return_young_cursor(writer) {
+            return Ok(None);
+        }
+        self.terminal_installed = true;
+        Ok(Some(NativeOutcome::Return(InstalledReturn {
+            _brand: PhantomData,
+        })))
+    }
+
     /// Build and install one whole-byte binary as the synchronous result.
     ///
     /// # Errors
@@ -2797,9 +3100,69 @@ impl<'call> NativeCall<'call> {
         args: BifArgs<'call>,
         bytes: Vec<u8>,
     ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        if self.backend.supports_young_cursor() {
+            let mut bytes_opt = Some(bytes);
+            if let Some(outcome) = self.try_return_young_cursor(args, || {
+                Box::new(OwnedBinaryYoungCursorWriter {
+                    bytes: bytes_opt.take(),
+                })
+            })? {
+                return Ok(outcome);
+            }
+            if let Some(bytes) = bytes_opt {
+                return self.return_built(args, &[], move |builder| {
+                    let value = builder.binary(bytes)?;
+                    builder.select(value)
+                });
+            }
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
         self.return_built(args, &[], move |builder| {
             let value = builder.binary(bytes)?;
             builder.select(value)
+        })
+    }
+
+    /// Build and install a 2-tuple of whole-byte binaries `{First, Second}` as
+    /// the synchronous result, using `YoungCursor` directly when supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same brand, build, terminal-latch, and backend rejection as
+    /// [`Self::return_built`].
+    #[doc(hidden)]
+    pub fn return_binary_pair(
+        &mut self,
+        args: BifArgs<'call>,
+        first: Vec<u8>,
+        second: Vec<u8>,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        if self.backend.supports_young_cursor() {
+            let mut pair_opt = Some((first, second));
+            if let Some(outcome) = self.try_return_young_cursor(args, || {
+                let (first, second) = pair_opt.take().expect("invoked once");
+                Box::new(OwnedBinaryPairYoungCursorWriter {
+                    first: Some(first),
+                    second: Some(second),
+                })
+            })? {
+                return Ok(outcome);
+            }
+            if let Some((first, second)) = pair_opt {
+                return self.return_built(args, &[], move |builder| {
+                    let first = builder.binary(first)?;
+                    let second = builder.binary(second)?;
+                    let pair = builder.tuple(&[first, second])?;
+                    builder.select(pair)
+                });
+            }
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        self.return_built(args, &[], move |builder| {
+            let first = builder.binary(first)?;
+            let second = builder.binary(second)?;
+            let pair = builder.tuple(&[first, second])?;
+            builder.select(pair)
         })
     }
 

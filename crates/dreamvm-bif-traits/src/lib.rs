@@ -36,11 +36,13 @@ pub use selected::{
     NativeBuild, NativeBuilt, NativeCall, NativeCallBackend, NativeCallBackendRejection,
     NativeCallBrand, NativeCallInstallRejection, NativeCallRetirementIncidentRejection,
     NativeExitBuild, NativeOutcome, NativePinned, NativeSocketRegistrySender,
-    RegionSetBoundedMapProjection, RegionSetIntegerSignMagnitude, RegionSetListVisit,
-    RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkVisit,
-    RegionTermRefPairVisitor, RegionTermRefVisitor, RegisterCause, ResolvedBifCost, TermNumber,
-    TermRef, TermRefListItem, TermRefWalkEvent, TermScope, TermScopeBackend, TupleRef,
-    bif_cost_arg_len, resolve_bif_cost, resolve_bif_cost_for_pole, take_pending_badfield_record,
+    NativeYoungCursorContext, NativeYoungCursorFallback, NativeYoungCursorOutcome,
+    NativeYoungCursorPrepare, NativeYoungCursorWriter, RegionSetBoundedMapProjection,
+    RegionSetIntegerSignMagnitude, RegionSetListVisit, RegionSetTermWalkControl,
+    RegionSetTermWalkEdge, RegionSetTermWalkVisit, RegionTermRefPairVisitor, RegionTermRefVisitor,
+    RegisterCause, ResolvedBifCost, TermNumber, TermRef, TermRefListItem, TermRefWalkEvent,
+    TermScope, TermScopeBackend, TupleRef, bif_cost_arg_len, resolve_bif_cost,
+    resolve_bif_cost_for_pole, take_pending_badfield_record,
 };
 #[doc(hidden)]
 pub use term_document::{

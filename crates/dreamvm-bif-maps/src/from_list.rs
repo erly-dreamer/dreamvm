@@ -93,11 +93,311 @@ pub fn maps_merge_selected<'call>(
 
 const FROM_LIST_FAST_MAX_PAIRS: usize = 64;
 
+struct WordPairsMapSource<'a> {
+    pairs: &'a [(dreamvm_term::ExecutionWord, dreamvm_term::ExecutionWord)],
+    index: usize,
+    emitting_value: bool,
+    started: bool,
+}
+
+impl dreamvm_term::YoungBuildSource for WordPairsMapSource<'_> {
+    fn next(
+        &mut self,
+        _depth: u32,
+    ) -> Result<dreamvm_term::YoungBuildEvent<'_>, dreamvm_term::YoungAllocError> {
+        if !self.started {
+            self.started = true;
+            return Ok(dreamvm_term::YoungBuildEvent::Map(self.pairs.len()));
+        }
+        if self.index < self.pairs.len() {
+            if !self.emitting_value {
+                self.emitting_value = true;
+                return Ok(dreamvm_term::YoungBuildEvent::Word(
+                    self.pairs[self.index].0,
+                ));
+            }
+            let val = self.pairs[self.index].1;
+            self.emitting_value = false;
+            self.index += 1;
+            return Ok(dreamvm_term::YoungBuildEvent::Word(val));
+        }
+        Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm.into())
+    }
+}
+
+fn dedupe_immediate_pairs_keep_last(
+    pairs: &mut [(dreamvm_term::ExecutionWord, dreamvm_term::ExecutionWord)],
+    count: usize,
+) -> usize {
+    let mut keep = [true; FROM_LIST_FAST_MAX_PAIRS];
+    for later in (1..count).rev() {
+        if !keep[later] {
+            continue;
+        }
+        let key = pairs[later].0;
+        for earlier in 0..later {
+            if keep[earlier] && pairs[earlier].0 == key {
+                keep[earlier] = false;
+            }
+        }
+    }
+    let mut out = 0usize;
+    for index in 0..count {
+        if keep[index] {
+            pairs[out] = pairs[index];
+            out += 1;
+        }
+    }
+    out
+}
+
+struct FromListYoungWriter {
+    reductions_remaining: u32,
+}
+
+impl dreamvm_bif_traits::NativeYoungCursorWriter for FromListYoungWriter {
+    fn write(
+        &mut self,
+        ctx: &mut dreamvm_bif_traits::NativeYoungCursorContext<'_, '_>,
+    ) -> Result<dreamvm_bif_traits::NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
+        use dreamvm_bif_traits::NativeYoungCursorOutcome;
+
+        let mut pairs = [(ctx.nil, ctx.nil); FROM_LIST_FAST_MAX_PAIRS];
+        let mut count = 0usize;
+        let mut all_immediate_keys = true;
+        let mut cur = ctx.args[0];
+
+        while let Some((head, tail)) = ctx.cursor.cons_fields(cur)? {
+            if count == FROM_LIST_FAST_MAX_PAIRS {
+                return Ok(NativeYoungCursorOutcome::Fallback);
+            }
+            let arity = ctx
+                .cursor
+                .with_term_ref(head, |term| term.tuple_arity())?
+                .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            if arity != Some(2) {
+                return Ok(NativeYoungCursorOutcome::Fallback);
+            }
+            let Some(key) = ctx.cursor.tuple_field(head, 0)? else {
+                return Ok(NativeYoungCursorOutcome::Fallback);
+            };
+            let Some(val) = ctx.cursor.tuple_field(head, 1)? else {
+                return Ok(NativeYoungCursorOutcome::Fallback);
+            };
+            if !ctx.is_immediate_exact_key(key) {
+                all_immediate_keys = false;
+            }
+            pairs[count] = (key, val);
+            count += 1;
+            cur = tail;
+        }
+
+        if cur != ctx.nil {
+            return Ok(NativeYoungCursorOutcome::Fallback);
+        }
+        if count > 1 && !all_immediate_keys {
+            return Ok(NativeYoungCursorOutcome::Fallback);
+        }
+        if count == 0 {
+            let extra = otp_build_reductions(0).saturating_sub(1);
+            if extra > self.reductions_remaining {
+                return Ok(NativeYoungCursorOutcome::Fallback);
+            }
+            let empty = ctx.empty_map()?;
+            return Ok(NativeYoungCursorOutcome::Return {
+                word: empty,
+                extra_reductions: extra,
+            });
+        }
+        let unique_len = if count > 1 {
+            dedupe_immediate_pairs_keep_last(&mut pairs, count)
+        } else {
+            1
+        };
+        let extra = otp_build_reductions(unique_len).saturating_sub(1);
+        if extra > self.reductions_remaining {
+            return Ok(NativeYoungCursorOutcome::Fallback);
+        }
+        let word = ctx.cursor.build_from_source(&mut WordPairsMapSource {
+            pairs: &pairs[..unique_len],
+            index: 0,
+            emitting_value: false,
+            started: false,
+        })?;
+        Ok(NativeYoungCursorOutcome::Return {
+            word,
+            extra_reductions: extra,
+        })
+    }
+
+    fn into_fallback(self: Box<Self>) -> dreamvm_bif_traits::NativeYoungCursorFallback {
+        dreamvm_bif_traits::NativeYoungCursorFallback::Yielding(YieldingBifStart::new(Seed {
+            purpose: Purpose::Pairs,
+        }))
+    }
+}
+
+struct FromKeysYoungWriter {
+    reductions_remaining: u32,
+}
+
+impl dreamvm_bif_traits::NativeYoungCursorWriter for FromKeysYoungWriter {
+    fn write(
+        &mut self,
+        ctx: &mut dreamvm_bif_traits::NativeYoungCursorContext<'_, '_>,
+    ) -> Result<dreamvm_bif_traits::NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
+        use dreamvm_bif_traits::NativeYoungCursorOutcome;
+
+        let common = ctx.args[1];
+        let mut pairs = [(ctx.nil, common); FROM_LIST_FAST_MAX_PAIRS];
+        let mut count = 0usize;
+        let mut all_immediate_keys = true;
+        let mut cur = ctx.args[0];
+
+        while let Some((key, tail)) = ctx.cursor.cons_fields(cur)? {
+            if count == FROM_LIST_FAST_MAX_PAIRS {
+                return Ok(NativeYoungCursorOutcome::Fallback);
+            }
+            if !ctx.is_immediate_exact_key(key) {
+                all_immediate_keys = false;
+            }
+            pairs[count].0 = key;
+            count += 1;
+            cur = tail;
+        }
+
+        if cur != ctx.nil {
+            return Ok(NativeYoungCursorOutcome::Fallback);
+        }
+        if count > 1 && !all_immediate_keys {
+            return Ok(NativeYoungCursorOutcome::Fallback);
+        }
+        if count == 0 {
+            let extra = otp_build_reductions(0).saturating_sub(1);
+            if extra > self.reductions_remaining {
+                return Ok(NativeYoungCursorOutcome::Fallback);
+            }
+            let empty = ctx.empty_map()?;
+            return Ok(NativeYoungCursorOutcome::Return {
+                word: empty,
+                extra_reductions: extra,
+            });
+        }
+        let unique_len = if count > 1 {
+            dedupe_immediate_pairs_keep_last(&mut pairs, count)
+        } else {
+            1
+        };
+        let extra = otp_build_reductions(unique_len).saturating_sub(1);
+        if extra > self.reductions_remaining {
+            return Ok(NativeYoungCursorOutcome::Fallback);
+        }
+        let word = ctx.cursor.build_from_source(&mut WordPairsMapSource {
+            pairs: &pairs[..unique_len],
+            index: 0,
+            emitting_value: false,
+            started: false,
+        })?;
+        Ok(NativeYoungCursorOutcome::Return {
+            word,
+            extra_reductions: extra,
+        })
+    }
+
+    fn into_fallback(self: Box<Self>) -> dreamvm_bif_traits::NativeYoungCursorFallback {
+        dreamvm_bif_traits::NativeYoungCursorFallback::Yielding(YieldingBifStart::new(Seed {
+            purpose: Purpose::Keys,
+        }))
+    }
+}
+
+struct MergeYoungWriter {
+    prepared: Option<(
+        [dreamvm_term::ExecutionWord; 32],
+        [dreamvm_term::ExecutionWord; 32],
+        usize,
+    )>,
+}
+
+impl dreamvm_bif_traits::NativeYoungCursorWriter for MergeYoungWriter {
+    fn prepare(&mut self, prep: &mut dreamvm_bif_traits::NativeYoungCursorPrepare<'_>) -> bool {
+        let mut keys = [prep.nil; 32];
+        let mut values = [prep.nil; 32];
+        let Some(count) = (prep.flat_map_entries)(prep.args[1], &mut keys, &mut values) else {
+            return false;
+        };
+        if count == 0 || count > 32 {
+            return false;
+        }
+        // When `left` is a flat map whose immediate keys are all overwritten
+        // by `right`, OTP returns `right` by identity (and when both key sets
+        // match, shares a literal keys tuple via `FlatMergeReuse`). Fall back
+        // so that path handles identity and literal key sharing.
+        let mut left_keys = [prep.nil; 32];
+        let mut left_values = [prep.nil; 32];
+        if let Some(left_count) =
+            (prep.flat_map_entries)(prep.args[0], &mut left_keys, &mut left_values)
+            && left_count <= count
+            && left_keys[..left_count]
+                .iter()
+                .all(|key| keys[..count].contains(key))
+        {
+            return false;
+        }
+        self.prepared = Some((keys, values, count));
+        true
+    }
+
+    fn write(
+        &mut self,
+        ctx: &mut dreamvm_bif_traits::NativeYoungCursorContext<'_, '_>,
+    ) -> Result<dreamvm_bif_traits::NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
+        use dreamvm_bif_traits::NativeYoungCursorOutcome;
+        use dreamvm_term::RegionSetInlineMapUpdate;
+
+        let Some((keys, values, count)) = self.prepared.as_ref() else {
+            return Ok(NativeYoungCursorOutcome::Fallback);
+        };
+        let mut pairs = [(ctx.nil, ctx.nil); 32];
+        for i in 0..*count {
+            pairs[i] = (keys[i], values[i]);
+        }
+        match ctx.cursor.update_map(false, ctx.args[0], &pairs[..*count]) {
+            Ok(RegionSetInlineMapUpdate::Updated { word }) => {
+                Ok(NativeYoungCursorOutcome::Return {
+                    word,
+                    extra_reductions: 0,
+                })
+            }
+            Ok(RegionSetInlineMapUpdate::ExactKeyAbsent) => Ok(NativeYoungCursorOutcome::Fallback),
+            Err(dreamvm_term::YoungAllocError::Rejected(_)) => {
+                Ok(NativeYoungCursorOutcome::Fallback)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn into_fallback(self: Box<Self>) -> dreamvm_bif_traits::NativeYoungCursorFallback {
+        dreamvm_bif_traits::NativeYoungCursorFallback::Yielding(YieldingBifStart::new(Seed {
+            purpose: Purpose::Merge,
+        }))
+    }
+}
+
 fn try_fast_from_list_1<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> Option<NativeOutcome<'call>> {
     use dreamvm_bif_traits::{NativePinned, RegionSetListVisit, TermRefListItem};
+
+    let rem = call.reductions_remaining();
+    if let Ok(Some(outcome)) = call.try_return_young_cursor(args, || {
+        Box::new(FromListYoungWriter {
+            reductions_remaining: rem,
+        })
+    }) {
+        return Some(outcome);
+    }
 
     let mut entries: Vec<(erly_symbols::Atom, usize, usize)> = Vec::new();
     let mut pins: Vec<NativePinned<'call>> = Vec::new();
@@ -199,6 +499,15 @@ fn try_fast_from_keys_2<'call>(
 ) -> Option<NativeOutcome<'call>> {
     use dreamvm_bif_traits::{RegionSetListVisit, TermRefListItem};
 
+    let rem = call.reductions_remaining();
+    if let Ok(Some(outcome)) = call.try_return_young_cursor(args, || {
+        Box::new(FromKeysYoungWriter {
+            reductions_remaining: rem,
+        })
+    }) {
+        return Some(outcome);
+    }
+
     let mut keys: Vec<erly_symbols::Atom> = Vec::new();
     let mut rejected = false;
 
@@ -264,6 +573,31 @@ fn try_fast_merge_2<'call>(
     args: BifArgs<'call>,
 ) -> Option<NativeOutcome<'call>> {
     const FLATMAP_LIMIT: usize = 32;
+    if call.supports_young_cursor() {
+        let eligible = args
+            .with_term_ref_pair(0, 1, |first, second| {
+                let dreamvm_term::LexicalTermClass::Map { .. } = first.class()? else {
+                    return Ok(false);
+                };
+                let dreamvm_term::LexicalTermClass::Map { pairs: second_size } = second.class()?
+                else {
+                    return Ok(false);
+                };
+                Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(
+                    second_size > 0 && second_size <= FLATMAP_LIMIT,
+                )
+            })
+            .ok()?
+            .ok()?;
+        if !eligible {
+            return None;
+        }
+        if let Ok(Some(outcome)) =
+            call.try_return_young_cursor(args, || Box::new(MergeYoungWriter { prepared: None }))
+        {
+            return Some(outcome);
+        }
+    }
     let mut entries: Vec<(erly_symbols::Atom, usize, usize)> = Vec::new();
     let mut pins: Vec<dreamvm_bif_traits::NativePinned<'call>> = Vec::new();
 

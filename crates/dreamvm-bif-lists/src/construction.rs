@@ -39,6 +39,84 @@ const REVERSE_BATCH_CELLS: usize = 64;
 const REVERSE_REDUCTIONS_PER_SLICE: usize = 4_000;
 const REVERSE_CELLS_PER_SLICE: usize = REVERSE_CELLS_PER_REDUCTION * REVERSE_REDUCTIONS_PER_SLICE;
 
+struct ReverseYoungWriter {
+    max_cells: usize,
+}
+
+impl dreamvm_bif_traits::NativeYoungCursorWriter for ReverseYoungWriter {
+    fn write(
+        &mut self,
+        ctx: &mut dreamvm_bif_traits::NativeYoungCursorContext<'_, '_>,
+    ) -> Result<dreamvm_bif_traits::NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
+        use dreamvm_bif_traits::{ExceptionSpec, NativeYoungCursorOutcome};
+        use dreamvm_term::ExecutionWord;
+
+        let mut stack_buf = [ctx.nil; 64];
+        let mut heap_buf: Option<Vec<ExecutionWord>> = None;
+        let mut count = 0usize;
+        let mut cur = ctx.args[0];
+
+        while let Some((head, tail)) = ctx.cursor.cons_fields(cur)? {
+            if count == self.max_cells {
+                return Ok(NativeYoungCursorOutcome::Fallback);
+            }
+            if let Some(vec) = heap_buf.as_mut() {
+                if vec.try_reserve(1).is_err() {
+                    return Ok(NativeYoungCursorOutcome::Fallback);
+                }
+                vec.push(head);
+            } else if count < stack_buf.len() {
+                stack_buf[count] = head;
+            } else {
+                let mut vec = Vec::new();
+                if vec.try_reserve(128).is_err() {
+                    return Ok(NativeYoungCursorOutcome::Fallback);
+                }
+                vec.extend_from_slice(&stack_buf);
+                vec.push(head);
+                heap_buf = Some(vec);
+            }
+            count += 1;
+            cur = tail;
+        }
+
+        let extra_reductions =
+            u32::try_from(count / REVERSE_CELLS_PER_REDUCTION).unwrap_or(u32::MAX);
+        if cur != ctx.nil {
+            return Ok(NativeYoungCursorOutcome::Exception {
+                spec: ExceptionSpec::Badarg,
+                extra_reductions,
+            });
+        }
+        if count == 0 {
+            return Ok(NativeYoungCursorOutcome::Return {
+                word: ctx.args[1],
+                extra_reductions: 0,
+            });
+        }
+
+        let heads = match &heap_buf {
+            Some(vec) => vec.as_slice(),
+            None => &stack_buf[..count],
+        };
+        let mut acc = ctx.args[1];
+        for &head in heads {
+            acc = ctx.cursor.alloc_cons(head, acc)?;
+        }
+        Ok(NativeYoungCursorOutcome::Return {
+            word: acc,
+            extra_reductions,
+        })
+    }
+
+    fn into_fallback(self: Box<Self>) -> dreamvm_bif_traits::NativeYoungCursorFallback {
+        dreamvm_bif_traits::NativeYoungCursorFallback::Yielding(start_reverse(
+            YieldingRootSeed::Argument(0),
+            YieldingRootSeed::Argument(1),
+        ))
+    }
+}
+
 fn try_fast_reverse_2<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -49,6 +127,12 @@ fn try_fast_reverse_2<'call>(
         .saturating_mul(REVERSE_CELLS_PER_REDUCTION)
         .saturating_add(REVERSE_CELLS_PER_REDUCTION - 1);
     let max_cells = REVERSE_FAST_MAX_CELLS.min(rem_cells);
+
+    if let Ok(Some(outcome)) =
+        call.try_return_young_cursor(args, || Box::new(ReverseYoungWriter { max_cells }))
+    {
+        return Some(outcome);
+    }
 
     let mut first_pin: Option<NativePinned<'call>> = None;
     let mut pins: Vec<NativePinned<'call>> = Vec::new();

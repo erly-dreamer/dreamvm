@@ -6,8 +6,13 @@
 
 use std::io::Write as _;
 
-use crate::parser::{Event, Failure, Parser, Scalar, Step};
-use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
+use crate::parser::{
+    ArenaEvent, ArenaScalar, ArenaStep, Event, Failure, Parser, Scalar, Step, StringSlice,
+};
+use dreamvm_bif_traits::{
+    BifArgs, NativeCall, NativeOutcome, NativeYoungCursorContext, NativeYoungCursorFallback,
+    NativeYoungCursorOutcome, NativeYoungCursorWriter,
+};
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotRole,
@@ -803,16 +808,311 @@ enum FastDecodeOp {
     Null,
     True,
     False,
-    String(Vec<u8>),
+    String(StringSlice),
     Int(i64),
-    BigInt(Vec<u8>),
+    BigInt(StringSlice),
     Float(f64),
     CloseArray(usize),
-    CloseEmptyMap,
+    CloseMap {
+        pairs: usize,
+        keep: Option<Vec<bool>>,
+    },
     CloseProplist {
         pairs: usize,
         keep: Option<Vec<bool>>,
     },
+}
+
+#[derive(Clone, Copy)]
+struct FastFaultEntry {
+    fault: Option<StringSlice>,
+    key: Option<StringSlice>,
+}
+
+fn dedupe_map_keys_keep_last(
+    faults: &[FastFaultEntry],
+    arena: &[u8],
+    pairs: usize,
+) -> Option<Vec<bool>> {
+    if pairs <= 16 {
+        let mut keep: Option<Vec<bool>> = None;
+        for later in (1..pairs).rev() {
+            let Some(later_key) = faults[later * 2].key else {
+                continue;
+            };
+            let later_bytes = later_key.as_bytes(arena);
+            for earlier in 0..later {
+                if let Some(earlier_key) = faults[earlier * 2].key
+                    && earlier_key.as_bytes(arena) == later_bytes
+                {
+                    let flags = keep.get_or_insert_with(|| vec![true; pairs]);
+                    flags[earlier] = false;
+                }
+            }
+        }
+        return keep;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(pairs);
+    let mut keep = vec![false; pairs];
+    let mut dropped = false;
+    for pair in (0..pairs).rev() {
+        let key = faults[pair * 2].key.expect("object pair has key");
+        if seen.insert(key.as_bytes(arena)) {
+            keep[pair] = true;
+        } else {
+            dropped = true;
+        }
+    }
+    dropped.then_some(keep)
+}
+
+fn alloc_integer_in_cursor(
+    cursor: &mut dreamvm_term::YoungCursor<'_>,
+    negative: bool,
+    digits: &[u8],
+) -> Result<dreamvm_term::ExecutionWord, dreamvm_term::YoungAllocError> {
+    struct SingleIntSource<'a> {
+        negative: bool,
+        digits: &'a [u8],
+    }
+    impl dreamvm_term::YoungBuildSource for SingleIntSource<'_> {
+        fn next(
+            &mut self,
+            _depth: u32,
+        ) -> Result<dreamvm_term::YoungBuildEvent<'_>, dreamvm_term::YoungAllocError> {
+            Ok(dreamvm_term::YoungBuildEvent::Integer {
+                negative: self.negative,
+                digits: self.digits,
+            })
+        }
+    }
+    cursor.build_from_source(&mut SingleIntSource { negative, digits })
+}
+
+fn alloc_map_in_cursor(
+    ctx: &mut NativeYoungCursorContext<'_, '_>,
+    slice: &[dreamvm_term::ExecutionWord],
+    pairs: usize,
+    keep: Option<&[bool]>,
+) -> Result<dreamvm_term::ExecutionWord, dreamvm_term::YoungAllocError> {
+    if pairs == 0 {
+        return ctx.empty_map();
+    }
+    let kept_count = match keep {
+        None => pairs,
+        Some(flags) => (0..pairs)
+            .filter(|&i| flags.get(i).copied().unwrap_or(true))
+            .count(),
+    };
+    if kept_count == 0 {
+        return ctx.empty_map();
+    }
+    struct SliceMapSource<'a> {
+        slice: &'a [dreamvm_term::ExecutionWord],
+        keep: Option<&'a [bool]>,
+        pairs: usize,
+        kept_count: usize,
+        index: usize,
+        emitting_value: bool,
+        started: bool,
+    }
+    impl dreamvm_term::YoungBuildSource for SliceMapSource<'_> {
+        fn next(
+            &mut self,
+            _depth: u32,
+        ) -> Result<dreamvm_term::YoungBuildEvent<'_>, dreamvm_term::YoungAllocError> {
+            if !self.started {
+                self.started = true;
+                return Ok(dreamvm_term::YoungBuildEvent::Map(self.kept_count));
+            }
+            while self.index < self.pairs {
+                let kept = self
+                    .keep
+                    .is_none_or(|flags| flags.get(self.index).copied().unwrap_or(true));
+                if !kept {
+                    self.index += 1;
+                    continue;
+                }
+                if !self.emitting_value {
+                    self.emitting_value = true;
+                    return Ok(dreamvm_term::YoungBuildEvent::Word(
+                        self.slice[self.index * 2],
+                    ));
+                }
+                let val = self.slice[self.index * 2 + 1];
+                self.emitting_value = false;
+                self.index += 1;
+                return Ok(dreamvm_term::YoungBuildEvent::Word(val));
+            }
+            Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm.into())
+        }
+    }
+    ctx.cursor.build_from_source(&mut SliceMapSource {
+        slice,
+        keep,
+        pairs,
+        kept_count,
+        index: 0,
+        emitting_value: false,
+        started: false,
+    })
+}
+
+struct JiffyDecodeYoungWriter {
+    ops: Vec<FastDecodeOp>,
+    arena: Vec<u8>,
+    trailer: Vec<u8>,
+    null_atom: erly_symbols::Atom,
+    with_trailer: bool,
+    has_options: bool,
+    extra_reductions: u32,
+    min_direct_words: usize,
+    cold_slots: usize,
+}
+
+impl NativeYoungCursorWriter for JiffyDecodeYoungWriter {
+    fn capacity_hint(&self) -> (usize, usize) {
+        (self.min_direct_words, self.cold_slots)
+    }
+
+    fn write(
+        &mut self,
+        ctx: &mut NativeYoungCursorContext<'_, '_>,
+    ) -> Result<NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
+        use dreamvm_term::{ExecutionWord, RegionSetTermBuildRejection};
+
+        let null_word = ctx.atom(self.null_atom.as_str())?;
+        let mut true_word: Option<ExecutionWord> = None;
+        let mut false_word: Option<ExecutionWord> = None;
+
+        let mut stack: Vec<ExecutionWord> = Vec::new();
+        for op in &self.ops {
+            match op {
+                FastDecodeOp::Null => stack.push(null_word),
+                FastDecodeOp::True => {
+                    let w = match true_word {
+                        Some(w) => w,
+                        None => {
+                            let w = ctx.atom("true")?;
+                            true_word = Some(w);
+                            w
+                        }
+                    };
+                    stack.push(w);
+                }
+                FastDecodeOp::False => {
+                    let w = match false_word {
+                        Some(w) => w,
+                        None => {
+                            let w = ctx.atom("false")?;
+                            false_word = Some(w);
+                            w
+                        }
+                    };
+                    stack.push(w);
+                }
+                FastDecodeOp::String(slice) => {
+                    let w = ctx.cursor.alloc_heap_binary(slice.as_bytes(&self.arena))?;
+                    stack.push(w);
+                }
+                FastDecodeOp::Int(value) => {
+                    let value = *value;
+                    let w = if (dreamvm_term::fixnum::FIXNUM_MIN..=dreamvm_term::fixnum::FIXNUM_MAX)
+                        .contains(&value)
+                    {
+                        ctx.cursor.small(value)?
+                    } else {
+                        let mag = value.unsigned_abs().to_le_bytes();
+                        alloc_integer_in_cursor(ctx.cursor, value < 0, &mag)?
+                    };
+                    stack.push(w);
+                }
+                FastDecodeOp::BigInt(slice) => {
+                    let value = NumBigInt::parse_bytes(slice.as_bytes(&self.arena), 10)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let (sign, digits) = value.to_bytes_le();
+                    let w = alloc_integer_in_cursor(
+                        ctx.cursor,
+                        sign == num_bigint::Sign::Minus,
+                        &digits,
+                    )?;
+                    stack.push(w);
+                }
+                FastDecodeOp::Float(value) => {
+                    let w = ctx.cursor.alloc_float(*value)?;
+                    stack.push(w);
+                }
+                FastDecodeOp::CloseArray(len) => {
+                    let len = *len;
+                    let start = stack
+                        .len()
+                        .checked_sub(len)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let mut tail = ctx.nil;
+                    for &item in stack[start..].iter().rev() {
+                        tail = ctx.cursor.alloc_cons(item, tail)?;
+                    }
+                    stack.truncate(start);
+                    stack.push(tail);
+                }
+                FastDecodeOp::CloseMap { pairs, keep } => {
+                    let pairs = *pairs;
+                    let consumed = pairs.saturating_mul(2);
+                    let start = stack
+                        .len()
+                        .checked_sub(consumed)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let map = alloc_map_in_cursor(ctx, &stack[start..], pairs, keep.as_deref())?;
+                    stack.truncate(start);
+                    stack.push(map);
+                }
+                FastDecodeOp::CloseProplist { pairs, keep } => {
+                    let pairs = *pairs;
+                    let consumed = pairs.saturating_mul(2);
+                    let start = stack
+                        .len()
+                        .checked_sub(consumed)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let mut list = ctx.nil;
+                    for (index, entry) in stack[start..].chunks_exact(2).enumerate().rev() {
+                        if keep
+                            .as_deref()
+                            .is_none_or(|flags| flags.get(index).copied().unwrap_or(true))
+                        {
+                            let pair = ctx.cursor.alloc_tuple_from_slice(&[entry[0], entry[1]])?;
+                            list = ctx.cursor.alloc_cons(pair, list)?;
+                        }
+                    }
+                    stack.truncate(start);
+                    let obj = ctx.cursor.alloc_tuple_from_slice(&[list])?;
+                    stack.push(obj);
+                }
+            }
+        }
+        if stack.len() != 1 {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        let result = stack[0];
+        let final_word = if self.with_trailer {
+            let tag = ctx.atom("has_trailer")?;
+            let trailer_bin = ctx.cursor.alloc_heap_binary(&self.trailer)?;
+            ctx.cursor
+                .alloc_tuple_from_slice(&[tag, result, trailer_bin])?
+        } else {
+            result
+        };
+        Ok(NativeYoungCursorOutcome::Return {
+            word: final_word,
+            extra_reductions: self.extra_reductions,
+        })
+    }
+
+    fn into_fallback(self: Box<Self>) -> NativeYoungCursorFallback {
+        NativeYoungCursorFallback::Yielding(JiffySeed::start(
+            Operation::Decode,
+            self.has_options.then_some(1),
+        ))
+    }
 }
 
 fn try_fast_decode<'call>(
@@ -832,6 +1132,7 @@ fn try_fast_decode<'call>(
         .saturating_add(10)
         .saturating_mul(options.bytes_per_red as usize);
     let byte_limit = FAST_SLICE_BYTES_MAX.min(rem_bytes);
+    let supports_cursor = call.supports_young_cursor();
 
     let parsed = args
         .with_term_ref(0, |input| {
@@ -842,97 +1143,182 @@ fn try_fast_decode<'call>(
                 if bytes.len() > byte_limit {
                     return None;
                 }
-                let mut parser = Parser::new(options.dedupe_keys);
+                let mut parser = Parser::new_arena(options.dedupe_keys);
                 let mut ops = Vec::new();
-                let mut faults: Vec<Option<Vec<u8>>> = Vec::new();
+                let mut arena = Vec::new();
+                let _ = arena.try_reserve(bytes.len().min(4096));
+                let mut faults: Vec<FastFaultEntry> = Vec::new();
+                let mut min_words = 0usize;
+                let mut cold_slots = 0usize;
+                let string_cost = |len: u32, min_words: &mut usize, cold_slots: &mut usize| {
+                    let len = len as usize;
+                    if len <= 64 {
+                        *min_words = min_words.saturating_add(3 + len.div_ceil(8));
+                    } else {
+                        *min_words = min_words.saturating_add(6);
+                        *cold_slots = cold_slots.saturating_add(1);
+                    }
+                };
                 loop {
-                    let event = match parser.step(bytes, usize::MAX) {
-                        Ok(Step::Event(event)) => event,
-                        Ok(Step::Yield) => return None,
-                        Ok(Step::Finished) => {
+                    let event = match parser.step_arena(bytes, &mut arena) {
+                        Ok(ArenaStep::Event(event)) => event,
+                        Ok(ArenaStep::Finished) => {
                             let trailer_at = parser.finish(bytes, options.return_trailer).ok()?;
                             let trailer = if let Some(at) = trailer_at {
                                 try_clone_bytes(&bytes[at..]).ok()?
                             } else {
                                 Vec::new()
                             };
-                            if faults.first().is_some_and(Option::is_some) {
+                            if faults.first().is_some_and(|f| f.fault.is_some()) {
                                 return None;
                             }
-                            return Some((bytes.len(), ops, trailer));
+                            return Some((bytes.len(), ops, arena, trailer, min_words, cold_slots));
                         }
                         Err(_) => return None,
                     };
                     match event {
-                        Event::Scalar(Scalar::OutOfRange(text)) => {
+                        ArenaEvent::Scalar(ArenaScalar::OutOfRange(slice)) => {
                             if faults.try_reserve(1).is_err() || ops.try_reserve(1).is_err() {
                                 return None;
                             }
-                            faults.push(Some(text));
+                            faults.push(FastFaultEntry {
+                                fault: Some(slice),
+                                key: None,
+                            });
                             ops.push(FastDecodeOp::Null);
                         }
-                        Event::Scalar(scalar) => {
+                        ArenaEvent::Scalar(scalar) => {
                             if faults.try_reserve(1).is_err() || ops.try_reserve(1).is_err() {
                                 return None;
                             }
-                            faults.push(None);
+                            faults.push(FastFaultEntry {
+                                fault: None,
+                                key: None,
+                            });
                             let op = match scalar {
-                                Scalar::Null => FastDecodeOp::Null,
-                                Scalar::True => FastDecodeOp::True,
-                                Scalar::False => FastDecodeOp::False,
-                                Scalar::String(s) => FastDecodeOp::String(s),
-                                Scalar::Int(v) => FastDecodeOp::Int(v),
-                                Scalar::BigInt(text) => FastDecodeOp::BigInt(text),
-                                Scalar::Float(v) => FastDecodeOp::Float(v),
-                                Scalar::OutOfRange(_) => unreachable!(),
+                                ArenaScalar::Null => FastDecodeOp::Null,
+                                ArenaScalar::True => FastDecodeOp::True,
+                                ArenaScalar::False => FastDecodeOp::False,
+                                ArenaScalar::String(s) => {
+                                    string_cost(s.len, &mut min_words, &mut cold_slots);
+                                    FastDecodeOp::String(s)
+                                }
+                                ArenaScalar::Int(v) => FastDecodeOp::Int(v),
+                                ArenaScalar::BigInt(s) => {
+                                    cold_slots = cold_slots.saturating_add(1);
+                                    FastDecodeOp::BigInt(s)
+                                }
+                                ArenaScalar::Float(v) => {
+                                    min_words = min_words.saturating_add(2);
+                                    FastDecodeOp::Float(v)
+                                }
+                                ArenaScalar::OutOfRange(_) => unreachable!(),
                             };
                             ops.push(op);
                         }
-                        Event::Key(name) => {
+                        ArenaEvent::Key(slice) => {
                             if faults.try_reserve(1).is_err() || ops.try_reserve(1).is_err() {
                                 return None;
                             }
-                            faults.push(None);
-                            ops.push(FastDecodeOp::String(name));
+                            string_cost(slice.len, &mut min_words, &mut cold_slots);
+                            faults.push(FastFaultEntry {
+                                fault: None,
+                                key: Some(slice),
+                            });
+                            ops.push(FastDecodeOp::String(slice));
                         }
-                        Event::CloseArray { len } => {
+                        ArenaEvent::CloseArray { len } => {
                             if len > faults.len() || ops.try_reserve(1).is_err() {
                                 return None;
                             }
                             let start = faults.len() - len;
-                            let folded = faults[start..].iter_mut().find_map(Option::take);
+                            let folded = faults[start..].iter_mut().find_map(|f| f.fault.take());
                             faults.truncate(start);
-                            faults.push(folded);
+                            faults.push(FastFaultEntry {
+                                fault: folded,
+                                key: None,
+                            });
+                            min_words = min_words.saturating_add(len.saturating_mul(2));
                             ops.push(FastDecodeOp::CloseArray(len));
                         }
-                        Event::CloseObject { pairs, keep } => {
+                        ArenaEvent::CloseObject { pairs, mut keep } => {
                             let consumed = pairs.saturating_mul(2);
                             if consumed > faults.len() || ops.try_reserve(1).is_err() {
                                 return None;
                             }
+                            let start = faults.len() - consumed;
                             if options.return_maps {
-                                if pairs > 0 {
-                                    // `NativeBuild` exposes `ordered_atom_map`, not binary-keyed
-                                    // `canonical_map`, so non-empty decoded JSON maps use
-                                    // `DecodeContinuation`.
+                                if pairs > 0 && !supports_cursor {
+                                    // Mock backends without YoungCursor lack
+                                    // binary-keyed canonical_map on NativeBuild.
                                     return None;
                                 }
-                                faults.push(None);
-                                ops.push(FastDecodeOp::CloseEmptyMap);
+                                if !options.dedupe_keys && pairs > 1 && keep.is_none() {
+                                    keep =
+                                        dedupe_map_keys_keep_last(&faults[start..], &arena, pairs);
+                                }
+                                let kept_count = match keep.as_deref() {
+                                    None => pairs,
+                                    Some(flags) => (0..pairs)
+                                        .filter(|&p| flags.get(p).copied().unwrap_or(true))
+                                        .count(),
+                                };
+                                let folded = (0..pairs)
+                                    .filter(|&pair| {
+                                        keep.as_deref()
+                                            .is_none_or(|k| k.get(pair).copied().unwrap_or(true))
+                                            && faults[start + pair * 2 + 1].fault.is_some()
+                                    })
+                                    .min_by(|&left, &right| {
+                                        let kl = faults[start + left * 2]
+                                            .key
+                                            .expect("pair has key")
+                                            .as_bytes(&arena);
+                                        let kr = faults[start + right * 2]
+                                            .key
+                                            .expect("pair has key")
+                                            .as_bytes(&arena);
+                                        kl.cmp(kr)
+                                    })
+                                    .and_then(|pair| faults[start + pair * 2 + 1].fault.take());
+                                faults.truncate(start);
+                                faults.push(FastFaultEntry {
+                                    fault: folded,
+                                    key: None,
+                                });
+                                let map_words = if kept_count == 0 {
+                                    3
+                                } else if kept_count <= 32 {
+                                    kept_count.saturating_mul(2).saturating_add(4)
+                                } else {
+                                    kept_count.saturating_mul(2)
+                                };
+                                min_words = min_words.saturating_add(map_words);
+                                ops.push(FastDecodeOp::CloseMap { pairs, keep });
                             } else {
-                                let start = faults.len() - consumed;
                                 let folded = (0..pairs).find_map(|pair| {
                                     let kept = keep
                                         .as_deref()
                                         .is_none_or(|k| k.get(pair).copied().unwrap_or(true));
                                     if kept {
-                                        faults[start + pair * 2 + 1].take()
+                                        faults[start + pair * 2 + 1].fault.take()
                                     } else {
                                         None
                                     }
                                 });
+                                let kept_count = match keep.as_deref() {
+                                    None => pairs,
+                                    Some(flags) => (0..pairs)
+                                        .filter(|&p| flags.get(p).copied().unwrap_or(true))
+                                        .count(),
+                                };
+                                min_words = min_words
+                                    .saturating_add(kept_count.saturating_mul(5).saturating_add(2));
                                 faults.truncate(start);
-                                faults.push(folded);
+                                faults.push(FastFaultEntry {
+                                    fault: folded,
+                                    key: None,
+                                });
                                 ops.push(FastDecodeOp::CloseProplist { pairs, keep });
                             }
                         }
@@ -944,7 +1330,7 @@ fn try_fast_decode<'call>(
         .ok()?
         .ok()??;
 
-    let (byte_len, ops, trailer) = parsed;
+    let (byte_len, ops, arena, trailer, mut min_direct_words, mut cold_slots) = parsed;
     let reductions = slice_reductions(byte_len, options.bytes_per_red);
     let extra = reductions.saturating_sub(10);
     if extra > call.reductions_remaining() {
@@ -953,6 +1339,75 @@ fn try_fast_decode<'call>(
 
     let null_atom = options.null_atom;
     let with_trailer = options.return_trailer && !trailer.is_empty();
+    if with_trailer {
+        min_direct_words = min_direct_words.saturating_add(4);
+        if trailer.len() <= 64 {
+            min_direct_words = min_direct_words.saturating_add(3 + trailer.len().div_ceil(8));
+        } else {
+            min_direct_words = min_direct_words.saturating_add(6);
+            cold_slots = cold_slots.saturating_add(1);
+        }
+    }
+
+    if supports_cursor {
+        let mut ops_opt = Some(ops);
+        let mut arena_opt = Some(arena);
+        let mut trailer_opt = Some(trailer);
+        let mut null_opt = Some(null_atom);
+        if let Ok(Some(outcome)) = call.try_return_young_cursor(args, || {
+            Box::new(JiffyDecodeYoungWriter {
+                ops: ops_opt.take().expect("invoked once"),
+                arena: arena_opt.take().expect("invoked once"),
+                trailer: trailer_opt.take().expect("invoked once"),
+                null_atom: null_opt.take().expect("invoked once"),
+                with_trailer,
+                has_options,
+                extra_reductions: extra,
+                min_direct_words,
+                cold_slots,
+            })
+        }) {
+            return Some(outcome);
+        }
+        let ops = ops_opt?;
+        let arena = arena_opt?;
+        let trailer = trailer_opt?;
+        let null_atom = null_opt?;
+        return try_fast_decode_return_built(
+            call,
+            args,
+            ops,
+            arena,
+            trailer,
+            null_atom,
+            with_trailer,
+            extra,
+        );
+    }
+
+    try_fast_decode_return_built(
+        call,
+        args,
+        ops,
+        arena,
+        trailer,
+        null_atom,
+        with_trailer,
+        extra,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_fast_decode_return_built<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    ops: Vec<FastDecodeOp>,
+    arena: Vec<u8>,
+    trailer: Vec<u8>,
+    null_atom: erly_symbols::Atom,
+    with_trailer: bool,
+    extra: u32,
+) -> Option<NativeOutcome<'call>> {
     let outcome = call
         .return_built(args, &[], move |builder| {
             let mut stack = Vec::new();
@@ -965,10 +1420,12 @@ fn try_fast_decode<'call>(
                     FastDecodeOp::False => {
                         stack.push(builder.atom(erly_symbols::Atom::known("false"))?)
                     }
-                    FastDecodeOp::String(bytes) => stack.push(builder.binary(bytes)?),
+                    FastDecodeOp::String(slice) => {
+                        stack.push(builder.binary(slice.as_bytes(&arena).to_vec())?)
+                    }
                     FastDecodeOp::Int(value) => stack.push(builder.signed_integer(value)?),
-                    FastDecodeOp::BigInt(text) => {
-                        let value = NumBigInt::parse_bytes(&text, 10)
+                    FastDecodeOp::BigInt(slice) => {
+                        let value = NumBigInt::parse_bytes(slice.as_bytes(&arena), 10)
                             .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                         stack.push(builder.bigint(value)?)
                     }
@@ -985,8 +1442,11 @@ fn try_fast_decode<'call>(
                         stack.truncate(start);
                         stack.push(tail);
                     }
-                    FastDecodeOp::CloseEmptyMap => {
+                    FastDecodeOp::CloseMap { pairs: 0, .. } => {
                         stack.push(builder.ordered_atom_map(&[])?);
+                    }
+                    FastDecodeOp::CloseMap { .. } => {
+                        return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
                     FastDecodeOp::CloseProplist { pairs, keep } => {
                         let consumed = pairs.saturating_mul(2);
@@ -1759,6 +2219,8 @@ struct DecodeContinuation {
     options: DecodeOptions,
     nil_factory: YieldingRootId,
     null_term: YieldingRootId,
+    true_term: Option<YieldingRootId>,
+    false_term: Option<YieldingRootId>,
     input: Option<YieldingRootId>,
     flatten: Vec<IodataPiece>,
     bytes: Vec<u8>,
@@ -1786,6 +2248,8 @@ impl DecodeContinuation {
             options: DecodeOptions::default(),
             nil_factory,
             null_term,
+            true_term: None,
+            false_term: None,
             input: Some(input),
             flatten: Vec::new(),
             bytes: Vec::new(),
@@ -1996,15 +2460,38 @@ impl DecodeContinuation {
                 })
             }
             Scalar::True | Scalar::False => {
-                let name = if scalar == Scalar::True {
-                    "true"
+                let is_true = scalar == Scalar::True;
+                let existing = if is_true {
+                    self.true_term
                 } else {
-                    "false"
+                    self.false_term
                 };
-                self.build_value(context, move |builder, roots| {
-                    debug_assert!(roots.is_empty());
-                    let value = builder.atom(erly_symbols::Atom::known(name))?;
-                    builder.select_result(value)
+                let cached_root = match existing {
+                    Some(root) => root,
+                    None => {
+                        let target = self.new_target(context)?;
+                        let name = if is_true { "true" } else { "false" };
+                        if let Err(error) =
+                            context.replace_root(target, &[], move |builder, roots| {
+                                debug_assert!(roots.is_empty());
+                                let value = builder.atom(erly_symbols::Atom::known(name))?;
+                                builder.select_result(value)
+                            })
+                        {
+                            context.release_root(target)?;
+                            return Err(error);
+                        }
+                        if is_true {
+                            self.true_term = Some(target);
+                        } else {
+                            self.false_term = Some(target);
+                        }
+                        target
+                    }
+                };
+                let root = context.retain_root(cached_root)?;
+                self.push_result(root, None).inspect_err(|_| {
+                    let _ = context.release_root(root);
                 })
             }
             Scalar::String(bytes) => self.build_binary(context, bytes),
@@ -2845,5 +3332,321 @@ mod tests {
         assert!(!destination.returned);
         assert!(!destination.badarg);
         assert_eq!(destination.install_attempts, 1);
+    }
+
+    #[test]
+    fn young_cursor_decode_and_encode_handle_return_maps_dedupe_trailer_and_bigint() {
+        use core::cell::RefCell;
+        use dreamvm_bif_traits::{
+            NativeCallBackend, NativeCallBackendRejection, NativeCallBrand, NativeOutcome,
+            NativeYoungCursorContext, NativeYoungCursorOutcome, NativeYoungCursorPrepare,
+            NativeYoungCursorWriter, RegionTermRefPairVisitor, RegionTermRefVisitor, TermScope,
+            TermScopeBackend,
+        };
+        use dreamvm_term::{
+            AtomIndex, ExecutionWord, RegionSetOwner, RegionSetPinnedTerm, RegionSetSegmentState,
+            RegionSetTermBuildRejection, SchedulerTermLease, VmIdentityDomain,
+            VmIdentityRuntimeOwner,
+        };
+
+        struct OwnerArgs<'a> {
+            owner: RefCell<RegionSetOwner>,
+            lease: &'a SchedulerTermLease,
+            args: Vec<ExecutionWord>,
+        }
+        impl TermScopeBackend for OwnerArgs<'_> {
+            fn argument_count(&self) -> usize {
+                self.args.len()
+            }
+            fn with_argument(
+                &self,
+                index: usize,
+                visitor: &mut dyn RegionTermRefVisitor,
+            ) -> Result<(), dreamvm_bif_traits::BifArgAccessRejection> {
+                let word = self.args.get(index).copied().ok_or(
+                    dreamvm_bif_traits::BifArgAccessRejection::OutOfRange {
+                        index,
+                        len: self.args.len(),
+                    },
+                )?;
+                self.owner
+                    .borrow()
+                    .with_term_ref(self.lease, word, |value| visitor.visit(value))
+                    .map_err(dreamvm_bif_traits::BifArgAccessRejection::Resident)
+            }
+            fn with_argument_pair(
+                &self,
+                left: usize,
+                right: usize,
+                visitor: &mut dyn RegionTermRefPairVisitor,
+            ) -> Result<(), dreamvm_bif_traits::BifArgAccessRejection> {
+                let lw = *self.args.get(left).ok_or(
+                    dreamvm_bif_traits::BifArgAccessRejection::OutOfRange {
+                        index: left,
+                        len: self.args.len(),
+                    },
+                )?;
+                let rw = *self.args.get(right).ok_or(
+                    dreamvm_bif_traits::BifArgAccessRejection::OutOfRange {
+                        index: right,
+                        len: self.args.len(),
+                    },
+                )?;
+                self.owner
+                    .borrow()
+                    .with_term_ref(self.lease, lw, |l| {
+                        self.owner
+                            .borrow()
+                            .with_term_ref(self.lease, rw, |r| visitor.visit(l, r))
+                    })
+                    .map_err(dreamvm_bif_traits::BifArgAccessRejection::Resident)?
+                    .map_err(dreamvm_bif_traits::BifArgAccessRejection::Resident)
+            }
+            fn argument_structural_len(
+                &self,
+                _index: usize,
+            ) -> Result<u32, dreamvm_bif_traits::BifArgAccessRejection> {
+                Err(dreamvm_bif_traits::BifArgAccessRejection::BackendInvariant)
+            }
+        }
+
+        struct CursorBackend {
+            writer: Option<Box<dyn NativeYoungCursorWriter>>,
+        }
+        impl NativeCallBackend for CursorBackend {
+            fn retain_pin(
+                &mut self,
+                _: RegionSetPinnedTerm,
+            ) -> Result<usize, NativeCallBackendRejection> {
+                Err(NativeCallBackendRejection::Invariant)
+            }
+            fn install_return_term(&mut self, _: RegionSetPinnedTerm) -> bool {
+                false
+            }
+            fn install_return_argument(&mut self, _: usize) -> bool {
+                false
+            }
+            fn supports_young_cursor(&self) -> bool {
+                true
+            }
+            fn install_return_young_cursor(
+                &mut self,
+                writer: Box<dyn NativeYoungCursorWriter>,
+            ) -> bool {
+                if self.writer.is_some() {
+                    return false;
+                }
+                self.writer = Some(writer);
+                true
+            }
+            fn install_return_build(
+                &mut self,
+                _: &[usize],
+                _: Vec<usize>,
+                _: dreamvm_term::PreparedTermBuildPlan,
+            ) -> Result<(), NativeCallBackendRejection> {
+                Err(NativeCallBackendRejection::Invariant)
+            }
+            fn reductions_remaining(&self) -> u32 {
+                4000
+            }
+            fn install_exception(
+                &mut self,
+                _: dreamvm_bif_traits::ExceptionSpec,
+                _: Option<RegionSetPinnedTerm>,
+            ) -> bool {
+                false
+            }
+        }
+
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let intern_name = |name: &str| -> AtomIndex { dreamvm_term::atom_registry::intern(name) };
+        let mut owner = RegionSetOwner::new_with_capacity(&lease, 8192, 64).unwrap();
+
+        let build_word = |owner: &mut RegionSetOwner,
+                          lease: &SchedulerTermLease,
+                          intern: &dyn Fn(&str) -> AtomIndex,
+                          plan: dreamvm_term::PreparedTermBuildPlan| {
+            let prepared = plan
+                .prepare_same_vm_process_term_build(
+                    |atom: erly_symbols::Atom| {
+                        Ok::<_, core::convert::Infallible>(intern(atom.as_str()))
+                    },
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            owner
+                .install_prepared_term_build(
+                    lease,
+                    Box::new([]),
+                    dreamvm_term::RegionSetFragmentInstallVHeapBase::default(),
+                    prepared,
+                )
+                .unwrap()
+                .exported_root
+        };
+
+        let json_bytes =
+            br#"{"a":1,"b":[true,null,"hello\n",3.5],"a":2,"big":123456789012345678901234567890}  tail"#
+                .to_vec();
+        let input_word = build_word(
+            &mut owner,
+            &lease,
+            &intern_name,
+            dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
+                let bin = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(json_bytes))?;
+                builder.select_result(bin)
+            })
+            .unwrap(),
+        );
+        let opts_word = build_word(
+            &mut owner,
+            &lease,
+            &intern_name,
+            dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                let rm = builder.atom(erly_symbols::Atom::known("return_maps"))?;
+                let rt = builder.atom(erly_symbols::Atom::known("return_trailer"))?;
+                let nil_b = builder.nil()?;
+                let c2 = builder.cons(rt, nil_b)?;
+                let c1 = builder.cons(rm, c2)?;
+                builder.select_result(c1)
+            })
+            .unwrap(),
+        );
+
+        let args_owner = OwnerArgs {
+            owner: RefCell::new(owner),
+            lease: &lease,
+            args: vec![input_word, opts_word],
+        };
+        let mut backend = CursorBackend { writer: None };
+        {
+            let brand = NativeCallBrand::new();
+            let scope = TermScope::from_backend(&brand, &args_owner);
+            let args = BifArgs::from_scope(scope);
+            let mut call = NativeCall::from_backend(&brand, &mut backend);
+            let outcome =
+                try_fast_decode(&mut call, args, true).expect("fast decode uses YoungCursor");
+            let _: NativeOutcome<'_> = outcome;
+        }
+        let mut writer = backend.writer.expect("YoungCursor writer installed");
+        let mut owner = args_owner.owner.into_inner();
+        let nil = owner.nil_word();
+        let empty_tuple = owner.empty_tuple_word();
+        let mut noop_flat =
+            |_: ExecutionWord, _: &mut [ExecutionWord; 32], _: &mut [ExecutionWord; 32]| None;
+        let mut prep = NativeYoungCursorPrepare {
+            args: &[input_word, opts_word],
+            nil,
+            flat_map_entries: &mut noop_flat,
+        };
+        assert!(writer.prepare(&mut prep));
+        let (cursor_outcome, _) = {
+            let mut seg_state = RegionSetSegmentState::default();
+            let mut seg = owner.open_segment(&mut seg_state);
+            seg.with_young_cursor(|cursor| {
+                let mut intern_cb =
+                    |name: &str| Ok::<_, RegionSetTermBuildRejection>(intern_name(name));
+                let mut ctx = NativeYoungCursorContext {
+                    cursor,
+                    args: &[input_word, opts_word],
+                    nil,
+                    empty_tuple,
+                    intern_atom: &mut intern_cb,
+                };
+                writer.write(&mut ctx)
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let NativeYoungCursorOutcome::Return { word: decoded, .. } = cursor_outcome else {
+            panic!("expected direct YoungCursor return from jiffy decode");
+        };
+
+        let mut extracted_map = nil;
+        owner
+            .with_term_ref(&lease, decoded, |term| {
+                term.with_tuple(|t| {
+                    assert_eq!(t.arity(), 3);
+                    let tail = t
+                        .with_element(2, |e| e.with_binary_bytes(|b| b.to_vec()))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(tail.as_deref(), Some(b"tail".as_slice()));
+                    t.with_element(1, |m| {
+                        assert_eq!(
+                            m.class().unwrap(),
+                            dreamvm_term::LexicalTermClass::Map { pairs: 3 }
+                        );
+                    })
+                    .unwrap();
+                })
+                .unwrap();
+            })
+            .unwrap();
+        {
+            let mut seg_state = RegionSetSegmentState::default();
+            let seg = owner.open_segment(&mut seg_state);
+            assert!(
+                seg.project_tuple_element_into(decoded, 1, &mut extracted_map)
+                    .unwrap()
+            );
+        }
+
+        let enc_owner = OwnerArgs {
+            owner: RefCell::new(owner),
+            lease: &lease,
+            args: vec![extracted_map],
+        };
+        let mut enc_backend = CursorBackend { writer: None };
+        {
+            let brand = NativeCallBrand::new();
+            let scope = TermScope::from_backend(&brand, &enc_owner);
+            let args = BifArgs::from_scope(scope);
+            let mut call = NativeCall::from_backend(&brand, &mut enc_backend);
+            try_fast_encode(&mut call, args, false).expect("fast encode uses YoungCursor");
+        }
+        let mut enc_writer = enc_backend
+            .writer
+            .expect("YoungCursor binary writer installed");
+        let mut owner = enc_owner.owner.into_inner();
+        let (enc_outcome, _) = {
+            let mut seg_state = RegionSetSegmentState::default();
+            let mut seg = owner.open_segment(&mut seg_state);
+            seg.with_young_cursor(|cursor| {
+                let mut intern_cb =
+                    |name: &str| Ok::<_, RegionSetTermBuildRejection>(intern_name(name));
+                let mut ctx = NativeYoungCursorContext {
+                    cursor,
+                    args: &[extracted_map],
+                    nil,
+                    empty_tuple,
+                    intern_atom: &mut intern_cb,
+                };
+                enc_writer.write(&mut ctx)
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let NativeYoungCursorOutcome::Return { word: encoded, .. } = enc_outcome else {
+            panic!("expected direct YoungCursor return from jiffy encode");
+        };
+        owner
+            .with_term_ref(&lease, encoded, |term| {
+                let bytes = term.with_binary_bytes(|b| b.to_vec()).unwrap().unwrap();
+                let s = core::str::from_utf8(&bytes).unwrap();
+                assert!(s.contains(r#""a":2"#), "encoded json: {s}");
+                assert!(
+                    s.contains(r#""big":123456789012345678901234567890"#),
+                    "encoded json: {s}"
+                );
+                assert!(s.contains(r#""hello\n""#), "encoded json: {s}");
+            })
+            .unwrap();
     }
 }
