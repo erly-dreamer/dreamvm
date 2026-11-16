@@ -960,6 +960,36 @@ impl ProcessTermScope<'_> {
         Ok(None)
     }
 
+    /// Reverse a proper list up to `max_cells` (`<= 39`) onto `tail_word` in a
+    /// single contiguous young-tail reservation using `slot`.
+    ///
+    /// # Errors
+    /// Rejects invalid `tail_word`, capacity overflow, or owner storage failure.
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_alloc_reverse_list_with_slot(
+        &mut self,
+        slot: dreamvm_term::YoungAllocSlot<'_>,
+        list_word: ExecutionWord,
+        tail_word: ExecutionWord,
+        max_cells: usize,
+    ) -> Result<Option<ExecutionWord>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Ok(None);
+        }
+        if let Some((word, words)) = self
+            .region
+            .try_alloc_reverse_list_direct(list_word, tail_word, max_cells)?
+        {
+            if words > 0 {
+                self.policy.account_constructed_words(words);
+                slot.commit_words(words);
+            }
+            return Ok(Some(word));
+        }
+        Ok(None)
+    }
+
     /// Allocate a cons cell using an already-borrowed [`dreamvm_term::YoungAllocSlot`].
     ///
     /// # Errors

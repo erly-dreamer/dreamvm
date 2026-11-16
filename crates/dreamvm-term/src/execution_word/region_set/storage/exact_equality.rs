@@ -1167,7 +1167,7 @@ fn inline_binary_words_equal_bytes(
 }
 
 #[inline(always)]
-fn compare_same_source_immediates(
+pub(super) fn compare_same_source_immediates(
     left: ExecutionWord,
     right: ExecutionWord,
 ) -> Result<Option<bool>, PersistentMapRejection> {

@@ -1077,21 +1077,44 @@ impl Dispatcher<'_, '_, '_> {
                     };
                     let route_word = import.route();
                     if route_word != 1 {
-                        let inline_kind = match import_route::ImportRoute::decode(route_word) {
+                        enum PackedSpecialImport {
+                            PersistentGet,
+                            Ets(u8),
+                            StaticBif(BifRef, dreamvm_bif_erlang::SelectedInlineStatelessBif),
+                        }
+                        let special = match import_route::ImportRoute::decode(route_word) {
                             import_route::ImportRoute::Intercept(
                                 import_route::InterceptId::PersistentGet,
-                            ) => Some(0_u8),
-                            import_route::ImportRoute::Ets(kind @ 1..=4) => Some(kind),
+                            ) => Some(PackedSpecialImport::PersistentGet),
+                            import_route::ImportRoute::Ets(kind @ 1..=4) => {
+                                Some(PackedSpecialImport::Ets(kind))
+                            }
+                            import_route::ImportRoute::Static(bif)
+                                if mod_state.literal_vm_matches =>
+                            {
+                                use dreamvm_bif_erlang::SelectedInlineStatelessBif as Inline;
+                                self.bif_table
+                                    .selected_inline_stateless_bif(bif)
+                                    .filter(|inline| {
+                                        matches!(
+                                            inline,
+                                            Inline::ListsReverse2
+                                                | Inline::Phash2Arity1
+                                                | Inline::Phash2Arity2
+                                        )
+                                    })
+                                    .map(|inline| PackedSpecialImport::StaticBif(bif, inline))
+                            }
                             _ => None,
                         };
-                        let Some(inline_kind) = inline_kind else {
+                        let Some(special) = special else {
                             return Ok(executed);
                         };
                         if self.process.resident_operand.is_some()
                             || (is_tail && (!proc_call_idle || return_trace_enabled))
                         {
                             return Ok(executed);
-                        }
+                        };
                         if is_tail && top_intra_frame.is_none() {
                             let len = self.process.call_stack.len();
                             if len == 0 {
@@ -1128,21 +1151,33 @@ impl Dispatcher<'_, '_, '_> {
                         }
                         let mut trial_fcalls = *fcalls - 1;
                         let mut trial_virt = self.process.virtual_reduction_adjustment;
-                        let result_word = if inline_kind == 0 {
-                            self.try_packed_persistent_term_get_with_scope(
-                                scope,
-                                &mut immediate_domain_qualified,
-                                arity,
-                            )
-                        } else {
-                            self.try_packed_ets_point_read_with_scope(
-                                scope,
-                                &mut immediate_domain_qualified,
-                                inline_kind,
-                                arity,
-                                &mut trial_fcalls,
-                                &mut trial_virt,
-                            )
+                        let result_word = match special {
+                            PackedSpecialImport::PersistentGet => self
+                                .try_packed_persistent_term_get_with_scope(
+                                    scope,
+                                    &mut immediate_domain_qualified,
+                                    arity,
+                                ),
+                            PackedSpecialImport::Ets(inline_kind) => self
+                                .try_packed_ets_point_read_with_scope(
+                                    scope,
+                                    &mut immediate_domain_qualified,
+                                    inline_kind,
+                                    arity,
+                                    &mut trial_fcalls,
+                                    &mut trial_virt,
+                                ),
+                            PackedSpecialImport::StaticBif(bif, inline_bif) => self
+                                .try_packed_static_bif_with_scope(
+                                    &proof,
+                                    scope,
+                                    alloc_slot,
+                                    bif,
+                                    inline_bif,
+                                    arity,
+                                    is_tail,
+                                    &mut trial_fcalls,
+                                ),
                         };
                         let Some(word) = result_word else {
                             return Ok(executed);
@@ -2425,6 +2460,67 @@ impl Dispatcher<'_, '_, '_> {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    fn try_packed_static_bif_with_scope(
+        &self,
+        proof: &dreamvm_term::ExecutionWordProof,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        alloc_slot: dreamvm_gc::YoungAllocSlot<'_>,
+        bif: BifRef,
+        inline_bif: dreamvm_bif_erlang::SelectedInlineStatelessBif,
+        arity: u32,
+        is_tail: bool,
+        trial_fcalls: &mut i32,
+    ) -> Option<ProcessWord> {
+        use dreamvm_bif_erlang::SelectedInlineStatelessBif as Inline;
+        let (word, raw_reds) = match (inline_bif, arity) {
+            (Inline::ListsReverse2, 2) => {
+                let list_word = *self.process.x_regs.first()?;
+                let tail_word = *self.process.x_regs.get(1)?;
+                let word = scope
+                    .try_alloc_reverse_list_with_slot(alloc_slot, list_word, tail_word, 39)
+                    .ok()
+                    .flatten()?;
+                (word, self.bif_table.external_call_body_cost(bif, 1))
+            }
+            (Inline::Phash2Arity1, 1) => {
+                let term_word = *self.process.x_regs.first()?;
+                let hash = scope.try_phash2_direct(term_word)?;
+                let word = scope.small(i64::from(hash & ((1_u32 << 27) - 1))).ok()?;
+                (word, self.bif_table.external_call_body_cost(bif, 0))
+            }
+            (Inline::Phash2Arity2, 2) => {
+                let term_word = *self.process.x_regs.first()?;
+                let range_word = *self.process.x_regs.get(1)?;
+                let range = proof
+                    .try_small(range_word)
+                    .filter(|&r| (1..=(1_i64 << 32)).contains(&r))?
+                    as u64;
+                let hash = scope.try_phash2_direct(term_word)?;
+                let val = if range == (1_u64 << 32) {
+                    u64::from(hash)
+                } else {
+                    u64::from(hash) % range
+                };
+                let word = scope.small(val as i64).ok()?;
+                (word, self.bif_table.external_call_body_cost(bif, 0))
+            }
+            _ => return None,
+        };
+        let mut charge = Self::scale_inline_bif_reductions(raw_reds);
+        if is_tail
+            && self.bif_table.saved_call_dispatch(bif)
+                == Some(dreamvm_bif_erlang::SavedCallDispatch::Ordinary)
+        {
+            charge = charge.saturating_add(Self::scale_inline_bif_reductions(StandardCost::cost(
+                &Instruction::Return,
+            )));
+        }
+        *trial_fcalls = trial_fcalls.saturating_sub(charge);
+        Some(word)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn try_packed_map_lookup(
         &mut self,
         module: &ActivatedExecutionModule,
@@ -2446,9 +2542,64 @@ impl Dispatcher<'_, '_, '_> {
         }
         let map_word = self.packed_value_word(module, bytecode, scope, literal_slot, desc.src)?;
         let mut values = [self.process.nil_word; 32];
-        let out_slice = dsts.map(|regs| &mut values[..regs.len()]);
-        match scope.flat_map_lookup_immediates(map_word, keys, out_slice) {
-            Ok(dreamvm_term::FlatMapImmediateLookup::Matched) => {
+        let want_values = dsts.is_some();
+        match keys {
+            dreamvm_code_server::PackedMapLookupKeys::Immediates(imm_keys) => {
+                let out_slice = dsts.map(|regs| &mut values[..regs.len()]);
+                match scope.flat_map_lookup_immediates(map_word, imm_keys, out_slice) {
+                    Ok(dreamvm_term::FlatMapImmediateLookup::Matched) => {
+                        *domain_qualified = true;
+                        if let Some(dst_regs) = dsts {
+                            for (&reg, &val) in dst_regs.iter().zip(values.iter()) {
+                                self.publish_packed_register_tracked(reg, val, non_nil_x_bound);
+                            }
+                        }
+                        return Some(None);
+                    }
+                    Ok(dreamvm_term::FlatMapImmediateLookup::Absent { matched_prefix })
+                        if desc.fail != u32::MAX =>
+                    {
+                        *domain_qualified = true;
+                        if let Some(dst_regs) = dsts {
+                            for (&reg, &val) in dst_regs[..matched_prefix]
+                                .iter()
+                                .zip(values[..matched_prefix].iter())
+                            {
+                                self.publish_packed_register_tracked(reg, val, non_nil_x_bound);
+                            }
+                        }
+                        return Some(Some(desc.fail as usize));
+                    }
+                    _ => {}
+                }
+                let mut matched_prefix = 0_usize;
+                for (i, &imm_key) in imm_keys.iter().enumerate() {
+                    match scope.exact_map_lookup_bounded(
+                        map_word,
+                        dreamvm_term::DirectMapProbeKey::Resident(imm_key),
+                        want_values,
+                    ) {
+                        dreamvm_term::DirectMapLookupOutcome::Matched(val_opt) => {
+                            if let Some(val) = val_opt {
+                                values[i] = val;
+                            }
+                            matched_prefix += 1;
+                        }
+                        dreamvm_term::DirectMapLookupOutcome::Absent if desc.fail != u32::MAX => {
+                            *domain_qualified = true;
+                            if let Some(dst_regs) = dsts {
+                                for (&reg, &val) in dst_regs[..matched_prefix]
+                                    .iter()
+                                    .zip(values[..matched_prefix].iter())
+                                {
+                                    self.publish_packed_register_tracked(reg, val, non_nil_x_bound);
+                                }
+                            }
+                            return Some(Some(desc.fail as usize));
+                        }
+                        _ => return None,
+                    }
+                }
                 *domain_qualified = true;
                 if let Some(dst_regs) = dsts {
                     for (&reg, &val) in dst_regs.iter().zip(values.iter()) {
@@ -2457,21 +2608,41 @@ impl Dispatcher<'_, '_, '_> {
                 }
                 Some(None)
             }
-            Ok(dreamvm_term::FlatMapImmediateLookup::Absent { matched_prefix })
-                if desc.fail != u32::MAX =>
-            {
+            dreamvm_code_server::PackedMapLookupKeys::Sources(src_keys) => {
+                let mut matched_prefix = 0_usize;
+                for (i, &key_src) in src_keys.iter().enumerate() {
+                    let probe =
+                        self.packed_map_probe_key(module, bytecode, scope, literal_slot, key_src)?;
+                    match scope.exact_map_lookup_bounded(map_word, probe, want_values) {
+                        dreamvm_term::DirectMapLookupOutcome::Matched(val_opt) => {
+                            if let Some(val) = val_opt {
+                                values[i] = val;
+                            }
+                            matched_prefix += 1;
+                        }
+                        dreamvm_term::DirectMapLookupOutcome::Absent if desc.fail != u32::MAX => {
+                            *domain_qualified = true;
+                            if let Some(dst_regs) = dsts {
+                                for (&reg, &val) in dst_regs[..matched_prefix]
+                                    .iter()
+                                    .zip(values[..matched_prefix].iter())
+                                {
+                                    self.publish_packed_register_tracked(reg, val, non_nil_x_bound);
+                                }
+                            }
+                            return Some(Some(desc.fail as usize));
+                        }
+                        _ => return None,
+                    }
+                }
                 *domain_qualified = true;
                 if let Some(dst_regs) = dsts {
-                    for (&reg, &val) in dst_regs[..matched_prefix]
-                        .iter()
-                        .zip(values[..matched_prefix].iter())
-                    {
+                    for (&reg, &val) in dst_regs.iter().zip(values.iter()) {
                         self.publish_packed_register_tracked(reg, val, non_nil_x_bound);
                     }
                 }
-                Some(Some(desc.fail as usize))
+                Some(None)
             }
-            _ => None,
         }
     }
 
@@ -3535,11 +3706,44 @@ impl Dispatcher<'_, '_, '_> {
         {
             return None;
         }
-        let left_word =
-            self.packed_value_word(active_mod, bytecode, scope, literal_slot, op.left)?;
         let right_word =
             self.packed_value_word(active_mod, bytecode, scope, literal_slot, op.right)?;
-        let outcome = match self.bif_table.selected_packed_bif2_kind(op.bif)? {
+        let kind = self.bif_table.selected_packed_bif2_kind(op.bif)?;
+        if let dreamvm_bif_erlang::SelectedPackedBif2Kind::Inline(
+            inline_bif @ (dreamvm_bif_erlang::SelectedPackedInlineBif::IsMapKey2
+            | dreamvm_bif_erlang::SelectedPackedInlineBif::MapGet2),
+        ) = kind
+        {
+            let probe =
+                self.packed_map_probe_key(active_mod, bytecode, scope, literal_slot, op.left)?;
+            let outcome = self.evaluate_packed_map_bif2(
+                scope,
+                domain_qualified,
+                bool_words,
+                inline_bif,
+                probe,
+                right_word,
+                op.fail,
+            )?;
+            return match outcome {
+                Ok(result_word) => {
+                    if op.gc_aware {
+                        self.process.record_gc_live(op.live);
+                    }
+                    self.publish_packed_register_tracked(op.dst, result_word, non_nil_x_bound);
+                    Some(None)
+                }
+                Err(fail_ip) => {
+                    if op.gc_aware {
+                        self.process.record_gc_live(op.live);
+                    }
+                    Some(Some(fail_ip))
+                }
+            };
+        }
+        let left_word =
+            self.packed_value_word(active_mod, bytecode, scope, literal_slot, op.left)?;
+        let outcome = match kind {
             dreamvm_bif_erlang::SelectedPackedBif2Kind::SmallArithmetic(arith) => {
                 let (Some(l), Some(r)) = (proof.try_small(left_word), proof.try_small(right_word))
                 else {
@@ -3875,6 +4079,112 @@ impl Dispatcher<'_, '_, '_> {
                     .literal_root(usize::from(index))?
                     .external_word(slot)
             }
+        }
+    }
+
+    #[inline]
+    fn packed_map_probe_key<'a>(
+        &self,
+        module: &'a ActivatedExecutionModule,
+        bytecode: &ActivatedBytecode,
+        scope: &dreamvm_gc::ProcessTermScope<'_>,
+        literal_slot: &mut Option<Option<u32>>,
+        source: PackedValueSource,
+    ) -> Option<dreamvm_term::DirectMapProbeKey<'a>> {
+        if let Some(word) = self.packed_value_word(module, bytecode, scope, literal_slot, source) {
+            return Some(dreamvm_term::DirectMapProbeKey::Resident(word));
+        }
+        if let PackedValueSource::Literal(index) = source {
+            let area = module.resident_literal_area()?;
+            let root = bytecode.literal_root(usize::from(index))?;
+            return Some(dreamvm_term::DirectMapProbeKey::UnboundLiteral { area, root });
+        }
+        None
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_packed_map_bif2(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        domain_qualified: &mut bool,
+        bool_words: &mut Option<(ExecutionWord, ExecutionWord)>,
+        inline_bif: dreamvm_bif_erlang::SelectedPackedInlineBif,
+        probe: dreamvm_term::DirectMapProbeKey<'_>,
+        map_word: ExecutionWord,
+        fail: u32,
+    ) -> Option<Result<ExecutionWord, usize>> {
+        use dreamvm_bif_erlang::SelectedPackedInlineBif as Inline;
+        match inline_bif {
+            Inline::IsMapKey2 => {
+                let (t_word, f_word) = self.resolve_packed_bool_words(scope, bool_words)?;
+                if let dreamvm_term::DirectMapProbeKey::Resident(left) = probe
+                    && Self::packed_qualified_immediate(left, scope, domain_qualified)
+                {
+                    match scope.flat_map_lookup_immediates(
+                        map_word,
+                        core::slice::from_ref(&left),
+                        None,
+                    ) {
+                        Ok(dreamvm_term::FlatMapImmediateLookup::Matched) => {
+                            *domain_qualified = true;
+                            return Some(Ok(t_word));
+                        }
+                        Ok(dreamvm_term::FlatMapImmediateLookup::Absent { .. }) => {
+                            *domain_qualified = true;
+                            return Some(Ok(f_word));
+                        }
+                        _ => {}
+                    }
+                }
+                match scope.exact_map_lookup_bounded(map_word, probe, false) {
+                    dreamvm_term::DirectMapLookupOutcome::Matched(_) => {
+                        *domain_qualified = true;
+                        Some(Ok(t_word))
+                    }
+                    dreamvm_term::DirectMapLookupOutcome::Absent => {
+                        *domain_qualified = true;
+                        Some(Ok(f_word))
+                    }
+                    dreamvm_term::DirectMapLookupOutcome::Fallback => None,
+                }
+            }
+            Inline::MapGet2 => {
+                if let dreamvm_term::DirectMapProbeKey::Resident(left) = probe
+                    && Self::packed_qualified_immediate(left, scope, domain_qualified)
+                {
+                    let mut out = self.process.nil_word;
+                    match scope.flat_map_lookup_immediates(
+                        map_word,
+                        core::slice::from_ref(&left),
+                        Some(core::slice::from_mut(&mut out)),
+                    ) {
+                        Ok(dreamvm_term::FlatMapImmediateLookup::Matched) => {
+                            *domain_qualified = true;
+                            return Some(Ok(out));
+                        }
+                        Ok(dreamvm_term::FlatMapImmediateLookup::Absent { .. })
+                            if fail != u32::MAX =>
+                        {
+                            *domain_qualified = true;
+                            return Some(Err(fail as usize));
+                        }
+                        _ => {}
+                    }
+                }
+                match scope.exact_map_lookup_bounded(map_word, probe, true) {
+                    dreamvm_term::DirectMapLookupOutcome::Matched(Some(out)) => {
+                        *domain_qualified = true;
+                        Some(Ok(out))
+                    }
+                    dreamvm_term::DirectMapLookupOutcome::Absent if fail != u32::MAX => {
+                        *domain_qualified = true;
+                        Some(Err(fail as usize))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 

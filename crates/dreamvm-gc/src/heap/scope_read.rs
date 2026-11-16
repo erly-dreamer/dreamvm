@@ -399,6 +399,30 @@ impl ProcessTermScope<'_> {
             .flat_map_lookup_immediates(map_word, keys, values_out)
     }
 
+    /// Look up one bounded key (`Resident` or `UnboundLiteral`) in a resident
+    /// `FlatMap` or `HamtMap` without creating `ColdSlot` literal-area admissions.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn exact_map_lookup_bounded(
+        &self,
+        map_word: ExecutionWord,
+        key: dreamvm_term::DirectMapProbeKey<'_>,
+        want_value: bool,
+    ) -> dreamvm_term::DirectMapLookupOutcome {
+        self.region
+            .exact_map_lookup_bounded(map_word, key, want_value)
+    }
+
+    /// Compute 32-bit `make_hash2` (`erlang:phash2`) directly when `< 128`
+    /// portable-hash events apply (`0` extra reductions).
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn try_phash2_direct(&self, word: ExecutionWord) -> Option<u32> {
+        self.region.try_phash2_direct(word)
+    }
+
     /// Construct one canonical atom immediate in this process scope.
     ///
     /// # Errors

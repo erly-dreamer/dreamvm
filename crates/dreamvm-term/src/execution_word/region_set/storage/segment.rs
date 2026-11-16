@@ -902,6 +902,58 @@ impl<'o> RegionSetSegment<'o> {
         }
     }
 
+    /// Look up one bounded key (`Resident` or `UnboundLiteral`) in a resident
+    /// `FlatMap` or `HamtMap` without heap allocation or creating `ColdSlot`
+    /// literal-area admissions.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn exact_map_lookup_bounded(
+        &self,
+        map_word: ExecutionWord,
+        key: DirectMapProbeKey<'_>,
+        want_value: bool,
+    ) -> DirectMapLookupOutcome {
+        let Some(core) = self.qualified_core() else {
+            return DirectMapLookupOutcome::Fallback;
+        };
+        direct_fast_ops::exact_map_lookup_in_owner(self.owner, core, map_word, key, want_value)
+    }
+
+    /// Compute 32-bit `make_hash2` (`erlang:phash2`) directly over qualified
+    /// storage when `< 128` portable-hash events apply (`0` extra reductions).
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn try_phash2_direct(&self, word: ExecutionWord) -> Option<u32> {
+        let core = self.qualified_core()?;
+        if qualify_word_in_core(self.owner, core, word).is_err() {
+            return None;
+        }
+        direct_fast_ops::try_phash2_direct_in_core(core, word)
+    }
+
+    /// Reverse a proper list up to `max_cells` (`<= 39`) onto `tail_word` in a
+    /// single contiguous young-tail reservation without opening a cursor.
+    ///
+    /// # Errors
+    /// Rejects invalid `tail_word`, capacity overflow, or owner invariant failure.
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_alloc_reverse_list_direct(
+        &mut self,
+        list_word: ExecutionWord,
+        tail_word: ExecutionWord,
+        max_cells: usize,
+    ) -> Result<Option<(ExecutionWord, usize)>, RegionSetTermBuildRejection> {
+        if self.qualified_core().is_none() {
+            return Ok(None);
+        }
+        direct_fast_ops::try_alloc_reverse_list_in_owner(
+            self.owner, list_word, tail_word, max_cells,
+        )
+    }
+
     /// Evaluate binary `+`, `-`, or `*` directly into the vacant young tail
     /// without opening a rollback cursor or constructing `NumBigInt`.
     /// Returns `Ok(Some((word, semantic_words)))` on success, or `Ok(None)` when
@@ -1344,7 +1396,7 @@ fn match_flat_map_slices(
 }
 
 #[inline(always)]
-fn qualify_word_in_core(
+pub(super) fn qualify_word_in_core(
     owner: &RegionSetOwner,
     core: &RegionSetCore,
     word: ExecutionWord,

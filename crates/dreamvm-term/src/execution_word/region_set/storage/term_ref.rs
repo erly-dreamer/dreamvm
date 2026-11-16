@@ -6078,7 +6078,15 @@ impl<'owner> RegionSetTermRef<'owner> {
         }
 
         let alg = match algorithm {
-            RegionSetPortableHashAlgorithm::Hash2 => PortableHashAlgorithm::Hash2,
+            RegionSetPortableHashAlgorithm::Hash2 => {
+                if let Ok(core) = self.owner.live_header()
+                    && core.validate_geometry().is_ok()
+                    && let Some(hash) = direct_fast_ops::try_phash2_direct_in_core(core, self.word)
+                {
+                    return Ok(Some(hash));
+                }
+                PortableHashAlgorithm::Hash2
+            }
             RegionSetPortableHashAlgorithm::Legacy => PortableHashAlgorithm::Legacy,
         };
         let mut stream = PortableHashStream::new(alg);

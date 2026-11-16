@@ -3049,8 +3049,11 @@ impl RegionSetOwner {
                                     )?
                                 }
                             }
-                        } else if matches!(family, TermFamily::Float | TermFamily::Ref)
-                            || (family == TermFamily::FlatMap && field_index == source_index + 1)
+                        } else if matches!(
+                            family,
+                            TermFamily::BigInt | TermFamily::Float | TermFamily::Ref
+                        ) || (family == TermFamily::FlatMap
+                            && field_index == source_index + 1)
                         {
                             source.word(space, field_index)?
                         } else {

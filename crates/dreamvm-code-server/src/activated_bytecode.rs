@@ -268,6 +268,17 @@ pub struct PackedMapLookup {
     keys_start: u32,
     dsts_start: u32,
     len: u8,
+    uses_sources: bool,
+}
+
+/// Key slice representation for [`PackedMapLookupView`].
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum PackedMapLookupKeys<'a> {
+    /// Pre-minted immediate keys (fastest path for `FlatMap`).
+    Immediates(&'a [dreamvm_term::ExecutionWord]),
+    /// General register, immediate, or literal key operands.
+    Sources(&'a [PackedValueSource]),
 }
 
 /// Borrowed view of a compiled [`PackedOpcode::MapLookup`] operation.
@@ -276,8 +287,8 @@ pub struct PackedMapLookup {
 pub struct PackedMapLookupView<'a> {
     /// Lookup descriptor.
     pub desc: PackedMapLookup,
-    /// Pre-minted immediate keys.
-    pub keys: &'a [dreamvm_term::ExecutionWord],
+    /// Lookup keys.
+    pub keys: PackedMapLookupKeys<'a>,
     /// Destination registers (`None` for `HasMapFields`).
     pub dsts: Option<&'a [Register]>,
 }
@@ -766,6 +777,7 @@ pub struct ActivatedBytecode {
     record_update_fields: Box<[(u32, PackedValueSource)]>,
     map_lookups: Box<[PackedMapLookup]>,
     map_lookup_keys: Box<[dreamvm_term::ExecutionWord]>,
+    map_lookup_sources: Box<[PackedValueSource]>,
     map_lookup_dsts: Box<[Register]>,
     make_funs: Box<[PackedMakeFun3]>,
     fun_env_operands: Box<[PackedValueSource]>,
@@ -829,6 +841,7 @@ impl ActivatedBytecode {
         let mut record_update_fields = Vec::new();
         let mut map_lookups = Vec::new();
         let mut map_lookup_keys = Vec::new();
+        let mut map_lookup_sources = Vec::new();
         let mut map_lookup_dsts = Vec::new();
         let mut make_funs = Vec::new();
         let mut fun_env_operands = Vec::new();
@@ -1407,35 +1420,63 @@ impl ActivatedBytecode {
                         &mut literal_root_indices,
                         src,
                     )?;
-                    let mut keys = Vec::new();
-                    keys.try_reserve_exact(pairs.len())
+                    let mut imm_keys = Vec::new();
+                    imm_keys
+                        .try_reserve_exact(pairs.len())
                         .map_err(|_| allocation())?;
+                    let mut src_keys = Vec::new();
                     let mut dsts = Vec::new();
                     dsts.try_reserve_exact(pairs.len())
                         .map_err(|_| allocation())?;
                     let mut eligible = fail_ip.is_some() && src_source.is_some();
+                    let mut all_imm = true;
                     if eligible {
                         for (key_op, dst_reg) in pairs {
-                            let Operand::Literal(key_val) = key_op else {
-                                eligible = false;
-                                break;
-                            };
-                            let Some(key_word) =
-                                immediate_value(module, atoms, literals, key_val.as_ref())
-                            else {
-                                eligible = false;
-                                break;
-                            };
-                            keys.push(key_word);
                             dsts.push(*dst_reg);
+                            if all_imm
+                                && let Operand::Literal(key_val) = key_op
+                                && let Some(key_word) =
+                                    immediate_value(module, atoms, literals, key_val.as_ref())
+                            {
+                                imm_keys.push(key_word);
+                            } else {
+                                all_imm = false;
+                            }
+                        }
+                        if !all_imm {
+                            src_keys
+                                .try_reserve_exact(pairs.len())
+                                .map_err(|_| allocation())?;
+                            for (key_op, _) in pairs {
+                                let Some(ks) = compile_value_source(
+                                    module,
+                                    atoms,
+                                    literals,
+                                    &mut immediates,
+                                    &mut immediate_indices,
+                                    &mut literal_roots,
+                                    &mut literal_root_indices,
+                                    key_op,
+                                )?
+                                else {
+                                    eligible = false;
+                                    break;
+                                };
+                                src_keys.push(ks);
+                            }
                         }
                     }
+                    let keys_start_opt = if all_imm {
+                        u32::try_from(map_lookup_keys.len())
+                    } else {
+                        u32::try_from(map_lookup_sources.len())
+                    };
                     match (
                         eligible,
                         fail_ip,
                         src_source,
                         u16::try_from(map_lookups.len()),
-                        u32::try_from(map_lookup_keys.len()),
+                        keys_start_opt,
                         u32::try_from(map_lookup_dsts.len()),
                         u8::try_from(pairs.len()),
                     ) {
@@ -1452,13 +1493,20 @@ impl ActivatedBytecode {
                             && dsts_start.checked_add(u32::from(len)).is_some() =>
                         {
                             map_lookups.try_reserve(1).map_err(|_| allocation())?;
-                            map_lookup_keys
-                                .try_reserve(keys.len())
-                                .map_err(|_| allocation())?;
+                            if all_imm {
+                                map_lookup_keys
+                                    .try_reserve(imm_keys.len())
+                                    .map_err(|_| allocation())?;
+                                map_lookup_keys.extend_from_slice(&imm_keys);
+                            } else {
+                                map_lookup_sources
+                                    .try_reserve(src_keys.len())
+                                    .map_err(|_| allocation())?;
+                                map_lookup_sources.extend_from_slice(&src_keys);
+                            }
                             map_lookup_dsts
                                 .try_reserve(dsts.len())
                                 .map_err(|_| allocation())?;
-                            map_lookup_keys.extend_from_slice(&keys);
                             map_lookup_dsts.extend_from_slice(&dsts);
                             map_lookups.push(PackedMapLookup {
                                 src,
@@ -1466,6 +1514,7 @@ impl ActivatedBytecode {
                                 keys_start,
                                 dsts_start,
                                 len,
+                                uses_sources: !all_imm,
                             });
                             PackedInsn::registers(PackedOpcode::MapLookup, index, 0)
                         }
@@ -1494,44 +1543,80 @@ impl ActivatedBytecode {
                     compiled_keys
                         .try_reserve_exact(keys.len())
                         .map_err(|_| allocation())?;
+                    let mut src_keys = Vec::new();
                     let mut eligible = fail_ip.is_some() && src_source.is_some();
+                    let mut all_imm = true;
                     if eligible {
                         for key_op in keys {
-                            let Operand::Literal(key_val) = key_op else {
-                                eligible = false;
+                            if all_imm
+                                && let Operand::Literal(key_val) = key_op
+                                && let Some(key_word) =
+                                    immediate_value(module, atoms, literals, key_val.as_ref())
+                            {
+                                compiled_keys.push(key_word);
+                            } else {
+                                all_imm = false;
                                 break;
-                            };
-                            let Some(key_word) =
-                                immediate_value(module, atoms, literals, key_val.as_ref())
-                            else {
-                                eligible = false;
-                                break;
-                            };
-                            compiled_keys.push(key_word);
+                            }
+                        }
+                        if !all_imm {
+                            src_keys
+                                .try_reserve_exact(keys.len())
+                                .map_err(|_| allocation())?;
+                            for key_op in keys {
+                                let Some(ks) = compile_value_source(
+                                    module,
+                                    atoms,
+                                    literals,
+                                    &mut immediates,
+                                    &mut immediate_indices,
+                                    &mut literal_roots,
+                                    &mut literal_root_indices,
+                                    key_op,
+                                )?
+                                else {
+                                    eligible = false;
+                                    break;
+                                };
+                                src_keys.push(ks);
+                            }
                         }
                     }
+                    let keys_start_opt = if all_imm {
+                        u32::try_from(map_lookup_keys.len())
+                    } else {
+                        u32::try_from(map_lookup_sources.len())
+                    };
                     match (
                         eligible,
                         fail_ip,
                         src_source,
                         u16::try_from(map_lookups.len()),
-                        u32::try_from(map_lookup_keys.len()),
+                        keys_start_opt,
                         u8::try_from(keys.len()),
                     ) {
                         (true, Some(fail), Some(src), Ok(index), Ok(keys_start), Ok(len))
                             if keys_start.checked_add(u32::from(len)).is_some() =>
                         {
                             map_lookups.try_reserve(1).map_err(|_| allocation())?;
-                            map_lookup_keys
-                                .try_reserve(compiled_keys.len())
-                                .map_err(|_| allocation())?;
-                            map_lookup_keys.extend_from_slice(&compiled_keys);
+                            if all_imm {
+                                map_lookup_keys
+                                    .try_reserve(compiled_keys.len())
+                                    .map_err(|_| allocation())?;
+                                map_lookup_keys.extend_from_slice(&compiled_keys);
+                            } else {
+                                map_lookup_sources
+                                    .try_reserve(src_keys.len())
+                                    .map_err(|_| allocation())?;
+                                map_lookup_sources.extend_from_slice(&src_keys);
+                            }
                             map_lookups.push(PackedMapLookup {
                                 src,
                                 fail,
                                 keys_start,
                                 dsts_start: u32::MAX,
                                 len,
+                                uses_sources: !all_imm,
                             });
                             PackedInsn::registers(PackedOpcode::MapLookup, index, 0)
                         }
@@ -1978,6 +2063,7 @@ impl ActivatedBytecode {
             record_update_fields: record_update_fields.into_boxed_slice(),
             map_lookups: map_lookups.into_boxed_slice(),
             map_lookup_keys: map_lookup_keys.into_boxed_slice(),
+            map_lookup_sources: map_lookup_sources.into_boxed_slice(),
             map_lookup_dsts: map_lookup_dsts.into_boxed_slice(),
             make_funs: make_funs.into_boxed_slice(),
             fun_env_operands: fun_env_operands.into_boxed_slice(),
@@ -2107,9 +2193,17 @@ impl ActivatedBytecode {
         let desc = *self.map_lookups.get(index)?;
         let len = usize::from(desc.len);
         let keys_start = desc.keys_start as usize;
-        let keys = self
-            .map_lookup_keys
-            .get(keys_start..keys_start.checked_add(len)?)?;
+        let keys = if desc.uses_sources {
+            PackedMapLookupKeys::Sources(
+                self.map_lookup_sources
+                    .get(keys_start..keys_start.checked_add(len)?)?,
+            )
+        } else {
+            PackedMapLookupKeys::Immediates(
+                self.map_lookup_keys
+                    .get(keys_start..keys_start.checked_add(len)?)?,
+            )
+        };
         let dsts = if desc.dsts_start == u32::MAX {
             None
         } else {

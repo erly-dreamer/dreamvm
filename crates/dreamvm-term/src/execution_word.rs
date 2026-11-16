@@ -195,12 +195,12 @@ pub use persistent_term_store::{
 };
 pub use region_set::{
     ActivatedInlineMapQuery, ActivatedInlineMapValue, BuiltTerm, CanonicalMapBuildBudget,
-    DirectBinaryArithOp, FastBinaryArithResult, FlatMapImmediateLookup, LocalFunAllocationInput,
-    ModuleLiteralTermBuildPreparationRejection, NonemptyListFastPath, OwnedBinaryBytes,
-    OwnedBitstringBytes, OwnedTermTermBuildPreparationRejection, PortableSmallMessage,
-    PreparedDirectHamtInsertRoute, PreparedDirectHamtPointCandidates,
-    PreparedDirectHamtPointTerminal, PreparedGetMapElementsSelectionBatch,
-    PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
+    DirectBinaryArithOp, DirectMapLookupOutcome, DirectMapProbeKey, FastBinaryArithResult,
+    FlatMapImmediateLookup, LocalFunAllocationInput, ModuleLiteralTermBuildPreparationRejection,
+    NonemptyListFastPath, OwnedBinaryBytes, OwnedBitstringBytes,
+    OwnedTermTermBuildPreparationRejection, PortableSmallMessage, PreparedDirectHamtInsertRoute,
+    PreparedDirectHamtPointCandidates, PreparedDirectHamtPointTerminal,
+    PreparedGetMapElementsSelectionBatch, PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
     PreparedGetMapElementsSelectionBatchOwnerTransferStorage,
     PreparedGetMapElementsSelectionBatchTransfer, PreparedLexicalSemanticOperandRef,
     PreparedLexicalSemanticPurpose, PreparedLexicalSemanticResult,

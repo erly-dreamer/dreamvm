@@ -99,12 +99,14 @@ use map_allocation::{
     prepare_direct_hamt_route,
 };
 mod direct_bigint;
+mod direct_fast_ops;
 mod lexical_semantic;
 use direct_bigint::{
     DirectBigIntView, fragment_bigint_projection, initialize_term_build_bigint,
     validate_canonical_bigint_bounds, validate_canonical_bigint_slice,
 };
 pub use direct_bigint::{DirectBinaryArithOp, FastBinaryArithResult};
+pub use direct_fast_ops::{DirectMapLookupOutcome, DirectMapProbeKey};
 mod local_ref;
 use local_ref::LocalRefPayload;
 mod literal_area_object;

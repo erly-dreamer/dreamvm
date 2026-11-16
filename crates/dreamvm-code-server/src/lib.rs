@@ -80,8 +80,8 @@ mod activated_bytecode;
 #[doc(hidden)]
 pub use activated_bytecode::{
     ActivatedBytecode, PackedBif0, PackedBif1, PackedBif2, PackedCompareBranch, PackedCompareOp,
-    PackedInsn, PackedMakeFun3, PackedMapLookup, PackedMapLookupView, PackedOpcode,
-    PackedRecordUpdate, PackedValueSource,
+    PackedInsn, PackedMakeFun3, PackedMapLookup, PackedMapLookupKeys, PackedMapLookupView,
+    PackedOpcode, PackedRecordUpdate, PackedValueSource,
 };
 mod activated_module;
 pub mod application_bundle;
