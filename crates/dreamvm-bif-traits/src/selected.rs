@@ -644,7 +644,7 @@ impl<'view> TermRef<'view> {
         other: Self,
         op: dreamvm_term::DirectBinaryArithOp,
     ) -> Result<dreamvm_term::FastBinaryArithResult, RegionSetTermProjectionRejection> {
-        self.joined.eval_binary_arithmetic(&other.joined, op)
+        self.joined.eval_binary_arithmetic(other.joined, op)
     }
 
     /// Classify one integer without allocating an owned bignum.
@@ -3978,7 +3978,6 @@ mod tests {
                         Err(dreamvm_term::YoungAllocError::OutOfSpace { .. })
                     ));
                     drop(cursor);
-                    drop(segment);
                     let NativeYoungCursorFallback::Build(plan) = writer.into_fallback() else {
                         panic!("a capacity miss retains both original byte buffers");
                     };
@@ -4008,7 +4007,6 @@ mod tests {
                         panic!("fitting result")
                     };
                     cursor.commit().unwrap();
-                    drop(segment);
                     word
                 };
                 for (index, bytes) in expected.iter().enumerate() {

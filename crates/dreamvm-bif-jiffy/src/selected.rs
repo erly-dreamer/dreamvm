@@ -32,6 +32,26 @@ fn write_float(out: &mut Vec<u8>, value: f64) -> std::io::Result<()> {
     out.write_all(dreamvm_term::format_float(value).as_bytes())
 }
 
+/// Format machine integers without allocating a BigInt or entering fmt.
+fn write_small_integer(out: &mut Vec<u8>, value: i64) -> std::io::Result<()> {
+    let mut digits = [0u8; 20];
+    let mut offset = digits.len();
+    let mut magnitude = value.unsigned_abs();
+    loop {
+        offset -= 1;
+        digits[offset] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        offset -= 1;
+        digits[offset] = b'-';
+    }
+    out.write_all(&digits[offset..])
+}
+
 /// Copy the bytes of the binary held in `root`.
 fn binary_bytes(
     context: &mut YieldingResumeContext<'_>,
@@ -345,6 +365,12 @@ impl FastEncodeState<'_> {
 
     fn write_key(&mut self, key: dreamvm_bif_traits::TermRef<'_>) -> Result<(), ()> {
         self.bump()?;
+        if let Some(value) = key.as_small() {
+            self.out.push(b'"');
+            write_small_integer(&mut self.out, value).expect("writing to Vec cannot fail");
+            self.out.push(b'"');
+            return self.check_bytes();
+        }
         if let Some(number) = key.as_number().map_err(|_| ())? {
             self.out.push(b'"');
             match number {
@@ -464,6 +490,10 @@ impl FastEncodeState<'_> {
             return Err(());
         }
         self.bump()?;
+        if let Some(value) = term.as_small() {
+            write_small_integer(&mut self.out, value).expect("writing to Vec cannot fail");
+            return self.check_bytes();
+        }
         if let Some(number) = term.as_number().map_err(|_| ())? {
             match number {
                 TermNumber::Integer(value) => write!(self.out, "{value}"),
@@ -684,11 +714,13 @@ fn try_fast_encode<'call>(
         .saturating_add(10)
         .saturating_mul(options.bytes_per_red as usize);
     let byte_limit = FAST_SLICE_BYTES_MAX.min(rem_bytes);
+    let mut out = Vec::new();
+    out.try_reserve(4096.min(byte_limit)).ok()?;
     let mut state = FastEncodeState {
         options: &options,
         byte_limit,
         nodes: 0,
-        out: Vec::new(),
+        out,
     };
     let encoded = args
         .with_term_ref(0, |input| state.write_value(input, 0, 0))
@@ -1189,6 +1221,9 @@ impl NativeYoungCursorWriter for JiffyDecodeYoungWriter {
                 .ops
                 .iter()
                 .filter_map(|op| match op {
+                    // The pinned term API accepts only owned Vec payloads,
+                    // even for inline binaries. Keep the completed arena until
+                    // this canonical fallback consumes each retained string.
                     FastDecodeOp::String(slice) => Some(slice.len as usize + 2),
                     _ => None,
                 })
@@ -1358,8 +1393,12 @@ fn try_fast_decode<'call>(
                 let mut parser = Parser::new_arena(options.dedupe_keys);
                 let mut ops = Vec::new();
                 let mut arena = Vec::new();
-                let _ = arena.try_reserve(bytes.len().min(4096));
+                // Admit scratch from the bounded document size before parsing.
+                // Keep the per-event reserves for unusually dense JSON.
+                ops.try_reserve(bytes.len() / 8).ok()?;
+                arena.try_reserve(bytes.len() / 2).ok()?;
                 let mut faults: Vec<FastFaultEntry> = Vec::new();
+                faults.try_reserve(bytes.len() / 8).ok()?;
                 let mut min_words = 0usize;
                 let mut cold_slots = 0usize;
                 let string_cost = |len: u32, min_words: &mut usize, cold_slots: &mut usize| {
@@ -2072,7 +2111,7 @@ impl EncodeContinuation {
         if let Some(number) = context.number(root)? {
             self.out.push(b'"');
             match number {
-                RegionSetNumber::Small(value) => write!(self.out, "{value}"),
+                RegionSetNumber::Small(value) => write_small_integer(&mut self.out, value),
                 RegionSetNumber::BigInt(value) => write!(self.out, "{value}"),
                 RegionSetNumber::Float(value) => write_float(&mut self.out, value),
             }
@@ -2120,7 +2159,7 @@ impl EncodeContinuation {
             EncodeTask::Value { root, indent } => {
                 if let Some(number) = context.number(root)? {
                     match number {
-                        RegionSetNumber::Small(value) => write!(self.out, "{value}"),
+                        RegionSetNumber::Small(value) => write_small_integer(&mut self.out, value),
                         RegionSetNumber::BigInt(value) => write!(self.out, "{value}"),
                         RegionSetNumber::Float(value) if value.is_finite() => {
                             write_float(&mut self.out, value)
@@ -3910,12 +3949,109 @@ mod tests {
                 assert!(s.contains(r#""hello\n""#), "encoded json: {s}");
             })
             .unwrap();
+
+        // Default EJSON keeps objects as tuple-wrapped proplists. Exercise the
+        // completed parser through both the direct cursor and its fallback,
+        // then compare the entire encoded document, including integer edges.
+        let row = r#"{"id":1,"name":"user-1","active":true,"score":-576460752303423488,"tags":["alpha","beta","gamma"],"meta":{"rank":576460752303423487,"note":"n/a"},"empty":"","zero":0}"#;
+        for document in [row.to_owned(), format!("[{}]", vec![row; 200].join(","))] {
+            let mut decode_owner = RegionSetOwner::new_with_capacity(&lease, 65536, 64).unwrap();
+            let input = build_word(
+                &mut decode_owner,
+                &lease,
+                &intern_name,
+                dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                    let binary =
+                        builder.binary(OwnedBinaryBytes::from_vec(document.as_bytes().to_vec()))?;
+                    builder.select_result(binary)
+                })
+                .unwrap(),
+            );
+            let input_args = OwnerArgs {
+                owner: RefCell::new(decode_owner),
+                lease: &lease,
+                args: vec![input],
+            };
+            let mut backend = CursorBackend { writer: None };
+            {
+                let brand = NativeCallBrand::new();
+                let args = BifArgs::from_scope(TermScope::from_backend(&brand, &input_args));
+                let mut call = NativeCall::from_backend(&brand, &mut backend);
+                try_fast_decode(&mut call, args, false).expect("default EJSON fast decode");
+            }
+            let mut writer = backend.writer.unwrap();
+            let mut decode_owner = input_args.owner.into_inner();
+            let (outcome, _) = {
+                let mut state = RegionSetSegmentState::default();
+                let mut segment = decode_owner.open_segment(&mut state);
+                segment
+                    .with_young_cursor(|cursor| {
+                        let mut intern = |name: &str| Ok(intern_name(name));
+                        writer.write(&mut NativeYoungCursorContext {
+                            cursor,
+                            args: &[input],
+                            nil,
+                            empty_tuple,
+                            intern_atom: &mut intern,
+                        })
+                    })
+                    .unwrap()
+                    .unwrap()
+            };
+            let NativeYoungCursorOutcome::Return { word: direct, .. } = outcome else {
+                panic!("direct EJSON result")
+            };
+            let NativeYoungCursorFallback::Build(plan) = writer.into_fallback() else {
+                panic!("completed EJSON fallback plan")
+            };
+            let mut fallback_owner = RegionSetOwner::new_with_capacity(&lease, 65536, 64).unwrap();
+            let fallback = build_word(&mut fallback_owner, &lease, &intern_name, plan);
+            for (owner, value) in [(decode_owner, direct), (fallback_owner, fallback)] {
+                let options = EncodeOptions::default();
+                let mut state = FastEncodeState {
+                    options: &options,
+                    byte_limit: FAST_SLICE_BYTES_MAX,
+                    nodes: 0,
+                    out: Vec::with_capacity(4096),
+                };
+                let input = OwnerArgs {
+                    owner: RefCell::new(owner),
+                    lease: &lease,
+                    args: vec![value],
+                };
+                let brand = NativeCallBrand::new();
+                let args = BifArgs::from_scope(TermScope::from_backend(&brand, &input));
+                args.with_term_ref(0, |value| state.write_value(value, 0, 0))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(state.out, document.as_bytes());
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod cursor_fallback_tests {
     use super::*;
+
+    #[test]
+    fn stack_integer_writer_preserves_signed_decimal_boundaries() {
+        for value in [
+            i64::MIN,
+            dreamvm_term::fixnum::FIXNUM_MIN,
+            -10,
+            -1,
+            0,
+            1,
+            10,
+            dreamvm_term::fixnum::FIXNUM_MAX,
+            i64::MAX,
+        ] {
+            let mut output = Vec::new();
+            write_small_integer(&mut output, value).unwrap();
+            assert_eq!(output, value.to_string().as_bytes());
+        }
+    }
 
     #[test]
     fn young_cursor_fallback_prunes_duplicate_subtrees_and_budgets_whole_document() {

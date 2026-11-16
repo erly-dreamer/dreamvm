@@ -3408,44 +3408,17 @@ impl Dispatcher<'_, '_, '_> {
                 };
                 Some(Ok(if out { t_word } else { f_word }))
             }
-            Inline::IsMapKey2 => {
-                if !Self::packed_qualified_immediate(left, scope, domain_qualified) {
-                    return None;
-                }
-                let (t_word, f_word) = self.resolve_packed_bool_words(scope, bool_words)?;
-                match scope.flat_map_lookup_immediates(right, core::slice::from_ref(&left), None) {
-                    Ok(dreamvm_term::FlatMapImmediateLookup::Matched) => {
-                        *domain_qualified = true;
-                        Some(Ok(t_word))
-                    }
-                    Ok(dreamvm_term::FlatMapImmediateLookup::Absent { .. }) => {
-                        *domain_qualified = true;
-                        Some(Ok(f_word))
-                    }
-                    _ => None,
-                }
-            }
-            Inline::MapGet2 => {
-                if !Self::packed_qualified_immediate(left, scope, domain_qualified) {
-                    return None;
-                }
-                let mut out = self.process.nil_word;
-                match scope.flat_map_lookup_immediates(
-                    right,
-                    core::slice::from_ref(&left),
-                    Some(core::slice::from_mut(&mut out)),
-                ) {
-                    Ok(dreamvm_term::FlatMapImmediateLookup::Matched) => {
-                        *domain_qualified = true;
-                        Some(Ok(out))
-                    }
-                    Ok(dreamvm_term::FlatMapImmediateLookup::Absent { .. }) if fail != u32::MAX => {
-                        *domain_qualified = true;
-                        Some(Err(fail as usize))
-                    }
-                    _ => None,
-                }
-            }
+            // Compact arithmetic encodings also carry map BIFs. Register
+            // keys must reach the same direct HAMT query as ordinary Bif2.
+            Inline::IsMapKey2 | Inline::MapGet2 => self.evaluate_packed_map_bif2(
+                scope,
+                domain_qualified,
+                bool_words,
+                inline,
+                dreamvm_term::DirectMapProbeKey::Resident(left),
+                right,
+                fail,
+            ),
             _ => None,
         }
     }

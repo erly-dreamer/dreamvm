@@ -13905,3 +13905,157 @@ fn packed_phash2_real_import_matches_pinned_otp() {
             .unwrap();
     });
 }
+
+#[test]
+fn packed_register_map_bifs_use_resident_hamt_and_preserve_fault_source() {
+    use dreamvm_bif_erlang::{SelectedPackedBif2Kind, SelectedPackedInlineBif as Inline};
+    use dreamvm_code_server::PackedOpcode;
+    let atoms = Arc::new(make_atom_table());
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let providers = ProcessBifTable::new();
+    let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+    let domain = activation
+        .server
+        .lock()
+        .unwrap()
+        .vm_identity_domain()
+        .clone();
+    let portable = lower_test_module(dreamvm_test_fixtures::fixture_bytes("map_ops_test"), &bifs);
+    let module = activation.publish(
+        Arc::new(portable),
+        dreamvm_loader::LoadedModuleInfo {
+            name: Atom::known("map_ops_test"),
+            md5: [0; 16],
+            on_load: None,
+        },
+        None,
+    );
+    let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+        Arc::clone(&atoms),
+        Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+        Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+        dreamvm_process::ProcessLimit::DEFAULT,
+        domain.clone(),
+        activation._term_owner.acquire_scheduler_lease().unwrap(),
+    );
+    let vm = dreamvm_bif_erlang::VmRegistries::new().unwrap();
+    let mut heap =
+        dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 8192).unwrap();
+    warm_young_cursor_test_heap(&mut heap, &activation.lease);
+    let mut process = heap
+        .with_term_scope(|scope| Process::new_in_term_scope(domain.mint_pid(1, 0).unwrap(), scope));
+    let mut saw_compact = [false; 2];
+    let mut saw_guard = [false; 2];
+    heap.with_term_scope(|mut scope| {
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let mut pairs = Vec::new();
+            for key in 0..64 {
+                pairs.push((builder.small(key)?, builder.small(key + 100)?));
+            }
+            let map = builder.canonical_map_from_destination_ordered_roots(&pairs)?;
+            builder.select_result(map)
+        })
+        .unwrap();
+        let mut map_word = scope.nil();
+        scope
+            .prepare_term_build(
+                &activation.lease,
+                plan,
+                dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                    .unwrap(),
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                |_| Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+            .into_parts()
+            .0
+            .publish_into(&mut map_word);
+        let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+        let services = crate::resident::lexical::TestBifServices::new();
+        let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &services);
+        context.term_context = Some(&terms);
+        context.vm_registries = Some(&vm);
+        let proof = dreamvm_term::execution_word_proof();
+        for (site, instruction) in module.module().instructions.iter().enumerate() {
+            let Instruction::Bif2 {
+                bif,
+                a: Operand::Register(Register::X(key_reg)),
+                b: Operand::Register(Register::X(map_reg)),
+                dst: Register::X(dst),
+                fail,
+            } = instruction
+            else {
+                continue;
+            };
+            let Some(SelectedPackedBif2Kind::Inline(kind @ (Inline::IsMapKey2 | Inline::MapGet2))) =
+                bifs.selected_packed_bif2_kind(*bif)
+            else {
+                continue;
+            };
+            let which = usize::from(kind == Inline::MapGet2);
+            let guard = *fail != Label::NO_FAIL;
+            let opcode = module.bytecode().instructions()[site].opcode();
+            if guard {
+                assert_eq!(opcode, PackedOpcode::Bif2);
+                saw_guard[which] = true;
+            } else {
+                assert_eq!(opcode, PackedOpcode::Arithmetic2);
+                saw_compact[which] = true;
+            }
+            for (key, nonmap) in [(31, false), (99, false), (31, true)] {
+                let key_word = proof.small(key).unwrap();
+                process.x_regs.resize(8, proof.nil());
+                process.x_regs.fill(proof.nil());
+                process.x_regs[usize::from(*key_reg)] = key_word;
+                process.x_regs[usize::from(*map_reg)] = if nonmap {
+                    proof.small(7).unwrap()
+                } else {
+                    map_word
+                };
+                process.ip = site;
+                let original = process.x_regs.clone();
+                let mut dispatcher =
+                    test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
+                let mut borrow = dispatcher.cur_module.owner().dispatch_borrow();
+                let mut ip = site;
+                let mut fcalls = 100;
+                let mut steps = SLOT_STEP_CAP - 2;
+                let ran = dispatcher
+                    .run_turn(&mut borrow, &mut ip, &mut fcalls, &mut steps)
+                    .unwrap();
+                if nonmap || (!guard && which == 1 && key == 99) {
+                    // Canonical dispatch must still raise badmap/badkey at the
+                    // original BIF, with both source arguments untouched.
+                    assert!(!ran);
+                    assert_eq!(ip, site);
+                    assert_eq!(dispatcher.process.x_regs, original);
+                    assert_eq!(fcalls, 100);
+                } else {
+                    assert!(ran, "register-key HAMT query must stay in the packed burst");
+                    if guard && key == 99 && which == 1 {
+                        assert_eq!(ip, *module.module().label_offsets.get(fail).unwrap());
+                    } else {
+                        assert_eq!(ip, site + 1);
+                        let expected = if which == 1 {
+                            proof.small(131).unwrap()
+                        } else {
+                            terms
+                                .atom_word(
+                                    &atoms
+                                        .intern(if key == 31 { "true" } else { "false" })
+                                        .unwrap(),
+                                )
+                                .unwrap()
+                        };
+                        assert_eq!(dispatcher.process.x_regs[usize::from(*dst)], expected);
+                    }
+                }
+            }
+        }
+    });
+    assert_eq!(saw_compact, [true; 2]);
+    assert_eq!(saw_guard, [true; 2]);
+}

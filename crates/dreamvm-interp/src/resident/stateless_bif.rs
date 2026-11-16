@@ -3273,44 +3273,11 @@ impl ProcessImpl {
     }
 }
 
-#[cfg(test)]
-mod current_pid_tests {
-    use super::*;
-
-    #[test]
-    fn borrowed_current_pid_recipe_requires_original_process_binding() {
-        let vm = dreamvm_term::VmIdentityDomain::new();
-        let pid = vm.mint_pid(17, 23).unwrap();
-        let other = vm.mint_pid(19, 23).unwrap();
-        let foreign_vm = dreamvm_term::VmIdentityDomain::new();
-        let foreign = foreign_vm.mint_pid(17, 23).unwrap();
-        let external = Pid::external(pid.to_erly());
-        assert_eq!(
-            foreign, pid,
-            "the original wire equality is deliberately broader"
-        );
-        assert_eq!(external, pid);
-        let mut backend = ResidentStatelessBifCallBackend::new(true);
-        assert!(!backend.install_return_current_pid(&pid));
-        backend.current_pid = Some(&pid);
-        for rejected in [&other, &foreign, &external] {
-            assert!(!backend.install_return_current_pid(rejected));
-            assert!(backend.terminal.is_none());
-        }
-        let same_identity = pid.clone();
-        assert!(backend.install_return_current_pid(&same_identity));
-        assert!(matches!(
-            backend.terminal,
-            Some(ResidentStatelessBifStagedTerminal::ReturnCurrentPid)
-        ));
-        assert!(backend.retained_pins.is_empty());
-        assert!(!backend.install_return_current_pid(&pid));
-    }
-}
-
 impl ProcessImpl {
     /// Build a direct process result after its lexical argument read closes.
     /// Every failed transaction retains the writer for ordinary settlement.
+    /// This scope cannot collect: lifecycle and mailbox roots belong to the
+    /// scheduler's complete resident inventory, outside ProcessImpl.
     pub(crate) fn try_build_direct_process_bif_young_cursor(
         &self,
         call: &ResidentProcessBifCall,
@@ -3389,5 +3356,40 @@ impl ProcessImpl {
             }
             _ => Err(exception),
         }
+    }
+}
+
+#[cfg(test)]
+mod current_pid_tests {
+    use super::*;
+
+    #[test]
+    fn borrowed_current_pid_recipe_requires_original_process_binding() {
+        let vm = dreamvm_term::VmIdentityDomain::new();
+        let pid = vm.mint_pid(17, 23).unwrap();
+        let other = vm.mint_pid(19, 23).unwrap();
+        let foreign_vm = dreamvm_term::VmIdentityDomain::new();
+        let foreign = foreign_vm.mint_pid(17, 23).unwrap();
+        let external = Pid::external(pid.to_erly());
+        assert_eq!(
+            foreign, pid,
+            "the original wire equality is deliberately broader"
+        );
+        assert_eq!(external, pid);
+        let mut backend = ResidentStatelessBifCallBackend::new(true);
+        assert!(!backend.install_return_current_pid(&pid));
+        backend.current_pid = Some(&pid);
+        for rejected in [&other, &foreign, &external] {
+            assert!(!backend.install_return_current_pid(rejected));
+            assert!(backend.terminal.is_none());
+        }
+        let same_identity = pid.clone();
+        assert!(backend.install_return_current_pid(&same_identity));
+        assert!(matches!(
+            backend.terminal,
+            Some(ResidentStatelessBifStagedTerminal::ReturnCurrentPid)
+        ));
+        assert!(backend.retained_pins.is_empty());
+        assert!(!backend.install_return_current_pid(&pid));
     }
 }

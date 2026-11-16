@@ -2605,17 +2605,79 @@ fn gcm_inc32(block: &mut [u8; 16]) {
     block[12..16].copy_from_slice(&counter.wrapping_add(1).to_be_bytes());
 }
 
+/// Encrypt one GCTR pass under a single backend selection. Parallel counter
+/// blocks let the cipher pipeline independent AES rounds without unsafe casts.
+fn gcm_ctr_cipher<C>(cipher: &C, counter: [u8; 16], input: &[u8]) -> Result<Vec<u8>, CipherFailure>
+where
+    C: aes::cipher::BlockEncrypt<BlockSize = aes::cipher::consts::U16>,
+{
+    use aes::cipher::{Block, BlockBackend, BlockClosure, BlockSizeUser, ParBlocks};
+    use aes::cipher::{consts::U16, generic_array::typenum::Unsigned};
+
+    struct Gctr<'a> {
+        counter: [u8; 16],
+        output: &'a mut [u8],
+    }
+    impl BlockSizeUser for Gctr<'_> {
+        type BlockSize = U16;
+    }
+    impl BlockClosure for Gctr<'_> {
+        #[inline]
+        fn call<B: BlockBackend<BlockSize = U16>>(mut self, backend: &mut B) {
+            let mut chunks = self.output.chunks_exact_mut(B::ParBlocksSize::USIZE * 16);
+            let mut blocks = ParBlocks::<B>::default();
+            for chunk in &mut chunks {
+                for block in &mut blocks {
+                    block.copy_from_slice(&self.counter);
+                    gcm_inc32(&mut self.counter);
+                }
+                backend.proc_par_blocks_inplace(&mut blocks);
+                for (output, key) in chunk.chunks_exact_mut(16).zip(&blocks) {
+                    let word = u128::from_ne_bytes(output.try_into().expect("full block"));
+                    let key = u128::from_ne_bytes(key.as_slice().try_into().expect("full block"));
+                    output.copy_from_slice(&(word ^ key).to_ne_bytes());
+                }
+            }
+            for output in chunks.into_remainder().chunks_mut(16) {
+                let mut block = Block::<B>::clone_from_slice(&self.counter);
+                gcm_inc32(&mut self.counter);
+                backend.proc_block_inplace(&mut block);
+                if output.len() == 16 {
+                    let word = u128::from_ne_bytes(output.try_into().expect("full block"));
+                    let key = u128::from_ne_bytes(block.into());
+                    output.copy_from_slice(&(word ^ key).to_ne_bytes());
+                } else {
+                    for (byte, key) in output.iter_mut().zip(block) {
+                        *byte ^= key;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(input.len())
+        .map_err(|_| CipherFailure::Allocation)?;
+    output.extend_from_slice(input);
+    cipher.encrypt_with_backend(Gctr {
+        counter,
+        output: &mut output,
+    });
+    Ok(output)
+}
+
 /// GCM construction shared by AES and SM4, including non-96-bit IVs and
-/// truncated authentication tags. The block closure owns its key schedule.
-fn gcm_op_raw<F>(
-    block_encrypt: F,
+/// truncated authentication tags. All entry points use the same counter pass.
+fn gcm_op_cipher<C>(
+    cipher: &C,
     iv: &[u8],
     data: &[u8],
     aad: &[u8],
     tag: &AeadTag<'_>,
 ) -> Result<AeadOutput, CipherFailure>
 where
-    F: Fn(&[u8; 16]) -> [u8; 16],
+    C: aes::cipher::BlockEncrypt<BlockSize = aes::cipher::consts::U16>,
 {
     use aes::cipher::generic_array::GenericArray;
     use ghash::GHash;
@@ -2624,8 +2686,9 @@ where
     if iv.is_empty() {
         return Err(aead_badarg(281, 2, "Bad IV length"));
     }
-    let hash_key = block_encrypt(&[0u8; 16]);
-    let hash_key = ghash::Key::from_slice(&hash_key);
+    let mut hash_key = ghash::Key::default();
+    cipher.encrypt_block(&mut hash_key);
+    let hash_key = &hash_key;
     let j0 = if iv.len() == 12 {
         let mut initial = [0u8; 16];
         initial[..12].copy_from_slice(iv);
@@ -2641,25 +2704,13 @@ where
         initial.copy_from_slice(hash.finalize().as_slice());
         initial
     };
-    let gctr = |mut counter: [u8; 16], input: &[u8]| -> Vec<u8> {
-        let mut output = Vec::with_capacity(input.len());
-        for chunk in input.chunks(16) {
-            let keystream = block_encrypt(&counter);
-            output.extend(
-                chunk
-                    .iter()
-                    .zip(keystream.iter())
-                    .map(|(byte, key)| byte ^ key),
-            );
-            gcm_inc32(&mut counter);
-        }
-        output
-    };
     let mut first_counter = j0;
     gcm_inc32(&mut first_counter);
     let authenticate = |ciphertext: &[u8]| -> [u8; 16] {
         let mut hash = GHash::new(hash_key);
         hash.update_padded(aad);
+        // universal-hash 0.5 feeds the entire full-block slice in one update.
+        // Polyval 0.6 currently advertises U1 even on its CLMUL backend.
         hash.update_padded(ciphertext);
         let mut lengths = [0u8; 16];
         lengths[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
@@ -2670,7 +2721,8 @@ where
         result
     };
     let compute_tag = |auth: &[u8; 16], length: usize| -> Vec<u8> {
-        let mask = block_encrypt(&j0);
+        let mut mask = GenericArray::clone_from_slice(&j0);
+        cipher.encrypt_block(&mut mask);
         auth.iter()
             .zip(mask.iter())
             .take(length.min(16))
@@ -2682,7 +2734,7 @@ where
             if !(1..=16).contains(length) {
                 return Err(aead_error(332, "Can't get Tag"));
             }
-            let ciphertext = gctr(first_counter, data);
+            let ciphertext = gcm_ctr_cipher(cipher, first_counter, data)?;
             let auth = authenticate(&ciphertext);
             let tag = compute_tag(&auth, *length);
             Ok(AeadOutput::Encrypted { ciphertext, tag })
@@ -2700,7 +2752,11 @@ where
             if mismatch != 0 {
                 Ok(AeadOutput::AuthenticationFailed)
             } else {
-                Ok(AeadOutput::Plain(gctr(first_counter, data)))
+                Ok(AeadOutput::Plain(gcm_ctr_cipher(
+                    cipher,
+                    first_counter,
+                    data,
+                )?))
             }
         }
     }
@@ -2714,24 +2770,11 @@ fn gcm_op<C>(
     tag: &AeadTag<'_>,
 ) -> Result<AeadOutput, CipherFailure>
 where
-    C: aes::cipher::BlockEncrypt + aes::cipher::KeyInit,
+    C: aes::cipher::BlockEncrypt<BlockSize = aes::cipher::consts::U16> + aes::cipher::KeyInit,
 {
-    use aes::cipher::generic_array::GenericArray;
     let cipher = C::new_from_slice(key)
         .map_err(|_| aead_badarg(218, 0, "Unknown cipher or invalid key size"))?;
-    gcm_op_raw(
-        move |block| {
-            let mut block = GenericArray::clone_from_slice(block);
-            cipher.encrypt_block(&mut block);
-            let mut output = [0u8; 16];
-            output.copy_from_slice(block.as_slice());
-            output
-        },
-        iv,
-        data,
-        aad,
-        tag,
-    )
+    gcm_op_cipher(&cipher, iv, data, aad, tag)
 }
 
 #[cfg(feature = "chacha-full-tag-decrypt")]
@@ -3748,5 +3791,204 @@ mod des3_cbc_tests {
         // Now decrypt ciphertext2 with original state which has running IV == ciphertext
         let decrypted = state.update(&ciphertext2).expect("decrypt block 2");
         assert_eq!(decrypted, plaintext2);
+    }
+}
+
+#[cfg(test)]
+mod gcm_pipeline_tests {
+    use super::*;
+    use aes::cipher::{BlockEncrypt, KeyInit};
+
+    const SIZES: [usize; 11] = [0, 1, 15, 16, 17, 127, 128, 129, 255, 256, 1025];
+
+    #[cfg(unix)]
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aes_gcm_parallel_boundaries_match_pinned_otp() {
+        use dreamvm_test_toolchain::OtpInstallation;
+        use std::process::Command;
+
+        let otp = OtpInstallation::discover().expect("pinned OTP installation");
+        otp.require_pinned_version().unwrap();
+        // OTP's api_ng.c / aead.c own the public AES-GCM contract. Generate
+        // independent ciphertext and tags in one bounded stock-BEAM child.
+        let eval = r#"
+            jit = erlang:system_info(emu_flavor),
+            lists:foreach(fun(KL) ->
+                K = list_to_binary(lists:seq(0, KL-1)),
+                lists:foreach(fun(IL) ->
+                    IV = <<0:((IL-4)*8), 16#fffffffe:32>>,
+                    lists:foreach(fun(N) ->
+                        D = list_to_binary([I rem 251 || I <- lists:seq(0, N-1)]),
+                        lists:foreach(fun(A) ->
+                            {C,T} = crypto:crypto_one_time_aead(aes_gcm,K,IV,D,A,16,true),
+                            io:format("GCM:~s:~s~n",[binary:encode_hex(C),binary:encode_hex(T)])
+                        end, [<<>>, <<0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18>>])
+                    end, [0,1,15,16,17,127,128,129,255,256,1025])
+                end, [12,8,16,20])
+            end, [16,24,32]), halt().
+        "#;
+        let output = Command::new("timeout")
+            .args(["--signal=TERM", "--kill-after=5s", "25s"])
+            .arg(otp.executable("erl").unwrap())
+            .args([
+                "+S",
+                "2:2",
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                eval,
+            ])
+            .output()
+            .expect("bounded stock OTP GCM oracle");
+        assert!(
+            output.status.success(),
+            "OTP: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let mut rows = stdout.lines().filter_map(|row| row.strip_prefix("GCM:"));
+        for key_len in [16, 24, 32] {
+            let key = (0..key_len as u8).collect::<Vec<_>>();
+            for iv_len in [12, 8, 16, 20] {
+                let mut iv = vec![0; iv_len];
+                iv[iv_len - 4..].copy_from_slice(&0xffff_fffeu32.to_be_bytes());
+                for size in SIZES {
+                    let data = (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+                    for aad in [vec![], (0..19).collect()] {
+                        let AeadOutput::Encrypted { ciphertext, tag } =
+                            aead_run("aes_gcm", &key, &iv, &data, &aad, &AeadTag::Length(16))
+                                .unwrap()
+                        else {
+                            panic!("encryption result")
+                        };
+                        assert_eq!(
+                            rows.next().unwrap(),
+                            format!("{}:{}", hex(&ciphertext), hex(&tag)),
+                            "key={key_len}, IV={iv_len}, input={size}, AAD={}",
+                            aad.len()
+                        );
+                        for tag_len in 1..=16 {
+                            let AeadOutput::Encrypted {
+                                ciphertext: truncated_ciphertext,
+                                tag: truncated_tag,
+                            } = aead_run(
+                                "aes_gcm",
+                                &key,
+                                &iv,
+                                &data,
+                                &aad,
+                                &AeadTag::Length(tag_len),
+                            )
+                            .unwrap()
+                            else {
+                                panic!("truncated encryption result")
+                            };
+                            assert_eq!(truncated_ciphertext, ciphertext);
+                            assert_eq!(truncated_tag, tag[..tag_len]);
+                            let AeadOutput::Plain(plain) = aead_run(
+                                "aes_gcm",
+                                &key,
+                                &iv,
+                                &ciphertext,
+                                &aad,
+                                &AeadTag::Bytes(&tag[..tag_len]),
+                            )
+                            .unwrap() else {
+                                panic!("valid truncated tag")
+                            };
+                            assert_eq!(plain, data);
+                        }
+                        // Authentication checks the last byte as well as the first.
+                        for index in [0, 15] {
+                            let mut bad_tag = tag.clone();
+                            bad_tag[index] ^= 1;
+                            assert!(matches!(
+                                aead_run(
+                                    "aes_gcm",
+                                    &key,
+                                    &iv,
+                                    &ciphertext,
+                                    &aad,
+                                    &AeadTag::Bytes(&bad_tag)
+                                )
+                                .unwrap(),
+                                AeadOutput::AuthenticationFailed
+                            ));
+                        }
+                    }
+                }
+            }
+            assert!(aead_run("aes_gcm", &key, &[], &[], &[], &AeadTag::Length(16)).is_err());
+            for tag_len in [0, 17] {
+                assert!(
+                    aead_run(
+                        "aes_gcm",
+                        &key,
+                        &[0; 12],
+                        &[],
+                        &[],
+                        &AeadTag::Length(tag_len)
+                    )
+                    .is_err()
+                );
+                assert!(matches!(
+                    aead_run(
+                        "aes_gcm",
+                        &key,
+                        &[0; 12],
+                        &[],
+                        &[],
+                        &AeadTag::Bytes(&vec![0; tag_len])
+                    )
+                    .unwrap(),
+                    AeadOutput::AuthenticationFailed
+                ));
+            }
+        }
+        assert!(
+            rows.next().is_none(),
+            "consume every independent oracle row"
+        );
+    }
+
+    fn counter_wrap<C: BlockEncrypt<BlockSize = aes::cipher::consts::U16> + KeyInit>(key: &[u8]) {
+        let cipher = C::new_from_slice(key).unwrap();
+        let mut counter = [0xa5; 16];
+        counter[12..].copy_from_slice(&0xffff_fffeu32.to_be_bytes());
+        // A nonce suffix alone cannot force J0's low word. Exercise the GCTR
+        // pass directly, crossing wrap both inside a parallel group and a tail.
+        for size in SIZES {
+            let input = vec![0x69; size];
+            let actual = gcm_ctr_cipher(&cipher, counter, &input).unwrap();
+            let mut expected = input;
+            for (index, chunk) in expected.chunks_mut(16).enumerate() {
+                let mut block = aes::cipher::Block::<C>::default();
+                block[..12].fill(0xa5);
+                block[12..]
+                    .copy_from_slice(&0xffff_fffeu32.wrapping_add(index as u32).to_be_bytes());
+                cipher.encrypt_block(&mut block);
+                for (byte, key) in chunk.iter_mut().zip(block) {
+                    *byte ^= key;
+                }
+            }
+            assert_eq!(actual, expected);
+        }
+        gcm_inc32(&mut counter);
+        assert_eq!(&counter[12..], &u32::MAX.to_be_bytes());
+        gcm_inc32(&mut counter);
+        assert_eq!(counter, [vec![0xa5; 12], vec![0; 4]].concat().as_slice());
+    }
+
+    #[test]
+    fn gctr_wraps_only_low_big_endian_word_for_every_aes_key_size() {
+        counter_wrap::<aes::Aes128>(&[0; 16]);
+        counter_wrap::<aes::Aes192>(&[0; 24]);
+        counter_wrap::<aes::Aes256>(&[0; 32]);
     }
 }
