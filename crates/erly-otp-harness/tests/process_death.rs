@@ -11,6 +11,9 @@ use erly_otp_harness::{EpmdGuard, OtpFixture, OtpNodeSpec, free_port};
 
 #[test]
 fn epmd_outlives_the_thread_that_started_it() {
+    if !erly_otp_harness::epmd_available() {
+        return;
+    }
     let epmd = thread::spawn(|| EpmdGuard::start(free_port().unwrap()).expect("start epmd"))
         .join()
         .unwrap();
@@ -69,12 +72,18 @@ fn kill_and_expect_closed(mut child: Child, ports: &[u16], timeout: Duration) {
 
 #[test]
 fn epmd_dies_with_a_killed_test_process() {
+    if !erly_otp_harness::epmd_available() {
+        return;
+    }
     let (child, ports) = helper("hold_epmd");
     kill_and_expect_closed(child, &ports, Duration::from_secs(2));
 }
 
 #[test]
 fn fixture_children_die_with_a_killed_test_process() {
+    if !erly_otp_harness::epmd_available() || !erly_otp_harness::erl_available() {
+        return;
+    }
     let (child, ports) = helper("hold_fixture");
     kill_and_expect_closed(child, &ports, Duration::from_secs(5));
 }

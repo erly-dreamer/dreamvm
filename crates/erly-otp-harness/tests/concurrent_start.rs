@@ -6,6 +6,9 @@ use std::time::Duration;
 
 #[test]
 fn concurrent_fixtures_each_own_an_epmd() {
+    if !erly_otp_harness::epmd_available() || !erly_otp_harness::erl_available() {
+        return;
+    }
     let handles: Vec<_> = (0..4)
         .map(|i| {
             thread::spawn(move || {
@@ -24,6 +27,9 @@ fn concurrent_fixtures_each_own_an_epmd() {
 
 #[test]
 fn two_fixtures_with_one_name_both_start() {
+    if !erly_otp_harness::epmd_available() || !erly_otp_harness::erl_available() {
+        return;
+    }
     let spec = OtpNodeSpec::new("same_name");
     let first = OtpFixture::start(&spec).expect("start first fixture");
     let second = OtpFixture::start(&spec).expect("start second fixture");

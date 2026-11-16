@@ -7,6 +7,9 @@ use erly_otp_harness::{EpmdGuard, free_port, otp_command};
 
 #[test]
 fn a_node_pinned_to_a_port_another_process_holds_does_not_start() {
+    if !erly_otp_harness::epmd_available() || !erly_otp_harness::erl_available() {
+        return;
+    }
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
     let epmd = EpmdGuard::start(free_port().unwrap()).expect("start epmd");

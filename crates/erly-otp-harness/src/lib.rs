@@ -2734,6 +2734,9 @@ mod live_tests {
 
     #[test]
     fn a_node_whose_epmd_is_gone_starts_none() {
+        if !epmd_available() || !erl_available() {
+            return;
+        }
         let epmd = EpmdGuard::start(free_port().unwrap()).expect("start epmd");
         let port = epmd.port();
         drop(epmd);
