@@ -2,6 +2,111 @@
 
 use crate::process_kernel::*;
 
+#[cfg(feature = "beam")]
+enum PreparedClassicAsyncIoDirect<'a> {
+    Ok(dreamvm_term::ExecutionWord),
+    Error {
+        err: dreamvm_term::ExecutionWord,
+        reason: dreamvm_term::ExecutionWord,
+    },
+    TcpBytes {
+        ok: dreamvm_term::ExecutionWord,
+        bytes: &'a [u8],
+        binary_mode: bool,
+        header: u32,
+    },
+}
+
+#[cfg(feature = "beam")]
+fn build_classic_async_io_direct_term(
+    cursor: &mut dreamvm_term::YoungCursor<'_>,
+    listener: &dreamvm_term::Port,
+    tag_word: dreamvm_term::ExecutionWord,
+    ref_word: dreamvm_term::ExecutionWord,
+    direct: &PreparedClassicAsyncIoDirect<'_>,
+) -> Result<dreamvm_term::ExecutionWord, dreamvm_term::YoungAllocError> {
+    let word_proof = dreamvm_term::execution_word_proof();
+    let port_word = cursor.alloc_port(listener)?;
+    let res = match direct {
+        PreparedClassicAsyncIoDirect::Ok(ok_word) => *ok_word,
+        PreparedClassicAsyncIoDirect::Error { err, reason } => {
+            cursor.alloc_tuple_from_slice(&[*err, *reason])?
+        }
+        PreparedClassicAsyncIoDirect::TcpBytes {
+            ok,
+            bytes,
+            binary_mode,
+            header,
+        } => {
+            let header_len = *header as usize;
+            let alloc_bin = |cursor: &mut dreamvm_term::YoungCursor<'_>,
+                             slice: &[u8]|
+             -> Result<
+                dreamvm_term::ExecutionWord,
+                dreamvm_term::YoungAllocError,
+            > {
+                if slice.len() <= 64 {
+                    cursor.alloc_heap_binary(slice)
+                } else {
+                    let mut owned = Vec::new();
+                    owned
+                        .try_reserve_exact(slice.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    owned.extend_from_slice(slice);
+                    let bit_len = u64::try_from(owned.len())
+                        .ok()
+                        .and_then(|len| len.checked_mul(8))
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    cursor.alloc_owned_heap_bitstring(owned, bit_len)
+                }
+            };
+            let payload = if *binary_mode && header_len == 0 {
+                alloc_bin(cursor, bytes)?
+            } else if *binary_mode && header_len <= bytes.len() {
+                let tail = alloc_bin(cursor, &bytes[header_len..])?;
+                cursor.alloc_byte_list(&bytes[..header_len], tail)?
+            } else {
+                cursor.alloc_byte_list(bytes, word_proof.nil())?
+            };
+            cursor.alloc_tuple_from_slice(&[*ok, payload])?
+        }
+    };
+    cursor.alloc_tuple_from_slice(&[tag_word, port_word, ref_word, res])
+}
+
+#[cfg(feature = "beam")]
+fn is_quiet_local_beam_eligible(
+    resident: &crate::resident_store::ActiveBeamResidentScope<'_>,
+    heap_scope: &dreamvm_gc::ProcessTermScope<'_>,
+    task: &crate::Task,
+) -> bool {
+    let process = resident.process();
+    !heap_scope.is_encode_fenced()
+        && !process.effective_message_queue_data_off_heap()
+        && !process.has_selected_receive_trace_holder()
+        && !process.has_pending_signals()
+        && !process.has_pending_fatal_exit()
+        && !process.has_staged_arrival()
+        && !resident.generation_has_staged_arrival()
+        && !process.flags.is_fiber
+        && !process.trap_wants_mailbox
+        && process.pending_trap.is_none()
+        && process.selected_mailbox_await_status().is_none()
+        && !process.persistent_literal_release_freezes_source()
+        && matches!(
+            process.status,
+            ProcessStatus::Waiting | ProcessStatus::Runnable
+        )
+        && resident
+            .pending_gc
+            .as_ref()
+            .is_none_or(|seat| seat[0].is_none())
+        && !resident.has_required_inbox_prefix()
+        && !resident.has_pending_service()
+        && !task.interp.has_active_resident_receive_candidate()
+        && task.pending_resident_materialization.is_none()
+}
+
 impl ProcessKernel {
     /// Publish one completely prepared native resident with its fixed home.
     ///
@@ -1212,6 +1317,178 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    fn try_publish_selected_generated_message_quiet_local(
+        &mut self,
+        target: &DreamPid,
+        route: &dreamvm_process::PreparedResidentDeliveryRoute,
+        plan: &mut Option<PreparedTermBuildPlan>,
+        from: &dreamvm_resources::SelectedMessageFrom,
+    ) -> Option<Result<(), ()>> {
+        if self.resident_execution_kind(target) != Some(ResidentExecutionKind::Beam) {
+            return None;
+        }
+        let vm_registries = self.vm_registries.clone();
+        let atom_table = Arc::clone(&self.atom_table);
+        let Ok((state, residents, absence)) = self.split_resident_gc_owner(target) else {
+            return None;
+        };
+        let mut owner_ctx = ResidentCallbackContext {
+            state,
+            residents: ResidentAccess::Unleased(residents),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
+            pending_selected_timer_delivery: None,
+        };
+        let mut outcome: Option<Result<(), ()>> = None;
+        route.with_quiet_owner_local_message_copy(
+            &mut owner_ctx,
+            |owner_ctx, target_pid, action| {
+                let term_lease = owner_ctx.state.term_domain_lease();
+                let state_roots = owner_ctx.state.gc_root_authorities();
+                let ResidentAccess::Unleased(store) = &mut owner_ctx.residents else {
+                    return;
+                };
+                if store
+                    .resident_has_pending_owner_exit(&target_pid)
+                    .unwrap_or(true)
+                {
+                    return;
+                }
+                let Ok(Some(mut lease)) = store.lease_pid(&target_pid) else {
+                    return;
+                };
+                let result = lease.with_active_beam(|scope| {
+                    let (task, mut heap_scope, store, mut resident) = scope.into_parts();
+                    if !is_quiet_local_beam_eligible(&resident, &heap_scope, task) {
+                        return Ok(None);
+                    }
+                    let Ok(routes) = prepare_selected_receive_trace_routes(
+                        vm_registries.as_deref(),
+                        resident.process_mut(),
+                    ) else {
+                        return Ok(None);
+                    };
+                    if !routes.is_empty() {
+                        return Ok(None);
+                    }
+                    let _ = from;
+                    let mut output_vec = Vec::new();
+                    if output_vec.try_reserve_exact(1).is_err() {
+                        return Ok(None);
+                    }
+                    output_vec.push(heap_scope.non_value());
+                    let mut output = output_vec.into_boxed_slice();
+                    let reservation = match resident
+                        .process_mut()
+                        .with_empty_owner_local_arrival_frontier(|process| {
+                            process
+                                .inbox
+                                .reserve_message_insertion_with_mode(
+                                    dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                                    false,
+                                    output.len(),
+                                    dreamvm_process::inbox::InboxMessageDataMode::OnHeap,
+                                )
+                                .ok()
+                        }) {
+                        Some(reservation) => reservation,
+                        None => return Ok(None),
+                    };
+                    let incoming_message_allocation =
+                        heap_scope.incoming_message_allocation(true, task.interp.stack_words);
+                    let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                    let root_plan = RootCountPlan::running(
+                        resident.process(),
+                        &task.interp,
+                        x_extent,
+                        y_extent,
+                        task.parked_apply_task(),
+                    );
+                    let authorities = BeamResidentRootAuthorities {
+                        state: state_roots,
+                        store,
+                    };
+                    let mut task_roots = task.split_gc_roots();
+                    let root_scope = RootScope::split_running(
+                        resident.process_mut(),
+                        &mut task_roots,
+                        TaskNativeOwnerAuthority { absence },
+                        x_extent,
+                        y_extent,
+                        authorities,
+                    );
+                    let inventory = RunningRootInventory::new(root_scope, root_plan);
+                    let built_plan = plan
+                        .take()
+                        .expect("qualified quiet-local build retains its original plan");
+                    let installed = match install_selected_built_mailbox_message(
+                        &mut heap_scope,
+                        term_lease,
+                        incoming_message_allocation,
+                        inventory,
+                        &atom_table,
+                        built_plan,
+                        &mut output,
+                        None,
+                    ) {
+                        Ok(installed) => installed,
+                        Err(_) => {
+                            resident
+                                .process_mut()
+                                .inbox
+                                .cancel_message_insertion(reservation)
+                                .expect("an exclusive destination retains its reservation");
+                            return Err(());
+                        }
+                    };
+                    if installed.retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::generated_message",
+                            "direct generated message build contained an owner-retirement panic"
+                        );
+                    }
+                    let marker_units = resident
+                        .process_mut()
+                        .inbox
+                        .publish_reserved_messages_with_fragment_span(
+                            reservation,
+                            output,
+                            installed.fragment_words,
+                            installed.fragment_span,
+                        );
+                    resident.process_mut().add_signal_count_units(marker_units);
+                    let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
+                        ResidentExecutionKind::Beam,
+                        resident.process_mut(),
+                        true,
+                        Some(task),
+                        false,
+                    );
+                    Ok(Some((wake, disposition)))
+                });
+                match result {
+                    Ok(Ok(Some((_wake, disposition)))) => {
+                        if finish_selected_lease_disposition(lease, disposition).is_err() {
+                            owner_ctx.residents.commit_pending(action);
+                        }
+                        outcome = Some(Ok(()));
+                    }
+                    Ok(Ok(None)) => {
+                        let _ = lease.restore_origin();
+                    }
+                    Ok(Err(())) => {
+                        let _ = lease.restore_origin();
+                        outcome = Some(Err(()));
+                    }
+                    Err(_) => {
+                        let _ = lease.restore_origin();
+                    }
+                }
+            },
+        );
+        outcome
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn publish_selected_generated_message(
         &mut self,
         target: &DreamPid,
@@ -1225,6 +1502,13 @@ impl ProcessKernel {
         else {
             return Ok(());
         };
+        let mut plan = Some(plan);
+        if let Some(result) = self
+            .try_publish_selected_generated_message_quiet_local(target, &route, &mut plan, &from)
+        {
+            return result;
+        }
+        let plan = plan.expect("fallback retains its original build plan");
         let (payload, retirement_incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
             self.state.term_domain_lease(),
             plan,
@@ -1263,6 +1547,271 @@ impl ProcessKernel {
             crate::host_attachment::retire_panic_contained(incident);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "beam")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "quiet local async IO delivery borrows the exact prepared words, route, and destination kernel"
+    )]
+    fn try_publish_classic_async_io_quiet_local(
+        &mut self,
+        caller: &DreamPid,
+        route: &dreamvm_process::PreparedResidentDeliveryRoute,
+        listener: &dreamvm_term::Port,
+        tag_word: dreamvm_term::ExecutionWord,
+        ref_word: dreamvm_term::ExecutionWord,
+        direct: &PreparedClassicAsyncIoDirect<'_>,
+        young_capacity_need: usize,
+    ) -> bool {
+        if self.resident_execution_kind(caller) != Some(ResidentExecutionKind::Beam) {
+            return false;
+        }
+        let vm_registries = self.vm_registries.clone();
+        let Ok((state, residents, absence)) = self.split_resident_gc_owner(caller) else {
+            return false;
+        };
+        let mut owner_ctx = ResidentCallbackContext {
+            state,
+            residents: ResidentAccess::Unleased(residents),
+            current_disposition: &Cell::new(CurrentLeaseDisposition::Restore),
+            pending_selected_timer_delivery: None,
+        };
+        let mut published = false;
+        route.with_quiet_owner_local_message_copy(
+            &mut owner_ctx,
+            |owner_ctx, target_pid, action| {
+                let term_lease = owner_ctx.state.term_domain_lease();
+                let state_roots = owner_ctx.state.gc_root_authorities();
+                let ResidentAccess::Unleased(store) = &mut owner_ctx.residents else {
+                    return;
+                };
+                if store
+                    .resident_has_pending_owner_exit(&target_pid)
+                    .unwrap_or(true)
+                {
+                    return;
+                }
+                let Ok(Some(mut lease)) = store.lease_pid(&target_pid) else {
+                    return;
+                };
+                let result = lease.with_active_beam(|scope| {
+                    enum DirectBuildAttempt {
+                        Published((ResidentDeliveryWake, PeerDisposition)),
+                        OutOfSpace(Box<[dreamvm_term::ExecutionWord]>),
+                        Declined,
+                    }
+
+                    let (task, mut heap_scope, store, mut resident) = scope.into_parts();
+                    let mut store = Some(store);
+                    if !is_quiet_local_beam_eligible(&resident, &heap_scope, task) {
+                        return Err(());
+                    }
+                    let routes = prepare_selected_receive_trace_routes(
+                        vm_registries.as_deref(),
+                        resident.process_mut(),
+                    )?;
+                    if !routes.is_empty() {
+                        return Err(());
+                    }
+                    let mut output_vec = Vec::new();
+                    if output_vec.try_reserve_exact(1).is_err() {
+                        return Err(());
+                    }
+                    output_vec.push(heap_scope.non_value());
+                    let output = output_vec.into_boxed_slice();
+
+                    let try_direct_install =
+                        |resident: &mut crate::resident_store::ActiveBeamResidentScope<'_>,
+                         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+                         task: &crate::Task,
+                         mut output: Box<[dreamvm_term::ExecutionWord]>|
+                         -> DirectBuildAttempt {
+                            resident
+                                .process_mut()
+                                .with_empty_owner_local_arrival_frontier(|process| {
+                                    let Ok(reservation) =
+                                        process.inbox.reserve_message_insertion_with_mode(
+                                            dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                                            false,
+                                            output.len(),
+                                            dreamvm_process::inbox::InboxMessageDataMode::OnHeap,
+                                        )
+                                    else {
+                                        return Some(DirectBuildAttempt::Declined);
+                                    };
+                                    match heap_scope.with_stopped_young_cursor(
+                                        term_lease,
+                                        |cursor| {
+                                            build_classic_async_io_direct_term(
+                                                cursor, listener, tag_word, ref_word, direct,
+                                            )
+                                        },
+                                    ) {
+                                        Ok(Some(msg_word)) => {
+                                            output[0] = msg_word;
+                                            let marker_units = process
+                                                .inbox
+                                                .publish_reserved_messages_with_fragment_span(
+                                                    reservation,
+                                                    output,
+                                                    0,
+                                                    None,
+                                                );
+                                            process.add_signal_count_units(marker_units);
+                                            let (wake, disposition) =
+                                                ResidentCallbackContext::classify_delivery_wake(
+                                                    ResidentExecutionKind::Beam,
+                                                    process,
+                                                    true,
+                                                    Some(task),
+                                                    false,
+                                                );
+                                            Some(DirectBuildAttempt::Published((wake, disposition)))
+                                        }
+                                        Ok(None) => {
+                                            process
+                                        .inbox
+                                        .cancel_message_insertion(reservation)
+                                        .expect("an exclusive destination retains its reservation");
+                                            Some(DirectBuildAttempt::OutOfSpace(output))
+                                        }
+                                        Err(_) => {
+                                            process
+                                        .inbox
+                                        .cancel_message_insertion(reservation)
+                                        .expect("an exclusive destination retains its reservation");
+                                            Some(DirectBuildAttempt::Declined)
+                                        }
+                                    }
+                                })
+                                .unwrap_or(DirectBuildAttempt::Declined)
+                        };
+
+                    let output =
+                        match try_direct_install(&mut resident, &mut heap_scope, task, output) {
+                            DirectBuildAttempt::Published(done) => return Ok(done),
+                            DirectBuildAttempt::Declined => return Err(()),
+                            DirectBuildAttempt::OutOfSpace(output) => output,
+                        };
+
+                    let can_grow = !resident.process().has_deferred_message_builders()
+                        && !resident.process().has_pending_persistent_literal_release()
+                        && resident.process().flags.max_heap_size.is_none()
+                        && resident.process().flags.gc_request.is_none()
+                        && resident.process().flags.effective_trace_flags()
+                            & dreamvm_trace::flags::TRACE_GC
+                            == 0;
+                    if !can_grow {
+                        return Err(());
+                    }
+
+                    let before = heap_scope.observation();
+                    let kind = if before.minor_escalates
+                        || (before.young_survivor_len != 0
+                            && before.old_len.saturating_add(before.young_survivor_len)
+                                > before.old_limit)
+                        || before.bin_old_vheap >= before.bin_old_vheap_size
+                    {
+                        dreamvm_term::RegionSetCollectionKind::Full
+                    } else {
+                        dreamvm_term::RegionSetCollectionKind::Minor
+                    };
+                    let min_heap_size = resident.process().flags.min_heap_size;
+                    let stack_guard = task
+                        .interp
+                        .stack_words
+                        .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+                    let capacity = dreamvm_gc::ProcessRegionCollectionCapacity::new(
+                        stack_guard,
+                        stack_guard,
+                        young_capacity_need,
+                    );
+                    let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                    let root_plan = RootCountPlan::running(
+                        resident.process(),
+                        &task.interp,
+                        x_extent,
+                        y_extent,
+                        task.parked_apply_task(),
+                    );
+                    task.interp.seed_activated_dispatch_module(&task.module);
+                    let Some(authority) = task.interp.current_dispatch_literal_semantic_authority()
+                    else {
+                        return Err(());
+                    };
+                    let off_heap = resident.process().message_queue_data_off_heap();
+                    let mut task_roots = task.split_gc_roots();
+                    let roots = RootScope::split_running(
+                        resident.process_mut(),
+                        &mut task_roots,
+                        TaskNativeOwnerAuthority {
+                            absence: absence.reborrow(),
+                        },
+                        x_extent,
+                        y_extent,
+                        BeamResidentRootAuthorities {
+                            state: state_roots,
+                            store: store
+                                .take()
+                                .expect("inline async IO growth consumes store once"),
+                        },
+                    );
+                    let inventory = RunningRootInventory::new(roots, root_plan);
+                    let mut zero = None;
+                    let collected = authority.consume(|capability| {
+                        heap_scope
+                            .collect_with_region_root_inventory_and_max_heap_semantics_lexical(
+                                term_lease,
+                                &capability,
+                                kind,
+                                min_heap_size,
+                                capacity,
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let excluded =
+                                        off_heap.then(|| inventory.selected_mailbox_root_range());
+                                    let (roots, zero_roots, post) =
+                                        inventory.into_process_region_collection_parts();
+                                    zero = Some(zero_roots);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                        roots, post, excluded,
+                                    ))
+                                },
+                            )
+                    });
+                    drop(zero);
+                    let collected = collected.map_err(|_| ())?;
+                    let process = resident.process_mut();
+                    process
+                        .inbox
+                        .collection_completed(process.message_queue_data_off_heap());
+                    if collected.retirement_incident {
+                        tracing::error!(
+                            target: "dreamvm_sched::generated_message",
+                            "inline async IO collection contained owner retirement panic"
+                        );
+                    }
+
+                    match try_direct_install(&mut resident, &mut heap_scope, task, output) {
+                        DirectBuildAttempt::Published(done) => Ok(done),
+                        DirectBuildAttempt::OutOfSpace(_) | DirectBuildAttempt::Declined => Err(()),
+                    }
+                });
+                match result {
+                    Ok(Ok((_wake, disposition))) => {
+                        if finish_selected_lease_disposition(lease, disposition).is_err() {
+                            owner_ctx.residents.commit_pending(action);
+                        }
+                        published = true;
+                    }
+                    Ok(Err(())) | Err(_) => {
+                        let _ = lease.restore_origin();
+                    }
+                }
+            },
+        );
+        published
     }
 
     /// Publish the original async IO receipt under its destination acceptance guard.
@@ -1325,7 +1874,7 @@ impl ProcessKernel {
                     let Ok(ref_word) = word_proof.small(i64::from(reference)) else {
                         return false;
                     };
-                    let built = match direct_kind {
+                    let (prepared_direct, young_capacity, cold_capacity) = match direct_kind {
                         dreamvm_port::ClassicAsyncIoDirectResult::Ok => {
                             let Ok(ok_atom) = self.atom_table.intern("ok") else {
                                 return false;
@@ -1333,17 +1882,7 @@ impl ProcessKernel {
                             let Ok(ok_word) = word_proof.atom(ok_atom.index()) else {
                                 return false;
                             };
-                            dreamvm_gc::ProcessHeap::build_off_vm_young_term(
-                                self.state.term_domain_lease(),
-                                16,
-                                1,
-                                |cursor| {
-                                    let port_word = cursor.alloc_port(&listener)?;
-                                    cursor.alloc_tuple_from_slice(&[
-                                        tag_word, port_word, ref_word, ok_word,
-                                    ])
-                                },
-                            )
+                            (PreparedClassicAsyncIoDirect::Ok(ok_word), 16, 1)
                         }
                         dreamvm_port::ClassicAsyncIoDirectResult::Error(reason) => {
                             let Ok(err_atom) = self.atom_table.intern("error") else {
@@ -1358,18 +1897,13 @@ impl ProcessKernel {
                             ) else {
                                 return false;
                             };
-                            dreamvm_gc::ProcessHeap::build_off_vm_young_term(
-                                self.state.term_domain_lease(),
+                            (
+                                PreparedClassicAsyncIoDirect::Error {
+                                    err: err_word,
+                                    reason: reason_word,
+                                },
                                 16,
                                 1,
-                                |cursor| {
-                                    let port_word = cursor.alloc_port(&listener)?;
-                                    let res =
-                                        cursor.alloc_tuple_from_slice(&[err_word, reason_word])?;
-                                    cursor.alloc_tuple_from_slice(&[
-                                        tag_word, port_word, ref_word, res,
-                                    ])
-                                },
                             )
                         }
                         dreamvm_port::ClassicAsyncIoDirectResult::TcpBytes {
@@ -1407,50 +1941,44 @@ impl ProcessKernel {
                             let Some(young_capacity) = payload_words.checked_add(32) else {
                                 return false;
                             };
-                            dreamvm_gc::ProcessHeap::build_off_vm_young_term(
-                                self.state.term_domain_lease(),
+                            (
+                                PreparedClassicAsyncIoDirect::TcpBytes {
+                                    ok: ok_word,
+                                    bytes,
+                                    binary_mode,
+                                    header,
+                                },
                                 young_capacity,
                                 1 + extra_cold,
-                                |cursor| {
-                                    let port_word = cursor.alloc_port(&listener)?;
-                                    let alloc_bin = |cursor: &mut dreamvm_term::YoungCursor<'_>,
-                                                     slice: &[u8]|
-                                     -> Result<
-                                        dreamvm_term::ExecutionWord,
-                                        dreamvm_term::YoungAllocError,
-                                    > {
-                                        if slice.len() <= 64 {
-                                            cursor.alloc_heap_binary(slice)
-                                        } else {
-                                            let mut owned = Vec::new();
-                                            owned.try_reserve_exact(slice.len()).map_err(|_| {
-                                                RegionSetTermBuildRejection::Allocation
-                                            })?;
-                                            owned.extend_from_slice(slice);
-                                            let bit_len = u64::try_from(owned.len())
-                                                .ok()
-                                                .and_then(|len| len.checked_mul(8))
-                                                .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                                            cursor.alloc_owned_heap_bitstring(owned, bit_len)
-                                        }
-                                    };
-                                    let payload = if binary_mode && header_len == 0 {
-                                        alloc_bin(cursor, bytes)?
-                                    } else if binary_mode && header_len <= bytes.len() {
-                                        let tail = alloc_bin(cursor, &bytes[header_len..])?;
-                                        cursor.alloc_byte_list(&bytes[..header_len], tail)?
-                                    } else {
-                                        cursor.alloc_byte_list(bytes, word_proof.nil())?
-                                    };
-                                    let res = cursor.alloc_tuple_from_slice(&[ok_word, payload])?;
-                                    cursor.alloc_tuple_from_slice(&[
-                                        tag_word, port_word, ref_word, res,
-                                    ])
-                                },
                             )
                         }
                         dreamvm_port::ClassicAsyncIoDirectResult::PlanFallback => unreachable!(),
                     };
+                    if self.try_publish_classic_async_io_quiet_local(
+                        &caller,
+                        &route,
+                        &listener,
+                        tag_word,
+                        ref_word,
+                        &prepared_direct,
+                        young_capacity,
+                    ) {
+                        return true;
+                    }
+                    let built = dreamvm_gc::ProcessHeap::build_off_vm_young_term(
+                        self.state.term_domain_lease(),
+                        young_capacity,
+                        cold_capacity,
+                        |cursor| {
+                            build_classic_async_io_direct_term(
+                                cursor,
+                                &listener,
+                                tag_word,
+                                ref_word,
+                                &prepared_direct,
+                            )
+                        },
+                    );
                     match built {
                         Ok(value) => value,
                         Err(retirement_incident) => {
@@ -3660,5 +4188,211 @@ impl ProcessKernel {
             Err(_) => return false,
         };
         self.state.repost_routed_pid_signal(home, routed)
+    }
+}
+
+#[cfg(all(test, feature = "beam"))]
+mod classic_async_io_direct_tests {
+    use super::*;
+
+    #[test]
+    fn quiet_local_classic_async_io_builds_tcp_byte_list_directly_and_grows_small_heap() {
+        let mut bifs = dreamvm_bif_erlang::BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "selected_send_destinations",
+        ))
+        .unwrap();
+        let module =
+            dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+        let module = scheduler
+            .activate_portable_module(Arc::new(module))
+            .unwrap();
+        let receiver = scheduler.spawn_activated_module(
+            Arc::clone(&module),
+            crate::EntryPoint {
+                function: scheduler.atom_table().intern("receive_two").unwrap(),
+                args: Vec::new(),
+            },
+            SpawnOpts::default(),
+        );
+        let mut parked = false;
+        for _ in 0..32 {
+            if matches!(
+                scheduler.run_one(),
+                crate::RunResult::Waiting(ref p) if p == &receiver
+            ) {
+                parked = true;
+                break;
+            }
+        }
+        assert!(parked, "receiver should park in Waiting");
+
+        let listener = scheduler
+            .io
+            .port_table
+            .register_ram_file(true, receiver.clone())
+            .unwrap();
+        // Give the receiver's initial heap cold capacity (e.g., from prior port
+        // ownership) while young_capacity remains 233.
+        let seed_port = listener.clone();
+        let seed_plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let p1 = builder.port(seed_port.clone())?;
+            let p2 = builder.port(seed_port.clone())?;
+            let p3 = builder.port(seed_port.clone())?;
+            let p4 = builder.port(seed_port.clone())?;
+            let p5 = builder.port(seed_port)?;
+            let tuple = builder.tuple(&[p1, p2, p3, p4, p5])?;
+            builder.select_result(tuple)
+        })
+        .unwrap();
+        assert!(
+            scheduler
+                .kernel
+                .publish_selected_generated_message(
+                    &receiver,
+                    seed_plan,
+                    dreamvm_resources::SelectedMessageFrom::Port(listener.clone()),
+                )
+                .is_ok()
+        );
+        // Drain the queued run-slot without consuming the seeded message (or wait again).
+        // `receive_two` in `selected_send_destinations` receives two messages, so after
+        // 1 message it returns to Waiting after consuming it!
+        let mut re_parked = false;
+        for _ in 0..32 {
+            if matches!(
+                scheduler.run_one(),
+                crate::RunResult::Waiting(ref p) if p == &receiver
+            ) {
+                re_parked = true;
+                break;
+            }
+        }
+        assert!(re_parked, "receiver should re-park after first message");
+
+        let route = scheduler
+            .kernel
+            .state
+            .prepare_resident_delivery_route(&receiver)
+            .unwrap()
+            .unwrap();
+        let word_proof = dreamvm_term::execution_word_proof();
+        let inet_async_atom = scheduler.atom_table().intern("inet_async").unwrap();
+        let ok_atom = scheduler.atom_table().intern("ok").unwrap();
+        let tag_word = word_proof.atom(inet_async_atom.index()).unwrap();
+        let ok_word = word_proof.atom(ok_atom.index()).unwrap();
+        let ref_word = word_proof.small(42).unwrap();
+        let payload: Vec<u8> = (0..2_000).map(|i| (i % 251) as u8).collect();
+        let direct = PreparedClassicAsyncIoDirect::TcpBytes {
+            ok: ok_word,
+            bytes: &payload,
+            binary_mode: false,
+            header: 0,
+        };
+        let young_need = payload.len() * 2 + 32;
+
+        // Packet 1: grows small young heap via inline GC and publishes directly.
+        assert!(scheduler.kernel.try_publish_classic_async_io_quiet_local(
+            &receiver, &route, &listener, tag_word, ref_word, &direct, young_need,
+        ));
+        let status_after_first = scheduler
+            .kernel
+            .with_resident(&receiver, |p| (p.status.clone(), p.inbox.message_len()));
+        assert_eq!(status_after_first, Some((ProcessStatus::Runnable, 1)));
+        assert!(!scheduler.kernel.resident_has_staged_ingress(&receiver));
+
+        // Packet 2: fits directly in grown heap while receiver is Runnable.
+        assert!(scheduler.kernel.try_publish_classic_async_io_quiet_local(
+            &receiver, &route, &listener, tag_word, ref_word, &direct, young_need,
+        ));
+        let status_after_second = scheduler
+            .kernel
+            .with_resident(&receiver, |p| (p.status.clone(), p.inbox.message_len()));
+        assert_eq!(status_after_second, Some((ProcessStatus::Runnable, 2)));
+
+        // Inspect delivered message tuple shape and byte list contents on the receiver heap.
+        let mut lease = scheduler
+            .kernel
+            .residents
+            .lease_pid(&receiver)
+            .unwrap()
+            .unwrap();
+        let verified = lease
+            .with_active_beam(|scope| {
+                let (_task, mut heap_scope, _store, mut resident) = scope.into_parts();
+                let mut msg_words = Vec::new();
+                resident
+                    .process_mut()
+                    .inbox
+                    .visit_roots_mut(|kind, word| {
+                        assert_eq!(kind, dreamvm_process::InboxRootKind::Message);
+                        msg_words.push(*word);
+                    })
+                    .retain();
+                assert_eq!(msg_words.len(), 2);
+                for word in msg_words {
+                    heap_scope
+                        .with_term_ref(word, |term| {
+                            assert_eq!(term.tuple_arity().unwrap(), Some(4));
+                            let tag = term
+                                .with_tuple_element(0, |el| el.as_atom().unwrap().unwrap())
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(tag.as_str(), "inet_async");
+                            let r = term
+                                .with_tuple_element(2, |el| el.as_small().unwrap())
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(r, 42);
+                            term.with_tuple_element(3, |res| {
+                                assert_eq!(res.tuple_arity().unwrap(), Some(2));
+                                let status = res
+                                    .with_tuple_element(0, |el| el.as_atom().unwrap().unwrap())
+                                    .unwrap()
+                                    .unwrap();
+                                assert_eq!(status.as_str(), "ok");
+                            })
+                            .unwrap()
+                            .unwrap();
+                        })
+                        .unwrap();
+                    let mut res_word = heap_scope.non_value();
+                    assert!(
+                        heap_scope
+                            .project_tuple_element_into(word, 3, &mut res_word)
+                            .unwrap()
+                    );
+                    let mut list_word = heap_scope.non_value();
+                    assert!(
+                        heap_scope
+                            .project_tuple_element_into(res_word, 1, &mut list_word)
+                            .unwrap()
+                    );
+                    let mut drained_bytes = vec![0_u8; payload.len()];
+                    let drained = heap_scope
+                        .drain_byte_list_prefix_into(&mut list_word, &mut drained_bytes)
+                        .unwrap();
+                    assert_eq!(drained, payload.len());
+                    assert_eq!(drained_bytes, payload);
+                    assert_eq!(list_word, heap_scope.nil());
+                }
+            })
+            .is_ok();
+        assert!(verified);
+        lease.restore_origin().unwrap();
+
+        // Off-heap receiver declines cleanly without modifying inbox length.
+        scheduler.kernel.with_resident_mut(&receiver, |p| {
+            p.set_message_queue_data_requested(true);
+        });
+        assert!(!scheduler.kernel.try_publish_classic_async_io_quiet_local(
+            &receiver, &route, &listener, tag_word, ref_word, &direct, young_need,
+        ));
+        let len_after_decline = scheduler
+            .kernel
+            .with_resident(&receiver, |p| p.inbox.message_len());
+        assert_eq!(len_after_decline, Some(2));
     }
 }

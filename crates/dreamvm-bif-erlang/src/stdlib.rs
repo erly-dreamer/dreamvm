@@ -7393,7 +7393,13 @@ impl ListToBinaryContinuation {
     const COUNTS_PER_REDUCTION: u64 = 8;
 
     fn count_cell(&mut self) {
-        self.pending_counts = self.pending_counts.saturating_add(1);
+        self.count_cells(1);
+    }
+
+    fn count_cells(&mut self, cells: usize) {
+        self.pending_counts = self
+            .pending_counts
+            .saturating_add(u64::try_from(cells).unwrap_or(u64::MAX));
     }
 
     fn count_bytes(&mut self, bytes: usize) {
@@ -7453,8 +7459,13 @@ impl ListToBinaryContinuation {
     }
 
     fn next_size_visit(&self) -> Option<u64> {
-        self.pending_size_visits
-            .checked_add(1)
+        self.next_size_visits(1)
+    }
+
+    fn next_size_visits(&self, count: usize) -> Option<u64> {
+        u64::try_from(count)
+            .ok()
+            .and_then(|count| self.pending_size_visits.checked_add(count))
             .filter(|visits| visits.div_ceil(8) <= u64::from(u32::MAX))
     }
 
@@ -7823,46 +7834,65 @@ impl ListToBinaryContinuation {
                 .map_err(|_| YieldingResumeFailure::Allocation)?;
             if frame.position != IolistPosition::Head
                 && self.result_form != IolistResultForm::Bitstring
-                && self.result_form != IolistResultForm::Size
             {
                 let mut staged = [0_u8; 4_096];
-                let drain_cap =
+                let mut drain_cap =
                     ((LIST_TO_BINARY_WORK_PER_SLICE - work).div_ceil(4)).min(staged.len());
-                let drained =
-                    context.drain_byte_list_prefix(frame.root, &mut staged[..drain_cap])?;
-                if drained > 0 {
-                    if self.first_head == Some(frame.root) {
-                        self.first_head = None;
-                    }
-                    self.stack[index].position = IolistPosition::Tail;
-                    if self.phase == ListToBinaryPhase::Size {
-                        if Some(frame.root) == self.top_cursor {
-                            self.top_cells = self
-                                .top_cells
-                                .saturating_add(u8::try_from(drained.min(2)).unwrap_or(2));
+                if self.result_form == IolistResultForm::Size && !frame.size_tail_debited {
+                    let remaining_visits =
+                        (u64::from(u32::MAX) * 8).saturating_sub(self.pending_size_visits);
+                    drain_cap =
+                        drain_cap.min(usize::try_from(remaining_visits).unwrap_or(usize::MAX));
+                }
+                if drain_cap > 0 {
+                    let drained =
+                        context.drain_byte_list_prefix(frame.root, &mut staged[..drain_cap])?;
+                    if drained > 0 {
+                        if self.first_head == Some(frame.root) {
+                            self.first_head = None;
                         }
-                        let Some(size) = self.size.checked_add(drained) else {
-                            return self.system_limit(context, work);
-                        };
-                        let Some(bits) = size.checked_mul(8) else {
-                            return self.system_limit(context, work);
-                        };
-                        let Ok(bits) = u64::try_from(bits) else {
-                            return self.system_limit(context, work);
-                        };
-                        if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
-                            return self.system_limit(context, work);
+                        self.stack[index].position = IolistPosition::Tail;
+                        if self.result_form == IolistResultForm::Size && !frame.size_tail_debited {
+                            let Some(visits) = self.next_size_visits(drained) else {
+                                return self.system_limit(context, work);
+                            };
+                            self.pending_size_visits = visits;
                         }
-                        self.size = size;
-                    } else {
-                        self.output
-                            .try_reserve(drained)
-                            .map_err(|_| YieldingResumeFailure::Allocation)?;
-                        self.output.extend_from_slice(&staged[..drained]);
-                        self.count_bytes(drained);
+                        if self.phase == ListToBinaryPhase::Size {
+                            if Some(frame.root) == self.top_cursor {
+                                self.top_cells = self
+                                    .top_cells
+                                    .saturating_add(u8::try_from(drained.min(2)).unwrap_or(2));
+                            }
+                            let Some(size) = self.size.checked_add(drained) else {
+                                return self.system_limit(context, work);
+                            };
+                            if self.result_form != IolistResultForm::Size {
+                                let Some(bits) = size.checked_mul(8) else {
+                                    return self.system_limit(context, work);
+                                };
+                                let Ok(bits) = u64::try_from(bits) else {
+                                    return self.system_limit(context, work);
+                                };
+                                if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
+                                    return self.system_limit(context, work);
+                                }
+                            }
+                            self.size = size;
+                            if self.result_form != IolistResultForm::Size {
+                                self.count_cells(drained);
+                            }
+                        } else {
+                            self.output
+                                .try_reserve(drained)
+                                .map_err(|_| YieldingResumeFailure::Allocation)?;
+                            self.output.extend_from_slice(&staged[..drained]);
+                            self.count_bytes(drained);
+                            self.count_cells(drained);
+                        }
+                        work += drained * 4;
+                        continue;
                     }
-                    work += drained * 4;
-                    continue;
                 }
             }
             if self.first_head == Some(frame.root) {
@@ -12253,5 +12283,281 @@ mod length_fast_tests {
             run_length(&improper, 4_000),
             LengthOutcome::Yielding
         ));
+    }
+}
+
+#[cfg(test)]
+mod selected_iolist_size_tests {
+    use core::num::NonZeroU64;
+
+    use super::{
+        IolistResultForm, IolistTopForm, LIST_TO_BINARY_WORK_PER_SLICE, ListToBinaryContinuation,
+        ListToBinaryPhase,
+    };
+    use dreamvm_error::{
+        YieldingBifContinuation, YieldingBifStep, YieldingBinaryWindowPairVisitor,
+        YieldingBinaryWindowVisitor, YieldingBuildTarget, YieldingEquality, YieldingListCell,
+        YieldingMapSnapshotId, YieldingMapSnapshotStep, YieldingResumeContext,
+        YieldingResumeDestination, YieldingResumeFailure, YieldingResumeTerminal, YieldingRootId,
+    };
+
+    fn root(slot: usize) -> YieldingRootId {
+        YieldingRootId::from_resident_parts(NonZeroU64::MIN, slot, NonZeroU64::MIN)
+    }
+
+    struct ByteListSizeDestination {
+        byte_len: usize,
+        offset: usize,
+        retained: bool,
+        released: bool,
+        returned: bool,
+        system_limited: bool,
+        drain_calls: usize,
+        pop_calls: usize,
+    }
+
+    impl YieldingResumeDestination for ByteListSizeDestination {
+        fn drain_byte_list_prefix(
+            &mut self,
+            candidate: YieldingRootId,
+            buf: &mut [u8],
+        ) -> Result<usize, YieldingResumeFailure> {
+            assert_eq!(candidate, root(1));
+            self.drain_calls += 1;
+            let remaining = self.byte_len - self.offset;
+            let take = remaining.min(buf.len());
+            for (i, slot) in buf[..take].iter_mut().enumerate() {
+                *slot = ((self.offset + i) % 256) as u8;
+            }
+            self.offset += take;
+            Ok(take)
+        }
+
+        fn pop_list_root(
+            &mut self,
+            candidate: YieldingRootId,
+        ) -> Result<YieldingListCell, YieldingResumeFailure> {
+            assert_eq!(candidate, root(1));
+            self.pop_calls += 1;
+            assert_eq!(self.offset, self.byte_len);
+            Ok(YieldingListCell::Nil)
+        }
+
+        fn tuple_arity(
+            &mut self,
+            _tuple: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn retain_tuple_element(
+            &mut self,
+            _tuple: YieldingRootId,
+            _index: usize,
+        ) -> Result<YieldingRootId, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn retain_root(
+            &mut self,
+            source: YieldingRootId,
+        ) -> Result<YieldingRootId, YieldingResumeFailure> {
+            assert_eq!(source, root(0));
+            assert!(!self.retained);
+            self.retained = true;
+            Ok(root(1))
+        }
+
+        fn release_root(&mut self, candidate: YieldingRootId) -> Result<(), YieldingResumeFailure> {
+            assert_eq!(candidate, root(1));
+            self.released = true;
+            Ok(())
+        }
+
+        fn roots_equal(
+            &mut self,
+            _left: YieldingRootId,
+            _right: YieldingRootId,
+            _relation: YieldingEquality,
+        ) -> Result<bool, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn root_hash(&mut self, _root: YieldingRootId) -> Result<u64, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn binary_len(
+            &mut self,
+            candidate: YieldingRootId,
+        ) -> Result<Option<usize>, YieldingResumeFailure> {
+            assert!(candidate == root(0) || candidate == root(1));
+            Ok(None)
+        }
+
+        fn copy_binary_window(
+            &mut self,
+            _root: YieldingRootId,
+            _start: usize,
+            _destination: &mut [u8],
+        ) -> Result<bool, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn visit_binary_window(
+            &mut self,
+            _root: YieldingRootId,
+            _start: usize,
+            _len: usize,
+            _visitor: &mut dyn YieldingBinaryWindowVisitor,
+        ) -> Result<bool, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn visit_binary_window_pair(
+            &mut self,
+            _left: YieldingRootId,
+            _left_start: usize,
+            _right: YieldingRootId,
+            _right_start: usize,
+            _len: usize,
+            _visitor: &mut dyn YieldingBinaryWindowPairVisitor,
+        ) -> Result<bool, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn small_integer(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<Option<i64>, YieldingResumeFailure> {
+            unreachable!("bulk drain must bypass per-element small_integer calls")
+        }
+
+        fn install_map_snapshot_step(
+            &mut self,
+            _snapshot: YieldingMapSnapshotId,
+            _accumulator: YieldingRootId,
+        ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_term_plan(
+            &mut self,
+            _plan: dreamvm_term::PreparedTermBuildPlan,
+            local_roots: &[YieldingRootId],
+            target: YieldingBuildTarget,
+        ) -> Result<(), YieldingResumeFailure> {
+            assert!(local_roots.is_empty());
+            assert_eq!(target, YieldingBuildTarget::Return);
+            self.returned = true;
+            Ok(())
+        }
+
+        fn install_return_root(
+            &mut self,
+            _root: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_badarg(&mut self) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+
+        fn install_system_limit(&mut self) -> Result<(), YieldingResumeFailure> {
+            self.system_limited = true;
+            Ok(())
+        }
+
+        fn install_length_badarg(
+            &mut self,
+            _original: YieldingRootId,
+        ) -> Result<(), YieldingResumeFailure> {
+            unreachable!()
+        }
+    }
+
+    fn new_iolist_size_continuation(pending_size_visits: u64) -> ListToBinaryContinuation {
+        ListToBinaryContinuation {
+            source: root(0),
+            top_form: IolistTopForm::Iodata,
+            result_form: IolistResultForm::Size,
+            top_is_binary: false,
+            phase: ListToBinaryPhase::Size,
+            stack: Vec::new(),
+            top_cursor: None,
+            top_cells: 0,
+            top_binary_tail: false,
+            first_head: None,
+            singleton_binary: None,
+            size: 0,
+            pending_size_visits,
+            pending_counts: 0,
+            bit_size: 0,
+            output: Vec::new(),
+            output_bits: 0,
+        }
+    }
+
+    #[test]
+    fn iolist_size_drains_multi_slice_byte_list_with_exact_count_and_reductions() {
+        let slice_bytes = LIST_TO_BINARY_WORK_PER_SLICE / 4; // 8_000 bytes per slice
+        let total_bytes = slice_bytes + 2_000;
+        let mut destination = ByteListSizeDestination {
+            byte_len: total_bytes,
+            offset: 0,
+            retained: false,
+            released: false,
+            returned: false,
+            system_limited: false,
+            drain_calls: 0,
+            pop_calls: 0,
+        };
+        let mut continuation = new_iolist_size_continuation(0);
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        let step = continuation.resume(&mut context).unwrap();
+        assert!(matches!(
+            step,
+            YieldingBifStep::Yielded { reductions } if reductions == 1_000
+        ));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(destination.offset, slice_bytes);
+        assert_eq!(continuation.size, slice_bytes);
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        let step = continuation.resume(&mut context).unwrap();
+        assert!(matches!(
+            step,
+            YieldingBifStep::Complete { reductions } if reductions == 2_001_u32.div_ceil(8)
+        ));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
+        assert_eq!(continuation.size, total_bytes);
+        assert!(destination.returned);
+        assert!(destination.released);
+        assert_eq!(destination.drain_calls, 4);
+        assert_eq!(destination.pop_calls, 1);
+    }
+
+    #[test]
+    fn iolist_size_bulk_drain_preserves_visit_system_limit_bound() {
+        let max_visits = u64::from(u32::MAX) * 8;
+        let mut destination = ByteListSizeDestination {
+            byte_len: 10,
+            offset: 0,
+            retained: false,
+            released: false,
+            returned: false,
+            system_limited: false,
+            drain_calls: 0,
+            pop_calls: 0,
+        };
+        let mut continuation = new_iolist_size_continuation(max_visits - 4);
+        let mut context = YieldingResumeContext::new(&mut destination);
+        let step = continuation.resume(&mut context).unwrap();
+        assert!(matches!(step, YieldingBifStep::Complete { .. }));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Raised);
+        assert!(destination.system_limited);
+        assert_eq!(destination.offset, 4);
     }
 }
