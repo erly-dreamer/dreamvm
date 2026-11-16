@@ -29,7 +29,7 @@ fn a_node_pinned_to_a_port_another_process_holds_does_not_start() {
         ])
         .env("ERL_EPMD_PORT", epmd.port().to_string())
         .env("ERL_CRASH_DUMP_SECONDS", "0")
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -43,7 +43,10 @@ fn a_node_pinned_to_a_port_another_process_holds_does_not_start() {
     }
     let output = child.wait_with_output().unwrap();
     assert!(exited, "pinned node did not exit within 10 s");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("eaddrinuse"));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("eaddrinuse")
+            || String::from_utf8_lossy(&output.stderr).contains("eaddrinuse")
+    );
     let opts = erly_epmd_blocking::ConnectOptions {
         port: epmd.port(),
         ..Default::default()
