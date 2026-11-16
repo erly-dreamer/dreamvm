@@ -106,6 +106,34 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         (result, copy_debit)
     }
 
+    /// Try the non-suspending same-owner send consumer using an already-open
+    /// [`dreamvm_gc::ProcessTermScope`] from the packed interpreter loop.
+    #[doc(hidden)]
+    pub fn try_fitting_owner_local_send_with_scope(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        target: FittingOwnerLocalSendTarget<'_>,
+        message: ExecutionWord,
+        priority: bool,
+    ) -> (FittingOwnerLocalEffectResult, Option<u32>) {
+        let Some(current) = self.current.as_mut() else {
+            return (FittingOwnerLocalEffectResult::Miss, None);
+        };
+        let mut copy_debit = None;
+        let result = self.backend.try_fitting_owner_local_effect(
+            &mut *current.process,
+            scope,
+            current.pid,
+            FittingOwnerLocalEffect::Send {
+                target,
+                message,
+                priority,
+                copy_debit: &mut copy_debit,
+            },
+        );
+        (result, copy_debit)
+    }
+
     /// Lend a selected relationship and its original synchronous result installer.
     /// A miss leaves the original invocation with its owning caller.
     #[doc(hidden)]

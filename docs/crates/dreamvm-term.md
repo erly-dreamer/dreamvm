@@ -290,13 +290,18 @@ from a handle.
 process, table, literal and Rust boundaries. Bounded small compound messages
 whose nodes contain only immediates, floats, internal PIDs, and local
 references may also cross scheduler boundaries in a single compact
-`PortableSmallMessage` allocation, installing directly into the destination
-scope without Fragment manifest tables; graphs that exceed those bounds or
-carry resources, binaries, maps, or external identities use the ordinary
-Fragment session. Under a live `YoungCursor`, persistent and owned Fragment
+`PortableSmallMessage` carrier—storing scalar immediates and immediate pairs
+inline without heap allocation and boxing wider small graphs—installing directly
+into the destination scope without Fragment manifest tables; graphs that exceed
+those bounds or carry resources, binaries, maps, or external identities use the
+ordinary Fragment session. Same-VM `OwnedTermCohort` imports of up to four roles
+use the same nonmoving Young-tail installer before complete-root replacement.
+Under a live `YoungCursor`, persistent and owned Fragment
 tuples whose elements are all immediates copy in one flat pass without frame
-allocation, and immediate `LocalPid` projections read the owner's validated VM
-domain without opening a full segment source. Detached carriers never borrow a process heap
+allocation, immediate `LocalPid` projections read or rebind the owner's
+validated VM domain without opening a full segment source, and immediate-keyed
+ETS and `persistent_term` point probes hash and compare canonical immediate
+words directly. Detached carriers never borrow a process heap
 or running execution word. Cohorts preserve the relationship among payload,
 trace label and other semantic roles during import, cancellation and final
 release.

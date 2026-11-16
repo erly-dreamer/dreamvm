@@ -45,6 +45,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             task.interp.retain_completed_return(value);
             return Ok(None);
         }
+        if let Some(owned) = task
+            .interp
+            .try_take_immediate_completed_return(heap_scope, self.context.state.term_domain_lease())
+        {
+            return Ok(Some(owned));
+        }
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let plan = RootCountPlan::running(
             self.process(),

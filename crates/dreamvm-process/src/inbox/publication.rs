@@ -2353,56 +2353,73 @@ impl PrevalidatedResidentSignalPublication {
             match owned {
                 ResidentSignalOwnedRoots::Cohort(owned) => {
                     let mut owned = Some(owned);
-                    let installer = match heap.prepare_guarded_owned_term_cohort_install(
+                    let fast = heap.try_install_nonmoving_owned_inbox_cohort(
                         lease,
                         &mut owned,
                         |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
                         &mut outputs[..root_count],
-                        admit,
-                    ) {
-                        Ok(installer) => installer,
-                        Err(
-                            ProcessRegionOwnedTermCohortInstallPreparationFailure::Inventory(
-                                failure,
-                            ),
-                        ) => {
-                            return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
-                                failure: ResidentInboxPublicationRetry::Inventory(failure),
-                                recipe: restore_prevalidated_signal(
-                                    credit,
-                                    owned.take().map(ResidentSignalOwnedRoots::Cohort),
-                                    target,
-                                ),
-                            });
+                    );
+                    let commit = match fast {
+                        Ok(Ok(Some(commit))) => commit,
+                        Ok(Ok(None)) => {
+                            let installer = match heap.prepare_guarded_owned_term_cohort_install(
+                                lease,
+                                &mut owned,
+                                |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                                &mut outputs[..root_count],
+                                admit,
+                            ) {
+                                Ok(installer) => installer,
+                                Err(
+                                    ProcessRegionOwnedTermCohortInstallPreparationFailure::Inventory(
+                                        failure,
+                                    ),
+                                ) => {
+                                    return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                                        failure: ResidentInboxPublicationRetry::Inventory(failure),
+                                        recipe: restore_prevalidated_signal(
+                                            credit,
+                                            owned.take().map(ResidentSignalOwnedRoots::Cohort),
+                                            target,
+                                        ),
+                                    });
+                                }
+                                Err(refusal @ (ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure
+                        | ProcessRegionOwnedTermCohortInstallPreparationFailure::EncodeFenced)) => {
+                                    return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
+                                        failure: if matches!(refusal, ProcessRegionOwnedTermCohortInstallPreparationFailure::EncodeFenced) {
+                                    ResidentInboxPublicationRetry::EncodeFenced
+                                } else {
+                                    ResidentInboxPublicationRetry::RootScratchAllocation
+                                },
+                                        recipe: restore_prevalidated_signal(
+                                            credit,
+                                            owned.take().map(ResidentSignalOwnedRoots::Cohort),
+                                            target,
+                                        ),
+                                    });
+                                }
+                                Err(
+                                    ProcessRegionOwnedTermCohortInstallPreparationFailure::TermDomain(_)
+                                    | ProcessRegionOwnedTermCohortInstallPreparationFailure::OwnedTerm(_)
+                                    | ProcessRegionOwnedTermCohortInstallPreparationFailure::OutputArity {
+                                        ..
+                                    },
+                                ) => {
+                                    return Err(ResidentInboxPublicationInstallFailure::SignalPreparation);
+                                }
+                            };
+                            installer
+                                .install()
+                                .map_err(ResidentInboxPublicationInstallFailure::Install)?
                         }
-                        Err(refusal @ (ProcessRegionOwnedTermCohortInstallPreparationFailure::RootScratchAllocationFailure
-                | ProcessRegionOwnedTermCohortInstallPreparationFailure::EncodeFenced)) => {
-                            return Err(ResidentInboxPublicationInstallFailure::RetrySignal {
-                                failure: if matches!(refusal, ProcessRegionOwnedTermCohortInstallPreparationFailure::EncodeFenced) {
-                            ResidentInboxPublicationRetry::EncodeFenced
-                        } else {
-                            ResidentInboxPublicationRetry::RootScratchAllocation
-                        },
-                                recipe: restore_prevalidated_signal(
-                                    credit,
-                                    owned.take().map(ResidentSignalOwnedRoots::Cohort),
-                                    target,
-                                ),
-                            });
-                        }
-                        Err(
-                            ProcessRegionOwnedTermCohortInstallPreparationFailure::TermDomain(_)
-                            | ProcessRegionOwnedTermCohortInstallPreparationFailure::OwnedTerm(_)
-                            | ProcessRegionOwnedTermCohortInstallPreparationFailure::OutputArity {
-                                ..
-                            },
-                        ) => {
+                        Err(_) => {
                             return Err(ResidentInboxPublicationInstallFailure::SignalPreparation);
                         }
+                        Ok(Err(failure)) => {
+                            return Err(ResidentInboxPublicationInstallFailure::Install(failure));
+                        }
                     };
-                    let commit = installer
-                        .install()
-                        .map_err(ResidentInboxPublicationInstallFailure::Install)?;
                     retirement_incident = commit.retirement_incident;
                     credit.literal_area_admissions =
                         dreamvm_gc::ProcessLiteralAreaAdmissionCustody::from_owned(

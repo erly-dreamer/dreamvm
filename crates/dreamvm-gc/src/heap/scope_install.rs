@@ -456,6 +456,51 @@ impl ProcessTermScope<'_> {
         })
     }
 
+    /// Attempt an ordinary owned inbox cohort using only nonmoving tail storage.
+    ///
+    /// A miss retains the original cohort for complete-root guarded installation.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "source qualification and copy refusal preserve distinct original errors"
+    )]
+    pub fn try_install_nonmoving_owned_inbox_cohort<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        owned: &mut Option<OwnedTermCohort>,
+        resolve_atom: impl AtomResolver<Error = ResolveError>,
+        output_slots: &mut [ExecutionWord],
+    ) -> Result<
+        Result<Option<ProcessRegionOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>,
+        dreamvm_term::OwnedTermImportBatchPreparationRejection<ResolveError>,
+    > {
+        if owned.as_ref().map_or(0, OwnedTermCohort::len) != output_slots.len() {
+            return Ok(Ok(None));
+        }
+        if self.is_encode_fenced() {
+            return Ok(Ok(None));
+        }
+        let base = self.policy.region_set_binary_vheap_base();
+        match self
+            .region
+            .owner_mut()
+            .try_install_same_vm_owned_term_cohort(lease, owned, resolve_atom, base, output_slots)?
+        {
+            Ok(Some((report, retirement_incident, literal_area_admissions))) => {
+                self.policy.settle_region_set_install_report(&report);
+                Ok(Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
+                    report,
+                    fragment_words: 0,
+                    fragment_span: None,
+                    retirement_incident,
+                    literal_area_admissions,
+                })))
+            }
+            Ok(None) => Ok(Ok(None)),
+            Err(failure) => Ok(Err(failure)),
+        }
+    }
+
     /// Attempt an ordinary owned inbox batch using only nonmoving tail storage.
     ///
     /// A miss retains the original batch for complete-root guarded installation.

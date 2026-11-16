@@ -110,16 +110,20 @@ pub(crate) fn selected_local_spawn_arguments(
         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
 }
 
-/// Try constructing zero-detach inline spawn arguments directly from the caller heap
-/// when all elements are immediate scalars (Small, Atom, Nil, EmptyTuple) and arity <= 8.
-/// Returns None when any argument requires fragment detach or when arity > 8.
+/// Try constructing inline spawn arguments directly from the caller heap when
+/// `arity <= 8` and at most one element is a non-immediate compound value
+/// (such as `[Fun, []]` in `spawn_monitor(erlang, apply, [Fun, []])`), avoiding
+/// cons-spine Fragment detachment and `select_same_backing_roles` allocation.
 #[cfg(feature = "beam")]
 pub(crate) fn try_fast_local_spawn_arguments(
+    interp: &mut dreamvm_interp::ProcessImpl,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &dreamvm_term::SchedulerTermLease,
     args_word: dreamvm_term::ExecutionWord,
     arity: usize,
 ) -> Option<Vec<dreamvm_term::OwnedTerm>> {
-    use dreamvm_term::{OwnedTerm, RegionSetListItem, RegionSetListVisit};
+    use dreamvm_interp::ResidentCodeMutationRetirement;
+    use dreamvm_term::{DecodedExecutionWord, OwnedTerm, RegionSetResidentListCell};
 
     if arity == 0 {
         if args_word == heap_scope.nil() {
@@ -137,41 +141,58 @@ pub(crate) fn try_fast_local_spawn_arguments(
         return None;
     }
 
-    let visit_result = heap_scope.with_term_ref(args_word, |term| {
-        term.visit_list(arity + 1, |item| match item {
-            RegionSetListItem::Element(head) => {
-                if let Some(val) = head.as_small()
-                    && let Ok(owned) = OwnedTerm::portable_small(val)
-                {
-                    args.push(owned);
-                    return true;
-                }
-                if let Ok(Some(atom)) = head.as_atom() {
-                    args.push(OwnedTerm::portable_atom(atom));
-                    return true;
-                }
-                if head.is_nil() {
-                    args.push(OwnedTerm::portable_nil());
-                    return true;
-                }
-                if let Ok(Some(0)) = head.tuple_arity() {
-                    args.push(OwnedTerm::portable_empty_tuple());
-                    return true;
-                }
-                false
-            }
-            RegionSetListItem::ImproperTail(_) => false,
-        })
-    });
+    let mut cursor_word = args_word;
+    let mut head_word = heap_scope.nil();
+    let mut single_compound: Option<(usize, dreamvm_term::ExecutionWord)> = None;
 
-    match visit_result {
-        Ok(Ok(RegionSetListVisit::Proper { elements }))
-            if elements == arity && args.len() == arity =>
-        {
-            Some(args)
+    for slot_idx in 0..arity {
+        match heap_scope.project_list_cell_into(&mut cursor_word, &mut head_word) {
+            Ok(RegionSetResidentListCell::Cons) => {}
+            _ => return None,
         }
-        _ => None,
+        let decoded = dreamvm_term::execution_word_proof()
+            .classify(head_word)
+            .ok()?;
+        match decoded {
+            DecodedExecutionWord::Small(val) => {
+                args.push(OwnedTerm::portable_small(val).ok()?);
+            }
+            DecodedExecutionWord::Atom(idx) => {
+                let entry = dreamvm_term::atom_registry::resolve(idx)?;
+                args.push(OwnedTerm::portable_atom(entry.atom_index().atom().clone()));
+            }
+            DecodedExecutionWord::Nil => {
+                args.push(OwnedTerm::portable_nil());
+            }
+            DecodedExecutionWord::EmptyTuple => {
+                args.push(OwnedTerm::portable_empty_tuple());
+            }
+            _ => {
+                if single_compound.is_some() {
+                    return None;
+                }
+                single_compound = Some((slot_idx, head_word));
+                args.push(OwnedTerm::portable_nil());
+            }
+        }
     }
+
+    if cursor_word != heap_scope.nil() {
+        return None;
+    }
+
+    if let Some((slot_idx, elem_word)) = single_compound {
+        let mut retirement = None;
+        let detached = heap_scope.detach_owned_term(term_lease, elem_word, &mut retirement);
+        if let Some(cancellation) = retirement {
+            interp.retain_resident_code_mutation_retirement(
+                ResidentCodeMutationRetirement::DetachCancellation(cancellation),
+            );
+        }
+        args[slot_idx] = detached.result.ok()?;
+    }
+
+    Some(args)
 }
 
 /// Select one arbitrary custom DOWN tag by the path the lexical option parser

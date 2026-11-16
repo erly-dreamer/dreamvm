@@ -1627,6 +1627,70 @@ impl ProcessKernel {
         let Some(kind) = self.resident_execution_kind(pid) else {
             return ResidentSignalFoldSliceOutcome::Absent;
         };
+        if kind == ResidentExecutionKind::Beam
+            && !priority
+            && let Ok(down_idx) = self.atom_table.intern("DOWN")
+            && let Ok(process_idx) = self.atom_table.intern("process")
+        {
+            let fast_outcome = {
+                let Ok((state, residents, _absence)) = self.split_resident_gc_owner(pid) else {
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                };
+                let Some(mut lease) = residents
+                    .lease_pid(pid)
+                    .expect("a classified signal-fold owner retains Store authority")
+                else {
+                    return ResidentSignalFoldSliceOutcome::Absent;
+                };
+                let term_lease = state.term_domain_lease();
+                let monitor_ref_clone = monitor_ref.clone();
+                let result = lease
+                    .with_active_beam(|scope| {
+                        let (_task, mut heap_scope, _store_roots, mut resident) =
+                            scope.into_parts();
+                        let Ok(down_atom) = heap_scope.atom(&down_idx) else {
+                            return Ok(None);
+                        };
+                        let Ok(process_atom) = heap_scope.atom(&process_idx) else {
+                            return Ok(None);
+                        };
+                        resident
+                            .process_mut()
+                            .try_fold_nonmoving_resident_down_signal(
+                                request,
+                                false,
+                                monitor_ref_clone,
+                                &mut heap_scope,
+                                term_lease,
+                                down_atom,
+                                process_atom,
+                            )
+                    })
+                    .expect("the classified BEAM signal-fold owner retains its task");
+                let _ = lease.restore_origin();
+                result
+            };
+            match fast_outcome {
+                Ok(Some(priority_insert_count_units)) => {
+                    self.with_resident_mut(pid, |process| {
+                        process.add_signal_count_units(
+                            signal_count_units
+                                + if count_priority_insert {
+                                    priority_insert_count_units
+                                } else {
+                                    0
+                                },
+                        )
+                    });
+                    return ResidentSignalFoldSliceOutcome::Installed {
+                        retirement_incident: false,
+                        priority_insert_count_units,
+                    };
+                }
+                Ok(None) => {}
+                Err(()) => return ResidentSignalFoldSliceOutcome::Retry,
+            }
+        }
         let Some(message_plan) = self
             .with_resident(pid, |process| {
                 process.prepare_resident_signal_fold_message(request)

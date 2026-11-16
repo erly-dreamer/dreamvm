@@ -368,6 +368,42 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         });
         if !emit {
+            let term_lease = self.context.state.term_domain_lease();
+            if (asynchronous.is_some() || child.is_some())
+                && !heap_scope.is_encode_fenced()
+                && let Ok(Some(built)) =
+                    heap_scope.with_young_cursor_built_term(term_lease, |cursor| {
+                        if asynchronous.is_some() {
+                            let reference = reference.as_ref().ok_or(
+                                dreamvm_term::YoungAllocError::Rejected(
+                                    RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                ),
+                            )?;
+                            cursor.alloc_reference(reference)
+                        } else {
+                            let child_pid =
+                                child
+                                    .as_ref()
+                                    .ok_or(dreamvm_term::YoungAllocError::Rejected(
+                                        RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                    ))?;
+                            let pid_word = cursor.alloc_pid(child_pid)?;
+                            if monitored {
+                                let reference = reference.as_ref().ok_or(
+                                    dreamvm_term::YoungAllocError::Rejected(
+                                        RegionSetTermBuildRejection::InvalidBuiltTerm,
+                                    ),
+                                )?;
+                                let ref_word = cursor.alloc_reference(reference)?;
+                                cursor.alloc_tuple_from_slice(&[pid_word, ref_word])
+                            } else {
+                                Ok(pid_word)
+                            }
+                        }
+                    })
+            {
+                return Ok((built, None, None, false));
+            }
             let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, _| {
                 let result = if asynchronous.is_some() {
                     let reference =
@@ -985,7 +1021,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .direct_bif_argument_word(call, request.args_argument)
             && let Some(fast_args) =
                 crate::process_kernel::introspect::try_fast_local_spawn_arguments(
+                    &mut task.interp,
                     heap_scope,
+                    term_lease,
                     args_word,
                     request.arity,
                 ) {
@@ -1572,7 +1610,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let args_word = task.interp.direct_bif_argument_word(call, args_argument)?;
             if let Some(fast_args) =
                 crate::process_kernel::introspect::try_fast_local_spawn_arguments(
-                    heap_scope, args_word, arity,
+                    &mut task.interp,
+                    heap_scope,
+                    term_lease,
+                    args_word,
+                    arity,
                 )
             {
                 (fast_args, None)

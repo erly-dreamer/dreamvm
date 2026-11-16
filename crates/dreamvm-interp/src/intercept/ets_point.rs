@@ -2507,82 +2507,61 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         operation: ResidentPersistentTermOperation,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        const SEMANTIC_SLICE_WORK: usize = 64;
-        const MAX_CANDIDATES: usize = 16;
-
         let context = self.proc_ctx.as_deref()?;
         let table = context.persistent_term_table?;
         let terms = context.term_context?;
+        let atom_table = context.atom_table;
         let key_word = *self.process.x_regs.first()?;
         let default_word = if operation == ResidentPersistentTermOperation::GetDefault {
             Some(*self.process.x_regs.get(1)?)
         } else {
             None
         };
-
-        let (exact_hash, _hash_work) = with_selected_resident_term(terms, key_word, |key| {
-            key.try_exact_hash_bounded(SEMANTIC_SLICE_WORK)
-                .map_err(|_| ())
-        })
-        .ok()??;
-
-        let resolved: Option<dreamvm_term::ExecutionWord> = table
-            .with_borrowed_candidates(
-                exact_hash,
-                |candidates| -> Option<Option<dreamvm_term::ExecutionWord>> {
-                    let len = candidates.len();
-                    if len > MAX_CANDIDATES {
-                        return None;
-                    }
-                    if len == 0 {
-                        return Some(None);
-                    }
-                    let matched_idx = with_selected_resident_term(terms, key_word, |key| {
-                        for idx in 0..len {
-                            let Some((equal, _work)) = candidates
-                                .compare_candidate_key_bounded(
-                                    idx,
-                                    &key,
-                                    |atom| context.atom_table.existing(atom.as_str()),
-                                    SEMANTIC_SLICE_WORK,
-                                )
-                                .map_err(|_| ())?
-                            else {
-                                return Ok(None);
-                            };
-                            if equal {
-                                return Ok(Some(Some(idx)));
-                            }
-                        }
-                        Ok(Some(None))
-                    })
-                    .ok()??;
-                    match matched_idx {
-                        None => Some(None),
-                        Some(idx) => {
-                            let word = terms.with_current_scope(|scope| {
-                                candidates
-                                    .materialize_candidate_value(idx, scope.segment(), |atom| {
-                                        context.atom_table.existing(atom.as_str())
-                                    })
-                                    .ok()
-                                    .flatten()
-                            })?;
-                            Some(Some(word))
-                        }
-                    }
-                },
+        let mut domain_qualified = false;
+        let result_word = terms.with_current_scope(|scope| {
+            try_persistent_term_get_in_scope(
+                table,
+                atom_table,
+                scope,
+                &mut domain_qualified,
+                key_word,
+                default_word,
             )
-            .ok()??;
-
-        let result_word = match resolved {
-            Some(word) => word,
-            None => default_word?,
-        };
+        })?;
         if let Err(err) = self.process.write_process_word(Register::X(0), result_word) {
             return Some(Err(err));
         }
         Some(self.advance_after_intercept(is_tail))
+    }
+
+    /// Packed-burst variant of [`Self::try_inline_persistent_term_get`] using
+    /// the already-open [`dreamvm_gc::ProcessTermScope`].
+    pub(crate) fn try_packed_persistent_term_get_with_scope(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        domain_qualified: &mut bool,
+        arity: u32,
+    ) -> Option<dreamvm_term::ExecutionWord> {
+        if self.process.cold.resident_persistent_term.is_some() {
+            return None;
+        }
+        let default_word = match arity {
+            1 => None,
+            2 => Some(*self.process.x_regs.get(1)?),
+            _ => return None,
+        };
+        let context = self.proc_ctx.as_deref()?;
+        let table = context.persistent_term_table?;
+        let atom_table = context.atom_table;
+        let key_word = *self.process.x_regs.first()?;
+        try_persistent_term_get_in_scope(
+            table,
+            atom_table,
+            scope,
+            domain_qualified,
+            key_word,
+            default_word,
+        )
     }
 
     /// Execute a bounded `ets:lookup/2`, `ets:member/2`, or `ets:lookup_element/3,4`
@@ -2597,29 +2576,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         registry: &Arc<ResidentEtsRegistry>,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        const SEMANTIC_SLICE_WORK: usize = 64;
-        const MAX_INLINE_OBJECTS: usize = 16;
-
         let context = self.proc_ctx.as_deref()?;
         let terms = context.term_context?;
+        let atom_table = context.atom_table;
         let locator_word = *self.process.x_regs.first()?;
         let key_word = *self.process.x_regs.get(1)?;
-        let element_index = if matches!(
+        let pos_word = matches!(
             operation,
             ResidentEtsOperation::LookupElement | ResidentEtsOperation::LookupElementDefault
-        ) {
-            let pos_word = *self.process.x_regs.get(2)?;
-            let pos = with_selected_resident_term(terms, pos_word, |position| {
-                Ok(position
-                    .as_small()
-                    .and_then(|p| usize::try_from(p).ok())
-                    .filter(|p| *p > 0))
-            })
-            .ok()??;
-            Some(pos - 1)
-        } else {
-            None
-        };
+        )
+        .then(|| self.process.x_regs.get(2).copied())
+        .flatten();
         let default_word = if operation == ResidentEtsOperation::LookupElementDefault {
             Some(*self.process.x_regs.get(3)?)
         } else {
@@ -2631,336 +2598,581 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             return None;
         }
         let mut trial_virt = self.process.virtual_reduction_adjustment;
+        let mut domain_qualified = false;
+        let pid = &self.process.pid;
+        let ets_super_user = self.process.ets_super_user;
+        let nil_word = self.process.nil_word;
 
-        enum LookupRead {
-            Member(bool),
-            LookupEmpty,
-            Word(dreamvm_term::ExecutionWord),
-            LookupBuilt {
-                word: dreamvm_term::ExecutionWord,
-                live_objects: usize,
-            },
+        let word = terms.with_current_scope(|scope| {
+            try_ets_point_read_in_scope(
+                registry,
+                atom_table,
+                scope,
+                &mut domain_qualified,
+                pid,
+                ets_super_user,
+                nil_word,
+                operation,
+                locator_word,
+                key_word,
+                pos_word,
+                default_word,
+                &mut trial_fcalls,
+                &mut trial_virt,
+            )
+        })?;
+
+        self.process.fcalls = trial_fcalls;
+        self.process.virtual_reduction_adjustment = trial_virt;
+        if let Err(err) = self.process.write_process_word(Register::X(0), word) {
+            return Some(Err(err));
         }
+        Some(self.advance_after_intercept(is_tail))
+    }
 
-        let read = {
-            let directory = registry.read_directory();
-            let table = with_selected_resident_term(terms, locator_word, |locator| {
-                if let Some(name) = locator.as_atom().map_err(|_| ())? {
-                    return Ok(directory.resolve_name(&name));
-                }
-                if let Some(table) = locator
-                    .with_magic_ref(|identity, payload| directory.resolve_tid(identity, payload))
-                    .map_err(|_| ())?
-                {
-                    return Ok(table);
-                }
-                Ok(None)
-            })
-            .ok()??;
-            let allowed = self.process.ets_super_user
-                || matches!(
-                    table.access(),
-                    dreamvm_ets::AccessMode::Public | dreamvm_ets::AccessMode::Protected
-                )
-                || table.owner() == self.process.pid;
-            if !allowed {
-                return None;
-            }
-            let bag = matches!(
-                table.table_type(),
-                dreamvm_ets::TableType::Bag | dreamvm_ets::TableType::DuplicateBag
-            );
+    /// Packed-burst variant of [`Self::try_inline_ets_point_read`] using the
+    /// already-open [`dreamvm_gc::ProcessTermScope`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_packed_ets_point_read_with_scope(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        domain_qualified: &mut bool,
+        point_kind: u8,
+        arity: u32,
+        trial_fcalls: &mut i32,
+        trial_virt: &mut i64,
+    ) -> Option<dreamvm_term::ExecutionWord> {
+        if self.process.resident_ets.is_some() {
+            return None;
+        }
+        let operation = match (point_kind, arity) {
+            (1, 2) => ResidentEtsOperation::Lookup,
+            (2, 2) => ResidentEtsOperation::Member,
+            (3, 3) => ResidentEtsOperation::LookupElement,
+            (4, 4) => ResidentEtsOperation::LookupElementDefault,
+            _ => return None,
+        };
+        let context = self.proc_ctx.as_deref()?;
+        let registry = context.resident_ets_registry?;
+        let atom_table = context.atom_table;
+        let locator_word = *self.process.x_regs.first()?;
+        let key_word = *self.process.x_regs.get(1)?;
+        let pos_word = matches!(
+            operation,
+            ResidentEtsOperation::LookupElement | ResidentEtsOperation::LookupElementDefault
+        )
+        .then(|| self.process.x_regs.get(2).copied())
+        .flatten();
+        let default_word = if operation == ResidentEtsOperation::LookupElementDefault {
+            Some(*self.process.x_regs.get(3)?)
+        } else {
+            None
+        };
+        try_ets_point_read_in_scope(
+            registry,
+            atom_table,
+            scope,
+            domain_qualified,
+            &self.process.pid,
+            self.process.ets_super_user,
+            self.process.nil_word,
+            operation,
+            locator_word,
+            key_word,
+            pos_word,
+            default_word,
+            trial_fcalls,
+            trial_virt,
+        )
+    }
+}
 
-            if let Some(hash_table) = table.hash() {
-                let (hash, hash_work) = with_selected_resident_term(terms, key_word, |key| {
-                    key.try_exact_hash_bounded(SEMANTIC_SLICE_WORK)
-                        .map_err(|_| ())
-                })
-                .ok()??;
-                crate::resident::lexical::charge_lexical_semantic_work(
-                    &mut trial_fcalls,
-                    &mut trial_virt,
-                    hash_work,
-                );
+#[inline]
+fn qualify_scope_word(
+    scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    domain_qualified: &mut bool,
+    word: dreamvm_term::ExecutionWord,
+) -> bool {
+    let proof = dreamvm_term::execution_word_proof();
+    if proof.is_small_or_nil(word) {
+        return true;
+    }
+    if *domain_qualified
+        && (proof
+            .try_atom_index(word)
+            .is_some_and(|idx| dreamvm_term::atom_registry::resolve(idx).is_some())
+            || proof.is_public_non_atom_immediate(word))
+    {
+        return true;
+    }
+    if scope.owner_lexical_class(word).is_ok_and(|c| c.is_ok()) {
+        *domain_qualified = true;
+        true
+    } else {
+        false
+    }
+}
 
-                hash_table
-                    .with_borrowed_candidates(hash, |candidates| -> Option<LookupRead> {
-                        let candidate_count = candidates.candidate_count();
-                        if candidate_count > MAX_INLINE_OBJECTS {
-                            return None;
-                        }
-                        let mut matched: Option<(usize, usize)> = None;
-                        if candidate_count > 0 {
-                            let compared = with_selected_resident_term(terms, key_word, |key| {
-                                for idx in 0..candidate_count {
-                                    if trial_fcalls <= 0 {
-                                        return Ok(None);
-                                    }
-                                    let Some((equal, live_objects, cmp_work)) = candidates
-                                        .compare_candidate_key_bounded(
-                                            idx,
-                                            &key,
-                                            SEMANTIC_SLICE_WORK,
-                                        )
-                                        .map_err(|_| ())?
-                                    else {
-                                        return Ok(None);
-                                    };
-                                    crate::resident::lexical::charge_lexical_semantic_work(
-                                        &mut trial_fcalls,
-                                        &mut trial_virt,
-                                        cmp_work,
-                                    );
-                                    if equal {
-                                        return Ok(Some(Some((idx, live_objects))));
-                                    }
-                                }
-                                Ok(Some(None))
-                            })
-                            .ok()??;
-                            matched = compared;
-                        }
-                        match (operation, matched) {
-                            (ResidentEtsOperation::Member, m) => {
-                                Some(LookupRead::Member(m.is_some()))
-                            }
-                            (ResidentEtsOperation::Lookup, None) => Some(LookupRead::LookupEmpty),
-                            (ResidentEtsOperation::Lookup, Some((candidate_idx, live_objects))) => {
-                                if live_objects == 0 || live_objects > MAX_INLINE_OBJECTS {
-                                    return None;
-                                }
-                                let obj_reds = i32::try_from(live_objects).ok()?;
-                                if trial_fcalls < obj_reds {
-                                    return None;
-                                }
-                                let word = terms
-                                    .with_young_cursor(|cursor| {
-                                        candidates.copy_candidate_bucket_in_young_cursor(
-                                            candidate_idx,
-                                            cursor,
-                                        )
-                                    })
-                                    .ok()??;
-                                Some(LookupRead::LookupBuilt { word, live_objects })
-                            }
-                            (ResidentEtsOperation::LookupElement, None) => None,
-                            (ResidentEtsOperation::LookupElementDefault, None) => {
-                                Some(LookupRead::Word(default_word?))
-                            }
-                            (
-                                ResidentEtsOperation::LookupElement
-                                | ResidentEtsOperation::LookupElementDefault,
-                                Some((candidate_idx, live_objects)),
-                            ) => {
-                                if live_objects == 0 || live_objects > MAX_INLINE_OBJECTS {
-                                    return None;
-                                }
-                                let obj_reds = i32::try_from(live_objects).ok()?;
-                                if trial_fcalls < obj_reds {
-                                    return None;
-                                }
-                                let idx = element_index?;
-                                let word = terms
-                                    .with_young_cursor(|cursor| {
-                                        candidates.copy_candidate_element_in_young_cursor(
-                                            candidate_idx,
-                                            idx,
-                                            !bag,
-                                            cursor,
-                                        )
-                                    })
-                                    .ok()???;
-                                Some(LookupRead::LookupBuilt { word, live_objects })
-                            }
-                            _ => None,
-                        }
+fn try_persistent_term_get_in_scope(
+    table: &dreamvm_persistent_term::PersistentTermTable,
+    atom_table: &dreamvm_atom_table::AtomTable,
+    scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    domain_qualified: &mut bool,
+    key_word: dreamvm_term::ExecutionWord,
+    default_word: Option<dreamvm_term::ExecutionWord>,
+) -> Option<dreamvm_term::ExecutionWord> {
+    const SEMANTIC_SLICE_WORK: usize = 64;
+    const MAX_CANDIDATES: usize = 16;
+
+    if !qualify_scope_word(scope, domain_qualified, key_word) {
+        return None;
+    }
+    if let Some(def) = default_word
+        && !qualify_scope_word(scope, domain_qualified, def)
+    {
+        return None;
+    }
+
+    let (exact_hash, key_is_immediate) =
+        match dreamvm_term::RegionSetTermRef::try_exact_hash_immediate_word(key_word).ok()? {
+            Some((hash, _work)) => (hash, true),
+            None => {
+                let (hash, _work) = scope
+                    .with_term_ref(key_word, |key| {
+                        key.try_exact_hash_bounded(SEMANTIC_SLICE_WORK)
                     })
-                    .ok()??
-            } else if let Some(ordered_table) = table.ordered() {
-                enum ScalarProbeKey {
-                    Small(i64),
-                    Atom(erly_symbols::Atom),
-                }
-                let probe = with_selected_resident_term(terms, key_word, |key| {
-                    if let Some(v) = key.as_small() {
-                        return Ok(Some(ScalarProbeKey::Small(v)));
-                    }
-                    if let Some(atom) = key.as_atom().map_err(|_| ())? {
-                        return Ok(Some(ScalarProbeKey::Atom(atom)));
-                    }
-                    Ok(None)
-                })
-                .ok()??;
-                let fcalls_cell = core::cell::Cell::new(trial_fcalls);
-                let virt_cell = core::cell::Cell::new(trial_virt);
-                let outcome = ordered_table
-                    .with_borrowed_lookup(
-                        |node_key| -> Result<Option<core::cmp::Ordering>, ()> {
-                            let mut cur_fcalls = fcalls_cell.get();
-                            if cur_fcalls <= 0 {
-                                return Ok(None);
-                            }
-                            let (ordering, work) = match (
-                                &probe,
-                                node_key.as_portable_small(),
-                                node_key.as_portable_atom(),
-                            ) {
-                                (ScalarProbeKey::Small(p), Some(n), _) => (p.cmp(&n), 1),
-                                (ScalarProbeKey::Small(_), None, Some(_)) => {
-                                    (core::cmp::Ordering::Less, 1)
-                                }
-                                (ScalarProbeKey::Atom(_), Some(_), _) => {
-                                    (core::cmp::Ordering::Greater, 1)
-                                }
-                                (ScalarProbeKey::Atom(p), None, Some(n)) => {
-                                    let p_str = p.as_str();
-                                    let n_str = n.as_str();
-                                    let chunks = p_str.len().min(n_str.len()) / 32 + 1;
-                                    (p_str.cmp(n_str), chunks)
-                                }
-                                _ => return Ok(None),
-                            };
-                            let mut cur_virt = virt_cell.get();
-                            crate::resident::lexical::charge_lexical_semantic_work(
-                                &mut cur_fcalls,
-                                &mut cur_virt,
-                                work,
-                            );
-                            fcalls_cell.set(cur_fcalls);
-                            virt_cell.set(cur_virt);
-                            Ok(Some(ordering))
-                        },
-                        |_node_key, objects| -> Result<Option<LookupRead>, ()> {
-                            let cur_fcalls = fcalls_cell.get();
-                            let live_objects = objects.len();
-                            match operation {
-                                ResidentEtsOperation::Member => {
-                                    Ok(Some(LookupRead::Member(live_objects > 0)))
-                                }
-                                ResidentEtsOperation::Lookup => {
-                                    if live_objects == 0 || live_objects > MAX_INLINE_OBJECTS {
-                                        return Ok(None);
-                                    }
-                                    let Some(obj_reds) = i32::try_from(live_objects).ok() else {
-                                        return Ok(None);
-                                    };
-                                    if cur_fcalls < obj_reds {
-                                        return Ok(None);
-                                    }
-                                    let Some(word) = terms
-                                        .with_young_cursor(|cursor| {
-                                            cursor.copy_owned_bucket(objects)
-                                        })
-                                        .map_err(|_| ())?
-                                    else {
-                                        return Ok(None);
-                                    };
-                                    Ok(Some(LookupRead::LookupBuilt { word, live_objects }))
-                                }
-                                ResidentEtsOperation::LookupElement
-                                | ResidentEtsOperation::LookupElementDefault => {
-                                    if live_objects == 0 || live_objects > MAX_INLINE_OBJECTS {
-                                        return Ok(None);
-                                    }
-                                    let Some(obj_reds) = i32::try_from(live_objects).ok() else {
-                                        return Ok(None);
-                                    };
-                                    if cur_fcalls < obj_reds {
-                                        return Ok(None);
-                                    }
-                                    let Some(idx) = element_index else {
-                                        return Ok(None);
-                                    };
-                                    let Some(Some(word)) = terms
-                                        .with_young_cursor(|cursor| {
-                                            cursor.copy_owned_tuple_element(objects, idx, !bag)
-                                        })
-                                        .map_err(|_| ())?
-                                    else {
-                                        return Ok(None);
-                                    };
-                                    Ok(Some(LookupRead::LookupBuilt { word, live_objects }))
-                                }
-                                _ => Ok(None),
-                            }
-                        },
-                    )
-                    .ok()?;
-                trial_fcalls = fcalls_cell.get();
-                trial_virt = virt_cell.get();
-                match outcome {
-                    dreamvm_ets::ResidentEtsOrderedBorrowedLookup::Fallback => return None,
-                    dreamvm_ets::ResidentEtsOrderedBorrowedLookup::Decided(Some(Some(read))) => {
-                        read
-                    }
-                    dreamvm_ets::ResidentEtsOrderedBorrowedLookup::Decided(Some(None)) => {
-                        return None;
-                    }
-                    dreamvm_ets::ResidentEtsOrderedBorrowedLookup::Decided(None) => match operation
-                    {
-                        ResidentEtsOperation::Member => LookupRead::Member(false),
-                        ResidentEtsOperation::Lookup => LookupRead::LookupEmpty,
-                        ResidentEtsOperation::LookupElement => return None,
-                        ResidentEtsOperation::LookupElementDefault => {
-                            LookupRead::Word(default_word?)
-                        }
-                        _ => return None,
-                    },
-                }
-            } else {
-                return None;
+                    .ok()?
+                    .ok()??;
+                (hash, false)
             }
         };
 
-        match read {
-            LookupRead::Member(present) => {
-                let word = context
-                    .atom_table
-                    .existing_bool(present)
-                    .and_then(|atom| terms.atom_word(atom).ok())
-                    .or_else(|| {
-                        context
-                            .atom_table
-                            .existing(if present { "true" } else { "false" })
-                            .and_then(|atom| terms.atom_word(&atom).ok())
-                    })?;
-                self.process.fcalls = trial_fcalls;
-                self.process.virtual_reduction_adjustment = trial_virt;
-                if let Err(err) = self.process.write_process_word(Register::X(0), word) {
-                    return Some(Err(err));
+    let resolved: Option<dreamvm_term::ExecutionWord> = table
+        .with_borrowed_candidates(
+            exact_hash,
+            |candidates| -> Option<Option<dreamvm_term::ExecutionWord>> {
+                let len = candidates.len();
+                if len > MAX_CANDIDATES {
+                    return None;
                 }
-                Some(self.advance_after_intercept(is_tail))
-            }
-            LookupRead::LookupEmpty => {
-                let nil = self.process.nil_word;
-                self.process.fcalls = trial_fcalls;
-                self.process.virtual_reduction_adjustment = trial_virt;
-                if let Err(err) = self.process.write_process_word(Register::X(0), nil) {
-                    return Some(Err(err));
+                if len == 0 {
+                    return Some(None);
                 }
-                Some(self.advance_after_intercept(is_tail))
-            }
-            LookupRead::Word(word) => {
-                self.process.fcalls = trial_fcalls;
-                self.process.virtual_reduction_adjustment = trial_virt;
-                if let Err(err) = self.process.write_process_word(Register::X(0), word) {
-                    return Some(Err(err));
+                let matched_idx = if key_is_immediate {
+                    let mut found = None;
+                    for idx in 0..len {
+                        let (equal, _work) = candidates
+                            .compare_candidate_immediate_key(idx, key_word, |atom| {
+                                atom_table.existing(atom.as_str())
+                            })
+                            .ok()??;
+                        if equal {
+                            found = Some(idx);
+                            break;
+                        }
+                    }
+                    found
+                } else {
+                    scope
+                        .with_term_ref(key_word, |key| {
+                            for idx in 0..len {
+                                let (equal, _work) = candidates
+                                    .compare_candidate_key_bounded(
+                                        idx,
+                                        &key,
+                                        |atom| atom_table.existing(atom.as_str()),
+                                        SEMANTIC_SLICE_WORK,
+                                    )
+                                    .ok()??;
+                                if equal {
+                                    return Some(Some(idx));
+                                }
+                            }
+                            Some(None)
+                        })
+                        .ok()??
+                };
+                match matched_idx {
+                    None => Some(None),
+                    Some(idx) => {
+                        let word = candidates
+                            .materialize_candidate_value(idx, scope.segment(), |atom| {
+                                atom_table.existing(atom.as_str())
+                            })
+                            .ok()
+                            .flatten()?;
+                        Some(Some(word))
+                    }
                 }
-                Some(self.advance_after_intercept(is_tail))
+            },
+        )
+        .ok()??;
+
+    match resolved {
+        Some(word) => Some(word),
+        None => default_word,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_ets_point_read_in_scope(
+    registry: &Arc<ResidentEtsRegistry>,
+    atom_table: &dreamvm_atom_table::AtomTable,
+    scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    domain_qualified: &mut bool,
+    pid: &Pid,
+    ets_super_user: bool,
+    nil_word: dreamvm_term::ExecutionWord,
+    operation: ResidentEtsOperation,
+    locator_word: dreamvm_term::ExecutionWord,
+    key_word: dreamvm_term::ExecutionWord,
+    pos_word: Option<dreamvm_term::ExecutionWord>,
+    default_word: Option<dreamvm_term::ExecutionWord>,
+    trial_fcalls: &mut i32,
+    trial_virt: &mut i64,
+) -> Option<dreamvm_term::ExecutionWord> {
+    const SEMANTIC_SLICE_WORK: usize = 64;
+    const MAX_INLINE_OBJECTS: usize = 16;
+
+    if *trial_fcalls <= 0 {
+        return None;
+    }
+    if !qualify_scope_word(scope, domain_qualified, locator_word)
+        || !qualify_scope_word(scope, domain_qualified, key_word)
+    {
+        return None;
+    }
+    if let Some(def) = default_word
+        && !qualify_scope_word(scope, domain_qualified, def)
+    {
+        return None;
+    }
+    let proof = dreamvm_term::execution_word_proof();
+    let element_index = if matches!(
+        operation,
+        ResidentEtsOperation::LookupElement | ResidentEtsOperation::LookupElementDefault
+    ) {
+        let pos = proof
+            .try_small(pos_word?)
+            .and_then(|p| usize::try_from(p).ok())
+            .filter(|p| *p > 0)?;
+        Some(pos - 1)
+    } else {
+        None
+    };
+
+    enum LookupRead {
+        Member(bool),
+        LookupEmpty,
+        Word(dreamvm_term::ExecutionWord),
+        LookupBuilt {
+            word: dreamvm_term::ExecutionWord,
+            live_objects: usize,
+        },
+    }
+
+    let read = {
+        let directory = registry.read_directory();
+        let table = if let Some(atom_idx) = proof.try_atom_index(locator_word) {
+            let entry = dreamvm_term::atom_registry::resolve(atom_idx)?;
+            directory.resolve_name(entry.atom_index().atom())?
+        } else {
+            scope
+                .with_term_ref(locator_word, |locator| {
+                    locator
+                        .with_magic_ref(|identity, payload| {
+                            directory.resolve_tid(identity, payload)
+                        })
+                        .ok()
+                        .flatten()
+                        .flatten()
+                })
+                .ok()??
+        };
+        let allowed = ets_super_user
+            || matches!(
+                table.access(),
+                dreamvm_ets::AccessMode::Public | dreamvm_ets::AccessMode::Protected
+            )
+            || table.owner() == *pid;
+        if !allowed {
+            return None;
+        }
+        let bag = matches!(
+            table.table_type(),
+            dreamvm_ets::TableType::Bag | dreamvm_ets::TableType::DuplicateBag
+        );
+
+        if let Some(hash_table) = table.hash() {
+            let (hash, hash_work, key_is_immediate) =
+                match dreamvm_term::RegionSetTermRef::try_exact_hash_immediate_word(key_word)
+                    .ok()?
+                {
+                    Some((h, w)) => (h, w, true),
+                    None => {
+                        let (h, w) = scope
+                            .with_term_ref(key_word, |key| {
+                                key.try_exact_hash_bounded(SEMANTIC_SLICE_WORK)
+                            })
+                            .ok()?
+                            .ok()??;
+                        (h, w, false)
+                    }
+                };
+            crate::resident::lexical::charge_lexical_semantic_work(
+                trial_fcalls,
+                trial_virt,
+                hash_work,
+            );
+
+            hash_table
+                .with_borrowed_candidates(hash, |candidates| -> Option<LookupRead> {
+                    let candidate_count = candidates.candidate_count();
+                    if candidate_count > MAX_INLINE_OBJECTS {
+                        return None;
+                    }
+                    let mut matched: Option<(usize, usize)> = None;
+                    if candidate_count > 0 {
+                        if key_is_immediate {
+                            for idx in 0..candidate_count {
+                                if *trial_fcalls <= 0 {
+                                    return None;
+                                }
+                                let (equal, live_objects, cmp_work) = candidates
+                                    .compare_candidate_immediate_key(idx, key_word)
+                                    .ok()??;
+                                crate::resident::lexical::charge_lexical_semantic_work(
+                                    trial_fcalls,
+                                    trial_virt,
+                                    cmp_work,
+                                );
+                                if equal {
+                                    matched = Some((idx, live_objects));
+                                    break;
+                                }
+                            }
+                        } else {
+                            let compared = scope
+                                .with_term_ref(key_word, |key| {
+                                    for idx in 0..candidate_count {
+                                        if *trial_fcalls <= 0 {
+                                            return None;
+                                        }
+                                        let (equal, live_objects, cmp_work) = candidates
+                                            .compare_candidate_key_bounded(
+                                                idx,
+                                                &key,
+                                                SEMANTIC_SLICE_WORK,
+                                            )
+                                            .ok()??;
+                                        crate::resident::lexical::charge_lexical_semantic_work(
+                                            trial_fcalls,
+                                            trial_virt,
+                                            cmp_work,
+                                        );
+                                        if equal {
+                                            return Some(Some((idx, live_objects)));
+                                        }
+                                    }
+                                    Some(None)
+                                })
+                                .ok()??;
+                            matched = compared;
+                        }
+                    }
+                    match (operation, matched) {
+                        (ResidentEtsOperation::Member, m) => Some(LookupRead::Member(m.is_some())),
+                        (ResidentEtsOperation::Lookup, None) => Some(LookupRead::LookupEmpty),
+                        (ResidentEtsOperation::Lookup, Some((candidate_idx, live_objects))) => {
+                            if live_objects == 0 || live_objects > MAX_INLINE_OBJECTS {
+                                return None;
+                            }
+                            let obj_reds = i32::try_from(live_objects).ok()?;
+                            if *trial_fcalls < obj_reds {
+                                return None;
+                            }
+                            let word = scope
+                                .with_young_cursor(|cursor| {
+                                    candidates.copy_candidate_bucket_in_young_cursor(
+                                        candidate_idx,
+                                        cursor,
+                                    )
+                                })
+                                .ok()??;
+                            Some(LookupRead::LookupBuilt { word, live_objects })
+                        }
+                        (ResidentEtsOperation::LookupElement, None) => None,
+                        (ResidentEtsOperation::LookupElementDefault, None) => {
+                            Some(LookupRead::Word(default_word?))
+                        }
+                        (
+                            ResidentEtsOperation::LookupElement
+                            | ResidentEtsOperation::LookupElementDefault,
+                            Some((candidate_idx, live_objects)),
+                        ) => {
+                            if live_objects == 0 || live_objects > MAX_INLINE_OBJECTS {
+                                return None;
+                            }
+                            let obj_reds = i32::try_from(live_objects).ok()?;
+                            if *trial_fcalls < obj_reds {
+                                return None;
+                            }
+                            let idx = element_index?;
+                            let word = scope
+                                .with_young_cursor(|cursor| {
+                                    candidates.copy_candidate_element_in_young_cursor(
+                                        candidate_idx,
+                                        idx,
+                                        !bag,
+                                        cursor,
+                                    )
+                                })
+                                .ok()???;
+                            Some(LookupRead::LookupBuilt { word, live_objects })
+                        }
+                        _ => None,
+                    }
+                })
+                .ok()??
+        } else if let Some(ordered_table) = table.ordered() {
+            enum ScalarProbeKey<'atom> {
+                Small(i64),
+                Atom(&'atom erly_symbols::Atom),
             }
-            LookupRead::LookupBuilt { word, live_objects } => {
-                crate::resident::lexical::charge_lexical_semantic_work(
-                    &mut trial_fcalls,
-                    &mut trial_virt,
-                    live_objects,
-                );
-                self.process.fcalls = trial_fcalls;
-                self.process.virtual_reduction_adjustment = trial_virt;
-                if let Err(err) = self.process.write_process_word(Register::X(0), word) {
-                    return Some(Err(err));
-                }
-                Some(self.advance_after_intercept(is_tail))
+            let probe = if let Some(v) = proof.try_small(key_word) {
+                ScalarProbeKey::Small(v)
+            } else if let Some(atom_idx) = proof.try_atom_index(key_word) {
+                let entry = dreamvm_term::atom_registry::resolve(atom_idx)?;
+                ScalarProbeKey::Atom(entry.atom_index().atom())
+            } else {
+                return None;
+            };
+            let fcalls_cell = core::cell::Cell::new(*trial_fcalls);
+            let virt_cell = core::cell::Cell::new(*trial_virt);
+            let outcome = ordered_table
+                .with_borrowed_lookup(
+                    |node_key| -> Result<Option<core::cmp::Ordering>, ()> {
+                        let mut cur_fcalls = fcalls_cell.get();
+                        if cur_fcalls <= 0 {
+                            return Ok(None);
+                        }
+                        let (ordering, work) = match (
+                            &probe,
+                            node_key.as_portable_small(),
+                            node_key.as_portable_atom(),
+                        ) {
+                            (ScalarProbeKey::Small(p), Some(n), _) => (p.cmp(&n), 1),
+                            (ScalarProbeKey::Small(_), None, Some(_)) => {
+                                (core::cmp::Ordering::Less, 1)
+                            }
+                            (ScalarProbeKey::Atom(_), Some(_), _) => {
+                                (core::cmp::Ordering::Greater, 1)
+                            }
+                            (ScalarProbeKey::Atom(p), None, Some(n)) => {
+                                let p_str = p.as_str();
+                                let n_str = n.as_str();
+                                let chunks = p_str.len().min(n_str.len()) / 32 + 1;
+                                (p_str.cmp(n_str), chunks)
+                            }
+                            _ => return Ok(None),
+                        };
+                        let mut cur_virt = virt_cell.get();
+                        crate::resident::lexical::charge_lexical_semantic_work(
+                            &mut cur_fcalls,
+                            &mut cur_virt,
+                            work,
+                        );
+                        fcalls_cell.set(cur_fcalls);
+                        virt_cell.set(cur_virt);
+                        Ok(Some(ordering))
+                    },
+                    |_node_key, objects| -> Result<Option<LookupRead>, ()> {
+                        let cur_fcalls = fcalls_cell.get();
+                        let live_objects = objects.len();
+                        match operation {
+                            ResidentEtsOperation::Member => {
+                                Ok(Some(LookupRead::Member(live_objects > 0)))
+                            }
+                            ResidentEtsOperation::Lookup => {
+                                if live_objects == 0 || live_objects > MAX_INLINE_OBJECTS {
+                                    return Ok(None);
+                                }
+                                let Some(obj_reds) = i32::try_from(live_objects).ok() else {
+                                    return Ok(None);
+                                };
+                                if cur_fcalls < obj_reds {
+                                    return Ok(None);
+                                }
+                                let Some(word) = scope
+                                    .with_young_cursor(|cursor| cursor.copy_owned_bucket(objects))
+                                    .map_err(|_| ())?
+                                else {
+                                    return Ok(None);
+                                };
+                                Ok(Some(LookupRead::LookupBuilt { word, live_objects }))
+                            }
+                            ResidentEtsOperation::LookupElement
+                            | ResidentEtsOperation::LookupElementDefault => {
+                                if live_objects == 0 || live_objects > MAX_INLINE_OBJECTS {
+                                    return Ok(None);
+                                }
+                                let Some(obj_reds) = i32::try_from(live_objects).ok() else {
+                                    return Ok(None);
+                                };
+                                if cur_fcalls < obj_reds {
+                                    return Ok(None);
+                                }
+                                let Some(idx) = element_index else {
+                                    return Ok(None);
+                                };
+                                let Some(Some(word)) = scope
+                                    .with_young_cursor(|cursor| {
+                                        cursor.copy_owned_tuple_element(objects, idx, !bag)
+                                    })
+                                    .map_err(|_| ())?
+                                else {
+                                    return Ok(None);
+                                };
+                                Ok(Some(LookupRead::LookupBuilt { word, live_objects }))
+                            }
+                            _ => Ok(None),
+                        }
+                    },
+                )
+                .ok()?;
+            *trial_fcalls = fcalls_cell.get();
+            *trial_virt = virt_cell.get();
+            match outcome {
+                dreamvm_ets::ResidentEtsOrderedBorrowedLookup::Fallback => return None,
+                dreamvm_ets::ResidentEtsOrderedBorrowedLookup::Decided(Some(Some(read))) => read,
+                dreamvm_ets::ResidentEtsOrderedBorrowedLookup::Decided(Some(None)) => return None,
+                dreamvm_ets::ResidentEtsOrderedBorrowedLookup::Decided(None) => match operation {
+                    ResidentEtsOperation::Member => LookupRead::Member(false),
+                    ResidentEtsOperation::Lookup => LookupRead::LookupEmpty,
+                    ResidentEtsOperation::LookupElement => return None,
+                    ResidentEtsOperation::LookupElementDefault => LookupRead::Word(default_word?),
+                    _ => return None,
+                },
             }
+        } else {
+            return None;
+        }
+    };
+
+    match read {
+        LookupRead::Member(present) => {
+            let atom = atom_table.existing_bool(present)?;
+            proof.atom(atom.index()).ok()
+        }
+        LookupRead::LookupEmpty => Some(nil_word),
+        LookupRead::Word(word) => Some(word),
+        LookupRead::LookupBuilt { word, live_objects } => {
+            crate::resident::lexical::charge_lexical_semantic_work(
+                trial_fcalls,
+                trial_virt,
+                live_objects,
+            );
+            Some(word)
         }
     }
 }

@@ -958,6 +958,46 @@ impl fmt::Debug for PersistentRoot {
     }
 }
 
+pub(super) fn compare_persistent_root_immediate_key(
+    root: &PersistentRoot,
+    probe_word: super::ExecutionWord,
+    mut match_inline_atom: impl FnMut(&Atom, u32) -> Result<bool, ()>,
+) -> Result<Option<(bool, usize)>, ()> {
+    use super::DecodedExecutionWord;
+    let probe_decoded = probe_word.decode().map_err(|_| ())?;
+    if !matches!(
+        probe_decoded,
+        DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil
+            | DecodedExecutionWord::EmptyTuple
+    ) {
+        return Ok(None);
+    }
+    match root.project().map_err(|_| ())? {
+        PersistentRootProjection::Inline(imm) => {
+            let matched = if let Some(v) = imm.as_small() {
+                matches!(probe_decoded, DecodedExecutionWord::Small(pv) if pv == v)
+            } else if let Some(atom) = imm.as_atom() {
+                match probe_decoded {
+                    DecodedExecutionWord::Atom(pidx) => match_inline_atom(atom, pidx)?,
+                    _ => false,
+                }
+            } else if imm.is_nil() {
+                matches!(probe_decoded, DecodedExecutionWord::Nil)
+            } else if imm.is_empty_tuple() {
+                matches!(probe_decoded, DecodedExecutionWord::EmptyTuple)
+            } else {
+                return Ok(None);
+            };
+            Ok(Some((matched, 1)))
+        }
+        PersistentRootProjection::Fragment { .. } | PersistentRootProjection::NestedMap => {
+            Ok(Some((false, 1)))
+        }
+    }
+}
+
 pub(super) fn compare_persistent_root_key_bounded(
     root: &PersistentRoot,
     probe_key: &crate::RegionSetTermRef<'_>,

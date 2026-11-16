@@ -212,7 +212,9 @@ atom words alongside their module atom loci and require qualified runtime
 projection. Compact side tables also describe selected BIF invocations,
 comparison branches, record updates, immediate-keyed flat-map lookups, local
 closure headers, and import indices without changing portable IR or callable
-authority. Construction operands name current registers, qualified
+authority. Compact interior opcodes also cover local `Send`, `LoopRec`,
+`LoopRecEnd`, and `RemoveMessage` while delegating traced, token-bearing, or
+timed cases to canonical dispatch. Construction operands name current registers, qualified
 immediate-pool entries, or bound public literal roots.
 Fitting map words select the original IR operand payload rather than
 replicating its variable pair storage. Their compact execution changes the

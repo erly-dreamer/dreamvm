@@ -30,6 +30,7 @@ pub(super) enum InterceptId {
     InetControl = 24,
     Persistent = 25,
     Unicode = 26,
+    PersistentGet = 27,
 }
 impl InterceptId {
     fn decode(word: u64) -> Option<Self> {
@@ -60,6 +61,7 @@ impl InterceptId {
             24 => Self::InetControl,
             25 => Self::Persistent,
             26 => Self::Unicode,
+            27 => Self::PersistentGet,
             _ => return None,
         })
     }
@@ -72,6 +74,7 @@ pub(super) enum ImportRoute {
     Static(BifRef),
     Process(u32, Option<dreamvm_bif_erlang::SavedCallDispatch>),
     Intercept(InterceptId),
+    Ets(u8),
 }
 impl ImportRoute {
     pub(super) fn encode(self) -> u64 {
@@ -92,6 +95,7 @@ impl ImportRoute {
                 4 | (u64::from(index) << 8) | (entry << 40)
             }
             Self::Intercept(id) => 5 | ((id as u64) << 8),
+            Self::Ets(point_kind) => 6 | (u64::from(point_kind) << 8),
         }
     }
     pub(super) fn decode(word: u64) -> Self {
@@ -111,6 +115,7 @@ impl ImportRoute {
                 Self::Process((word >> 8) as u32, entry)
             }
             5 => InterceptId::decode(word >> 8).map_or(Self::Complex, Self::Intercept),
+            6 => Self::Ets((word >> 8) as u8),
             _ => Self::Complex,
         }
     }
@@ -177,7 +182,13 @@ impl Dispatcher<'_, '_, '_> {
                     return None;
                 }
             }
-            "persistent_term" => Persistent,
+            "persistent_term" => {
+                if function == "get" && matches!(arity, 1 | 2) {
+                    PersistentGet
+                } else {
+                    Persistent
+                }
+            }
             "unicode"
                 if arity == 2
                     && matches!(function, "characters_to_binary" | "characters_to_list") =>
@@ -218,7 +229,10 @@ impl Dispatcher<'_, '_, '_> {
         if let Some(import) = import {
             match ImportRoute::decode(import.route()) {
                 ImportRoute::Intercept(id) => return Some(id),
-                ImportRoute::PureUser | ImportRoute::Static(_) | ImportRoute::Process(..) => {
+                ImportRoute::PureUser
+                | ImportRoute::Ets(_)
+                | ImportRoute::Static(_)
+                | ImportRoute::Process(..) => {
                     return None;
                 }
                 ImportRoute::Unclassified | ImportRoute::Complex => {}
@@ -349,7 +363,7 @@ impl Dispatcher<'_, '_, '_> {
             InetControl => {
                 self.try_intercept_inet_controlling_process(module_name, func_name, arity, is_tail)
             }
-            Persistent => self.try_intercept_persistent_term(
+            Persistent | PersistentGet => self.try_intercept_persistent_term(
                 module_name,
                 func_name,
                 dest_arity,

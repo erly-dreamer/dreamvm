@@ -1701,46 +1701,83 @@ pub(super) fn try_dispatcher_self_send(
             let data_mode = dreamvm_process::inbox::InboxMessageDataMode::from_off_heap(
                 process.effective_message_queue_data_off_heap(),
             );
-            let accepted = source
-                .with_term_ref(message, |term| {
-                    let mut prepared = process
+            let accepted = if !priority {
+                if source
+                    .owner_lexical_class(message)
+                    .is_ok_and(|class| class.is_ok())
+                {
+                    process
                         .inbox
-                        .prepare_owner_local_direct_message(placeholder, priority, data_mode)
-                        .ok()?;
-                    if priority
-                        && term
+                        .prepare_owner_local_direct_message(placeholder, false, data_mode)
+                        .ok()
+                        .and_then(|mut prepared| {
+                            process.with_empty_owner_local_arrival_frontier(|process| {
+                                prepared.install_existing_owner_word(message);
+                                let (bookmark, marker_units) =
+                                    process.inbox.publish_owner_local_direct_message(prepared);
+                                *copy_debit = Some(0);
+                                process.add_signal_count_units(marker_units);
+                                if !routes.is_empty() {
+                                    process.install_selected_receive_trace_holder(
+                                        dreamvm_process::SelectedPendingReceiveTrace {
+                                            bookmark,
+                                            from: dreamvm_resources::SelectedMessageFrom::Process(
+                                                target.clone(),
+                                            ),
+                                            routes,
+                                            message_source: None,
+                                            batch_prepared: false,
+                                        },
+                                    );
+                                }
+                                Some(())
+                            })
+                        })
+                        .is_some()
+                } else {
+                    false
+                }
+            } else {
+                source
+                    .with_term_ref(message, |term| {
+                        let mut prepared = process
+                            .inbox
+                            .prepare_owner_local_direct_message(placeholder, priority, data_mode)
+                            .ok()?;
+                        if term
                             .visit_internal_refs(|reference| {
                                 prepared.observe_priority_marker_reference(reference);
                             })
                             .is_err()
-                    {
-                        return None;
-                    }
-                    process.with_empty_owner_local_arrival_frontier(|process| {
-                        prepared.install_existing_owner_word(message);
-                        let (bookmark, marker_units) =
-                            process.inbox.publish_owner_local_direct_message(prepared);
-                        *copy_debit = Some(0);
-                        process.add_signal_count_units(marker_units);
-                        if !routes.is_empty() {
-                            process.install_selected_receive_trace_holder(
-                                dreamvm_process::SelectedPendingReceiveTrace {
-                                    bookmark,
-                                    from: dreamvm_resources::SelectedMessageFrom::Process(
-                                        target.clone(),
-                                    ),
-                                    routes,
-                                    message_source: None,
-                                    batch_prepared: false,
-                                },
-                            );
+                        {
+                            return None;
                         }
-                        Some(())
+                        process.with_empty_owner_local_arrival_frontier(|process| {
+                            prepared.install_existing_owner_word(message);
+                            let (bookmark, marker_units) =
+                                process.inbox.publish_owner_local_direct_message(prepared);
+                            *copy_debit = Some(0);
+                            process.add_signal_count_units(marker_units);
+                            if !routes.is_empty() {
+                                process.install_selected_receive_trace_holder(
+                                    dreamvm_process::SelectedPendingReceiveTrace {
+                                        bookmark,
+                                        from: dreamvm_resources::SelectedMessageFrom::Process(
+                                            target.clone(),
+                                        ),
+                                        routes,
+                                        message_source: None,
+                                        batch_prepared: false,
+                                    },
+                                );
+                            }
+                            Some(())
+                        })
                     })
-                })
-                .ok()
-                .flatten()
-                .is_some();
+                    .ok()
+                    .flatten()
+                    .is_some()
+            };
             if accepted {
                 #[cfg(feature = "test-observability")]
                 crate::effect_counters::record_fitting_send_publication();

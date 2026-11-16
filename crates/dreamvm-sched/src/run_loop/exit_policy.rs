@@ -1128,8 +1128,11 @@ impl Scheduler {
     pub(super) fn drain_pending_selected_owner_exits(
         &mut self,
     ) -> Option<(Option<RunResult>, super::PostBeamSlotEffect)> {
-        let now = dreamvm_timer::now_ms();
         let candidates = self.kernel.pending_owner_exit_retry_len();
+        if candidates == 0 {
+            return None;
+        }
+        let now = dreamvm_timer::now_ms();
         let mut active_completion = None;
         for _ in 0..candidates {
             let Some((pid, generation, entry_published, cleanup_complete)) =

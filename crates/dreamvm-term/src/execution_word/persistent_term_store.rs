@@ -1243,6 +1243,27 @@ impl ResidentPersistentTermBorrowedCandidates<'_> {
         self.candidates.len() == 0
     }
 
+    /// Compare candidate `index`'s key against a qualified immediate `probe_word`
+    /// (`Small`, `Atom`, `Nil`, `EmptyTuple`) without opening `RegionSetTermRef`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn compare_candidate_immediate_key(
+        &self,
+        index: usize,
+        probe_word: crate::ExecutionWord,
+        mut resolve_atom: impl FnMut(&erly_symbols::Atom) -> Option<crate::AtomIndex>,
+    ) -> Result<Option<(bool, usize)>, ResidentPersistentTermRejection> {
+        let Some(candidate) = self.candidates.get(index) else {
+            return Ok(None);
+        };
+        super::persistent_map::compare_persistent_root_immediate_key(
+            candidate.key(),
+            probe_word,
+            |atom, pidx| Ok(resolve_atom(atom).is_some_and(|resolved| resolved.index() == pidx)),
+        )
+        .map_err(|()| ResidentPersistentTermRejection::Invariant)
+    }
+
     /// Compare candidate `index`'s key against `probe_key` with exact BEAM
     /// equality (`=:=`) within `max_work` units, using `resolve_atom` to map
     /// portable inline atoms into this VM's `AtomIndex` space without mutating

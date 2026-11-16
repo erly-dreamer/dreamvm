@@ -137,6 +137,14 @@ pub enum PackedOpcode {
     MakeFun3 = 60,
     /// Invoke a same-module local closure (`CallFun*`) in scope when plain.
     CallFun = 61,
+    /// Execute a fitting local `Send` (`!`) instruction in scope.
+    Send = 62,
+    /// Execute a fused `LoopRec` step in scope.
+    LoopRec = 63,
+    /// Advance `LoopRecEnd` cursor and branch to the receive loop header.
+    LoopRecEnd = 64,
+    /// Execute an idle-trace `RemoveMessage` in scope.
+    RemoveMessage = 65,
 }
 
 /// One process-independent source for a compact operand.
@@ -380,6 +388,10 @@ impl PackedOpcode {
             59 => Self::CallExtOnly,
             60 => Self::MakeFun3,
             61 => Self::CallFun,
+            62 => Self::Send,
+            63 => Self::LoopRec,
+            64 => Self::LoopRecEnd,
+            65 => Self::RemoveMessage,
             _ => Self::ColdIr,
         }
     }
@@ -387,11 +399,11 @@ impl PackedOpcode {
 
 const _: () = {
     let mut b = 1_u8;
-    while b <= PackedOpcode::CallFun as u8 {
+    while b <= PackedOpcode::RemoveMessage as u8 {
         assert!(PackedOpcode::from_byte(b) as u8 == b);
         b += 1;
     }
-    assert!(PackedOpcode::CallFun as u8 == 61);
+    assert!(PackedOpcode::RemoveMessage as u8 == 65);
 };
 
 impl PackedInsn {
@@ -1743,6 +1755,19 @@ impl ActivatedBytecode {
                 }
                 Instruction::PutMapAssoc { .. } | Instruction::PutMapExact { .. } => {
                     PackedInsn::from_parts(PackedOpcode::PutMap, 0)
+                }
+                Instruction::Send => PackedInsn::from_parts(PackedOpcode::Send, 0),
+                Instruction::LoopRec { fail, dst } if *fail != dreamvm_ir::Label::NO_FAIL => {
+                    target(fail).map_or(PackedInsn::cold(), |target| {
+                        PackedInsn::branch(PackedOpcode::LoopRec, *dst, target)
+                    })
+                }
+                Instruction::LoopRecEnd { start } => target(start)
+                    .map_or(PackedInsn::cold(), |target| {
+                        PackedInsn::branch(PackedOpcode::LoopRecEnd, Register::X(0), target)
+                    }),
+                Instruction::RemoveMessage => {
+                    PackedInsn::from_parts(PackedOpcode::RemoveMessage, 0)
                 }
                 Instruction::Return => PackedInsn::from_parts(PackedOpcode::Return, 0),
                 Instruction::Allocate { stack_need, live } => {

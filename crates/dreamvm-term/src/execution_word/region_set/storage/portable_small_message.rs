@@ -46,19 +46,120 @@ struct PortableSmallMessageInner {
     semantic_words: u8,
 }
 
-/// Destination-neutral single-box carrier for small tree-shaped same-VM messages.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum InlineSmallKind {
+    Scalar = 0,
+    Tuple2Nil = 1,
+    Tuple2EmptyTuple = 2,
+    Tuple2SmallI32 = 3,
+    Tuple2Atom = 4,
+    Tuple2LocalPidLow = 5,
+    ConsNil = 6,
+    ConsEmptyTuple = 7,
+    ConsSmallI32 = 8,
+    ConsAtom = 9,
+    ConsLocalPidLow = 10,
+}
+
+impl InlineSmallKind {
+    #[inline]
+    const fn copy_words(self) -> usize {
+        match self {
+            Self::Scalar => 0,
+            Self::Tuple2Nil
+            | Self::Tuple2EmptyTuple
+            | Self::Tuple2SmallI32
+            | Self::Tuple2Atom
+            | Self::Tuple2LocalPidLow => 3,
+            Self::ConsNil
+            | Self::ConsEmptyTuple
+            | Self::ConsSmallI32
+            | Self::ConsAtom
+            | Self::ConsLocalPidLow => 2,
+        }
+    }
+
+    #[inline]
+    const fn is_cons(self) -> bool {
+        matches!(
+            self,
+            Self::ConsNil
+                | Self::ConsEmptyTuple
+                | Self::ConsSmallI32
+                | Self::ConsAtom
+                | Self::ConsLocalPidLow
+        )
+    }
+
+    #[inline]
+    const fn has_second_local_pid(self) -> bool {
+        matches!(self, Self::Tuple2LocalPidLow | Self::ConsLocalPidLow)
+    }
+
+    #[inline]
+    fn decode_second_word(self, second_bits: u32) -> Option<ExecutionWord> {
+        match self {
+            Self::Scalar => None,
+            Self::Tuple2Nil | Self::ConsNil => Some(ExecutionWord::nil()),
+            Self::Tuple2EmptyTuple | Self::ConsEmptyTuple => Some(ExecutionWord::empty_tuple()),
+            Self::Tuple2SmallI32 | Self::ConsSmallI32 => {
+                ExecutionWord::small(i64::from(second_bits.cast_signed())).ok()
+            }
+            Self::Tuple2Atom | Self::ConsAtom => ExecutionWord::atom(second_bits).ok(),
+            Self::Tuple2LocalPidLow | Self::ConsLocalPidLow => {
+                let id = second_bits & 0x00ff_ffff;
+                let serial = second_bits >> 24;
+                ExecutionWord::local_pid(id, serial).ok()
+            }
+        }
+    }
+}
+
+enum PortableSmallStorage {
+    Inline {
+        vm: Option<crate::VmIdentityDomain>,
+        first: ExecutionWord,
+        second_bits: u32,
+        kind: InlineSmallKind,
+    },
+    Boxed(ControlBox<PortableSmallMessageInner>),
+}
+
+/// Destination-neutral carrier for small tree-shaped same-VM messages.
+///
+/// Scalar immediates and 2-element immediate pairs (`{Tag, Reply}`, `{Pid, Msg}`,
+/// `[H | T]`) live inline (`<= 24 B`) with zero `OriginAllocator` heap allocation;
+/// larger trees spill to one compact `ControlBox`.
 #[doc(hidden)]
 pub struct PortableSmallMessage {
-    inner: ControlBox<PortableSmallMessageInner, OriginAllocator>,
+    storage: PortableSmallStorage,
 }
+
+const _: () = assert!(
+    core::mem::size_of::<PortableSmallMessage>() <= 24,
+    "PortableSmallMessage must fit inline within StagedEntry (<= 136 B)"
+);
 
 impl fmt::Debug for PortableSmallMessage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PortableSmallMessage")
-            .field("node_len", &self.inner.node_len)
-            .field("physical_words", &self.inner.physical_words)
-            .field("semantic_words", &self.inner.semantic_words)
-            .finish()
+        match &self.storage {
+            PortableSmallStorage::Inline { kind, .. } => {
+                let words = kind.copy_words();
+                let node_len = if words == 0 { 1_u8 } else { 3_u8 };
+                f.debug_struct("PortableSmallMessage")
+                    .field("node_len", &node_len)
+                    .field("physical_words", &words)
+                    .field("semantic_words", &words)
+                    .finish()
+            }
+            PortableSmallStorage::Boxed(inner) => f
+                .debug_struct("PortableSmallMessage")
+                .field("node_len", &inner.node_len)
+                .field("physical_words", &inner.physical_words)
+                .field("semantic_words", &inner.semantic_words)
+                .finish(),
+        }
     }
 }
 
@@ -97,7 +198,35 @@ impl PortableSmallMessage {
     #[inline]
     #[must_use]
     pub fn copy_words(&self) -> usize {
-        usize::from(self.inner.semantic_words)
+        match &self.storage {
+            PortableSmallStorage::Inline { kind, .. } => kind.copy_words(),
+            PortableSmallStorage::Boxed(inner) => usize::from(inner.semantic_words),
+        }
+    }
+
+    fn build_immediate_word_into<'build>(
+        vm: Option<&crate::VmIdentityDomain>,
+        word: ExecutionWord,
+        builder: &mut TermBuilder<'build>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        match word
+            .decode()
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+        {
+            DecodedExecutionWord::Nil => builder.nil(),
+            DecodedExecutionWord::EmptyTuple => builder.tuple(&[]),
+            DecodedExecutionWord::Small(value) => builder.small(value),
+            DecodedExecutionWord::Atom(index) => {
+                let entry = crate::atom_registry::resolve(index)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                builder.atom(entry.atom_index().atom().clone())
+            }
+            DecodedExecutionWord::LocalPid { id, serial } => {
+                let vm = vm.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                builder.pid(Pid::from_internal(vm.clone(), id, serial))
+            }
+            _ => Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        }
     }
 
     /// Stage this message into an existing `TermBuilder` for cold fallback or
@@ -107,7 +236,31 @@ impl PortableSmallMessage {
         &self,
         builder: &mut TermBuilder<'build>,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
-        let inner = &*self.inner;
+        let inner = match &self.storage {
+            PortableSmallStorage::Inline {
+                vm,
+                first,
+                second_bits,
+                kind,
+            } => {
+                let vm_ref = vm.as_ref();
+                if matches!(kind, InlineSmallKind::Scalar) {
+                    return Self::build_immediate_word_into(vm_ref, *first, builder);
+                }
+                let second_word = kind
+                    .decode_second_word(*second_bits)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                builder.reserve_graph(3, 2)?;
+                let left = Self::build_immediate_word_into(vm_ref, *first, builder)?;
+                let right = Self::build_immediate_word_into(vm_ref, second_word, builder)?;
+                return if kind.is_cons() {
+                    builder.cons(left, right)
+                } else {
+                    builder.tuple(&[left, right])
+                };
+            }
+            PortableSmallStorage::Boxed(inner) => &**inner,
+        };
         let node_len = usize::from(inner.node_len);
         if node_len == 0 || node_len > MAX_PORTABLE_SMALL_NODES {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -254,10 +407,150 @@ fn write_young_direct_metadata(
     Ok(word)
 }
 
+#[inline]
+fn is_valid_immediate_word(word: ExecutionWord) -> bool {
+    match word.decode() {
+        Ok(
+            DecodedExecutionWord::Nil
+            | DecodedExecutionWord::EmptyTuple
+            | DecodedExecutionWord::Small(_),
+        ) => true,
+        Ok(DecodedExecutionWord::Atom(index)) => crate::atom_registry::resolve(index).is_some(),
+        Ok(DecodedExecutionWord::LocalPid { id, .. }) => id < (1 << 28),
+        _ => false,
+    }
+}
+
+#[inline]
+fn word_is_local_pid(word: ExecutionWord) -> bool {
+    matches!(word.decode(), Ok(DecodedExecutionWord::LocalPid { .. }))
+}
+
+#[inline]
+fn inline_vm_if_needed(
+    vm: &crate::VmIdentityDomain,
+    first: ExecutionWord,
+    kind: InlineSmallKind,
+) -> Option<crate::VmIdentityDomain> {
+    if word_is_local_pid(first) || kind.has_second_local_pid() {
+        Some(vm.clone())
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_boxed_empty_tuple(source: &LiveB5Source<'_>, word: ExecutionWord) -> bool {
+    let Ok(DecodedExecutionWord::Direct(reference)) = word.decode() else {
+        return false;
+    };
+    let Ok((space, start, DirectKind::Boxed)) =
+        source.direct_coordinate(reference, RelocationWordLocation::Root(0))
+    else {
+        return false;
+    };
+    let Ok(None) = DirectMapAllocationView::at(source, space, start) else {
+        return false;
+    };
+    let Ok(raw_word) = source.word(space, start) else {
+        return false;
+    };
+    let Ok(ObjectStorageControl::Header(header)) = raw_word.decode_control() else {
+        return false;
+    };
+    header.kind() == ObjectKind::Tuple
+        && header.payload_words() == 0
+        && matches!(
+            collection::direct_object_end(source, space, start),
+            Ok(end) if end == start + 1
+        )
+}
+
+#[inline]
+fn try_normalize_first_word(
+    source: &LiveB5Source<'_>,
+    word: ExecutionWord,
+) -> Option<ExecutionWord> {
+    if is_valid_immediate_word(word) {
+        Some(word)
+    } else if is_boxed_empty_tuple(source, word) {
+        Some(ExecutionWord::empty_tuple())
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn try_encode_compact_second(
+    source: &LiveB5Source<'_>,
+    word: ExecutionWord,
+    is_cons: bool,
+) -> Option<(InlineSmallKind, u32)> {
+    match word.decode().ok()? {
+        DecodedExecutionWord::Nil => Some((
+            if is_cons {
+                InlineSmallKind::ConsNil
+            } else {
+                InlineSmallKind::Tuple2Nil
+            },
+            0,
+        )),
+        DecodedExecutionWord::EmptyTuple => Some((
+            if is_cons {
+                InlineSmallKind::ConsEmptyTuple
+            } else {
+                InlineSmallKind::Tuple2EmptyTuple
+            },
+            0,
+        )),
+        DecodedExecutionWord::Small(value) => {
+            let v32 = i32::try_from(value).ok()?;
+            Some((
+                if is_cons {
+                    InlineSmallKind::ConsSmallI32
+                } else {
+                    InlineSmallKind::Tuple2SmallI32
+                },
+                v32.cast_unsigned(),
+            ))
+        }
+        DecodedExecutionWord::Atom(index) => {
+            crate::atom_registry::resolve(index)?;
+            Some((
+                if is_cons {
+                    InlineSmallKind::ConsAtom
+                } else {
+                    InlineSmallKind::Tuple2Atom
+                },
+                index,
+            ))
+        }
+        DecodedExecutionWord::LocalPid { id, serial } if id < (1 << 24) && serial < (1 << 8) => {
+            Some((
+                if is_cons {
+                    InlineSmallKind::ConsLocalPidLow
+                } else {
+                    InlineSmallKind::Tuple2LocalPidLow
+                },
+                id | (serial << 24),
+            ))
+        }
+        DecodedExecutionWord::Direct(_) if is_boxed_empty_tuple(source, word) => Some((
+            if is_cons {
+                InlineSmallKind::ConsEmptyTuple
+            } else {
+                InlineSmallKind::Tuple2EmptyTuple
+            },
+            0,
+        )),
+        _ => None,
+    }
+}
+
 impl RegionSetOwner {
-    /// Detach a small tree-shaped message into one compact `OriginAllocator` box.
+    /// Detach a small tree-shaped message into an inline carrier or one compact box.
     ///
-    /// Returns `None` for non-tree (DAG-aliased) graphs, graphs exceeding 12
+    /// Returns `None` for non-tree (DAG-aliased) graphs, graphs exceeding 24
     /// nodes, or terms containing maps, binaries, bignums, funs, ports, magic
     /// references, external identities, or literal-area objects so the caller
     /// falls back cleanly to the general cohort detach session.
@@ -268,7 +561,92 @@ impl RegionSetOwner {
         root: ExecutionWord,
     ) -> Option<PortableSmallMessage> {
         self.validate_term_publication(lease).ok()?;
+        if is_valid_immediate_word(root) {
+            let core = self.core.as_deref()?;
+            core.validate_geometry().ok()?;
+            return Some(PortableSmallMessage {
+                storage: PortableSmallStorage::Inline {
+                    vm: inline_vm_if_needed(&core.vm, root, InlineSmallKind::Scalar),
+                    first: root,
+                    second_bits: 0,
+                    kind: InlineSmallKind::Scalar,
+                },
+            });
+        }
+
         let source = LiveB5Source::open(self).ok()?;
+
+        if let Ok(DecodedExecutionWord::Direct(reference)) = root.decode()
+            && let Ok((space, start, kind)) =
+                source.direct_coordinate(reference, RelocationWordLocation::Root(0))
+            && DirectMapAllocationView::at(&source, space, start)
+                .ok()?
+                .is_none()
+            && let Ok(end) = collection::direct_object_end(&source, space, start)
+        {
+            if kind == DirectKind::Cons && end == start + 2 {
+                let head = source.word(space, start).ok()?.decode_execution().ok()?;
+                let tail = source
+                    .word(space, start + 1)
+                    .ok()?
+                    .decode_execution()
+                    .ok()?;
+                if let (Some(first), Some((inline_kind, second_bits))) = (
+                    try_normalize_first_word(&source, head),
+                    try_encode_compact_second(&source, tail, true),
+                ) {
+                    return Some(PortableSmallMessage {
+                        storage: PortableSmallStorage::Inline {
+                            vm: inline_vm_if_needed(&source.core.vm, first, inline_kind),
+                            first,
+                            second_bits,
+                            kind: inline_kind,
+                        },
+                    });
+                }
+            } else if kind == DirectKind::Boxed
+                && let Ok(ObjectStorageControl::Header(header)) =
+                    source.word(space, start).ok()?.decode_control()
+                && header.kind() == ObjectKind::Tuple
+            {
+                let arity = header.payload_words();
+                if arity == 0 && end == start + 1 {
+                    return Some(PortableSmallMessage {
+                        storage: PortableSmallStorage::Inline {
+                            vm: None,
+                            first: ExecutionWord::empty_tuple(),
+                            second_bits: 0,
+                            kind: InlineSmallKind::Scalar,
+                        },
+                    });
+                }
+                if arity == 2 && end == start + 3 {
+                    let f0 = source
+                        .word(space, start + 1)
+                        .ok()?
+                        .decode_execution()
+                        .ok()?;
+                    let f1 = source
+                        .word(space, start + 2)
+                        .ok()?
+                        .decode_execution()
+                        .ok()?;
+                    if let (Some(first), Some((inline_kind, second_bits))) = (
+                        try_normalize_first_word(&source, f0),
+                        try_encode_compact_second(&source, f1, false),
+                    ) {
+                        return Some(PortableSmallMessage {
+                            storage: PortableSmallStorage::Inline {
+                                vm: inline_vm_if_needed(&source.core.vm, first, inline_kind),
+                                first,
+                                second_bits,
+                                kind: inline_kind,
+                            },
+                        });
+                    }
+                }
+            }
+        }
 
         let mut nodes = [PortableSmallNode::Nil; MAX_PORTABLE_SMALL_NODES];
         let mut child_indices = [0u8; MAX_PORTABLE_SMALL_CHILDREN];
@@ -537,7 +915,6 @@ impl RegionSetOwner {
             return None;
         }
         let root_idx = val_stack[0];
-        let allocator = capture_allocator();
         let inner = ControlBox::try_new_in(
             PortableSmallMessageInner {
                 vm: source.core.vm.clone(),
@@ -551,10 +928,12 @@ impl RegionSetOwner {
                 physical_words: u8::try_from(physical_words).ok()?,
                 semantic_words: u8::try_from(semantic_words).ok()?,
             },
-            allocator,
+            allocator_api2::alloc::Global,
         )
         .ok()?;
-        Some(PortableSmallMessage { inner })
+        Some(PortableSmallMessage {
+            storage: PortableSmallStorage::Boxed(inner),
+        })
     }
 
     /// Install a `PortableSmallMessage` directly into this receiver's vacant
@@ -581,7 +960,116 @@ impl RegionSetOwner {
                 retirement_incident: false,
             });
         }
-        let inner = &*message.inner;
+        let inner = match &message.storage {
+            PortableSmallStorage::Inline {
+                vm,
+                first,
+                second_bits,
+                kind,
+            } => {
+                let words = kind.copy_words();
+                let placement = allocation.map_or(HeapObjectPlacement::Fragment, |alloc| {
+                    alloc.placement(Some(words))
+                });
+                if placement != HeapObjectPlacement::Heap {
+                    return Ok(None);
+                }
+                let Some(core) = self.core.as_deref_mut() else {
+                    return Ok(None);
+                };
+                if vm
+                    .as_ref()
+                    .is_some_and(|source_vm| !core.vm.same_vm(source_vm))
+                    || core.validate_geometry().is_err()
+                {
+                    return Ok(None);
+                }
+                let start_base = core.descriptor.young_len;
+                if words == 0 {
+                    if start_base > core.descriptor.young_capacity {
+                        return Ok(None);
+                    }
+                    return Ok(Some((
+                        *first,
+                        RegionSetFragmentInstallReport {
+                            imported_allocation_words: 0,
+                            exported_roots: 1,
+                            replacement_young_binary_words: binary_vheap_base.young_binary_words,
+                            replacement_old_binary_words: binary_vheap_base.old_binary_words,
+                            imported_young_binary_words: 0,
+                            imported_young_binary_leases: 0,
+                            placed_in_fragment: false,
+                        },
+                    )));
+                }
+                let Some(end) = start_base.checked_add(words) else {
+                    return Ok(None);
+                };
+                if end > core.descriptor.young_capacity
+                    || !collection::direct_tail_fits(core.descriptor, end)
+                {
+                    return Ok(None);
+                }
+                let Some(w1) = kind.decode_second_word(*second_bits) else {
+                    return Ok(None);
+                };
+                let exported = if kind.is_cons() {
+                    core.young.words[start_base] = ObjectStorageWord::execution(*first);
+                    core.young.words[start_base + 1] = ObjectStorageWord::execution(w1);
+                    let Ok(word) = write_young_direct_metadata(
+                        core,
+                        start_base,
+                        2,
+                        DirectStartShape::Cons,
+                        DirectKind::Cons,
+                    ) else {
+                        return Err(RegionSetFragmentInstallFailure {
+                            rejection: RegionSetFragmentInstallRejection::OwnerStorageInvariant,
+                            retirement_incident: false,
+                        });
+                    };
+                    word
+                } else {
+                    let Ok(header) = ObjectStorageWord::header(ObjectKind::Tuple, 2) else {
+                        return Ok(None);
+                    };
+                    core.young.words[start_base] = header;
+                    core.young.words[start_base + 1] = ObjectStorageWord::execution(*first);
+                    core.young.words[start_base + 2] = ObjectStorageWord::execution(w1);
+                    let Ok(word) = write_young_direct_metadata(
+                        core,
+                        start_base,
+                        3,
+                        DirectStartShape::Boxed,
+                        DirectKind::Boxed,
+                    ) else {
+                        return Err(RegionSetFragmentInstallFailure {
+                            rejection: RegionSetFragmentInstallRejection::OwnerStorageInvariant,
+                            retirement_incident: false,
+                        });
+                    };
+                    word
+                };
+                core.descriptor.young_len = end;
+                core.add_heap_word_stock(RegionSetHeapWordObservation {
+                    young_words: words,
+                    ..RegionSetHeapWordObservation::default()
+                });
+                return Ok(Some((
+                    exported,
+                    RegionSetFragmentInstallReport {
+                        imported_allocation_words: words,
+                        exported_roots: 1,
+                        replacement_young_binary_words: binary_vheap_base.young_binary_words,
+                        replacement_old_binary_words: binary_vheap_base.old_binary_words,
+                        imported_young_binary_words: 0,
+                        imported_young_binary_leases: 0,
+                        placed_in_fragment: false,
+                    },
+                )));
+            }
+            PortableSmallStorage::Boxed(inner) => &**inner,
+        };
         let semantic_words = usize::from(inner.semantic_words);
         let placement = allocation.map_or(HeapObjectPlacement::Fragment, |alloc| {
             alloc.placement(Some(semantic_words))
@@ -1048,6 +1536,94 @@ mod unit_tests {
                 .try_detach_portable_small_message(&domain.lease, aliased_root)
                 .is_none()
         );
+        sender.close();
+    }
+
+    #[test]
+    fn portable_small_message_inline_carrier_roundtrips_scalars_two_tuples_and_cons_cells() {
+        let domain = TestDomain::new();
+        let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let pid = Pid::from_internal(domain.vm.clone(), 17, 3);
+        let done = Atom::from_utf8(b"done").unwrap();
+
+        let scalar_root = build_root_in(
+            &domain,
+            &mut sender,
+            PreparedTermBuildPlan::build(0, |builder, _| {
+                let atom = builder.atom(done.clone())?;
+                builder.select_result(atom)
+            })
+            .unwrap(),
+        );
+        let tuple2_root = build_root_in(
+            &domain,
+            &mut sender,
+            PreparedTermBuildPlan::build(0, |builder, _| {
+                let p = builder.pid(pid.clone())?;
+                let n = builder.small(-42)?;
+                let t = builder.tuple(&[p, n])?;
+                builder.select_result(t)
+            })
+            .unwrap(),
+        );
+        let cons_root = build_root_in(
+            &domain,
+            &mut sender,
+            PreparedTermBuildPlan::build(0, |builder, _| {
+                let a = builder.atom(done.clone())?;
+                let p = builder.pid(pid.clone())?;
+                let c = builder.cons(a, p)?;
+                builder.select_result(c)
+            })
+            .unwrap(),
+        );
+
+        for (source_root, expected_words) in [(scalar_root, 0), (tuple2_root, 3), (cons_root, 2)] {
+            let portable = sender
+                .try_detach_portable_small_message(&domain.lease, source_root)
+                .expect("inline portable carrier accepts scalar and 2-element immediate pair");
+            assert!(matches!(
+                portable.storage,
+                PortableSmallStorage::Inline { .. }
+            ));
+            assert_eq!(portable.copy_words(), expected_words);
+
+            let mut fast_receiver = build_owner_with_young_capacity(&domain, 16);
+            let (installed, report) = fast_receiver
+                .try_install_portable_small_message(
+                    &domain.lease,
+                    &portable,
+                    Some(RegionSetIncomingMessageAllocation::new(233)),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    None,
+                )
+                .unwrap()
+                .expect("vacant Young tail installs inline portable message");
+            assert_eq!(report.imported_allocation_words, expected_words);
+            assert!(roots_exact_equal(
+                &sender,
+                source_root,
+                &fast_receiver,
+                installed,
+            ));
+
+            let mut fallback_receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let fallback = build_root_in(
+                &domain,
+                &mut fallback_receiver,
+                portable.prepare_plan().unwrap(),
+            );
+            assert!(roots_exact_equal(
+                &sender,
+                source_root,
+                &fallback_receiver,
+                fallback,
+            ));
+
+            fast_receiver.close();
+            fallback_receiver.close();
+        }
+
         sender.close();
     }
 }

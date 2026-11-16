@@ -272,7 +272,10 @@ counts and final state before heap writes. No source is consumed before target
 capacity exists. Cancellation affects only the matching reservation. Once heap
 installation commits, the consuming publication tail cannot allocate or fail.
 A fitted direct/self/alias send uses this same transaction; a miss preserves the
-original owning send. Alias liveness and priority still settle at receiver fold.
+original owning send. Untraced on-heap `DOWN` signal folds with internal PID
+and reference origins likewise construct their five-tuple directly in the
+stopped receiver's Young tail when capacity permits, cancelling the reservation
+cleanly on capacity or shape misses. Alias liveness and priority still settle at receiver fold.
 
 `execution_root_counts` and `visit_execution_roots_mut` cover exact process
 categories, including inbox payloads/signals, active and message labels,

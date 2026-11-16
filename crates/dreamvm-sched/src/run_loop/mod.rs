@@ -13847,6 +13847,24 @@ impl Scheduler {
         }
         let now = dreamvm_timer::now_ms();
         if deadline > now {
+            if self
+                .env
+                .vm_registries
+                .online_schedulers
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 1
+                && !dreamvm_timer::virtual_clock_enabled()
+            {
+                if self.io.has_queued_external_work() || self.has_queued_host_work() {
+                    return true;
+                }
+                for _ in 0..128 {
+                    if self.io.doorbell.has_pending() || self.has_queued_host_work() {
+                        return true;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
             self.capture_scheduler_profile_waiting();
             // Bounded sleep until the nearest deadline. Cap the per-iteration
             // sleep so a pathologically large deadline cannot wedge the thread
@@ -14085,6 +14103,22 @@ impl Scheduler {
 
         if self.env.halt_cell.is_halted() && !self.env.halt_cell.has_stop_action() {
             return;
+        }
+
+        if self
+            .env
+            .vm_registries
+            .online_schedulers
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 1
+            && !dreamvm_timer::virtual_clock_enabled()
+        {
+            for _ in 0..128 {
+                if self.io.doorbell.has_pending() || self.has_queued_host_work() {
+                    return;
+                }
+                core::hint::spin_loop();
+            }
         }
 
         self.capture_scheduler_profile_waiting();

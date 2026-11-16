@@ -4526,6 +4526,12 @@ impl OwnedTermCohort {
         }
     }
 
+    /// Borrow the ordered cohort roles without consuming retry custody.
+    #[doc(hidden)]
+    pub fn as_slice(&self) -> &[OwnedTerm] {
+        &self.terms
+    }
+
     /// Consume the cohort into its exact preallocated role storage.
     ///
     /// This performs no allocation and exists for the purpose-bound fanout

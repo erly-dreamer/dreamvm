@@ -960,6 +960,35 @@ impl ResidentEtsHashBorrowedCandidates<'_> {
         self.candidates.len()
     }
 
+    /// Compare candidate `index` against a qualified immediate `probe_word`
+    /// (`Small`, `Atom`, `Nil`, `EmptyTuple`) without opening `RegionSetTermRef`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn compare_candidate_immediate_key(
+        &self,
+        index: usize,
+        probe_word: crate::ExecutionWord,
+    ) -> Result<Option<(bool, usize, usize)>, ResidentEtsSetStoreRejection> {
+        let Some(candidate) = self.candidates.get(index) else {
+            return Ok(None);
+        };
+        let object_count = candidate.value().objects().len();
+        let Some((matched, work)) = super::persistent_map::compare_persistent_root_immediate_key(
+            candidate.key(),
+            probe_word,
+            |atom, pidx| {
+                crate::atom_registry::resolve(pidx)
+                    .ok_or(())
+                    .map(|resolved| resolved.name() == atom.as_str())
+            },
+        )
+        .map_err(|()| ResidentEtsSetStoreRejection::Invariant)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((matched, object_count, work)))
+    }
+
     /// Compare candidate `index` against `probe_key` with exact BEAM equality
     /// (`=:=`) without cloning persistent roots or allocating an `OwnedTerm`,
     /// returning `Some((matched, live_object_count, work_charged))` when

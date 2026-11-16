@@ -5531,6 +5531,35 @@ impl<'owner> RegionSetTermRef<'owner> {
         ))
     }
 
+    /// Hash a qualified immediate `ExecutionWord` (`Small`, `Atom`, `Nil`) with
+    /// zero `RegionSetOwner` borrow. Non-immediate words return `Ok(None)`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_exact_hash_immediate_word(
+        word: ExecutionWord,
+    ) -> Result<Option<(u64, usize)>, RegionSetTermProjectionRejection> {
+        use crate::execution_word::otp_internal_hash::{
+            otp_atom_word, otp_ihash_mix64, otp_nil_word, otp_small_word,
+        };
+        match word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            DecodedExecutionWord::Small(val) => Ok(Some((otp_ihash_mix64(otp_small_word(val)), 1))),
+            DecodedExecutionWord::Nil => Ok(Some((otp_ihash_mix64(otp_nil_word()), 1))),
+            DecodedExecutionWord::Atom(index) => {
+                if crate::atom_registry::resolve(index).is_none() {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                Ok(Some((otp_ihash_mix64(otp_atom_word(index)), 1)))
+            }
+            DecodedExecutionWord::NonValue => {
+                Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Hash a bounded non-map term on the stack without allocating a lexical
     /// workspace. Returns `Ok(None)` when the term contains a non-empty map or
     /// exceeds `work_budget`.

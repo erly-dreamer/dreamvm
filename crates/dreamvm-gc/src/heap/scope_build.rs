@@ -835,6 +835,75 @@ impl ProcessTermScope<'_> {
         Ok(Some(built))
     }
 
+    /// Build a nonmoving Young term on a stopped resident without touching the
+    /// active thread-local young allocation cache.
+    #[doc(hidden)]
+    pub fn with_stopped_young_cursor<R>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        build: impl FnOnce(
+            &mut dreamvm_term::YoungCursor<'_>,
+        ) -> Result<R, dreamvm_term::YoungAllocError>,
+    ) -> Result<Option<R>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Err(RegionSetTermBuildRejection::EncodeFenced);
+        }
+        self.region
+            .owner()
+            .root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        let base = self.policy.region_set_binary_vheap_base();
+        let Some(((built, young_binary_words, old_binary_words), words)) =
+            self.region.with_young_cursor(|cursor| {
+                let built = build(cursor)?;
+                let report = cursor.allocation_report();
+                let young_binary_words = base
+                    .young_binary_words
+                    .checked_add(report.young_binary_words_added)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let old_binary_words = base
+                    .old_binary_words
+                    .checked_add(report.old_binary_words_added)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                Ok((built, young_binary_words, old_binary_words))
+            })?
+        else {
+            return Ok(None);
+        };
+        self.policy
+            .account_constructed_words(words.allocation_words);
+        self.policy
+            .settle_region_set_binary_usage(young_binary_words, old_binary_words);
+        Ok(Some(built))
+    }
+
+    /// Build a single heap-resident [`ProcessBuiltTerm`] directly in the active
+    /// owner's Young tail without allocating a `PreparedTermBuildPlan`.
+    #[doc(hidden)]
+    pub fn with_young_cursor_built_term(
+        &mut self,
+        lease: &SchedulerTermLease,
+        build: impl FnOnce(
+            &mut dreamvm_term::YoungCursor<'_>,
+        ) -> Result<ExecutionWord, dreamvm_term::YoungAllocError>,
+    ) -> Result<Option<ProcessBuiltTerm>, RegionSetTermBuildRejection> {
+        self.region
+            .owner()
+            .root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        let Some(word) = self.with_young_cursor(build)? else {
+            return Ok(None);
+        };
+        Ok(Some(ProcessBuiltTerm {
+            word,
+            fragment_words: 0,
+            fragment_span: None,
+            cohort_outputs: None,
+            literal_area_admissions: None,
+            _thread_bound: core::marker::PhantomData,
+        }))
+    }
+
     /// Allocate a cons cell directly into the young tail when possible,
     /// falling back to `with_young_cursor` while tail capacity fits.
     ///

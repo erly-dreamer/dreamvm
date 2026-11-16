@@ -1643,6 +1643,150 @@ impl RegionSetOwner {
         ))
     }
 
+    /// Attempt one ordinary owned inbox cohort without relocating resident roots.
+    ///
+    /// Inline-only cohorts (such as untagged `'DOWN'` with atom/small reason)
+    /// resolve directly into `output_slots` with zero heap allocations. Compound
+    /// cohorts prepare borrowed roles and install into the nonmoving Young tail,
+    /// retaining `owned` untouched on any capacity or shape miss.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "source preparation and retained copy refusal remain distinct"
+    )]
+    pub fn try_install_same_vm_owned_term_cohort<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        owned: &mut Option<crate::OwnedTermCohort>,
+        mut resolve_atom: impl AtomResolver<Error = ResolveError>,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        output_slots: &mut [ExecutionWord],
+    ) -> Result<
+        Result<
+            Option<(
+                RegionSetFragmentInstallReport,
+                bool,
+                Vec<ResidentLiteralAreaAdmission>,
+            )>,
+            RegionSetFragmentInstallFailure,
+        >,
+        OwnedTermImportBatchPreparationRejection<ResolveError>,
+    > {
+        let terms = owned
+            .as_ref()
+            .expect("the original inbox cohort remains owned")
+            .as_slice();
+        let terms_len = terms.len();
+        if terms_len != output_slots.len() || terms_len > 4 {
+            return Ok(Ok(None));
+        }
+        if terms.iter().all(|term| {
+            matches!(
+                term.storage,
+                crate::execution_word::fragment_lifecycle::OwnedTermStorage::Inline(_)
+            )
+        }) {
+            let mut staged = [ExecutionWord::nil(); 4];
+            for (idx, term) in terms.iter().enumerate() {
+                let crate::execution_word::fragment_lifecycle::OwnedTermStorage::Inline(value) =
+                    &term.storage
+                else {
+                    unreachable!();
+                };
+                if let Some(small) = value.as_small() {
+                    let Ok(word) = self.small_word(small) else {
+                        return Ok(Err(RegionSetFragmentInstallFailure {
+                            rejection: map_fragment_install_rejection(
+                                FragmentHeapCopyRejection::Destination,
+                            ),
+                            retirement_incident: false,
+                        }));
+                    };
+                    staged[idx] = word;
+                } else if let Some(atom) = value.as_atom() {
+                    let resolved = resolve_atom
+                        .resolve(atom.clone())
+                        .map_err(OwnedTermImportBatchPreparationRejection::AtomResolution)?;
+                    if resolved.atom() != atom {
+                        return Err(OwnedTermImportBatchPreparationRejection::AtomIdentityMismatch);
+                    }
+                    let word = ExecutionWord::atom(resolved.index())
+                        .map_err(OwnedTermImportBatchPreparationRejection::AtomIndex)?;
+                    staged[idx] = word;
+                } else if value.is_empty_tuple() {
+                    staged[idx] = ExecutionWord::empty_tuple();
+                } else {
+                    staged[idx] = self.nil_word();
+                }
+            }
+            if let Err(rejection) = self.root_scan_identity(lease) {
+                return Ok(Err(RegionSetFragmentInstallFailure {
+                    rejection: RegionSetFragmentInstallRejection::TermDomain(rejection),
+                    retirement_incident: false,
+                }));
+            }
+            if self
+                .core
+                .as_deref()
+                .is_none_or(|core| core.validate_geometry().is_err())
+            {
+                return Ok(Err(RegionSetFragmentInstallFailure {
+                    rejection: map_fragment_install_rejection(
+                        FragmentHeapCopyRejection::Destination,
+                    ),
+                    retirement_incident: false,
+                }));
+            }
+            let original = owned
+                .take()
+                .expect("a successful inline cohort fit consumes the original cohort");
+            let mut retirement_incident = false;
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(original);
+            })) {
+                retirement_incident = true;
+                core::mem::forget(payload);
+            }
+            output_slots.copy_from_slice(&staged[..terms_len]);
+            return Ok(Ok(Some((
+                RegionSetFragmentInstallReport {
+                    imported_allocation_words: 0,
+                    exported_roots: terms_len,
+                    replacement_young_binary_words: binary_base.young_binary_words,
+                    replacement_old_binary_words: binary_base.old_binary_words,
+                    imported_young_binary_words: 0,
+                    imported_young_binary_leases: 0,
+                    placed_in_fragment: false,
+                },
+                retirement_incident,
+                Vec::new(),
+            ))));
+        }
+
+        let prepared =
+            OwnedTerm::prepare_same_vm_process_import_batch_borrowed(terms, resolve_atom)?;
+        Ok(self
+            .try_install_prepared_owned_term_import_batch(
+                lease,
+                owned,
+                prepared,
+                binary_base,
+                OwnedTermImportBatchFaultSelector::default(),
+                None,
+                None,
+            )
+            .map(|opt| {
+                opt.map(|commit| {
+                    output_slots.copy_from_slice(&commit.exported_roots);
+                    (
+                        commit.report,
+                        commit.retirement_incident,
+                        commit.literal_area_admissions,
+                    )
+                })
+            }))
+    }
+
     /// Attempt an incoming Message copy in the original nonmoving tail.
     ///
     /// Message purpose survives an off-heap `None` fit. Unsupported shapes
@@ -1774,10 +1918,10 @@ impl RegionSetOwner {
         clippy::too_many_arguments,
         reason = "one batch transfer preserves original roots and independent publication callbacks"
     )]
-    fn try_install_prepared_owned_term_import_batch(
+    fn try_install_prepared_owned_term_import_batch<C>(
         &mut self,
         lease: &SchedulerTermLease,
-        owned: &mut Option<Vec<OwnedTerm>>,
+        owned: &mut Option<C>,
         prepared: PreparedOwnedTermImportBatch,
         binary_base: RegionSetFragmentInstallVHeapBase,
         faults: OwnedTermImportBatchFaultSelector,

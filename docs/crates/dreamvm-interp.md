@@ -55,8 +55,9 @@ caller resumes; it does not rewrite the entry snapshot.
 
 Compact activated register and bound public-literal moves, inactive markers,
 resident projections, class and comparison guards, resolved branches, frame
-management, selected BIFs, immediate-keyed flat-map lookups, and plain calls
-execute in a pinned interior loop. Resident reads use direct segment-backed
+management, selected BIFs, bounded `persistent_term` and `ets` point reads,
+immediate-keyed flat-map lookups, untraced local sends and receive steps, and
+plain calls execute in a pinned interior loop. Resident reads use direct segment-backed
 projections and publish only completed successful results. Failed reads keep
 canonical error distinctions, including empty tuple projection. Scalar
 arithmetic and selected unary, binary, and comparison BIFs share exact provider

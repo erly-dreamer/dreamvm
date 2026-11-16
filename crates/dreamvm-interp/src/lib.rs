@@ -9919,6 +9919,7 @@ pub struct Dispatcher<'a, 'ctx, 'term_scope> {
     packed_peer_import_cache: Option<packed::PackedPeerImportCache>,
     packed_peer_owner_slot: Option<(usize, ExecutionModuleOwner)>,
     cold_admitted_peer_import: Option<(usize, u64, usize, ExecutionModuleOwner)>,
+    scratch_send_pid: Option<Pid>,
     #[cfg(test)]
     test_inline_stateless_bif_invocations: usize,
     #[cfg(test)]
@@ -10223,6 +10224,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             packed_peer_import_cache: None,
             packed_peer_owner_slot: None,
             cold_admitted_peer_import: None,
+            scratch_send_pid: None,
             #[cfg(test)]
             test_inline_stateless_bif_invocations: 0,
             #[cfg(test)]
@@ -17980,6 +17982,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     ),
                 )
             })
+        } else if name == "ets"
+            && dreamvm_bif_erlang::is_canonical_bif(name, function, dest.arity)
+            && selected_public_ets_operation(function, dest.arity).is_some()
+        {
+            let point_kind = match (function, dest.arity) {
+                ("lookup", 2) => 1,
+                ("member", 2) => 2,
+                ("lookup_element", 3) => 3,
+                ("lookup_element", 4) => 4,
+                _ => 0,
+            };
+            ImportRoute::Ets(point_kind)
         } else if name != "ets" && !Self::module_may_intercept(name) {
             ImportRoute::PureUser
         } else {
@@ -18024,6 +18038,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         if !matches!(
             route,
             ImportRoute::PureUser
+                | ImportRoute::Ets(_)
                 | ImportRoute::Static(_)
                 | ImportRoute::Process(..)
                 | ImportRoute::Intercept(_)
@@ -18051,16 +18066,23 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let _caught = dreamvm_resources::CaughtDispatch::new();
             let target_module = module.atom(dest.module);
             let target_function = module.atom(dest.function);
-            let handled = if let ImportRoute::Intercept(id) = route {
-                self.dispatch_intercept_id(
+            let handled = match route {
+                ImportRoute::Intercept(id) => self.dispatch_intercept_id(
                     id,
                     target_module.atom().as_str(),
                     target_function.atom().as_str(),
                     dest.arity,
                     site,
-                )
-            } else {
-                None
+                ),
+                ImportRoute::Ets(_) => self
+                    .try_intercept_selected_ets_point(
+                        "ets",
+                        target_function.atom().as_str(),
+                        dest.arity,
+                        tail,
+                    )
+                    .map(MfaDispatchOutcome::Handled),
+                _ => None,
             };
             let outcome = match handled {
                 Some(outcome) => outcome,

@@ -322,6 +322,22 @@ pub(crate) fn decode_selected_send_designator(
     services: &ProcessServices,
     word: ExecutionWord,
 ) -> Result<SelectedSendDesignator, ()> {
+    if let Ok(dreamvm_term::DecodedExecutionWord::LocalPid { id, serial }) =
+        dreamvm_term::execution_word_proof().classify(word)
+        && id < (1 << 28)
+    {
+        let valid = context
+            .with_current_scope(|scope| scope.owner_lexical_class(word))
+            .is_ok_and(|c| c.is_ok());
+        if !valid {
+            return Err(());
+        }
+        if let Some(pid) = Pid::try_from_internal_domain(services.identity_domain(), id, serial) {
+            return Ok(SelectedSendDesignator::Process(SelectedSendTarget::Pid(
+                pid,
+            )));
+        }
+    }
     with_selected_resident_term(context, word, |value| {
         if let Some(target) = value
             .with_pid(|pid| SelectedSendDesignator::Process(SelectedSendTarget::Pid(pid.clone())))

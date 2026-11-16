@@ -193,7 +193,8 @@ impl<'seg> YoungCursor<'seg> {
         .map(Some)
     }
 
-    fn alloc_pid(&mut self, identity: &Pid) -> Result<ExecutionWord, YoungAllocError> {
+    #[doc(hidden)]
+    pub fn alloc_pid(&mut self, identity: &Pid) -> Result<ExecutionWord, YoungAllocError> {
         if let Some((id, serial)) = identity.internal_parts_in_vm(&self.core().vm) {
             return ExecutionWord::local_pid(id, serial)
                 .map_err(|_| RegionSetTermBuildRejection::PidIdentity.into());
@@ -207,10 +208,8 @@ impl<'seg> YoungCursor<'seg> {
         self.alloc_cold_record(ColdRecord::ExternalPid(ResidentPidDescriptor { identity }))
     }
 
-    pub(super) fn alloc_reference(
-        &mut self,
-        identity: &Ref,
-    ) -> Result<ExecutionWord, YoungAllocError> {
+    #[doc(hidden)]
+    pub fn alloc_reference(&mut self, identity: &Ref) -> Result<ExecutionWord, YoungAllocError> {
         if let Some(payload) = LocalRefPayload::for_owner(identity, &self.core().vm)? {
             return self.alloc_local_ref(payload);
         }

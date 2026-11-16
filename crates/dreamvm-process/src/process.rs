@@ -8569,6 +8569,77 @@ impl Process {
         Ok((bookmark, priority_insert_count_units))
     }
 
+    /// Materialize an untagged resident `Signal::Down` for an internal `Pid`
+    /// directly into the receiver's nonmoving Young tail without allocating a
+    /// `PreparedTermBuildPlan` or scanning the process root inventory.
+    #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
+    pub fn try_fold_nonmoving_resident_down_signal(
+        &mut self,
+        request: ResidentSignalFoldRequest,
+        priority: bool,
+        monitor_ref: Option<DreamRef>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        down_atom: ExecutionWord,
+        process_atom: ExecutionWord,
+    ) -> Result<Option<u64>, ()> {
+        if priority
+            || heap_scope.is_encode_fenced()
+            || self.effective_message_queue_data_off_heap()
+            || self.resident_signal_fold_has_owned_source(request)
+        {
+            return Ok(None);
+        }
+        let Some((ref_id, dead_pid, reason_word)) = self
+            .with_resident_signal_fold(request, |signal| match signal {
+                Signal::Down {
+                    ref_id,
+                    object: crate::MonitorObject::Pid(pid),
+                    reason,
+                    tag: None,
+                } if pid.is_internal() && ref_id.is_internal() => {
+                    Some((ref_id.clone(), pid.clone(), reason.word()))
+                }
+                _ => None,
+            })
+            .ok()
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let publication =
+            self.reserve_resident_signal_fold_message_publication(request, false, monitor_ref)?;
+        match heap_scope.with_stopped_young_cursor(term_lease, |cursor| {
+            let ref_word = cursor.alloc_reference(&ref_id)?;
+            let pid_word = cursor.alloc_pid(&dead_pid)?;
+            cursor.alloc_tuple_from_slice(&[
+                down_atom,
+                ref_word,
+                process_atom,
+                pid_word,
+                reason_word,
+            ])
+        }) {
+            Ok(Some(message)) => {
+                let units = self.publish_resident_signal_fold(request, publication, message);
+                Ok(Some(units))
+            }
+            Ok(None) => {
+                let _ = self.cancel_resident_signal_fold_publication(publication);
+                Ok(None)
+            }
+            Err(_) => {
+                let _ = self.cancel_resident_signal_fold_publication(publication);
+                Err(())
+            }
+        }
+    }
+
     /// Cancel one unchanged message terminal reservation.
     #[doc(hidden)]
     pub fn cancel_resident_signal_fold_publication(

@@ -172,6 +172,39 @@ impl Pid {
         }
     }
 
+    /// Update `(id, serial)` in place from a validated `LocalPid` word belonging
+    /// to `domain`, avoiding an atomic refcount RMW on the shared domain.
+    #[doc(hidden)]
+    #[inline]
+    pub fn rebind_internal_in_domain(
+        &mut self,
+        domain: &VmIdentityDomain,
+        id: u32,
+        serial: u32,
+    ) -> bool {
+        if id < (1 << 28)
+            && matches!(&self.origin, IdentityOrigin::Internal(owner) if owner.same_vm(domain))
+        {
+            self.id = id;
+            self.serial = serial;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Project a validated `LocalPid` word into a VM-local [`Pid`].
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn try_from_internal_domain(
+        domain: &VmIdentityDomain,
+        id: u32,
+        serial: u32,
+    ) -> Option<Self> {
+        (id < (1 << 28)).then(|| Self::from_internal(domain.clone(), id, serial))
+    }
+
     /// Return an opaque stable key when this is a VM-local pid.
     #[doc(hidden)]
     #[must_use]

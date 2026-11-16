@@ -711,6 +711,42 @@ impl ProcessImpl {
         self.cold.completed_return.is_some()
     }
 
+    #[doc(hidden)]
+    pub fn try_take_immediate_completed_return(
+        &mut self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Option<dreamvm_term::OwnedTerm> {
+        let holder = self.cold.completed_return.as_ref()?;
+        if holder.detach.is_some() || holder.source.is_some() {
+            return None;
+        }
+        heap_scope
+            .validate_guarded_resident_inbox_domain(lease)
+            .ok()?;
+        let decoded = dreamvm_term::execution_word_proof()
+            .classify(holder.root)
+            .ok()?;
+        let immediate = match decoded {
+            dreamvm_term::DecodedExecutionWord::Nil => dreamvm_term::OwnedTerm::portable_nil(),
+            dreamvm_term::DecodedExecutionWord::EmptyTuple => {
+                dreamvm_term::OwnedTerm::portable_empty_tuple()
+            }
+            dreamvm_term::DecodedExecutionWord::Small(small) => {
+                dreamvm_term::OwnedTerm::portable_small(small).ok()?
+            }
+            dreamvm_term::DecodedExecutionWord::Atom(index) => {
+                let entry = dreamvm_term::atom_registry::resolve(index)?;
+                dreamvm_term::OwnedTerm::portable_atom(entry.atom_index().atom().clone())
+            }
+            _ => return None,
+        };
+        if let Some(cold) = self.cold.as_mut_opt() {
+            cold.completed_return = None;
+        }
+        Some(immediate)
+    }
+
     pub(crate) fn withdraw_resident_init_notification(&mut self) {
         if let Some(mut owner) = self
             .gates

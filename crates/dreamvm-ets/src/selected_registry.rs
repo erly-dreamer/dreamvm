@@ -2278,21 +2278,13 @@ impl<'a> ResidentEtsDirectoryGuard<'a> {
         self.tables.get(&id).map(Arc::as_ref)
     }
 
-    /// Borrow a live anonymous table in directory lock order (`tables -> references`).
+    /// Borrow a live anonymous table under the already-held `tables` read guard.
     #[must_use]
     pub fn resolve_tid(&self, identity: &Ref, payload: &MagicPayload) -> Option<&ResidentEtsTable> {
         identity.local_parts(&self.registry.vm)?;
         let marker = payload.downcast_ref::<ResidentEtsTidPayload>()?;
-        let id = *self
-            .registry
-            .references
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(identity)?;
-        if id != marker.table {
-            return None;
-        }
-        self.tables.get(&id).map(Arc::as_ref)
+        let table = self.tables.get(&marker.table).map(Arc::as_ref)?;
+        (table.tid.identity() == identity).then_some(table)
     }
 }
 

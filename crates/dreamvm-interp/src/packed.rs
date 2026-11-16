@@ -109,7 +109,7 @@ impl Dispatcher<'_, '_, '_> {
         if y_scrub_pending {
             self.process.scrub_unrestorable_y_tail();
         }
-        if !module.same_owner(self.cur_module.owner()) {
+        if result.is_ok() && !module.same_owner(self.cur_module.owner()) {
             *module = self.cur_module.owner().dispatch_borrow();
         }
         result
@@ -285,6 +285,7 @@ impl Dispatcher<'_, '_, '_> {
             }
             let mut next_ip = *ip + 1;
             let mut check_pressure = false;
+            let mut check_postlude = false;
             match opcode {
                 PackedOpcode::Label | PackedOpcode::Line => {
                     if coverage_instrumented || debugger_entry_pending {
@@ -1074,27 +1075,221 @@ impl Dispatcher<'_, '_, '_> {
                     let Some(import) = active_mod.call_import_by_index(import_index) else {
                         return Ok(executed);
                     };
-                    if import.route() != 1 {
-                        return Ok(executed);
-                    }
-                    let import_ptr = core::ptr::from_ref(import) as usize;
-                    let epoch_before = self.process.code_load_epoch().load();
-                    if !import.native_resolution_is_warm(epoch_before)
-                        || active_mod.link_directory().is_admission_suspended()
-                    {
-                        return Ok(executed);
-                    }
-                    if let Some(same_hit) = mod_state
-                        .same_mod_import
-                        .as_ref()
-                        .filter(|c| c.import_ptr == import_ptr && c.epoch == epoch_before)
-                        .map(|c| c.entry_ip)
-                        && self.process.code_load_epoch().load() == epoch_before
-                    {
-                        if !is_tail {
-                            let new_frame = (next_ip, self.process.y_top, self.process.stack_words);
+                    let route_word = import.route();
+                    if route_word != 1 {
+                        let inline_kind = match import_route::ImportRoute::decode(route_word) {
+                            import_route::ImportRoute::Intercept(
+                                import_route::InterceptId::PersistentGet,
+                            ) => Some(0_u8),
+                            import_route::ImportRoute::Ets(kind @ 1..=4) => Some(kind),
+                            _ => None,
+                        };
+                        let Some(inline_kind) = inline_kind else {
+                            return Ok(executed);
+                        };
+                        if self.process.resident_operand.is_some()
+                            || (is_tail && (!proc_call_idle || return_trace_enabled))
+                        {
+                            return Ok(executed);
+                        }
+                        if is_tail && top_intra_frame.is_none() {
+                            let len = self.process.call_stack.len();
+                            if len == 0 {
+                                return Ok(executed);
+                            }
+                            let frame = &self.process.call_stack[len - 1];
+                            if frame.return_attachment.is_some()
+                                || frame.native_caller.is_some()
+                                || matches!(
+                                    frame.return_ip,
+                                    APPLY_FUN_RETURN_SENTINEL | TAIL_TRACE_RETURN_SENTINEL
+                                )
+                            {
+                                return Ok(executed);
+                            }
+                            #[cfg(feature = "scoped-transaction-jit")]
+                            if frame.transaction_caller {
+                                return Ok(executed);
+                            }
+                        }
+                        let Some(scope) = terms.as_deref_mut() else {
+                            return Ok(executed);
+                        };
+                        if scope.is_bin_vheap_full() {
+                            return Ok(executed);
+                        }
+                        let (force_gc, received_fragment_words) =
+                            self.proc_ctx.as_deref_mut().map_or((false, 0), |ctx| {
+                                ctx.resident_ops
+                                    .actor_force_gc_or_received_fragment_words(&self.process.pid)
+                            });
+                        if force_gc || received_fragment_words != 0 {
+                            return Ok(executed);
+                        }
+                        let mut trial_fcalls = *fcalls - 1;
+                        let mut trial_virt = self.process.virtual_reduction_adjustment;
+                        let result_word = if inline_kind == 0 {
+                            self.try_packed_persistent_term_get_with_scope(
+                                scope,
+                                &mut immediate_domain_qualified,
+                                arity,
+                            )
+                        } else {
+                            self.try_packed_ets_point_read_with_scope(
+                                scope,
+                                &mut immediate_domain_qualified,
+                                inline_kind,
+                                arity,
+                                &mut trial_fcalls,
+                                &mut trial_virt,
+                            )
+                        };
+                        let Some(word) = result_word else {
+                            return Ok(executed);
+                        };
+                        let Some(slot) = self.process.x_regs.get_mut(0) else {
+                            return Ok(executed);
+                        };
+                        *slot = word;
+                        if non_nil_x_bound == 0 {
+                            non_nil_x_bound = 1;
+                        }
+                        *fcalls = trial_fcalls;
+                        self.process.virtual_reduction_adjustment = trial_virt;
+                        if is_tail {
+                            if let Some((return_ip, caller_y_top, caller_stack_words)) =
+                                top_intra_frame.take()
+                            {
+                                next_ip = return_ip;
+                                self.process.y_top = caller_y_top;
+                                self.process
+                                    .restore_stack_words_with_slot(alloc_slot, caller_stack_words);
+                                *y_scrub_pending = true;
+                            } else {
+                                let len = self.process.call_stack.len();
+                                let frame = &self.process.call_stack[len - 1];
+                                let return_ip = frame.return_ip;
+                                let caller_y_top = frame.caller_y_top;
+                                let caller_stack_words = frame.caller_stack_words;
+                                if frame.return_module.is_none() {
+                                    self.process.call_stack.truncate(len - 1);
+                                } else {
+                                    self.finish_cross_module_packed_return(
+                                        initial_module,
+                                        initial_plain,
+                                        initial_lit_vm,
+                                        initial_small_ready,
+                                        &mut mod_state,
+                                        saved_initial_lit_slot,
+                                        peer_import_cache,
+                                        peer_owner_slot,
+                                        &mut other_borrow,
+                                    );
+                                    active_borrow = match mod_state.selection {
+                                        PackedModuleSelection::Initial => initial_module,
+                                        PackedModuleSelection::PeerCache => {
+                                            match peer_import_cache.as_ref() {
+                                                Some(entry) => &entry.dispatch_borrow,
+                                                None => return Ok(executed),
+                                            }
+                                        }
+                                        PackedModuleSelection::Other => {
+                                            match other_borrow.as_ref() {
+                                                Some(borrow) => borrow,
+                                                None => return Ok(executed),
+                                            }
+                                        }
+                                    };
+                                    active_mod = active_borrow.activated_module();
+                                    coverage_instrumented = active_mod.is_coverage_instrumented();
+                                    bytecode = active_mod.bytecode();
+                                    insns = bytecode.instructions();
+                                }
+                                next_ip = return_ip;
+                                self.process.y_top = caller_y_top;
+                                self.process
+                                    .restore_stack_words_with_slot(alloc_slot, caller_stack_words);
+                                *y_scrub_pending = true;
+                            }
+                        }
+                        if scope.is_bin_vheap_full() {
+                            *ip = next_ip;
+                            *steps += 1;
+                            #[cfg(feature = "test-observability")]
+                            {
+                                dispatch_observation::note_instruction();
+                                dispatch_observation::note_packed_instruction();
+                            }
+                            if let Some((ret_ip, caller_y_top, caller_stack_words)) =
+                                top_intra_frame.take()
+                            {
+                                self.process.push_intra_return_frame_values(
+                                    ret_ip,
+                                    caller_y_top,
+                                    caller_stack_words,
+                                );
+                            }
+                            if *y_scrub_pending {
+                                *y_scrub_pending = false;
+                                self.process.scrub_unrestorable_y_tail();
+                            }
+                            self.process.ip = next_ip;
+                            self.process.fcalls = *fcalls;
+                            self.record_saved_otp_context_switch(next_ip);
+                            self.save_dispatch_module();
+                            return Err(self.record_stop(InterpError::InstructionService {
+                                resume_ip: next_ip,
+                            }));
+                        }
+                        check_pressure = true;
+                        check_postlude = true;
+                    } else {
+                        let import_ptr = core::ptr::from_ref(import) as usize;
+                        let epoch_before = self.process.code_load_epoch().load();
+                        if !import.native_resolution_is_warm(epoch_before)
+                            || active_mod.link_directory().is_admission_suspended()
+                        {
+                            return Ok(executed);
+                        }
+                        if let Some(same_hit) = mod_state
+                            .same_mod_import
+                            .as_ref()
+                            .filter(|c| c.import_ptr == import_ptr && c.epoch == epoch_before)
+                            .map(|c| c.entry_ip)
+                            && self.process.code_load_epoch().load() == epoch_before
+                        {
+                            if !is_tail {
+                                let new_frame =
+                                    (next_ip, self.process.y_top, self.process.stack_words);
+                                if let Some((prev_ip, prev_y_top, prev_stack_words)) =
+                                    top_intra_frame.replace(new_frame)
+                                {
+                                    self.process.push_intra_return_frame_values(
+                                        prev_ip,
+                                        prev_y_top,
+                                        prev_stack_words,
+                                    );
+                                }
+                            } else {
+                                self.clear_packed_tail_x_regs(
+                                    usize::from(arity_u16),
+                                    &mut non_nil_x_bound,
+                                );
+                            }
+                            self.process.record_saved_otp_arity_u16(arity_u16);
+                            *fcalls -= 1;
+                            next_ip = same_hit;
+                        } else if let Some(peer_hit_ip) = peer_import_cache
+                            .as_ref()
+                            .filter(|c| c.import_ptr == import_ptr && c.epoch == epoch_before)
+                            .map(|c| c.entry_ip)
+                            && peer_owner_slot.as_ref().is_some_and(|(ptr, _)| {
+                                Some(*ptr) == peer_import_cache.as_ref().map(|c| c.target_mod_ptr)
+                            })
+                            && self.process.code_load_epoch().load() == epoch_before
+                        {
                             if let Some((prev_ip, prev_y_top, prev_stack_words)) =
-                                top_intra_frame.replace(new_frame)
+                                top_intra_frame.take()
                             {
                                 self.process.push_intra_return_frame_values(
                                     prev_ip,
@@ -1102,113 +1297,89 @@ impl Dispatcher<'_, '_, '_> {
                                     prev_stack_words,
                                 );
                             }
+                            let (_, target_owner) = peer_owner_slot
+                                .take()
+                                .expect("verified peer owner slot above");
+                            let cache_ref = peer_import_cache
+                                .as_ref()
+                                .expect("verified peer cache above");
+                            if matches!(mod_state.selection, PackedModuleSelection::Initial) {
+                                saved_initial_lit_slot = mod_state.literal_slot;
+                            }
+                            if is_tail {
+                                self.enter_tail_module(target_owner);
+                                self.clear_packed_tail_x_regs(
+                                    usize::from(arity_u16),
+                                    &mut non_nil_x_bound,
+                                );
+                            } else {
+                                let caller = self.cur_module.replace(target_owner);
+                                self.process.push_plain_return_frame(next_ip, Some(caller));
+                            }
+                            mod_state = PackedBurstModuleState {
+                                selection: PackedModuleSelection::PeerCache,
+                                plain_local_entries: cache_ref.plain_local_entries,
+                                literal_vm_matches: cache_ref.literal_vm_matches,
+                                small_arithmetic_ready: cache_ref.small_arithmetic_ready,
+                                literal_slot: None,
+                                terminal_cache: [(peer_hit_ip, arity), (usize::MAX, u32::MAX)],
+                                same_mod_import: None,
+                            };
+                            active_borrow = &cache_ref.dispatch_borrow;
+                            active_mod = active_borrow.activated_module();
+                            coverage_instrumented = active_mod.is_coverage_instrumented();
+                            bytecode = active_mod.bytecode();
+                            insns = bytecode.instructions();
+                            self.process.record_saved_otp_arity_u16(arity_u16);
+                            *fcalls -= 1;
+                            next_ip = peer_hit_ip;
                         } else {
-                            self.clear_packed_tail_x_regs(
-                                usize::from(arity_u16),
+                            if let Some((prev_ip, prev_y_top, prev_stack_words)) =
+                                top_intra_frame.take()
+                            {
+                                self.process.push_intra_return_frame_values(
+                                    prev_ip,
+                                    prev_y_top,
+                                    prev_stack_words,
+                                );
+                            }
+                            let Some(resolved_ip) = self.try_cold_packed_call_ext(
+                                proc_call_idle,
+                                import_index,
+                                import_ptr,
+                                epoch_before,
+                                arity,
+                                next_ip,
+                                is_tail,
+                                initial_mod_ptr,
+                                &mut mod_state,
+                                &mut saved_initial_lit_slot,
+                                peer_import_cache,
+                                peer_owner_slot,
                                 &mut non_nil_x_bound,
-                            );
+                            ) else {
+                                return Ok(executed);
+                            };
+                            active_borrow = match mod_state.selection {
+                                PackedModuleSelection::Initial => initial_module,
+                                PackedModuleSelection::PeerCache => {
+                                    match peer_import_cache.as_ref() {
+                                        Some(entry) => &entry.dispatch_borrow,
+                                        None => return Ok(executed),
+                                    }
+                                }
+                                PackedModuleSelection::Other => match other_borrow.as_ref() {
+                                    Some(borrow) => borrow,
+                                    None => return Ok(executed),
+                                },
+                            };
+                            active_mod = active_borrow.activated_module();
+                            coverage_instrumented = active_mod.is_coverage_instrumented();
+                            bytecode = active_mod.bytecode();
+                            insns = bytecode.instructions();
+                            *fcalls -= 1;
+                            next_ip = resolved_ip;
                         }
-                        self.process.record_saved_otp_arity_u16(arity_u16);
-                        *fcalls -= 1;
-                        next_ip = same_hit;
-                    } else if let Some(peer_hit_ip) = peer_import_cache
-                        .as_ref()
-                        .filter(|c| c.import_ptr == import_ptr && c.epoch == epoch_before)
-                        .map(|c| c.entry_ip)
-                        && peer_owner_slot.as_ref().is_some_and(|(ptr, _)| {
-                            Some(*ptr) == peer_import_cache.as_ref().map(|c| c.target_mod_ptr)
-                        })
-                        && self.process.code_load_epoch().load() == epoch_before
-                    {
-                        if let Some((prev_ip, prev_y_top, prev_stack_words)) =
-                            top_intra_frame.take()
-                        {
-                            self.process.push_intra_return_frame_values(
-                                prev_ip,
-                                prev_y_top,
-                                prev_stack_words,
-                            );
-                        }
-                        let (_, target_owner) = peer_owner_slot
-                            .take()
-                            .expect("verified peer owner slot above");
-                        let cache_ref = peer_import_cache
-                            .as_ref()
-                            .expect("verified peer cache above");
-                        if matches!(mod_state.selection, PackedModuleSelection::Initial) {
-                            saved_initial_lit_slot = mod_state.literal_slot;
-                        }
-                        if is_tail {
-                            self.enter_tail_module(target_owner);
-                            self.clear_packed_tail_x_regs(
-                                usize::from(arity_u16),
-                                &mut non_nil_x_bound,
-                            );
-                        } else {
-                            let caller = self.cur_module.replace(target_owner);
-                            self.process.push_plain_return_frame(next_ip, Some(caller));
-                        }
-                        mod_state = PackedBurstModuleState {
-                            selection: PackedModuleSelection::PeerCache,
-                            plain_local_entries: cache_ref.plain_local_entries,
-                            literal_vm_matches: cache_ref.literal_vm_matches,
-                            small_arithmetic_ready: cache_ref.small_arithmetic_ready,
-                            literal_slot: None,
-                            terminal_cache: [(peer_hit_ip, arity), (usize::MAX, u32::MAX)],
-                            same_mod_import: None,
-                        };
-                        active_borrow = &cache_ref.dispatch_borrow;
-                        active_mod = active_borrow.activated_module();
-                        coverage_instrumented = active_mod.is_coverage_instrumented();
-                        bytecode = active_mod.bytecode();
-                        insns = bytecode.instructions();
-                        self.process.record_saved_otp_arity_u16(arity_u16);
-                        *fcalls -= 1;
-                        next_ip = peer_hit_ip;
-                    } else {
-                        if let Some((prev_ip, prev_y_top, prev_stack_words)) =
-                            top_intra_frame.take()
-                        {
-                            self.process.push_intra_return_frame_values(
-                                prev_ip,
-                                prev_y_top,
-                                prev_stack_words,
-                            );
-                        }
-                        let Some(resolved_ip) = self.try_cold_packed_call_ext(
-                            proc_call_idle,
-                            import_index,
-                            import_ptr,
-                            epoch_before,
-                            arity,
-                            next_ip,
-                            is_tail,
-                            initial_mod_ptr,
-                            &mut mod_state,
-                            &mut saved_initial_lit_slot,
-                            peer_import_cache,
-                            peer_owner_slot,
-                            &mut non_nil_x_bound,
-                        ) else {
-                            return Ok(executed);
-                        };
-                        active_borrow = match mod_state.selection {
-                            PackedModuleSelection::Initial => initial_module,
-                            PackedModuleSelection::PeerCache => match peer_import_cache.as_ref() {
-                                Some(entry) => &entry.dispatch_borrow,
-                                None => return Ok(executed),
-                            },
-                            PackedModuleSelection::Other => match other_borrow.as_ref() {
-                                Some(borrow) => borrow,
-                                None => return Ok(executed),
-                            },
-                        };
-                        active_mod = active_borrow.activated_module();
-                        coverage_instrumented = active_mod.is_coverage_instrumented();
-                        bytecode = active_mod.bytecode();
-                        insns = bytecode.instructions();
-                        *fcalls -= 1;
-                        next_ip = resolved_ip;
                     }
                 }
                 PackedOpcode::MakeFun3 => {
@@ -1699,6 +1870,319 @@ impl Dispatcher<'_, '_, '_> {
                         None => return Ok(executed),
                     }
                 }
+                PackedOpcode::Send => {
+                    if !proc_call_idle
+                        || !burst_call_idle
+                        || dispatch_trace_enabled
+                        || self.process.selected_send.is_some()
+                        || self.process.resident_operand.is_some()
+                    {
+                        return Ok(executed);
+                    }
+                    let Some(generation) = self.process.next_selected_send_generation else {
+                        return Ok(executed);
+                    };
+                    if vm_registries.is_none_or(|vm| vm.has_active_message_trace_sessions()) {
+                        return Ok(executed);
+                    }
+                    let Some(scope) = terms.as_deref_mut() else {
+                        return Ok(executed);
+                    };
+                    let (Some(&target_word), Some(&msg_word)) =
+                        (self.process.x_regs.first(), self.process.x_regs.get(1))
+                    else {
+                        return Ok(executed);
+                    };
+                    let Ok(dreamvm_term::DecodedExecutionWord::LocalPid { id, serial }) =
+                        dreamvm_term::execution_word_proof().classify(target_word)
+                    else {
+                        return Ok(executed);
+                    };
+                    if id >= (1 << 28)
+                        || !Self::ensure_packed_domain_qualified(
+                            target_word,
+                            scope,
+                            &mut immediate_domain_qualified,
+                        )
+                    {
+                        return Ok(executed);
+                    }
+                    let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+                        return Ok(executed);
+                    };
+                    let domain = ctx.services.identity_domain();
+                    let rebound = self
+                        .scratch_send_pid
+                        .as_mut()
+                        .is_some_and(|pid| pid.rebind_internal_in_domain(domain, id, serial));
+                    if !rebound {
+                        let Some(pid) = Pid::try_from_internal_domain(domain, id, serial) else {
+                            return Ok(executed);
+                        };
+                        self.scratch_send_pid = Some(pid);
+                    }
+                    let pid_ref = self
+                        .scratch_send_pid
+                        .as_ref()
+                        .expect("populated scratch_send_pid above");
+                    let (outcome, copy_debit) =
+                        ctx.resident_ops.try_fitting_owner_local_send_with_scope(
+                            scope,
+                            dreamvm_process::FittingOwnerLocalSendTarget::Pid(pid_ref),
+                            msg_word,
+                            false,
+                        );
+                    match (outcome, copy_debit) {
+                        (dreamvm_process::FittingOwnerLocalEffectResult::Miss, None) => {
+                            return Ok(executed);
+                        }
+                        (
+                            dreamvm_process::FittingOwnerLocalEffectResult::Published,
+                            Some(debit),
+                        ) => {
+                            self.process.next_selected_send_generation = generation
+                                .get()
+                                .checked_add(1)
+                                .and_then(core::num::NonZeroU64::new);
+                            self.process.x_regs[0] = msg_word;
+                            if non_nil_x_bound == 0 {
+                                non_nil_x_bound = 1;
+                            }
+                            let debit_i32 = debit.min(i32::MAX as u32) as i32;
+                            self.process.fcalls = (*fcalls - 1).saturating_sub(debit_i32);
+                            self.process
+                                .charge_virtual_reductions(dreamvm_bif_erlang::SEND_COST);
+                            *fcalls = self.process.fcalls;
+                            check_pressure = true;
+                            check_postlude = true;
+                        }
+                        (
+                            dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop,
+                            Some(debit),
+                        ) => {
+                            self.process.next_selected_send_generation = generation
+                                .get()
+                                .checked_add(1)
+                                .and_then(core::num::NonZeroU64::new);
+                            self.process.x_regs[0] = msg_word;
+                            let debit_i32 = debit.min(i32::MAX as u32) as i32;
+                            self.process.fcalls = (*fcalls - 1).saturating_sub(debit_i32);
+                            self.process
+                                .charge_virtual_reductions(dreamvm_bif_erlang::SEND_COST);
+                            *fcalls = self.process.fcalls;
+                            *ip = next_ip;
+                            *steps += 1;
+                            #[cfg(feature = "test-observability")]
+                            {
+                                dispatch_observation::note_instruction();
+                                dispatch_observation::note_packed_instruction();
+                            }
+                            if let Some((ret_ip, caller_y_top, caller_stack_words)) =
+                                top_intra_frame.take()
+                            {
+                                self.process.push_intra_return_frame_values(
+                                    ret_ip,
+                                    caller_y_top,
+                                    caller_stack_words,
+                                );
+                            }
+                            if *y_scrub_pending {
+                                *y_scrub_pending = false;
+                                self.process.scrub_unrestorable_y_tail();
+                            }
+                            self.process.ip = next_ip;
+                            self.save_dispatch_module();
+                            return Err(
+                                self.record_stop(InterpError::Yielded { resume_ip: next_ip })
+                            );
+                        }
+                        (dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop, None) => {
+                            return Ok(executed);
+                        }
+                        _ => unreachable!("a fitting send receipt matches its publication"),
+                    }
+                }
+                PackedOpcode::LoopRec => {
+                    if !proc_call_idle
+                        || self.process.resident_operand.is_some()
+                        || self.process.has_active_resident_receive_candidate()
+                    {
+                        return Ok(executed);
+                    }
+                    let dst = instruction.first_register();
+                    if !self.packed_destination_exists(dst) {
+                        return Ok(executed);
+                    }
+                    if self.proc_ctx.is_none() {
+                        return Ok(executed);
+                    }
+                    self.process.resident_receive_candidate = None;
+                    let Ok(destination) = self.process.reserve_operand_destination(dst) else {
+                        return Ok(executed);
+                    };
+                    let step = {
+                        let target = self.process.prepared_operand_destination_slot(destination);
+                        let ctx = self
+                            .proc_ctx
+                            .as_deref_mut()
+                            .expect("verified proc_ctx above");
+                        ctx.resident_ops.step_exact_current_beam_loop_rec(target)
+                    };
+                    match step {
+                        Ok(dreamvm_process::LoopRecResidentStep::Ready {
+                            candidate,
+                            charge_fetch,
+                        }) => {
+                            if charge_fetch {
+                                *fcalls = fcalls.saturating_sub(4);
+                            }
+                            if let Some(candidate) = candidate {
+                                if let Register::X(idx) = dst {
+                                    let idx = usize::from(idx);
+                                    if idx >= non_nil_x_bound {
+                                        non_nil_x_bound = idx + 1;
+                                    }
+                                }
+                                self.process.resident_receive_candidate =
+                                    Some(ResidentReceiveCandidateHolder::Selected {
+                                        candidate,
+                                        selection_ip: *ip,
+                                    });
+                            } else {
+                                next_ip = instruction.target();
+                            }
+                            check_postlude = true;
+                        }
+                        Ok(dreamvm_process::LoopRecResidentStep::SignalService { .. }) => {
+                            if let Some((ret_ip, caller_y_top, caller_stack_words)) =
+                                top_intra_frame.take()
+                            {
+                                self.process.push_intra_return_frame_values(
+                                    ret_ip,
+                                    caller_y_top,
+                                    caller_stack_words,
+                                );
+                            }
+                            if *y_scrub_pending {
+                                *y_scrub_pending = false;
+                                self.process.scrub_unrestorable_y_tail();
+                            }
+                            self.process.ip = *ip;
+                            self.process.fcalls = *fcalls;
+                            self.save_dispatch_module();
+                            return Err(
+                                self.record_stop(InterpError::ResidentSignalServiceBoundary)
+                            );
+                        }
+                        Err(_) => {
+                            if let Some((ret_ip, caller_y_top, caller_stack_words)) =
+                                top_intra_frame.take()
+                            {
+                                self.process.push_intra_return_frame_values(
+                                    ret_ip,
+                                    caller_y_top,
+                                    caller_stack_words,
+                                );
+                            }
+                            if *y_scrub_pending {
+                                *y_scrub_pending = false;
+                                self.process.scrub_unrestorable_y_tail();
+                            }
+                            self.process.ip = *ip;
+                            self.process.fcalls = *fcalls;
+                            self.save_dispatch_module();
+                            return Err(
+                                self.record_stop(ResidentReceiveFailure::MailboxChanged.into())
+                            );
+                        }
+                    }
+                }
+                PackedOpcode::LoopRecEnd => {
+                    if !proc_call_idle || self.process.resident_operand.is_some() {
+                        return Ok(executed);
+                    }
+                    let Some(ResidentReceiveCandidateHolder::Selected { candidate, .. }) =
+                        self.process.resident_receive_candidate.as_ref()
+                    else {
+                        return Ok(executed);
+                    };
+                    let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+                        return Ok(executed);
+                    };
+                    if ctx
+                        .resident_ops
+                        .advance_exact_current_receive_candidate(candidate)
+                        .is_err()
+                    {
+                        if let Some((ret_ip, caller_y_top, caller_stack_words)) =
+                            top_intra_frame.take()
+                        {
+                            self.process.push_intra_return_frame_values(
+                                ret_ip,
+                                caller_y_top,
+                                caller_stack_words,
+                            );
+                        }
+                        if *y_scrub_pending {
+                            *y_scrub_pending = false;
+                            self.process.scrub_unrestorable_y_tail();
+                        }
+                        self.process.ip = *ip;
+                        self.process.fcalls = *fcalls;
+                        self.save_dispatch_module();
+                        return Err(self.record_stop(ResidentReceiveFailure::MailboxChanged.into()));
+                    }
+                    self.process.resident_receive_candidate = None;
+                    *fcalls -= 1;
+                    next_ip = instruction.target();
+                    check_postlude = true;
+                }
+                PackedOpcode::RemoveMessage => {
+                    if !proc_call_idle || self.process.resident_operand.is_some() {
+                        return Ok(executed);
+                    }
+                    let Some(ResidentReceiveCandidateHolder::Selected {
+                        candidate,
+                        selection_ip,
+                    }) = self.process.resident_receive_candidate.as_ref()
+                    else {
+                        return Ok(executed);
+                    };
+                    let Some(scope) = terms.as_deref_mut() else {
+                        return Ok(executed);
+                    };
+                    let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+                        return Ok(executed);
+                    };
+                    let request = ResidentReceiveRemovalRequest {
+                        generation: candidate.generation(),
+                        selection_ip: *selection_ip,
+                        resume_ip: *ip,
+                        _thread_bound: core::marker::PhantomData,
+                    };
+                    let removal = ctx
+                        .resident_ops
+                        .try_remove_tokenless_current_receive(candidate);
+                    if !removal.is_removed() {
+                        return Ok(executed);
+                    }
+                    self.process.ip = *ip;
+                    self.process.finish_resident_receive_removal(request);
+                    if !removal.is_no_gc_pressure() || scope.is_bin_vheap_full() {
+                        let observation =
+                            dreamvm_process::ProcessHeapObservation::from_gc(scope.observation());
+                        if ctx.resident_ops.actor_gc_desired(
+                            &self.process.pid,
+                            &observation,
+                            self.process.stack_words,
+                        ) {
+                            self.process.fcalls = *fcalls;
+                            self.process.bump_leave_reductions(5);
+                            *fcalls = self.process.fcalls;
+                        }
+                    }
+                    check_postlude = true;
+                }
                 PackedOpcode::ColdIr => return Ok(executed),
             }
             *ip = next_ip;
@@ -1708,7 +2192,7 @@ impl Dispatcher<'_, '_, '_> {
                 dispatch_observation::note_instruction();
                 dispatch_observation::note_packed_instruction();
             }
-            if !executed {
+            if !executed || check_postlude {
                 executed = true;
                 self.finish_successful_instruction_postlude_packed(
                     *ip,

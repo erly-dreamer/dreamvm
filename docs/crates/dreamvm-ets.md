@@ -237,7 +237,8 @@ normally, and pending, refused, or cancelled candidates do not recycle storage.
 The selected `ResidentEtsOperation` path handles table creation, lookup,
 mutation, information, key navigation, folds, `match/2`, `match_object`,
 `select/2`, and `internal_select_delete`. Live readable hash and ordered-set
-tables also expose borrowed point-read views so bounded `member/2`, `lookup/2`,
+tables also expose borrowed point-read views—resolving anonymous magic-reference
+handles directly from the directory guard snapshot—so bounded `member/2`, `lookup/2`,
 and `lookup_element/3,4` calls that fit vacant young capacity complete in-slot
 without detaching the key, while undecided, error, or oversized cases enter the
 ordinary holder unchanged.
