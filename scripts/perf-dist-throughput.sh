@@ -375,10 +375,9 @@ storm() {
 cbeam_driver_msgs() {
   local peer="$1" count="$2" payload="$3"
   local dmin; dmin="$(free_port)"
-  ERL_EPMD_PORT="$EPMD_PORT" guard_fg "${ERL_CMD[@]}" \
+  guard_fg env ERL_EPMD_PORT="$EPMD_PORT" "${ERL_CMD[@]}" \
     -name "cdrv@127.0.0.1" -setcookie "$COOKIE" -noshell \
     -kernel inet_dist_listen_min "$dmin" inet_dist_listen_max "$dmin" \
-    -epmd_port "$EPMD_PORT" \
     -eval "
       Peer = '$peer',
       Bin  = list_to_binary(lists:duplicate($payload, \$x)),
@@ -399,10 +398,9 @@ C_RESP_UP=0
 if [ "${SKIP_CBEAM:-0}" != "1" ]; then
   note "starting C-BEAM responder $ERL_NODE (runs rex)..."
   RESP_DPORT="$(free_port)"
-  ERL_EPMD_PORT="$EPMD_PORT" guard_bg "erl-responder" "${ERL_CMD[@]}" \
+  guard_bg "erl-responder" env ERL_EPMD_PORT="$EPMD_PORT" "${ERL_CMD[@]}" \
     -name "$ERL_NODE" -setcookie "$COOKIE" -noshell \
     -kernel inet_dist_listen_min "$RESP_DPORT" inet_dist_listen_max "$RESP_DPORT" \
-    -epmd_port "$EPMD_PORT" \
     -eval "io:format(\"erl_responder_ready~n\")"
   for _ in $(seq 1 30); do
     if guard_fg "$STORM_BIN" --peer "$ERL_NODE" --cookie "$COOKIE" \

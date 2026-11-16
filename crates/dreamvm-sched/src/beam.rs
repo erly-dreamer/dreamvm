@@ -1463,6 +1463,9 @@ pub struct Scheduler {
     /// `{'EXIT', Parent, shutdown}` message that invokes the controller's
     /// sequential terminate callback.
     boot_parent_pid: Option<dreamvm_term::Pid>,
+    /// Original controller selected for teardown. Name removal and semantic
+    /// death precede final resident cleanup, which can await another home.
+    shutdown_controller_pid: Option<dreamvm_term::Pid>,
     /// Per-scheduler BEAM I/O state: ports, distribution ingress, wake signals,
     /// pending wire replies, and halt state.
     io: SchedulerIo,
@@ -2643,6 +2646,7 @@ impl Scheduler {
             slot_context_cache,
             runtime_helper_pid,
             boot_parent_pid: None,
+            shutdown_controller_pid: None,
             io,
             crashdump,
             code_service,
@@ -2877,6 +2881,7 @@ impl Scheduler {
             slot_context_cache,
             runtime_helper_pid,
             boot_parent_pid: None,
+            shutdown_controller_pid: None,
             io,
             crashdump,
             code_service,
@@ -7205,9 +7210,19 @@ impl Scheduler {
     /// An empty run queue is only a momentary idle state when an application
     /// stop callback is waiting on a timer or I/O. Runtime owners use this to
     /// keep driving the bounded shutdown until the OTP application controller,
-    /// or a directly managed fallback master, has actually exited.
+    /// or a directly managed fallback master, has actually exited. Controller
+    /// unregistration alone does not finish its cross-home resource cleanup.
     #[doc(hidden)]
     pub fn graceful_shutdown_pending(&mut self) -> bool {
+        if let Some(controller) = &self.shutdown_controller_pid {
+            // Closing withdraws the name and live visibility before port
+            // cleanup on sibling homes finishes. Wait for physical retirement.
+            return self
+                .kernel
+                .state()
+                .pid_directory_handle()
+                .is_published_non_dead(controller);
+        }
         if self.has_application_controller_shutdown_path() {
             return true;
         }

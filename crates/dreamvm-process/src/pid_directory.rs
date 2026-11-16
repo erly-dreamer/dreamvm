@@ -382,6 +382,19 @@ impl PidDirectory {
         self.live_set.generation(pid)
     }
 
+    /// Whether one published resident still owns its original cleanup.
+    ///
+    /// Unlike semantic liveness, this includes `Closing` until physical
+    /// retirement publishes `Dead`. Private reservations, missing PIDs and
+    /// foreign VM identities return false. The observation locks only the
+    /// PID's shard and its cell and allocates nothing. An invalid cell keeps
+    /// the waiter pending rather than claiming cleanup has completed.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_published_non_dead(&self, pid: &Pid) -> bool {
+        self.live_set.is_published_non_dead(pid)
+    }
+
     /// Capture every published PID generation with its exact route cell.
     ///
     /// Literal retirement uses this snapshot to distinguish an original

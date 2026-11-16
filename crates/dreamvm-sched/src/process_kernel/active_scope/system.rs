@@ -733,28 +733,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             // The detached payload and call metadata retain no untracked words.
             // Collection uses the same complete task/resident inventory as the
             // fallback builder, before the timer or its return is published.
+            // The cursor commits its measured physical words to the active
+            // allocation slot; no separate heap occupancy refresh is needed.
+            // Wheel references have three identity words and occupy three
+            // physical words in the local reference cursor representation.
             let build = (|| {
                 if !dreamvm_gc::young_alloc_pressure()
                     && let Some(built) = heap_scope
-                        .with_young_built_term(5, 0, |cursor| cursor.alloc_reference(&timer_ref))
+                        .with_young_built_term(3, 0, |cursor| cursor.alloc_reference(&timer_ref))
                         .map_err(|_| Failure::TerminalInstall)?
                 {
-                    let (_, occupied) = heap_scope.young_allocation_pressure_base();
-                    dreamvm_term::refresh_young_alloc_occupancy(occupied);
                     return Ok(RunningResidentStatelessBuild {
                         built,
                         retirement_incident: false,
                     });
                 }
                 if self
-                    .prepare_running_young_cursor(task, heap_scope, 5, 0)
+                    .prepare_running_young_cursor(task, heap_scope, 3, 0)
                     .is_ok()
                     && let Some(built) = heap_scope
-                        .with_young_built_term(5, 0, |cursor| cursor.alloc_reference(&timer_ref))
+                        .with_young_built_term(3, 0, |cursor| cursor.alloc_reference(&timer_ref))
                         .map_err(|_| Failure::TerminalInstall)?
                 {
-                    let (_, occupied) = heap_scope.young_allocation_pressure_base();
-                    dreamvm_term::refresh_young_alloc_occupancy(occupied);
                     return Ok(RunningResidentStatelessBuild {
                         built,
                         retirement_incident: false,

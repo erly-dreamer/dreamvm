@@ -142,6 +142,24 @@ esac
 fail() { echo "perf-liveview-load: $*" >&2; exit 1; }
 note() { echo "perf-liveview-load: $*" >&2; }
 
+# Bound graceful teardown so a stalled VM fails with its final diagnostics.
+stop_daemon_bounded() {
+  local pid="$1" seconds="$2" log="$3" tick
+  kill -TERM "$pid" 2>/dev/null || true
+  for ((tick = 0; tick < seconds * 10; tick++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    note "daemon shutdown timed out; last log lines:"
+    tail -30 "$log" >&2
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    fail "daemon did not exit within ${seconds}s after SIGTERM"
+  fi
+  wait "$pid" 2>/dev/null
+}
+
 if [ -n "$ROUNDTRIPS_PER_CLIENT" ]; then
   case "$ROUNDTRIPS_PER_CLIENT" in
     *[!0-9]*|0) fail "ROUNDTRIPS_PER_CLIENT must be a positive integer" ;;
@@ -427,8 +445,7 @@ sleep 2
 DREAM_DIR="$TMP/dream-results"; mkdir -p "$DREAM_DIR"
 note "DREAM up; running modes [$MODES] ($CLIENTS clients, ${DURATION_MS}ms)..."
 run_all_modes "$DREAM_PORT" "$DREAM_DIR"
-kill -TERM "$DREAM_PID" 2>/dev/null
-wait "$DREAM_PID" 2>/dev/null
+stop_daemon_bounded "$DREAM_PID" 30 "$TMP/dream.log"
 DREAM_EXIT=$?
 DREAM_PID=""
 if [ -n "$RUNTIME_OBSERVATION_JSON" ]; then
@@ -1062,7 +1079,8 @@ sleep 2
 CBEAM_DIR="$TMP/cbeam-results"; mkdir -p "$CBEAM_DIR"
 note "C BEAM up; running modes [$MODES] ($CLIENTS clients, ${DURATION_MS}ms)..."
 run_all_modes "$CBEAM_PORT" "$CBEAM_DIR"
-kill -TERM "$CBEAM_PID" 2>/dev/null; wait "$CBEAM_PID" 2>/dev/null; CBEAM_PID=""
+stop_daemon_bounded "$CBEAM_PID" 30 "$TMP/cbeam.log"
+CBEAM_PID=""
 
 # ===========================================================================
 # Ratios + verdict, per mode.

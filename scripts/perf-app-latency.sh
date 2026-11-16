@@ -135,6 +135,24 @@ VERDICT_PY="$SCRIPT_DIR/perf_app_latency_verdict.py"
 
 fail() { echo "perf-app-latency: $*" >&2; exit 1; }
 note() { echo "perf-app-latency: $*" >&2; }
+
+# Bound graceful teardown so a stalled VM fails with its final diagnostics.
+stop_daemon_bounded() {
+  local pid="$1" seconds="$2" log="$3" tick
+  kill -TERM "$pid" 2>/dev/null || true
+  for ((tick = 0; tick < seconds * 10; tick++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    note "daemon shutdown timed out; last log lines:"
+    tail -30 "$log" >&2
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    fail "daemon did not exit within ${seconds}s after SIGTERM"
+  fi
+  wait "$pid" 2>/dev/null
+}
 # Self-skip-green: print a note and exit 0 (the rig must NOT fail in a bare env).
 skip_green() { echo "perf-app-latency: SKIP (green): $*" >&2; echo "  OVERALL: SKIPPED (prerequisite absent) -- exit 0"; exit 0; }
 
@@ -586,7 +604,8 @@ for N in $SCHED_LIST; do
   snapshot dream "$DREAM_NODE" "$PASS_DIR/dream-attr-before.json"
   run_mixed_against "$DREAM_PORT" "$PASS_DIR/dream-mixed.txt"
   snapshot dream "$DREAM_NODE" "$PASS_DIR/dream-attr-after.json"
-  kill -TERM "$DREAM_PID" 2>/dev/null; wait "$DREAM_PID" 2>/dev/null; DREAM_PID=""
+  stop_daemon_bounded "$DREAM_PID" 30 "$PASS_DIR/dream.log"
+  DREAM_PID=""
 
   # ---- LEG B: C BEAM (erl) at +S N, same ebins + sys.config ----
   CBEAM_PORT="$(free_port)"
@@ -612,7 +631,8 @@ for N in $SCHED_LIST; do
   snapshot cbeam "$CBEAM_NODE" "$PASS_DIR/cbeam-attr-before.json"
   run_mixed_against "$CBEAM_PORT" "$PASS_DIR/cbeam-mixed.txt"
   snapshot cbeam "$CBEAM_NODE" "$PASS_DIR/cbeam-attr-after.json"
-  kill -TERM "$CBEAM_PID" 2>/dev/null; wait "$CBEAM_PID" 2>/dev/null; CBEAM_PID=""
+  stop_daemon_bounded "$CBEAM_PID" 30 "$PASS_DIR/cbeam.log"
+  CBEAM_PID=""
 
   # ---- Verdict for this N ----
   # Build the verdict payload from the two per-class JSON streams. The python

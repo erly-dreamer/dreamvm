@@ -5181,6 +5181,7 @@ impl Scheduler {
             slot_context_cache,
             runtime_helper_pid: _,
             boot_parent_pid: _,
+            shutdown_controller_pid: _,
             io,
             crashdump: _,
             code_service,

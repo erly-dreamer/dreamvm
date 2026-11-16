@@ -971,6 +971,27 @@ impl ProcessPublication {
             })
     }
 
+    fn is_published_non_dead(&self, pid: &Pid) -> bool {
+        let Some(key) = self.local_key(pid) else {
+            return false;
+        };
+        let shard = self.shards[shard_of_key(key)]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cell) = shard.entries.get(&key).and_then(PublicationEntry::live) else {
+            return false;
+        };
+        let state = cell
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match cell.decode(&state) {
+            Ok(decoded) => !matches!(decoded.phase, ArrivalPhase::Reserved | ArrivalPhase::Dead),
+            // An inconclusive observation must not release a cleanup waiter.
+            Err(_) => true,
+        }
+    }
+
     fn generation(&self, pid: &Pid) -> Option<DirectoryGeneration> {
         let key = self.local_key(pid)?;
         self.generation_key(key)
@@ -2737,6 +2758,10 @@ impl LiveSet {
         self.publication.contains(pid)
     }
 
+    pub(crate) fn is_published_non_dead(&self, pid: &Pid) -> bool {
+        self.publication.is_published_non_dead(pid)
+    }
+
     pub(crate) fn prepare_pending_spawn_activation(
         &self,
         claim: &GenerationCellClaim,
@@ -3340,6 +3365,40 @@ mod tests {
         assert!(!set.contains(&pid(&foreign_domain, 1, 0)));
         assert!(!set.contains(&Pid::external(live.to_erly())));
         assert!(set.contains(&live));
+    }
+
+    #[test]
+    fn published_non_dead_includes_closing_until_physical_retirement() {
+        let domain = VmIdentityDomain::new();
+        let set = LiveSet::new(domain.clone());
+        for phase in [PublicationPhase::PendingSpawn, PublicationPhase::Active] {
+            let target = pid(&domain, 41, 2);
+            assert!(!set.is_published_non_dead(&target));
+            let prepared = set.prepare_publication(&target, None, phase).unwrap();
+            assert!(!set.is_published_non_dead(&target), "private reservation");
+            prepared.publish();
+            assert!(set.is_published_non_dead(&target));
+            assert!(!set.is_published_non_dead(&pid(&domain, 41, 3)));
+            assert!(!set.is_published_non_dead(&pid(&VmIdentityDomain::new(), 41, 2)));
+            assert!(!set.is_published_non_dead(&Pid::external(target.to_erly())));
+
+            let mut closing = set.begin_close(&target, None, false).unwrap();
+            assert!(
+                !set.contains(&target),
+                "Closing withdraws semantic liveness"
+            );
+            assert!(
+                set.is_published_non_dead(&target),
+                "cleanup still owns the resident"
+            );
+            assert!(closing.publish_dead());
+            assert!(
+                !set.is_published_non_dead(&target),
+                "Dead may retain its cell"
+            );
+            drop(closing);
+            assert!(!set.is_published_non_dead(&target), "reclaimed generation");
+        }
     }
 
     #[test]

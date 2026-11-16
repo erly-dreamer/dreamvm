@@ -1328,6 +1328,7 @@ impl Scheduler {
             && let Some(RegName::Pid(controller)) =
                 self.kernel.services.whereis_name(&controller_name)
         {
+            self.shutdown_controller_pid = Some(controller.clone());
             self.publish_selected_node_teardown_exit(controller, parent, shutdown);
             return;
         }
@@ -1415,6 +1416,69 @@ mod selected_node_teardown_tests {
     use dreamvm_term::OwnedTerm;
 
     use crate::Scheduler;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_reaches_a_sibling_controller_and_its_primary_port() {
+        let primary =
+            Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
+        let mut schedulers = crate::SchedulerSet::build(primary, 4).into_schedulers();
+        let controller = schedulers[3].test_admit_resident(SpawnOpts::default());
+        let name = schedulers[0]
+            .atom_table()
+            .intern("application_controller")
+            .unwrap();
+        assert!(
+            schedulers[3]
+                .test_with_resident_ops(
+                    |residents| residents.register_name(name.clone(), controller.clone())
+                )
+                .is_ok()
+        );
+        schedulers[3]
+            .test_with_resident_mut_rescheduled(&controller, |process| {
+                process.status = ProcessStatus::Waiting;
+            })
+            .unwrap();
+        let parent = schedulers[0].runtime_helper_pid.clone();
+        schedulers[0].record_boot_parent(parent);
+        let port = schedulers[0]
+            .port_table_mut()
+            .open_port(
+                &dreamvm_port::PortConfig {
+                    program: "/bin/cat".into(),
+                    ..Default::default()
+                },
+                controller.clone(),
+                &tokio::runtime::Handle::current(),
+            )
+            .unwrap();
+        schedulers[0].begin_cooperative_shutdown();
+        schedulers[0].begin_shutdown_drain();
+        // Drive only the recipient until its name is withdrawn. Its port
+        // close still needs the primary, so semantic death is not completion.
+        for _ in 0..64 {
+            schedulers[3].run_one();
+            if schedulers[0].kernel.services.whereis_name(&name).is_none() {
+                break;
+            }
+        }
+        assert!(schedulers[0].kernel.services.whereis_name(&name).is_none());
+        assert!(schedulers[3].test_contains_resident(&controller));
+        assert!(schedulers[0].graceful_shutdown_pending());
+        for _ in 0..256 {
+            for scheduler in &mut schedulers {
+                scheduler.run_one();
+            }
+            if !schedulers[0].graceful_shutdown_pending() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(!schedulers[0].graceful_shutdown_pending());
+        assert!(!schedulers[3].test_contains_resident(&controller));
+        assert!(!schedulers[0].port_table_mut().is_port_open(&port).unwrap());
+    }
 
     #[test]
     fn local_teardown_enters_the_resident_signal_terminal_and_wakes() {
