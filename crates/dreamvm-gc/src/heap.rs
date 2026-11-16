@@ -560,6 +560,12 @@ pub(crate) struct ProcessHeapPolicy {
     /// Cumulative semantic words committed by selected construction.
     committed_allocation_words: u64,
     cold_collection_baseline_words: usize,
+    // Repeated measured cursor construction needs an ordinary GC budget as
+    // well as physical backing. Only unlimited collection sizing uses this
+    // floor; max-heap admission always keeps its original policy geometry.
+    // The floor is a bounded power of two. Its exponent fits the existing
+    // policy padding, preserving the resident control-body size bound.
+    young_cursor_heap_floor_shift: u8,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -721,6 +727,15 @@ impl ProcessHeapPolicy {
             grow_after_full: false,
             committed_allocation_words: 0,
             cold_collection_baseline_words: 0,
+            young_cursor_heap_floor_shift: 0,
+        }
+    }
+
+    fn young_cursor_heap_floor(&self) -> usize {
+        if self.young_cursor_heap_floor_shift == 0 {
+            0
+        } else {
+            1_usize << self.young_cursor_heap_floor_shift
         }
     }
 

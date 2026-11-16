@@ -1542,3 +1542,141 @@ fn process_scope_cons_fields_reads_direct_and_literal_lists() {
         );
     });
 }
+
+#[test]
+fn young_cursor_reserve_relocates_old_and_preserves_complete_roots() {
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    for amortize in [false, true] {
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let mut root = build(
+            &mut heap,
+            &lease,
+            PreparedTermBuildPlan::build(0, |builder, _| {
+                let small = builder.small(42)?;
+                let tuple = builder.tuple(&[small])?;
+                builder.select_result(tuple)
+            })
+            .unwrap(),
+        );
+        collect(
+            &mut heap,
+            &lease,
+            RegionSetCollectionKind::Minor,
+            Some(&mut root),
+        );
+        collect(
+            &mut heap,
+            &lease,
+            RegionSetCollectionKind::Minor,
+            Some(&mut root),
+        );
+        assert!(heap.with_term_scope(|scope| scope.observation().old_len) > 0);
+        heap.with_term_scope(|mut scope| {
+            assert!(!scope.has_young_cursor_capacity(20_400));
+            let before = scope.observation();
+            let constructed = scope.committed_allocation_words();
+            scope
+                .ensure_young_cursor_capacity_with_inventory(
+                    &lease,
+                    20_400,
+                    1400,
+                    amortize,
+                    |admission| {
+                        admission
+                            .admit(root)
+                            .unwrap_or_else(|_| panic!("complete-root cursor reserve"));
+                        let mut roots = Rootset::with_capacity(1);
+                        roots.push(&mut root);
+                        Ok::<_, Infallible>(roots)
+                    },
+                )
+                .unwrap_or_else(|_| panic!("complete-root cursor reserve"));
+            assert_eq!(scope.observation().young_limit, before.young_limit);
+            assert_eq!(scope.observation().minor_gcs, before.minor_gcs);
+            assert_eq!(scope.committed_allocation_words(), constructed);
+            assert!(scope.has_young_cursor_capacity(20_400));
+            assert_eq!(scope.has_young_cursor_capacity(40_800), amortize);
+            scope
+                .with_term_ref(root, |value| {
+                    assert_eq!(
+                        value
+                            .with_tuple_element(0, |field| field.as_small())
+                            .unwrap(),
+                        Some(Some(42))
+                    );
+                })
+                .unwrap();
+            let nil = scope.nil();
+            for _ in 0..if amortize { 4 } else { 1 } {
+                let built = scope
+                    .with_young_built_term(20_400, 0, |cursor| {
+                        let mut list = nil;
+                        for _ in 0..10_200 {
+                            list = cursor.alloc_cons(cursor.small(7)?, list)?;
+                        }
+                        Ok(list)
+                    })
+                    .unwrap();
+                assert!(
+                    built.is_some(),
+                    "reserved tail supports consecutive cursor builds"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn young_cursor_gc_demand_is_consumed_and_admits_repeated_slot_builds() {
+    struct ResetSlot;
+    impl Drop for ResetSlot {
+        fn drop(&mut self) {
+            crate::clear_alloc_pressure_cap();
+        }
+    }
+    let _reset = ResetSlot;
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    heap.with_term_scope(|mut scope| scope.note_young_cursor_demand(20_400));
+    assert_eq!(heap.young_limit(), INITIAL_HEAP_SIZE);
+    collect(&mut heap, &lease, RegionSetCollectionKind::Full, None);
+    assert!(heap.young_limit() >= 81_600);
+    heap.with_term_scope(|mut scope| {
+        assert_eq!(scope.policy.young_cursor_heap_floor_shift, 0);
+        scope
+            .ensure_young_cursor_capacity_with_inventory(&lease, 20_400, 0, true, |_| {
+                Ok::<_, Infallible>(Rootset::with_capacity(0))
+            })
+            .unwrap_or_else(|_| panic!("complete-root cursor reserve"));
+        let (limit, occupied) = scope.young_allocation_pressure_base();
+        crate::arm_alloc_pressure_cap(limit, occupied);
+        let nil = scope.nil();
+        for _ in 0..4 {
+            assert!(
+                crate::request_young_capacity(20_400),
+                "logical headroom fits the next cursor build"
+            );
+            let built = scope
+                .with_young_built_term(20_400, 0, |cursor| {
+                    let mut list = nil;
+                    for _ in 0..10_200 {
+                        list = cursor.alloc_cons(cursor.small(7)?, list)?;
+                    }
+                    Ok(list)
+                })
+                .unwrap();
+            assert!(built.is_some());
+            let (_, occupied) = scope.young_allocation_pressure_base();
+            dreamvm_term::refresh_young_alloc_occupancy(occupied);
+        }
+        assert!(!crate::young_alloc_pressure());
+    });
+    collect(&mut heap, &lease, RegionSetCollectionKind::Full, None);
+    assert_eq!(
+        heap.young_limit(),
+        INITIAL_HEAP_SIZE,
+        "one-time demand does not pin a lifetime floor"
+    );
+}

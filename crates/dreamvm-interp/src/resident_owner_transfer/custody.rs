@@ -12905,6 +12905,12 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
                     },
                 ))
             }
+            // Cursor preparation can retain original argument coordinates and
+            // the writer is not a transfer-qualified owner. Settle it on this
+            // active thread before admitting resident movement.
+            ResidentStatelessBifStagedTerminal::ReturnYoungCursor(_) => {
+                Err(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::ThreadBound)
+            }
             ResidentStatelessBifStagedTerminal::ReturnEtfDecode { .. } => Ok((
                 ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnEtfDecode {},
                 ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnEtfDecode {},

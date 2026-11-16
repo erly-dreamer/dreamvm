@@ -138,6 +138,7 @@ pub fn try_build_etf_in_young_cursor_premeasured<T>(
         }
     };
     let needed = measure.physical_words;
+    scope.note_young_cursor_demand(needed);
     // This running owner lends the actual heap throughout the transaction.
     // A miss requests the ordinary collection lane, retaining trace,
     // max-heap, complete-root and postcollection refresh authorities.
@@ -145,6 +146,13 @@ pub fn try_build_etf_in_young_cursor_premeasured<T>(
         scope.collection_heap_words().contiguous_young_words(),
     );
     if !dreamvm_gc::request_young_capacity(needed) {
+        return Ok(SelectedEtfCursorBuild::Retry(Some(to_premeasure(
+            &measure,
+            bytes.len(),
+            options.safe,
+        ))));
+    }
+    if !scope.has_young_cursor_capacity(measure.direct_words) {
         return Ok(SelectedEtfCursorBuild::Retry(Some(to_premeasure(
             &measure,
             bytes.len(),
@@ -192,14 +200,9 @@ pub fn try_build_etf_in_young_cursor_premeasured<T>(
             target,
             work_charged: measure.work_charged,
         }),
-        Ok(None) => {
-            // Semantic Young admission already succeeded. A smaller Old
-            // reserve or cold directory can still refuse this physical
-            // cursor, and Minor need not enlarge either one. Rejoin the
-            // selected decoder's complete-root growth instead of retrying
-            // the same cursor after another billed collection.
-            Ok(SelectedEtfCursorBuild::Unsupported)
-        }
+        // A writer that still declines after measured capacity admission
+        // rejoins the general decoder instead of retrying the same layout.
+        Ok(None) => Ok(SelectedEtfCursorBuild::Unsupported),
         Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => Ok(
             SelectedEtfCursorBuild::Retry(Some(to_premeasure(&measure, bytes.len(), options.safe))),
         ),
@@ -207,5 +210,142 @@ pub fn try_build_etf_in_young_cursor_premeasured<T>(
             Ok(SelectedEtfCursorBuild::SystemLimit)
         }
         Err(_) => Err(dreamvm_error::YieldingResumeFailure::Build),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_gc::{ProcessHeap, ProcessRegionPostCollection, Rootset};
+    use dreamvm_term::{PreparedTermBuildPlan, RegionSetCollectionKind, TermBuildRootMap};
+    use std::convert::Infallible;
+
+    #[test]
+    fn binary_to_term_cursor_retries_after_minor_with_small_old_reserve() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let mut root = heap.with_term_scope(|scope| scope.nil());
+        heap.with_term_scope(|mut scope| {
+            let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let n = builder.small(42)?;
+                let tuple = builder.tuple(&[n])?;
+                builder.select_result(tuple)
+            })
+            .unwrap();
+            scope
+                .prepare_term_build(
+                    &lease,
+                    plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                    |_| -> Result<dreamvm_term::AtomIndex, Infallible> { unreachable!() },
+                    |_| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts()
+                .0
+                .publish_into(&mut root);
+        });
+        for floor in [233, 233, 65536] {
+            heap.with_term_scope(|mut scope| {
+                scope
+                    .collect_with_region_root_inventory_and_min_heap_size(
+                        &lease,
+                        RegionSetCollectionKind::Minor,
+                        floor,
+                        |admission| {
+                            admission.admit(root).unwrap();
+                            let mut roots = Rootset::with_capacity(1);
+                            roots.push(&mut root);
+                            Ok::<_, Infallible>((roots, ProcessRegionPostCollection::none()))
+                        },
+                    )
+                    .unwrap();
+            });
+        }
+        let value = erly_etf::Term::List {
+            elements: (0..4000).map(erly_etf::Term::Integer).collect(),
+            tail: Box::new(erly_etf::Term::Nil),
+        };
+        let bytes = erly_etf::encode_with_prefix(&value);
+        let source = super::super::test_resident::Resident::new(&[erly_etf::Term::Binary(bytes)]);
+        let input = source
+            .owner
+            .with_term_ref(&source.lease, source.words[0], |term| {
+                term.retain_binary_input(usize::MAX).unwrap().unwrap()
+            })
+            .unwrap();
+        let atoms = dreamvm_atom_table::AtomTable::default();
+        heap.with_term_scope(|mut scope| {
+            assert!(scope.observation().old_len > 0);
+            let options = dreamvm_error::YieldingEtfDecodeOptions::default();
+            let SelectedEtfCursorBuild::Retry(Some(measure)) = try_build_etf_in_young_cursor(
+                &mut scope,
+                &atoms,
+                &domain,
+                &input,
+                options,
+                4000,
+                || Ok(()),
+            )
+            .unwrap() else {
+                panic!("retained small Old reserve declines the first cursor");
+            };
+            assert!(!scope.has_young_cursor_capacity(measure.direct_words));
+            scope
+                .ensure_young_cursor_capacity_with_inventory(
+                    &lease,
+                    measure.direct_words,
+                    measure.cold_slots,
+                    true,
+                    |admission| {
+                        admission
+                            .admit(root)
+                            .unwrap_or_else(|_| panic!("complete-root cursor reserve"));
+                        let mut roots = Rootset::with_capacity(1);
+                        roots.push(&mut root);
+                        Ok::<_, Infallible>(roots)
+                    },
+                )
+                .unwrap_or_else(|_| panic!("complete-root cursor reserve"));
+            for _ in 0..4 {
+                let SelectedEtfCursorBuild::Returned { built, .. } =
+                    try_build_etf_in_young_cursor_premeasured(
+                        &mut scope,
+                        &atoms,
+                        &domain,
+                        &input,
+                        options,
+                        4000,
+                        Some(measure),
+                        || Ok(()),
+                    )
+                    .unwrap()
+                else {
+                    panic!("reserved repeated ETF decode uses YoungCursor");
+                };
+                let mut output = scope.nil();
+                built.publish_into(&mut output);
+                scope
+                    .with_term_ref(output, |term| {
+                        assert_eq!(
+                            term.class().unwrap(),
+                            dreamvm_term::LexicalTermClass::ListCell
+                        );
+                    })
+                    .unwrap();
+            }
+            scope
+                .with_term_ref(root, |term| {
+                    assert_eq!(
+                        term.with_tuple_element(0, |n| n.as_small()).unwrap(),
+                        Some(Some(42))
+                    );
+                })
+                .unwrap();
+        });
     }
 }

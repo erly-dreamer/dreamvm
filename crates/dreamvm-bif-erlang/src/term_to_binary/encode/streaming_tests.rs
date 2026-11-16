@@ -1,8 +1,7 @@
 //! Resource and progress laws over the real resident reader and writer.
 
 use super::*;
-#[path = "../../../tests/support/resident.rs"]
-mod resident;
+use crate::term_to_binary::test_resident as resident;
 
 fn retained_coordinates(frames: &[Frame]) -> usize {
     frames
@@ -587,6 +586,56 @@ fn batched_list_and_tuple_encode_preserves_units_and_output_across_traps() {
                 assert!(total_units > 80 * 7);
             })
             .unwrap()
+        })
+        .unwrap();
+}
+
+#[test]
+fn term_to_binary_medium_list_uses_one_synchronous_budget() {
+    use dreamvm_etf::SelectedEtfEncodeOptions;
+    use erly_etf::Term;
+
+    let value = Term::List {
+        elements: (0..4000).map(|n| Term::Integer(n + 256)).collect(),
+        tail: Box::new(Term::Nil),
+    };
+    let resident = resident::Resident::new(std::slice::from_ref(&value));
+    resident
+        .owner
+        .with_term_ref(&resident.lease, resident.words[0], |term| {
+            term.with_etf_encode_reader(|reader, source| {
+                let options = SelectedEtfEncodeOptions::otp_default;
+                assert!(
+                    synchronous_bounded(
+                        reader,
+                        source.try_clone().unwrap(),
+                        options(),
+                        options(),
+                        false,
+                        4000,
+                        256
+                    )
+                    .is_none()
+                );
+                assert!(
+                    synchronous_bounded(
+                        reader,
+                        source.try_clone().unwrap(),
+                        options(),
+                        options(),
+                        false,
+                        4,
+                        65_536
+                    )
+                    .is_none()
+                );
+                let (bytes, reductions) =
+                    synchronous_bounded(reader, source, options(), options(), false, 4000, 65_536)
+                        .expect("medium list fits the ordinary synchronous allowance");
+                assert_eq!(erly_etf::decode_with_prefix(&bytes).unwrap(), value);
+                assert!((2..=2049).contains(&reductions));
+            })
+            .unwrap();
         })
         .unwrap();
 }

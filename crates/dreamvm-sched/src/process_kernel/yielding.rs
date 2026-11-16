@@ -2393,6 +2393,42 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         use dreamvm_error::YieldingEtfCursorDecode as Outcome;
         let remaining = self.task.interp.fcalls;
         let domain = self.resident.context.state.identity_domain().clone();
+        let maximum_work = usize::try_from(remaining.max(0))
+            .unwrap_or(usize::MAX)
+            .saturating_sub(2)
+            .saturating_mul(128);
+        if let Some(measure) = premeasured.filter(|measure| {
+            measure.input_len == input.as_bytes().len()
+                && measure.safe == options.safe
+                && measure.used == options.used
+                && measure.max_depth == options.max_term_depth
+                && measure.max_size_bytes == options.max_term_size
+                && measure.work_charged <= maximum_work
+                && measure.bytes_used <= maximum_work.saturating_mul(8)
+        }) {
+            dreamvm_term::refresh_young_alloc_occupancy(
+                self.heap_scope
+                    .collection_heap_words()
+                    .contiguous_young_words(),
+            );
+            if dreamvm_gc::request_young_capacity(measure.physical_words) {
+                match self.resident.ensure_running_young_cursor_capacity(
+                    self.task,
+                    self.heap_scope,
+                    measure.direct_words,
+                    measure.cold_slots,
+                ) {
+                    Ok(()) => {}
+                    Err(dreamvm_term::RegionSetTermBuildRejection::Capacity) => {
+                        return Ok(Outcome::SystemLimit);
+                    }
+                    Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                        return Ok(Outcome::Unsupported);
+                    }
+                    Err(_) => return Err(dreamvm_error::YieldingResumeFailure::Build),
+                }
+            }
+        }
         let attempt = dreamvm_bif_erlang::try_build_etf_in_young_cursor_premeasured(
             self.heap_scope,
             self.resident.context.state.atom_table(),
@@ -2413,6 +2449,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 target,
                 work_charged,
             } => {
+                #[cfg(test)]
+                ActiveBeamKernelResidentScope::observe_etf_cursor_return();
                 self.task
                     .interp
                     .resident_yielding_build_result_partition(target)

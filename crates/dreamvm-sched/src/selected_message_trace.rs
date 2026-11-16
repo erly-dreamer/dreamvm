@@ -1175,6 +1175,7 @@ impl PendingMessageTracePrimitive {
                 return Ok(());
             }
             Terminal::ReturnCurrentPid
+            | Terminal::ReturnYoungCursor(_)
             | Terminal::ReturnPreparedBuild(_)
             | Terminal::ReturnEtfDecode { .. } => {
                 return Err(Failure::Publication);

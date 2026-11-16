@@ -38,6 +38,107 @@ fn prepare_cold_leaf_input(
 }
 
 impl RegionSetOwner {
+    /// Ordinary unlimited-heap GC headroom for one measured cursor build.
+    /// Invalid or tiny requests do not establish a retained heap floor.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn amortized_young_cursor_floor(words: usize) -> Option<usize> {
+        if words < 256 {
+            return None;
+        }
+        let target = words.checked_mul(4)?.checked_next_power_of_two()?;
+        u64::try_from(target)
+            .is_ok_and(|n| n <= MAX_PROCESS_HEAP_WORDS)
+            .then_some(target)
+    }
+
+    /// Reserve a cursor tail by relocating the owner and every complete root.
+    ///
+    /// `amortize` is permitted only when the process has no max-heap policy.
+    /// It adds physical headroom without changing semantic heap limits or
+    /// construction accounting. Old storage follows the entire Young reserve
+    /// so a retained promotion buffer cannot reject an otherwise fitting tail.
+    ///
+    /// # Errors
+    /// Refuses invalid roots, capacity overflow or allocation before publication.
+    #[doc(hidden)]
+    pub fn ensure_young_cursor_capacity(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        min_direct_words: usize,
+        cold_slots: usize,
+        amortize: bool,
+    ) -> Result<(Box<[ExecutionWord]>, bool), RegionSetTermBuildRejection> {
+        self.root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_term_build_relocation_rejection)?;
+        let descriptor = source.descriptor;
+        let required = descriptor
+            .young_len
+            .checked_add(min_direct_words)
+            .filter(|n| u64::try_from(*n).is_ok_and(|n| n <= MAX_PROCESS_HEAP_WORDS))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let desired = if amortize && min_direct_words >= 256 {
+            let target = descriptor
+                .young_len
+                .saturating_add(min_direct_words.saturating_mul(4));
+            target
+                .checked_next_power_of_two()
+                .unwrap_or(target)
+                .min(usize::try_from(MAX_PROCESS_HEAP_WORDS).unwrap_or(usize::MAX))
+                .max(required)
+        } else {
+            required
+        };
+        let young_capacity = descriptor.young_capacity.max(desired);
+        let old_capacity = collection::physical_old_capacity(
+            descriptor.old_capacity,
+            descriptor.old_len,
+            young_capacity,
+        )
+        .map_err(map_term_build_relocation_rejection)?;
+        let core = self.core.as_ref().expect("a qualified owner has a core");
+        let required_cold = core
+            .cold
+            .len()
+            .checked_add(cold_slots.saturating_sub(core.free_cold_slots.len()))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let cold_capacity = descriptor.cold_capacity.max(
+            required_cold
+                .checked_next_power_of_two()
+                .unwrap_or(required_cold),
+        );
+        if young_capacity == descriptor.young_capacity
+            && old_capacity == descriptor.old_capacity
+            && cold_capacity == descriptor.cold_capacity
+        {
+            return Ok((existing_roots, false));
+        }
+        self.with_owned(|owner| {
+            match owner.grow_stopped_inner(
+                Some(lease),
+                existing_roots,
+                B5Growth {
+                    young_capacity,
+                    old_capacity,
+                    cold_capacity,
+                },
+                RelocationFaultSelector::default(),
+            ) {
+                Ok(grown) => (
+                    grown.owner,
+                    Ok((grown.roots, grown.retirement_incident.is_some())),
+                ),
+                Err(failure) => (
+                    failure.owner,
+                    Err(map_term_build_relocation_rejection(failure.rejection)),
+                ),
+            }
+        })
+    }
+
     fn try_install_cursor_leaf(
         &mut self,
         lease: &SchedulerTermLease,

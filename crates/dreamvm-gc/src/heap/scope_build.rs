@@ -1168,6 +1168,84 @@ impl ProcessTermScope<'_> {
         self.with_young_cursor(|cursor| cursor.alloc_local_fun(input))
     }
 
+    /// Retain measured cursor demand for ordinary unlimited GC sizing.
+    ///
+    /// Physical reserve alone cannot admit another build through the logical
+    /// allocation budget. The next ordinary collection selects this amortized
+    /// floor through its existing sizing transaction. A max-heap policy ignores
+    /// it. A successful collection consumes the demand. This does not allocate, charge work or
+    /// change the current limit before collection commits.
+    #[doc(hidden)]
+    pub fn note_young_cursor_demand(&mut self, words: usize) {
+        if let Some(floor) = RegionSetOwner::amortized_young_cursor_floor(words) {
+            self.policy.young_cursor_heap_floor_shift = self
+                .policy
+                .young_cursor_heap_floor_shift
+                .max(u8::try_from(floor.trailing_zeros()).expect("a capacity exponent fits u8"));
+        }
+    }
+
+    /// Check the complete physical Young tail, including its Old reserve.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_young_cursor_capacity(&self, words: usize) -> bool {
+        self.region.has_young_cursor_capacity(words)
+    }
+
+    /// Reserve physical cursor storage under the scheduler's complete roots.
+    ///
+    /// `amortize` must be false when max_heap_size is enabled. Reservation
+    /// changes neither semantic limits nor construction or collection debits.
+    /// The inventory retains its ordinary post-rewrite semantic refresh.
+    ///
+    /// # Errors
+    /// Returns fencing, root admission or allocation refusal before publication.
+    #[doc(hidden)]
+    pub fn ensure_young_cursor_capacity_with_inventory<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        min_direct_words: usize,
+        cold_slots: usize,
+        amortize: bool,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<bool, ProcessRegionTermTailInventoryFailure<InventoryError>> {
+        use ProcessRegionTermBuildPreparationFailure as Failure;
+        if self.is_encode_fenced() {
+            return Err(ProcessRegionTermTailInventoryFailure::Build(
+                RegionSetTermBuildRejection::EncodeFenced,
+            ));
+        }
+        let identity = self
+            .region
+            .owner()
+            .root_scan_identity(lease)
+            .map_err(Failure::TermDomain)?;
+        let mut admission =
+            ProcessRegionRootAdmission::new(self.region.root_admission_view(), identity);
+        let mut roots = build(&mut admission).map_err(Failure::Inventory)?;
+        drop(admission);
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(roots.len())
+            .map_err(|_| Failure::RootScratchAllocationFailure)?;
+        words.extend(roots.iter().copied());
+        let (rewritten, incident) = self
+            .region
+            .owner_mut()
+            .ensure_young_cursor_capacity(
+                lease,
+                words.into_boxed_slice(),
+                min_direct_words,
+                cold_slots,
+                amortize,
+            )
+            .map_err(ProcessRegionTermTailInventoryFailure::Build)?;
+        roots.publish_rewritten(self.region.owner(), lease, &rewritten);
+        Ok(incident)
+    }
+
     /// Build one nonmoving result with the ordinary publication custody.
     ///
     /// The measured direct-word lower bound is checked before reserving cold
@@ -3917,6 +3995,34 @@ impl ProcessTermScope<'_> {
                 ))))
             }
         }
+    }
+}
+
+impl ProcessHeap {
+    /// Reserve cursor backing under the original complete root inventory.
+    ///
+    /// # Errors
+    /// Returns the same admission and storage refusals as the scoped reserve.
+    #[doc(hidden)]
+    pub fn ensure_young_cursor_capacity_with_inventory<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        min_direct_words: usize,
+        cold_slots: usize,
+        amortize: bool,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<Rootset<'roots>, InventoryError>,
+    ) -> Result<bool, ProcessRegionTermTailInventoryFailure<InventoryError>> {
+        self.with_term_scope(|mut scope| {
+            scope.ensure_young_cursor_capacity_with_inventory(
+                lease,
+                min_direct_words,
+                cold_slots,
+                amortize,
+                build,
+            )
+        })
     }
 }
 

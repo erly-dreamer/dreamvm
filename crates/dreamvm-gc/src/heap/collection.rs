@@ -134,6 +134,7 @@ struct ProcessRegionCollectionBefore {
     words: dreamvm_term::RegionSetHeapWordObservation,
     excluded_roots: Option<RegionSetCollectionRootRange>,
     started: Instant,
+    young_cursor_heap_floor: usize,
 }
 
 /// Capacity policy selected from the original marked collection, published
@@ -193,7 +194,16 @@ fn select_collection_limits(
                 .expect("exclusive survivors are a subset of the mature prefix"),
             old_before,
             young_after: heap_after,
-            min_heap_size: before.request.min_heap_size,
+            min_heap_size: if before.request.kind != RegionSetCollectionKind::Hibernate
+                && before.request.max_heap.limit.is_none_or(|limit| limit == 0)
+            {
+                before
+                    .request
+                    .min_heap_size
+                    .max(before.young_cursor_heap_floor)
+            } else {
+                before.request.min_heap_size
+            },
             capacity: before.request.capacity,
         },
     );
@@ -2320,6 +2330,7 @@ impl HeapParts<'_> {
             words: heap_before,
             excluded_roots,
             started,
+            young_cursor_heap_floor: self.policy.young_cursor_heap_floor(),
         };
         let mut selected_limits = None;
         let flat_merge = post_collection.take_flat_merge_refresh();
@@ -2374,6 +2385,7 @@ impl HeapParts<'_> {
                     words: heap_before,
                     excluded_roots,
                     started,
+                    young_cursor_heap_floor: self.policy.young_cursor_heap_floor(),
                 },
                 committed_excluded,
             ),
@@ -2409,6 +2421,7 @@ impl HeapParts<'_> {
         self.policy.has_collected = true;
         roots.publish_rewritten(self.region_set, lease, words);
         post_collection.run(self.region_set, lease, yielding_map_capability, words);
+        self.policy.young_cursor_heap_floor_shift = 0;
         let report = commit.report;
         let heap_after = self.region_set.heap_word_observation();
         self.policy.max_heap_limits = MaxHeapSizeLimits {
@@ -2600,6 +2613,7 @@ impl HeapParts<'_> {
                 words: heap_words,
                 excluded_roots,
                 started: Instant::now(),
+                young_cursor_heap_floor: self.policy.young_cursor_heap_floor(),
             },
             ProcessRegionCollectionAdmission::Resume(deferred) => deferred.before,
         };
@@ -3007,6 +3021,7 @@ mod selection_tests {
             },
             excluded_roots: None,
             started: Instant::now(),
+            young_cursor_heap_floor: 0,
         };
         assert!(minor_requires_full(before, Default::default()));
         let excluded = RegionSetCollectionExcludedReachability {
@@ -3017,5 +3032,46 @@ mod selection_tests {
         let mut binary_full = before;
         binary_full.observation.bin_old_vheap = binary_full.observation.bin_old_vheap_size;
         assert!(minor_requires_full(binary_full, excluded));
+    }
+    #[test]
+    fn young_cursor_floor_is_ignored_by_max_heap_and_hibernate() {
+        let runtime =
+            dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let before = ProcessRegionCollectionBefore {
+            request: ProcessRegionCollectionRequest {
+                kind: RegionSetCollectionKind::Full,
+                min_heap_size: INITIAL_HEAP_SIZE,
+                capacity: ProcessRegionCollectionCapacity::default(),
+                max_heap: ProcessRegionMaxHeapPolicy {
+                    limit: None,
+                    kill: false,
+                    include_shared_binaries: false,
+                    off_heap_mailbox: false,
+                    check_minor_before_full: false,
+                },
+            },
+            observation: heap.observation(),
+            words: Default::default(),
+            excluded_roots: None,
+            started: Instant::now(),
+            young_cursor_heap_floor: 131_072,
+        };
+        let selected = select_collection_limits(before, Default::default());
+        assert!(selected.young >= 131_072);
+        let mut limited = before;
+        limited.request.max_heap.limit = Some(4096);
+        let constrained = select_collection_limits(limited, Default::default());
+        limited.young_cursor_heap_floor = 0;
+        assert_eq!(
+            constrained.young,
+            select_collection_limits(limited, Default::default()).young
+        );
+        assert!(constrained.young < 4096);
+        limited.request.kind = RegionSetCollectionKind::Hibernate;
+        limited.request.max_heap.limit = None;
+        limited.young_cursor_heap_floor = 131_072;
+        assert!(select_collection_limits(limited, Default::default()).young < INITIAL_HEAP_SIZE);
     }
 }

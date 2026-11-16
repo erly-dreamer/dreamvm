@@ -73,6 +73,158 @@ impl dreamvm_bif_traits::NativeSocketRegistrySender for RunningSocketRegistrySen
 
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
+    #[cfg(test)]
+    pub(crate) fn observe_etf_cursor_return() {
+        cursor_tests::observe_etf_return();
+    }
+
+    /// Grow both cursor buffers through the original complete running inventory.
+    pub(crate) fn ensure_running_young_cursor_capacity(
+        &mut self,
+        task: &mut crate::Task,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        words: usize,
+        cold: usize,
+    ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as Preparation;
+        use dreamvm_term::RegionSetTermBuildRejection as Rejection;
+        let amortize = self.process().flags.max_heap_size.is_none();
+        let (x, y) = task.interp.suspended_execution_root_extents();
+        let plan =
+            RootCountPlan::running(self.process(), &task.interp, x, y, task.parked_apply_task());
+        let incident = self
+            .with_running_root_inventory(task, x, y, plan, |lease, inventory| {
+                let mut zero = None;
+                let result = heap_scope.ensure_young_cursor_capacity_with_inventory(
+                    lease,
+                    words,
+                    cold,
+                    amortize,
+                    |admission| {
+                        let inventory = inventory.admit(admission)?;
+                        let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                        zero = Some(zero_roots);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                    },
+                );
+                drop(zero);
+                result
+            })
+            .map_err(|_| Rejection::InvalidBuiltTerm)?
+            .map_err(|failure| match failure {
+                dreamvm_gc::ProcessRegionTermTailInventoryFailure::Build(rejection) => rejection,
+                dreamvm_gc::ProcessRegionTermTailInventoryFailure::Preparation(failure) => {
+                    match failure {
+                        Preparation::EncodeFenced => Rejection::EncodeFenced,
+                        Preparation::TermDomain(error) => Rejection::TermDomain(error),
+                        Preparation::RootScratchAllocationFailure => Rejection::Allocation,
+                        Preparation::Inventory(_) | Preparation::Plan(_) | Preparation::Pins(_) => {
+                            Rejection::InvalidBuiltTerm
+                        }
+                    }
+                }
+            })?;
+        report_running_resident_stateless_build_retirement(incident, "young cursor reserve");
+        Ok(())
+    }
+
+    /// Reclaim occupied Young before reserving a source-free cursor result.
+    /// Max-heap and traced collections keep the ordinary scheduler GC lane.
+    fn prepare_running_young_cursor(
+        &mut self,
+        task: &mut crate::Task,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        words: usize,
+        cold: usize,
+    ) -> Result<(), dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        if self.process().flags.max_heap_size.is_some()
+            || self.process().flags.gc_request.is_some()
+            || dreamvm_gc::young_alloc_pressure()
+            || self.process().has_pending_persistent_literal_release()
+            || self.process().has_deferred_message_builders()
+            || self.process().flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_GC != 0
+        {
+            return Err(Failure::TerminalInstall);
+        }
+        let before = heap_scope.observation();
+        if before.young_len > 0 && !heap_scope.has_young_cursor_capacity(words) {
+            let kind = if !before.has_collected
+                || before.minor_escalates
+                || before.old_len.saturating_add(before.young_survivor_len) > before.old_limit
+            {
+                dreamvm_term::RegionSetCollectionKind::Full
+            } else {
+                dreamvm_term::RegionSetCollectionKind::Minor
+            };
+            let floor = self.process().flags.min_heap_size;
+            let off_heap = self.process().message_queue_data_off_heap();
+            let stack = task
+                .interp
+                .stack_words
+                .saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
+            let capacity = dreamvm_gc::ProcessRegionCollectionCapacity::new(stack, stack, words);
+            task.interp.seed_activated_dispatch_module(&task.module);
+            let authority = task
+                .interp
+                .current_dispatch_literal_semantic_authority()
+                .ok_or(Failure::TerminalInstall)?;
+            let (x, y) = task.interp.suspended_execution_root_extents();
+            let plan = RootCountPlan::running(
+                self.process(),
+                &task.interp,
+                x,
+                y,
+                task.parked_apply_task(),
+            );
+            let commit = self
+                .with_running_root_inventory(task, x, y, plan, |lease, inventory| {
+                    let mut zero = None;
+                    let result = authority.consume(|capability| {
+                        heap_scope
+                            .collect_with_region_root_inventory_and_max_heap_semantics_lexical(
+                                lease,
+                                &capability,
+                                kind,
+                                floor,
+                                capacity,
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let excluded =
+                                        off_heap.then(|| inventory.selected_mailbox_root_range());
+                                    let (roots, zero_roots, post) =
+                                        inventory.into_process_region_collection_parts();
+                                    zero = Some(zero_roots);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((
+                                        roots, post, excluded,
+                                    ))
+                                },
+                            )
+                    });
+                    drop(zero);
+                    result
+                })
+                .map_err(|_| Failure::RootInventory)?
+                .map_err(|_| Failure::TerminalInstall)?;
+            task.interp
+                .charge_reductions(u32::try_from(commit.reduction_cost).unwrap_or(u32::MAX));
+            let (limit, occupied) = heap_scope.young_allocation_pressure_base();
+            dreamvm_gc::arm_alloc_pressure_cap(limit, occupied);
+            dreamvm_gc::set_stack_words(task.interp.stack_words);
+            if let Some(vm) = self.vm_registries {
+                vm.gc_accounting.record(commit.reclaimed_words);
+            }
+            let process = self.process_mut();
+            process.inbox.collection_completed(off_heap);
+            report_running_resident_stateless_build_retirement(
+                commit.retirement_incident,
+                "young cursor collection",
+            );
+        }
+        self.ensure_running_young_cursor_capacity(task, heap_scope, words, cold)
+            .map_err(|_| Failure::TerminalInstall)
+    }
+
     /// Resume one selected CPU continuation while its process remains
     /// withdrawn under this exact active resident lease.
     pub(crate) fn resume_running_yielding_bif(
@@ -3710,6 +3862,70 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
             };
+            let invocation = if let ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::ReturnYoungCursor(mut writer),
+                retained_pins,
+            } = invocation
+            {
+                let (words, cold) = writer.capacity_hint();
+                let outcome = if self
+                    .prepare_running_young_cursor(task, heap_scope, words, cold)
+                    .is_ok()
+                {
+                    task.interp.try_build_resident_stateless_young_cursor(
+                        target,
+                        writer.as_mut(),
+                        heap_scope,
+                        self.context.state.atom_table(),
+                    )
+                } else {
+                    Err(None)
+                };
+                let terminal = match outcome {
+                    Ok((built, extra)) => {
+                        #[cfg(test)]
+                        cursor_tests::observe_native_return();
+                        task.interp.charge_resident_yielding_reductions(extra);
+                        return task
+                            .interp
+                            .finish_resident_stateless_bif_return_build(target, built);
+                    }
+                    Err(Some((spec, extra))) => {
+                        task.interp.charge_resident_yielding_reductions(extra);
+                        ResidentStatelessBifStagedTerminal::Exception { spec, value: None }
+                    }
+                    Err(None) => {
+                        #[cfg(test)]
+                        cursor_tests::observe_native_fallback();
+                        match writer.into_fallback() {
+                            dreamvm_bif_traits::NativeYoungCursorFallback::Yielding(start) => {
+                                return task
+                                    .interp
+                                    .finish_resident_stateless_bif_yielding(target, start);
+                            }
+                            dreamvm_bif_traits::NativeYoungCursorFallback::Build(plan) => {
+                                ResidentStatelessBifStagedTerminal::ReturnBuild {
+                                    arguments:
+                                        dreamvm_interp::ResidentBuildArgumentSelection::Explicit(
+                                            Box::new([]),
+                                        ),
+                                    pins: Box::new([]),
+                                    plan,
+                                }
+                            }
+                            dreamvm_bif_traits::NativeYoungCursorFallback::Exception(spec) => {
+                                ResidentStatelessBifStagedTerminal::Exception { spec, value: None }
+                            }
+                        }
+                    }
+                };
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal,
+                    retained_pins,
+                }
+            } else {
+                invocation
+            };
             match invocation {
                 ResidentStatelessBifInvocation::NotHandled => task
                     .interp
@@ -3888,6 +4104,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             "ordinary-return-build",
                         );
                         terminal
+                    }
+                    ResidentStatelessBifStagedTerminal::ReturnYoungCursor(_) => {
+                        unreachable!("cursor capacity settlement precedes terminal installation")
                     }
                     ResidentStatelessBifStagedTerminal::ReturnEtfDecode { has_options, .. } => {
                         task.interp.finish_resident_stateless_bif_yielding(
@@ -4459,5 +4678,180 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "beam"))]
+pub(crate) mod cursor_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct CursorObservations {
+        native_returns: usize,
+        native_fallbacks: usize,
+        etf_returns: usize,
+    }
+
+    thread_local! {
+        static OBSERVED: std::cell::RefCell<CursorObservations> = Default::default();
+    }
+
+    pub(super) fn observe_native_return() {
+        OBSERVED.with_borrow_mut(|observed| observed.native_returns += 1);
+    }
+
+    pub(super) fn observe_native_fallback() {
+        OBSERVED.with_borrow_mut(|observed| observed.native_fallbacks += 1);
+    }
+
+    pub(crate) fn observe_etf_return() {
+        OBSERVED.with_borrow_mut(|observed| observed.etf_returns += 1);
+    }
+
+    fn run_cursor_loop(module: &str, function: &str, input: erly_etf::Term) -> CursorObservations {
+        use erly_etf::Term;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        // Link the same complete native provider inventory as the product.
+        drop(dreamvm_test_harness::Harness::new());
+        let mut bifs = dreamvm_bif_erlang::BifTable::new();
+        bifs.extend_process_bif_resolver();
+        assert!(
+            bifs.lookup(module, function, 1).is_some(),
+            "original native provider"
+        );
+        let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+        let mut fixture = None;
+        for name in ["otp/erlang", "dream_reduction_model_probe"] {
+            let parsed =
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+            let lowered =
+                dreamvm_ir::lower(&parsed, scheduler.env.bifs.bif_table.as_ref()).unwrap();
+            let activated = scheduler
+                .activate_portable_module(Arc::new(lowered))
+                .unwrap();
+            if name == "dream_reduction_model_probe" {
+                fixture = Some(activated);
+            }
+        }
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                scheduler.atom_table().intern("apply_mfa_loop").unwrap(),
+                &[
+                    Term::Integer(16),
+                    Term::Atom(erly_symbols::Atom::known(module)),
+                    Term::Atom(erly_symbols::Atom::known(function)),
+                    Term::List {
+                        elements: vec![input],
+                        tail: Box::new(Term::Nil),
+                    },
+                ],
+            )
+            .unwrap();
+        let caller = scheduler.spawn_activated_module(
+            fixture.unwrap(),
+            entry,
+            dreamvm_process::SpawnOpts::default(),
+        );
+        let address = scheduler
+            .kernel
+            .residents
+            .observe(&caller)
+            .unwrap()
+            .unwrap();
+        let limit = std::sync::atomic::AtomicU64::new(0);
+        scheduler.kernel.drive_selected_beam(
+            None, usize::MAX, Some((&caller, address)), false, &Cell::new(true), &limit, None,
+            |scope| {
+                let (task, mut heap, mut resident, _) = scope.into_parts();
+                task.interp.seed_activated_dispatch_module(&task.module);
+                for _ in 0..2 {
+                    let (x, y) = task.interp.suspended_execution_root_extents();
+                    let plan = RootCountPlan::running(resident.process(), &task.interp, x, y, task.parked_apply_task());
+                    let authority = task.interp.current_dispatch_literal_semantic_authority().unwrap();
+                    resident.with_running_root_inventory(task, x, y, plan, |lease, inventory| {
+                        let mut zero = None;
+                        let commit = authority.consume(|capability| heap.collect_with_region_root_inventory_and_max_heap_semantics_lexical(
+                            lease, &capability, dreamvm_term::RegionSetCollectionKind::Minor,
+                            dreamvm_gc::INITIAL_HEAP_SIZE, dreamvm_gc::ProcessRegionCollectionCapacity::default(),
+                            |admission| {
+                                let inventory = inventory.admit(admission)?;
+                                let (roots, retained, post) = inventory.into_process_region_collection_parts();
+                                zero = Some(retained);
+                                Ok::<_, crate::root_inventory::RootInventoryAdmissionError>((roots, post, None))
+                            },
+                        )).unwrap();
+                        drop(zero);
+                        assert!(!commit.retirement_incident);
+                    }).unwrap();
+                }
+                assert!(heap.observation().old_len > 0, "retained input promotes before decoding");
+            }, |_, _, _| {},
+        ).unwrap().expect("original running owner");
+        OBSERVED.with_borrow_mut(|observed| *observed = CursorObservations::default());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(Instant::now() < deadline, "cursor loop deadline");
+            match scheduler.run_one() {
+                crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value)
+                    if pid == caller =>
+                {
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).unwrap(),
+                        Term::Atom(erly_symbols::Atom::known("ok"))
+                    );
+                    break;
+                }
+                crate::RunResult::Exception(pid, failure) => {
+                    panic!("cursor loop {pid:?}: {failure:?}")
+                }
+                crate::RunResult::Drained => scheduler.park_for_io_public(1),
+                _ => {}
+            }
+        }
+        OBSERVED.with_borrow_mut(core::mem::take)
+    }
+
+    #[test]
+    fn stateless_bif_jiffy_cursor_retries_after_live_old_promotion() {
+        std::thread::Builder::new().stack_size(crate::BEAM_INTERP_STACK_SIZE).spawn(|| {
+            let row = r#"{"id":1,"name":"user-1","active":true,"score":-576460752303423488,"tags":["alpha","beta","gamma"],"meta":{"rank":576460752303423487,"note":"n/a"},"empty":"","zero":0}"#;
+            let json = format!("[{}]", vec![row; 200].join(",")).into_bytes();
+            let observed = run_cursor_loop("jiffy", "decode", erly_etf::Term::Binary(json));
+            assert!(observed.native_returns > 0, "complete-root retry builds directly");
+            assert!(observed.native_returns < 16, "headroom admits subsequent inline decodes");
+            assert_eq!(observed.native_fallbacks, 0, "no GraphTermBuilder fallback");
+        }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn stateless_bif_etf_cursor_retries_after_live_old_promotion() {
+        std::thread::Builder::new()
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                let value = erly_etf::Term::List {
+                    elements: (0..4000).map(erly_etf::Term::Integer).collect(),
+                    tail: Box::new(erly_etf::Term::Nil),
+                };
+                let observed = run_cursor_loop(
+                    "erlang",
+                    "binary_to_term",
+                    erly_etf::Term::Binary(erly_etf::encode_with_prefix(&value)),
+                );
+                assert!(
+                    observed.etf_returns > 0,
+                    "complete-root ETF retry builds directly"
+                );
+                assert!(
+                    observed.etf_returns < 16,
+                    "headroom admits subsequent inline decodes"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

@@ -675,6 +675,8 @@ pub enum ResidentStatelessBifStagedTerminal {
         /// Destination-scoped semantic build plan.
         plan: PreparedTermBuildPlan,
     },
+    /// Intact cursor recipe awaiting complete-root capacity service.
+    ReturnYoungCursor(Box<dyn dreamvm_bif_traits::NativeYoungCursorWriter>),
     /// Source-free aligned ETF bytes awaiting the existing cursor writer.
     ReturnEtfDecode {
         input: dreamvm_term::RegionSetBinaryInput,
@@ -1424,6 +1426,7 @@ impl ProcessImpl {
             | ResidentStatelessBifStagedTerminal::ReturnCurrentPid
             | ResidentStatelessBifStagedTerminal::ReturnNil
             | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
+            | ResidentStatelessBifStagedTerminal::ReturnYoungCursor(_)
             | ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(_)
             | ResidentStatelessBifStagedTerminal::ReturnEtfDecode { .. }
             | ResidentStatelessBifStagedTerminal::Exception { value: Some(_), .. }
@@ -1475,6 +1478,7 @@ impl ProcessImpl {
             | ResidentStatelessBifStagedTerminal::ReturnNil
             | ResidentStatelessBifStagedTerminal::ReturnAtom(_)
             | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
+            | ResidentStatelessBifStagedTerminal::ReturnYoungCursor(_)
             | ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(_)
             | ResidentStatelessBifStagedTerminal::ReturnEtfDecode { .. }
             | ResidentStatelessBifStagedTerminal::Exception { .. }
@@ -2409,6 +2413,7 @@ impl ProcessImpl {
         use dreamvm_term::{RegionSetTermBuildRejection, YoungAllocError};
 
         enum CursorExit {
+            Capacity,
             Returned {
                 extra_reductions: u32,
             },
@@ -2429,7 +2434,7 @@ impl ProcessImpl {
                 && admission.arguments.len() <= self.x_regs.len()
         });
 
-        let mut exit = CursorExit::Fallback;
+        let mut exit = CursorExit::Capacity;
         let built = {
             let args: &[dreamvm_term::ExecutionWord] =
                 if let Some(admission) = request.inline_admission.as_ref() {
@@ -2462,9 +2467,11 @@ impl ProcessImpl {
                     flat_map_entries: &mut flat_map_entries,
                 });
                 if !prepared {
+                    exit = CursorExit::Fallback;
                     return Ok(None);
                 }
                 let (min_words, cold_slots) = writer.capacity_hint();
+                scope.note_young_cursor_demand(min_words);
                 let res = scope.with_young_built_term(min_words, cold_slots, |cursor| {
                     let mut intern = |name: &str| {
                         atoms
@@ -2563,6 +2570,15 @@ impl ProcessImpl {
                             spec,
                             value: None,
                         },
+                        retained_pins: Vec::new(),
+                    },
+                ))
+            }
+            (Ok(None), CursorExit::Capacity) => {
+                self.publish_resident_stateless_bif_inline_admission(request)?;
+                Ok(InlineYoungCursorSettlement::Pending(
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnYoungCursor(writer),
                         retained_pins: Vec::new(),
                     },
                 ))
@@ -3285,9 +3301,6 @@ impl ProcessImpl {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         atoms: &dreamvm_atom_table::AtomTable,
     ) -> Result<(dreamvm_gc::ProcessBuiltTerm, u32), Option<(ExceptionSpec, u32)>> {
-        use dreamvm_bif_traits::{
-            NativeYoungCursorContext, NativeYoungCursorOutcome, NativeYoungCursorPrepare,
-        };
         let args = if let Some(target) = call.materialized_target {
             let holder = self
                 .gates
@@ -3298,6 +3311,36 @@ impl ProcessImpl {
             holder.arguments.as_ref()
         } else {
             self.x_regs.get(..call.argument_count).ok_or(None)?
+        };
+        Self::try_build_young_cursor(args, writer, scope, atoms)
+    }
+
+    /// Retry an intact writer after complete-root capacity service.
+    #[doc(hidden)]
+    pub fn try_build_resident_stateless_young_cursor(
+        &self,
+        target: PreparedResidentStatelessBifTarget,
+        writer: &mut dyn dreamvm_bif_traits::NativeYoungCursorWriter,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        atoms: &dreamvm_atom_table::AtomTable,
+    ) -> Result<(dreamvm_gc::ProcessBuiltTerm, u32), Option<(ExceptionSpec, u32)>> {
+        let holder = self
+            .gates
+            .resident_stateless_bif()
+            .as_ref()
+            .filter(|holder| holder.generation == target.generation)
+            .ok_or(None)?;
+        Self::try_build_young_cursor(&holder.arguments, writer, scope, atoms)
+    }
+
+    fn try_build_young_cursor(
+        args: &[ProcessWord],
+        writer: &mut dyn dreamvm_bif_traits::NativeYoungCursorWriter,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        atoms: &dreamvm_atom_table::AtomTable,
+    ) -> Result<(dreamvm_gc::ProcessBuiltTerm, u32), Option<(ExceptionSpec, u32)>> {
+        use dreamvm_bif_traits::{
+            NativeYoungCursorContext, NativeYoungCursorOutcome, NativeYoungCursorPrepare,
         };
         let nil = scope.nil();
         let empty_tuple = scope.empty_tuple();
@@ -3313,6 +3356,7 @@ impl ProcessImpl {
             return Err(None);
         }
         let (words, cold) = writer.capacity_hint();
+        scope.note_young_cursor_demand(words);
         let mut extra = 0;
         let mut exception = None;
         let built = scope.with_young_built_term(words, cold, |cursor| {

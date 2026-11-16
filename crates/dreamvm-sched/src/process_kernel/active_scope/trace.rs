@@ -1217,7 +1217,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             } => return Err(Failure::Publication),
             // This primitive invokes a fresh callback, never the dispatcher
             // lender that prepares an inline arithmetic tail miss.
-            Terminal::ReturnPreparedBuild(_) | Terminal::ReturnEtfDecode { .. } => {
+            Terminal::ReturnYoungCursor(_)
+            | Terminal::ReturnPreparedBuild(_)
+            | Terminal::ReturnEtfDecode { .. } => {
                 return Err(Failure::Publication);
             }
             Terminal::GuardFailed | Terminal::Exception { .. } | Terminal::UserRaise { .. } => {
@@ -1654,7 +1656,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 ..
             } => return Err(Failure::SourceProjection),
             // Prepared inline misses belong to the original dispatcher holder.
-            Terminal::ReturnPreparedBuild(_) | Terminal::ReturnEtfDecode { .. } => {
+            Terminal::ReturnYoungCursor(_)
+            | Terminal::ReturnPreparedBuild(_)
+            | Terminal::ReturnEtfDecode { .. } => {
                 return Err(Failure::SourceProjection);
             }
             Terminal::GuardFailed | Terminal::Exception { .. } | Terminal::UserRaise { .. } => {

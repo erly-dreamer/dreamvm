@@ -4396,6 +4396,8 @@ pub type PreparedLexicalSemanticWorkspaceTransfer = PreparedLexicalSemanticWorks
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum RegionSetSemanticWorkspaceTransferRejection {
+    /// A callback-complete recipe still requires settlement on its original thread.
+    ThreadBound,
     /// Selection storage could not be admitted before consuming its source.
     Allocation,
     /// The supplied lease does not name the original term domain.

@@ -1554,7 +1554,7 @@ fn try_fast_decode<'call>(
                                 } else if kept_count <= 32 {
                                     kept_count.saturating_mul(2).saturating_add(4)
                                 } else {
-                                    kept_count.saturating_mul(2)
+                                    kept_count.saturating_mul(6).saturating_add(16)
                                 };
                                 min_words = min_words.saturating_add(map_words);
                                 ops.push(FastDecodeOp::CloseMap { pairs, keep });
@@ -3950,12 +3950,90 @@ mod tests {
             })
             .unwrap();
 
+        // HAMT maps need routing headers as well as key/value words.
+        let document = format!(
+            "{{{}}}",
+            (0..80)
+                .map(|n| format!("\"key{n}\":{n}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mut map_owner = RegionSetOwner::new_with_capacity(&lease, 8192, 64).unwrap();
+        let map_input = build_word(
+            &mut map_owner,
+            &lease,
+            &intern_name,
+            dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                let binary = builder.binary(OwnedBinaryBytes::from_vec(document.into_bytes()))?;
+                builder.select_result(binary)
+            })
+            .unwrap(),
+        );
+        let map_opts = build_word(
+            &mut map_owner,
+            &lease,
+            &intern_name,
+            dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                let option = builder.atom(erly_symbols::Atom::known("return_maps"))?;
+                let nil = builder.nil()?;
+                let options = builder.cons(option, nil)?;
+                builder.select_result(options)
+            })
+            .unwrap(),
+        );
+        let map_args = OwnerArgs {
+            owner: RefCell::new(map_owner),
+            lease: &lease,
+            args: vec![map_input, map_opts],
+        };
+        let mut backend = CursorBackend { writer: None };
+        {
+            let brand = NativeCallBrand::new();
+            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &map_args));
+            let mut call = NativeCall::from_backend(&brand, &mut backend);
+            try_fast_decode(&mut call, args, true).expect("HAMT cursor recipe");
+        }
+        let mut writer = backend.writer.unwrap();
+        let mut map_owner = map_args.owner.into_inner();
+        let (outcome, report) = {
+            let mut state = RegionSetSegmentState::default();
+            map_owner
+                .open_segment(&mut state)
+                .with_young_cursor(|cursor| {
+                    let mut intern = |name: &str| Ok(intern_name(name));
+                    writer.write(&mut NativeYoungCursorContext {
+                        cursor,
+                        args: &[map_input, map_opts],
+                        nil,
+                        empty_tuple,
+                        intern_atom: &mut intern,
+                    })
+                })
+                .unwrap()
+                .unwrap()
+        };
+        assert!(
+            report.physical_words <= writer.capacity_hint().0,
+            "HAMT hint includes routing words"
+        );
+        let NativeYoungCursorOutcome::Return { word, .. } = outcome else {
+            panic!("HAMT cursor result");
+        };
+        map_owner
+            .with_term_ref(&lease, word, |term| {
+                assert_eq!(
+                    term.class().unwrap(),
+                    dreamvm_term::LexicalTermClass::Map { pairs: 80 }
+                );
+            })
+            .unwrap();
+
         // Default EJSON keeps objects as tuple-wrapped proplists. Exercise the
         // completed parser through both the direct cursor and its fallback,
         // then compare the entire encoded document, including integer edges.
         let row = r#"{"id":1,"name":"user-1","active":true,"score":-576460752303423488,"tags":["alpha","beta","gamma"],"meta":{"rank":576460752303423487,"note":"n/a"},"empty":"","zero":0}"#;
         for document in [row.to_owned(), format!("[{}]", vec![row; 200].join(","))] {
-            let mut decode_owner = RegionSetOwner::new_with_capacity(&lease, 65536, 64).unwrap();
+            let mut decode_owner = RegionSetOwner::new_with_capacity(&lease, 233, 64).unwrap();
             let input = build_word(
                 &mut decode_owner,
                 &lease,
@@ -3981,26 +4059,67 @@ mod tests {
             }
             let mut writer = backend.writer.unwrap();
             let mut decode_owner = input_args.owner.into_inner();
-            let (outcome, _) = {
-                let mut state = RegionSetSegmentState::default();
-                let mut segment = decode_owner.open_segment(&mut state);
-                segment
-                    .with_young_cursor(|cursor| {
-                        let mut intern = |name: &str| Ok(intern_name(name));
-                        writer.write(&mut NativeYoungCursorContext {
-                            cursor,
-                            args: &[input],
-                            nil,
-                            empty_tuple,
-                            intern_atom: &mut intern,
+            let sentinel = build_word(
+                &mut decode_owner,
+                &lease,
+                &intern_name,
+                dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                    let n = builder.small(42)?;
+                    let tuple = builder.tuple(&[n])?;
+                    builder.select_result(tuple)
+                })
+                .unwrap(),
+            );
+            let mut roots = [input, sentinel];
+            for _ in 0..2 {
+                decode_owner
+                    .compact_stopped_roots(
+                        &lease,
+                        dreamvm_term::RegionSetCollectionKind::Minor,
+                        &mut roots,
+                    )
+                    .unwrap();
+            }
+            assert!(decode_owner.generation_word_lens().1 > 0);
+            let (words, cold) = writer.capacity_hint();
+            let (roots, _) = decode_owner
+                .ensure_young_cursor_capacity(&lease, Box::new(roots), words, cold, true)
+                .unwrap();
+            let input = roots[0];
+            decode_owner
+                .with_term_ref(&lease, roots[1], |term| {
+                    assert_eq!(
+                        term.with_tuple_element(0, |n| n.as_small()).unwrap(),
+                        Some(Some(42))
+                    );
+                })
+                .unwrap();
+            let mut last = None;
+            for _ in 0..if words >= 256 { 4 } else { 1 } {
+                let (outcome, report) = {
+                    let mut state = RegionSetSegmentState::default();
+                    let mut segment = decode_owner.open_segment(&mut state);
+                    segment
+                        .with_young_cursor(|cursor| {
+                            let mut intern = |name: &str| Ok(intern_name(name));
+                            writer.write(&mut NativeYoungCursorContext {
+                                cursor,
+                                args: &[input],
+                                nil,
+                                empty_tuple,
+                                intern_atom: &mut intern,
+                            })
                         })
-                    })
-                    .unwrap()
-                    .unwrap()
-            };
-            let NativeYoungCursorOutcome::Return { word: direct, .. } = outcome else {
-                panic!("direct EJSON result")
-            };
+                        .unwrap()
+                        .unwrap()
+                };
+                assert!(report.physical_words <= words);
+                let NativeYoungCursorOutcome::Return { word: direct, .. } = outcome else {
+                    panic!("direct EJSON result")
+                };
+                last = Some(direct);
+            }
+            let direct = last.unwrap();
             let NativeYoungCursorFallback::Build(plan) = writer.into_fallback() else {
                 panic!("completed EJSON fallback plan")
             };

@@ -1280,7 +1280,8 @@ pub(super) fn synchronous_bounded(
         if !admit_entry(&frames, false, &mut entry_paid, &mut units) {
             return None;
         }
-        match advance(
+        let mut step_work = 1;
+        match advance_bounded(
             reader,
             &mut stream,
             &mut frames,
@@ -1288,6 +1289,8 @@ pub(super) fn synchronous_bounded(
             false,
             deterministic,
             &mut units,
+            64,
+            &mut step_work,
         )
         .ok()?
         {

@@ -38,6 +38,10 @@ use std::sync::Arc;
 // BIFs
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
+#[path = "../tests/support/resident.rs"]
+mod test_resident;
+
 mod cursor_decode;
 pub use cursor_decode::{
     SelectedEtfCursorBuild, try_build_etf_in_young_cursor,
@@ -2482,7 +2486,7 @@ fn synchronous_term_to_binary<'call>(
                 normalized()?,
                 options.deterministic,
                 remaining,
-                256,
+                65_536,
             )
         })
     });

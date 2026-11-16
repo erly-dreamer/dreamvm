@@ -2236,7 +2236,11 @@ pub trait NativeYoungCursorWriter {
     }
 
     /// Materialize the result directly on `YoungCursor`.
-    /// Must leave `self` intact for `into_fallback` on `OutOfSpace` or `Fallback`.
+    /// On `OutOfSpace`, leave the recipe intact for capacity service followed
+    /// by another `prepare` and `write`, or for `into_fallback`. An explicit
+    /// `Fallback` selects `into_fallback` without retrying the writer.
+    /// `prepare` must replace any argument coordinates retained before a
+    /// relocation; they are not roots while the recipe awaits capacity.
     fn write(
         &mut self,
         ctx: &mut NativeYoungCursorContext<'_, '_>,
