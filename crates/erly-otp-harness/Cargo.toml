@@ -38,6 +38,9 @@ erly-companion-beams = { path = "../erly-companion-beams", version = "0.1.0" }
 tempfile = { workspace = true }
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "macros"], optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 # Required by the with_tls realotp integration test (tests/with_tls.rs).
 # Dev-deps only: the layer rule applies to non-dev deps; erly-otp-harness

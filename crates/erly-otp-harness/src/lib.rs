@@ -90,7 +90,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -600,8 +600,56 @@ pub fn elixir_ebin_path() -> Option<String> {
     }
 }
 
+/// Fork kept children on one process-lifetime thread. Linux parent-death
+/// signals follow the forking thread, so a short-lived test thread must
+/// never fork these children itself.
+fn spawn_kept_child(command: Command) -> std::io::Result<Child> {
+    type Request = (Command, mpsc::SyncSender<std::io::Result<Child>>);
+    static SPAWNER: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
+    let spawner = SPAWNER.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<Request>();
+        thread::spawn(move || {
+            for (mut command, reply) in receiver {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::process::CommandExt;
+                    // SAFETY: getpid has no preconditions. Capture before fork.
+                    let parent_pid = unsafe { libc::getpid() };
+                    // SAFETY: the hook only calls async-signal-safe operations,
+                    // allocates nothing, and touches no locks after fork.
+                    unsafe {
+                        command.pre_exec(move || {
+                            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            if libc::getppid() != parent_pid {
+                                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+                if let Err(mpsc::SendError(Ok(mut child))) = reply.send(command.spawn()) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        });
+        sender
+    });
+    let (reply, result) = mpsc::sync_channel(1);
+    spawner
+        .send((command, reply))
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+    result
+        .recv()
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?
+}
+
 /// Owns one foreground epmd child. Drop kills it by PID and reaps it.
 /// A guard never borrows or stops another process's epmd.
+/// On Linux the child also receives SIGKILL when this process dies;
+/// on other systems only Drop provides cleanup.
 #[derive(Debug)]
 pub struct EpmdGuard {
     child: Child,
@@ -619,14 +667,14 @@ impl EpmdGuard {
     /// Returns `None` if spawning fails, the child exits (including a
     /// taken port), or it does not answer within two seconds.
     pub fn start_with_version(port: u16, otp_version: Option<&str>) -> Option<Self> {
-        let child = otp_command_for(otp_version, "epmd")
+        let mut command = otp_command_for(otp_version, "epmd");
+        command
             .arg("-port")
             .arg(port.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
+            .stderr(Stdio::null());
+        let child = spawn_kept_child(command).ok()?;
         let mut guard = Self { child, port };
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
@@ -655,7 +703,9 @@ impl Drop for EpmdGuard {
     }
 }
 
-/// Ephemeral `erl` child. Killed via `Child::kill` on `Drop`.
+/// Owned `erl` child, killed by PID and reaped on Drop.
+/// On Linux it also receives SIGKILL when this process dies. All kept
+/// children are forked by the same process-lifetime spawner thread.
 #[derive(Debug)]
 pub struct OtpNodeGuard {
     pub(crate) child: Child,
@@ -1188,10 +1238,8 @@ pub(crate) fn spawn_node_on_epmd(
     } else {
         None
     };
-    let erl_child = cmd
-        .arg("-eval")
-        .arg(&spec.eval)
-        .spawn()
+    cmd.arg("-eval").arg(&spec.eval);
+    let erl_child = spawn_kept_child(cmd)
         .map_err(|e| format!("failed to spawn erl for `{}`: {e}", spec.short_name))?;
 
     Ok(SpawnedNode {

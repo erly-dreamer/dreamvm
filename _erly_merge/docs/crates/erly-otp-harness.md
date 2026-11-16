@@ -734,6 +734,11 @@ pub fn mock_peer_info() -> erly_erldist::PeerInfo;
    They receive `ERL_EPMD_PORT` and `-start_epmd false`, so they never
    start an unowned daemon. Epmd startup retries with a fresh port if
    its child exits, including when another process took the port.
+   On Linux both children carry `PR_SET_PDEATHSIG(SIGKILL)`. A single
+   process-lifetime thread forks them because the signal follows the
+   forking thread's lifetime, not the caller test thread. The child
+   checks its parent PID after installing the signal to close the
+   fork-to-prctl parent-death window. Other OSes rely on Drop only.
 3. **Toolchain absence is `None`, not a failure.** The pre-
    consolidation helpers all returned silently when `epmd` or
    `erl` were missing; `OtpFixture::start` preserves that
@@ -1108,11 +1113,8 @@ completes within one or two iterations (50-100ms).
 
 ## Test strategy
 
-- **Integration tests in `tests/`.** Six self-skipping
-  integration tests (via `OtpFixture::start` returning
-  `None` when the toolchain is absent) exercise
-  harness-specific features that caller tests cannot
-  cover in isolation:
+- **Integration tests in `tests/`.** Live tests exercise
+  harness-specific features that callers cannot cover in isolation:
   - `tests/with_tls.rs` -- boots an OTP node with
     `inet_tls_dist` via `OtpNodeSpec::with_tls`, connects
     via `erly-erldist-tls-blocking`, verifies one
@@ -1139,6 +1141,14 @@ completes within one or two iterations (50-100ms).
   - `tests/compile_and_load.rs` -- exercises
     `OtpFixture::compile_and_load`; verifies OTP accepts
     the `.beam` via `code:load_binary/3`.
+  - `tests/dist_port.rs` -- demonstrates the held-port bind failure.
+  - `tests/owned_epmd.rs` -- rejects another guard on a taken port,
+    preserves the original epmd, and checks fixture cleanup.
+  - `tests/process_death.rs` -- on Linux, checks that children outlive
+    the caller thread but die with a killed helper test process. Helpers
+    are ignored and return immediately unless explicitly activated.
+- **Node command tests** inspect args and environment without starting
+  OTP, checking no dist port is pinned and erl cannot start epmd.
 - **Caller tests also cover the harness.** Every
   caller's `tests/realotp.rs` exercises the live fixture
   path; lifecycle / reply-unwrapping suites exercise the

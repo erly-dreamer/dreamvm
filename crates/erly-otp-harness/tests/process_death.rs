@@ -1,0 +1,118 @@
+//! Linux child lifetimes: these tests start epmd, and the fixture pair starts erl.
+#![cfg(target_os = "linux")]
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use erly_otp_harness::{EpmdGuard, OtpFixture, OtpNodeSpec, free_port};
+
+#[test]
+fn epmd_outlives_the_thread_that_started_it() {
+    let epmd = thread::spawn(|| EpmdGuard::start(free_port().unwrap()).expect("start epmd"))
+        .join()
+        .unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let opts = erly_epmd_blocking::ConnectOptions {
+        port: epmd.port(),
+        ..Default::default()
+    };
+    erly_epmd_blocking::port_please("_thread_probe_", "127.0.0.1", &opts)
+        .expect("epmd outlives caller thread");
+}
+
+fn helper(name: &str) -> (Child, Vec<u16>) {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--ignored", "--nocapture"])
+        .env("ERLY_HARNESS_HELPER", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    for line in BufReader::new(stdout).lines() {
+        let line = line.unwrap();
+        if let Some((_, ports)) = line.split_once("HARNESS_PORTS=") {
+            return (
+                child,
+                ports
+                    .split_whitespace()
+                    .map(|port| port.parse().unwrap())
+                    .collect(),
+            );
+        }
+    }
+    child.kill().ok();
+    child.wait().unwrap();
+    panic!("helper exited without reporting HARNESS_PORTS");
+}
+
+fn kill_and_expect_closed(mut child: Child, ports: &[u16], timeout: Duration) {
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let deadline = Instant::now() + timeout;
+    loop {
+        if ports.iter().all(|port| {
+            TcpStream::connect(("127.0.0.1", *port))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
+        }) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "helper children still listen on {ports:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn epmd_dies_with_a_killed_test_process() {
+    let (child, ports) = helper("hold_epmd");
+    kill_and_expect_closed(child, &ports, Duration::from_secs(2));
+}
+
+#[test]
+fn fixture_children_die_with_a_killed_test_process() {
+    let (child, ports) = helper("hold_fixture");
+    kill_and_expect_closed(child, &ports, Duration::from_secs(5));
+}
+
+#[test]
+#[ignore = "re-exec helper for process death test"]
+fn hold_epmd() {
+    if std::env::var("ERLY_HARNESS_HELPER").as_deref() != Ok("1") {
+        return;
+    }
+    let epmd = EpmdGuard::start(free_port().unwrap()).expect("start helper epmd");
+    println!("HARNESS_PORTS={}", epmd.port());
+    std::io::stdout().flush().unwrap();
+    loop {
+        thread::park();
+    }
+}
+
+#[test]
+#[ignore = "re-exec helper for process death test"]
+fn hold_fixture() {
+    if std::env::var("ERLY_HARNESS_HELPER").as_deref() != Ok("1") {
+        return;
+    }
+    let fixture =
+        OtpFixture::start(&OtpNodeSpec::new("death_helper")).expect("start helper fixture");
+    let opts = erly_epmd_blocking::ConnectOptions {
+        port: fixture.epmd_port(),
+        ..Default::default()
+    };
+    let erly_epmd_blocking::PortResponse::Found(node) =
+        erly_epmd_blocking::port_please("death_helper", "127.0.0.1", &opts).unwrap()
+    else {
+        panic!("helper node not registered")
+    };
+    println!("HARNESS_PORTS={} {}", fixture.epmd_port(), node.port);
+    std::io::stdout().flush().unwrap();
+    loop {
+        thread::park();
+    }
+}
