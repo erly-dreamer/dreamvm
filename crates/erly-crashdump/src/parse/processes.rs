@@ -130,22 +130,22 @@ fn parse_proc_body<'a>(
                 );
             }
             "Number of heap fragments" => {
-                heap_fragment_count = Some(parse_num_or_warn(
+                heap_fragment_count = parse_optional_num_or_warn(
                     val.trim_end(),
                     WarningTag::Process,
                     line_idx,
                     "Number of heap fragments",
                     warnings,
-                ));
+                );
             }
             "Heap fragment data" => {
-                heap_fragment_data = Some(parse_num_or_warn(
+                heap_fragment_data = parse_optional_num_or_warn(
                     val.trim_end(),
                     WarningTag::Process,
                     line_idx,
                     "Heap fragment data",
                     warnings,
-                ));
+                );
             }
             "Stack+heap" => {
                 heap_total_words = parse_optional_num_or_warn(
@@ -250,5 +250,30 @@ fn parse_saved_calls_into<'a>(s: &'a str, out: &mut Vec<SavedCall<'a>>) {
             },
         };
         out.push(call);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn local_node() -> Atom {
+        Atom::from_str("nonode@nohost").unwrap()
+    }
+
+    #[test]
+    fn corrupt_heap_fragment_count_is_absent_not_zero() {
+        // `Number of heap fragments: nope` is malformed: the counter
+        // stays None (never a fabricated Some(0)) and one Process
+        // warning records the degradation.
+        let body = "State: Waiting\nNumber of heap fragments: nope\n";
+        let pid = erly_symbols::Pid::new(local_node(), 0, 1, 0);
+        let mut warnings = Vec::new();
+        let entry = parse_proc_body(pid, body, &local_node(), &mut warnings);
+        assert_eq!(entry.heap_fragment_count, None);
+        assert_eq!(entry.heap_fragment_data, None);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].tag, WarningTag::Process);
     }
 }

@@ -4,6 +4,7 @@ use std::str::FromStr;
 
 use erly_symbols::Atom;
 
+use super::parse_optional_num_or_warn;
 use super::pid_port::{parse_pid, parse_pid_list_space_separated, parse_port};
 use crate::types::{ParseWarning, PortEntry, PortFlag, PortState, PortSummary, WarningTag};
 
@@ -41,7 +42,7 @@ pub fn parse_ports<'a>(
         let body_bytes = &source[section.body_offset..section.body_offset + section.body_len];
         let body = std::str::from_utf8(body_bytes).expect("sub-slice of validated source");
 
-        ports.push(parse_port_body(port, body, local_node));
+        ports.push(parse_port_body(port, body, local_node, warnings));
     }
 
     PortSummary { ports }
@@ -51,6 +52,7 @@ fn parse_port_body<'a>(
     port: erly_symbols::Port,
     body: &'a str,
     local_node: &Atom,
+    warnings: &mut Vec<ParseWarning>,
 ) -> PortEntry<'a> {
     let mut state = PortState::default();
     let mut connected_pid: Option<erly_symbols::Pid> = None;
@@ -68,6 +70,7 @@ fn parse_port_body<'a>(
 
     // Walk raw lines to keep borrowed slices tied to `body`'s lifetime.
     let mut remaining = body;
+    let mut line_idx: u32 = 0;
     while !remaining.is_empty() {
         let (line, rest) = match remaining.find('\n') {
             Some(pos) => (&remaining[..pos], &remaining[pos + 1..]),
@@ -80,6 +83,7 @@ fn parse_port_body<'a>(
             break;
         }
         let Some(colon_pos) = line.find(": ") else {
+            line_idx += 1;
             continue;
         };
         let key = &line[..colon_pos];
@@ -101,7 +105,13 @@ fn parse_port_body<'a>(
                 task_flags = Some(val.trim_end());
             }
             "Slot" => {
-                slot = val.trim_end().parse::<u64>().ok();
+                slot = parse_optional_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::Port,
+                    line_idx,
+                    key,
+                    warnings,
+                );
             }
             "Monitors" => {
                 monitors = parse_pid_list_space_separated(val.trim_end(), local_node);
@@ -113,13 +123,31 @@ fn parse_port_body<'a>(
                 registered_name = Atom::from_str(val.trim_end()).ok();
             }
             "Input" => {
-                input_bytes = val.trim_end().parse::<u64>().ok();
+                input_bytes = parse_optional_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::Port,
+                    line_idx,
+                    key,
+                    warnings,
+                );
             }
             "Output" => {
-                output_bytes = val.trim_end().parse::<u64>().ok();
+                output_bytes = parse_optional_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::Port,
+                    line_idx,
+                    key,
+                    warnings,
+                );
             }
             "Queue" => {
-                queue_bytes = val.trim_end().parse::<u64>().ok();
+                queue_bytes = parse_optional_num_or_warn(
+                    val.trim_end(),
+                    WarningTag::Port,
+                    line_idx,
+                    key,
+                    warnings,
+                );
             }
             "Port Data" => {
                 port_data = Some(val.trim_end());
@@ -131,6 +159,7 @@ fn parse_port_body<'a>(
                 }
             }
         }
+        line_idx += 1;
     }
 
     PortEntry {
@@ -217,7 +246,7 @@ fn parse_port_state(s: &str) -> PortState {
 
 #[cfg(test)]
 mod tests {
-    use crate::{PortFlag, PortState, from_bytes};
+    use crate::{PortFlag, PortState, WarningTag, from_bytes};
 
     fn port_dump_with_links() -> Vec<u8> {
         b"=erl_crash_dump:0.5\n\
@@ -277,6 +306,41 @@ mod tests {
                      =end\n";
         let cd = from_bytes(dump).expect("port dump should parse");
         assert_eq!(cd.ports.ports[0].links.len(), 0);
+    }
+
+    #[test]
+    fn malformed_port_counter_warns_and_stays_absent() {
+        // `Input: nope` and `Queue: nope` are malformed: one Port warning
+        // each with the body line index, and the fields stay None. The
+        // omitted `Output:` line is silent absence. The valid `Slot:`
+        // value still parses.
+        let dump = b"=erl_crash_dump:0.5\n\
+                     Mon Jan  1 00:00:00 2025\n\
+                     Slogan: test\n\
+                     System version: Erlang/OTP 28\n\
+                     Atoms: 2\n\
+                     Calling Thread: scheduler:1\n\
+                     =port:#Port<0.1>\n\
+                     State: CONNECTED\n\
+                     Slot: 3\n\
+                     Input: nope\n\
+                     Queue: nope\n\
+                     =atoms\n\
+                     nonode@nohost\n\
+                     erlang\n\
+                     =end\n";
+        let cd = from_bytes(dump).expect("port dump should parse");
+        let port = &cd.ports.ports[0];
+        assert_eq!(port.slot, Some(3));
+        assert_eq!(port.input_bytes, None);
+        assert_eq!(port.output_bytes, None);
+        assert_eq!(port.queue_bytes, None);
+        let warnings = cd.parse_warnings();
+        assert_eq!(warnings.len(), 2, "Input and Queue each warn once");
+        assert_eq!(warnings[0].tag, WarningTag::Port);
+        assert_eq!(warnings[0].line, 2, "Input is body line index 2");
+        assert_eq!(warnings[1].tag, WarningTag::Port);
+        assert_eq!(warnings[1].line, 3, "Queue is body line index 3");
     }
 
     // --- parse_port_state unit tests ---

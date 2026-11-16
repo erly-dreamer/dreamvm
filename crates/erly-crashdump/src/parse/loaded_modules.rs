@@ -5,6 +5,7 @@ use std::str::FromStr;
 use erly_symbols::Atom;
 
 use super::parse_num_or_warn;
+use super::parse_optional_num_or_warn;
 use crate::index::SectionIndex;
 use crate::types::{LoadedModuleEntry, LoadedModulesSummary, ParseWarning, WarningTag};
 
@@ -37,13 +38,13 @@ pub fn parse_loaded_modules(
                     warnings,
                 );
             } else if let Some(val) = line.strip_prefix("Old code: ") {
-                old_total_bytes = Some(parse_num_or_warn(
+                old_total_bytes = parse_optional_num_or_warn(
                     val.trim_end(),
                     WarningTag::LoadedModule,
                     line_idx as u32,
                     "Old code",
                     warnings,
-                ));
+                );
             }
         }
     }
@@ -85,14 +86,13 @@ pub fn parse_loaded_modules(
                     warnings,
                 );
             } else if let Some(val) = line.strip_prefix("Old size: ") {
-                let v: u64 = parse_num_or_warn(
+                old_code_size = parse_optional_num_or_warn(
                     val.trim_end(),
                     WarningTag::LoadedModule,
                     line_idx as u32,
                     "Old size",
                     warnings,
                 );
-                old_code_size = Some(v);
             }
         }
 
@@ -107,5 +107,35 @@ pub fn parse_loaded_modules(
         modules,
         total_bytes,
         old_total_bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::build_index;
+    use std::str::FromStr;
+
+    #[test]
+    fn corrupt_old_code_and_old_size_are_absent_not_zero() {
+        // `Old code: nope` on the `=loaded_modules` totals and
+        // `Old size: nope` on a `=mod:foo` section each stay None with
+        // one LoadedModule warning; the valid totals still parse.
+        let src = b"=loaded_modules\nCurrent code: 100\nOld code: nope\n\
+                    =mod:foo\nCurrent size: 50\nOld size: nope\n";
+        let text = std::str::from_utf8(src).unwrap();
+        let (index, _found_end, _hints) = build_index(src, text);
+        let mut warnings = Vec::new();
+        let summary = parse_loaded_modules(&index, src, &mut warnings);
+        assert_eq!(summary.total_bytes, 100);
+        assert_eq!(summary.old_total_bytes, None);
+        assert_eq!(summary.modules.len(), 1);
+        assert_eq!(summary.modules[0].module, Atom::from_str("foo").unwrap());
+        assert_eq!(summary.modules[0].current_code_size, 50);
+        assert_eq!(summary.modules[0].old_code_size, None);
+        assert_eq!(warnings.len(), 2);
+        for warning in &warnings {
+            assert_eq!(warning.tag, WarningTag::LoadedModule);
+        }
     }
 }
