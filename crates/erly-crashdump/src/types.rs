@@ -1146,16 +1146,16 @@ pub struct SchedulerInfo {
     /// Current port the scheduler is handling, verbatim. `None` when
     /// the scheduler is not handling a port.
     pub current_port: Option<String>,
-    /// Maximum run-queue length observed.
-    pub run_queue_max_length: u32,
-    /// High-priority run-queue length.
-    pub run_queue_high_length: u32,
-    /// Normal-priority run-queue length.
-    pub run_queue_normal_length: u32,
-    /// Low-priority run-queue length.
-    pub run_queue_low_length: u32,
-    /// Port run-queue length.
-    pub run_queue_port_length: u32,
+    /// Maximum run-queue length observed, when the line is present and valid.
+    pub run_queue_max_length: Option<u32>,
+    /// High-priority run-queue length, when the line is present and valid.
+    pub run_queue_high_length: Option<u32>,
+    /// Normal-priority run-queue length, when the line is present and valid.
+    pub run_queue_normal_length: Option<u32>,
+    /// Low-priority run-queue length, when the line is present and valid.
+    pub run_queue_low_length: Option<u32>,
+    /// Port run-queue length, when the line is present and valid.
+    pub run_queue_port_length: Option<u32>,
     /// Run-queue flags verbatim
     /// (e.g. `"OUT_OF_WORK | HALFTIME_OUT_OF_WORK"`).
     pub run_queue_flags: String,
@@ -1203,16 +1203,16 @@ pub enum DirtySchedulerType {
 pub struct DirtyRunQueue {
     /// Whether this is the dirty CPU or dirty IO queue.
     pub queue_type: DirtySchedulerType,
-    /// Maximum run-queue length observed.
-    pub run_queue_max_length: u32,
-    /// High-priority run-queue length.
-    pub run_queue_high_length: u32,
-    /// Normal-priority run-queue length.
-    pub run_queue_normal_length: u32,
-    /// Low-priority run-queue length.
-    pub run_queue_low_length: u32,
-    /// Port run-queue length.
-    pub run_queue_port_length: u32,
+    /// Maximum run-queue length observed, when the line is present and valid.
+    pub run_queue_max_length: Option<u32>,
+    /// High-priority run-queue length, when the line is present and valid.
+    pub run_queue_high_length: Option<u32>,
+    /// Normal-priority run-queue length, when the line is present and valid.
+    pub run_queue_normal_length: Option<u32>,
+    /// Low-priority run-queue length, when the line is present and valid.
+    pub run_queue_low_length: Option<u32>,
+    /// Port run-queue length, when the line is present and valid.
+    pub run_queue_port_length: Option<u32>,
     /// Run-queue flags verbatim.
     pub run_queue_flags: String,
 }

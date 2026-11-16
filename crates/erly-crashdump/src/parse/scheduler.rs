@@ -4,7 +4,7 @@
 
 use erly_symbols::Atom;
 
-use super::parse_num_or_warn;
+use super::parse_optional_num_or_warn;
 use super::pid_port::parse_pid;
 use crate::index::SectionRef;
 use crate::types::{
@@ -14,8 +14,9 @@ use crate::types::{
 /// Parse all `=scheduler:N` sections in source order.
 ///
 /// Sections that lack a numeric id, or whose body is malformed, are
-/// skipped. A run-queue length value that does not parse records a
-/// [`ParseWarning`] and falls back to 0.
+/// skipped. A run-queue length line that is missing, or whose value
+/// does not parse, leaves the field absent; a malformed value records
+/// a [`ParseWarning`].
 pub fn parse_schedulers(
     sections: &[SectionRef<'_>],
     source: &[u8],
@@ -46,11 +47,11 @@ fn parse_scheduler_section(
     let mut sleep_info_flags = String::new();
     let mut sleep_info_aux_work = String::new();
     let mut current_port: Option<String> = None;
-    let mut run_queue_max_length: u32 = 0;
-    let mut run_queue_high_length: u32 = 0;
-    let mut run_queue_normal_length: u32 = 0;
-    let mut run_queue_low_length: u32 = 0;
-    let mut run_queue_port_length: u32 = 0;
+    let mut run_queue_max_length: Option<u32> = None;
+    let mut run_queue_high_length: Option<u32> = None;
+    let mut run_queue_normal_length: Option<u32> = None;
+    let mut run_queue_low_length: Option<u32> = None;
+    let mut run_queue_port_length: Option<u32> = None;
     let mut run_queue_flags = String::new();
     let mut current_process: Option<erly_symbols::Pid> = None;
     let mut current_process_state: Option<String> = None;
@@ -74,23 +75,23 @@ fn parse_scheduler_section(
             "Current Port" => current_port = nonempty_owned(val),
             "Run Queue Max Length" => {
                 run_queue_max_length =
-                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+                    parse_optional_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
             }
             "Run Queue High Length" => {
                 run_queue_high_length =
-                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+                    parse_optional_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
             }
             "Run Queue Normal Length" => {
                 run_queue_normal_length =
-                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+                    parse_optional_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
             }
             "Run Queue Low Length" => {
                 run_queue_low_length =
-                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+                    parse_optional_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
             }
             "Run Queue Port Length" => {
                 run_queue_port_length =
-                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+                    parse_optional_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
             }
             "Run Queue Flags" => run_queue_flags = val.to_string(),
             "Current Process" => {
@@ -232,11 +233,11 @@ fn parse_run_queue_body(
     queue_type: DirtySchedulerType,
     warnings: &mut Vec<ParseWarning>,
 ) -> DirtyRunQueue {
-    let mut run_queue_max_length: u32 = 0;
-    let mut run_queue_high_length: u32 = 0;
-    let mut run_queue_normal_length: u32 = 0;
-    let mut run_queue_low_length: u32 = 0;
-    let mut run_queue_port_length: u32 = 0;
+    let mut run_queue_max_length: Option<u32> = None;
+    let mut run_queue_high_length: Option<u32> = None;
+    let mut run_queue_normal_length: Option<u32> = None;
+    let mut run_queue_low_length: Option<u32> = None;
+    let mut run_queue_port_length: Option<u32> = None;
     let mut run_queue_flags = String::new();
 
     for (line_idx, line) in body.lines().enumerate() {
@@ -254,23 +255,23 @@ fn parse_run_queue_body(
         match key {
             "Run Queue Max Length" => {
                 run_queue_max_length =
-                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+                    parse_optional_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
             }
             "Run Queue High Length" => {
                 run_queue_high_length =
-                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+                    parse_optional_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
             }
             "Run Queue Normal Length" => {
                 run_queue_normal_length =
-                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+                    parse_optional_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
             }
             "Run Queue Low Length" => {
                 run_queue_low_length =
-                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+                    parse_optional_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
             }
             "Run Queue Port Length" => {
                 run_queue_port_length =
-                    parse_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
+                    parse_optional_num_or_warn(val, WarningTag::Scheduler, line_idx, key, warnings);
             }
             "Run Queue Flags" => run_queue_flags = val.to_string(),
             _ => {}
@@ -329,7 +330,7 @@ mod tests {
         let info = parse_scheduler_section(&section, body.as_bytes(), &local_node(), &mut warnings)
             .unwrap();
         assert_eq!(info.scheduler_id, 1);
-        assert_eq!(info.run_queue_normal_length, 1);
+        assert_eq!(info.run_queue_normal_length, Some(1));
         let pid = info.current_process.expect("current_process should parse");
         assert_eq!(pid.id(), 10);
         assert_eq!(info.current_process_state.as_deref(), Some("Running"));
@@ -360,8 +361,49 @@ mod tests {
                     Run Queue Flags: OUT_OF_WORK\n";
         let mut warnings = Vec::new();
         let rq = parse_run_queue_body(body, DirtySchedulerType::DirtyCpu, &mut warnings);
-        // Documented sentinel: the unparseable value falls back to 0.
-        assert_eq!(rq.run_queue_normal_length, 0);
+        // Documented: the unparseable value is absent, not a 0.
+        assert_eq!(rq.run_queue_normal_length, None);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].tag, WarningTag::Scheduler);
+    }
+
+    #[test]
+    fn scheduler_missing_queue_lines_are_absent_without_warning() {
+        // A `=scheduler:1` section that omits every queue line but
+        // `Run Queue Normal Length: 0`: the present zero is `Some(0)`
+        // and the missing lines are `None`, with no ParseWarning.
+        let body = "Scheduler Sleep Info Flags: \n\
+                    Run Queue Normal Length: 0\n\
+                    Run Queue Flags: OUT_OF_WORK\n";
+        let section = SectionRef {
+            tag: "scheduler",
+            id: Some("1"),
+            body_offset: 0,
+            body_len: body.len(),
+        };
+        let mut warnings = Vec::new();
+        let info = parse_scheduler_section(&section, body.as_bytes(), &local_node(), &mut warnings)
+            .unwrap();
+        assert_eq!(info.run_queue_normal_length, Some(0));
+        assert_eq!(info.run_queue_max_length, None);
+        assert_eq!(info.run_queue_high_length, None);
+        assert_eq!(info.run_queue_low_length, None);
+        assert_eq!(info.run_queue_port_length, None);
+        assert!(warnings.is_empty(), "missing lines are not warned");
+    }
+
+    #[test]
+    fn corrupt_dirty_run_queue_length_is_absent_with_warning() {
+        // A `=dirty_cpu_run_queue` whose `Run Queue High Length:` text
+        // is malformed: the field is `None` with one Scheduler warning.
+        // The body also omits `Run Queue Normal Length:` entirely, so
+        // absence of the line itself is `None` too.
+        let body = "Run Queue High Length: bad\n\
+                    Run Queue Flags: OUT_OF_WORK\n";
+        let mut warnings = Vec::new();
+        let rq = parse_run_queue_body(body, DirtySchedulerType::DirtyCpu, &mut warnings);
+        assert_eq!(rq.run_queue_high_length, None);
+        assert_eq!(rq.run_queue_normal_length, None);
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].tag, WarningTag::Scheduler);
     }

@@ -1409,3 +1409,43 @@ fn process_counters_distinguish_absent_malformed_and_zero() {
         }
     }
 }
+
+// ===========================================================================
+// Scheduler / dirty run-queue absence
+// ===========================================================================
+
+#[test]
+fn scheduler_missing_queue_lines_are_absent_and_corrupt_warn() {
+    // A `=scheduler:1` section with only `Run Queue Normal Length: 0`
+    // and a `=dirty_cpu_run_queue` with `Run Queue High Length: bad`:
+    // missing lines are `None` (no warning), the zero is `Some(0)`,
+    // and the malformed value is `None` with one Scheduler warning.
+    let dump = b"=erl_crash_dump:0.5\n\
+                 Mon Jan  1 00:00:00 2025\n\
+                 Slogan: test\n\
+                 System version: Erlang/OTP 28\n\
+                 Atoms: 1\n\
+                 Calling Thread: scheduler:1\n\
+                 =scheduler:1\n\
+                 Scheduler Sleep Info Flags: \n\
+                 Run Queue Normal Length: 0\n\
+                 Run Queue Flags: OUT_OF_WORK\n\
+                 =dirty_cpu_run_queue\n\
+                 Run Queue High Length: bad\n\
+                 Run Queue Flags: OUT_OF_WORK\n\
+                 =atoms\n\
+                 nonode@nohost\n\
+                 =end\n";
+    let cd = from_bytes(dump).expect("dump with scheduler sections should parse");
+    let sched = cd.schedulers.first().expect("scheduler section parsed");
+    assert_eq!(sched.run_queue_normal_length, Some(0));
+    assert_eq!(sched.run_queue_max_length, None);
+    assert_eq!(sched.run_queue_high_length, None);
+    assert_eq!(sched.run_queue_low_length, None);
+    assert_eq!(sched.run_queue_port_length, None);
+
+    let rq = cd.dirty_cpu_run_queue.as_ref().expect("dirty cpu queue");
+    assert_eq!(rq.run_queue_high_length, None);
+    assert_eq!(cd.parse_warnings().len(), 1);
+    assert_eq!(cd.parse_warnings()[0].tag, WarningTag::Scheduler);
+}

@@ -486,8 +486,10 @@ fn check_entry(entry: &OracleEntry) {
     if let Some(first_sched) = cd.schedulers.first() {
         if entry.first_scheduler_run_queue_high_length >= 0 {
             assert_eq!(
-                first_sched.run_queue_high_length as i64,
-                entry.first_scheduler_run_queue_high_length,
+                first_sched.run_queue_high_length,
+                Some(
+                    u32::try_from(entry.first_scheduler_run_queue_high_length).unwrap_or(u32::MAX)
+                ),
                 "fixture {:?}: first_scheduler_run_queue_high_length mismatch",
                 entry.fixture
             );
