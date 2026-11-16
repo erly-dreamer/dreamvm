@@ -10,8 +10,8 @@
 //! [`OtpFixture::start`] boots a fresh `erl` node with its own
 //! foreground `epmd`, polls EPMD until the node has registered,
 //! waits for `kernel` and `stdlib` to enter the running set, and
-//! exposes the connection primitives (cookie and handshake identity) a test needs to talk to the peer over the Erlang
-//! distribution protocol. It returns `None` when `epmd` or `erl` are
+//! exposes the cookie and handshake identity a test needs to talk to
+//! the peer over the Erlang distribution protocol. It returns `None` when `epmd` or `erl` are
 //! missing from `PATH`, so test binaries self-skip on machines without
 //! OTP installed.
 //!
