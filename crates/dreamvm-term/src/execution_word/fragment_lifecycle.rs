@@ -7596,6 +7596,11 @@ impl ResidentLiteralArea {
         self.inner.root_semantic_words.get(index).copied()
     }
 
+    #[cfg(test)]
+    pub(in crate::execution_word) fn backing_strong_count(&self) -> usize {
+        self.inner.fragment.strong_count()
+    }
+
     /// Whether two handles retain the same published source area.
     ///
     /// Equal contents from separate publications are distinct sources.
@@ -7706,7 +7711,7 @@ impl ResidentLiteralArea {
         let location =
             FragmentRootLocation::from_region_set_detach(shape, self.inner.segment, offset);
         self.fragment_storage()
-            .resolve_public_location_and_words(location)
+            .sealed_public_location_and_words(location)
     }
 
     /// Re-encode one checked immutable-area object through its current process
@@ -7772,6 +7777,23 @@ impl ResidentLiteralArea {
             .map(|projection| JoinedFragmentResourceIdentity {
                 owner: projection.owner,
             })
+    }
+
+    /// Borrow the binary's original backing without creating an owned root.
+    pub(in crate::execution_word) fn joined_binary_projection(
+        &self,
+        root: ResolvedFragmentRoot,
+    ) -> Result<JoinedFragmentBinaryProjection<'_>, FragmentBuildRejection> {
+        self.inner.fragment.backing.joined_binary_projection(root)
+    }
+
+    #[inline]
+    pub(in crate::execution_word) fn contains_public_reference(
+        &self,
+        reference: super::FragmentReference,
+    ) -> bool {
+        reference.segment() == self.inner.segment
+            && self.fragment_storage().contains_public_reference(reference)
     }
 
     pub(in crate::execution_word) fn joined_binary_semantic_view(

@@ -81,7 +81,7 @@ fn collect(
 }
 
 #[test]
-fn ordinary_reductions_charge_cold_survivors_and_only_new_promotions() {
+fn ordinary_reductions_charge_semantic_words_and_only_new_promotions() {
     let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
     let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
@@ -111,7 +111,9 @@ fn ordinary_reductions_charge_cold_survivors_and_only_new_promotions() {
     assert_eq!(full.heap_after.young_words, 181);
     assert_eq!(full.reduction_cost, 18);
     assert_eq!(full.reclaimed_words, 0);
-    assert!(full.stats.total_kept() < full.heap_after.young_words);
+    // Each inline integer occupies a header, sign and limb, while semantic
+    // occupancy charges only its header and limb. The tuple occupies 61 words.
+    assert_eq!(full.stats.total_kept(), 61 + 60 * 3);
     let promotion = charge(&mut heap, RegionSetCollectionKind::Minor);
     assert_eq!(promotion.reduction_cost, 18);
     assert_eq!(promotion.reclaimed_words, 0);
@@ -1450,5 +1452,93 @@ fn empty_admitted_collection_publishes_selected_limits_only_after_resume() {
                     .is_some()
             );
         }
+    });
+}
+
+#[test]
+fn process_scope_cons_fields_reads_direct_and_literal_lists() {
+    use core::num::NonZeroU64;
+    use dreamvm_term::{
+        ActivatedModuleLiteralSelection, ModuleLiteralActivationIdentity, ModuleLiteralInput,
+        atom_registry,
+    };
+    use erly_etf::Term as EtfTerm;
+
+    let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(dreamvm_term::VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let direct = build(
+        &mut heap,
+        &lease,
+        PreparedTermBuildPlan::build(0, |builder, _| {
+            let head = builder.small(42)?;
+            let tail = builder.small(99)?;
+            let list = builder.cons(head, tail)?;
+            builder.select_result(list)
+        })
+        .unwrap(),
+    );
+    let literals = lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&EtfTerm::List {
+                elements: vec![EtfTerm::SmallInteger(7), EtfTerm::SmallInteger(8)],
+                tail: Box::new(EtfTerm::Nil),
+            })],
+            ModuleLiteralActivationIdentity::new(
+                NonZeroU64::new(1).unwrap(),
+                NonZeroU64::new(1).unwrap(),
+            ),
+            |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    literals
+        .resident_literal_area()
+        .unwrap()
+        .enable_admission()
+        .unwrap();
+    let selection = literals.select_role(&literals.roles()[0]).unwrap();
+    let prepared =
+        ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
+            vec![selection],
+            &lease,
+        )
+        .unwrap();
+    let commit = heap
+        .region_set
+        .install_prepared_same_vm_module_literal_batch(
+            &lease,
+            Box::new([direct]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let direct = commit
+        .rewritten_existing_roots
+        .as_ref()
+        .map_or(direct, |roots| roots[0]);
+    let literal = commit.exported_roots[0];
+    heap.policy.settle_region_set_install_report(&commit.report);
+    heap.with_term_scope(|mut scope| {
+        let (head, tail) = scope.cons_fields(direct).unwrap().unwrap();
+        assert_eq!(head, scope.small(42).unwrap());
+        assert_eq!(tail, scope.small(99).unwrap());
+        assert_eq!(scope.cons_fields(tail).unwrap(), None);
+        let (head, tail) = scope.cons_fields(literal).unwrap().unwrap();
+        assert_eq!(head, scope.small(7).unwrap());
+        let (head, tail) = scope.cons_fields(tail).unwrap().unwrap();
+        assert_eq!(head, scope.small(8).unwrap());
+        assert_eq!(tail, scope.nil());
+        assert_eq!(scope.cons_fields(tail).unwrap(), None);
+        let mut list = literal;
+        let mut head = scope.nil();
+        assert_eq!(
+            scope.project_list_cell_into(&mut list, &mut head).unwrap(),
+            dreamvm_term::RegionSetResidentListCell::Cons
+        );
+        assert_eq!(head, scope.small(7).unwrap());
+        assert_eq!(
+            scope.cons_fields(list).unwrap().unwrap().0,
+            scope.small(8).unwrap()
+        );
     });
 }

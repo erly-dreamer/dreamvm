@@ -1438,3 +1438,195 @@ fn etf_encode_step_tuple_list_and_aligned_binary_fast_paths_preserve_laws() {
         .unwrap();
     owner.close();
 }
+
+#[test]
+fn literal_area_reads_borrow_backing_across_scalar_and_compound_projections() {
+    let domain = Domain::new();
+    let literal = EtfTerm::Tuple(vec![
+        EtfTerm::List {
+            elements: vec![EtfTerm::SmallInteger(42), EtfTerm::Atom(Atom::known("ok"))],
+            tail: Box::new(EtfTerm::Nil),
+        },
+        EtfTerm::Binary(vec![0x5a; 200]),
+        EtfTerm::Float(erly_etf::EtfFloat::try_from(1.25).unwrap()),
+        EtfTerm::Binary(vec![0x73; 3]),
+    ]);
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &[ModuleLiteralInput::etf(&literal)],
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort.enable_literal_area_admission_for_test();
+    let area = cohort.resident_literal_area().unwrap();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput {
+                capacity: 128,
+                ..FreshDirectInput::empty()
+            },
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 4,
+        },
+    )
+    .unwrap();
+    let commit = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let root = commit.exported_roots[0];
+    let strong_count = area.backing_strong_count();
+    let mut state = RegionSetSegmentState::default();
+    let segment = owner.open_segment(&mut state);
+    segment
+        .with_term_ref(root, |term| {
+            assert_eq!(term.class(), Ok(LexicalTermClass::Tuple { arity: 4 }));
+            term.with_tuple(|tuple| {
+                assert_eq!(tuple.arity(), 4);
+                assert_eq!(area.backing_strong_count(), strong_count);
+            })
+            .unwrap()
+            .unwrap();
+            term.with_tuple_element(0, |list| {
+                assert_eq!(list.class(), Ok(LexicalTermClass::ListCell));
+                let (head, tail) = segment.cons_fields(list.word).unwrap().unwrap();
+                assert_eq!(head, ExecutionWord::small(42).unwrap());
+                let (atom, nil) = segment.cons_fields(tail).unwrap().unwrap();
+                assert_eq!(nil, ExecutionWord::nil());
+                segment
+                    .with_term_ref(atom, |atom| assert!(atom.atom_name_is("ok").unwrap()))
+                    .unwrap();
+                assert_eq!(list.cons_words().unwrap(), Some((head, tail)));
+                let mut seen = 0;
+                list.visit_list(8, |_| {
+                    seen += 1;
+                    true
+                })
+                .unwrap();
+                assert_eq!(seen, 2);
+                assert_eq!(area.backing_strong_count(), strong_count);
+            })
+            .unwrap()
+            .unwrap();
+            for (index, expected) in [(1, vec![0x5a; 200]), (3, vec![0x73; 3])] {
+                term.with_tuple_element(index, |binary| {
+                    assert_eq!(
+                        binary.class(),
+                        Ok(LexicalTermClass::Binary {
+                            bit_len: expected.len() as u64 * 8
+                        })
+                    );
+                    binary
+                        .with_binary_bytes(|bytes| {
+                            assert_eq!(bytes, expected);
+                            assert_eq!(area.backing_strong_count(), strong_count);
+                        })
+                        .unwrap()
+                        .unwrap();
+                })
+                .unwrap()
+                .unwrap();
+            }
+            term.with_tuple_element(2, |float| {
+                assert_eq!(float.class(), Ok(LexicalTermClass::Float));
+                assert_eq!(float.exact_f64().unwrap(), Some(1.25));
+                assert_eq!(area.backing_strong_count(), strong_count);
+            })
+            .unwrap()
+            .unwrap();
+        })
+        .unwrap();
+}
+
+#[test]
+fn literal_area_reverse_preserves_proper_heads_and_refuses_improper_tail() {
+    let domain = Domain::new();
+    let lists = [EtfTerm::Nil, EtfTerm::SmallInteger(99)].map(|tail| EtfTerm::List {
+        elements: (1..=8).map(EtfTerm::SmallInteger).collect(),
+        tail: Box::new(tail),
+    });
+    let cohort = domain
+        .lease
+        .activate_module_literal_image(
+            &lists
+                .iter()
+                .map(ModuleLiteralInput::etf)
+                .collect::<Vec<_>>(),
+            module_literal_activation_identity(),
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+        )
+        .unwrap();
+    cohort.enable_literal_area_admission_for_test();
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young: FreshDirectInput {
+                capacity: 128,
+                ..FreshDirectInput::empty()
+            },
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 4,
+        },
+    )
+    .unwrap();
+    let commit = owner
+        .install_prepared_same_vm_module_literal_batch(
+            &domain.lease,
+            Box::new([]),
+            prepare_module_literal_batch(&cohort, &[0, 1], &domain.lease),
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap();
+    let tail = ExecutionWord::small(77).unwrap();
+    let before = owner_projection_state(&owner);
+    assert_eq!(
+        direct_fast_ops::try_alloc_reverse_list_in_owner(
+            &mut owner,
+            commit.exported_roots[1],
+            tail,
+            39
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(owner_projection_state(&owner), before);
+    assert_eq!(
+        direct_fast_ops::try_alloc_reverse_list_in_owner(
+            &mut owner,
+            commit.exported_roots[0],
+            tail,
+            7
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(owner_projection_state(&owner), before);
+    let (mut result, words) = direct_fast_ops::try_alloc_reverse_list_in_owner(
+        &mut owner,
+        commit.exported_roots[0],
+        tail,
+        39,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(words, 16);
+    for number in (1..=8).rev() {
+        let (head, next) = owner
+            .with_owner_term_ref(result, |term| term.cons_words())
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(head, ExecutionWord::small(number).unwrap());
+        result = next;
+    }
+    assert_eq!(result, tail);
+}

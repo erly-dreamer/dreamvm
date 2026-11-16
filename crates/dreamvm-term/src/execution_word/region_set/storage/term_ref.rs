@@ -53,7 +53,7 @@ fn map_internal_ref_walk_rejection(
 }
 
 pub(super) fn literal_area_object_view<'source>(
-    owner: &RegionSetOwner,
+    _owner: &RegionSetOwner,
     source: &'source LiveB5Source<'_>,
     reference: ExternalReference,
     expected_kind: ExternalKind,
@@ -62,14 +62,16 @@ pub(super) fn literal_area_object_view<'source>(
     if reference.kind() != expected_kind {
         return Ok(None);
     }
-    let slot = NonZeroU32::new(reference.owner_slot()).ok_or_else(malformed)?;
-    let qualified = owner
-        .descriptor_reference_in_source(slot, Some(source))
-        .map_err(|_| malformed())?;
-    if qualified.kind != DescriptorRecordKind::ResidentLiteralArea {
+    let index = reference
+        .owner_slot()
+        .checked_sub(1)
+        .ok_or_else(malformed)? as usize;
+    let slot = source.core.cold.get(index).ok_or_else(malformed)?;
+    if !matches!(slot.record, ColdRecord::LiteralArea(_)) {
         return Ok(None);
     }
-    LiteralAreaObjectView::at(source, reference, RelocationWordLocation::Root(0))
+    source.ensure_domain_live().map_err(|_| malformed())?;
+    LiteralAreaObjectView::in_core(source.core, reference, RelocationWordLocation::Root(0))
         .map(Some)
         .map_err(|_| malformed())
 }
@@ -95,11 +97,8 @@ fn literal_area_binary_info(
     let Some(expected_kind) = literal_area_binary_match_kind(view) else {
         return Ok(None);
     };
-    let root = view
+    let projection = view
         .area()
-        .select_internal_root(view.root())
-        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-    let projection = root
         .joined_binary_projection(view.root())
         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
     let (kind, bit_len) =
@@ -1830,6 +1829,37 @@ impl<'owner> RegionSetTermRef<'owner> {
         {
             return Ok(class);
         }
+        if let DecodedExecutionWord::External(reference) = decoded
+            && self
+                .owner
+                .core
+                .as_deref()
+                .and_then(|core| {
+                    core.cold
+                        .get(reference.owner_slot().checked_sub(1)? as usize)
+                })
+                .is_some_and(|slot| matches!(slot.record, ColdRecord::LiteralArea(_)))
+            && let Some(Some(class)) = self.with_literal_area_object(|view| {
+                let class = match view.shape() {
+                    FragmentObjectShape::Cons => LexicalTermClass::ListCell,
+                    FragmentObjectShape::Tuple => LexicalTermClass::Tuple {
+                        arity: view.physical_words() - 1,
+                    },
+                    FragmentObjectShape::Float => LexicalTermClass::Float,
+                    FragmentObjectShape::BigInt => LexicalTermClass::Integer,
+                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
+                        LexicalTermClass::Binary {
+                            bit_len: literal_area_binary_match_bit_len(&view)?
+                                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
+                        }
+                    }
+                    _ => return Ok(None),
+                };
+                Ok(Some(class))
+            })?
+        {
+            return Ok(class);
+        }
         if let Some(source) = self.source {
             source.ensure_domain_live().map_err(|_| {
                 map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentProjection)
@@ -2906,6 +2936,24 @@ impl<'owner> RegionSetTermRef<'owner> {
     /// Returns a projection rejection if the owner-joined source is malformed
     /// or semantic projection scratch cannot be allocated.
     pub fn exact_f64(&self) -> Result<Option<f64>, RegionSetTermProjectionRejection> {
+        if let Some(value) = self.with_literal_area_object(|view| {
+            if view.shape() != FragmentObjectShape::Float {
+                return Ok(None);
+            }
+            match view
+                .area()
+                .fragment_storage()
+                .numeric_projection(view.root())
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            {
+                FragmentNumericProjection::FloatBits(bits) => Ok(Some(f64::from_bits(bits))),
+                FragmentNumericProjection::BigInt { .. } => {
+                    Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                }
+            }
+        })? {
+            return Ok(value);
+        }
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
         lexical_exact_f64(&source).map_err(map_live_semantic_rejection)
@@ -3265,11 +3313,8 @@ impl<'owner> RegionSetTermRef<'owner> {
                 if literal_area_binary_match_kind(&view).is_none() {
                     return Ok(None);
                 }
-                let root = view
+                let projection = view
                     .area()
-                    .select_internal_root(view.root())
-                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let projection = root
                     .joined_binary_projection(view.root())
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 let mut prepared =
@@ -3312,11 +3357,8 @@ impl<'owner> RegionSetTermRef<'owner> {
                     area_reference.kind(),
                 )?
                 .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let root = view
+                let projection = view
                     .area()
-                    .select_internal_root(view.root())
-                    .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                let projection = root
                     .joined_binary_projection(view.root())
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 let mut prepared =
@@ -4686,8 +4728,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                     && let ColdRecord::LiteralArea(area) = &slot.record
                     && let Some((root, _)) = area.resolve_public_external_root_and_words(reference)
                     && root.shape() == FragmentObjectShape::Binary
-                    && let Some(selected) = area.select_internal_root(root)
-                    && let Ok(projection) = selected.joined_binary_projection(root)
+                    && let Ok(projection) = area.joined_binary_projection(root)
                     && validate_fragment_binary_projection(&projection).is_ok()
                 {
                     match projection {
@@ -4948,11 +4989,8 @@ impl<'owner> RegionSetTermRef<'owner> {
                     if view.shape() != FragmentObjectShape::Binary {
                         return Ok(None);
                     }
-                    let root = view
+                    let projection = view
                         .area()
-                        .select_internal_root(view.root())
-                        .ok_or_else(malformed)?;
-                    let projection = root
                         .joined_binary_projection(view.root())
                         .map_err(|_| malformed())?;
                     let (kind, bit_len) = validate_fragment_binary_projection(&projection)
@@ -6898,7 +6936,7 @@ impl<'owner> RegionSetTermRef<'owner> {
     pub(super) fn cons_words(
         &self,
     ) -> Result<Option<(ExecutionWord, ExecutionWord)>, RegionSetTermProjectionRejection> {
-        self.with_cons(|head, tail| (head.word, tail.word))
+        self.with_published_source(|source| owner_read::cons_fields_in_core(source.core, self.word))
     }
 
     /// Lend one ordinary reference identity inside this exact owner borrow.

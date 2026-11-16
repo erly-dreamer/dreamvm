@@ -115,6 +115,8 @@ impl<'o> RegionSetSegment<'o> {
     /// Check a measured lower bound against the current vacant direct tail.
     /// This does not reserve storage or open a writing cursor. Extra identity
     /// or map-routing words remain subject to ordinary cursor rollback.
+    /// Direct words encode buffer addresses, so growing occupied backing needs
+    /// the caller's complete root inventory and the moving rewrite path.
     #[doc(hidden)]
     #[inline]
     #[must_use]
@@ -387,6 +389,25 @@ impl<'o> RegionSetSegment<'o> {
     ) -> Result<RegionSetResidentListCell, RegionSetTermProjectionRejection> {
         self.owner
             .project_owner_list_cell_into_in(self.qualified_core(), source_slot, head_slot)
+    }
+
+    /// Read a cons pair directly under this segment's current owner loan.
+    /// Non-cons values return `None`.
+    ///
+    /// # Errors
+    /// Rejects malformed or foreign storage before returning either child.
+    #[doc(hidden)]
+    #[inline]
+    pub fn cons_fields(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<Option<(ExecutionWord, ExecutionWord)>, RegionSetTermProjectionRejection> {
+        if let Some(core) = self.qualified_core() {
+            return owner_read::cons_fields_in_core(core, word);
+        }
+        self.owner
+            .with_owner_term_ref(word, |term| term.cons_words())
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
     }
 
     /// Drain up to `buf.len()` consecutive `[Small(0..=255) | Tail]` direct cons

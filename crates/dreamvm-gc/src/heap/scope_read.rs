@@ -631,6 +631,20 @@ impl ProcessTermScope<'_> {
         self.region.project_list_cell_into(source_slot, head_slot)
     }
 
+    /// Read a cons pair under the original heap loan without retaining a root.
+    /// Non-cons values return `None`.
+    ///
+    /// # Errors
+    /// Rejects malformed or foreign storage before returning either child.
+    #[doc(hidden)]
+    #[inline]
+    pub fn cons_fields(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<Option<(ExecutionWord, ExecutionWord)>, RegionSetTermProjectionRejection> {
+        self.region.cons_fields(word)
+    }
+
     /// Drain up to `buf.len()` consecutive `[Small(0..=255) | Tail]` direct cons
     /// cells from `source_slot`, updating `source_slot` to the first unconsumed tail.
     ///

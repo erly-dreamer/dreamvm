@@ -19,8 +19,46 @@ impl<'area> LiteralAreaObjectView<'area> {
         reference: ExternalReference,
         location: RelocationWordLocation,
     ) -> Result<Self, B5RelocationRejection> {
-        let (slot, area) = source.literal_area_binding(reference, location)?;
+        Self::in_core(source.core, reference, location)
+    }
+
+    #[inline]
+    pub(super) fn in_core(
+        core: &'area RegionSetCore,
+        reference: ExternalReference,
+        location: RelocationWordLocation,
+    ) -> Result<Self, B5RelocationRejection> {
+        let (slot, area) = Self::binding_in_core(core, reference, location)?;
         Self::from_binding(slot, area, reference, location)
+    }
+
+    #[inline]
+    pub(super) fn binding_in_core(
+        core: &'area RegionSetCore,
+        reference: ExternalReference,
+        location: RelocationWordLocation,
+    ) -> Result<(ColdDescriptorSlot, &'area ResidentLiteralArea), B5RelocationRejection> {
+        let index = reference
+            .owner_slot()
+            .checked_sub(1)
+            .ok_or(B5RelocationRejection::ExternalSlotOutOfBounds { location })?
+            as usize;
+        let slot = core
+            .cold
+            .get(index)
+            .filter(|_| index < core.descriptor.cold_len)
+            .ok_or(B5RelocationRejection::ExternalSlotOutOfBounds { location })?;
+        let ColdRecord::LiteralArea(area) = &slot.record else {
+            return Err(B5RelocationRejection::ExternalShapeMismatch { location });
+        };
+        Ok((
+            ColdDescriptorSlot {
+                generation: slot.generation,
+                age: slot.age,
+                placement: slot.placement,
+            },
+            area,
+        ))
     }
 
     pub(super) fn at_draft(
@@ -32,7 +70,7 @@ impl<'area> LiteralAreaObjectView<'area> {
         Self::from_binding(slot, area, reference, location)
     }
 
-    fn from_binding(
+    pub(super) fn from_binding(
         slot: ColdDescriptorSlot,
         area: &'area ResidentLiteralArea,
         reference: ExternalReference,
@@ -72,6 +110,20 @@ impl<'area> LiteralAreaObjectView<'area> {
 
     pub(super) fn words(&self) -> &'area [FragmentStorageWord] {
         self.words
+    }
+
+    #[inline]
+    pub(super) fn cons_fields(
+        &self,
+        location: RelocationWordLocation,
+    ) -> Result<Option<(ExecutionWord, ExecutionWord)>, B5RelocationRejection> {
+        if self.shape() != FragmentObjectShape::Cons || self.words.len() != 2 {
+            return Ok(None);
+        }
+        Ok(Some((
+            self.execution_value(self.words[0], location)?,
+            self.execution_value(self.words[1], location)?,
+        )))
     }
 
     pub(super) fn visit_public_values(
@@ -134,18 +186,14 @@ impl<'area> LiteralAreaObjectView<'area> {
             DecodedFragmentStorageWord::Nil => Ok(ExecutionWord::nil()),
             DecodedFragmentStorageWord::EmptyTuple => Ok(ExecutionWord::empty_tuple()),
             DecodedFragmentStorageWord::Local(reference) => {
-                if reference.segment() != self.area.segment() {
+                if !self.area.contains_public_reference(reference) {
                     return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
                 }
-                let root = self
-                    .area
-                    .fragment_storage()
-                    .resolve_reference(reference)
-                    .map_err(|_| B5RelocationRejection::PrivateDescriptorEscaped { location })?;
-                return self
-                    .area
-                    .external_word_for_root(self.binding_slot, root)
-                    .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location });
+                let kind = match reference.kind() {
+                    FragmentReferenceKind::Boxed => ExternalKind::Boxed,
+                    FragmentReferenceKind::Cons => ExternalKind::Cons,
+                };
+                ExecutionWord::external(kind, self.binding_slot, reference.word_offset().get())
             }
             DecodedFragmentStorageWord::Header(_) => {
                 return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });

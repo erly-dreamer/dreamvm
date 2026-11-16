@@ -1789,7 +1789,7 @@ pub(super) fn try_alloc_reverse_list_in_owner(
         if list_word == ExecutionWord::nil() {
             return Ok(Some((tail_word, 0)));
         }
-        let source = LiveB5Source::from_qualified_core(core);
+        let mut literal_binding = None;
         let mut cur = list_word;
         let mut count = 0_usize;
         while cur != ExecutionWord::nil() {
@@ -1832,22 +1832,27 @@ pub(super) fn try_alloc_reverse_list_in_owner(
                 Ok(DecodedExecutionWord::External(reference))
                     if reference.kind() == ExternalKind::Cons =>
                 {
-                    let Ok(view) = LiteralAreaObjectView::at(
-                        &source,
-                        reference,
-                        RelocationWordLocation::Root(0),
-                    ) else {
-                        return Ok(None);
+                    let location = RelocationWordLocation::Root(0);
+                    let (slot, area) = match literal_binding {
+                        Some((binding, slot, area)) if binding == reference.owner_slot() => {
+                            (slot, area)
+                        }
+                        _ => {
+                            let Ok((slot, area)) =
+                                LiteralAreaObjectView::binding_in_core(core, reference, location)
+                            else {
+                                return Ok(None);
+                            };
+                            literal_binding = Some((reference.owner_slot(), slot, area));
+                            (slot, area)
+                        }
                     };
-                    if view.shape() != FragmentObjectShape::Cons || view.physical_words() != 2 {
-                        return Ok(None);
-                    }
-                    let Ok(Some(head)) = view.public_value_at(0, RelocationWordLocation::Root(0))
+                    let Ok(view) =
+                        LiteralAreaObjectView::from_binding(slot, area, reference, location)
                     else {
                         return Ok(None);
                     };
-                    let Ok(Some(tail)) = view.public_value_at(1, RelocationWordLocation::Root(0))
-                    else {
+                    let Ok(Some((head, tail))) = view.cons_fields(location) else {
                         return Ok(None);
                     };
                     heads[count] = head;

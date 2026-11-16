@@ -2463,6 +2463,93 @@ impl FragmentBackingV1 {
         Some((ResolvedFragmentRoot { location, shape }, words))
     }
 
+    /// Project an immutable sealed span using its admitted public start and
+    /// header. Sealing has already checked the payload and every child edge.
+    #[inline]
+    pub(super) fn sealed_public_location_and_words(
+        &self,
+        location: FragmentRootLocation,
+    ) -> Option<(ResolvedFragmentRoot, &[FragmentStorageWord])> {
+        let segment = self
+            .segments
+            .get(location.segment().checked_sub(1)? as usize)?;
+        if segment._id.get() != location.segment() {
+            return None;
+        }
+        let start = usize::try_from(location.offset()).ok()?;
+        let (shape, span) = match segment.start_index.kind(segment.words.len(), start) {
+            PackedFragmentStartKind::Cons => (FragmentObjectShape::Cons, 2),
+            PackedFragmentStartKind::Boxed => {
+                let DecodedFragmentStorageWord::Header(header) =
+                    segment.words.get(start)?.decode().ok()?
+                else {
+                    return None;
+                };
+                let shape = match header.kind() {
+                    ObjectKind::Tuple => FragmentObjectShape::Tuple,
+                    ObjectKind::Float => FragmentObjectShape::Float,
+                    ObjectKind::BigInt => FragmentObjectShape::BigInt,
+                    ObjectKind::Ref => FragmentObjectShape::Ref,
+                    ObjectKind::Port => FragmentObjectShape::Port,
+                    ObjectKind::Pid => FragmentObjectShape::Pid,
+                    ObjectKind::Fun => FragmentObjectShape::Fun,
+                    ObjectKind::NativeRecord => FragmentObjectShape::NativeRecord,
+                    ObjectKind::FlatMap => FragmentObjectShape::FlatMap,
+                    ObjectKind::HamtMap => FragmentObjectShape::HamtMap,
+                    ObjectKind::Binary => FragmentObjectShape::Binary,
+                    ObjectKind::BitBinary => FragmentObjectShape::BitBinary,
+                    ObjectKind::Resource => FragmentObjectShape::Resource,
+                    ObjectKind::MagicRef => FragmentObjectShape::MagicRef,
+                    ObjectKind::MatchContext => return None,
+                };
+                (
+                    shape,
+                    usize::try_from(header.payload_words())
+                        .ok()?
+                        .checked_add(1)?,
+                )
+            }
+            PackedFragmentStartKind::None | PackedFragmentStartKind::PrivateMapAllocation => {
+                return None;
+            }
+        };
+        if !location.shape().matches(shape) {
+            return None;
+        }
+        let words = segment.words.get(start..start.checked_add(span)?)?;
+        Some((ResolvedFragmentRoot { location, shape }, words))
+    }
+
+    /// A sealed public child's start tag proves its shape. Its immutable
+    /// payload was validated when this backing was sealed; re-encoding an
+    /// edge needs neither a payload projection nor another object-span walk.
+    #[inline]
+    pub(super) fn contains_public_reference(&self, reference: super::FragmentReference) -> bool {
+        let Some(index) = reference.segment().get().checked_sub(1) else {
+            return false;
+        };
+        let Some(segment) = self.segments.get(index as usize) else {
+            return false;
+        };
+        if segment._id != reference.segment() {
+            return false;
+        }
+        let Ok(offset) = usize::try_from(reference.word_offset().get()) else {
+            return false;
+        };
+        let kind = segment.start_index.kind(segment.words.len(), offset);
+        matches!(
+            (reference.kind(), kind),
+            (
+                super::FragmentReferenceKind::Cons,
+                PackedFragmentStartKind::Cons
+            ) | (
+                super::FragmentReferenceKind::Boxed,
+                PackedFragmentStartKind::Boxed
+            )
+        )
+    }
+
     pub(super) fn resolve_reference(
         &self,
         reference: super::FragmentReference,

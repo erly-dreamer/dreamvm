@@ -73,6 +73,47 @@ fn validate_external_child_cold(
         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
 }
 
+/// Read under an already-qualified immutable core. Literal children are
+/// re-encoded only after checking their public starts in the sealed area.
+#[inline]
+pub(super) fn cons_fields_in_core(
+    core: &RegionSetCore,
+    word: ExecutionWord,
+) -> Result<Option<(ExecutionWord, ExecutionWord)>, RegionSetTermProjectionRejection> {
+    let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+    let location = RelocationWordLocation::Root(0);
+    match word.decode().map_err(|_| malformed())? {
+        DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Cons => {
+            let (space, start, _) =
+                qualified_direct_coord(core, reference, location).map_err(|_| malformed())?;
+            let pair = direct_live_words(core, space)
+                .and_then(|words| words.get(start..start + 2))
+                .ok_or_else(malformed)?;
+            Ok(Some((
+                decode_and_validate_child_in_core(core, pair[0])?,
+                decode_and_validate_child_in_core(core, pair[1])?,
+            )))
+        }
+        DecodedExecutionWord::External(reference) if reference.kind() == ExternalKind::Cons => {
+            LiteralAreaObjectView::in_core(core, reference, location)
+                .and_then(|view| view.cons_fields(location))
+                .map_err(|_| malformed())
+        }
+        DecodedExecutionWord::Direct(reference) => {
+            qualified_direct_coord(core, reference, location).map_err(|_| malformed())?;
+            Ok(None)
+        }
+        DecodedExecutionWord::External(reference) => {
+            LiveB5Source::from_qualified_core(core)
+                .validate_external(reference, location)
+                .map_err(|_| malformed())?;
+            Ok(None)
+        }
+        DecodedExecutionWord::NonValue => Err(malformed()),
+        _ => Ok(None),
+    }
+}
+
 impl RegionSetOwner {
     /// Shallow-validate one execution root against this exact B5 owner.
     ///
@@ -945,6 +986,15 @@ impl RegionSetOwner {
                     qualified_direct_coord(core, reference, RelocationWordLocation::Root(0))
                         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                     return Ok(RegionSetResidentListCell::Improper);
+                }
+                DecodedExecutionWord::External(reference)
+                    if reference.kind() == ExternalKind::Cons =>
+                {
+                    let (head, tail) = cons_fields_in_core(core, *source_slot)?
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    *head_slot = head;
+                    *source_slot = tail;
+                    return Ok(RegionSetResidentListCell::Cons);
                 }
                 DecodedExecutionWord::External(_) => {}
             }

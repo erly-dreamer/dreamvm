@@ -5455,6 +5455,18 @@ fn literal_area_private_hamt_links_stay_out_of_public_values() {
             )
             .is_err()
         );
+        let view = LiteralAreaObjectView::at(&source, tuple_reference, root_location).unwrap();
+        let fragment_kind = match private_reference.kind() {
+            ExternalKind::Boxed => FragmentReferenceKind::Boxed,
+            ExternalKind::Cons => FragmentReferenceKind::Cons,
+        };
+        let private_child = FragmentStorageWord::from_region_set_local(
+            fragment_kind,
+            view.area().segment(),
+            WordOffset::new(private_reference.word_offset()).unwrap(),
+        );
+        assert!(view.execution_value(private_child, root_location).is_err());
+        assert!(LiteralAreaObjectView::at(&source, private_reference, root_location).is_err());
         ExecutionWord::external(
             private_reference.kind(),
             private_reference.owner_slot(),

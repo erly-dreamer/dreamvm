@@ -387,7 +387,7 @@ impl<'seg> YoungCursor<'seg> {
         &self,
         word: ExecutionWord,
     ) -> Result<Option<(ExecutionWord, ExecutionWord)>, YoungAllocError> {
-        self.with_term_ref(word, |term| term.cons_words())?
+        owner_read::cons_fields_in_core(self.core(), word)
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant.into())
     }
 
