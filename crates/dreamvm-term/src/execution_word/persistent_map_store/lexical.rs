@@ -290,7 +290,10 @@ where
             let SemanticValue::Scalar(SemanticScalar::Atom(key)) = key else {
                 return Ok(true);
             };
-            let Some(role) = keys.iter().position(|candidate| candidate.as_str() == key) else {
+            let Some(role) = keys
+                .iter()
+                .position(|candidate| candidate.as_str() == key.as_str())
+            else {
                 return Ok(true);
             };
             if match pass {
@@ -1003,7 +1006,9 @@ pub(in crate::execution_word) fn socket_persistent_fragment_word(
             SemanticScalar::Small(CanonicalSmall::new(value)?),
         )),
         DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
-            .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
+            .map(|entry| {
+                SemanticValue::Scalar(SemanticScalar::Atom(SemanticAtom::from_entry(entry)))
+            })
             .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
         DecodedFragmentStorageWord::EmptyTuple => {
             Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))

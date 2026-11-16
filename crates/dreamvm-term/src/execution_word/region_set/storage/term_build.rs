@@ -33,6 +33,19 @@ impl PreparedTermBuildCohortPlan {
             TermBuildRootCohort<'build>,
         ) -> Result<(), RegionSetTermBuildRejection>,
     ) -> Result<Self, RegionSetTermBuildRejection> {
+        let mut build = Some(build);
+        Self::build_erased(local_root_count, &mut |builder, cohort| {
+            build.take().expect("cohort builder callback runs once")(builder, cohort)
+        })
+    }
+
+    fn build_erased(
+        local_root_count: usize,
+        build: &mut dyn for<'build> FnMut(
+            &mut TermBuilder<'build>,
+            TermBuildRootCohort<'build>,
+        ) -> Result<(), RegionSetTermBuildRejection>,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
         let mut builder = TermBuilder::new(local_root_count);
         build(
             &mut builder,

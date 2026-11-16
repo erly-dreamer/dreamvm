@@ -2621,8 +2621,10 @@ pub(crate) fn otp_immediate_word(
     match scalar {
         SemanticScalar::Small(val) => Ok(otp_small_word(val.value())),
         SemanticScalar::Nil => Ok(otp_nil_word()),
-        SemanticScalar::Atom(name) => {
-            let atom_idx = crate::atom_registry::intern(name).index();
+        SemanticScalar::Atom(atom) => {
+            let atom_idx = atom
+                .registry_index()
+                .unwrap_or_else(|| crate::atom_registry::intern_index(atom.as_str()));
             Ok(otp_atom_word(atom_idx))
         }
         SemanticScalar::LocalIdentity(SemanticLocalIdentity::Pid { id, serial, .. }) => {
@@ -2781,6 +2783,7 @@ impl ExactMapKeySemanticSource for FixedAtomTupleSource<'_> {
         self.names
             .get(index)
             .copied()
+            .map(super::persistent_map_store::SemanticAtom::from_str)
             .map(SemanticScalar::Atom)
             .map(SemanticValue::Scalar)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)

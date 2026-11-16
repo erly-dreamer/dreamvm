@@ -258,6 +258,13 @@ pub fn intern(name: &str) -> AtomIndex {
     global().intern(name)
 }
 
+/// Intern `name` into the global registry, returning only its 24-bit monotonic
+/// registry index without cloning an [`AtomIndex`] (`Arc<str>`) on shard hits.
+#[inline]
+pub fn intern_index(name: &str) -> u32 {
+    global().intern_index(name)
+}
+
 /// Fallibly intern a dynamic `name` into the global registry.
 ///
 /// VM-owned atom tables use this path so process-wide immediate-term capacity
@@ -340,6 +347,20 @@ impl AtomRegistry {
     pub fn intern(&self, name: &str) -> AtomIndex {
         self.try_intern(name)
             .expect("atom_registry::intern requires a valid fixed atom within registry capacity")
+    }
+
+    /// Return the canonical 24-bit registry index for `name` without cloning
+    /// [`AtomIndex`] (`Arc<str>`) when already interned.
+    #[inline]
+    pub fn intern_index(&self, name: &str) -> u32 {
+        let shard = &self.interns[self.shard_index(name)];
+        {
+            let interns = shard.read().expect("atom registry shard lock poisoned");
+            if let Some(&index) = interns.by_name.get(name) {
+                return index;
+            }
+        }
+        self.intern(name).index()
     }
 
     /// Intern a dynamic name without panicking on invalid input or exhaustion.

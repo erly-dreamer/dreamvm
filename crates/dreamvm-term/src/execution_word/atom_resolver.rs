@@ -19,7 +19,7 @@ pub trait AtomResolver {
     fn resolve(&mut self, atom: Atom) -> Result<AtomIndex, Self::Error>;
 }
 
-impl<Resolve, ResolveError> AtomResolver for Resolve
+impl<Resolve: ?Sized, ResolveError> AtomResolver for Resolve
 where
     Resolve: FnMut(Atom) -> Result<AtomIndex, ResolveError>,
 {

@@ -144,9 +144,9 @@ impl IndependentSemanticSource {
             IndependentNode::Float(value) => Ok(SemanticValue::Scalar(SemanticScalar::Float(
                 ExactFiniteFloat::new(*value)?,
             ))),
-            IndependentNode::Atom(atom) => {
-                Ok(SemanticValue::Scalar(SemanticScalar::Atom(atom.as_str())))
-            }
+            IndependentNode::Atom(atom) => Ok(SemanticValue::Scalar(SemanticScalar::Atom(
+                SemanticAtom::from_str(atom.as_str()),
+            ))),
             IndependentNode::LocalIdentity(identity) => Ok(SemanticValue::Scalar(
                 SemanticScalar::LocalIdentity(*identity),
             )),
@@ -9621,13 +9621,13 @@ fn lexical_atom_map_scalar_is_bounded_and_distinguishes_value_families() {
         ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
             if index < self.rows.len() {
                 return Ok(SemanticValue::Scalar(SemanticScalar::Atom(
-                    self.rows[index].0.as_str(),
+                    SemanticAtom::from_str(self.rows[index].0.as_str()),
                 )));
             }
             match &self.rows[index - self.rows.len()].1 {
-                ScalarValue::Atom(value) => {
-                    Ok(SemanticValue::Scalar(SemanticScalar::Atom(value.as_str())))
-                }
+                ScalarValue::Atom(value) => Ok(SemanticValue::Scalar(SemanticScalar::Atom(
+                    SemanticAtom::from_str(value.as_str()),
+                ))),
                 ScalarValue::Small(value) => Ok(SemanticValue::Scalar(SemanticScalar::Small(
                     CanonicalSmall::new(*value)?,
                 ))),

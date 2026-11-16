@@ -1599,11 +1599,126 @@ fn compare_external_identities(
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(in crate::execution_word) struct SemanticAtom<'source> {
+    name: &'source str,
+    registry_index: Option<u32>,
+}
+
+impl<'source> SemanticAtom<'source> {
+    #[inline(always)]
+    pub(in crate::execution_word) const fn from_str(name: &'source str) -> Self {
+        Self {
+            name,
+            registry_index: None,
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::execution_word) fn from_entry(
+        entry: &'source crate::atom_registry::AtomEntry,
+    ) -> Self {
+        Self {
+            name: entry.name(),
+            registry_index: Some(entry.index()),
+        }
+    }
+
+    #[inline]
+    pub(in crate::execution_word) fn from_atom_index(atom: &'source crate::AtomIndex) -> Self {
+        let idx = atom.index();
+        let registry_index = crate::atom_registry::resolve(idx)
+            .filter(|entry| entry.atom_index().atom() == atom.atom())
+            .map(|_| idx);
+        Self {
+            name: atom.atom().as_str(),
+            registry_index,
+        }
+    }
+
+    #[inline(always)]
+    pub(in crate::execution_word) const fn as_str(&self) -> &'source str {
+        self.name
+    }
+
+    #[inline(always)]
+    pub(in crate::execution_word) const fn as_bytes(&self) -> &'source [u8] {
+        self.name.as_bytes()
+    }
+
+    #[inline(always)]
+    pub(in crate::execution_word) const fn registry_index(&self) -> Option<u32> {
+        self.registry_index
+    }
+}
+
+impl core::ops::Deref for SemanticAtom<'_> {
+    type Target = str;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.name
+    }
+}
+
+impl PartialEq for SemanticAtom<'_> {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (self.registry_index, other.registry_index) {
+            a == b
+        } else {
+            self.name == other.name
+        }
+    }
+}
+
+impl Eq for SemanticAtom<'_> {}
+
+impl PartialEq<str> for SemanticAtom<'_> {
+    #[inline(always)]
+    fn eq(&self, other: &str) -> bool {
+        self.name == other
+    }
+}
+
+impl PartialEq<&str> for SemanticAtom<'_> {
+    #[inline(always)]
+    fn eq(&self, other: &&str) -> bool {
+        self.name == *other
+    }
+}
+
+impl PartialEq<&&str> for SemanticAtom<'_> {
+    #[inline(always)]
+    fn eq(&self, other: &&&str) -> bool {
+        self.name == **other
+    }
+}
+
+impl PartialOrd for SemanticAtom<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SemanticAtom<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        if let (Some(a), Some(b)) = (self.registry_index, other.registry_index)
+            && a == b
+        {
+            return Ordering::Equal;
+        }
+        self.name.cmp(other.name)
+    }
+}
+
 pub(super) enum SemanticScalar<'source> {
     Small(CanonicalSmall),
     BigInt(CanonicalBigInt<'source>),
     Float(ExactFiniteFloat),
-    Atom(&'source str),
+    Atom(SemanticAtom<'source>),
     LocalIdentity(SemanticLocalIdentity),
     ExternalIdentity(JoinedFragmentExternalIdentitySemantic<'source>),
     CanonicalIdentity(SemanticCanonicalIdentity<'source>),
@@ -2892,7 +3007,7 @@ fn immediate_value<Object>(immediate: &PortableImmediate) -> SemanticValue<'_, O
             CanonicalSmall::new(value).expect("PortableImmediate small is canonical i60"),
         ))
     } else if let Some(atom) = immediate.as_atom() {
-        SemanticValue::Scalar(SemanticScalar::Atom(atom.as_str()))
+        SemanticValue::Scalar(SemanticScalar::Atom(SemanticAtom::from_str(atom.as_str())))
     } else if immediate.is_empty_tuple() {
         SemanticValue::Scalar(SemanticScalar::EmptyTuple)
     } else {
@@ -4248,7 +4363,9 @@ where
                 SemanticScalar::Small(CanonicalSmall::new(value)?),
             )),
             DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
-                .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
+                .map(|entry| {
+                    SemanticValue::Scalar(SemanticScalar::Atom(SemanticAtom::from_entry(entry)))
+                })
                 .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
             DecodedFragmentStorageWord::EmptyTuple => {
                 Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))
@@ -5158,7 +5275,9 @@ impl<'source> PreparedSemanticSource<'source> {
                 SemanticScalar::Small(CanonicalSmall::new(value)?),
             )),
             DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
-                .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
+                .map(|entry| {
+                    SemanticValue::Scalar(SemanticScalar::Atom(SemanticAtom::from_entry(entry)))
+                })
                 .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
             DecodedFragmentStorageWord::EmptyTuple => {
                 Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))
@@ -5928,7 +6047,9 @@ impl<'root> PersistentRootSemanticSource<'root> {
                 SemanticScalar::Small(CanonicalSmall::new(value)?),
             )),
             DecodedFragmentStorageWord::Atom(index) => atom_registry::resolve(index)
-                .map(|entry| SemanticValue::Scalar(SemanticScalar::Atom(entry.name())))
+                .map(|entry| {
+                    SemanticValue::Scalar(SemanticScalar::Atom(SemanticAtom::from_entry(entry)))
+                })
                 .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index }),
             DecodedFragmentStorageWord::EmptyTuple => {
                 Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))

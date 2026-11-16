@@ -2056,14 +2056,19 @@ fn resume_lexical_scalar_order(
             })
         }
         (SemanticScalar::Atom(left), SemanticScalar::Atom(right)) => {
-            Ok(match resume_lexical_name_order(left, right, offset)? {
-                PreparedLexicalNameOrderStep::Pending { next_offset } => {
-                    PreparedLexicalScalarPairStep::Pending { next_offset }
-                }
-                PreparedLexicalNameOrderStep::Done(order) => {
-                    PreparedLexicalScalarPairStep::Ordering(order)
-                }
-            })
+            if offset == 0 && left.registry_index().is_some() && left == right {
+                return Ok(PreparedLexicalScalarPairStep::Ordering(Ordering::Equal));
+            }
+            Ok(
+                match resume_lexical_name_order(left.as_str(), right.as_str(), offset)? {
+                    PreparedLexicalNameOrderStep::Pending { next_offset } => {
+                        PreparedLexicalScalarPairStep::Pending { next_offset }
+                    }
+                    PreparedLexicalNameOrderStep::Done(order) => {
+                        PreparedLexicalScalarPairStep::Ordering(order)
+                    }
+                },
+            )
         }
         (SemanticScalar::Small(left), SemanticScalar::Float(right)) if arithmetic => {
             compare_integer_float_step(Some(left.value()), None, right, offset)
@@ -2179,14 +2184,19 @@ fn resume_lexical_scalar_pair(
             })
         }
         (SemanticScalar::Atom(left), SemanticScalar::Atom(right)) => {
-            Ok(match resume_lexical_name_pair(left, right, offset)? {
-                PreparedLexicalNamePairStep::Pending { next_offset } => {
-                    PreparedLexicalScalarPairStep::Pending { next_offset }
-                }
-                PreparedLexicalNamePairStep::Done(equal) => {
-                    PreparedLexicalScalarPairStep::Equality(equal)
-                }
-            })
+            if offset == 0 && left.registry_index().is_some() && left == right {
+                return Ok(PreparedLexicalScalarPairStep::Equality(true));
+            }
+            Ok(
+                match resume_lexical_name_pair(left.as_str(), right.as_str(), offset)? {
+                    PreparedLexicalNamePairStep::Pending { next_offset } => {
+                        PreparedLexicalScalarPairStep::Pending { next_offset }
+                    }
+                    PreparedLexicalNamePairStep::Done(equal) => {
+                        PreparedLexicalScalarPairStep::Equality(equal)
+                    }
+                },
+            )
         }
         (left, right) => Ok(PreparedLexicalScalarPairStep::Equality(scalar_equal_with(
             &left, &right, equality,

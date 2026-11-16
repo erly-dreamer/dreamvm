@@ -338,6 +338,12 @@ pub trait OwnedTermBoundedVisitor {
         Ok(OwnedTermVisitControl::Continue)
     }
 
+    /// Whether `BinaryChunk` events require actual payload bits rather than
+    /// extent-validated chunk widths alone.
+    fn wants_binary_chunk_contents(&self) -> bool {
+        true
+    }
+
     /// Whether this consumer retains exact immutable binary backing ranges.
     fn wants_retained_binary(&self) -> bool {
         false
@@ -2242,15 +2248,26 @@ impl OwnedTermVisitCursor {
                     if next_bit >= bit_len {
                         fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
                     }
-                    let view = match owner.joined_binary_semantic_view(resolved) {
-                        Ok(view) => view,
-                        Err(_) => fail!(OwnedTermVisitCursorRejection::Projection, work_charged),
-                    };
-                    if view.bit_len() != bit_len {
-                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
-                    }
-                    let Some((bits, width)) = view.chunk_bits(next_bit) else {
-                        fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                    let (bits, width) = if visitor.wants_binary_chunk_contents() {
+                        let view = match owner.joined_binary_semantic_view(resolved) {
+                            Ok(view) => view,
+                            Err(_) => {
+                                fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
+                            }
+                        };
+                        if view.bit_len() != bit_len {
+                            fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                        }
+                        let Some((bits, width)) = view.chunk_bits(next_bit) else {
+                            fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                        };
+                        (bits, width)
+                    } else {
+                        if owner.projection().is_err() {
+                            fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                        }
+                        let width = (bit_len - next_bit).min(64) as u8;
+                        (0, width)
                     };
                     let next = match next_bit.checked_add(u64::from(width)) {
                         Some(next) if next <= bit_len => next,

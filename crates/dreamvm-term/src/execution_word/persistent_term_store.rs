@@ -475,6 +475,10 @@ impl PersistentTermWordMeter {
 impl OwnedTermBoundedVisitor for PersistentTermWordMeter {
     type Error = ();
 
+    fn wants_binary_chunk_contents(&self) -> bool {
+        false
+    }
+
     fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
         match event {
             OwnedTermBoundedVisitEvent::Small(_)

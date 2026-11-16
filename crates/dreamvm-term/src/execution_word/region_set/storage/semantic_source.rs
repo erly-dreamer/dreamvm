@@ -846,9 +846,10 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
                 CanonicalSmall::new(value)?,
             ))),
             DecodedExecutionWord::Atom(index) => Ok(SemanticValue::Scalar(SemanticScalar::Atom(
-                crate::atom_registry::resolve(index)
-                    .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?
-                    .name(),
+                crate::execution_word::persistent_map_store::SemanticAtom::from_entry(
+                    crate::atom_registry::resolve(index)
+                        .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?,
+                ),
             ))),
             DecodedExecutionWord::EmptyTuple => {
                 Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))

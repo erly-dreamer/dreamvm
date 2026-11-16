@@ -333,6 +333,7 @@ impl TermBuildRootMap {
         complete_root_count: usize,
         complete_inventory_ordinals: Box<[usize]>,
     ) -> Result<Self, TermBuildRootMapRejection> {
+        let mut max_accepted: Option<usize> = None;
         for (local_ordinal, complete_ordinal) in
             complete_inventory_ordinals.iter().copied().enumerate()
         {
@@ -342,6 +343,10 @@ impl TermBuildRootMap {
                     complete_ordinal,
                     complete_root_count,
                 });
+            }
+            if max_accepted.is_none_or(|max| complete_ordinal > max) {
+                max_accepted = Some(complete_ordinal);
+                continue;
             }
             if let Some(first_local_ordinal) = complete_inventory_ordinals[..local_ordinal]
                 .iter()
@@ -371,7 +376,7 @@ impl TermBuildLeaf {
 
     fn resolve_scalar<E>(
         &self,
-        resolve_atom: &mut impl AtomResolver<Error = E>,
+        resolve_atom: &mut (impl AtomResolver<Error = E> + ?Sized),
     ) -> Result<Option<ExecutionWord>, TermBuildPlanPreparationRejection<E>> {
         Ok(Some(match self {
             Self::Small(value) => ExecutionWord::small(*value)
@@ -640,9 +645,9 @@ impl TermBuildSemanticSource<'_> {
             Some(TermBuildValue::Small(value)) => Ok(SemanticValue::Scalar(SemanticScalar::Small(
                 CanonicalSmall::new(*value)?,
             ))),
-            Some(TermBuildValue::Atom(atom)) => {
-                Ok(SemanticValue::Scalar(SemanticScalar::Atom(atom.as_str())))
-            }
+            Some(TermBuildValue::Atom(atom)) => Ok(SemanticValue::Scalar(SemanticScalar::Atom(
+                crate::execution_word::persistent_map_store::SemanticAtom::from_str(atom.as_str()),
+            ))),
             Some(TermBuildValue::EmptyTuple) => {
                 Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))
             }
@@ -1783,6 +1788,19 @@ impl PreparedTermBuildPlan {
             TermBuildRootCohort<'build>,
         ) -> Result<(), RegionSetTermBuildRejection>,
     ) -> Result<Self, RegionSetTermBuildRejection> {
+        let mut build = Some(build);
+        Self::build_erased(local_root_count, &mut |builder, cohort| {
+            build.take().expect("plan builder callback runs once")(builder, cohort)
+        })
+    }
+
+    fn build_erased(
+        local_root_count: usize,
+        build: &mut dyn for<'build> FnMut(
+            &mut TermBuilder<'build>,
+            TermBuildRootCohort<'build>,
+        ) -> Result<(), RegionSetTermBuildRejection>,
+    ) -> Result<Self, RegionSetTermBuildRejection> {
         let mut builder = TermBuilder::new(local_root_count);
         build(
             &mut builder,
@@ -2076,6 +2094,73 @@ impl PreparedTermBuildPlan {
         )
     }
 
+    fn map_erased_plan_rejection<ResolveError>(
+        rejection: TermBuildPlanPreparationRejection<()>,
+        resolve_error: &mut Option<ResolveError>,
+    ) -> TermBuildPlanPreparationRejection<ResolveError> {
+        match rejection {
+            TermBuildPlanPreparationRejection::RootMapArity { expected, observed } => {
+                TermBuildPlanPreparationRejection::RootMapArity { expected, observed }
+            }
+            TermBuildPlanPreparationRejection::AtomResolution(()) => {
+                TermBuildPlanPreparationRejection::AtomResolution(
+                    resolve_error
+                        .take()
+                        .expect("erased atom resolution retains its original error"),
+                )
+            }
+            TermBuildPlanPreparationRejection::AtomIdentity => {
+                TermBuildPlanPreparationRejection::AtomIdentity
+            }
+            TermBuildPlanPreparationRejection::ImmediateWord(err) => {
+                TermBuildPlanPreparationRejection::ImmediateWord(err)
+            }
+            TermBuildPlanPreparationRejection::Allocation => {
+                TermBuildPlanPreparationRejection::Allocation
+            }
+        }
+    }
+
+    fn map_erased_owned_rejection<ResolveError>(
+        rejection: OwnedTermTermBuildPreparationRejection<()>,
+        resolve_error: &mut Option<ResolveError>,
+    ) -> OwnedTermTermBuildPreparationRejection<ResolveError> {
+        match rejection {
+            OwnedTermTermBuildPreparationRejection::Plan(plan) => {
+                OwnedTermTermBuildPreparationRejection::Plan(Self::map_erased_plan_rejection(
+                    plan,
+                    resolve_error,
+                ))
+            }
+            OwnedTermTermBuildPreparationRejection::OwnedTerm(import) => {
+                OwnedTermTermBuildPreparationRejection::OwnedTerm(match import {
+                    OwnedTermImportBatchPreparationRejection::Empty => {
+                        OwnedTermImportBatchPreparationRejection::Empty
+                    }
+                    OwnedTermImportBatchPreparationRejection::AtomResolution(()) => {
+                        OwnedTermImportBatchPreparationRejection::AtomResolution(
+                            resolve_error
+                                .take()
+                                .expect("erased import atom resolution retains its original error"),
+                        )
+                    }
+                    OwnedTermImportBatchPreparationRejection::AtomIdentityMismatch => {
+                        OwnedTermImportBatchPreparationRejection::AtomIdentityMismatch
+                    }
+                    OwnedTermImportBatchPreparationRejection::AtomIndex(err) => {
+                        OwnedTermImportBatchPreparationRejection::AtomIndex(err)
+                    }
+                    OwnedTermImportBatchPreparationRejection::InvalidSharedRoot => {
+                        OwnedTermImportBatchPreparationRejection::InvalidSharedRoot
+                    }
+                    OwnedTermImportBatchPreparationRejection::Storage => {
+                        OwnedTermImportBatchPreparationRejection::Storage
+                    }
+                })
+            }
+        }
+    }
+
     fn prepare_borrowed_owned_term_term_build_with_binding<Resolve, ResolveError>(
         self,
         owned: &[OwnedTerm],
@@ -2085,14 +2170,34 @@ impl PreparedTermBuildPlan {
     where
         Resolve: AtomResolver<Error = ResolveError>,
     {
+        let mut resolve_error = None;
+        let result = {
+            let mut erased = |atom: Atom| {
+                resolve_atom.resolve(atom).map_err(|err| {
+                    resolve_error = Some(err);
+                })
+            };
+            self.prepare_borrowed_owned_term_term_build_with_binding_erased(
+                owned,
+                &mut erased,
+                root_binding,
+            )
+        };
+        result.map_err(|rejection| Self::map_erased_owned_rejection(rejection, &mut resolve_error))
+    }
+
+    fn prepare_borrowed_owned_term_term_build_with_binding_erased(
+        self,
+        owned: &[OwnedTerm],
+        resolve_atom: &mut dyn FnMut(Atom) -> Result<AtomIndex, ()>,
+        root_binding: PreparedTermBuildRootBinding,
+    ) -> Result<PreparedOwnedTermTermBuild, OwnedTermTermBuildPreparationRejection<()>> {
         let (roles, shared) = if owned.is_empty() {
             (Vec::new().into_boxed_slice(), Vec::new().into_boxed_slice())
         } else {
             let prepared =
-                OwnedTerm::prepare_same_vm_process_import_batch_borrowed(owned, |atom| {
-                    AtomResolver::resolve(&mut resolve_atom, atom)
-                })
-                .map_err(OwnedTermTermBuildPreparationRejection::OwnedTerm)?;
+                OwnedTerm::prepare_same_vm_process_import_batch_borrowed(owned, &mut *resolve_atom)
+                    .map_err(OwnedTermTermBuildPreparationRejection::OwnedTerm)?;
             let (roles, shared) = prepared.into_import_parts();
             let roles = prepare_owned_term_build_roles(roles).map_err(|_| {
                 OwnedTermTermBuildPreparationRejection::OwnedTerm(
@@ -2107,8 +2212,10 @@ impl PreparedTermBuildPlan {
             (roles, shared)
         };
         let plan = self
-            .prepare_with_root_binding(resolve_atom, root_binding)
-            .map_err(OwnedTermTermBuildPreparationRejection::Plan)?;
+            .prepare_with_root_binding_erased(resolve_atom, root_binding)
+            .map_err(|(_plan, rejection)| {
+                OwnedTermTermBuildPreparationRejection::Plan(rejection)
+            })?;
         Ok(PreparedOwnedTermTermBuild {
             imported: PreparedImportedTermBuild {
                 roles,
@@ -2144,6 +2251,34 @@ impl PreparedTermBuildPlan {
     where
         Resolve: AtomResolver<Error = ResolveError>,
     {
+        let mut resolve_error = None;
+        let result = {
+            let mut erased = |atom: Atom| {
+                resolve_atom.resolve(atom).map_err(|err| {
+                    resolve_error = Some(err);
+                })
+            };
+            self.prepare_same_vm_owned_term_term_build_recoverable_erased(owned, &mut erased)
+        };
+        result.map_err(|failure| RecoverableOwnedTermTermBuildPreparationFailure {
+            owned: failure.owned,
+            plan: failure.plan,
+            rejection: Self::map_erased_owned_rejection(failure.rejection, &mut resolve_error),
+        })
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unchanged move-only plan and source owners without another allocation"
+    )]
+    fn prepare_same_vm_owned_term_term_build_recoverable_erased(
+        self,
+        owned: Vec<OwnedTerm>,
+        resolve_atom: &mut dyn FnMut(Atom) -> Result<AtomIndex, ()>,
+    ) -> Result<
+        RecoverablePreparedOwnedTermTermBuild,
+        RecoverableOwnedTermTermBuildPreparationFailure<()>,
+    > {
         let reject = |owned, plan, rejection| RecoverableOwnedTermTermBuildPreparationFailure {
             owned,
             plan,
@@ -2217,9 +2352,10 @@ impl PreparedTermBuildPlan {
         let prepared = if owned.is_empty() {
             None
         } else {
-            match OwnedTerm::prepare_same_vm_process_import_batch_borrowed(&selected, |atom| {
-                AtomResolver::resolve(&mut resolve_atom, atom)
-            }) {
+            match OwnedTerm::prepare_same_vm_process_import_batch_borrowed(
+                &selected,
+                &mut *resolve_atom,
+            ) {
                 Ok(prepared) => Some(prepared),
                 Err(rejection) => {
                     return Err(reject(
@@ -2263,8 +2399,21 @@ impl PreparedTermBuildPlan {
                 (roles, shared)
             }
         };
-        let duplicate = match self.try_duplicate_for_recoverable_preparation() {
-            Ok(duplicate) => duplicate,
+        let prepared_plan = match self.try_duplicate_for_recoverable_preparation() {
+            Ok(duplicate) => match duplicate.prepare_with_root_binding_erased(
+                resolve_atom,
+                PreparedTermBuildRootBinding::ImportedRoles(role_count),
+            ) {
+                Ok(plan) => plan,
+                Err((_duplicate, rejection)) => {
+                    drop((roles, shared));
+                    return Err(reject(
+                        owned,
+                        self,
+                        OwnedTermTermBuildPreparationRejection::Plan(rejection),
+                    ));
+                }
+            },
             Err(()) => {
                 drop((roles, shared));
                 return Err(reject(
@@ -2273,20 +2422,6 @@ impl PreparedTermBuildPlan {
                     OwnedTermTermBuildPreparationRejection::Plan(
                         TermBuildPlanPreparationRejection::Allocation,
                     ),
-                ));
-            }
-        };
-        let prepared_plan = match duplicate.prepare_with_root_binding_recovering(
-            |atom| AtomResolver::resolve(&mut resolve_atom, atom),
-            PreparedTermBuildRootBinding::ImportedRoles(role_count),
-        ) {
-            Ok(plan) => plan,
-            Err((_duplicate, rejection)) => {
-                drop((roles, shared));
-                return Err(reject(
-                    owned,
-                    self,
-                    OwnedTermTermBuildPreparationRejection::Plan(rejection),
                 ));
             }
         };
@@ -2371,9 +2506,35 @@ impl PreparedTermBuildPlan {
         mut resolve_atom: impl AtomResolver<Error = ResolveError>,
         root_binding: PreparedTermBuildRootBinding,
     ) -> Result<PreparedTermBuild, (Self, TermBuildPlanPreparationRejection<ResolveError>)> {
+        let mut resolve_error = None;
+        let result = {
+            let mut erased = |atom: Atom| {
+                resolve_atom.resolve(atom).map_err(|err| {
+                    resolve_error = Some(err);
+                })
+            };
+            self.prepare_with_root_binding_erased(&mut erased, root_binding)
+        };
+        result.map_err(|(plan, rejection)| {
+            (
+                plan,
+                Self::map_erased_plan_rejection(rejection, &mut resolve_error),
+            )
+        })
+    }
+
+    #[allow(
+        clippy::result_large_err,
+        reason = "rejection returns the unchanged move-only plan and source owners without another allocation"
+    )]
+    fn prepare_with_root_binding_erased(
+        self,
+        resolve_atom: &mut dyn FnMut(Atom) -> Result<AtomIndex, ()>,
+        root_binding: PreparedTermBuildRootBinding,
+    ) -> Result<PreparedTermBuild, (Self, TermBuildPlanPreparationRejection<()>)> {
         match self.recipe {
             TermBuildPlanRecipe::Graph(graph) => graph
-                .prepare_with_root_binding_recovering(resolve_atom, root_binding)
+                .prepare_with_root_binding_recovering(&mut *resolve_atom, root_binding)
                 .map_err(|(graph, rejection)| {
                     (
                         Self {
@@ -2391,7 +2552,7 @@ impl PreparedTermBuildPlan {
                             observed: root_binding.len(),
                         });
                     }
-                    plan.leaf.resolve_scalar(&mut resolve_atom)
+                    plan.leaf.resolve_scalar(&mut *resolve_atom)
                 })();
                 let inline = match resolved {
                     Ok(inline) => inline,

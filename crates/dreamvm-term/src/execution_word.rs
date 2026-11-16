@@ -25,7 +25,7 @@ pub(in crate::execution_word) use otp_internal_hash::otp_internal_hash_source;
 #[must_use]
 pub fn exact_hash_atom(atom: &erly_symbols::Atom) -> u64 {
     otp_internal_hash::otp_internal_hash_scalar(&persistent_map_store::SemanticScalar::Atom(
-        atom.as_str(),
+        persistent_map_store::SemanticAtom::from_str(atom.as_str()),
     ))
     .expect("a canonical atom is an admitted OTP scalar")
 }

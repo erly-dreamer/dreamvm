@@ -173,9 +173,15 @@ fn is_exact_midpoint(f: f64, output: u64, exp: i32) -> bool {
     };
 
     // LHS = 2*f = mantissa * 2^(e2 + 1). RHS = (2*output - 1) * 10^exp.
-    // Clear negative exponents by multiplying both sides by 2^max(0,-(e2+1)) and
-    // 10^max(0,-exp), leaving an integer == integer comparison.
+    // Because (2*output - 1) and 5^exp are odd, LHS and RHS can only be equal
+    // if their two-adic valuations match: v_2(mantissa) + e2 + 1 == exp.
+    if mantissa == 0 {
+        return false;
+    }
     let e2p1 = e2 + 1;
+    if (mantissa.trailing_zeros() as i32) + e2p1 != exp {
+        return false;
+    }
     let mut lhs = BigInt::from(mantissa);
     let mut rhs = BigInt::from(2 * output - 1);
 

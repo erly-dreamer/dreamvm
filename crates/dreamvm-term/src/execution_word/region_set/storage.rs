@@ -8235,16 +8235,9 @@ impl<'owner> LiveB5Source<'owner> {
         if end > live_len {
             return Err(B5RelocationRejection::DirectObjectOutsideLiveExtent { space, index });
         }
-        for field_index in index + 1..end {
-            let observed = self.start(space, field_index)?;
-            if observed != DirectStartShape::Interior {
-                return Err(B5RelocationRejection::InvalidDirectStart {
-                    space,
-                    index: field_index,
-                    observed,
-                });
-            }
-        }
+        self.core
+            .direct(space)
+            .validate_interior_range(space, index + 1, end)?;
         if payload_words < 2 {
             return Err(DescriptorPayloadRejection::BinaryWindow(
                 BinaryWindowPayloadRejection::WrongPayloadWords,
@@ -8585,6 +8578,7 @@ impl<'owner> LiveB5Source<'owner> {
         Ok((space, index, source))
     }
 
+    #[inline]
     fn rewrite_execution_word(
         &self,
         word: ExecutionWord,
@@ -15684,30 +15678,165 @@ fn initialize_relocated_direct_space(
                 .map_err(|_| {
                     B5RelocationRejection::DirectObjectOutsideLiveExtent { space, index }
                 })?;
-                write_relocated_direct_word(draft, space, index, stored, faults)?;
-                for field_index in index + 1..end {
-                    if source.start(space, field_index)? != DirectStartShape::Interior {
-                        return Err(B5RelocationRejection::InvalidDirectStart {
-                            space,
-                            index: field_index,
-                            observed: source.start(space, field_index)?,
-                        });
-                    }
+                if !faults.has_any_fault() {
+                    let src_direct = source.core.direct(space);
+                    src_direct.validate_interior_range(space, index + 1, end)?;
+                    let payload_len = end - (index + 1);
                     if binary_window.is_some()
                         || matches!(family, TermFamily::Float | TermFamily::Ref)
-                        || (family == TermFamily::FlatMap && field_index == index + 1)
                     {
-                        // Binary metadata and inline payload are typed raw
-                        // fields. The lease edge was validated above and the
-                        // stable slot bijection preserves its identity.
-                        write_relocated_direct_word(
-                            draft,
-                            space,
-                            field_index,
-                            source.word(space, field_index)?,
-                            faults,
-                        )?;
+                        let dst_words = &mut draft.core_mut().direct_mut(space).words[index..end];
+                        dst_words.copy_from_slice(&src_direct.words[index..end]);
                     } else {
+                        draft.core_mut().direct_mut(space).words[index] = stored;
+                        let exec_start = if family == TermFamily::FlatMap {
+                            draft.core_mut().direct_mut(space).words[index + 1] =
+                                src_direct.words[index + 1];
+                            index + 2
+                        } else {
+                            index + 1
+                        };
+                        for field_index in exec_start..end {
+                            let location = RelocationWordLocation::Direct {
+                                space,
+                                index: field_index,
+                            };
+                            let execution = src_direct.words[field_index]
+                                .decode_execution()
+                                .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                                    location,
+                                    error,
+                                })?;
+                            let rewritten = source.rewrite_execution_word(
+                                execution,
+                                location,
+                                draft.core(),
+                                work,
+                            )?;
+                            draft.core_mut().direct_mut(space).words[field_index] =
+                                ObjectStorageWord::execution(rewritten);
+                        }
+                    }
+                    work.interior_words_rewritten = work
+                        .interior_words_rewritten
+                        .checked_add(payload_len)
+                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                } else {
+                    write_relocated_direct_word(draft, space, index, stored, faults)?;
+                    for field_index in index + 1..end {
+                        if source.start(space, field_index)? != DirectStartShape::Interior {
+                            return Err(B5RelocationRejection::InvalidDirectStart {
+                                space,
+                                index: field_index,
+                                observed: source.start(space, field_index)?,
+                            });
+                        }
+                        if binary_window.is_some()
+                            || matches!(family, TermFamily::Float | TermFamily::Ref)
+                            || (family == TermFamily::FlatMap && field_index == index + 1)
+                        {
+                            write_relocated_direct_word(
+                                draft,
+                                space,
+                                field_index,
+                                source.word(space, field_index)?,
+                                faults,
+                            )?;
+                        } else {
+                            let location = RelocationWordLocation::Direct {
+                                space,
+                                index: field_index,
+                            };
+                            let execution = source
+                                .word(space, field_index)?
+                                .decode_execution()
+                                .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                                    location,
+                                    error,
+                                })?;
+                            let rewritten = source.rewrite_execution_word(
+                                execution,
+                                location,
+                                draft.core(),
+                                work,
+                            )?;
+                            write_relocated_direct_word(
+                                draft,
+                                space,
+                                field_index,
+                                ObjectStorageWord::execution(rewritten),
+                                faults,
+                            )?;
+                        }
+                        work.interior_words_rewritten = work
+                            .interior_words_rewritten
+                            .checked_add(1)
+                            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                    }
+                }
+                if binary_window.and_then(|window| window.lease).is_some() {
+                    work.cold_references_validated = work
+                        .cold_references_validated
+                        .checked_add(1)
+                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                }
+                index = end;
+            }
+            DirectStartShape::Cons => {
+                let end = index
+                    .checked_add(2)
+                    .filter(|end| *end <= live_len)
+                    .ok_or(B5RelocationRejection::DirectObjectOutsideLiveExtent { space, index })?;
+                if !faults.has_any_fault() {
+                    let src_direct = source.core.direct(space);
+                    let observed_tail = source.start(space, index + 1)?;
+                    if observed_tail != DirectStartShape::Interior {
+                        return Err(B5RelocationRejection::InvalidDirectStart {
+                            space,
+                            index: index + 1,
+                            observed: observed_tail,
+                        });
+                    }
+                    for field_index in index..end {
+                        let location = RelocationWordLocation::Direct {
+                            space,
+                            index: field_index,
+                        };
+                        let execution =
+                            src_direct.words[field_index]
+                                .decode_execution()
+                                .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
+                                    location,
+                                    error,
+                                })?;
+                        let rewritten = source.rewrite_execution_word(
+                            execution,
+                            location,
+                            draft.core(),
+                            work,
+                        )?;
+                        draft.core_mut().direct_mut(space).words[field_index] =
+                            ObjectStorageWord::execution(rewritten);
+                    }
+                    work.interior_words_rewritten = work
+                        .interior_words_rewritten
+                        .checked_add(2)
+                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+                } else {
+                    for field_index in index..end {
+                        let expected_start = if field_index == index {
+                            DirectStartShape::Cons
+                        } else {
+                            DirectStartShape::Interior
+                        };
+                        let observed = source.start(space, field_index)?;
+                        if observed != expected_start {
+                            return Err(B5RelocationRejection::InvalidDirectStart {
+                                space,
+                                index: field_index,
+                                observed,
+                            });
+                        }
                         let location = RelocationWordLocation::Direct {
                             space,
                             index: field_index,
@@ -15732,63 +15861,11 @@ fn initialize_relocated_direct_space(
                             ObjectStorageWord::execution(rewritten),
                             faults,
                         )?;
+                        work.interior_words_rewritten = work
+                            .interior_words_rewritten
+                            .checked_add(1)
+                            .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
                     }
-                    work.interior_words_rewritten = work
-                        .interior_words_rewritten
-                        .checked_add(1)
-                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
-                }
-                if binary_window.and_then(|window| window.lease).is_some() {
-                    work.cold_references_validated = work
-                        .cold_references_validated
-                        .checked_add(1)
-                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
-                }
-                index = end;
-            }
-            DirectStartShape::Cons => {
-                let end = index
-                    .checked_add(2)
-                    .filter(|end| *end <= live_len)
-                    .ok_or(B5RelocationRejection::DirectObjectOutsideLiveExtent { space, index })?;
-                for field_index in index..end {
-                    let expected_start = if field_index == index {
-                        DirectStartShape::Cons
-                    } else {
-                        DirectStartShape::Interior
-                    };
-                    let observed = source.start(space, field_index)?;
-                    if observed != expected_start {
-                        return Err(B5RelocationRejection::InvalidDirectStart {
-                            space,
-                            index: field_index,
-                            observed,
-                        });
-                    }
-                    let location = RelocationWordLocation::Direct {
-                        space,
-                        index: field_index,
-                    };
-                    let execution = source
-                        .word(space, field_index)?
-                        .decode_execution()
-                        .map_err(|error| B5RelocationRejection::InvalidExecutionWord {
-                            location,
-                            error,
-                        })?;
-                    let rewritten =
-                        source.rewrite_execution_word(execution, location, draft.core(), work)?;
-                    write_relocated_direct_word(
-                        draft,
-                        space,
-                        field_index,
-                        ObjectStorageWord::execution(rewritten),
-                        faults,
-                    )?;
-                    work.interior_words_rewritten = work
-                        .interior_words_rewritten
-                        .checked_add(1)
-                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
                 }
                 index = end;
             }

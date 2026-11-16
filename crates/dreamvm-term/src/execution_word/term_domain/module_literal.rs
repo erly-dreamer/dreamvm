@@ -1433,9 +1433,13 @@ impl ExactMapKeySemanticSource for ActivatedModuleLiteralTermRef<'_> {
             ActivatedModuleLiteralTermSource::Small(value) => Ok(SemanticValue::Scalar(
                 SemanticScalar::Small(CanonicalSmall::new(*value)?),
             )),
-            ActivatedModuleLiteralTermSource::Atom(atom) => Ok(SemanticValue::Scalar(
-                SemanticScalar::Atom(atom.atom().as_str()),
-            )),
+            ActivatedModuleLiteralTermSource::Atom(atom) => {
+                Ok(SemanticValue::Scalar(SemanticScalar::Atom(
+                    crate::execution_word::persistent_map_store::SemanticAtom::from_atom_index(
+                        atom,
+                    ),
+                )))
+            }
             ActivatedModuleLiteralTermSource::EmptyTuple => {
                 Ok(SemanticValue::Scalar(SemanticScalar::EmptyTuple))
             }
@@ -4733,7 +4737,7 @@ mod tests {
                 assert!(matches!(
                     source.object_field_value(key, 0).unwrap(),
                     SemanticValue::Scalar(SemanticScalar::Atom(name))
-                        if name == expected_atom
+                        if name.as_str() == expected_atom
                 ));
                 assert!(matches!(
                     source.object_field_value(hamt, 33 + pair).unwrap(),

@@ -1141,6 +1141,28 @@ enum DirectEqualityValue<'a> {
         bit_len: u64,
         words: &'a [ObjectStorageWord],
     },
+    LeasedBinaryBytes(&'a [u8]),
+}
+
+#[inline]
+fn inline_binary_words_equal_bytes(
+    bit_len: u64,
+    words: &[ObjectStorageWord],
+    bytes: &[u8],
+) -> bool {
+    if !bit_len.is_multiple_of(8) || bit_len / 8 != bytes.len() as u64 {
+        return false;
+    }
+    for (idx, chunk) in bytes.chunks(8).enumerate() {
+        let Some(word) = words.get(idx) else {
+            return false;
+        };
+        let be = word.raw().to_be_bytes();
+        if be[..chunk.len()] != *chunk {
+            return false;
+        }
+    }
+    true
 }
 
 #[inline(always)]
@@ -1254,16 +1276,32 @@ fn direct_other_equality_value<'a>(
                 .map_err(|_| bad())?,
         ),
         ObjectKind::Binary | ObjectKind::BitBinary => {
-            if source.word(space, start + 1).map_err(|_| bad())?.raw() != BINARY_WINDOW_INLINE {
-                return Ok(None);
-            }
-            let window = source
-                .validate_binary_window(space, start, header)
+            let (window, descriptor) = source
+                .validate_binary_window_with_lease(space, start, header)
                 .map_err(|_| bad())?;
-            let end = collection::direct_object_end(source, space, start).map_err(|_| bad())?;
-            DirectEqualityValue::Binary {
-                bit_len: window.bit_len,
-                words: direct.words.get(start + 3..end).ok_or_else(bad)?,
+            if let (Some(bit_start), Some(descriptor)) = (window.bit_start, descriptor) {
+                if !window.bit_len.is_multiple_of(8) || !bit_start.is_multiple_of(8) {
+                    return Ok(None);
+                }
+                let byte_start = usize::try_from(bit_start / 8).map_err(|_| bad())?;
+                let byte_len = usize::try_from(window.bit_len / 8).map_err(|_| bad())?;
+                let byte_end = byte_start.checked_add(byte_len).ok_or_else(bad)?;
+                let bytes = descriptor
+                    .owner()
+                    .accessible_bytes()
+                    .get(byte_start..byte_end)
+                    .ok_or_else(bad)?;
+                DirectEqualityValue::LeasedBinaryBytes(bytes)
+            } else {
+                let data_words = usize::try_from(window.bit_len.div_ceil(64)).map_err(|_| bad())?;
+                let end = start
+                    .checked_add(3)
+                    .and_then(|s| s.checked_add(data_words))
+                    .ok_or_else(bad)?;
+                DirectEqualityValue::Binary {
+                    bit_len: window.bit_len,
+                    words: direct.words.get(start + 3..end).ok_or_else(bad)?,
+                }
             }
         }
         _ => return Ok(None),
@@ -1351,6 +1389,18 @@ pub(super) fn equal_resident_direct<'a>(
                             .map(|word| word.raw())
                             .eq(b.iter().map(|word| word.raw()))
                 }
+                (
+                    Some(DirectEqualityValue::LeasedBinaryBytes(a)),
+                    Some(DirectEqualityValue::LeasedBinaryBytes(b)),
+                ) => a == b,
+                (
+                    Some(DirectEqualityValue::Binary { bit_len, words }),
+                    Some(DirectEqualityValue::LeasedBinaryBytes(bytes)),
+                )
+                | (
+                    Some(DirectEqualityValue::LeasedBinaryBytes(bytes)),
+                    Some(DirectEqualityValue::Binary { bit_len, words }),
+                ) => inline_binary_words_equal_bytes(bit_len, words, bytes),
                 (Some(_), Some(_)) => false,
                 _ => equal_resident_pair(owner, source, left, right)?,
             }

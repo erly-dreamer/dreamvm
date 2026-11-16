@@ -50,21 +50,20 @@ pub enum RegionSetInlineMapUpdate {
 enum ImmediateKey<'key> {
     Small(i64),
     Nil,
-    Atom(&'key str),
+    Atom(crate::execution_word::persistent_map_store::SemanticAtom<'key>),
 }
 
 impl<'key> ImmediateKey<'key> {
     fn of<Object>(value: &SemanticValue<'key, Object>) -> Option<Self> {
         match value {
             SemanticValue::Scalar(SemanticScalar::Small(small)) => Some(Self::Small(small.value())),
-            SemanticValue::Scalar(SemanticScalar::Atom(name)) => Some(Self::Atom(name)),
+            SemanticValue::Scalar(SemanticScalar::Atom(atom)) => Some(Self::Atom(*atom)),
             SemanticValue::Scalar(SemanticScalar::Nil) => Some(Self::Nil),
             _ => None,
         }
     }
 
     /// Canonical integers make a boxed stored key unequal to an immediate one.
-    /// Atoms compare by name because loader and runtime indexes differ.
     fn matches(&self, stored: ExecutionWord) -> Result<bool, PersistentMapRejection> {
         Ok(
             match stored
@@ -76,11 +75,13 @@ impl<'key> ImmediateKey<'key> {
                 }
                 DecodedExecutionWord::Nil => matches!(self, Self::Nil),
                 DecodedExecutionWord::Atom(index) => match self {
-                    Self::Atom(name) => {
-                        crate::atom_registry::resolve(index)
-                            .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?
-                            .name()
-                            == *name
+                    Self::Atom(key_atom) => {
+                        let entry = crate::atom_registry::resolve(index)
+                            .ok_or(PersistentMapRejection::UnknownCanonicalAtom { index })?;
+                        match key_atom.registry_index() {
+                            Some(key_index) => key_index == index,
+                            None => entry.name() == key_atom.as_str(),
+                        }
                     }
                     _ => false,
                 },
@@ -172,7 +173,7 @@ impl<'map> ActivatedModuleLiteralTermRef<'map> {
             }
             SemanticValue::Scalar(SemanticScalar::Nil) => ActivatedInlineMapValue::Nil,
             SemanticValue::Scalar(SemanticScalar::Atom(name)) => {
-                ActivatedInlineMapValue::Atom(name)
+                ActivatedInlineMapValue::Atom(name.as_str())
             }
             _ => ActivatedInlineMapValue::Compound,
         }
@@ -385,29 +386,38 @@ impl RegionSetTermRef<'_> {
         &self,
         key: RegionSetInlineMapKey<'_, '_>,
     ) -> RegionSetInlineMapQuery {
-        match key {
+        let result = match key {
             RegionSetInlineMapKey::Resident(key) => {
                 if !core::ptr::eq(self.owner, key.owner) {
                     return RegionSetInlineMapQuery::Undecided;
                 }
-                key.semantic_source()
-                    .and_then(|key| self.map_query_bounded(&key))
+                self.semantic_source().and_then(|map_live| {
+                    let socket = SocketMessageSource { live: map_live };
+                    let key_live = LiveRegionSemanticSource::from_open_source(
+                        self.owner,
+                        &socket.live.source,
+                        key.word,
+                    )?;
+                    self.map_query_bounded_with_socket(&socket, &key_live, Some(key.word))
+                })
             }
-            RegionSetInlineMapKey::Activated(key) => self.map_query_bounded(key),
-        }
-        .unwrap_or(RegionSetInlineMapQuery::Undecided)
+            RegionSetInlineMapKey::Activated(key) => self.semantic_source().and_then(|map_live| {
+                let socket = SocketMessageSource { live: map_live };
+                self.map_query_bounded_with_socket(&socket, key, None)
+            }),
+        };
+        result.unwrap_or(RegionSetInlineMapQuery::Undecided)
     }
 
-    fn map_query_bounded<Key>(
+    fn map_query_bounded_with_socket<Key>(
         &self,
+        socket: &SocketMessageSource<'_>,
         key: &Key,
+        resident_key_word: Option<ExecutionWord>,
     ) -> Result<RegionSetInlineMapQuery, PersistentMapRejection>
     where
         Key: ExactMapKeySemanticSource,
     {
-        let socket = SocketMessageSource {
-            live: self.semantic_source()?,
-        };
         let mut work = InlineWork::without_nested_maps(INLINE_EXACT_WORK);
         let decoded = self
             .word
@@ -438,11 +448,21 @@ impl RegionSetTermRef<'_> {
                 match view.kind() {
                     DirectMapAllocationKind::FlatMap { pair_count } => self
                         .resident_flat_map_query_bounded(
-                            &socket, object, pair_count, key, &mut work,
+                            socket,
+                            object,
+                            pair_count,
+                            key,
+                            resident_key_word,
+                            &mut work,
                         ),
-                    DirectMapAllocationKind::HamtHead { .. } => {
-                        self.resident_hamt_map_query_bounded(&socket, object, key, &mut work)
-                    }
+                    DirectMapAllocationKind::HamtHead { .. } => self
+                        .resident_hamt_map_query_bounded(
+                            socket,
+                            object,
+                            key,
+                            resident_key_word,
+                            &mut work,
+                        ),
                     DirectMapAllocationKind::Bitmap { .. }
                     | DirectMapAllocationKind::Leaf
                     | DirectMapAllocationKind::Collision { .. } => {
@@ -484,11 +504,20 @@ impl RegionSetTermRef<'_> {
                             return match kind {
                                 DirectMapAllocationKind::FlatMap { pair_count } => self
                                     .resident_flat_map_query_bounded(
-                                        &socket, object, pair_count, key, &mut work,
+                                        socket,
+                                        object,
+                                        pair_count,
+                                        key,
+                                        resident_key_word,
+                                        &mut work,
                                     ),
                                 DirectMapAllocationKind::HamtHead { .. } => self
                                     .resident_hamt_map_query_bounded(
-                                        &socket, object, key, &mut work,
+                                        socket,
+                                        object,
+                                        key,
+                                        resident_key_word,
+                                        &mut work,
                                     ),
                                 _ => Ok(RegionSetInlineMapQuery::Undecided),
                             };
@@ -513,6 +542,7 @@ impl RegionSetTermRef<'_> {
         object: LiveResidentSemanticObject,
         pair_count: usize,
         key: &Key,
+        resident_key_word: Option<ExecutionWord>,
         work: &mut InlineWork,
     ) -> Result<RegionSetInlineMapQuery, PersistentMapRejection>
     where
@@ -644,20 +674,28 @@ impl RegionSetTermRef<'_> {
             };
             let equal = match &immediate {
                 Some(imm) => imm.matches(key_word)?,
-                None => {
-                    let stored = socket.word_value(key_word)?;
-                    match semantic_values_equal_bounded(
-                        socket,
-                        stored,
-                        key,
-                        key.root_value()?,
-                        SemanticEquality::Exact,
-                        work,
-                    )? {
-                        None => return Ok(RegionSetInlineMapQuery::Undecided),
-                        Some(equal) => equal,
+                None => match resident_key_word {
+                    Some(probe_word) => exact_equality::equal_resident_direct(
+                        self.owner,
+                        &socket.live.source,
+                        key_word,
+                        probe_word,
+                    )?,
+                    None => {
+                        let stored = socket.word_value(key_word)?;
+                        match semantic_values_equal_bounded(
+                            socket,
+                            stored,
+                            key,
+                            key.root_value()?,
+                            SemanticEquality::Exact,
+                            work,
+                        )? {
+                            None => return Ok(RegionSetInlineMapQuery::Undecided),
+                            Some(equal) => equal,
+                        }
                     }
-                }
+                },
             };
             if equal {
                 let value_word = match &map_backing {
@@ -683,12 +721,14 @@ impl RegionSetTermRef<'_> {
         socket: &SocketMessageSource<'_>,
         object: LiveResidentSemanticObject,
         key: &Key,
+        resident_key_word: Option<ExecutionWord>,
         work: &mut InlineWork,
     ) -> Result<RegionSetInlineMapQuery, PersistentMapRejection>
     where
         Key: ExactMapKeySemanticSource,
     {
-        let Some(hash) = semantic_hash_bounded(key, key.root_value()?, work)? else {
+        let key_root = key.root_value()?;
+        let Some(hash) = semantic_hash_bounded(key, key_root, work)? else {
             return Ok(RegionSetInlineMapQuery::Undecided);
         };
         let Some((root, _)) = socket
@@ -710,15 +750,25 @@ impl RegionSetTermRef<'_> {
             let candidate_word = route
                 .candidate_key(&socket.live.source, candidate)
                 .map_err(map_direct_hamt_semantic_rejection)?;
-            let stored = socket.word_value(candidate_word)?;
-            match semantic_values_equal_bounded(
-                socket,
-                stored,
-                key,
-                key.root_value()?,
-                SemanticEquality::Exact,
-                work,
-            )? {
+            let matched = if let Some(probe_word) = resident_key_word {
+                Some(exact_equality::equal_resident_direct(
+                    self.owner,
+                    &socket.live.source,
+                    candidate_word,
+                    probe_word,
+                )?)
+            } else {
+                let stored = socket.word_value(candidate_word)?;
+                semantic_values_equal_bounded(
+                    socket,
+                    stored,
+                    key,
+                    key.root_value()?,
+                    SemanticEquality::Exact,
+                    work,
+                )?
+            };
+            match matched {
                 None => return Ok(RegionSetInlineMapQuery::Undecided),
                 Some(false) => {}
                 Some(true) => {

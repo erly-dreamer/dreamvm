@@ -1049,7 +1049,9 @@ impl From<RegionSetTermProjectionRejection> for RegionSetMapLookupRejection {
 impl<'key> LexicalMapKey<'key> {
     fn scalar(self) -> SemanticScalar<'key> {
         match self {
-            Self::Atom(atom) => SemanticScalar::Atom(atom),
+            Self::Atom(atom) => SemanticScalar::Atom(
+                crate::execution_word::persistent_map_store::SemanticAtom::from_str(atom),
+            ),
             Self::Binary(data) => SemanticScalar::Binary(SemanticBinary::Borrowed {
                 data,
                 bit_start: 0,
