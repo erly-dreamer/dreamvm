@@ -191,3 +191,34 @@ fn monitor_references_resolve_remote_channels() {
             .is_empty()
     );
 }
+
+#[test]
+fn blank_peer_name_leaves_monitor_unresolved() {
+    use erly_crashdump::LinkMonitorTarget;
+    let source = std::str::from_utf8(include_bytes!("fixtures/frame-refs.dump")).unwrap();
+    let source = source
+        .replace("{to,<0.120.0>,", "{to,<5.120.0>,")
+        .replace("=end", "=visible_node:5\nName: \n=end");
+    let dump = from_bytes(source.as_bytes()).unwrap();
+    assert_eq!(
+        dump.link_monitors("<0.186.0>").unwrap()[0].target,
+        LinkMonitorTarget::Unresolved {
+            channel: 5,
+            id: 120,
+            serial: 0
+        }
+    );
+}
+
+#[test]
+fn blank_unquoted_monitor_names_are_skipped() {
+    let source = std::str::from_utf8(include_bytes!("fixtures/frame-refs.dump")).unwrap();
+    for target in ["{,}", "{,other@host}", "{ledger,}", "{ , }"] {
+        let source = source.replace("{to,<0.120.0>,", &format!("{{to,{target},"));
+        let dump = from_bytes(source.as_bytes()).unwrap();
+        assert!(
+            dump.link_monitors("<0.186.0>").unwrap().is_empty(),
+            "{target}"
+        );
+    }
+}

@@ -202,6 +202,9 @@ pub(crate) fn parse_link_monitors(
 }
 
 fn parse_monitor_atom(raw: &str) -> Option<Atom> {
+    if raw.trim().is_empty() {
+        return None;
+    }
     if raw.starts_with('\'') {
         let (name, rest) = erly_symbols::parse_atom_name(raw)?;
         if !rest.is_empty() {

@@ -117,7 +117,7 @@ allocation profile flat; callers wanting an owned value
 clone individual fields. This matches the `erly_beam_format::
 ParsedBeam<'a>` shape.
 
-The crate root re-exports `erly_symbols::{Atom, NodeName, Pid, Port}`:
+The crate root re-exports `erly_symbols::{Atom, NodeName, Pid, Port, Ref}`:
 process and scheduler entries hold `Pid`s, port entries `Port`s, the
 distribution summary `NodeName`s, and every module / function name is
 an `Atom`. A caller reading the parsed dump needs no direct
