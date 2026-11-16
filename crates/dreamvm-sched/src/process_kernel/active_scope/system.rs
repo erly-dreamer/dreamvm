@@ -651,77 +651,163 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
-    /// Replace the lexical timer placeholder with one wheel-owned message and
-    /// its exact caller-visible reference. The wheel reservation precedes
-    /// detachment; the no-fallible publication tail follows the return build.
+    /// Arm names and the currently leased recipient without parking the caller.
+    /// Recipient admission, wheel storage and the return value precede commit.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn settle_running_selected_start_timer(
         &mut self,
         task: &mut crate::Task,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        process_table: &dreamvm_bif_erlang::ProcessBifTable,
+        port_table: &mut dreamvm_port::PortTable,
         call: dreamvm_interp::ResidentProcessBifCall,
         request: dreamvm_process::process_bif::SelectedStartTimerRequest,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
     {
-        use dreamvm_interp::ResidentStatelessBifFailure;
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
 
-        self.context
-            .state
-            .reserve_selected_timer_insertion()
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        let timer_ref = self.context.state.reserve_selected_timer_ref();
-        let term_lease = self.context.state.term_domain_lease();
-        let payload = task.interp.detach_direct_process_bif_argument(
-            &call,
-            heap_scope,
-            term_lease,
-            request.message_argument,
-        )?;
-        let payload =
-            build_selected_timer_payload(self.context.state, &timer_ref, payload, request.kind)?;
-        let result_ref = timer_ref.clone();
-        let plan = match PreparedTermBuildPlan::build(0, move |builder, roots| {
-            if !roots.is_empty() {
-                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        let self_target = match &request.destination {
+            dreamvm_timer::SelectedTimerDestination::Pid(target) => {
+                assert_eq!(
+                    target,
+                    &self.process().pid,
+                    "peer timers use recipient ingress"
+                );
+                true
             }
-            let value = builder.reference(result_ref)?;
-            builder.select_result(value)
-        }) {
-            Ok(plan) => plan,
-            Err(_) => {
+            dreamvm_timer::SelectedTimerDestination::Name(_) => false,
+        };
+        let prepared = (|| {
+            if self_target {
+                self.process_mut()
+                    .prepare_recipient_bif_timer()
+                    .map_err(|()| Failure::TerminalInstall)?;
+            }
+            self.context
+                .state
+                .reserve_selected_timer_insertion()
+                .map_err(|_| Failure::TerminalInstall)?;
+            let timer_ref = self.context.state.reserve_selected_timer_ref();
+            let term_lease = self.context.state.term_domain_lease();
+            let payload = task.interp.detach_direct_process_bif_argument(
+                &call,
+                heap_scope,
+                term_lease,
+                request.message_argument,
+            )?;
+            let payload = build_selected_timer_payload(
+                self.context.state,
+                &timer_ref,
+                payload,
+                request.kind,
+            )?;
+            // The local wheel reference fits directly in Young. A physical miss
+            // rejoins the complete-root builder before the timer is published.
+            let build = (|| {
+                if let Some(built) = heap_scope
+                    .with_young_built_term(5, 0, |cursor| cursor.alloc_reference(&timer_ref))
+                    .map_err(|_| Failure::TerminalInstall)?
+                {
+                    return Ok(RunningResidentStatelessBuild {
+                        built,
+                        retirement_incident: false,
+                    });
+                }
+                let result_ref = timer_ref.clone();
+                let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+                    if !roots.is_empty() {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let value = builder.reference(result_ref)?;
+                    builder.select_result(value)
+                })
+                .map_err(|_| Failure::TerminalInstall)?;
+                self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())
+            })();
+            let build = match build {
+                Ok(build) => build,
+                Err(failure) => {
+                    if let Some(incident) = retire_selected_send_values(payload) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return Err(failure);
+                }
+            };
+            if let Err((_reference, _destination, payload)) =
+                self.context.state.commit_selected_timer(
+                    timer_ref.clone(),
+                    request.deadline,
+                    request.destination,
+                    payload,
+                    request.kind,
+                )
+            {
+                report_running_resident_stateless_build_retirement(
+                    build.retirement_incident,
+                    "start-timer",
+                );
                 if let Some(incident) = retire_selected_send_values(payload) {
                     crate::host_attachment::retire_panic_contained(incident);
                 }
-                return Err(ResidentStatelessBifFailure::TerminalInstall);
+                return Err(Failure::TerminalInstall);
             }
-        };
-        let build = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new());
+            if self_target {
+                // Match RecipientTimerArm: suspension custody can outlive the
+                // final suspender until its timer-resume service has completed.
+                let held =
+                    self.process().is_suspended() || self.process().has_suspension_timer_custody();
+                let entry = if held {
+                    let pid = self.process().pid.clone();
+                    dreamvm_process::ResidentBifTimer::Paused(
+                        self.context
+                            .state
+                            .timers_mut()
+                            .take_selected_for_pause(&timer_ref, &pid, dreamvm_timer::now_ms())
+                            .expect("the leased recipient owns its newly committed timer"),
+                    )
+                } else {
+                    dreamvm_process::ResidentBifTimer::Active {
+                        wheel: self.context.state.timers_mut().retirement_receipt(),
+                    }
+                };
+                let retirement = self
+                    .process_mut()
+                    .commit_recipient_bif_timer(timer_ref.clone(), entry);
+                if !held {
+                    self.context
+                        .state
+                        .timers_mut()
+                        .attach_recipient_retirement(&timer_ref, retirement);
+                }
+            }
+            Ok(build)
+        })();
         let RunningResidentStatelessBuild {
             built,
             retirement_incident,
-        } = match build {
+        } = match prepared {
             Ok(build) => build,
-            Err(failure) => {
-                if let Some(incident) = retire_selected_send_values(payload) {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-                return Err(failure);
+            Err(Failure::TerminalInstall) if self_target => {
+                // Keep RecipientTimerArm's system_limit terminal on resource
+                // refusal, before publishing any timer or return reference.
+                return self.settle_running_direct_process_bif(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    dreamvm_interp::ResidentStatelessBifInvocation::Synchronous {
+                        terminal: dreamvm_interp::ResidentStatelessBifStagedTerminal::Exception {
+                            spec: dreamvm_bif_traits::ExceptionSpec::SystemLimit,
+                            value: None,
+                        },
+                        retained_pins: Vec::new(),
+                    },
+                    None,
+                );
             }
+            Err(failure) => return Err(failure),
         };
-        match self.context.state.commit_selected_timer(
-            timer_ref,
-            request.deadline,
-            request.destination,
-            payload,
-            request.kind,
-        ) {
-            Ok(()) => {}
-            Err((_reference, _destination, payload)) => {
-                if let Some(incident) = retire_selected_send_values(payload) {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
-                return Err(ResidentStatelessBifFailure::TerminalInstall);
-            }
-        }
         task.interp
             .finish_direct_process_bif_return_build(call, built)
             .expect("a leased timer BIF retains its prepared return destination");

@@ -4213,3 +4213,6 @@ pub(crate) mod signal_readiness_perf;
 ))]
 #[path = "process_kernel_snapshot_association_perf.rs"]
 pub(crate) mod snapshot_association_perf;
+
+#[cfg(all(test, feature = "beam"))]
+mod self_timer_tests;

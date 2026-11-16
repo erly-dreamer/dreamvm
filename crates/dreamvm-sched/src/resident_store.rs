@@ -1260,7 +1260,8 @@ pub(crate) struct ResidentBodyContents {
 
 const _: () = assert!(core::mem::size_of::<ResidentBodyContents>() <= 1024);
 #[cfg(not(test))]
-const _: () = assert!(core::mem::size_of::<ResidentBodyContents>() <= 992);
+// Process includes the independent deferred-message scan floor.
+const _: () = assert!(core::mem::size_of::<ResidentBodyContents>() <= 1000);
 
 /// One discoverable resident-service retry retained beside its exact body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -4226,7 +4226,9 @@ fn selected_arm_timer<'call>(
             );
         }
     };
-    if matches!(&destination, SelectedTimerDestination::Pid(_)) {
+    // The caller already holds its own recipient lease. Peers still admit
+    // timers at their ordered signal front before returning a reference.
+    if matches!(&destination, SelectedTimerDestination::Pid(pid) if pid != caller) {
         let wait = match process.select_recipient_timer(
             dreamvm_process::process_bif::SelectedStartTimerRequest {
                 deadline,

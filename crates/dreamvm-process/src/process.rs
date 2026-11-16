@@ -5740,7 +5740,8 @@ pub struct Process {
 }
 
 const _: () = assert!(core::mem::size_of::<ProcessFlags>() <= 32);
-const _: () = assert!(core::mem::size_of::<Process>() <= 584);
+// The independent deferred-message scan floor adds one hot mailbox word.
+const _: () = assert!(core::mem::size_of::<Process>() <= 592);
 
 enum ProcessMailboxMode {
     Private(u8),

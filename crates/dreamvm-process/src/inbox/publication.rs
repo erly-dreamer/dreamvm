@@ -2,6 +2,11 @@
 
 use super::*;
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static DEFERRED_SCAN_STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Allocation-complete replacement of one deferred-message placeholder.
 ///
 /// The retained publication reservation freezes the exact inbox structure
@@ -2916,6 +2921,8 @@ impl Inbox {
         });
         self.entries
             .push_back(InboxEntry::Signal(publication.marker));
+        self.any_signal_floor
+            .set(self.any_signal_floor.get().min(self.entries.len() - 1));
         self.message_counts.0 = publication.final_state.message_counts;
         self.deferred_message_count = publication.final_state.deferred_message_count;
         self.signal_count = publication.final_state.signal_count;
@@ -2939,6 +2946,8 @@ impl Inbox {
     pub(crate) fn publish_arrival_signal_fold_marker(&mut self, marker: Box<Signal>) {
         assert!(matches!(marker.as_ref(), Signal::ResidentSignalFold { .. }));
         self.entries.push_back(InboxEntry::Signal(marker));
+        self.any_signal_floor
+            .set(self.any_signal_floor.get().min(self.entries.len() - 1));
         self.signal_count = self
             .signal_count
             .checked_add(1)
@@ -2952,8 +2961,16 @@ impl Inbox {
             return None;
         }
         self.debug_assert_signal_floor();
-        let index = (0..self.entries.len())
-            .find(|&index| matches!(self.entries[index], InboxEntry::Signal(_)))?;
+        let start = self.any_signal_floor.get().min(self.entries.len());
+        let Some(index) = (start..self.entries.len()).find(|&index| {
+            #[cfg(test)]
+            DEFERRED_SCAN_STEPS.with(|steps| steps.set(steps.get() + 1));
+            matches!(self.entries[index], InboxEntry::Signal(_))
+        }) else {
+            self.any_signal_floor.set(self.entries.len());
+            return None;
+        };
+        self.any_signal_floor.set(index);
         let InboxEntry::Signal(signal) = &self.entries[index] else {
             unreachable!("the selected deferred scan found a signal")
         };
@@ -3269,6 +3286,7 @@ impl Inbox {
             self.entries
                 .remove(reservation.index)
                 .expect("the original placeholder remains");
+            self.adjust_any_signal_floor_for_removal(reservation.index);
             self.adjust_receive_for_ordinary_removal(reservation.index);
             // Deferred data can finish after later priority publications. Its
             // original epoch restores that accepted order; no new receive marker
@@ -3640,6 +3658,7 @@ impl Inbox {
                 .entries
                 .remove(reservation.index)
                 .expect("one signal-fold priority terminal retains its marker");
+            self.adjust_any_signal_floor_for_removal(reservation.index);
             assert!(matches!(removed, InboxEntry::Signal(_)));
             self.adjust_receive_for_ordinary_removal(reservation.index);
             let index = if private {
@@ -4966,6 +4985,8 @@ impl Inbox {
                 self.capture_literal_release_frontier(signal.as_mut());
                 self.add_queued_signal_fragment_words(&signal);
                 self.entries.push_back(InboxEntry::Signal(signal));
+                self.any_signal_floor
+                    .set(self.any_signal_floor.get().min(self.entries.len() - 1));
                 if let Some(reference) = implicit_marker {
                     self.record_required_recv_marker(reference);
                 }

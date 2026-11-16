@@ -12,6 +12,7 @@
 //! Cross-owner staged signals retain move-only detached owners until
 //! destination installation.
 
+use core::cell::Cell;
 use std::collections::VecDeque;
 
 use std::num::NonZeroU64;
@@ -1816,6 +1817,10 @@ pub struct Inbox {
     /// it inserted. Scanners check the scalar bound; the mixed mutation law
     /// reconciles the complete prefix and signal count without hot-path scans.
     signal_floor: usize,
+    /// Every entry before this bound is a Message, including when the selected
+    /// control scanner skips deferred data. Read-only probes advance this cache;
+    /// it is independent of structural publication snapshots and reservations.
+    any_signal_floor: Cell<usize>,
     /// Nonrepeating receive-coordinate generation for removals and visibility.
     ///
     /// Independent mailbox-await cursors and bounded native detaches retain
@@ -2083,6 +2088,7 @@ impl Inbox {
             deferred_message_count: 0,
             signal_count: 0,
             signal_floor: 0,
+            any_signal_floor: Cell::new(0),
             removals: 0,
             fragment_state: None,
             recv_markers: None,
@@ -2349,6 +2355,7 @@ impl Inbox {
             else {
                 unreachable!("the selected entry is a signal");
             };
+            self.adjust_any_signal_floor_for_removal(index);
             self.remove_queued_signal_fragment_words(&signal);
             sink(*signal);
             self.signal_count -= 1;
@@ -2665,7 +2672,12 @@ impl Inbox {
                 InboxEntry::Message { .. } => None,
             };
             let signal = matches!(entry, InboxEntry::Signal(_));
+            self.adjust_any_signal_floor_for_removal(self.entries.len());
             self.entries.insert(index, entry);
+            if signal {
+                self.any_signal_floor
+                    .set(self.any_signal_floor.get().min(index));
+            }
             self.adjust_native_request_cleanup_for_insertion(index);
             if index < self.save_ptr {
                 self.save_ptr += 1;
@@ -4207,6 +4219,7 @@ impl Inbox {
                     .entries
                     .remove(candidate.index)
                     .expect("the prepared ordinary await candidate remains installed");
+                self.adjust_any_signal_floor_for_removal(candidate.index);
                 let InboxEntry::Message { token, .. } = &removed else {
                     unreachable!("the prepared ordinary await candidate remains a message")
                 };
@@ -4485,6 +4498,7 @@ impl Inbox {
                     .entries
                     .remove(candidate.index)
                     .expect("the prevalidated ordinary candidate remains installed");
+                self.adjust_any_signal_floor_for_removal(candidate.index);
                 self.adjust_receive_for_ordinary_removal(candidate.index);
                 removed
             }
@@ -4978,6 +4992,7 @@ impl Inbox {
             deferred_message_count,
             signal_count,
             signal_floor,
+            any_signal_floor,
             removals,
             fragment_state,
             recv_markers,
@@ -4996,6 +5011,7 @@ impl Inbox {
         let _: &mut usize = deferred_message_count;
         let _: &mut usize = signal_count;
         let _: &mut usize = signal_floor;
+        let _: &mut Cell<usize> = any_signal_floor;
         let _: &mut u64 = removals;
         let _: &mut Option<RecvMarkerTableBox> = recv_markers;
         let _: &mut Option<InboxFragmentStateBox> = fragment_state;
@@ -5500,6 +5516,7 @@ impl Inbox {
         }
 
         let mut first_signal = None;
+        self.any_signal_floor.set(0);
         for (entry, remove) in std::mem::take(&mut self.entries)
             .into_iter()
             .zip(prepared.ordinary_remove)
@@ -5564,6 +5581,8 @@ impl Inbox {
         self.add_queued_signal_fragment_words(&signal);
         self.capture_literal_release_frontier(&mut signal);
         self.entries.push_back(InboxEntry::Signal(Box::new(signal)));
+        self.any_signal_floor
+            .set(self.any_signal_floor.get().min(self.entries.len() - 1));
         self.signal_count += 1;
     }
 
@@ -5597,6 +5616,8 @@ impl Inbox {
         );
         self.capture_literal_release_frontier(marker.signal.as_mut());
         self.entries.push_back(InboxEntry::Signal(marker.signal));
+        self.any_signal_floor
+            .set(self.any_signal_floor.get().min(self.entries.len() - 1));
         self.signal_count = marker.next_signal_count;
     }
 
@@ -5697,6 +5718,7 @@ impl Inbox {
     /// mailbox save pointer).
     fn remove_entry(&mut self, i: usize) -> InboxEntry {
         let entry = self.entries.remove(i).expect("index in-bounds");
+        self.adjust_any_signal_floor_for_removal(i);
 
         if let InboxEntry::Message {
             token,
@@ -5736,11 +5758,29 @@ impl Inbox {
         entry
     }
 
+    fn adjust_any_signal_floor_for_removal(&self, index: usize) {
+        let floor = self.any_signal_floor.get();
+        if index < floor {
+            self.any_signal_floor.set(floor - 1);
+        }
+    }
+
     /// Constant-time bound check for [`Self::signal_floor`]. The mixed mutation
     /// law reconciles the signal-free prefix. Rewalking that entire prefix on
     /// each scanner would make debug execution quadratic in mailbox size.
     #[inline]
     fn debug_assert_signal_floor(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let floor = self.any_signal_floor.get();
+            debug_assert!(floor <= self.entries.len());
+            debug_assert!(
+                self.entries
+                    .iter()
+                    .take(floor.min(64))
+                    .all(|entry| matches!(entry, InboxEntry::Message { .. }))
+            );
+        }
         debug_assert!(
             self.signal_floor <= self.entries.len(),
             "signal_floor {} exceeds entries len {}",
@@ -5900,6 +5940,7 @@ impl Inbox {
         {
             return None;
         }
+        self.adjust_any_signal_floor_for_removal(i);
         match self.entries.remove(i).expect("index in-bounds") {
             InboxEntry::Signal(sig) => {
                 self.remove_queued_signal_fragment_words(&sig);
@@ -6031,6 +6072,7 @@ impl Inbox {
         else {
             unreachable!("qualified trace request is the original signal");
         };
+        self.adjust_any_signal_floor_for_removal(index);
         self.signal_count -= 1;
         Some((index, source))
     }
@@ -6047,6 +6089,8 @@ impl Inbox {
             "original arrival capacity remains admitted"
         );
         self.entries.insert(index, InboxEntry::Signal(source));
+        self.any_signal_floor
+            .set(self.any_signal_floor.get().min(index));
         self.signal_count += 1;
         self.signal_floor = self.signal_floor.min(index);
     }
@@ -6423,12 +6467,7 @@ impl Inbox {
     /// before anything else can mutate the deque, so both the read and the
     /// `remove` always see `InboxEntry::Signal`.
     pub fn take_next_deferred_message_signal(&mut self) -> Option<(usize, u64)> {
-        if self.has_high_priority_signal() || self.signal_count == 0 {
-            return None;
-        }
-        self.debug_assert_signal_floor();
-        let index =
-            (0..self.entries.len()).find(|&i| matches!(self.entries[i], InboxEntry::Signal(_)))?;
+        let (index, _) = self.next_deferred_message_signal()?;
         let InboxEntry::Signal(signal) = &self.entries[index] else {
             unreachable!("position matched a Signal")
         };
@@ -6444,6 +6483,7 @@ impl Inbox {
         let InboxEntry::Signal(_) = self.entries.remove(index).expect("index in-bounds") else {
             unreachable!("position matched a Signal")
         };
+        self.adjust_any_signal_floor_for_removal(index);
         self.signal_count -= 1;
         Some((index, id))
     }
@@ -6454,6 +6494,8 @@ impl Inbox {
         let fragment_state = Self::queued_signal_fragment_state(&signal);
         self.entries
             .insert(index, InboxEntry::Signal(Box::new(signal)));
+        self.any_signal_floor
+            .set(self.any_signal_floor.get().min(index));
         if let Some((words, _)) = fragment_state {
             self.add_queued_fragment_span(words);
         }
@@ -6535,7 +6577,7 @@ impl Inbox {
             .skip(if self.signal_count == 0 {
                 self.entries.len()
             } else if self.deferred_message_count != 0 {
-                0
+                self.any_signal_floor.get().min(self.entries.len())
             } else {
                 self.signal_floor
             })

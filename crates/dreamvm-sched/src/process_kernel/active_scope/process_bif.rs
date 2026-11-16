@@ -2218,7 +2218,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 },
                 Some(dreamvm_process::SelectedProcessBifEffect::StartTimer(request)),
             ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
-                return self.settle_running_selected_start_timer(task, heap_scope, call, request);
+                return self.settle_running_selected_start_timer(
+                    task,
+                    heap_scope,
+                    process_table,
+                    port_table,
+                    call,
+                    request,
+                );
             }
             (
                 ResidentStatelessBifInvocation::Synchronous {

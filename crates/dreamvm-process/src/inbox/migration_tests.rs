@@ -2172,6 +2172,15 @@ fn mixed_signal_mutations_preserve_count_and_signal_free_prefix() {
     let reconcile = |inbox: &Inbox| {
         assert_eq!(inbox.signal_count, inbox.scan_signal_len());
         assert!(inbox.signal_floor <= inbox.entries.len());
+        assert!(inbox.any_signal_floor.get() <= inbox.entries.len());
+        assert!(
+            inbox
+                .entries
+                .iter()
+                .take(inbox.any_signal_floor.get())
+                .all(|entry| matches!(entry, InboxEntry::Message { .. }))
+        );
+        let _ = inbox.next_deferred_message_signal();
         assert!(
             inbox
                 .entries
@@ -3826,4 +3835,140 @@ fn scalar_tuple_copy_retains_fragment_through_each_inbox_publication() {
     );
     assert_ne!(same.same_owner_arrivals[arrival.slot].payload, Some(root));
     drop(batch);
+}
+
+#[test]
+fn deferred_message_fifo_scans_are_linear_through_control_and_message_removals() {
+    const COUNT: usize = 10_000;
+    let proof = dreamvm_term::execution_word_proof();
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let from = domain.mint_pid(731, 0).unwrap();
+    let mut inbox = Inbox::new();
+    for id in 0..COUNT {
+        let publication = inbox
+            .prepare_deferred_owned_arrival(id as u64, false, InboxMessageDataMode::OnHeap)
+            .unwrap();
+        inbox.publish_deferred_owned_arrival(publication, ResidentStagedSeqTrace::Preserve);
+        if id % 1000 == 999 {
+            inbox.push_signal(Signal::link(from.clone()));
+        }
+    }
+    // Selected control scanning can skip converted builders, unlike the new
+    // all-signal floor. Draining controls must not hide those original slots.
+    while let Some((index, signal)) = inbox.take_next_queued_signal(false) {
+        assert!(matches!(signal, Signal::Link { .. }));
+        inbox.discard_signal_slot(index);
+    }
+    assert_eq!(inbox.signal_len(), COUNT);
+    publication::DEFERRED_SCAN_STEPS.with(|steps| steps.set(0));
+    let mut removed = Vec::new();
+    for id in 0..COUNT {
+        let (index, found) = inbox.next_deferred_message_signal().unwrap();
+        assert_eq!(found, id as u64);
+        let reservation = inbox
+            .reserve_deferred_message_publication(index, found, 1)
+            .unwrap();
+        // Immutable scans during a reservation are only cache changes. They
+        // cannot invalidate its structural snapshot or cancellation receipt.
+        assert_eq!(inbox.next_deferred_message_signal(), Some((index, found)));
+        if id % 1000 == 0 {
+            inbox
+                .cancel_deferred_message_publication(reservation)
+                .unwrap();
+            let reservation = inbox
+                .reserve_deferred_message_publication(index, found, 1)
+                .unwrap();
+            inbox.publish_deferred_messages(reservation, &[proof.small(id as i64).unwrap()]);
+        } else {
+            inbox.publish_deferred_messages(reservation, &[proof.small(id as i64).unwrap()]);
+        }
+        if id % 1000 == 999 {
+            // Remove below the cached bound, and restore a control at that
+            // exact bound before the next deferred placeholder.
+            let entry = inbox.remove_entry(0);
+            let InboxEntry::Message { term, .. } = entry else {
+                panic!("FIFO message")
+            };
+            removed.push(term);
+            let (next, _) = inbox
+                .next_deferred_message_signal()
+                .unwrap_or((inbox.entries.len(), 0));
+            inbox.restore_signal_in_place(next, Signal::link(from.clone()));
+            assert_eq!(inbox.next_deferred_message_signal(), None);
+            let (index, signal) = inbox.take_next_queued_signal(false).unwrap();
+            assert!(matches!(signal, Signal::Link { .. }));
+            inbox.discard_signal_slot(index);
+            publish_reserved_message(&mut inbox, -1, true);
+        }
+    }
+    assert!(inbox.next_deferred_message_signal().is_none());
+    let scans = publication::DEFERRED_SCAN_STEPS.with(Cell::get);
+    assert!(
+        scans <= COUNT * 6,
+        "FIFO materialization inspected {scans} entries"
+    );
+    let mut observed = removed;
+    observed.extend(inbox.entries.iter().map(|entry| match entry {
+        InboxEntry::Message { term, .. } => *term,
+        InboxEntry::Signal(_) => panic!("all controls and builders settled"),
+    }));
+    assert_eq!(
+        observed,
+        (0..COUNT)
+            .map(|id| proof.small(id as i64).unwrap())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(inbox.priority_messages.len(), COUNT / 1000);
+    assert_eq!(inbox.deferred_message_count, 0);
+}
+
+#[test]
+fn any_signal_floor_tracks_older_fetched_front_and_priority_materialization() {
+    let mut inbox = Inbox::new();
+    publish_reserved_message(&mut inbox, 1, false);
+    inbox.any_signal_floor.set(inbox.entries.len());
+    let before = inbox.receive_append_positions();
+    let publication = inbox
+        .prepare_deferred_owned_arrival(17, true, InboxMessageDataMode::OnHeap)
+        .unwrap();
+    inbox.publish_deferred_owned_arrival(publication, ResidentStagedSeqTrace::Preserve);
+    inbox.fetch_published_receive_front(before);
+    assert_eq!(inbox.any_signal_floor.get(), 0);
+    let (index, id) = inbox.next_deferred_message_signal().unwrap();
+    assert_eq!((index, id), (0, 17));
+    let reservation = inbox
+        .reserve_deferred_message_publication(index, id, 1)
+        .unwrap();
+    inbox.publish_deferred_messages(reservation, &[dreamvm_term::execution_word_proof().nil()]);
+    assert!(inbox.next_deferred_message_signal().is_none());
+    assert_eq!(inbox.priority_messages.len(), 1);
+    assert_eq!(inbox.entries.len(), 1);
+    inbox.debug_assert_signal_floor();
+}
+
+#[test]
+fn immutable_signal_floor_progress_does_not_invalidate_publication_reservations() {
+    let mut inbox = Inbox::new();
+    publish_reserved_message(&mut inbox, 1, false);
+    inbox.push_signal(Signal::DeferredMessage {
+        id: 19,
+        publication: None,
+    });
+    let reservation = inbox
+        .reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1)
+        .unwrap();
+    assert_eq!(inbox.any_signal_floor.get(), 0);
+    assert_eq!(inbox.next_deferred_message_signal(), Some((1, 19)));
+    assert_eq!(inbox.any_signal_floor.get(), 1);
+    inbox.cancel_message_insertion(reservation).unwrap();
+    // Dropping a sealed reservation only cancels its epoch, never the deque.
+    // The advanced cache therefore remains sound across both cancel and Drop.
+    let reservation = inbox
+        .reserve_message_insertion(InboxMessageTokenPurpose::Preserve, false, 1)
+        .unwrap();
+    drop(reservation);
+    assert_eq!(inbox.next_deferred_message_signal(), Some((1, 19)));
+    assert!(matches!(inbox.remove_entry(0), InboxEntry::Message { .. }));
+    assert_eq!(inbox.any_signal_floor.get(), 0);
+    assert_eq!(inbox.next_deferred_message_signal(), Some((0, 19)));
 }
