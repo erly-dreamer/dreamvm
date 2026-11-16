@@ -44,9 +44,16 @@ only to nomination; ready-only integer and machine-child entry stay separate.
 
 Machine-child admission requires one qualified external source, a closed
 integer child, current policy/epoch, an already-loaded target and both bank
-and escape storage admissions. Cold or refused preparation retains ordinary
-CallOut, arithmetic projection or post-exit ready transfer. Multiple-source
-callers and children with external calls still use those host-loop consumers.
+and escape storage admissions. Caller and callee guards observe their own
+per-module callable epochs, so unrelated loads do not invalidate the pair.
+VM-wide observation remains where required; a code trace barrier advances
+both the shared epoch and all allocated module epochs. Preparation reuses a
+classified import cell when its positive receipt matches the target module
+epoch and its export link admits an exact current `CallableGenerationLease`.
+Cold or stale links use canonical resolution. Cold or refused preparation
+retains ordinary CallOut, arithmetic projection or post-exit ready transfer.
+Multiple-source callers and children with external calls still use those
+host-loop consumers.
 Binary, forwarded-BIF and fixed-counter projections remain real operations.
 They share the selected integer product and original owners, not an ABI
 selector or a second execution authority.
@@ -819,13 +826,20 @@ publication point; this law makes no deterministic midcall OTP count claim
 and does not replace the existing profile differential oracle.
 
 Cold local-call observation preserves the original compiler's eighth-call
-threshold. Its row types, directory storage and physical accounting compile
+threshold. `ActivatedExecutionModule` owns lock-free per-function, per-product
+`AtomicU8` warmup counters and terminal-refusal sentinels, with a per-product
+source-wide refusal mask. Cold probes observe these before acquiring
+`NativeCodeService`'s store mutex: warming and terminally refused heads return
+without that lock. Reaching the threshold enters the existing locked admission
+path. Ready sealed entries bypass warmup; transient refusals remain retryable,
+and a new activated generation starts fresh.
+
+The service's row types, directory storage and physical accounting compile
 only with the direct `execution-word-jit` feature; the opt-out lifecycle
-composition allocates no observation directory. The paired service preadmits
-a fixed directory bounded by its existing entry ceiling; each row observes an
-exact callable generation weakly
-and records source, head, arity and a count saturated at eight. Ready sealed
-entries bypass this policy. Each new observation miss checks at most 32 weak
+composition allocates no service observation directory. The paired service
+preadmits a fixed directory bounded by its existing entry ceiling. Rows retain
+weak exact-generation identity, source, head, arity and threshold state for
+admission and request outcomes. Each new observation miss checks at most 32 weak
 generations from the directory's persistent cursor. A live full-directory miss
 advances the cursor and stays in bytecode; repeated misses do not repeat a
 full prune. When a checked slice finds an expired generation, one stable pass

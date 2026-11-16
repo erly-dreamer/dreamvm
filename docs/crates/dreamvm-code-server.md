@@ -225,6 +225,12 @@ Only an exact-head settled source rejection can publish one. Successful native
 ownership, pending builds, missing text and transient errors cannot. These
 facts neither grant invocation nor suppress ready-entry or machine-child
 admission; the built-in producer and nomination consumer own their policy.
+`ActivatedExecutionModule` also owns lock-free per-function, per-product
+`AtomicU8` cold warmup counters and terminal-refusal sentinels, plus a
+per-product source-wide refusal mask. The native service observes these before
+acquiring its store mutex, preserving the eight-call warmup threshold.
+Reloaded generations start with independent observations; transient failures
+remain retryable.
 
 ### Callable authority
 
@@ -267,12 +273,17 @@ borrowed module projection and no record or registry owner.
 | abandon pending token | aborts to `Old` |
 | abandon claimed token | becomes `PurgeRetiring`; entry stays closed until live leases drain |
 
-The code server also keeps a callable epoch, a counter advanced with release
-ordering after every write to a module entry's current callable record. The
-record is private to its entry type, and the only writers are `set_callable`
-and `take_callable`, so a write that does not advance the epoch does not
-compile. Interpreter call imports instead use permanent VM-local export
-and module links. Each module cell publishes a preallocated weak observer on the same
+The code server keeps both a VM-wide callable epoch and a permanent per-module
+callable epoch. `set_callable` and `take_callable` advance both with release
+ordering after changing the current callable record. Activated modules and
+export links expose their module counter without taking the code-server lock.
+Native caller and callee guards observe the modules they depend on, so an
+unrelated publication leaves them valid. VM-wide observers retain the shared
+code-load epoch. `CodeTraceBarrier` advances that epoch and every allocated
+module epoch so trace-pattern changes invalidate active native regions.
+
+Interpreter call imports use permanent VM-local export and module links.
+Each module cell publishes a preallocated weak observer on the same
 current-record writes and clears on removal. A per-MFA export link lazily
 resolves only its current generation; admission rechecks current publication
 after acquiring the lease. A nested publication scope suspends link admission
@@ -287,12 +298,15 @@ cache wrapper-loaded state. Neither idle links nor their cached targets retain
 callable generations.
 Entry retirement clears publication even when active code keeps the directory
 alive. Local funs that do not match current still use the canonical old/purge
-admission transaction. Native entry guards continue to use the callable epoch. Each activated import
-also records the epoch of its own positive ordinary user resolution. Native
-retention requires that receipt and an already resolved current export; another
+admission transaction. Each activated import records the target module epoch
+of its own positive ordinary user resolution. Native retention requires that
+receipt and an already resolved current export; another
 caller's shared export warmth does not qualify this import. Filling a new
 receipt checks the original code-server clock under its writer lock. Steady
 warm calls skip that check, and ordinary links stay valid across epoch changes.
+Native machine-child preparation can reuse this warm import cell to acquire
+the exact current `CallableGenerationLease` and entry without a registry lock
+or export scan. A stale receipt or target retains canonical resolution.
 The scheduler hands the server the VM's code-load epoch so generated-code
 policy guards retain their original invalidation authority.
 

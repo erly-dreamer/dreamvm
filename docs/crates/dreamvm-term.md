@@ -38,6 +38,12 @@ PID under the owner borrow, including after VM terminalization. Detached
 Fragments retain their existing PID object shape and VM provenance. External
 PIDs keep their canonical node leases in typed cold records.
 
+Normalized BigInt values live inline in RegionSet direct word storage: an
+`ObjectKind::BigInt` header, a sign word and normalized `u64` limbs. Physical
+storage uses `2 + limb_count` words while the semantic stock retains OTP's
+`1 + limb_count` charge. `ColdRecord::BigInt` is retired. Checked projection
+validates the sign, extent, nonzero high limb and magnitude outside Small range.
+
 Finite float construction stores a boxed header and one raw payload word.
 The payload contains no execution-word child, even when its bits resemble a
 reference. Copying, collection and projection validate the finite extent and
@@ -120,6 +126,13 @@ A partially filled tuple cannot commit. An original tuple-field slice is
 qualified as one cohort after reservation; callbacks retain per-field checks
 before invoking the next fill. Packed starts use bulk interior and vacant
 bytes, preserving boundary nibbles, private heads and Fragment placement.
+
+A bounded direct arithmetic path reads qualified Small or inline BigInt
+operands and writes addition, subtraction and multiplication limbs into the
+vacant young tail. It normalizes the result, demotes fitting values to Small,
+and publishes physical extent and semantic stock through the same segment.
+Capacity and unsupported arithmetic retain the ordinary fallback.
+
 Private zero-root construction owners may discard their complete contents for
 scratch reuse. Reset advances the publication identity, retires typed owners
 with panic containment, and clears the previous live words and packed starts.
@@ -367,10 +380,11 @@ ordering, portable hashing and physical identity are distinct operations.
 
 Same-owner exact equality reads qualified direct tuple and cons slices under
 one immutable source. It decodes each child only when visited, with inline
-continuations and fallible spill for deeper graphs. Finite float, local
-reference and canonical inline binary leaves retain their shared payload
-validation. Map, cold and other binary subtrees use the existing semantic
-comparator. Equivalent numeric equality keeps its independent relation.
+continuations and fallible spill for deeper graphs. It directly validates and
+compares inline BigInt, finite Float, local Ref and inline Binary leaves,
+plus byte-aligned leased Binary leaves, including inline-to-leased comparisons.
+Map, cold and unsupported binary subtrees use the existing semantic comparator.
+Equivalent numeric equality keeps its independent relation.
 
 - Canonical Small integers occupy signed i60, `-2^59..=2^59-1`. Spare encoding
   bits do not enlarge the domain. Larger integers use normalized BigInt
@@ -409,6 +423,12 @@ Resident Flat and HAMT maps use checked direct allocations and share one
 semantic map contract with literal Areas and immutable Fragment maps. Comparisons, exact hashing, portable hashing and
 complete lookups include compound keys and retain each source's actual owner.
 A decoded map path is not a new map authority.
+
+The bounded direct probe accepts resident `ExecutionWord` keys and borrowed,
+unbound `PublicLiteralAreaRoot` keys across FlatMap and HamtMap storage. Hashing
+and exact key comparison borrow the original qualified sources without
+creating a `ColdSlot` literal-area admission: no read creates an Area admission.
+Unsupported shapes or exhausted work return to the full semantic path.
 
 Bounded exact lookup returns `Present`, `Absent` or `Undecided`. A returned
 resident value word remains owner-qualified; an immutable Fragment value may

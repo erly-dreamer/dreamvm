@@ -85,7 +85,11 @@ current-generation local closure calls, and returns execute inside budget only
 while live trace/debugger controls, saved-call work, code-publication
 suspension, and native obligations permit.
 The selected native probe owns terminal nomination proof; custom probes
-keep canonical qualification unless they explicitly supply that proof. Coverage remains a live check at every marker.
+keep canonical qualification unless they explicitly supply that proof. Built-in
+cold probes observe the activated generation's per-function, per-product
+`AtomicU8` warmup and terminal-refusal cache before the native service store
+mutex. Admission retains the eight-call warmup threshold and retries transient
+failures. Coverage remains a live check at every marker.
 Immediate class reuse follows an actual domain-qualified class read and
 never a context constructor or storage projection alone. Selectors and
 Boolean guards preserve their original lexical admission even for a first
@@ -274,9 +278,20 @@ both handles name the exact same execution owner record. A different record,
 including another generation with the same module name, keeps its explicit
 return owner. Native caller custody and trace marks remain on the real frame;
 native handoff validates the effective inherited or explicit caller owner.
-Native entry guards retain the VM code-load epoch. Writers publish before
-advancing that epoch; breakpoint changes invalidate prepared native entries
-through that same policy authority.
+Native caller and callee guards retain callable epochs for the modules they
+depend on through the activated owners and export links. Unrelated module
+publication leaves those guards valid. Writers publish before advancing the
+module and VM-wide epochs; consumers requiring VM-wide observation retain the
+code-load epoch. A code trace barrier advances every allocated module epoch
+and the VM-wide epoch, preserving trace-pattern invalidation.
+
+`prepare_native_machine_child` reuses a classified user import when its own
+positive resolution receipt matches the target module epoch and its export
+cell admits the exact current `CallableGenerationLease`. This avoids repeated
+provider lookups, the code-server lock and an export scan on a warm link.
+Cold or stale links retain canonical resolution. Caller/callee epoch,
+trace/debugger, packet, argument-bank and escape-storage checks still qualify
+the actual child entry.
 
 Local fun calls match the logical fun identity against current first, then
 callable old code. Identical-byte reloads therefore select current. External
