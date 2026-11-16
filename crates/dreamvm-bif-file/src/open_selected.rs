@@ -227,11 +227,7 @@ pub fn prim_file_open_selected<'call>(
             .expect("open caller terminal");
     }
     let owner = match dreamvm_resources::ResourceOwner::current() {
-        Ok(owner)
-            if owner.pid().exact_local_identity_key() == caller.exact_local_identity_key() =>
-        {
-            owner
-        }
+        Ok(owner) if owner.pid().same_exact_local_identity(caller) => owner,
         _ => {
             return call
                 .raise(ExceptionSpec::RustPanic)

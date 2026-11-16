@@ -152,13 +152,6 @@ use crate::signal_queue::Signal;
 
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
 
-/// The node name of an un-distributed VM (OTP's `nonode@nohost`). `local_node()`
-/// equals this iff distribution has never been started -- so there are no
-/// connections, no `dist_links`, and no remote linkers/monitors. Used to skip
-/// parking provably-undeliverable outbound dist signals (the
-/// `pending_dist_link_exits` leak on the non-daemon drive paths).
-const NON_DISTRIBUTED_NODE: &str = "nonode@nohost";
-
 // ---------------------------------------------------------------------------
 // SpawnLimitError -- error from try_spawn / try_spawn_link
 // ---------------------------------------------------------------------------
@@ -12330,8 +12323,9 @@ impl ProcessState {
 
     /// Return whether this VM currently has a distribution identity.
     #[doc(hidden)]
+    #[inline]
     pub fn has_distribution_identity(&self) -> bool {
-        self.local_node().as_str() != NON_DISTRIBUTED_NODE
+        self.identity_domain.has_distribution_identity()
     }
 
     /// Clone the canonical PID generator.

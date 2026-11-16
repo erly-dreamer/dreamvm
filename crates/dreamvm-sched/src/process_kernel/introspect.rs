@@ -119,15 +119,17 @@ pub(crate) fn try_fast_local_spawn_arguments(
     interp: &mut dreamvm_interp::ProcessImpl,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &dreamvm_term::SchedulerTermLease,
+    domain: &dreamvm_term::VmIdentityDomain,
     args_word: dreamvm_term::ExecutionWord,
     arity: usize,
-) -> Option<Vec<dreamvm_term::OwnedTerm>> {
+) -> Option<dreamvm_process::SpawnIntentArgs> {
     use dreamvm_interp::ResidentCodeMutationRetirement;
-    use dreamvm_term::{DecodedExecutionWord, OwnedTerm, RegionSetResidentListCell};
+    use dreamvm_process::{FastSpawnArg, FastSpawnArgs, PortableZeroEnvFun, SpawnIntentArgs};
+    use dreamvm_term::{DecodedExecutionWord, OwnedTerm, Pid, RegionSetResidentListCell};
 
     if arity == 0 {
         if args_word == heap_scope.nil() {
-            return Some(Vec::new());
+            return Some(SpawnIntentArgs::Fast(FastSpawnArgs::empty()));
         }
         return None;
     }
@@ -136,16 +138,13 @@ pub(crate) fn try_fast_local_spawn_arguments(
         return None;
     }
 
-    let mut args = Vec::new();
-    if args.try_reserve_exact(arity).is_err() {
-        return None;
-    }
-
     let mut cursor_word = args_word;
     let mut head_word = heap_scope.nil();
+    let mut raw_slots: [Option<FastSpawnArg>; 8] = core::array::from_fn(|_| None);
     let mut single_compound: Option<(usize, dreamvm_term::ExecutionWord)> = None;
+    let mut has_non_owned_fast = false;
 
-    for slot_idx in 0..arity {
+    for (slot_idx, slot) in raw_slots.iter_mut().enumerate().take(arity) {
         match heap_scope.project_list_cell_into(&mut cursor_word, &mut head_word) {
             Ok(RegionSetResidentListCell::Cons) => {}
             _ => return None,
@@ -155,24 +154,61 @@ pub(crate) fn try_fast_local_spawn_arguments(
             .ok()?;
         match decoded {
             DecodedExecutionWord::Small(val) => {
-                args.push(OwnedTerm::portable_small(val).ok()?);
+                let _ = OwnedTerm::portable_small(val).ok()?;
+                *slot = Some(FastSpawnArg::Small(val));
             }
             DecodedExecutionWord::Atom(idx) => {
                 let entry = dreamvm_term::atom_registry::resolve(idx)?;
-                args.push(OwnedTerm::portable_atom(entry.atom_index().atom().clone()));
+                *slot = Some(FastSpawnArg::Atom(entry.atom_index().atom().clone()));
             }
             DecodedExecutionWord::Nil => {
-                args.push(OwnedTerm::portable_nil());
+                *slot = Some(FastSpawnArg::Nil);
             }
             DecodedExecutionWord::EmptyTuple => {
-                args.push(OwnedTerm::portable_empty_tuple());
+                *slot = Some(FastSpawnArg::EmptyTuple);
+            }
+            DecodedExecutionWord::LocalPid { id, serial } => {
+                let pid = Pid::try_from_internal_domain(domain, id, serial)?;
+                has_non_owned_fast = true;
+                *slot = Some(FastSpawnArg::LocalPid(pid));
             }
             _ => {
-                if single_compound.is_some() {
-                    return None;
+                if let Some(meta) = heap_scope
+                    .with_term_ref(head_word, |term| {
+                        term.resident_zero_env_local_fun_metadata()
+                    })
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten()
+                {
+                    let creator = meta.creator()?.fun_creator_anchor();
+                    let new_uniq = meta.new_uniq().copied();
+                    let arity = meta.arity();
+                    let fun_label = meta.fun_label();
+                    let index = meta.index();
+                    let old_index = meta.old_index();
+                    let old_uniq = meta.old_uniq();
+                    let (module, function) = meta.into_names();
+                    has_non_owned_fast = true;
+                    *slot = Some(FastSpawnArg::LocalZeroEnvFun(Box::new(
+                        PortableZeroEnvFun {
+                            module,
+                            function,
+                            creator,
+                            new_uniq,
+                            arity,
+                            fun_label,
+                            index,
+                            old_index,
+                            old_uniq,
+                        },
+                    )));
+                } else {
+                    if single_compound.is_some() {
+                        return None;
+                    }
+                    single_compound = Some((slot_idx, head_word));
                 }
-                single_compound = Some((slot_idx, head_word));
-                args.push(OwnedTerm::portable_nil());
             }
         }
     }
@@ -182,6 +218,27 @@ pub(crate) fn try_fast_local_spawn_arguments(
     }
 
     if let Some((slot_idx, elem_word)) = single_compound {
+        if has_non_owned_fast {
+            return None;
+        }
+        let mut owned = Vec::new();
+        if owned.try_reserve_exact(arity).is_err() {
+            return None;
+        }
+        for (idx, item) in raw_slots.iter_mut().enumerate().take(arity) {
+            if idx == slot_idx {
+                owned.push(OwnedTerm::portable_nil());
+                continue;
+            }
+            let arg = match item.take()? {
+                FastSpawnArg::Nil => OwnedTerm::portable_nil(),
+                FastSpawnArg::EmptyTuple => OwnedTerm::portable_empty_tuple(),
+                FastSpawnArg::Small(val) => OwnedTerm::portable_small(val).ok()?,
+                FastSpawnArg::Atom(atom) => OwnedTerm::portable_atom(atom),
+                FastSpawnArg::LocalPid(_) | FastSpawnArg::LocalZeroEnvFun(_) => return None,
+            };
+            owned.push(arg);
+        }
         let mut retirement = None;
         let detached = heap_scope.detach_owned_term(term_lease, elem_word, &mut retirement);
         if let Some(cancellation) = retirement {
@@ -189,10 +246,29 @@ pub(crate) fn try_fast_local_spawn_arguments(
                 ResidentCodeMutationRetirement::DetachCancellation(cancellation),
             );
         }
-        args[slot_idx] = detached.result.ok()?;
+        owned[slot_idx] = detached.result.ok()?;
+        return Some(SpawnIntentArgs::Owned(owned));
     }
 
-    Some(args)
+    if arity <= 2 {
+        let f0 = raw_slots[0].take().unwrap_or(FastSpawnArg::Nil);
+        let f1 = raw_slots[1].take().unwrap_or(FastSpawnArg::Nil);
+        return Some(SpawnIntentArgs::Fast(FastSpawnArgs::Inline2 {
+            buf: [f0, f1],
+            len: arity as u8,
+        }));
+    }
+
+    let mut boxed = Vec::new();
+    if boxed.try_reserve_exact(arity).is_err() {
+        return None;
+    }
+    for slot in raw_slots.iter_mut().take(arity) {
+        boxed.push(slot.take()?);
+    }
+    Some(SpawnIntentArgs::Fast(FastSpawnArgs::Boxed(
+        boxed.into_boxed_slice(),
+    )))
 }
 
 /// Select one arbitrary custom DOWN tag by the path the lexical option parser

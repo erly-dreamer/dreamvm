@@ -32,9 +32,8 @@ enum PortableSmallNode {
     Tuple { child_offset: u8, arity: u8 },
 }
 
-#[derive(Clone)]
-struct PortableSmallMessageInner {
-    vm: crate::VmIdentityDomain,
+#[derive(Clone, Copy)]
+pub(super) struct PortableSmallTreePlan {
     nodes: [PortableSmallNode; MAX_PORTABLE_SMALL_NODES],
     child_indices: [u8; MAX_PORTABLE_SMALL_CHILDREN],
     refs: [LocalRefPayload; MAX_PORTABLE_SMALL_REFS],
@@ -42,8 +41,24 @@ struct PortableSmallMessageInner {
     child_len: u8,
     ref_len: u8,
     root: u8,
-    physical_words: u8,
-    semantic_words: u8,
+    pub(super) physical_words: u8,
+    pub(super) semantic_words: u8,
+    pub(super) constructed_objects: u8,
+}
+
+#[derive(Clone)]
+struct PortableSmallMessageInner {
+    vm: crate::VmIdentityDomain,
+    plan: PortableSmallTreePlan,
+}
+
+impl core::ops::Deref for PortableSmallMessageInner {
+    type Target = PortableSmallTreePlan;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.plan
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -648,285 +663,11 @@ impl RegionSetOwner {
             }
         }
 
-        let mut nodes = [PortableSmallNode::Nil; MAX_PORTABLE_SMALL_NODES];
-        let mut child_indices = [0u8; MAX_PORTABLE_SMALL_CHILDREN];
-        let mut refs = [LocalRefPayload::EMPTY; MAX_PORTABLE_SMALL_REFS];
-        let mut node_len = 0usize;
-        let mut child_len = 0usize;
-        let mut ref_len = 0usize;
-        let mut physical_words = 0usize;
-        let mut semantic_words = 0usize;
-
-        let mut visited_direct = [0u64; MAX_PORTABLE_SMALL_NODES];
-        let mut visited_len = 0usize;
-
-        let mut stack = [DetachFrame::FinishCons; MAX_PORTABLE_SMALL_NODES * 2 + 1];
-        let mut stack_len = 1usize;
-        stack[0] = DetachFrame::Visit(root);
-
-        let mut val_stack = [0u8; MAX_PORTABLE_SMALL_NODES];
-        let mut val_len = 0usize;
-
-        while stack_len > 0 {
-            stack_len -= 1;
-            match stack[stack_len] {
-                DetachFrame::Visit(word) => match word.decode().ok()? {
-                    DecodedExecutionWord::Nil => {
-                        if node_len >= MAX_PORTABLE_SMALL_NODES
-                            || val_len >= MAX_PORTABLE_SMALL_NODES
-                        {
-                            return None;
-                        }
-                        nodes[node_len] = PortableSmallNode::Nil;
-                        val_stack[val_len] = node_len as u8;
-                        node_len += 1;
-                        val_len += 1;
-                    }
-                    DecodedExecutionWord::EmptyTuple => {
-                        if node_len >= MAX_PORTABLE_SMALL_NODES
-                            || val_len >= MAX_PORTABLE_SMALL_NODES
-                        {
-                            return None;
-                        }
-                        nodes[node_len] = PortableSmallNode::EmptyTuple;
-                        val_stack[val_len] = node_len as u8;
-                        node_len += 1;
-                        val_len += 1;
-                    }
-                    DecodedExecutionWord::Small(value) => {
-                        if node_len >= MAX_PORTABLE_SMALL_NODES
-                            || val_len >= MAX_PORTABLE_SMALL_NODES
-                        {
-                            return None;
-                        }
-                        nodes[node_len] = PortableSmallNode::Small(value);
-                        val_stack[val_len] = node_len as u8;
-                        node_len += 1;
-                        val_len += 1;
-                    }
-                    DecodedExecutionWord::Atom(index) => {
-                        if node_len >= MAX_PORTABLE_SMALL_NODES
-                            || val_len >= MAX_PORTABLE_SMALL_NODES
-                            || crate::atom_registry::resolve(index).is_none()
-                        {
-                            return None;
-                        }
-                        nodes[node_len] = PortableSmallNode::Atom(index);
-                        val_stack[val_len] = node_len as u8;
-                        node_len += 1;
-                        val_len += 1;
-                    }
-                    DecodedExecutionWord::LocalPid { id, serial } => {
-                        if id >= (1 << 28)
-                            || node_len >= MAX_PORTABLE_SMALL_NODES
-                            || val_len >= MAX_PORTABLE_SMALL_NODES
-                        {
-                            return None;
-                        }
-                        nodes[node_len] = PortableSmallNode::LocalPid { id, serial };
-                        val_stack[val_len] = node_len as u8;
-                        node_len += 1;
-                        val_len += 1;
-                    }
-                    DecodedExecutionWord::Direct(reference) => {
-                        let (space, start, kind) = source
-                            .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                            .ok()?;
-                        let space_bit = match space {
-                            DirectSpace::Young => 0u64,
-                            DirectSpace::Old => 1u64 << 63,
-                        };
-                        let visit_key = space_bit | (u64::try_from(start).ok()?);
-                        if visited_direct[..visited_len].contains(&visit_key)
-                            || visited_len >= MAX_PORTABLE_SMALL_NODES
-                        {
-                            return None;
-                        }
-                        visited_direct[visited_len] = visit_key;
-                        visited_len += 1;
-
-                        if DirectMapAllocationView::at(&source, space, start)
-                            .ok()?
-                            .is_some()
-                        {
-                            return None;
-                        }
-                        let end = collection::direct_object_end(&source, space, start).ok()?;
-                        if kind == DirectKind::Cons {
-                            if end != start + 2 {
-                                return None;
-                            }
-                            physical_words = physical_words.checked_add(2)?;
-                            semantic_words = semantic_words.checked_add(2)?;
-                            if physical_words > MAX_PORTABLE_SMALL_COPY_WORDS
-                                || semantic_words > MAX_PORTABLE_SMALL_COPY_WORDS
-                                || stack_len + 3 > stack.len()
-                            {
-                                return None;
-                            }
-                            let head = source.word(space, start).ok()?.decode_execution().ok()?;
-                            let tail = source
-                                .word(space, start + 1)
-                                .ok()?
-                                .decode_execution()
-                                .ok()?;
-                            stack[stack_len] = DetachFrame::FinishCons;
-                            stack[stack_len + 1] = DetachFrame::Visit(tail);
-                            stack[stack_len + 2] = DetachFrame::Visit(head);
-                            stack_len += 3;
-                        } else {
-                            let ObjectStorageControl::Header(header) =
-                                source.word(space, start).ok()?.decode_control().ok()?
-                            else {
-                                return None;
-                            };
-                            match header.kind() {
-                                ObjectKind::Float => {
-                                    let bits =
-                                        source.direct_float_bits(space, start, header).ok()?;
-                                    physical_words = physical_words.checked_add(2)?;
-                                    semantic_words = semantic_words.checked_add(2)?;
-                                    if physical_words > MAX_PORTABLE_SMALL_COPY_WORDS
-                                        || semantic_words > MAX_PORTABLE_SMALL_COPY_WORDS
-                                        || node_len >= MAX_PORTABLE_SMALL_NODES
-                                        || val_len >= MAX_PORTABLE_SMALL_NODES
-                                    {
-                                        return None;
-                                    }
-                                    nodes[node_len] = PortableSmallNode::FloatBits(bits);
-                                    val_stack[val_len] = node_len as u8;
-                                    node_len += 1;
-                                    val_len += 1;
-                                }
-                                ObjectKind::Ref => {
-                                    if ref_len >= MAX_PORTABLE_SMALL_REFS
-                                        || node_len >= MAX_PORTABLE_SMALL_NODES
-                                        || val_len >= MAX_PORTABLE_SMALL_NODES
-                                    {
-                                        return None;
-                                    }
-                                    let payload =
-                                        source.direct_ref_payload(space, start, header).ok()?;
-                                    physical_words =
-                                        physical_words.checked_add(payload.physical_words())?;
-                                    semantic_words =
-                                        semantic_words.checked_add(payload.semantic_words())?;
-                                    if physical_words > MAX_PORTABLE_SMALL_COPY_WORDS
-                                        || semantic_words > MAX_PORTABLE_SMALL_COPY_WORDS
-                                    {
-                                        return None;
-                                    }
-                                    refs[ref_len] = payload;
-                                    nodes[node_len] = PortableSmallNode::LocalRef(ref_len as u8);
-                                    val_stack[val_len] = node_len as u8;
-                                    ref_len += 1;
-                                    node_len += 1;
-                                    val_len += 1;
-                                }
-                                ObjectKind::Tuple => {
-                                    let arity = usize::try_from(header.payload_words()).ok()?;
-                                    if start.checked_add(arity)?.checked_add(1)? != end {
-                                        return None;
-                                    }
-                                    if arity == 0 {
-                                        if node_len >= MAX_PORTABLE_SMALL_NODES
-                                            || val_len >= MAX_PORTABLE_SMALL_NODES
-                                        {
-                                            return None;
-                                        }
-                                        nodes[node_len] = PortableSmallNode::EmptyTuple;
-                                        val_stack[val_len] = node_len as u8;
-                                        node_len += 1;
-                                        val_len += 1;
-                                    } else {
-                                        if arity > MAX_PORTABLE_SMALL_CHILDREN
-                                            || stack_len + 1 + arity > stack.len()
-                                        {
-                                            return None;
-                                        }
-                                        physical_words = physical_words.checked_add(arity + 1)?;
-                                        semantic_words = semantic_words.checked_add(arity + 1)?;
-                                        if physical_words > MAX_PORTABLE_SMALL_COPY_WORDS
-                                            || semantic_words > MAX_PORTABLE_SMALL_COPY_WORDS
-                                        {
-                                            return None;
-                                        }
-                                        stack[stack_len] = DetachFrame::FinishTuple {
-                                            arity: u8::try_from(arity).ok()?,
-                                        };
-                                        stack_len += 1;
-                                        for field_idx in (0..arity).rev() {
-                                            let child = source
-                                                .word(space, start + 1 + field_idx)
-                                                .ok()?
-                                                .decode_execution()
-                                                .ok()?;
-                                            stack[stack_len] = DetachFrame::Visit(child);
-                                            stack_len += 1;
-                                        }
-                                    }
-                                }
-                                _ => return None,
-                            }
-                        }
-                    }
-                    DecodedExecutionWord::External(_) | DecodedExecutionWord::NonValue => {
-                        return None;
-                    }
-                },
-                DetachFrame::FinishCons => {
-                    if val_len < 2 || node_len >= MAX_PORTABLE_SMALL_NODES {
-                        return None;
-                    }
-                    let tail = val_stack[val_len - 1];
-                    let head = val_stack[val_len - 2];
-                    val_len -= 2;
-                    nodes[node_len] = PortableSmallNode::Cons { head, tail };
-                    val_stack[val_len] = node_len as u8;
-                    node_len += 1;
-                    val_len += 1;
-                }
-                DetachFrame::FinishTuple { arity } => {
-                    let len = usize::from(arity);
-                    if val_len < len
-                        || node_len >= MAX_PORTABLE_SMALL_NODES
-                        || child_len + len > MAX_PORTABLE_SMALL_CHILDREN
-                    {
-                        return None;
-                    }
-                    let child_offset = child_len as u8;
-                    let base = val_len - len;
-                    child_indices[child_len..child_len + len]
-                        .copy_from_slice(&val_stack[base..val_len]);
-                    child_len += len;
-                    val_len = base;
-                    nodes[node_len] = PortableSmallNode::Tuple {
-                        child_offset,
-                        arity,
-                    };
-                    val_stack[val_len] = node_len as u8;
-                    node_len += 1;
-                    val_len += 1;
-                }
-            }
-        }
-
-        if val_len != 1 || node_len == 0 {
-            return None;
-        }
-        let root_idx = val_stack[0];
+        let plan = try_build_portable_small_tree_plan(&source, root)?;
         let inner = ControlBox::try_new_in(
             PortableSmallMessageInner {
                 vm: source.core.vm.clone(),
-                nodes,
-                child_indices,
-                refs,
-                node_len: u8::try_from(node_len).ok()?,
-                child_len: u8::try_from(child_len).ok()?,
-                ref_len: u8::try_from(ref_len).ok()?,
-                root: root_idx,
-                physical_words: u8::try_from(physical_words).ok()?,
-                semantic_words: u8::try_from(semantic_words).ok()?,
+                plan,
             },
             allocator_api2::alloc::Global,
         )
@@ -949,7 +690,7 @@ impl RegionSetOwner {
         message: &PortableSmallMessage,
         allocation: Option<RegionSetIncomingMessageAllocation>,
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
-        mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
+        ref_events: Option<&mut dyn FnMut([u32; 3])>,
     ) -> Result<
         Option<(ExecutionWord, RegionSetFragmentInstallReport)>,
         RegionSetFragmentInstallFailure,
@@ -1102,219 +843,22 @@ impl RegionSetOwner {
             end
         };
 
-        let node_len = usize::from(inner.node_len);
-        if node_len == 0
-            || node_len > MAX_PORTABLE_SMALL_NODES
-            || usize::from(inner.root) >= node_len
-        {
-            return Ok(None);
-        }
-
-        // Pre-encode headers and scalar words before mutating `core.young`.
-        let mut prepared =
-            [PreparedNodeEncoding::Immediate(ExecutionWord::nil()); MAX_PORTABLE_SMALL_NODES];
-        for (idx, (slot, node)) in prepared
-            .iter_mut()
-            .zip(inner.nodes.iter().copied())
-            .enumerate()
-            .take(node_len)
-        {
-            *slot = match node {
-                PortableSmallNode::Nil => PreparedNodeEncoding::Immediate(ExecutionWord::nil()),
-                PortableSmallNode::EmptyTuple => {
-                    PreparedNodeEncoding::Immediate(ExecutionWord::empty_tuple())
-                }
-                PortableSmallNode::Small(value) => {
-                    let Ok(word) = ExecutionWord::small(value) else {
-                        return Ok(None);
-                    };
-                    PreparedNodeEncoding::Immediate(word)
-                }
-                PortableSmallNode::Atom(index) => {
-                    let Ok(word) = ExecutionWord::atom(index) else {
-                        return Ok(None);
-                    };
-                    PreparedNodeEncoding::Immediate(word)
-                }
-                PortableSmallNode::LocalPid { id, serial } => {
-                    let Ok(word) = ExecutionWord::local_pid(id, serial) else {
-                        return Ok(None);
-                    };
-                    PreparedNodeEncoding::Immediate(word)
-                }
-                PortableSmallNode::FloatBits(bits) => {
-                    if !f64::from_bits(bits).is_finite() {
-                        return Ok(None);
-                    }
-                    let Ok(header) = ObjectStorageWord::header(ObjectKind::Float, 1) else {
-                        return Ok(None);
-                    };
-                    PreparedNodeEncoding::Float { header, bits }
-                }
-                PortableSmallNode::LocalRef(ref_idx) => {
-                    let ref_idx = usize::from(ref_idx);
-                    if ref_idx >= usize::from(inner.ref_len) {
-                        return Ok(None);
-                    }
-                    let payload = inner.refs[ref_idx];
-                    let Ok(words) = payload.object_words() else {
-                        return Ok(None);
-                    };
-                    PreparedNodeEncoding::LocalRef {
-                        words,
-                        physical_words: payload.physical_words() as u8,
-                    }
-                }
-                PortableSmallNode::Cons { head, tail } => {
-                    if usize::from(head) >= idx || usize::from(tail) >= idx {
-                        return Ok(None);
-                    }
-                    PreparedNodeEncoding::Cons { head, tail }
-                }
-                PortableSmallNode::Tuple {
-                    child_offset,
-                    arity,
-                } => {
-                    let offset = usize::from(child_offset);
-                    let len = usize::from(arity);
-                    if len == 0 || offset.saturating_add(len) > usize::from(inner.child_len) {
-                        return Ok(None);
-                    }
-                    for child_node in inner.child_indices[offset..offset + len].iter().copied() {
-                        if usize::from(child_node) >= idx {
-                            return Ok(None);
-                        }
-                    }
-                    let Ok(header) = ObjectStorageWord::header(ObjectKind::Tuple, u64::from(arity))
-                    else {
-                        return Ok(None);
-                    };
-                    PreparedNodeEncoding::Tuple {
-                        header,
-                        child_offset,
-                        arity,
-                    }
-                }
-            };
-        }
-
-        let mut built_words = [ExecutionWord::nil(); MAX_PORTABLE_SMALL_NODES];
-        let mut cursor = start_base;
-        for idx in 0..node_len {
-            built_words[idx] = match prepared[idx] {
-                PreparedNodeEncoding::Immediate(word) => word,
-                PreparedNodeEncoding::Float { header, bits } => {
-                    core.young.words[cursor] = header;
-                    core.young.words[cursor + 1] = ObjectStorageWord::from_raw(bits);
-                    let Ok(word) = write_young_direct_metadata(
-                        core,
-                        cursor,
-                        2,
-                        DirectStartShape::Boxed,
-                        DirectKind::Boxed,
-                    ) else {
-                        return Err(RegionSetFragmentInstallFailure {
-                            rejection: RegionSetFragmentInstallRejection::OwnerStorageInvariant,
-                            retirement_incident: false,
-                        });
-                    };
-                    cursor += 2;
-                    word
-                }
-                PreparedNodeEncoding::LocalRef {
-                    words,
-                    physical_words: ref_words,
-                } => {
-                    let ref_words = usize::from(ref_words);
-                    core.young.words[cursor..cursor + ref_words]
-                        .copy_from_slice(&words[..ref_words]);
-                    let Ok(word) = write_young_direct_metadata(
-                        core,
-                        cursor,
-                        ref_words,
-                        DirectStartShape::Boxed,
-                        DirectKind::Boxed,
-                    ) else {
-                        return Err(RegionSetFragmentInstallFailure {
-                            rejection: RegionSetFragmentInstallRejection::OwnerStorageInvariant,
-                            retirement_incident: false,
-                        });
-                    };
-                    cursor += ref_words;
-                    if let Some(visit) = ref_events.as_deref_mut()
-                        && let PortableSmallNode::LocalRef(ref_idx) = inner.nodes[idx]
-                    {
-                        let ids = inner.refs[usize::from(ref_idx)].ids();
-                        let len = ids.len().min(3);
-                        let mut event = [0u32; 3];
-                        event[..len].copy_from_slice(&ids[..len]);
-                        visit(event);
-                    }
-                    word
-                }
-                PreparedNodeEncoding::Cons { head, tail } => {
-                    core.young.words[cursor] =
-                        ObjectStorageWord::execution(built_words[usize::from(head)]);
-                    core.young.words[cursor + 1] =
-                        ObjectStorageWord::execution(built_words[usize::from(tail)]);
-                    let Ok(word) = write_young_direct_metadata(
-                        core,
-                        cursor,
-                        2,
-                        DirectStartShape::Cons,
-                        DirectKind::Cons,
-                    ) else {
-                        return Err(RegionSetFragmentInstallFailure {
-                            rejection: RegionSetFragmentInstallRejection::OwnerStorageInvariant,
-                            retirement_incident: false,
-                        });
-                    };
-                    cursor += 2;
-                    word
-                }
-                PreparedNodeEncoding::Tuple {
-                    header,
-                    child_offset,
-                    arity,
-                } => {
-                    let offset = usize::from(child_offset);
-                    let len = usize::from(arity);
-                    let total = len + 1;
-                    core.young.words[cursor] = header;
-                    for (slot, child_node) in inner.child_indices[offset..offset + len]
-                        .iter()
-                        .copied()
-                        .enumerate()
-                    {
-                        core.young.words[cursor + 1 + slot] =
-                            ObjectStorageWord::execution(built_words[usize::from(child_node)]);
-                    }
-                    let Ok(word) = write_young_direct_metadata(
-                        core,
-                        cursor,
-                        total,
-                        DirectStartShape::Boxed,
-                        DirectKind::Boxed,
-                    ) else {
-                        return Err(RegionSetFragmentInstallFailure {
-                            rejection: RegionSetFragmentInstallRejection::OwnerStorageInvariant,
-                            retirement_incident: false,
-                        });
-                    };
-                    cursor += total;
-                    word
-                }
-            };
-        }
-        debug_assert_eq!(cursor, end);
-        if physical_words > 0 {
-            core.descriptor.young_len = end;
-            core.add_heap_word_stock(RegionSetHeapWordObservation {
-                young_words: semantic_words,
-                ..RegionSetHeapWordObservation::default()
-            });
-        }
-        let exported = built_words[usize::from(inner.root)];
+        let exported = match install_portable_small_tree_into_core(
+            &inner.plan,
+            core,
+            start_base,
+            end,
+            ref_events,
+        ) {
+            Ok(Some(word)) => word,
+            Ok(None) => return Ok(None),
+            Err(()) => {
+                return Err(RegionSetFragmentInstallFailure {
+                    rejection: RegionSetFragmentInstallRejection::OwnerStorageInvariant,
+                    retirement_incident: false,
+                });
+            }
+        };
         let report = RegionSetFragmentInstallReport {
             imported_allocation_words: semantic_words,
             exported_roots: 1,
@@ -1326,6 +870,497 @@ impl RegionSetOwner {
         };
         Ok(Some((exported, report)))
     }
+}
+
+pub(super) fn try_build_portable_small_tree_plan(
+    source: &LiveB5Source<'_>,
+    root: ExecutionWord,
+) -> Option<PortableSmallTreePlan> {
+    let mut nodes = [PortableSmallNode::Nil; MAX_PORTABLE_SMALL_NODES];
+    let mut child_indices = [0u8; MAX_PORTABLE_SMALL_CHILDREN];
+    let mut refs = [LocalRefPayload::EMPTY; MAX_PORTABLE_SMALL_REFS];
+    let mut node_len = 0usize;
+    let mut child_len = 0usize;
+    let mut ref_len = 0usize;
+    let mut physical_words = 0usize;
+    let mut semantic_words = 0usize;
+    let mut constructed_objects = 0usize;
+
+    let mut visited_direct = [0u64; MAX_PORTABLE_SMALL_NODES];
+    let mut visited_len = 0usize;
+
+    let mut stack = [DetachFrame::FinishCons; MAX_PORTABLE_SMALL_NODES * 2 + 1];
+    let mut stack_len = 1usize;
+    stack[0] = DetachFrame::Visit(root);
+
+    let mut val_stack = [0u8; MAX_PORTABLE_SMALL_NODES];
+    let mut val_len = 0usize;
+
+    while stack_len > 0 {
+        stack_len -= 1;
+        match stack[stack_len] {
+            DetachFrame::Visit(word) => match word.decode().ok()? {
+                DecodedExecutionWord::Nil => {
+                    if node_len >= MAX_PORTABLE_SMALL_NODES || val_len >= MAX_PORTABLE_SMALL_NODES {
+                        return None;
+                    }
+                    nodes[node_len] = PortableSmallNode::Nil;
+                    val_stack[val_len] = node_len as u8;
+                    node_len += 1;
+                    val_len += 1;
+                }
+                DecodedExecutionWord::EmptyTuple => {
+                    if node_len >= MAX_PORTABLE_SMALL_NODES || val_len >= MAX_PORTABLE_SMALL_NODES {
+                        return None;
+                    }
+                    nodes[node_len] = PortableSmallNode::EmptyTuple;
+                    val_stack[val_len] = node_len as u8;
+                    node_len += 1;
+                    val_len += 1;
+                }
+                DecodedExecutionWord::Small(value) => {
+                    if node_len >= MAX_PORTABLE_SMALL_NODES || val_len >= MAX_PORTABLE_SMALL_NODES {
+                        return None;
+                    }
+                    nodes[node_len] = PortableSmallNode::Small(value);
+                    val_stack[val_len] = node_len as u8;
+                    node_len += 1;
+                    val_len += 1;
+                }
+                DecodedExecutionWord::Atom(index) => {
+                    if node_len >= MAX_PORTABLE_SMALL_NODES
+                        || val_len >= MAX_PORTABLE_SMALL_NODES
+                        || crate::atom_registry::resolve(index).is_none()
+                    {
+                        return None;
+                    }
+                    nodes[node_len] = PortableSmallNode::Atom(index);
+                    val_stack[val_len] = node_len as u8;
+                    node_len += 1;
+                    val_len += 1;
+                }
+                DecodedExecutionWord::LocalPid { id, serial } => {
+                    if id >= (1 << 28)
+                        || node_len >= MAX_PORTABLE_SMALL_NODES
+                        || val_len >= MAX_PORTABLE_SMALL_NODES
+                    {
+                        return None;
+                    }
+                    nodes[node_len] = PortableSmallNode::LocalPid { id, serial };
+                    val_stack[val_len] = node_len as u8;
+                    node_len += 1;
+                    val_len += 1;
+                }
+                DecodedExecutionWord::Direct(reference) => {
+                    let (space, start, kind) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .ok()?;
+                    let space_bit = match space {
+                        DirectSpace::Young => 0u64,
+                        DirectSpace::Old => 1u64 << 63,
+                    };
+                    let visit_key = space_bit | (u64::try_from(start).ok()?);
+                    if visited_direct[..visited_len].contains(&visit_key)
+                        || visited_len >= MAX_PORTABLE_SMALL_NODES
+                    {
+                        return None;
+                    }
+                    visited_direct[visited_len] = visit_key;
+                    visited_len += 1;
+
+                    if DirectMapAllocationView::at(source, space, start)
+                        .ok()?
+                        .is_some()
+                    {
+                        return None;
+                    }
+                    let end = collection::direct_object_end(source, space, start).ok()?;
+                    if kind == DirectKind::Cons {
+                        if end != start + 2 {
+                            return None;
+                        }
+                        physical_words = physical_words.checked_add(2)?;
+                        semantic_words = semantic_words.checked_add(2)?;
+                        constructed_objects = constructed_objects.checked_add(1)?;
+                        if physical_words > MAX_PORTABLE_SMALL_COPY_WORDS
+                            || semantic_words > MAX_PORTABLE_SMALL_COPY_WORDS
+                            || stack_len + 3 > stack.len()
+                        {
+                            return None;
+                        }
+                        let head = source.word(space, start).ok()?.decode_execution().ok()?;
+                        let tail = source
+                            .word(space, start + 1)
+                            .ok()?
+                            .decode_execution()
+                            .ok()?;
+                        stack[stack_len] = DetachFrame::FinishCons;
+                        stack[stack_len + 1] = DetachFrame::Visit(tail);
+                        stack[stack_len + 2] = DetachFrame::Visit(head);
+                        stack_len += 3;
+                    } else {
+                        let ObjectStorageControl::Header(header) =
+                            source.word(space, start).ok()?.decode_control().ok()?
+                        else {
+                            return None;
+                        };
+                        match header.kind() {
+                            ObjectKind::Float => {
+                                let bits = source.direct_float_bits(space, start, header).ok()?;
+                                physical_words = physical_words.checked_add(2)?;
+                                semantic_words = semantic_words.checked_add(2)?;
+                                constructed_objects = constructed_objects.checked_add(1)?;
+                                if physical_words > MAX_PORTABLE_SMALL_COPY_WORDS
+                                    || semantic_words > MAX_PORTABLE_SMALL_COPY_WORDS
+                                    || node_len >= MAX_PORTABLE_SMALL_NODES
+                                    || val_len >= MAX_PORTABLE_SMALL_NODES
+                                {
+                                    return None;
+                                }
+                                nodes[node_len] = PortableSmallNode::FloatBits(bits);
+                                val_stack[val_len] = node_len as u8;
+                                node_len += 1;
+                                val_len += 1;
+                            }
+                            ObjectKind::Ref => {
+                                if ref_len >= MAX_PORTABLE_SMALL_REFS
+                                    || node_len >= MAX_PORTABLE_SMALL_NODES
+                                    || val_len >= MAX_PORTABLE_SMALL_NODES
+                                {
+                                    return None;
+                                }
+                                let payload =
+                                    source.direct_ref_payload(space, start, header).ok()?;
+                                physical_words =
+                                    physical_words.checked_add(payload.physical_words())?;
+                                semantic_words =
+                                    semantic_words.checked_add(payload.semantic_words())?;
+                                constructed_objects = constructed_objects.checked_add(1)?;
+                                if physical_words > MAX_PORTABLE_SMALL_COPY_WORDS
+                                    || semantic_words > MAX_PORTABLE_SMALL_COPY_WORDS
+                                {
+                                    return None;
+                                }
+                                refs[ref_len] = payload;
+                                nodes[node_len] = PortableSmallNode::LocalRef(ref_len as u8);
+                                val_stack[val_len] = node_len as u8;
+                                ref_len += 1;
+                                node_len += 1;
+                                val_len += 1;
+                            }
+                            ObjectKind::Tuple => {
+                                let arity = usize::try_from(header.payload_words()).ok()?;
+                                if start.checked_add(arity)?.checked_add(1)? != end {
+                                    return None;
+                                }
+                                if arity == 0 {
+                                    if node_len >= MAX_PORTABLE_SMALL_NODES
+                                        || val_len >= MAX_PORTABLE_SMALL_NODES
+                                    {
+                                        return None;
+                                    }
+                                    nodes[node_len] = PortableSmallNode::EmptyTuple;
+                                    val_stack[val_len] = node_len as u8;
+                                    node_len += 1;
+                                    val_len += 1;
+                                } else {
+                                    if arity > MAX_PORTABLE_SMALL_CHILDREN
+                                        || stack_len + 1 + arity > stack.len()
+                                    {
+                                        return None;
+                                    }
+                                    physical_words = physical_words.checked_add(arity + 1)?;
+                                    semantic_words = semantic_words.checked_add(arity + 1)?;
+                                    constructed_objects = constructed_objects.checked_add(1)?;
+                                    if physical_words > MAX_PORTABLE_SMALL_COPY_WORDS
+                                        || semantic_words > MAX_PORTABLE_SMALL_COPY_WORDS
+                                    {
+                                        return None;
+                                    }
+                                    stack[stack_len] = DetachFrame::FinishTuple {
+                                        arity: u8::try_from(arity).ok()?,
+                                    };
+                                    stack_len += 1;
+                                    for field_idx in (0..arity).rev() {
+                                        let child = source
+                                            .word(space, start + 1 + field_idx)
+                                            .ok()?
+                                            .decode_execution()
+                                            .ok()?;
+                                        stack[stack_len] = DetachFrame::Visit(child);
+                                        stack_len += 1;
+                                    }
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                DecodedExecutionWord::External(_) | DecodedExecutionWord::NonValue => {
+                    return None;
+                }
+            },
+            DetachFrame::FinishCons => {
+                if val_len < 2 || node_len >= MAX_PORTABLE_SMALL_NODES {
+                    return None;
+                }
+                let tail = val_stack[val_len - 1];
+                let head = val_stack[val_len - 2];
+                val_len -= 2;
+                nodes[node_len] = PortableSmallNode::Cons { head, tail };
+                val_stack[val_len] = node_len as u8;
+                node_len += 1;
+                val_len += 1;
+            }
+            DetachFrame::FinishTuple { arity } => {
+                let len = usize::from(arity);
+                if val_len < len
+                    || node_len >= MAX_PORTABLE_SMALL_NODES
+                    || child_len + len > MAX_PORTABLE_SMALL_CHILDREN
+                {
+                    return None;
+                }
+                let child_offset = child_len as u8;
+                let base = val_len - len;
+                child_indices[child_len..child_len + len]
+                    .copy_from_slice(&val_stack[base..val_len]);
+                child_len += len;
+                val_len = base;
+                nodes[node_len] = PortableSmallNode::Tuple {
+                    child_offset,
+                    arity,
+                };
+                val_stack[val_len] = node_len as u8;
+                node_len += 1;
+                val_len += 1;
+            }
+        }
+    }
+
+    if val_len != 1 || node_len == 0 {
+        return None;
+    }
+    let root_idx = val_stack[0];
+    Some(PortableSmallTreePlan {
+        nodes,
+        child_indices,
+        refs,
+        node_len: u8::try_from(node_len).ok()?,
+        child_len: u8::try_from(child_len).ok()?,
+        ref_len: u8::try_from(ref_len).ok()?,
+        root: root_idx,
+        physical_words: u8::try_from(physical_words).ok()?,
+        semantic_words: u8::try_from(semantic_words).ok()?,
+        constructed_objects: u8::try_from(constructed_objects).ok()?,
+    })
+}
+
+pub(super) fn install_portable_small_tree_into_core(
+    inner: &PortableSmallTreePlan,
+    core: &mut RegionSetCore,
+    start_base: usize,
+    end: usize,
+    mut ref_events: Option<&mut dyn FnMut([u32; 3])>,
+) -> Result<Option<ExecutionWord>, ()> {
+    let physical_words = usize::from(inner.physical_words);
+    let semantic_words = usize::from(inner.semantic_words);
+    let node_len = usize::from(inner.node_len);
+    if node_len == 0 || node_len > MAX_PORTABLE_SMALL_NODES || usize::from(inner.root) >= node_len {
+        return Ok(None);
+    }
+
+    // Pre-encode headers and scalar words before mutating `core.young`.
+    let mut prepared =
+        [PreparedNodeEncoding::Immediate(ExecutionWord::nil()); MAX_PORTABLE_SMALL_NODES];
+    for (idx, (slot, node)) in prepared
+        .iter_mut()
+        .zip(inner.nodes.iter().copied())
+        .enumerate()
+        .take(node_len)
+    {
+        *slot = match node {
+            PortableSmallNode::Nil => PreparedNodeEncoding::Immediate(ExecutionWord::nil()),
+            PortableSmallNode::EmptyTuple => {
+                PreparedNodeEncoding::Immediate(ExecutionWord::empty_tuple())
+            }
+            PortableSmallNode::Small(value) => {
+                let Ok(word) = ExecutionWord::small(value) else {
+                    return Ok(None);
+                };
+                PreparedNodeEncoding::Immediate(word)
+            }
+            PortableSmallNode::Atom(index) => {
+                let Ok(word) = ExecutionWord::atom(index) else {
+                    return Ok(None);
+                };
+                PreparedNodeEncoding::Immediate(word)
+            }
+            PortableSmallNode::LocalPid { id, serial } => {
+                let Ok(word) = ExecutionWord::local_pid(id, serial) else {
+                    return Ok(None);
+                };
+                PreparedNodeEncoding::Immediate(word)
+            }
+            PortableSmallNode::FloatBits(bits) => {
+                if !f64::from_bits(bits).is_finite() {
+                    return Ok(None);
+                }
+                let Ok(header) = ObjectStorageWord::header(ObjectKind::Float, 1) else {
+                    return Ok(None);
+                };
+                PreparedNodeEncoding::Float { header, bits }
+            }
+            PortableSmallNode::LocalRef(ref_idx) => {
+                let ref_idx = usize::from(ref_idx);
+                if ref_idx >= usize::from(inner.ref_len) {
+                    return Ok(None);
+                }
+                let payload = inner.refs[ref_idx];
+                let Ok(words) = payload.object_words() else {
+                    return Ok(None);
+                };
+                PreparedNodeEncoding::LocalRef {
+                    words,
+                    physical_words: payload.physical_words() as u8,
+                }
+            }
+            PortableSmallNode::Cons { head, tail } => {
+                if usize::from(head) >= idx || usize::from(tail) >= idx {
+                    return Ok(None);
+                }
+                PreparedNodeEncoding::Cons { head, tail }
+            }
+            PortableSmallNode::Tuple {
+                child_offset,
+                arity,
+            } => {
+                let offset = usize::from(child_offset);
+                let len = usize::from(arity);
+                if len == 0 || offset.saturating_add(len) > usize::from(inner.child_len) {
+                    return Ok(None);
+                }
+                for child_node in inner.child_indices[offset..offset + len].iter().copied() {
+                    if usize::from(child_node) >= idx {
+                        return Ok(None);
+                    }
+                }
+                let Ok(header) = ObjectStorageWord::header(ObjectKind::Tuple, u64::from(arity))
+                else {
+                    return Ok(None);
+                };
+                PreparedNodeEncoding::Tuple {
+                    header,
+                    child_offset,
+                    arity,
+                }
+            }
+        };
+    }
+
+    let mut built_words = [ExecutionWord::nil(); MAX_PORTABLE_SMALL_NODES];
+    let mut cursor = start_base;
+    for idx in 0..node_len {
+        built_words[idx] = match prepared[idx] {
+            PreparedNodeEncoding::Immediate(word) => word,
+            PreparedNodeEncoding::Float { header, bits } => {
+                core.young.words[cursor] = header;
+                core.young.words[cursor + 1] = ObjectStorageWord::from_raw(bits);
+                let Ok(word) = write_young_direct_metadata(
+                    core,
+                    cursor,
+                    2,
+                    DirectStartShape::Boxed,
+                    DirectKind::Boxed,
+                ) else {
+                    return Err(());
+                };
+                cursor += 2;
+                word
+            }
+            PreparedNodeEncoding::LocalRef {
+                words,
+                physical_words: ref_words,
+            } => {
+                let ref_words = usize::from(ref_words);
+                core.young.words[cursor..cursor + ref_words].copy_from_slice(&words[..ref_words]);
+                let Ok(word) = write_young_direct_metadata(
+                    core,
+                    cursor,
+                    ref_words,
+                    DirectStartShape::Boxed,
+                    DirectKind::Boxed,
+                ) else {
+                    return Err(());
+                };
+                cursor += ref_words;
+                if let Some(visit) = ref_events.as_deref_mut()
+                    && let PortableSmallNode::LocalRef(ref_idx) = inner.nodes[idx]
+                {
+                    let ids = inner.refs[usize::from(ref_idx)].ids();
+                    let len = ids.len().min(3);
+                    let mut event = [0u32; 3];
+                    event[..len].copy_from_slice(&ids[..len]);
+                    visit(event);
+                }
+                word
+            }
+            PreparedNodeEncoding::Cons { head, tail } => {
+                core.young.words[cursor] =
+                    ObjectStorageWord::execution(built_words[usize::from(head)]);
+                core.young.words[cursor + 1] =
+                    ObjectStorageWord::execution(built_words[usize::from(tail)]);
+                let Ok(word) = write_young_direct_metadata(
+                    core,
+                    cursor,
+                    2,
+                    DirectStartShape::Cons,
+                    DirectKind::Cons,
+                ) else {
+                    return Err(());
+                };
+                cursor += 2;
+                word
+            }
+            PreparedNodeEncoding::Tuple {
+                header,
+                child_offset,
+                arity,
+            } => {
+                let offset = usize::from(child_offset);
+                let len = usize::from(arity);
+                let total = len + 1;
+                core.young.words[cursor] = header;
+                for (slot, child_node) in inner.child_indices[offset..offset + len]
+                    .iter()
+                    .copied()
+                    .enumerate()
+                {
+                    core.young.words[cursor + 1 + slot] =
+                        ObjectStorageWord::execution(built_words[usize::from(child_node)]);
+                }
+                let Ok(word) = write_young_direct_metadata(
+                    core,
+                    cursor,
+                    total,
+                    DirectStartShape::Boxed,
+                    DirectKind::Boxed,
+                ) else {
+                    return Err(());
+                };
+                cursor += total;
+                word
+            }
+        };
+    }
+    debug_assert_eq!(cursor, end);
+    if physical_words > 0 {
+        core.descriptor.young_len = end;
+        core.add_heap_word_stock(RegionSetHeapWordObservation {
+            young_words: semantic_words,
+            ..RegionSetHeapWordObservation::default()
+        });
+    }
+    Ok(Some(built_words[usize::from(inner.root)]))
 }
 
 #[cfg(test)]

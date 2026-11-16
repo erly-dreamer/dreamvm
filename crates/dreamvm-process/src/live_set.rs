@@ -14,7 +14,7 @@
 //! update; callers must not use this boolean as a synchronization barrier.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard, Weak};
 
 use dreamvm_term::{Pid, VmIdentityDomain};
@@ -368,6 +368,7 @@ struct ArrivalCell {
     key: LocalLivePidKey,
     owner: Weak<ProcessPublication>,
     mailbox_mode: AtomicU8,
+    fast_route: AtomicU32,
 
     /// Installed lazily by the first selected cross-owner arrival.
     ingress: OnceLock<Arc<ArrivalIngress>>,
@@ -466,6 +467,63 @@ impl MailboxModeCell {
 }
 
 impl ArrivalCell {
+    const FAST_PHASE_MASK: u32 = 0b111;
+    const FAST_EPOCH_SHIFT: u32 = 3;
+    const FAST_EPOCH_MAX: u32 = (1 << 13) - 1;
+    const FAST_HOME_SHIFT: u32 = 16;
+
+    #[inline]
+    fn sync_fast_route(&self, state: &ArrivalState) {
+        let packed = match self.decode(state) {
+            Ok(DecodedArrival {
+                phase: phase @ (ArrivalPhase::PendingSpawn | ArrivalPhase::Active),
+                epoch,
+                home,
+                destination: None,
+                source_phase: None,
+            }) if epoch.0 > 0 && epoch.0 <= Self::FAST_EPOCH_MAX => {
+                let phase_tag = match (phase, home) {
+                    (ArrivalPhase::PendingSpawn, None) => 1_u32,
+                    (ArrivalPhase::Active, None) => 2_u32,
+                    (ArrivalPhase::PendingSpawn, Some(_)) => 3_u32,
+                    (ArrivalPhase::Active, Some(_)) => 4_u32,
+                    _ => unreachable!(),
+                };
+                phase_tag
+                    | (epoch.0 << Self::FAST_EPOCH_SHIFT)
+                    | (u32::from(home.unwrap_or(0)) << Self::FAST_HOME_SHIFT)
+            }
+            _ => 0,
+        };
+        self.fast_route.store(packed, Ordering::Release);
+    }
+
+    #[inline]
+    fn try_decode_fast(&self) -> Option<DecodedArrival> {
+        let raw = self.fast_route.load(Ordering::Acquire);
+        let phase_tag = raw & Self::FAST_PHASE_MASK;
+        if phase_tag == 0 {
+            return None;
+        }
+        let epoch =
+            RouteEpoch::checked((raw >> Self::FAST_EPOCH_SHIFT) & Self::FAST_EPOCH_MAX).ok()?;
+        let raw_home = (raw >> Self::FAST_HOME_SHIFT) as u16;
+        let (phase, home) = match phase_tag {
+            1 => (ArrivalPhase::PendingSpawn, None),
+            2 => (ArrivalPhase::Active, None),
+            3 => (ArrivalPhase::PendingSpawn, Some(raw_home)),
+            4 => (ArrivalPhase::Active, Some(raw_home)),
+            _ => return None,
+        };
+        Some(DecodedArrival {
+            phase,
+            epoch,
+            home,
+            destination: None,
+            source_phase: None,
+        })
+    }
+
     fn decode(&self, state: &ArrivalState) -> Result<DecodedArrival, ArrivalStateError> {
         let producer_present = state.control.decode()?.home.is_some();
         state.decode(producer_present)
@@ -779,6 +837,7 @@ impl ProcessPublication {
             key,
             owner: Arc::downgrade(self),
             mailbox_mode: AtomicU8::new(0),
+            fast_route: AtomicU32::new(0),
 
             ingress: OnceLock::new(),
             state: RwLock::new(ArrivalState::reserved()),
@@ -856,6 +915,7 @@ impl ProcessPublication {
             ArrivalPhase::Reserved | ArrivalPhase::Closing | ArrivalPhase::Dead => return None,
         };
 
+        cell.sync_fast_route(&state);
         let ingress = cell.ingress().cloned();
         drop(state);
         drop(guard);
@@ -963,6 +1023,9 @@ impl ProcessPublication {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cell = guard.entries.get(&key)?.live()?;
+        if cell.try_decode_fast().is_some() {
+            return Some(cell.generation);
+        }
         let state = cell
             .state
             .read()
@@ -1034,17 +1097,18 @@ impl ProcessPublication {
         else {
             return Ok(None);
         };
-        let state = cell
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let decoded = cell
-            .decode(&state)
-            .map_err(|_| PidMigrationError::CorruptState)?;
-        if !decoded.phase.is_live() {
-            return Ok(None);
+        if cell.try_decode_fast().is_none() {
+            let state = cell
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let decoded = cell
+                .decode(&state)
+                .map_err(|_| PidMigrationError::CorruptState)?;
+            if !decoded.phase.is_live() {
+                return Ok(None);
+            }
         }
-        drop(state);
         Ok(Some(PreparedResidentSendCopyAcceptance(MailboxModeCell(
             cell,
         ))))
@@ -1078,16 +1142,18 @@ impl ProcessPublication {
             .and_then(PublicationEntry::live)
             .cloned()
             .ok_or(PidMigrationError::NotLive)?;
-        let state = cell
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let decoded = cell
-            .decode(&state)
-            .map_err(|_| PidMigrationError::CorruptState)?;
+        let decoded = if let Some(fast) = cell.try_decode_fast() {
+            fast
+        } else {
+            let state = cell
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cell.decode(&state)
+                .map_err(|_| PidMigrationError::CorruptState)?
+        };
         let phase = decoded_route_phase(decoded)?;
 
-        drop(state);
         #[cfg(feature = "test-observability")]
         self.lifecycle_counters
             .increment(&self.lifecycle_counters.lookup_pin_acquisitions);
@@ -1217,6 +1283,7 @@ impl ProcessPublication {
             state.source_phase = Some(source_phase);
             state.clear_route();
             state.close_claimed = false;
+            cell.sync_fast_route(&state);
             drop(state);
             drop(guard);
 
@@ -1247,6 +1314,7 @@ impl ProcessPublication {
             .with_phase(ArrivalPhase::Moving);
         state.moving_destination = destination;
         state.source_phase = Some(source_phase);
+        cell.sync_fast_route(&state);
         drop(state);
         drop(guard);
         Ok(StartedRouteMigration {
@@ -1545,6 +1613,7 @@ impl ClosingProcessPublication {
         state.close_claimed = false;
         state.cleanup_complete = true;
         state.control = state.control.with_phase(ArrivalPhase::Dead);
+        self.cell.sync_fast_route(&state);
         drop(state);
         let replaced = guard.entries.insert(
             self.key,
@@ -1592,6 +1661,7 @@ impl Drop for ClosingProcessPublication {
             .is_ok_and(|decoded| matches!(decoded.phase, ArrivalPhase::Closing))
         {
             state.close_claimed = false;
+            self.cell.sync_fast_route(&state);
         }
     }
 }
@@ -1769,12 +1839,7 @@ impl Drop for ResolvedRoute {
 impl ResolvedRoute {
     /// Observe an existing ingress without installing or claiming one.
     pub(crate) fn has_staged_arrival(&self) -> Result<bool, PidMigrationError> {
-        let state = self
-            .cell
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.validate_ingress_route(&state)?;
+        self.revalidate_current()?;
         Ok(self
             .cell
             .ingress()
@@ -1785,12 +1850,7 @@ impl ResolvedRoute {
         // The installed ingress never changes. Returning it still requires a
         // coherent live-route check, but does not mutate the arrival cell.
         if let Some(ingress) = self.cell.ingress() {
-            let state = self
-                .cell
-                .state
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.validate_ingress_route(&state)?;
+            self.revalidate_current()?;
             return Ok(Arc::clone(ingress));
         }
         let state = self
@@ -1820,6 +1880,19 @@ impl ResolvedRoute {
     /// directory can retire or replace it, so a retained observation that still
     /// matches its cell is still the directory's route for the PID.
     pub(crate) fn revalidate_current(&self) -> Result<(), PidMigrationError> {
+        if self.cell.generation != self.generation {
+            return Err(PidMigrationError::StaleGeneration);
+        }
+        if let Some(decoded) = self.cell.try_decode_fast() {
+            if decoded.epoch != self.epoch {
+                return Err(PidMigrationError::StaleEpoch);
+            }
+            let current_phase = decoded_route_phase(decoded)?;
+            if current_phase != self.phase {
+                return Err(PidMigrationError::NotActive);
+            }
+            return Ok(());
+        }
         let state = self
             .cell
             .state
@@ -2103,6 +2176,7 @@ impl GenerationCellClaim {
         assert_eq!(decoded.home, self.home);
         assert!(PublicationPhase::from_arrival(decoded.phase).is_some());
         state.control = state.control.with_epoch(RouteEpoch(u32::MAX));
+        self.cell.sync_fast_route(&state);
         self.epoch = RouteEpoch(u32::MAX);
     }
 }
@@ -2168,6 +2242,7 @@ impl PreparedInitialRoute<'_> {
         assert!(decoded.home.is_none());
 
         state.install_route(self.home);
+        self.cell.sync_fast_route(&state);
     }
 }
 
@@ -2186,6 +2261,7 @@ impl PreparedRouteMigrationActivation<'_> {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.finish_movement(self.expected.destination, self.expected.source_phase);
+        self.cell.sync_fast_route(&state);
     }
 }
 
@@ -2204,6 +2280,7 @@ impl PreparedRouteMigrationRestoration<'_> {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.finish_movement(self.expected.source, self.expected.source_phase);
+        self.cell.sync_fast_route(&state);
     }
 }
 
@@ -2257,6 +2334,7 @@ impl PreparedPendingSpawnActivation<'_> {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.control = state.control.with_phase(ArrivalPhase::Active);
+        self.cell.sync_fast_route(&state);
     }
 }
 
@@ -2363,6 +2441,7 @@ impl PreparedProcessPublication {
             state.install_route(home);
         }
         state.control = state.control.with_phase(phase);
+        self.cell.sync_fast_route(&state);
         self.generation_claim = Some(GenerationCellClaim {
             cell: Arc::clone(&self.cell),
             epoch: RouteEpoch::INITIAL,
@@ -2876,6 +2955,7 @@ impl LiveSet {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.control = state.control.with_epoch(epoch);
+        cell.sync_fast_route(&state);
     }
 
     #[cfg(test)]
@@ -2928,6 +3008,7 @@ impl LiveSet {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .control = ArrivalControl(raw);
+        cell.fast_route.store(0, Ordering::Release);
     }
 
     #[cfg(test)]

@@ -210,6 +210,9 @@ fresh cons-tail links, so a caught copy failure cannot publish a partial list.
 
 Fitting nonmoving construction validates the source cohort and prepares every
 word, typed record, output and fallible reservation before publishing the tail.
+On-heap same-VM resident message copies of small immediate, tuple, cons, finite
+float, and local-reference trees encode directly into the destination Young tail
+without opening a general segment cursor.
 Existing roots and publication identity remain unchanged. The scalar tuple
 cursor accepts only ordinary Heap builds. Incoming tuples retain their
 strict original Heap/Fragment placement through generic tail staging, including

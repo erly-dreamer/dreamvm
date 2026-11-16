@@ -2945,6 +2945,8 @@ impl Scheduler {
         )
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn drive_code_operations(&mut self) {
         self.cancel_code_operation_if_needed();
         self.drain_code_operation_preparations();

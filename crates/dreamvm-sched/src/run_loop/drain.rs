@@ -3047,7 +3047,17 @@ impl Scheduler {
     ///
     /// The inbox uses a short critical section to swap out the pending batch.
     /// Event handling happens after the lock has been released.
+    #[inline]
     pub(super) fn drain_dist_inbox(&mut self) {
+        if self.io.dist_inbox_rx.is_empty() {
+            return;
+        }
+        self.drain_dist_inbox_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_dist_inbox_slow(&mut self) {
         if let Some(event) = self.io.dist_inbox_rx.take_front()
             && let Err(event) = self.apply_selected_dist_event(event)
         {
@@ -3074,13 +3084,23 @@ impl Scheduler {
     /// runs) resolve a trapped process's reply slot, and the slot's earlier
     /// `resume_completed_traps` pass has already run by the time they do.
     pub(super) fn drain_scheduler_inbox(&mut self) -> bool {
+        const ARRIVAL_NOTICE_BATCH_BOUND: usize = 64;
+
         let mut applied = false;
 
-        if let Some(notice) = self.io.arrival_inbox_rx.take_front() {
-            applied = true;
+        for _ in 0..ARRIVAL_NOTICE_BATCH_BOUND {
+            let Some(notice) = self.io.arrival_inbox_rx.take_front() else {
+                break;
+            };
             #[cfg(feature = "test-observability")]
             self.work_observation.record_cross_home_process_signal();
-            self.apply_arrival_notice(notice);
+            if !self.apply_arrival_notice(notice) {
+                break;
+            }
+            applied = true;
+        }
+        if !self.io.arrival_inbox_rx.is_empty() {
+            self.io.doorbell.ring();
         }
         if let Some(signal) = self.io.routed_pid_inbox_rx.take_front() {
             applied = true;
@@ -3102,19 +3122,19 @@ impl Scheduler {
         applied
     }
 
-    fn apply_arrival_notice(&mut self, notice: dreamvm_process::ArrivalWakeNotice) {
+    fn apply_arrival_notice(&mut self, notice: dreamvm_process::ArrivalWakeNotice) -> bool {
         let notice = match self.kernel.state().re_resolve_pid_route(notice.route()) {
             PidRouteRelation::Current => notice,
             PidRouteRelation::Superseded { current } => match notice.restamp(current) {
                 Ok(notice) => notice,
                 Err(notice) => {
                     self.io.arrival_inbox_rx.restore_front(notice);
-                    return;
+                    return false;
                 }
             },
             PidRouteRelation::UnexpectedMoving => {
                 self.io.arrival_inbox_rx.restore_front(notice);
-                return;
+                return false;
             }
             PidRouteRelation::NotLive
             | PidRouteRelation::StaleGeneration
@@ -3122,12 +3142,12 @@ impl Scheduler {
             | PidRouteRelation::FutureEpoch
             | PidRouteRelation::CorruptTransition => {
                 self.retire_arrival_notice(notice);
-                return;
+                return true;
             }
         };
         let Some(home) = Self::resolved_route_home(notice.route()) else {
             self.io.arrival_inbox_rx.restore_front(notice);
-            return;
+            return false;
         };
         if self
             .kernel
@@ -3141,23 +3161,25 @@ impl Scheduler {
                 .repost_arrival_notice_recovering(home, notice)
             {
                 self.io.arrival_inbox_rx.restore_front(notice);
+                return false;
             }
-            return;
+            return true;
         }
         if !self.kernel.contains_resident(notice.route().key().pid()) {
             self.io.arrival_inbox_rx.restore_front(notice);
-            return;
+            return false;
         }
         let claim = match notice.into_owner_claim_recover() {
             Ok(claim) => claim,
             Err(notice) => {
                 self.io.arrival_inbox_rx.restore_front(notice);
-                return;
+                return false;
             }
         };
         self.kernel.with_resident_owner(|owner| {
             dreamvm_process::ResidentOwner::commit_arrival_owner_claim(owner, claim)
         });
+        true
     }
 
     fn retire_arrival_notice(&mut self, notice: dreamvm_process::ArrivalWakeNotice) {
@@ -4178,6 +4200,7 @@ impl Scheduler {
     /// Host drive tasks cannot hold mutable resident state. Each queued
     /// effect is therefore applied here at the slot boundary, before dequeue.
     /// The channel is non-blocking when no host work is pending.
+    #[inline(never)]
     pub(super) fn drain_host_ops(&mut self) {
         {
             let mut external_taken = 0usize;
@@ -4327,10 +4350,16 @@ impl Scheduler {
     /// [`HostOp`] is applied by [`Self::drain_host_ops`]. This runs alongside the
     /// host-op drain in the slot prologue and is a no-op when no native driver
     /// is installed.
+    #[inline]
     pub(super) fn drive_rust_hosts(&mut self) {
         if self.kernel.native_drivers_are_empty() {
             return;
         }
+        self.drive_rust_hosts_slow();
+    }
+
+    #[inline(never)]
+    fn drive_rust_hosts_slow(&mut self) {
         let pending_work_defaults = self.kernel.state().cached_pending_work_defaults();
         let queue_checks_armed =
             !pending_work_defaults.is_empty() || self.kernel.has_pending_work_limited_residents();
@@ -4411,6 +4440,7 @@ impl Scheduler {
     }
 
     /// Drive device mailboxes after their staged arrivals have been folded.
+    #[inline(never)]
     pub(super) fn drive_file_devices(&mut self) {
         let ledger = &mut self.drive_ledger;
         let _service_progressed =
@@ -4481,6 +4511,7 @@ impl Scheduler {
     /// factory panic becomes [`crate::ChildFactoryPanic`] for the waiting host;
     /// it does not unwind through the scheduler thread. Reap requests cancel a
     /// pending fiber bootstrap before terminating the unclaimed child.
+    #[inline(never)]
     pub(super) fn drain_spawn_child_requests(&mut self) {
         let cleanup = std::cell::OnceCell::new();
         loop {
@@ -4831,6 +4862,7 @@ impl Scheduler {
     /// A query routed to another owner leaves this scheduler's batch. Node-wide
     /// query variants perform their own sibling fan-out and merge. A dropped
     /// reply receiver is benign because the caller no longer needs the answer.
+    #[inline(never)]
     pub(super) fn drain_substrate_queries(&mut self) {
         for mut query in self.kernel.take_queries() {
             if let Some(pid) = query.process_target().filter(|pid| {
@@ -15210,6 +15242,7 @@ impl Scheduler {
         }
     }
 
+    #[inline(never)]
     pub(crate) fn deliver_async_io_messages(&mut self) {
         self.deliver_selected_pg_notifications();
 

@@ -151,13 +151,15 @@ BEAM residents retain that Task. Exit removes stale membership and execution.
 
 `PendingSpawn` is the public pre-task BEAM state. It owns a detached intent
 and can receive suspend/resume before activation. Untraced local spawns whose
-argument list has up to eight elements and at most one compound value project
-inline immediates directly and detach only that single compound element without
-copying the outer list spine; synchronous un-emitted spawn replies construct
+argument list has up to eight elements project inline immediates, local PIDs,
+and resident zero-environment local closures directly without Fragment sealing,
+or detach at most one general compound element without copying the outer list
+spine; synchronous un-emitted spawn replies construct
 their PID, reference, or `{Pid, Ref}` tuple directly in the caller's Young tail
 when capacity permits, and immediate completed returns materialize on their
-completion turn without opening a root-inventory pass. Multi-scheduler homes briefly
-spin-poll their doorbell before parking when sibling schedulers are online.
+completion turn without opening a root-inventory pass. Multi-scheduler homes
+drain bounded arrival-notice bursts per slot and briefly spin-poll their
+doorbell before parking when sibling schedulers are online.
 Activation installs the Task
 and queue membership atomically: Created/Runnable become runnable, while
 Suspended remains parked. A wake cannot fabricate a queue seat before a Task

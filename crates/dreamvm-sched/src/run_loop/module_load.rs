@@ -425,7 +425,17 @@ impl Scheduler {
     }
 
     /// Apply off-thread preparation results under scheduler ownership.
+    #[inline]
     pub(super) fn drain_autoload_preparations(&mut self) {
+        if self.io.autoload_rx.is_empty() {
+            return;
+        }
+        self.drain_autoload_preparations_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_autoload_preparations_slow(&mut self) {
         for prepared in self.io.autoload_rx.drain() {
             let current = self
                 .env

@@ -1088,7 +1088,7 @@ pub(crate) struct SelectedBeamBirthSource {
     pub(crate) request_ref: Option<dreamvm_term::Ref>,
     pub(crate) group_leader: Pid,
     pub(crate) trace_flags: Option<u32>,
-    pub(crate) arguments: Vec<OwnedTerm>,
+    pub(crate) arguments: dreamvm_process::SpawnIntentArgs,
     pub(crate) monitor_tag: Option<OwnedTerm>,
     pub(crate) seq_trace: Option<crate::resident_store::PendingBeamSeqTrace>,
 }

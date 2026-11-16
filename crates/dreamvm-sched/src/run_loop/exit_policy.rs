@@ -1125,6 +1125,7 @@ impl Scheduler {
     }
 
     /// Drive one bounded FIFO pass over due selected owner-exit retries.
+    #[inline]
     pub(super) fn drain_pending_selected_owner_exits(
         &mut self,
     ) -> Option<(Option<RunResult>, super::PostBeamSlotEffect)> {
@@ -1132,6 +1133,15 @@ impl Scheduler {
         if candidates == 0 {
             return None;
         }
+        self.drain_pending_selected_owner_exits_slow(candidates)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_pending_selected_owner_exits_slow(
+        &mut self,
+        candidates: usize,
+    ) -> Option<(Option<RunResult>, super::PostBeamSlotEffect)> {
         let now = dreamvm_timer::now_ms();
         let mut active_completion = None;
         for _ in 0..candidates {

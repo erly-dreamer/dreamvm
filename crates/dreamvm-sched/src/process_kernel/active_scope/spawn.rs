@@ -1014,6 +1014,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .as_ref()
             .is_none_or(|vm| !vm.has_active_spawn_trace_sessions())
             && self.process().flags.effective_trace_flags() == 0;
+        let identity_domain = self.context.state.identity_domain();
         let arguments = if trace_idle
             && !self.process().has_selected_seq_trace_token()
             && let Ok(args_word) = task
@@ -1024,6 +1025,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &mut task.interp,
                     heap_scope,
                     term_lease,
+                    identity_domain,
                     args_word,
                     request.arity,
                 ) {
@@ -1035,7 +1037,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 term_lease,
                 request.args_argument,
             )?;
-            selected_local_spawn_arguments(arguments, request.arity)?
+            dreamvm_process::SpawnIntentArgs::Owned(selected_local_spawn_arguments(
+                arguments,
+                request.arity,
+            )?)
         };
         let monitor_tag = if let Some(path) = request.monitor.and_then(|monitor| monitor.tag_path) {
             let options_argument = request.options_argument.ok_or(Failure::Dispatch)?;
@@ -1607,26 +1612,35 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             self.process().prepare_selected_seq_trace_spawn().is_some()
         };
         let (arguments, trace_arguments) = if ordinary_routes.is_empty() && !seq_active {
-            let args_word = task.interp.direct_bif_argument_word(call, args_argument)?;
-            if let Some(fast_args) =
-                crate::process_kernel::introspect::try_fast_local_spawn_arguments(
-                    &mut task.interp,
-                    heap_scope,
-                    term_lease,
-                    args_word,
-                    arity,
+            if remote.is_some() {
+                (
+                    dreamvm_process::SpawnIntentArgs::Fast(dreamvm_process::FastSpawnArgs::empty()),
+                    None,
                 )
-            {
-                (fast_args, None)
             } else {
-                let source = task.interp.detach_direct_process_bif_argument(
-                    call,
-                    heap_scope,
-                    term_lease,
-                    args_argument,
-                )?;
-                let args = selected_local_spawn_arguments(source, arity)?;
-                (args, None)
+                let args_word = task.interp.direct_bif_argument_word(call, args_argument)?;
+                let identity_domain = self.context.state.identity_domain();
+                if let Some(fast_args) =
+                    crate::process_kernel::introspect::try_fast_local_spawn_arguments(
+                        &mut task.interp,
+                        heap_scope,
+                        term_lease,
+                        identity_domain,
+                        args_word,
+                        arity,
+                    )
+                {
+                    (fast_args, None)
+                } else {
+                    let source = task.interp.detach_direct_process_bif_argument(
+                        call,
+                        heap_scope,
+                        term_lease,
+                        args_argument,
+                    )?;
+                    let args = selected_local_spawn_arguments(source, arity)?;
+                    (dreamvm_process::SpawnIntentArgs::Owned(args), None)
+                }
             }
         } else {
             let source = task.interp.detach_direct_process_bif_argument(
@@ -1637,7 +1651,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             )?;
             let trace_arguments = Some(source.clone());
             let args = selected_local_spawn_arguments(source, arity)?;
-            (args, trace_arguments)
+            (
+                dreamvm_process::SpawnIntentArgs::Owned(args),
+                trace_arguments,
+            )
         };
         let seq_options = if seq_active && let Some(argument) = options_argument {
             Some(
@@ -1701,7 +1718,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let function_index = atom_table
             .intern(function.as_str())
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        let mut intent = Some(dreamvm_process::SpawnIntent::resident_mfa(
+        let mut intent = Some(dreamvm_process::SpawnIntent::resident_mfa_args(
             module_index,
             function_index,
             arguments,

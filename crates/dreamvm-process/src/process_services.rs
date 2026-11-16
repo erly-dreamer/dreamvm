@@ -175,7 +175,7 @@ pub(crate) fn local_node(identity_domain: &VmIdentityDomain) -> erly_symbols::At
 }
 
 pub(crate) fn is_local_node(identity_domain: &VmIdentityDomain, node: &erly_symbols::Atom) -> bool {
-    node == &local_node(identity_domain)
+    identity_domain.is_wire_node(node)
 }
 
 pub(crate) fn canonical_local_pid(identity_domain: &VmIdentityDomain, pid: &Pid) -> Option<Pid> {

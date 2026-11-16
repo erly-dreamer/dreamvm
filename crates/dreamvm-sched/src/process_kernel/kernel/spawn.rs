@@ -1073,6 +1073,195 @@ impl ProcessKernel {
             .claim_pending_beam_intent()
             .expect("an exact pending-spawn lease claims its current FIFO front");
         let intent = claim.take_intent();
+        if let dreamvm_process::SpawnIntent::FastMfa {
+            module: intent_module,
+            function: intent_function,
+            args: fast_args,
+        } = intent
+        {
+            if &intent_module != expected_module
+                || &intent_function != expected_function
+                || fast_args.len() != expected_arity
+            {
+                claim.restore_intent(dreamvm_process::SpawnIntent::FastMfa {
+                    module: intent_module,
+                    function: intent_function,
+                    args: fast_args,
+                });
+                drop(claim);
+                let _ = lease.restore_origin_pinned_activation(&activation);
+                return SelectedPendingBeamActivation::Stale;
+            }
+            let restored_status = claim.process().status.clone();
+            if !matches!(
+                restored_status,
+                ProcessStatus::Created | ProcessStatus::Runnable | ProcessStatus::Suspended
+            ) || claim.process().spawn_intent.is_some()
+            {
+                claim.restore_intent(dreamvm_process::SpawnIntent::FastMfa {
+                    module: intent_module,
+                    function: intent_function,
+                    args: fast_args,
+                });
+                drop(claim);
+                let _ = lease.restore_origin_pinned_activation(&activation);
+                return SelectedPendingBeamActivation::Stale;
+            }
+            let inherited = claim.take_seq_trace();
+            if inherited.is_none() && expected_arity <= 8 {
+                let build = claim.with_heap_scope_pinned_activation(
+                    &activation,
+                    |_process, mut heap_scope, _store| {
+                        let Some(mut interp) =
+                            dreamvm_interp::ProcessImpl::prepare_selected_spawn_in_term_scope(
+                                pid.clone(),
+                                &heap_scope,
+                                expected_arity,
+                            )
+                        else {
+                            return SelectedPendingBeamBuild::Retry;
+                        };
+                        let mut direct_words = [heap_scope.nil(); 8];
+                        for (slot, arg) in direct_words[..expected_arity]
+                            .iter_mut()
+                            .zip(fast_args.as_slice().iter())
+                        {
+                            *slot = match arg {
+                                dreamvm_process::FastSpawnArg::Nil => heap_scope.nil(),
+                                dreamvm_process::FastSpawnArg::EmptyTuple => {
+                                    heap_scope.empty_tuple()
+                                }
+                                dreamvm_process::FastSpawnArg::Small(val) => {
+                                    match heap_scope.small(*val) {
+                                        Ok(w) => w,
+                                        Err(_) => return SelectedPendingBeamBuild::Fatal,
+                                    }
+                                }
+                                dreamvm_process::FastSpawnArg::Atom(atom) => {
+                                    let Ok(atom_idx) = atom_table.intern(atom.as_str()) else {
+                                        return SelectedPendingBeamBuild::Fatal;
+                                    };
+                                    match heap_scope.atom(&atom_idx) {
+                                        Ok(w) => w,
+                                        Err(_) => return SelectedPendingBeamBuild::Fatal,
+                                    }
+                                }
+                                dreamvm_process::FastSpawnArg::LocalPid(local_pid) => {
+                                    match heap_scope.local_pid(local_pid) {
+                                        Ok(w) => w,
+                                        Err(_) => return SelectedPendingBeamBuild::Fatal,
+                                    }
+                                }
+                                dreamvm_process::FastSpawnArg::LocalZeroEnvFun(fun) => {
+                                    match heap_scope.try_alloc_local_fun(
+                                        dreamvm_term::LocalFunAllocationInput {
+                                            module: fun.module.clone(),
+                                            function: fun.function.clone(),
+                                            creator: fun.creator.clone(),
+                                            env: &[],
+                                            new_uniq: fun.new_uniq,
+                                            arity: fun.arity,
+                                            fun_label: fun.fun_label,
+                                            index: fun.index,
+                                            old_index: fun.old_index,
+                                            old_uniq: fun.old_uniq,
+                                        },
+                                    ) {
+                                        Ok(Some(w)) => w,
+                                        Ok(None)
+                                        | Err(
+                                            RegionSetTermBuildRejection::Allocation
+                                            | RegionSetTermBuildRejection::Capacity
+                                            | RegionSetTermBuildRejection::EncodeFenced,
+                                        ) => return SelectedPendingBeamBuild::Retry,
+                                        Err(_) => return SelectedPendingBeamBuild::Fatal,
+                                    }
+                                }
+                            };
+                        }
+                        interp
+                            .with_selected_spawn_argument_slots(expected_arity, |slots| {
+                                slots.copy_from_slice(&direct_words[..expected_arity]);
+                            })
+                            .expect(
+                                "selected spawn register capacity was reserved before source transit",
+                            );
+                        interp.ip = entry_ip;
+                        SelectedPendingBeamBuild::Ready {
+                            interp,
+                            literal_area_admissions:
+                                dreamvm_gc::ProcessLiteralAreaAdmissionCustody::Empty,
+                            retirement_incident: false,
+                        }
+                    },
+                );
+                return match build {
+                    SelectedPendingBeamBuild::Retry => {
+                        claim.restore_intent(dreamvm_process::SpawnIntent::FastMfa {
+                            module: intent_module,
+                            function: intent_function,
+                            args: fast_args,
+                        });
+                        drop(claim);
+                        let _ = lease.restore_origin_pinned_activation(&activation);
+                        SelectedPendingBeamActivation::Retry
+                    }
+                    SelectedPendingBeamBuild::Fatal => {
+                        drop(fast_args);
+                        claim.commit_taskless();
+                        lease.finish_parked_pinned_activation(&activation);
+                        SelectedPendingBeamActivation::Fatal
+                    }
+                    SelectedPendingBeamBuild::Ready {
+                        mut interp,
+                        literal_area_admissions,
+                        retirement_incident,
+                    } => {
+                        drop(fast_args);
+                        if let Some(callable) = callable {
+                            interp
+                                .seed_callable_dispatch_module(Arc::clone(&module), callable)
+                                .expect("fresh spawn retains its exact admitted generation");
+                        }
+                        let arity = u32::try_from(expected_arity)
+                            .expect("a loaded BEAM arity fits the bytecode arity field");
+                        if claim.process().initial_call.is_none() {
+                            claim.process_mut().initial_call =
+                                Some((intent_module, intent_function, arity));
+                        }
+                        claim.process_mut().status = if claim.process().has_suspend_hold() {
+                            ProcessStatus::Suspended
+                        } else {
+                            ProcessStatus::Runnable
+                        };
+                        let task = Task::new(pid.clone(), interp, module);
+                        claim.commit(crate::resident_store::BeamTaskOwner::refill(
+                            task_storage,
+                            task,
+                        ));
+                        drop(literal_area_admissions);
+                        publish_external(activation, &lease.process().status);
+                        if lease.process().status == ProcessStatus::Suspended {
+                            lease.finish_parked();
+                        } else {
+                            let _ = lease.finish_queued(true);
+                        }
+                        SelectedPendingBeamActivation::Activated {
+                            retirement_incident,
+                        }
+                    }
+                };
+            }
+            claim.restore_seq_trace(inherited);
+            claim.restore_intent(dreamvm_process::SpawnIntent::FastMfa {
+                module: intent_module,
+                function: intent_function,
+                args: fast_args,
+            });
+            drop(claim);
+            let _ = lease.restore_origin_pinned_activation(&activation);
+            return SelectedPendingBeamActivation::Stale;
+        }
         let dreamvm_process::SpawnIntent::Mfa {
             module: intent_module,
             function: intent_function,

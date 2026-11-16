@@ -219,6 +219,20 @@ impl Pid {
         })
     }
 
+    /// Whether both PIDs are VM-local and name the exact same local identity
+    /// in the same VM domain, without cloning the underlying domain `Arc`.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn same_exact_local_identity(&self, other: &Self) -> bool {
+        match (&self.origin, &other.origin) {
+            (IdentityOrigin::Internal(left), IdentityOrigin::Internal(right)) => {
+                self.id == other.id && self.serial == other.serial && left.same_vm(right)
+            }
+            _ => false,
+        }
+    }
+
     /// Project this VM's stable init identity for observable fun metadata.
     ///
     /// The original local anchor retains its domain, so closures created before
@@ -575,6 +589,20 @@ impl Ref {
             domain: domain.clone(),
             ids: self.ids,
         })
+    }
+
+    /// Whether both references are VM-local and share the exact same normalized
+    /// local identity in the same VM domain, without cloning the domain `Arc`.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn same_exact_local_identity(&self, other: &Self) -> bool {
+        match (&self.origin, &other.origin) {
+            (IdentityOrigin::Internal(left), IdentityOrigin::Internal(right)) => {
+                self.ids == other.ids && left.same_vm(right)
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn internal_domain(&self) -> Option<&VmIdentityDomain> {

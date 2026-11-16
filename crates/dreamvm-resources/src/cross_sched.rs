@@ -3001,6 +3001,8 @@ fn try_owned_batch_seal<T>() -> Result<OwnedBatchSealLink<T>, std::collections::
 #[doc(hidden)]
 pub struct OwnedBatchQueue<T> {
     restored_front: Option<T>,
+    head_reversed: Vec<T>,
+    sealed_oldest: Option<OwnedBatchSealLink<T>>,
     sealed_newest: Option<OwnedBatchSealLink<T>>,
     current: Vec<T>,
 }
@@ -3011,6 +3013,8 @@ impl<T> OwnedBatchQueue<T> {
     pub const fn new() -> Self {
         Self {
             restored_front: None,
+            head_reversed: Vec::new(),
+            sealed_oldest: None,
             sealed_newest: None,
             current: Vec::new(),
         }
@@ -3022,6 +3026,40 @@ impl<T> OwnedBatchQueue<T> {
     /// require an allocation-free commit use [`Self::commit_prepared`].
     pub fn push(&mut self, entry: T) {
         self.current.push(entry);
+    }
+
+    /// Remove and return the oldest queued entry in amortized O(1) time.
+    pub fn pop_front(&mut self) -> Option<T> {
+        if let Some(entry) = self.restored_front.take() {
+            return Some(entry);
+        }
+        loop {
+            if let Some(entry) = self.head_reversed.pop() {
+                return Some(entry);
+            }
+            if self.sealed_oldest.is_none() && self.sealed_newest.is_some() {
+                self.sealed_oldest = reverse_owned_batch_seal_chain(self.sealed_newest.take());
+            }
+            if let Some(mut link) = self.sealed_oldest.take() {
+                let mut entries = Vec::new();
+                let mut next = None;
+                for node in &mut link {
+                    entries = std::mem::take(&mut node.entries);
+                    next = node.next.take();
+                }
+                self.sealed_oldest = next;
+                entries.reverse();
+                self.head_reversed = entries;
+                continue;
+            }
+            if !self.current.is_empty() {
+                let mut entries = std::mem::take(&mut self.current);
+                entries.reverse();
+                self.head_reversed = entries;
+                continue;
+            }
+            return None;
+        }
     }
 
     /// Join one allocation-complete batch in O(1) without allocation or
@@ -3049,6 +3087,8 @@ impl<T> OwnedBatchQueue<T> {
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         OwnedBatchIter {
             restored_front: self.restored_front.as_ref(),
+            head_reversed: self.head_reversed.iter().rev(),
+            sealed_oldest: self.sealed_oldest.as_ref(),
             sealed_newest: self.sealed_newest.as_ref(),
             sealed_remaining: owned_batch_seal_count(self.sealed_newest.as_ref()),
             active: [].iter(),
@@ -3068,6 +3108,22 @@ impl<T> OwnedBatchQueue<T> {
             .is_some_and(|entry| !keep(entry))
         {
             self.restored_front = None;
+        }
+
+        if !self.head_reversed.is_empty() {
+            self.head_reversed.reverse();
+            self.head_reversed.retain(&mut keep);
+            self.head_reversed.reverse();
+        }
+
+        let mut oldest_cursor = self.sealed_oldest.as_mut();
+        while let Some(link) = oldest_cursor {
+            if let Some(node) = link.first_mut() {
+                node.entries.retain(&mut keep);
+                oldest_cursor = node.next.as_mut();
+            } else {
+                break;
+            }
         }
 
         let seal_count = owned_batch_seal_count(self.sealed_newest.as_ref());
@@ -3091,6 +3147,8 @@ impl<T> OwnedBatchQueue<T> {
         self.restored_front
             .iter()
             .count()
+            .saturating_add(self.head_reversed.len())
+            .saturating_add(owned_batch_sealed_len(self.sealed_oldest.as_ref()))
             .saturating_add(owned_batch_sealed_len(self.sealed_newest.as_ref()))
             .saturating_add(self.current.len())
     }
@@ -3099,7 +3157,9 @@ impl<T> OwnedBatchQueue<T> {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.restored_front.is_none()
+            && self.head_reversed.is_empty()
             && self.current.is_empty()
+            && owned_batch_sealed_len(self.sealed_oldest.as_ref()) == 0
             && owned_batch_sealed_len(self.sealed_newest.as_ref()) == 0
     }
 
@@ -3118,22 +3178,16 @@ impl<T> OwnedBatchQueue<T> {
     /// payload destruction.
     pub fn drain(&mut self) -> OwnedBatchDrain<T> {
         let len = self.len();
-        let mut newest = self.sealed_newest.take();
-        let mut oldest = None;
-        while let Some(mut link) = newest {
-            let mut next = None;
-            for node in &mut link {
-                next = node.next.take();
-                node.next = oldest.take();
-            }
-            oldest = Some(link);
-            newest = next;
-        }
+        let reversed_newest = reverse_owned_batch_seal_chain(self.sealed_newest.take());
+        let mut oldest = self.sealed_oldest.take();
+        append_owned_batch_seal_chain(&mut oldest, reversed_newest);
+        let head = std::mem::take(&mut self.head_reversed);
+        let active = (!head.is_empty()).then_some(OwnedBatchActive::Head(head));
         OwnedBatchDrain {
             restored_front: self.restored_front.take(),
             sealed_oldest: oldest,
             current: Some(std::mem::take(&mut self.current)),
-            active: None,
+            active,
             len,
         }
     }
@@ -3172,14 +3226,22 @@ impl<T> OwnedBatchQueue<T> {
         &mut self,
         mut drain: OwnedBatchDrain<T>,
     ) -> Result<(), OwnedBatchDrain<T>> {
-        if self.restored_front.is_some() || self.sealed_newest.is_some() || !self.current.is_empty()
+        if self.restored_front.is_some()
+            || !self.head_reversed.is_empty()
+            || self.sealed_oldest.is_some()
+            || self.sealed_newest.is_some()
+            || !self.current.is_empty()
         {
             return Err(drain);
         }
 
+        let mut head_reversed = Vec::new();
         let mut oldest = drain.sealed_oldest.take();
         if let Some(active) = drain.active.take() {
             match active {
+                OwnedBatchActive::Head(entries) => {
+                    head_reversed = entries;
+                }
                 OwnedBatchActive::Sealed(mut link) => {
                     for node in &mut link {
                         node.entries.reverse();
@@ -3194,23 +3256,45 @@ impl<T> OwnedBatchQueue<T> {
             }
         }
 
-        let mut newest = None;
-        while let Some(mut link) = oldest {
-            let mut next = None;
-            for node in &mut link {
-                next = node.next.take();
-                node.next = newest.take();
-            }
-            newest = Some(link);
-            oldest = next;
-        }
+        let newest = reverse_owned_batch_seal_chain(oldest);
 
         self.restored_front = drain.restored_front.take();
+        self.head_reversed = head_reversed;
         self.sealed_newest = newest;
         self.current = drain.current.take().unwrap_or_default();
         drain.len = 0;
         Ok(())
     }
+}
+
+fn reverse_owned_batch_seal_chain<T>(
+    mut chain: Option<OwnedBatchSealLink<T>>,
+) -> Option<OwnedBatchSealLink<T>> {
+    let mut reversed = None;
+    while let Some(mut link) = chain {
+        let mut next = None;
+        for node in &mut link {
+            next = node.next.take();
+            node.next = reversed.take();
+        }
+        reversed = Some(link);
+        chain = next;
+    }
+    reversed
+}
+
+fn append_owned_batch_seal_chain<T>(
+    oldest: &mut Option<OwnedBatchSealLink<T>>,
+    suffix: Option<OwnedBatchSealLink<T>>,
+) {
+    let Some(suffix) = suffix else {
+        return;
+    };
+    let mut cursor = oldest;
+    while cursor.as_ref().is_some_and(|link| !link.is_empty()) {
+        cursor = &mut cursor.as_mut().expect("non-empty link")[0].next;
+    }
+    *cursor = Some(suffix);
 }
 
 fn owned_batch_seal_count<T>(mut newest: Option<&OwnedBatchSealLink<T>>) -> usize {
@@ -3236,6 +3320,8 @@ fn owned_batch_sealed_len<T>(mut newest: Option<&OwnedBatchSealLink<T>>) -> usiz
 
 struct OwnedBatchIter<'a, T> {
     restored_front: Option<&'a T>,
+    head_reversed: std::iter::Rev<std::slice::Iter<'a, T>>,
+    sealed_oldest: Option<&'a OwnedBatchSealLink<T>>,
     sealed_newest: Option<&'a OwnedBatchSealLink<T>>,
     sealed_remaining: usize,
     active: std::slice::Iter<'a, T>,
@@ -3249,9 +3335,19 @@ impl<'a, T> Iterator for OwnedBatchIter<'a, T> {
         if let Some(entry) = self.restored_front.take() {
             return Some(entry);
         }
+        if let Some(entry) = self.head_reversed.next() {
+            return Some(entry);
+        }
         loop {
             if let Some(entry) = self.active.next() {
                 return Some(entry);
+            }
+            if let Some(link) = self.sealed_oldest {
+                self.sealed_oldest = link.first().and_then(|node| node.next.as_ref());
+                if let Some(node) = link.first() {
+                    self.active = node.entries.iter();
+                }
+                continue;
             }
             if self.sealed_remaining == 0 {
                 return self.current.next();
@@ -3298,6 +3394,7 @@ pub struct OwnedBatchDrain<T> {
 }
 
 enum OwnedBatchActive<T> {
+    Head(Vec<T>),
     Sealed(OwnedBatchSealLink<T>),
     Current(Vec<T>),
 }
@@ -3354,10 +3451,12 @@ impl<T> Iterator for OwnedBatchDrain<T> {
         loop {
             if let Some(active) = self.active.as_mut() {
                 let entry = match active {
+                    OwnedBatchActive::Head(entries) | OwnedBatchActive::Current(entries) => {
+                        entries.pop()
+                    }
                     OwnedBatchActive::Sealed(link) => {
                         link.first_mut().and_then(|node| node.entries.pop())
                     }
-                    OwnedBatchActive::Current(entries) => entries.pop(),
                 };
                 if let Some(entry) = entry {
                     self.len = self.len.saturating_sub(1);
@@ -3959,13 +4058,10 @@ impl<T> Receiver<T> {
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut drained = queue.drain();
-        let front = drained.next();
-        let remaining = drained.len();
-        queue
-            .restore_front(drained)
-            .unwrap_or_else(|_| panic!("a guarded head claim retains an empty queue"));
-        self.0.queued.store(remaining, Ordering::Release);
+        let front = queue.pop_front();
+        if front.is_some() {
+            self.0.queued.fetch_sub(1, Ordering::Release);
+        }
         front
     }
 
@@ -3985,7 +4081,7 @@ impl<T> Receiver<T> {
             queue
                 .restore_entry_front(entry)
                 .unwrap_or_else(|_| panic!("the single consumer restores at most one head"));
-            self.0.queued.store(queue.len(), Ordering::Release);
+            self.0.queued.fetch_add(1, Ordering::Release);
         }
         #[cfg(test)]
         YIELD_AFTER_CHANNEL_RESTORE_UNLOCK.with(|enabled| {
@@ -4011,6 +4107,37 @@ impl<T> Drop for Receiver<T> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn take_front_and_restore_front_preserve_fifo_across_segments_and_pushes() {
+        let (sender, receiver) = Channel::<u64>::new();
+        sender.send(1);
+        sender.send(2);
+        sender
+            .commit_prepared(PreparedOwnedBatch::try_from_vec(vec![3, 4]).unwrap())
+            .unwrap();
+        sender.send(5);
+        sender
+            .commit_prepared(PreparedOwnedBatch::try_from_vec(vec![6, 7]).unwrap())
+            .unwrap();
+        sender.send(8);
+
+        assert_eq!(receiver.take_front(), Some(1));
+        let second = receiver.take_front().unwrap();
+        assert_eq!(second, 2);
+        sender.send(9);
+        sender
+            .commit_prepared(PreparedOwnedBatch::try_from_vec(vec![10, 11]).unwrap())
+            .unwrap();
+        receiver.restore_front(second);
+
+        let mut out = Vec::new();
+        while let Some(v) = receiver.take_front() {
+            out.push(v);
+        }
+        assert_eq!(out, (2..=11).collect::<Vec<_>>());
+        assert!(receiver.is_empty());
+    }
 
     #[test]
     fn restoring_head_conserves_concurrent_append_count() {

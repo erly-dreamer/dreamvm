@@ -4955,11 +4955,35 @@ impl ResidentStore {
         }
         // These copies retain canonical immutable roots while the original
         // cohort protects rollback from final resource destruction.
-        let mut arguments = Vec::new();
-        if arguments.try_reserve_exact(source.arguments.len()).is_err() {
-            return SelectedBeamBirthReply::Refused(source);
-        }
-        arguments.extend(source.arguments.iter().cloned());
+        let arguments = match &source.arguments {
+            dreamvm_process::SpawnIntentArgs::Owned(owned) => {
+                let mut arguments = Vec::new();
+                if arguments.try_reserve_exact(owned.len()).is_err() {
+                    return SelectedBeamBirthReply::Refused(source);
+                }
+                arguments.extend(owned.iter().cloned());
+                dreamvm_process::SpawnIntentArgs::Owned(arguments)
+            }
+            dreamvm_process::SpawnIntentArgs::Fast(fast) => {
+                let cloned = match fast {
+                    dreamvm_process::FastSpawnArgs::Inline2 { buf, len } => {
+                        dreamvm_process::FastSpawnArgs::Inline2 {
+                            buf: buf.clone(),
+                            len: *len,
+                        }
+                    }
+                    dreamvm_process::FastSpawnArgs::Boxed(slice) => {
+                        let mut arguments = Vec::new();
+                        if arguments.try_reserve_exact(slice.len()).is_err() {
+                            return SelectedBeamBirthReply::Refused(source);
+                        }
+                        arguments.extend(slice.iter().cloned());
+                        dreamvm_process::FastSpawnArgs::Boxed(arguments.into_boxed_slice())
+                    }
+                };
+                dreamvm_process::SpawnIntentArgs::Fast(cloned)
+            }
+        };
         let table = state.atom_table();
         let Ok(module) = table.intern(source.request.module.as_str()) else {
             return SelectedBeamBirthReply::Refused(source);
@@ -5018,7 +5042,7 @@ impl ResidentStore {
             metadata: trace.metadata.clone(),
             counters: trace.counters,
         });
-        let intent = SpawnIntent::resident_mfa(module, function, arguments);
+        let intent = SpawnIntent::resident_mfa_args(module, function, arguments);
         let Ok(seat) = self.prepare_runtime_seat(
             candidate,
             &publication,
@@ -6140,6 +6164,15 @@ impl ResidentStore {
         };
         let header = match intent {
             SpawnIntent::Mfa {
+                module,
+                function,
+                args,
+            } => PendingBeamIntentHeader::Mfa {
+                module: module.clone(),
+                function: function.clone(),
+                arity: args.len(),
+            },
+            SpawnIntent::FastMfa {
                 module,
                 function,
                 args,

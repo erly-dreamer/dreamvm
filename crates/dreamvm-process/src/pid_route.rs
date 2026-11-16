@@ -173,14 +173,9 @@ pub(crate) fn classify_re_resolution(
     }
 }
 
+#[inline]
 fn same_exact_local_pid(left: &Pid, right: &Pid) -> bool {
-    let (Some(left), Some(right)) = (
-        left.exact_local_identity_key(),
-        right.exact_local_identity_key(),
-    ) else {
-        return false;
-    };
-    left == right
+    left.same_exact_local_identity(right)
 }
 
 fn valid_same_epoch_activation(

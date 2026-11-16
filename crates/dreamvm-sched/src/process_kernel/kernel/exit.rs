@@ -4590,6 +4590,18 @@ impl ProcessKernel {
                 },
             ) => module == expected_module && function == expected_function && args.len() == *arity,
             (
+                dreamvm_process::SpawnIntent::FastMfa {
+                    module,
+                    function,
+                    args,
+                },
+                crate::resident_store::PendingBeamIntentHeader::Mfa {
+                    module: expected_module,
+                    function: expected_function,
+                    arity,
+                },
+            ) => module == expected_module && function == expected_function && args.len() == *arity,
+            (
                 dreamvm_process::SpawnIntent::BadArityFun { .. },
                 crate::resident_store::PendingBeamIntentHeader::BadArityFun,
             )
@@ -4607,6 +4619,73 @@ impl ProcessKernel {
         }
         match intent {
             dreamvm_process::SpawnIntent::Mfa { args, .. } => source.extend(args),
+            dreamvm_process::SpawnIntent::FastMfa {
+                module: fast_module,
+                function: fast_function,
+                args: fast_args,
+            } => {
+                let converted = claim.with_heap_scope(|_process, mut heap_scope, _store| {
+                    for arg in fast_args.as_slice() {
+                        let owned = match arg {
+                            dreamvm_process::FastSpawnArg::Nil => {
+                                dreamvm_term::OwnedTerm::portable_nil()
+                            }
+                            dreamvm_process::FastSpawnArg::EmptyTuple => {
+                                dreamvm_term::OwnedTerm::portable_empty_tuple()
+                            }
+                            dreamvm_process::FastSpawnArg::Small(val) => {
+                                dreamvm_term::OwnedTerm::portable_small(*val).ok()?
+                            }
+                            dreamvm_process::FastSpawnArg::Atom(atom) => {
+                                dreamvm_term::OwnedTerm::portable_atom(atom.clone())
+                            }
+                            dreamvm_process::FastSpawnArg::LocalPid(local_pid) => {
+                                let word = heap_scope.local_pid(local_pid).ok()?;
+                                let mut retirement = None;
+                                let detached =
+                                    heap_scope.detach_owned_term(term_lease, word, &mut retirement);
+                                drop(retirement);
+                                detached.result.ok()?
+                            }
+                            dreamvm_process::FastSpawnArg::LocalZeroEnvFun(fun) => {
+                                let word = heap_scope
+                                    .try_alloc_local_fun(dreamvm_term::LocalFunAllocationInput {
+                                        module: fun.module.clone(),
+                                        function: fun.function.clone(),
+                                        creator: fun.creator.clone(),
+                                        env: &[],
+                                        new_uniq: fun.new_uniq,
+                                        arity: fun.arity,
+                                        fun_label: fun.fun_label,
+                                        index: fun.index,
+                                        old_index: fun.old_index,
+                                        old_uniq: fun.old_uniq,
+                                    })
+                                    .ok()??;
+                                let mut retirement = None;
+                                let detached =
+                                    heap_scope.detach_owned_term(term_lease, word, &mut retirement);
+                                drop(retirement);
+                                detached.result.ok()?
+                            }
+                        };
+                        source.push(owned);
+                    }
+                    Some(())
+                });
+                if converted.is_none() {
+                    drop(source);
+                    drop(plan);
+                    claim.restore_intent(dreamvm_process::SpawnIntent::FastMfa {
+                        module: fast_module,
+                        function: fast_function,
+                        args: fast_args,
+                    });
+                    drop(claim);
+                    let _ = lease.restore_origin();
+                    return SelectedPendingBeamExit::Retry;
+                }
+            }
             dreamvm_process::SpawnIntent::BadArityFun { closure } => source.push(closure),
             dreamvm_process::SpawnIntent::BadFunTuple { tuple } => source.push(tuple),
         }

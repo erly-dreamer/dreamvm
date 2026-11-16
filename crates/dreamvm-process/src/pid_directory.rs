@@ -1306,7 +1306,7 @@ impl PreparedPidMigrationActivation<'_> {
         home: usize,
     ) -> bool {
         core::ptr::eq(self.owner, directory)
-            && pid.exact_local_identity_key() == self.pid.exact_local_identity_key()
+            && pid.same_exact_local_identity(self.pid)
             && generation == self.expected.generation
             && epoch == self.expected.epoch
             && home == usize::from(self.expected.destination)
@@ -1353,7 +1353,7 @@ impl PreparedPidMigrationRestoration<'_> {
         home: usize,
     ) -> bool {
         core::ptr::eq(self.owner, directory)
-            && pid.exact_local_identity_key() == self.pid.exact_local_identity_key()
+            && pid.same_exact_local_identity(self.pid)
             && generation == self.expected.generation
             && epoch == self.expected.epoch
             && home == usize::from(self.expected.source)

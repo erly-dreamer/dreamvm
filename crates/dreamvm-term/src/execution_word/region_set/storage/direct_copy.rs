@@ -90,6 +90,11 @@ enum PreparedResidentGraphCopy<'a> {
         include_outputs: bool,
         single_copy_words: Option<usize>,
     },
+    DirectSmallTree {
+        destination: &'a mut RegionSetOwner,
+        plan: &'a super::portable_small_message::PortableSmallTreePlan,
+        single_copy_words: Option<usize>,
+    },
     Unchanged {
         destination: &'a mut RegionSetOwner,
         outputs: RegionSetTermBuildOutputs,
@@ -130,6 +135,9 @@ impl RegionSetGraphCopyCommitLoan<'_> {
             }
             | PreparedResidentGraphCopy::DirectImmediateTuple {
                 single_copy_words, ..
+            }
+            | PreparedResidentGraphCopy::DirectSmallTree {
+                single_copy_words, ..
             } if self.message_copy_words.is_none() => {
                 (role == 0).then_some(*single_copy_words).flatten()
             }
@@ -149,6 +157,7 @@ impl RegionSetGraphCopyCommitLoan<'_> {
             PreparedResidentGraphCopy::Graph { stage, .. } => stage.fragment_span.is_some(),
             PreparedResidentGraphCopy::Cursor { commit, .. } => commit.fragment_span.is_some(),
             PreparedResidentGraphCopy::DirectImmediateTuple { .. }
+            | PreparedResidentGraphCopy::DirectSmallTree { .. }
             | PreparedResidentGraphCopy::Unchanged { .. } => false,
         }
     }
@@ -166,6 +175,7 @@ impl RegionSetGraphCopyCommitLoan<'_> {
             PreparedResidentGraphCopy::Cursor { commit, .. } => commit.fragment_words,
             PreparedResidentGraphCopy::Graph { .. }
             | PreparedResidentGraphCopy::DirectImmediateTuple { .. }
+            | PreparedResidentGraphCopy::DirectSmallTree { .. }
             | PreparedResidentGraphCopy::Unchanged { .. } => 0,
         }
     }
@@ -245,6 +255,41 @@ impl RegionSetGraphCopyCommitLoan<'_> {
                     constructed_objects: 1,
                     constructed_words: words,
                     allocation_words: words,
+                    fragment_words: 0,
+                    fragment_span: None,
+                    replacement_young_binary_words: self.binary_base.young_binary_words,
+                    replacement_old_binary_words: self.binary_base.old_binary_words,
+                    retirement_incident: false,
+                })
+            }
+            PreparedResidentGraphCopy::DirectSmallTree {
+                destination, plan, ..
+            } => {
+                destination
+                    .validate_term_publication(self.lease)
+                    .map_err(RegionSetTermBuildRejection::TermDomain)?;
+                let physical_words = usize::from(plan.physical_words);
+                let semantic_words = usize::from(plan.semantic_words);
+                let constructed_objects = usize::from(plan.constructed_objects);
+                let core = destination
+                    .core
+                    .as_mut()
+                    .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                let start = core.descriptor.young_len;
+                let end = start + physical_words;
+                let exported_root =
+                    super::portable_small_message::install_portable_small_tree_into_core(
+                        plan, core, start, end, None,
+                    )
+                    .map_err(|()| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                Ok(RegionSetTermBuildCommit {
+                    cohort_outputs: None,
+                    rewritten_existing_roots: None,
+                    exported_root,
+                    constructed_objects,
+                    constructed_words: semantic_words,
+                    allocation_words: semantic_words,
                     fragment_words: 0,
                     fragment_span: None,
                     replacement_young_binary_words: self.binary_base.young_binary_words,
@@ -2257,6 +2302,47 @@ impl RegionSetOwner {
             }
         }
         if let ResidentGraphCopyPurpose::Message(allocation) = purpose {
+            if let [root] = roots
+                && let Some(alloc) = allocation
+                && let Some(core) = self.core.as_ref()
+                && core.vm.same_vm(&source.core.vm)
+                && core.validate_geometry().is_ok()
+                && let Some(plan) =
+                    super::portable_small_message::try_build_portable_small_tree_plan(
+                        &source, *root,
+                    )
+            {
+                let semantic_words = usize::from(plan.semantic_words);
+                let physical_words = usize::from(plan.physical_words);
+                if alloc.placement(Some(semantic_words)) == HeapObjectPlacement::Heap {
+                    let young_limit = if core.descriptor.old_capacity == 0 {
+                        core.descriptor.young_capacity
+                    } else {
+                        core.descriptor.young_capacity.min(
+                            core.descriptor
+                                .old_capacity
+                                .saturating_sub(core.descriptor.old_len),
+                        )
+                    };
+                    let start = core.descriptor.young_len;
+                    if let Some(end) = start.checked_add(physical_words)
+                        && end <= young_limit
+                        && collection::direct_tail_fits(core.descriptor, end)
+                    {
+                        return Ok(callback(Some(RegionSetGraphCopyCommitLoan {
+                            _source: Some(source_owner),
+                            lease,
+                            prepared: PreparedResidentGraphCopy::DirectSmallTree {
+                                destination: self,
+                                plan: &plan,
+                                single_copy_words: Some(semantic_words.min(256_000)),
+                            },
+                            binary_base,
+                            message_copy_words: None,
+                        })));
+                    }
+                }
+            }
             return self.with_prepared_message_copy(
                 source_owner,
                 lease,

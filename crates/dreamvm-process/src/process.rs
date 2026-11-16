@@ -3166,6 +3166,96 @@ impl Default for SpawnDefaultsStore {
     }
 }
 
+/// Portable descriptor for a zero-environment local closure passed to an
+/// untraced local `spawn` / `spawn_monitor` / `spawn_opt`, avoiding Fragment
+/// sealing on the parent and Fragment heap-copy planning on the child.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct PortableZeroEnvFun {
+    pub module: dreamvm_term::AtomIndex,
+    pub function: dreamvm_term::AtomIndex,
+    pub creator: Pid,
+    pub new_uniq: Option<[u8; 16]>,
+    pub arity: u32,
+    pub fun_label: u32,
+    pub index: u32,
+    pub old_index: i32,
+    pub old_uniq: u32,
+}
+
+/// Zero-fragment portable spawn argument for untraced local BEAM births.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum FastSpawnArg {
+    Nil,
+    EmptyTuple,
+    Small(i64),
+    Atom(erly_symbols::Atom),
+    LocalPid(Pid),
+    LocalZeroEnvFun(Box<PortableZeroEnvFun>),
+}
+
+/// Inline-first argument carrier for [`SpawnIntent::FastMfa`], avoiding even a
+/// `Vec` heap allocation for common 0-, 1-, and 2-argument spawns (`[CallerPid]`
+/// and `erlang:apply(Fun, [])`).
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub enum FastSpawnArgs {
+    Inline2 { buf: [FastSpawnArg; 2], len: u8 },
+    Boxed(Box<[FastSpawnArg]>),
+}
+
+impl FastSpawnArgs {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self::Inline2 {
+            buf: [FastSpawnArg::Nil, FastSpawnArg::Nil],
+            len: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[FastSpawnArg] {
+        match self {
+            Self::Inline2 { buf, len } => &buf[..usize::from(*len)],
+            Self::Boxed(slice) => slice,
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Either canonical owned-term spawn arguments or zero-fragment [`FastSpawnArgs`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum SpawnIntentArgs {
+    Owned(Vec<OwnedTerm>),
+    Fast(FastSpawnArgs),
+}
+
+impl SpawnIntentArgs {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Owned(args) => args.len(),
+            Self::Fast(args) => args.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// The detached entry intent for a pending BEAM child.
 ///
 /// The production scheduler retains this value in
@@ -3192,6 +3282,16 @@ pub enum SpawnIntent {
         /// cohort. Producers still validate common backing before converting
         /// a nonempty cohort into this retained purpose holder.
         args: Vec<OwnedTerm>,
+    },
+    /// Zero-fragment untraced local MFA spawn intent (`arity <= 8`).
+    #[doc(hidden)]
+    FastMfa {
+        /// Target module atom.
+        module: dreamvm_term::AtomIndex,
+        /// Target function name atom.
+        function: dreamvm_term::AtomIndex,
+        /// Inline or boxed fast arguments.
+        args: FastSpawnArgs,
     },
     /// Spawn-a-fun intent recorded by `spawn_opt(Fun, _)` when `Fun`'s
     /// arity does not match the empty arg list. The scheduler dispatches
@@ -3244,6 +3344,15 @@ impl SpawnIntent {
 
                 let _: &Vec<OwnedTerm> = args;
             }
+            Self::FastMfa {
+                module,
+                function,
+                args,
+            } => {
+                let _: &AtomIndex = module;
+                let _: &AtomIndex = function;
+                let _: &FastSpawnArgs = args;
+            }
             Self::BadArityFun { closure } => {
                 let _: &OwnedTerm = closure;
             }
@@ -3268,6 +3377,28 @@ impl SpawnIntent {
         }
     }
 
+    /// Retain either canonical or zero-fragment child arguments until admission.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn resident_mfa_args(
+        module: dreamvm_term::AtomIndex,
+        function: dreamvm_term::AtomIndex,
+        args: SpawnIntentArgs,
+    ) -> Self {
+        match args {
+            SpawnIntentArgs::Owned(args) => Self::Mfa {
+                module,
+                function,
+                args,
+            },
+            SpawnIntentArgs::Fast(args) => Self::FastMfa {
+                module,
+                function,
+                args,
+            },
+        }
+    }
+
     /// Retain one prepared bad-arity fun until exact child admission.
     #[doc(hidden)]
     #[must_use]
@@ -3289,7 +3420,7 @@ impl SpawnIntent {
     /// before dispatch), so they return `None`.
     pub fn module_atom(&self) -> Option<&dreamvm_term::AtomIndex> {
         match self {
-            SpawnIntent::Mfa { module, .. } => Some(module),
+            SpawnIntent::Mfa { module, .. } | SpawnIntent::FastMfa { module, .. } => Some(module),
             SpawnIntent::BadArityFun { .. } | SpawnIntent::BadFunTuple { .. } => None,
         }
     }

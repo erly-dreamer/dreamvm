@@ -1600,12 +1600,7 @@ impl<'owner> RegionSetTermRef<'owner> {
                 (
                     Some(ResidentDescriptorView::Pid(left)),
                     Some(ResidentDescriptorView::Pid(right)),
-                ) => left
-                    .identity
-                    .exact_local_identity_key()
-                    .is_some_and(|identity| {
-                        right.identity.exact_local_identity_key().as_ref() == Some(&identity)
-                    }),
+                ) => left.identity.same_exact_local_identity(&right.identity),
                 (
                     Some(ResidentDescriptorView::Port(left)),
                     Some(ResidentDescriptorView::Port(right)),
@@ -3573,6 +3568,44 @@ impl<'owner> RegionSetTermRef<'owner> {
             }
         };
         self.fun_metadata_in_source(reference, source)
+    }
+
+    /// Project a resident (non-literal-area) local zero-environment closure's
+    /// metadata so untraced local spawn can construct it directly in the child
+    /// without sealing a detached Fragment.
+    #[doc(hidden)]
+    pub fn resident_zero_env_local_fun_metadata(
+        &self,
+    ) -> Result<Option<RegionSetFunMetadata>, RegionSetTermProjectionRejection> {
+        let DecodedExecutionWord::External(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        if self.with_literal_area_object(|_| Ok(()))?.is_some() {
+            return Ok(None);
+        }
+        let opened;
+        let source = match self.source {
+            Some(source) => source,
+            None => {
+                opened = LiveB5Source::open_region_set_detach(self.owner)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                &opened
+            }
+        };
+        let Some(metadata) = self.fun_metadata_in_source(reference, source)? else {
+            return Ok(None);
+        };
+        if metadata.kind != FunKind::Local
+            || metadata.environment_len != 0
+            || metadata.creator.is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(metadata))
     }
 
     fn fun_metadata_in_source(

@@ -1907,6 +1907,30 @@ impl VmIdentityDomain {
         }
     }
 
+    /// Return whether this VM currently has an active or terminal non-default
+    /// distribution wire identity without cloning the `nonode@nohost` atom.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn has_distribution_identity(&self) -> bool {
+        let lifecycle = self.0.lifecycle.load();
+        match lifecycle.as_ref() {
+            VmIdentityLifecycle::NonDistributed { .. } | VmIdentityLifecycle::Activating { .. } => {
+                false
+            }
+            VmIdentityLifecycle::Distributed { wire, .. }
+            | VmIdentityLifecycle::Terminal { wire, .. } => wire.atom().as_str() != "nonode@nohost",
+        }
+    }
+
+    /// Compare `node` against this VM's current wire atom without cloning it.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn is_wire_node(&self, node: &erly_symbols::Atom) -> bool {
+        self.with_wire_identity(|wire| wire.atom() == node)
+    }
+
     /// Retain the first init process admitted by an explicit runtime boot.
     ///
     /// The caller qualifies the actual live boot process. A later admission

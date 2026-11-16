@@ -330,9 +330,9 @@ pub use process::{SignalInvocationCharge, SignalInvocationLimit};
 
 #[doc(hidden)]
 pub use process::{
-    PreparedResidentSeqTraceSend, ResidentIoReply, SelectedPendingReceiveTrace,
-    SelectedPendingSystemTask, SelectedProcessInfoSeqTraceSnapshot,
-    SelectedTasklessIntrospectSourcePartition,
+    FastSpawnArg, FastSpawnArgs, PortableZeroEnvFun, PreparedResidentSeqTraceSend, ResidentIoReply,
+    SelectedPendingReceiveTrace, SelectedPendingSystemTask, SelectedProcessInfoSeqTraceSnapshot,
+    SelectedTasklessIntrospectSourcePartition, SpawnIntentArgs,
 };
 
 pub use process_bif::{

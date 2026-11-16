@@ -13557,6 +13557,8 @@ impl Scheduler {
     /// Finish the original slot transaction once its source-free system edges
     /// have crossed the FIFO. This consumes the original close/result exactly
     /// once; it never evaluates or reconstructs the completed instruction.
+    #[cold]
+    #[inline(never)]
     fn finish_selected_system_slot(
         &mut self,
         slot: crate::PendingSelectedCompletedSlot,
@@ -13859,7 +13861,7 @@ impl Scheduler {
                     return true;
                 }
                 for _ in 0..128 {
-                    if self.io.doorbell.has_pending() || self.has_queued_host_work() {
+                    if self.io.doorbell.has_pending() {
                         return true;
                     }
                     core::hint::spin_loop();
@@ -14114,7 +14116,7 @@ impl Scheduler {
             && !dreamvm_timer::virtual_clock_enabled()
         {
             for _ in 0..128 {
-                if self.io.doorbell.has_pending() || self.has_queued_host_work() {
+                if self.io.doorbell.has_pending() {
                     return;
                 }
                 core::hint::spin_loop();

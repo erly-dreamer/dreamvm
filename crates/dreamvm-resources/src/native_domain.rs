@@ -71,7 +71,7 @@ impl NativeResourceDomain {
         let Some(key) = reference.exact_local_identity_key() else {
             return Err(dreamvm_term::MagicReferenceSaveError::IdentityMismatch);
         };
-        if resource.reference().exact_local_identity_key().as_ref() != Some(&key) {
+        if !resource.reference().same_exact_local_identity(reference) {
             return Err(dreamvm_term::MagicReferenceSaveError::IdentityMismatch);
         }
 

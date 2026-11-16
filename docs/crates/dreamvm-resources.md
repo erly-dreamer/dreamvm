@@ -186,8 +186,9 @@ into the same exclusively held, still-empty queue without allocation. A
 refilled destination rejects restoration and returns the drain unchanged.
 
 `cross_sched::Channel` uses this segmented queue behind its poison-recovering
-mutex. Ordinary sends and allocation-complete batch commits share one FIFO;
-batch commit returns the untouched batch when the single receiver has closed.
+mutex. Ordinary sends, allocation-complete batch commits, and amortized O(1)
+front withdrawals share one FIFO; batch commit returns the untouched batch when
+the single receiver has closed.
 Restoring a refused head publishes its pending count under that same mutex,
 so a concurrent append cannot have its count increment overwritten.
 Paired publishers can hold a prepared-send admission across another durable

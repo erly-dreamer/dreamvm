@@ -80,7 +80,9 @@ Signal folding still revalidates the selected mailbox entry before each turn.
 
 ## PID lifecycle and transfer
 
-The VM-qualified directory joins admission, liveness and route publication.
+The VM-qualified directory joins admission, liveness and route publication,
+mirroring active and pending-spawn routes in a lock-free atomic snapshot inside
+the fixed-size arrival cell while serializing mutations under its state lock.
 Its lifecycle progresses through Reserved, PendingSpawn, Active, optional
 Moving, Closing and Dead, followed by exact reclamation. Directory generation,
 route epoch and controller claims do not wrap. Matching numeric PID, home or
