@@ -9,7 +9,7 @@ use erly_symbols::Atom;
 
 use super::pid_port::parse_pid;
 use crate::index::SectionRef;
-use crate::types::{ProcessStack, StackFrame};
+use crate::types::{ProcessStack, StackFrame, StackRegister, StackRegisters};
 
 /// Parse all `=proc_stack:Pid` sections in source order.
 pub fn parse_proc_stacks(
@@ -38,33 +38,55 @@ pub fn parse_proc_stacks(
 fn parse_stack_body(pid: erly_symbols::Pid, body: &str) -> ProcessStack {
     let mut frames: Vec<StackFrame> = Vec::new();
 
+    walk_stack_body(body, |is_frame, address, info| {
+        if !is_frame {
+            return;
+        }
+        let (return_info, mfa) = parse_frame_info(info);
+        frames.push(StackFrame {
+            address: address.to_string(),
+            return_info,
+            mfa,
+        });
+    });
+
+    ProcessStack { pid, frames }
+}
+
+pub(crate) fn parse_stack_registers(body: &str) -> StackRegisters {
+    let mut registers = StackRegisters {
+        top: Vec::new(),
+        frames: Vec::new(),
+    };
+    walk_stack_body(body, |is_frame, name, value| {
+        if is_frame {
+            registers.frames.push(Vec::new());
+        } else {
+            let target = registers.frames.last_mut().unwrap_or(&mut registers.top);
+            target.push(StackRegister {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            });
+        }
+    });
+    registers
+}
+
+/// Apply the same line rules to frames and register projections.
+fn walk_stack_body(body: &str, mut visit: impl FnMut(bool, &str, &str)) {
     for line in body.lines() {
         let line = line.trim_end_matches('\r');
         if line.starts_with('=') || line.is_empty() {
             break;
         }
-
-        if is_register_line(line) {
-            continue;
-        }
-
-        // Frames begin with a hex address, then a colon, then frame info.
-        // The `0x` / `0X` prefix discriminates frames from other lines.
-        if let Some(colon_pos) = line.find(':') {
-            let address = &line[..colon_pos];
-            if address.starts_with("0x") || address.starts_with("0X") {
-                let info = &line[colon_pos + 1..];
-                let (return_info, mfa) = parse_frame_info(info);
-                frames.push(StackFrame {
-                    address: address.to_string(),
-                    return_info,
-                    mfa,
-                });
+        if let Some((name, value)) = line.split_once(':') {
+            if is_register_line(line) {
+                visit(false, name, value);
+            } else if name.starts_with("0x") || name.starts_with("0X") {
+                visit(true, name, value);
             }
         }
     }
-
-    ProcessStack { pid, frames }
 }
 
 /// Detect a register dump line (`y<N>:`).

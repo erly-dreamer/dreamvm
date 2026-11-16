@@ -251,6 +251,18 @@ impl<'a> CrashDump<'a> {
         Some(decode_proc_heap(pid, body_str))
     }
 
+    /// Read registers in emission order, beside the existing stack frames.
+    /// Returns `None` when the process has no stack section.
+    pub fn stack_registers(&self, pid_str: &str) -> Option<StackRegisters> {
+        let section = self
+            .sections
+            .sections_by_tag("proc_stack")
+            .iter()
+            .find(|s| s.id == Some(pid_str))?;
+        let body = std::str::from_utf8(self.sections.body_at(section)).unwrap_or("");
+        Some(crate::parse::proc_stack::parse_stack_registers(body))
+    }
+
     /// Stream every `=proc_heap:Pid` section, calling `f` with each
     /// decoded heap and its associated parse warnings.
     ///
@@ -1282,6 +1294,26 @@ pub struct StackFrame {
     /// parenthesised portion, when present and not a sentinel like
     /// `"<terminate process normally>"`.
     pub mfa: Option<String>,
+}
+
+/// One register line, with its name and value kept as written.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackRegister {
+    /// Register name (`y0`, `y1`, ...).
+    pub name: String,
+    /// Text after the colon. Heap pointers are not resolved.
+    pub value: String,
+}
+
+/// Registers before the first frame and after each frame line.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackRegisters {
+    /// Top frame's registers, before any return-address line.
+    pub top: Vec<StackRegister>,
+    /// `frames[i]` follows `ProcessStack.frames[i]`.
+    pub frames: Vec<Vec<StackRegister>>,
 }
 
 /// One anonymous-fun entry from a `=fun` section.

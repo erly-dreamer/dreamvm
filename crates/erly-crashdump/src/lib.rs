@@ -119,8 +119,8 @@ pub use types::{
     FunEntry, HeapEntry, LiteralArea, LoadedModuleEntry, LoadedModulesSummary, MapData, MemoryInfo,
     MfaArgs, MfaArgsKind, MonitorTarget, ParseWarning, PersistentTermEntry, PortEntry, PortFlag,
     PortState, PortSummary, ProcessDictionary, ProcessEntry, ProcessHeap, ProcessMessages,
-    ProcessStack, ProcessState, ProcessSummary, SavedCall, SchedulerInfo, StackFrame, TermValue,
-    TimerEntry, VHeapUnused, WarningTag,
+    ProcessStack, ProcessState, ProcessSummary, SavedCall, SchedulerInfo, StackFrame,
+    StackRegister, StackRegisters, TermValue, TimerEntry, VHeapUnused, WarningTag,
 };
 
 use std::str::FromStr;

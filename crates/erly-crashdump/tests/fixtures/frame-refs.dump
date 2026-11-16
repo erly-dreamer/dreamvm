@@ -1,0 +1,72 @@
+=erl_crash_dump:0.5
+Sun Nov 15 12:17:29 2026
+Slogan: slow_ledger
+System version: Erlang/OTP 29 [erts-17.0.1] [source] [64-bit] [smp:24:24] [ds:24:24:10] [async-threads:1] [jit:ns]
+Taints: 
+Atoms: 12501
+Calling Thread: scheduler:1
+=proc:<0.186.0>
+State: Waiting
+Spawned as: proc_lib:init_p/5
+Spawned by: <0.119.0>
+Message queue length: 0
+Number of heap fragments: 0
+Heap fragment data: 0
+Link list: [<0.119.0>, {to,<0.120.0>,#Ref<0.0.23811.1208664848.1816723457.166320>}]
+Reductions: 915
+Stack+heap: 610
+OldHeap: 376
+Heap unused: 450
+OldHeap unused: 348
+BinVHeap: 0
+OldBinVHeap: 0
+BinVHeap unused: 46422
+OldBinVHeap unused: 46422
+Memory: 8864
+Program counter: 0x00007f1a0c42b528 (gen:do_call/4 + 1816)
+arity = 0
+Internal State: ACT_PRIO_NORMAL | USR_PRIO_NORMAL | PRQ_PRIO_NORMAL
+=proc_stack:<0.186.0>
+y0:N
+y1:I80
+y2:N
+y3:H7F19A7EA4EE0
+y4:P<0.120.0>
+0x00007f19a7ea5c98:SReturn addr 0xC457B00 (gen_server:call/3 + 144)
+y0:I80
+y1:H7F19A7EA4EC8
+y2:P<0.120.0>
+y3:SCatch 0xC457B00 (gen_server:call/3 + 144)
+0x00007f19a7ea5cc0:SReturn addr 0xC6F5978 (shop_session:handle_info/2 + 448)
+y0:I24
+y1:H7F19A7EA4E50
+y2:SCatch 0xC6F598D (shop_session:handle_info/2 + 469)
+0x00007f19a7ea5ce0:SReturn addr 0xC45C96C (gen_server:try_handle_info/3 + 172)
+y0:N
+y1:N
+y2:AC:shop_session
+y3:A4:post
+y4:H7F19A7EA4E50
+y5:SCatch 0xC45C9BF (gen_server:try_handle_info/3 + 255)
+0x00007f19a7ea5d18:SReturn addr 0xC45D908 (gen_server:handle_msg/3 + 1240)
+y0:A4:post
+y1:H7F19A7EA4E50
+y2:H7F1A0508F880
+0x00007f19a7ea5d38:SReturn addr 0xC41EA84 (proc_lib:init_p_do_apply/3 + 188)
+y0:N
+y1:SCatch 0xC41EA99 (proc_lib:init_p_do_apply/3 + 209)
+0x00007f19a7ea5d50:SReturn addr 0xC202248 (<terminate process normally>)
+=proc_heap:<0.186.0>
+7F19A7EA4EE0:E33:g1oABXcVc2xvd19sZWRnZXJAMTI3LjAuMC4xavl7QAACibBsSQABSArDEAAAXQMAAAAA
+7F19A7EA4EC8:t2:A4:post,H7F19A7EA4EA8
+7F19A7EA4EA8:t3:I66,I24,I76
+7F19A7EA4E50:t4:A5:state,P<0.120.0>,I66,I24
+7F1A0508F880:tA:AB:server_data,P<0.119.0>,H7F1A0508F908,P<0.186.0>,AC:shop_session,A8:infinity,H7F1A1427FB38,H7F1A1427FB28,H7F1A1427FB18,H7F1A1427FB58
+7F1A0508F908:E2B:g1oAA3cVc2xvd19sZWRnZXJAMTI3LjAuMC4xavl7QAACU91sSAABSArDEA==
+7F1A0508F8D8:t2:AA:$ancestors,H7F1A0508F920
+7F1A0508F920:lA8:shop_sup|H7F1A0508F950
+7F1A0508F950:lP<0.10.0>|N
+7F1A0508F8F0:t2:AD:$initial_call,H7F1A0508F930
+7F1A0508F930:t3:AC:shop_session,A4:init,I1
+=node:'slow_ledger@127.0.0.1'
+=end

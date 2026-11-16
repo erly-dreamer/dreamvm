@@ -72,3 +72,9 @@ Future agents adding heap-shape tests must use `minimal.dump` or
 `with-many-processes.dump`. Adding heap data to `with-distribution.dump`
 requires either regenerating against a real cluster (steps above) or
 hand-extending the synthetic sections, neither of which is queued.
+
+## frame-refs.dump
+
+Cut from Rizer `simulator-data/scenarios/slow_ledger/erl_crash.dump`: header,
+process, stack and heap sections for `<0.186.0>`, and the local node name.
+The end marker closes the cut fixture; the section bodies are unchanged.

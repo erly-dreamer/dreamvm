@@ -175,6 +175,7 @@ impl<'a> CrashDump<'a> {
     /// via callback with `(T, Vec<ParseWarning>)`. `load_all_terms`
     /// populates every term-section field and accumulates warnings into
     /// `CrashDump::parse_warnings`.
+    pub fn stack_registers(&self, pid_str: &str) -> Option<StackRegisters>;
     pub fn parse_proc_heap(&self, pid_str: &str) -> Option<(ProcessHeap, Vec<ParseWarning>)>;
     pub fn iter_proc_heaps<F: FnMut(ProcessHeap, Vec<ParseWarning>)>(&self, f: F);
     pub fn parse_proc_messages(&self, pid_str: &str) -> Option<(ProcessMessages, Vec<ParseWarning>)>;
@@ -1030,3 +1031,11 @@ Five load-bearing decisions:
   sections (typical `=proc:Pid`, `=ets:Id` bodies carry under
   20 distinct atoms) where most sections genuinely do not
   mention the searched name.
+
+### Frame registers
+
+`StackRegister { name: String, value: String }` keeps each register as
+written. `StackRegisters { top: Vec<StackRegister>, frames:
+Vec<Vec<StackRegister>> }` separates the top registers from the groups
+after each existing stack frame. Missing sections return `None`; partial
+sections keep the registers read. Heap pointers remain unresolved.
