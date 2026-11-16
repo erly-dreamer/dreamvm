@@ -96,6 +96,20 @@ pub fn is_interpreted(module: &Atom) -> bool {
 /// Panics if the per-VM breakpoint registry's `RwLock` is poisoned, i.e. a
 /// prior holder of the read or write lock panicked while holding it.
 pub fn set_interpreted(module: Atom, callable_epoch: &AtomicU64) -> bool {
+    set_interpreted_with_module_epoch(module, callable_epoch, None)
+}
+
+/// Mark `module` interpreted and advance both `callable_epoch` and the
+/// module's scoped `module_epoch` under the registry write lock.
+///
+/// # Panics
+///
+/// Panics if the per-VM breakpoint registry's `RwLock` is poisoned.
+pub fn set_interpreted_with_module_epoch(
+    module: Atom,
+    callable_epoch: &AtomicU64,
+    module_epoch: Option<&AtomicU64>,
+) -> bool {
     let vm = current_or_fallback();
     let mut modules = vm
         .breakpoints
@@ -104,6 +118,9 @@ pub fn set_interpreted(module: Atom, callable_epoch: &AtomicU64) -> bool {
     let inserted = modules.insert(module);
     if inserted {
         vm.interpreted_count.fetch_add(1, Ordering::Relaxed);
+        if let Some(module_epoch) = module_epoch {
+            module_epoch.fetch_add(1, Ordering::Release);
+        }
         callable_epoch.fetch_add(1, Ordering::Release);
     }
     drop(modules);
@@ -120,6 +137,20 @@ pub fn set_interpreted(module: Atom, callable_epoch: &AtomicU64) -> bool {
 /// Panics if the per-VM breakpoint registry's `RwLock` is poisoned, i.e. a
 /// prior holder of the read or write lock panicked while holding it.
 pub fn clear_interpreted(module: &Atom, callable_epoch: &AtomicU64) -> bool {
+    clear_interpreted_with_module_epoch(module, callable_epoch, None)
+}
+
+/// Clear `module`'s interpreted mark and advance both `callable_epoch` and the
+/// module's scoped `module_epoch` under the registry write lock.
+///
+/// # Panics
+///
+/// Panics if the per-VM breakpoint registry's `RwLock` is poisoned.
+pub fn clear_interpreted_with_module_epoch(
+    module: &Atom,
+    callable_epoch: &AtomicU64,
+    module_epoch: Option<&AtomicU64>,
+) -> bool {
     let vm = current_or_fallback();
     let mut modules = vm
         .breakpoints
@@ -128,6 +159,9 @@ pub fn clear_interpreted(module: &Atom, callable_epoch: &AtomicU64) -> bool {
     let removed = modules.remove(module);
     if removed {
         vm.interpreted_count.fetch_sub(1, Ordering::Relaxed);
+        if let Some(module_epoch) = module_epoch {
+            module_epoch.fetch_add(1, Ordering::Release);
+        }
         callable_epoch.fetch_add(1, Ordering::Release);
     }
     drop(modules);
@@ -222,6 +256,45 @@ mod tests {
             crate::vm_registries::set_current_vm(second_vm);
             assert!(is_interpreted(&second));
             assert!(clear_interpreted(&second, &second_epoch));
+        });
+    }
+
+    #[test]
+    fn module_epoch_advances_only_on_non_idempotent_set_and_clear() {
+        with_test_vm(|global_epoch| {
+            let m = atom("bp_test_scoped_mod");
+            let mod_epoch = AtomicU64::new(0);
+            assert!(set_interpreted_with_module_epoch(
+                m.clone(),
+                global_epoch,
+                Some(&mod_epoch)
+            ));
+            assert_eq!(global_epoch.load(Ordering::Acquire), 1);
+            assert_eq!(mod_epoch.load(Ordering::Acquire), 1);
+
+            assert!(!set_interpreted_with_module_epoch(
+                m.clone(),
+                global_epoch,
+                Some(&mod_epoch)
+            ));
+            assert_eq!(global_epoch.load(Ordering::Acquire), 1);
+            assert_eq!(mod_epoch.load(Ordering::Acquire), 1);
+
+            assert!(clear_interpreted_with_module_epoch(
+                &m,
+                global_epoch,
+                Some(&mod_epoch)
+            ));
+            assert_eq!(global_epoch.load(Ordering::Acquire), 2);
+            assert_eq!(mod_epoch.load(Ordering::Acquire), 2);
+
+            assert!(!clear_interpreted_with_module_epoch(
+                &m,
+                global_epoch,
+                Some(&mod_epoch)
+            ));
+            assert_eq!(global_epoch.load(Ordering::Acquire), 2);
+            assert_eq!(mod_epoch.load(Ordering::Acquire), 2);
         });
     }
 }

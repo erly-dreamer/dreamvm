@@ -361,6 +361,7 @@ impl ModuleEntry {
     pub(super) fn set_callable(&mut self, record: Option<Arc<CallableGenerationRecord>>) {
         self.link.publish(record.as_ref());
         self.callable = record;
+        self.link.bump_epoch();
         self.callable_epoch.fetch_add(1, Ordering::Release);
     }
 
@@ -368,6 +369,7 @@ impl ModuleEntry {
     pub(super) fn take_callable(&mut self) -> Option<Arc<CallableGenerationRecord>> {
         self.link.publish(None);
         let record = self.callable.take();
+        self.link.bump_epoch();
         self.callable_epoch.fetch_add(1, Ordering::Release);
         record
     }

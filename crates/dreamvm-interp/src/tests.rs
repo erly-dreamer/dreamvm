@@ -966,33 +966,55 @@ fn debugger_breakpoint_commit_invalidates_existing_callable_epoch() {
         count,
     };
     let prepared = epoch.load();
+    let module_epoch = std::sync::atomic::AtomicU64::new(0);
     assert!(!dreamvm_bif_erlang::breakpoint::any_breakpoint_active());
-    verdict(true, 0).commit(epoch.as_atomic());
+    verdict(true, 0).commit(epoch.as_atomic(), Some(&module_epoch));
     assert_eq!(epoch.load(), prepared, "no matching code changes no policy");
-    verdict(true, 1).commit(epoch.as_atomic());
+    assert_eq!(module_epoch.load(std::sync::atomic::Ordering::Acquire), 0);
+    verdict(true, 1).commit(epoch.as_atomic(), Some(&module_epoch));
     assert!(dreamvm_bif_erlang::breakpoint::is_interpreted(&module));
     assert_ne!(
         original.load(std::sync::atomic::Ordering::Acquire),
         prepared,
         "a policy install invalidates an already prepared native observation"
     );
+    assert_ne!(
+        module_epoch.load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "a policy install also invalidates the module's scoped epoch"
+    );
     let installed = epoch.load();
-    verdict(true, 1).commit(epoch.as_atomic());
+    let installed_mod = module_epoch.load(std::sync::atomic::Ordering::Acquire);
+    verdict(true, 1).commit(epoch.as_atomic(), Some(&module_epoch));
     assert_eq!(
         epoch.load(),
         installed,
         "idempotent install changes no policy"
     );
-    verdict(false, 1).commit(epoch.as_atomic());
+    assert_eq!(
+        module_epoch.load(std::sync::atomic::Ordering::Acquire),
+        installed_mod
+    );
+    verdict(false, 1).commit(epoch.as_atomic(), Some(&module_epoch));
     assert!(!dreamvm_bif_erlang::breakpoint::any_breakpoint_active());
     assert_ne!(
         epoch.load(),
         installed,
         "clear also invalidates old observations"
     );
+    assert_ne!(
+        module_epoch.load(std::sync::atomic::Ordering::Acquire),
+        installed_mod,
+        "clear also invalidates the module's scoped epoch"
+    );
     let cleared = epoch.load();
-    verdict(false, 1).commit(epoch.as_atomic());
+    let cleared_mod = module_epoch.load(std::sync::atomic::Ordering::Acquire);
+    verdict(false, 1).commit(epoch.as_atomic(), Some(&module_epoch));
     assert_eq!(epoch.load(), cleared, "absent removal changes no policy");
+    assert_eq!(
+        module_epoch.load(std::sync::atomic::Ordering::Acquire),
+        cleared_mod
+    );
 }
 
 fn lower_test_module(bytes: &[u8], bif_table: &BifTable) -> DreamModule {

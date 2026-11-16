@@ -99,6 +99,54 @@ pub struct ActivatedExecutionModule {
     function_coverage: OnceLock<Box<[AtomicU64]>>,
     /// Line-level coverage hit flags or execution counters.
     line_coverage: OnceLock<Box<[AtomicU64]>>,
+    /// Lock-free per-(function, product) cold warmup counters (`0..threshold`),
+    /// threshold sentinel (`threshold`), or `COLD_OBSERVATION_DECLINED_FOR_GENERATION` (`0xFF`).
+    cold_observations: Box<[[AtomicU8; 3]]>,
+    /// Per-product bitmask indicating a complete-source `NoDefinitions` refusal
+    /// for this exact module generation.
+    cold_source_declined: AtomicU8,
+}
+
+/// Sentinel stored in [`ActivatedExecutionModule::cold_observations`] once a
+/// `(function, product)` head is permanently declined for this generation.
+#[doc(hidden)]
+pub const COLD_OBSERVATION_DECLINED_FOR_GENERATION: u8 = u8::MAX;
+
+/// Lock-free result of observing a cold `(function, product)` entry on one
+/// activated generation.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColdWarmupObservation {
+    /// Warmup count incremented below threshold; no service lock required.
+    Warming,
+    /// This observation reached `threshold`; enter `NativeCodeService`.
+    ReachedThreshold,
+    /// Already at `threshold`; consult `NativeCodeService`.
+    AtThreshold,
+    /// Permanently refused for this generation; zero service locks required.
+    DeclinedForGeneration,
+    /// Entry coordinates do not map to a dense module function head.
+    Unmapped,
+}
+
+#[inline]
+const fn cold_product_slot(product: dreamvm_native_code::NativeExecutionProduct) -> Option<usize> {
+    match product {
+        dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerScalarBinaryAbi22 => {
+            Some(0)
+        }
+        dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => Some(1),
+        dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35 => Some(2),
+        dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
+    }
+}
+
+#[inline]
+const fn cold_product_mask(product: dreamvm_native_code::NativeExecutionProduct) -> u8 {
+    match cold_product_slot(product) {
+        Some(slot) => 1 << slot,
+        None => 0,
+    }
 }
 
 /// One import's permanent export link and interpreter-owned route fact.
@@ -414,6 +462,13 @@ impl ActivatedExecutionModule {
                 .ok_or(ActivatedExecutionModuleBuildRejection::AtomIdentity)?;
             links.intern_export(module_name, function, *arity);
         }
+        let mut cold_observations = Vec::new();
+        cold_observations
+            .try_reserve_exact(module.functions.len())
+            .map_err(|_| ActivatedExecutionModuleBuildRejection::Allocation)?;
+        cold_observations.resize_with(module.functions.len(), || {
+            [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)]
+        });
         let bytecode = crate::ActivatedBytecode::compile(&module, &activated_atoms, &cohort)?;
         let module_link = links.intern_module(module.module_name());
         Ok(Arc::new(Self {
@@ -434,6 +489,8 @@ impl ActivatedExecutionModule {
             plain_local_entries_cache: AtomicU8::new(0),
             function_coverage: OnceLock::new(),
             line_coverage,
+            cold_observations: cold_observations.into_boxed_slice(),
+            cold_source_declined: AtomicU8::new(0),
         }))
     }
 
@@ -863,6 +920,133 @@ impl ActivatedExecutionModule {
     #[must_use]
     pub fn module_link(&self) -> &crate::ModuleLinkCell {
         &self.module_link
+    }
+
+    /// Borrow this module's permanent lifetime epoch counter in O(1) without
+    /// acquiring the code-server mutex.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn module_epoch(&self) -> &Arc<AtomicU64> {
+        self.module_link.epoch()
+    }
+
+    /// Check whether this module generation recorded a source-wide `NoDefinitions`
+    /// refusal for `product`.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn cold_source_is_declined(
+        &self,
+        product: dreamvm_native_code::NativeExecutionProduct,
+    ) -> bool {
+        let mask = cold_product_mask(product);
+        mask != 0 && (self.cold_source_declined.load(Ordering::Relaxed) & mask) != 0
+    }
+
+    /// Record a source-wide `NoDefinitions` refusal for `product` on this exact
+    /// module generation.
+    #[doc(hidden)]
+    #[inline]
+    pub fn record_cold_source_declined(
+        &self,
+        product: dreamvm_native_code::NativeExecutionProduct,
+    ) {
+        let mask = cold_product_mask(product);
+        if mask != 0 {
+            self.cold_source_declined.fetch_or(mask, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn cold_observation_slot(
+        &self,
+        entry_ip: usize,
+        arity: u32,
+        product: dreamvm_native_code::NativeExecutionProduct,
+    ) -> Option<&AtomicU8> {
+        let product_idx = cold_product_slot(product)?;
+        let fn_idx = self
+            .bytecode
+            .function_slot_index(&self.module, entry_ip, arity)?;
+        self.cold_observations
+            .get(fn_idx)
+            .and_then(|slots| slots.get(product_idx))
+    }
+
+    /// Observe whether `(entry_ip, arity, product)` is permanently declined for
+    /// this generation without acquiring any service lock.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn cold_observation_declined_for_generation(
+        &self,
+        entry_ip: usize,
+        arity: u32,
+        product: dreamvm_native_code::NativeExecutionProduct,
+    ) -> bool {
+        if self.cold_source_is_declined(product) {
+            return true;
+        }
+        self.cold_observation_slot(entry_ip, arity, product)
+            .is_some_and(|slot| {
+                slot.load(Ordering::Relaxed) == COLD_OBSERVATION_DECLINED_FOR_GENERATION
+            })
+    }
+
+    /// Advance the lock-free per-(function, product) warmup counter up to
+    /// `threshold` without acquiring `NativeCodeService`'s mutex.
+    #[doc(hidden)]
+    #[inline]
+    pub fn observe_cold_warmup(
+        &self,
+        entry_ip: usize,
+        arity: u32,
+        product: dreamvm_native_code::NativeExecutionProduct,
+        threshold: u8,
+    ) -> ColdWarmupObservation {
+        if self.cold_source_is_declined(product) {
+            return ColdWarmupObservation::DeclinedForGeneration;
+        }
+        let Some(slot) = self.cold_observation_slot(entry_ip, arity, product) else {
+            return ColdWarmupObservation::Unmapped;
+        };
+        let mut current = slot.load(Ordering::Relaxed);
+        loop {
+            if current == COLD_OBSERVATION_DECLINED_FOR_GENERATION {
+                return ColdWarmupObservation::DeclinedForGeneration;
+            }
+            if current >= threshold {
+                return ColdWarmupObservation::AtThreshold;
+            }
+            let next = current + 1;
+            match slot.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    return if next == threshold {
+                        ColdWarmupObservation::ReachedThreshold
+                    } else {
+                        ColdWarmupObservation::Warming
+                    };
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Stamp `COLD_OBSERVATION_DECLINED_FOR_GENERATION` (`0xFF`) onto `(entry_ip,
+    /// arity, product)` so future probes on any scheduler return immediately with
+    /// zero mutex acquisition.
+    #[doc(hidden)]
+    #[inline]
+    pub fn mark_cold_declined_for_generation(
+        &self,
+        entry_ip: usize,
+        arity: u32,
+        product: dreamvm_native_code::NativeExecutionProduct,
+    ) {
+        if let Some(slot) = self.cold_observation_slot(entry_ip, arity, product) {
+            slot.store(COLD_OBSERVATION_DECLINED_FOR_GENERATION, Ordering::Relaxed);
+        }
     }
 
     /// Borrow the exact code server's permanent link directory.

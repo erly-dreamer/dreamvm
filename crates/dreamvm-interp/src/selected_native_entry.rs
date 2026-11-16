@@ -379,6 +379,7 @@ pub(super) struct NativeLocalCallEntryCommit {
 pub struct NativeReadyExternalCall {
     commit: NativeLocalCallEntryCommit,
     caller_generation: core::num::NonZeroU64,
+    caller_observed: u64,
     source: InstructionSource,
     capacity: Option<usize>,
 }
@@ -387,6 +388,7 @@ pub struct NativeReadyExternalCall {
 #[doc(hidden)]
 pub struct NativeMachineChildSite {
     caller_generation: core::num::NonZeroU64,
+    caller_observed: u64,
     source: InstructionSource,
     successor: InstructionSource,
     commit: NativeLocalCallEntryCommit,
@@ -402,9 +404,13 @@ impl NativeMachineChildSite {
     pub fn successor(&self) -> InstructionSource {
         self.successor
     }
-    /// Shared callable/code policy epoch observed while resolving the target.
+    /// Callee module epoch observed while resolving the target.
     pub fn observed_epoch(&self) -> u64 {
         self.commit.observed
+    }
+    /// Caller module epoch observed while preparing the site.
+    pub fn caller_observed_epoch(&self) -> u64 {
+        self.caller_observed
     }
     /// Original selected instruction charge, paid by generated admission once.
     pub fn debit(&self) -> u32 {
@@ -416,6 +422,7 @@ struct QualifiedNativeExternalCall {
     entry_ip: usize,
     arity: u32,
     caller_source: InstructionSource,
+    caller_observed: u64,
     commit: NativeLocalCallEntryCommit,
 }
 impl std::fmt::Debug for NativeLocalCallEntryRequest {
@@ -1497,7 +1504,11 @@ impl Dispatcher<'_, '_, '_> {
             return false;
         };
         let state = attachment.state.as_ref().expect("retained caller state");
-        let epoch = self.process.code_load_epoch().load();
+        let epoch = state
+            .owner
+            .activated_module()
+            .module_epoch()
+            .load(Ordering::Acquire);
         let owner = self.cur_module.owner();
         let observations = self
             .proc_ctx
@@ -1562,6 +1573,14 @@ impl Dispatcher<'_, '_, '_> {
         if state.generation != caller.generation || !Arc::ptr_eq(&state.owner.0, &caller.owner.0) {
             return None;
         }
+        let caller_observed = caller
+            .callable()
+            .module()
+            .module_epoch()
+            .load(Ordering::Acquire);
+        if state.observed != caller_observed {
+            return None;
+        }
         let module = caller.owner.activated_module();
         if source.function.module != module.module().semantic_identity()
             || packet
@@ -1593,72 +1612,104 @@ impl Dispatcher<'_, '_, '_> {
         if *arity != dest.arity || !(1..=2).contains(arity) {
             return None;
         }
-        let target_module = caller.owner.atom(dest.module);
-        let target_function = caller.owner.atom(dest.function);
-        // A future site may never have reached ordinary dispatch. Repeat its
-        // canonical table lookups instead of requiring the cached no-BIF hint.
-        // This is value-independent and conservatively excludes every BIF.
-        // ETS owns a separate post-BIF point-dispatch boundary.
-        if target_module.atom().as_str() == "ets"
-            || Self::module_may_intercept(target_module.atom().as_str())
-            || self
-                .bif_table
-                .lookup(
-                    target_module.atom().as_str(),
-                    target_function.atom().as_str(),
-                    *arity,
-                )
-                .is_some()
-        {
-            return None;
-        }
         let ctx = self.proc_ctx.as_deref()?;
-        if ctx
-            .process_bif_table
-            .lookup(
-                target_module.atom().as_str(),
-                target_function.atom().as_str(),
-                *arity,
-            )
-            .is_some()
-        {
-            return None;
-        }
         ctx.term_context?;
         let server = ctx.code_server.map(Arc::as_ref)?;
-        // Check the original atomic tie before consulting any cached route.
-        let observed = self.process.code_load_epoch().load();
-        let callable = {
-            let server = server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if Arc::as_ptr(server.callable_epoch()) as usize
-                != self.process.code_load_epoch().atomic_addr()
+        // Fast path: reuse Stage 06's classified PureUser import and linked
+        // ExportLinkCell without string BIF lookups, CodeServer lock, or export scan.
+        let import = module.call_import(dest);
+        let linked_fast = if let Some(import) = import {
+            let mut route = ImportRoute::decode(import.route());
+            if route == ImportRoute::Unclassified {
+                route = self.call_import_route(module, dest);
+            }
+            if route != ImportRoute::PureUser {
+                return None;
+            }
+            let target_module = caller.owner.atom(dest.module);
+            if target_module.atom().as_str() == "ets"
+                || Self::module_may_intercept(target_module.atom().as_str())
             {
                 return None;
             }
-            server.admit_current_module(target_module.atom())?
+            let callee_observed = import.export().module_epoch().load(Ordering::Acquire);
+            if import.native_resolution_is_warm(callee_observed)
+                && let Some((callable, entry_ip)) = import.export().cached_admit()
+            {
+                Some((callable, entry_ip, callee_observed))
+            } else {
+                None
+            }
+        } else {
+            None
         };
-        let entry_ip = callable
-            .module()
-            .module()
-            .resolve_exported_function(target_function.atom(), *arity)?;
+        let (callable, entry_ip, callee_observed) = if let Some(fast) = linked_fast {
+            fast
+        } else {
+            let target_module = caller.owner.atom(dest.module);
+            let target_function = caller.owner.atom(dest.function);
+            // A future site may never have reached ordinary dispatch. Repeat its
+            // canonical table lookups instead of requiring the cached no-BIF hint.
+            // This is value-independent and conservatively excludes every BIF.
+            // ETS owns a separate post-BIF point-dispatch boundary.
+            if target_module.atom().as_str() == "ets"
+                || Self::module_may_intercept(target_module.atom().as_str())
+                || self
+                    .bif_table
+                    .lookup(
+                        target_module.atom().as_str(),
+                        target_function.atom().as_str(),
+                        *arity,
+                    )
+                    .is_some()
+                || ctx
+                    .process_bif_table
+                    .lookup(
+                        target_module.atom().as_str(),
+                        target_function.atom().as_str(),
+                        *arity,
+                    )
+                    .is_some()
+            {
+                return None;
+            }
+            // Check the original atomic tie before consulting any cached route.
+            let callable = {
+                let server = server
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if Arc::as_ptr(server.callable_epoch()) as usize
+                    != self.process.code_load_epoch().atomic_addr()
+                {
+                    return None;
+                }
+                server.admit_current_module(target_module.atom())?
+            };
+            let callee_observed = callable.module().module_epoch().load(Ordering::Acquire);
+            let entry_ip = callable
+                .module()
+                .module()
+                .resolve_exported_function(target_function.atom(), *arity)?;
+            (callable, entry_ip, callee_observed)
+        };
         // jit_skip also records ordinary short-leaf amortization refusals.
         // Machine-child admission instead requires the exact sealed ready
         // packet and bound member; this nomination hint grants no authority.
-        if callable
-            .module()
-            .nif_descriptors()
-            .iter()
-            .any(|nif| nif.name() == target_function && nif.arity() == *arity)
-        {
-            return None;
+        let nifs = callable.module().nif_descriptors();
+        if !nifs.is_empty() {
+            let target_function = caller.owner.atom(dest.function);
+            if nifs
+                .iter()
+                .any(|nif| nif.name() == target_function && nif.arity() == *arity)
+            {
+                return None;
+            }
         }
         if callable.module().is_coverage_instrumented() {
             return None;
         }
         let commit = self.native_local_call_entry_commit(&callable, *arity, entry_ip)?;
-        if commit.observed != observed {
+        if commit.observed != callee_observed {
             return None;
         }
         let debit =
@@ -1682,6 +1733,7 @@ impl Dispatcher<'_, '_, '_> {
             request,
             NativeMachineChildSite {
                 caller_generation: caller.generation,
+                caller_observed,
                 source,
                 successor,
                 commit,
@@ -1780,6 +1832,7 @@ impl Dispatcher<'_, '_, '_> {
             .as_ref()
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
         if state.generation != caller.generation
+            || state.observed != site.caller_observed
             || site.caller_generation != caller.generation
             || !Arc::ptr_eq(&state.owner.0, &caller.owner.0)
             || !Arc::ptr_eq(&caller.owner.0, &self.cur_module.owner().record)
@@ -1940,11 +1993,13 @@ impl Dispatcher<'_, '_, '_> {
             return_resume: false,
             slot_steps: self.slot_steps.saturating_add(1),
         };
+        let caller_observed = qualified.caller_observed;
         Some((
             request,
             NativeReadyExternalCall {
                 commit: qualified.commit,
                 caller_generation: caller.generation,
+                caller_observed,
                 source: qualified.caller_source,
                 capacity: None,
             },
@@ -1994,17 +2049,21 @@ impl Dispatcher<'_, '_, '_> {
             .owner()
             .activated_module()
             .call_import(dest)
-            .filter(|import| import.native_resolution_is_warm(state.observed))?
+            .filter(|import| {
+                let callee_epoch = import.export().module_epoch().load(Ordering::Acquire);
+                import.native_resolution_is_warm(callee_epoch)
+            })?
             .export()
             .cached_admit()?;
-        let function_name = owner.atom(dest.function);
-        if callable
-            .module()
-            .nif_descriptors()
-            .iter()
-            .any(|nif| nif.name() == function_name && nif.arity() == dest.arity)
-        {
-            return None;
+        let nifs = callable.module().nif_descriptors();
+        if !nifs.is_empty() {
+            let function_name = owner.atom(dest.function);
+            if nifs
+                .iter()
+                .any(|nif| nif.name() == function_name && nif.arity() == dest.arity)
+            {
+                return None;
+            }
         }
         let (entry_mode, commit) = self.qualify_native_local_call_entry(
             &callable,
@@ -2013,7 +2072,15 @@ impl Dispatcher<'_, '_, '_> {
             NativeEntrySelection::ReadyInteger,
         )?;
         debug_assert_eq!(entry_mode, NativeLocalCallEntryMode::Direct);
-        if commit.observed != state.observed {
+        if state.observed
+            != self
+                .cur_module
+                .owner()
+                .activated_module()
+                .module_epoch()
+                .load(Ordering::Acquire)
+            || commit.observed != callable.module().module_epoch().load(Ordering::Acquire)
+        {
             return None;
         }
         Some(QualifiedNativeExternalCall {
@@ -2021,6 +2088,7 @@ impl Dispatcher<'_, '_, '_> {
             entry_ip,
             arity: dest.arity,
             caller_source: source,
+            caller_observed: state.observed,
             commit,
         })
     }
@@ -2135,7 +2203,18 @@ impl Dispatcher<'_, '_, '_> {
         // This is ordinary preflight's existing empty observation frontier.
         // A later publication applies to later admissions; do not rerun a
         // fallible preflight after the original source debit.
-        if self.process.code_load_epoch().load() != permit.commit.observed
+        if caller
+            .callable()
+            .module()
+            .module_epoch()
+            .load(Ordering::Acquire)
+            != permit.caller_observed
+            || request
+                .callable()
+                .module()
+                .module_epoch()
+                .load(Ordering::Acquire)
+                != permit.commit.observed
             || !self.selected_call_trace_is_idle()
         {
             return false;
@@ -2241,7 +2320,13 @@ impl Dispatcher<'_, '_, '_> {
             return None;
         }
         let original_source_is_current = state.owner.same_owner(self.cur_module.owner())
-            && state.observed == self.process.code_load_epoch().load()
+            && state.observed
+                == self
+                    .cur_module
+                    .owner()
+                    .activated_module()
+                    .module_epoch()
+                    .load(Ordering::Acquire)
             && state
                 .owner
                 .module()
@@ -2584,9 +2669,9 @@ impl Dispatcher<'_, '_, '_> {
         if function.arity != arity {
             return None;
         }
-        // Observe the epoch before the canonical rows. A later publication
-        // either appears under this read guard or invalidates the observed epoch.
-        let observed = self.process.code_load_epoch().load();
+        // Observe this module's scoped epoch before the canonical rows. A later
+        // publication, breakpoint, or trace barrier invalidates it immediately.
+        let observed = callable.module().module_epoch().load(Ordering::Acquire);
         let vm = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries)?;
         let has_process_call_flag =
             (self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS) != 0;
@@ -2761,11 +2846,12 @@ impl NativeLocalCallLoan<'_, '_> {
         };
         let arity = *arity as usize;
         let target_module = self.request.owner.atom(dest.module);
-        let epoch = self.process.code_load_epoch().load();
+        let epoch = module.module_epoch().load(Ordering::Acquire);
         if frame.observed_epoch != epoch
             || Dispatcher::module_may_intercept(target_module.atom().as_str())
             || module.call_import(dest).is_none_or(|import| {
-                !import.native_resolution_is_warm(epoch)
+                let callee_epoch = import.export().module_epoch().load(Ordering::Acquire);
+                !import.native_resolution_is_warm(callee_epoch)
                     || ImportRoute::decode(import.route()) != ImportRoute::PureUser
             })
             || module
@@ -2936,13 +3022,9 @@ impl NativeLocalCallLoan<'_, '_> {
     pub fn callable(&self) -> &CallableGenerationLease {
         self.request.callable()
     }
-    /// Borrow the VM epoch until this invocation loan ends.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the dispatcher has not installed this process's code epoch.
+    /// Borrow the active module's scoped epoch until this invocation loan ends.
     pub fn code_epoch(&self) -> &AtomicU64 {
-        self.process.code_load_epoch().as_atomic()
+        self.request.callable().module().module_epoch().as_ref()
     }
     /// Observe only scalar retained-bank composition under the original loan.
     #[cfg(feature = "test-observability")]
@@ -3074,7 +3156,6 @@ impl NativeLocalCallLoan<'_, '_> {
                         NativeLocalCallReader {
                             bif_table: &process.bif_table,
                             save_calls_depth: &process.save_calls_depth,
-                            code_load_epoch: &process.code_load_epoch,
                             gates: &process.gates,
                             selected_call_trace: &process.selected_call_trace,
                             resident_lexical_semantic: &process.resident_lexical_semantic,
@@ -3150,7 +3231,6 @@ impl NativeLocalCallLoan<'_, '_> {
                         NativeLocalCallReader {
                             bif_table: &process.bif_table,
                             save_calls_depth: &process.save_calls_depth,
-                            code_load_epoch: &process.code_load_epoch,
                             gates: &process.gates,
                             selected_call_trace: &process.selected_call_trace,
                             resident_lexical_semantic: &process.resident_lexical_semantic,
@@ -4124,7 +4204,6 @@ impl NativeLocalCallLoan<'_, '_> {
 pub struct NativeLocalCallReader<'reader, 'owner, 'effect> {
     bif_table: &'reader Option<Arc<dreamvm_bif_erlang::BifTable>>,
     save_calls_depth: &'reader Option<usize>,
-    code_load_epoch: &'reader Option<Arc<CodeLoadEpoch>>,
     gates: &'reader DispatchGates,
     selected_call_trace: &'reader Option<SelectedCallTraceEvaluationOwner>,
     resident_lexical_semantic: &'reader ResidentLexicalSemanticHolder,
@@ -4917,17 +4996,10 @@ impl<'reader, 'owner, 'effect> NativeLocalCallReader<'reader, 'owner, 'effect> {
         self.request.callable()
     }
 
-    /// Borrow the original VM epoch while this reader is live.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the dispatcher has not installed this process's code epoch.
+    /// Borrow the active module's scoped epoch while this reader is live.
     #[inline]
     pub fn code_epoch(&self) -> &AtomicU64 {
-        self.code_load_epoch
-            .as_ref()
-            .expect("dispatcher installs a code-load epoch before execution")
-            .as_atomic()
+        self.request.callable().module().module_epoch().as_ref()
     }
     fn word(&self, slot: NativeIntegerSlot) -> Result<ProcessWord, NativeLocalCallEntryRefusal> {
         let proof = dreamvm_term::execution_word_proof();
@@ -7797,5 +7869,318 @@ mod scalar_binary_site_tests {
                 })
                 .unwrap();
         });
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn module_epoch_scoping_ignores_unrelated_publishes_and_invalidates_target_or_trace_barrier() {
+        let bifs = dreamvm_bif_erlang::BifTable::new();
+        let process_bifs = crate::ProcessBifTable::new();
+        let atoms = Arc::new(dreamvm_atom_table::AtomTable::default());
+        let vm = dreamvm_term::VmIdentityDomain::new();
+        let runtime_owner = dreamvm_term::VmIdentityRuntimeOwner::new(vm.clone());
+        let (_term_owner, lease) = runtime_owner
+            .claim_term_domain_owner()
+            .expect("test VM claims term domain");
+        let server = Arc::new(std::sync::Mutex::new(dreamvm_code_server::CodeServer::new(
+            vm.clone(),
+            Arc::clone(&atoms),
+        )));
+        let trace_barrier = server
+            .lock()
+            .expect("code server lock")
+            .trace_code_barrier_handle();
+
+        let publish = |module: Arc<dreamvm_ir::DreamModule>| {
+            let name = module.module_name().clone();
+            let info = dreamvm_loader::LoadedModuleInfo {
+                name: name.clone(),
+                md5: [0; 16],
+                on_load: None,
+            };
+            let mut guard = server.lock().expect("code server lock");
+            let dreamvm_code_server::CodePermissionAdmission::Acquired(permission) =
+                guard.try_code_permission(dreamvm_code_server::CodePermissionPurpose::Mutation)
+            else {
+                panic!("mutation permission available");
+            };
+            let mut claim = guard
+                .reserve_module_activation(module, info, None)
+                .expect("reserve activation");
+            claim.prepare_activation(&lease).expect("prepare");
+            let prepared = claim.into_prepared().expect("prepared");
+            let mut token = Some(guard.stage_activated(prepared).expect("stage"));
+            guard
+                .commit_staged_module(&permission, &mut token)
+                .expect("commit");
+            drop(guard);
+            permission.release().expect("release");
+            server
+                .lock()
+                .expect("code server lock")
+                .admit_current_module(&name)
+                .expect("current callable")
+        };
+
+        let mod_a_atom = erly_symbols::Atom::known("stage16_mod_a");
+        let mod_b_atom = erly_symbols::Atom::known("stage16_mod_b");
+        let other_atom = erly_symbols::Atom::known("stage16_other_mod");
+        let caller_atom = erly_symbols::Atom::known("caller");
+        let callee_atom = erly_symbols::Atom::known("callee");
+
+        let make_mod_a = || {
+            let image = dreamvm_ir::PortableModuleAtomImage::new(vec![
+                mod_a_atom.clone(),
+                caller_atom.clone(),
+                mod_b_atom.clone(),
+                callee_atom.clone(),
+            ])
+            .expect("mod_a atom image");
+            let mod_a_ix = image.locus_of(&mod_a_atom).unwrap();
+            let caller_ix = image.locus_of(&caller_atom).unwrap();
+            let mod_b_ix = image.locus_of(&mod_b_atom).unwrap();
+            let callee_ix = image.locus_of(&callee_atom).unwrap();
+            let mut offsets = dreamvm_ir::LabelOffsets::new();
+            offsets.insert(dreamvm_ir::Label(1), 0);
+            let mut dest = dreamvm_ir::ExtFunc::new(mod_b_ix, callee_ix, 1);
+            dest.import_index = Some(0);
+            let mut module = dreamvm_ir::DreamModule::with_defaults(
+                image,
+                mod_a_ix,
+                vec![dreamvm_ir::FunctionIr {
+                    name: caller_ix,
+                    arity: 1,
+                    entry: dreamvm_ir::Label(1),
+                }],
+                vec![Instruction::CallExt { arity: 1, dest }, Instruction::Return],
+                offsets,
+            );
+            module.metadata.exports.push((caller_ix, 1));
+            module.imports.push((mod_b_ix, callee_ix, 1));
+            Arc::new(module)
+        };
+        let make_mod_b = || {
+            let image = dreamvm_ir::PortableModuleAtomImage::new(vec![
+                mod_b_atom.clone(),
+                callee_atom.clone(),
+            ])
+            .expect("mod_b atom image");
+            let mod_b_ix = image.locus_of(&mod_b_atom).unwrap();
+            let callee_ix = image.locus_of(&callee_atom).unwrap();
+            let mut offsets = dreamvm_ir::LabelOffsets::new();
+            offsets.insert(dreamvm_ir::Label(1), 0);
+            let mut module = dreamvm_ir::DreamModule::with_defaults(
+                image,
+                mod_b_ix,
+                vec![dreamvm_ir::FunctionIr {
+                    name: callee_ix,
+                    arity: 1,
+                    entry: dreamvm_ir::Label(1),
+                }],
+                vec![Instruction::Return],
+                offsets,
+            );
+            module.metadata.exports.push((callee_ix, 1));
+            Arc::new(module)
+        };
+        let make_other_mod = || {
+            let image = dreamvm_ir::PortableModuleAtomImage::new(vec![other_atom.clone()])
+                .expect("other atom image");
+            let other_ix = image.locus_of(&other_atom).unwrap();
+            Arc::new(dreamvm_ir::DreamModule::with_defaults(
+                image,
+                other_ix,
+                Vec::new(),
+                Vec::new(),
+                dreamvm_ir::LabelOffsets::new(),
+            ))
+        };
+
+        let callable_b1 = publish(make_mod_b());
+        let callable_a1 = publish(make_mod_a());
+        let caller_epoch_1 = callable_a1.module().module_epoch().load(Ordering::Acquire);
+        let callee_epoch_1 = callable_b1.module().module_epoch().load(Ordering::Acquire);
+        let a1_dispatch = server
+            .lock()
+            .expect("code server lock")
+            .acquire_current_for_dispatch(&mod_a_atom)
+            .expect("current mod_a dispatch");
+        let owner_a1 = ExecutionModuleOwner::callable(callable_a1);
+        let vm_epoch_1 = server
+            .lock()
+            .expect("code server lock")
+            .callable_epoch()
+            .load(Ordering::Acquire);
+
+        // Warm mod_a's PureUser import cell for mod_b:callee/1 so the fast import
+        // link and caller guard can both be checked independently of unrelated loads.
+        let dest = match &owner_a1.activated_module().module().instructions[0] {
+            Instruction::CallExt { dest, .. } => dest,
+            _ => unreachable!(),
+        };
+        let import = owner_a1
+            .activated_module()
+            .call_import(dest)
+            .expect("mod_a binds import cell for mod_b:callee/1");
+        import.record_route(crate::ImportRoute::PureUser.encode());
+        import.record_native_resolution(callee_epoch_1);
+        assert!(import.native_resolution_is_warm(callee_epoch_1));
+        assert!(import.export().admit().is_some());
+        assert!(import.export().cached_admit().is_some());
+
+        struct Restore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                dreamvm_bif_erlang::restore_current_vm(self.0.take());
+            }
+        }
+        let _restore = Restore(dreamvm_bif_erlang::snapshot_current_vm());
+        let vm_registries = Arc::new(
+            dreamvm_bif_erlang::VmRegistries::new().expect("independent test VM registries"),
+        );
+        dreamvm_bif_erlang::set_current_vm(Arc::clone(&vm_registries));
+        let mut process_table = dreamvm_process::ProcessTable::new(Arc::clone(&atoms));
+        let bif_services = crate::resident::lexical::TestBifServices::new();
+        let mut proc_ctx =
+            ProcessBifCtx::for_test(&mut process_table, &process_bifs, &atoms, &bif_services);
+        proc_ctx.code_server = Some(&server);
+        proc_ctx.vm_registries = Some(&vm_registries);
+
+        let mut heap = dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&lease, 256)
+            .expect("process heap");
+        let pid = vm.mint_pid(1, 0).expect("pid");
+        let proof = dreamvm_term::execution_word_proof();
+        let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+        process.module = Some(Arc::clone(&a1_dispatch));
+        process.dispatch_module = Some(owner_a1.shared_execution_handle());
+        process.ip = 0;
+
+        let caller_source = InstructionSource {
+            function: FunctionSourceIdentity {
+                module: owner_a1.activated_module().module().semantic_identity(),
+                entry: dreamvm_ir::Label(1),
+            },
+            offset: InstructionOffset::new(0),
+        };
+        let bank =
+            NativeIntegerBank::try_new(0, proof.nil(), proof.non_value()).expect("test bank");
+        let mut attachment =
+            NativeExternalCallerAttachmentBox::try_new(None).expect("attachment box");
+        attachment.bank = Some(bank);
+        attachment.state = Some(NativeLocalCallState {
+            owner: owner_a1.dispatch_borrow(),
+            generation: core::num::NonZeroU64::MIN,
+            entry_ip: 0,
+            arity: 1,
+            kind: NativeLocalCallKind::Call,
+            entry_mode: NativeLocalCallEntryMode::Direct,
+            base_y: 0,
+            base_words: 0,
+            base_calls: 0,
+            capacity: 0,
+            parents: 0,
+            frame_words: 0,
+            resume: 1,
+            source: caller_source,
+            observed: caller_epoch_1,
+            paid: None,
+            returned_x_clobber: false,
+        });
+        process.gates.note_native_state();
+        process.native_local_call.pending_external = Some(attachment);
+
+        // Before unrelated publish: retained caller guard & callee link are both valid.
+        let mut requires_mat = |proc_ref: &mut Process| {
+            proc_ref.dispatch_module = Some(owner_a1.shared_execution_handle());
+            Dispatcher::new(proc_ref, &a1_dispatch, &bifs, Some(&mut proc_ctx))
+                .retained_external_caller_requires_materialization()
+        };
+        assert!(!requires_mat(&mut process));
+
+        // 1. Publish unrelated other_mod -> VM-global callable_epoch increments,
+        //    but neither mod_a nor mod_b module_epoch changes, and active caller/callee guards remain valid.
+        let callable_other = publish(make_other_mod());
+        let other_epoch_1 = callable_other
+            .module()
+            .module_epoch()
+            .load(Ordering::Acquire);
+        let vm_epoch_2 = server
+            .lock()
+            .expect("code server lock")
+            .callable_epoch()
+            .load(Ordering::Acquire);
+        assert_ne!(vm_epoch_2, vm_epoch_1);
+        assert_eq!(
+            owner_a1
+                .activated_module()
+                .module_epoch()
+                .load(Ordering::Acquire),
+            caller_epoch_1
+        );
+        assert_eq!(
+            callable_b1.module().module_epoch().load(Ordering::Acquire),
+            callee_epoch_1
+        );
+        assert!(!requires_mat(&mut process));
+        assert!(import.native_resolution_is_warm(
+            callable_b1.module().module_epoch().load(Ordering::Acquire)
+        ));
+
+        // 2. Reload mod_b -> callee module_epoch increments and invalidates mod_a -> mod_b callee guard,
+        //    which makes retained_external_caller_requires_materialization() return true at the call edge
+        //    even though mod_a's own caller epoch remains intact. Re-warming the import for callee_epoch_2
+        //    restores validity until mod_a itself reloads.
+        let callable_b2 = publish(make_mod_b());
+        let callee_epoch_2 = callable_b2.module().module_epoch().load(Ordering::Acquire);
+        assert_ne!(callee_epoch_2, callee_epoch_1);
+        assert_eq!(
+            owner_a1
+                .activated_module()
+                .module_epoch()
+                .load(Ordering::Acquire),
+            caller_epoch_1
+        );
+        assert!(!import.native_resolution_is_warm(callee_epoch_2));
+        assert!(requires_mat(&mut process));
+        assert!(import.export().admit().is_some());
+        import.record_native_resolution(callee_epoch_2);
+        assert!(!requires_mat(&mut process));
+
+        // 3. Reload mod_a -> caller module_epoch increments and invalidates retained caller guard immediately.
+        let callable_a2 = publish(make_mod_a());
+        let caller_epoch_2 = callable_a2.module().module_epoch().load(Ordering::Acquire);
+        assert_ne!(caller_epoch_2, caller_epoch_1);
+        assert!(requires_mat(&mut process));
+
+        // 4. TraceCodeBarrier -> bumps VM callable_epoch AND every allocated per-module epoch.
+        let vm_epoch_before_trace = server
+            .lock()
+            .expect("code server lock")
+            .callable_epoch()
+            .load(Ordering::Acquire);
+        trace_barrier.bump();
+        assert_ne!(
+            server
+                .lock()
+                .expect("code server lock")
+                .callable_epoch()
+                .load(Ordering::Acquire),
+            vm_epoch_before_trace
+        );
+        assert_ne!(
+            callable_a2.module().module_epoch().load(Ordering::Acquire),
+            caller_epoch_2
+        );
+        assert_ne!(
+            callable_b2.module().module_epoch().load(Ordering::Acquire),
+            callee_epoch_2
+        );
+        assert_ne!(
+            callable_other
+                .module()
+                .module_epoch()
+                .load(Ordering::Acquire),
+            other_epoch_1
+        );
     }
 }

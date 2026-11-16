@@ -1070,6 +1070,7 @@ impl PreparedMachineChild {
             .ok_or(())?;
         if caller_scratch.metadata[2] != self.site.source().offset.index() as u64 + 1
             || caller_scratch.metadata[0] != i64::from(stopped.reductions) as u64
+            || caller_scratch.metadata[1] != self.site.caller_observed_epoch()
         {
             return Err(());
         }
@@ -1155,7 +1156,8 @@ impl PreparedMachineChild {
             .and_then(|artifact| artifact.integer_packet())?;
         if caller_scratch.metadata[2] != self.site.source().offset.index() as u64 + 1
             || caller_scratch.metadata[0] != i64::from(stopped.reductions) as u64
-            || caller_scratch.metadata[1] != stopped.observed_epoch
+            || caller_scratch.metadata[1] != self.site.caller_observed_epoch()
+            || stopped.observed_epoch != self.site.observed_epoch()
         {
             return None;
         }
@@ -1198,12 +1200,21 @@ impl PreparedMachineChild {
                 reader.quiet_projected_call_allowed()
             })
             .ok()?;
-        if !quiet_allowed {
+        if !quiet_allowed
+            || self
+                .continuation
+                .request
+                .callable()
+                .module()
+                .module_epoch()
+                .load(std::sync::atomic::Ordering::Acquire)
+                != stopped.observed_epoch
+        {
             return None;
         }
         let budget = quiet_poll(
             loan,
-            stopped.observed_epoch,
+            caller_scratch.metadata[1],
             child_stack_words,
             stopped.reductions,
         )?;
@@ -1238,7 +1249,7 @@ impl PreparedMachineChild {
         self.receipt = Default::default();
         caller_scratch.metadata = [
             i64::from(budget) as u64,
-            stopped.observed_epoch,
+            self.site.caller_observed_epoch(),
             self.site.successor().offset.index() as u64 + 1,
             caller_parent_count as u64,
         ];
@@ -1266,6 +1277,8 @@ enum ProjectedCallOperation {
         op: crate::compiler::InspectionIntegerOpcode,
         a: usize,
         b: usize,
+        callee_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        expected_callee_epoch: u64,
     },
     Forward {
         bif: dreamvm_term::BifRef,
@@ -1330,10 +1343,19 @@ fn prepare_scalar_calls_in_scope(
     scope: &mut SelectedNativeRunScope<'_, '_, '_, '_>,
     binding: &CodeBindingLease,
 ) -> Option<ScalarCalls> {
-    let epoch = scope.observed_code_epoch();
+    let caller_epoch = binding
+        .binding
+        .generation
+        .as_ref()?
+        .admission
+        .as_ref()?
+        .module()
+        .module_epoch();
+    let epoch = caller_epoch.load(std::sync::atomic::Ordering::Acquire);
     let calls =
         scope.with_native_binding(|server, bifs| project_scalar_calls(binding, server, bifs))??;
-    (epoch == scope.observed_code_epoch()).then_some(ScalarCalls { epoch, calls })
+    (epoch == caller_epoch.load(std::sync::atomic::Ordering::Acquire))
+        .then_some(ScalarCalls { epoch, calls })
 }
 fn project_scalar_calls(
     binding: &CodeBindingLease,
@@ -1422,6 +1444,9 @@ fn project_scalar_calls(
         let Some(callee) = server.current_module(&target.module) else {
             continue;
         };
+        let expected_callee_epoch = callee
+            .module_epoch()
+            .load(std::sync::atomic::Ordering::Acquire);
         let module = callee.module();
         let Some(entry) = module.resolve_exported_function(&target.function, target.arity) else {
             continue;
@@ -1433,7 +1458,13 @@ fn project_scalar_calls(
         calls.push(ScalarCall {
             source: site.source(),
             successor: action.target?.offset().index(),
-            operation: ProjectedCallOperation::Arithmetic { op, a, b },
+            operation: ProjectedCallOperation::Arithmetic {
+                op,
+                a,
+                b,
+                callee_epoch: std::sync::Arc::clone(callee.module_epoch()),
+                expected_callee_epoch,
+            },
             cost,
         });
     }
@@ -1619,6 +1650,7 @@ impl SelectedNativeContinuation for Continuation {
                 ),
                 None => (None, None),
             };
+            let vm_epoch_at_entry = scope.observed_code_epoch();
             let mut result = {
                 let Continuation {
                     service,
@@ -1658,7 +1690,14 @@ impl SelectedNativeContinuation for Continuation {
                                 binding,
                                 scratch,
                                 &mut loan,
-                                |loan, epoch, words, rem| quiet_poll(loan, epoch, words, rem),
+                                |loan, caller_epoch, words, rem| {
+                                    if loan.code_epoch().load(std::sync::atomic::Ordering::Acquire)
+                                        != caller_epoch
+                                    {
+                                        return None;
+                                    }
+                                    quiet_poll(loan, vm_epoch_at_entry, words, rem)
+                                },
                             ) {
                                 Some(Ok(_parent_count)) => {
                                     #[cfg(test)]
@@ -1738,12 +1777,19 @@ impl SelectedNativeContinuation for Continuation {
                                         .map(|_| NativeExit::Quiet(quiet))
                                         .or(Ok(NativeExit::PrivateInvariant));
                                 }
-                                if let Some(budget) = quiet_poll(
-                                    &mut loan,
-                                    quiet.frame.observed_epoch,
-                                    quiet.stack_words,
-                                    quiet.frame.reductions,
-                                ) {
+                                if let Some(budget) =
+                                    (loan.code_epoch().load(std::sync::atomic::Ordering::Acquire)
+                                        == quiet.frame.observed_epoch)
+                                        .then(|| {
+                                            quiet_poll(
+                                                &mut loan,
+                                                vm_epoch_at_entry,
+                                                quiet.stack_words,
+                                                quiet.frame.reductions,
+                                            )
+                                        })
+                                        .flatten()
+                                {
                                     if budget <= 0 {
                                         break Ok(NativeExit::PrivateInvariant);
                                     }
@@ -1765,12 +1811,19 @@ impl SelectedNativeContinuation for Continuation {
                                     .or(Ok(NativeExit::PrivateInvariant));
                             }
                             Ok(NativeExit::QuietProjectedArithmetic(projected)) => {
-                                if let Some(budget) = quiet_poll(
-                                    &mut loan,
-                                    projected.quiet.frame.observed_epoch,
-                                    projected.quiet.stack_words,
-                                    projected.poll_remaining,
-                                ) {
+                                if let Some(budget) =
+                                    (loan.code_epoch().load(std::sync::atomic::Ordering::Acquire)
+                                        == projected.quiet.frame.observed_epoch)
+                                        .then(|| {
+                                            quiet_poll(
+                                                &mut loan,
+                                                vm_epoch_at_entry,
+                                                projected.quiet.stack_words,
+                                                projected.poll_remaining,
+                                            )
+                                        })
+                                        .flatten()
+                                {
                                     if budget <= 0 || budget <= projected.post_refill_debit {
                                         break Ok(NativeExit::PrivateInvariant);
                                     }
@@ -1891,9 +1944,14 @@ impl SelectedNativeContinuation for Continuation {
             if let Ok(Ok(NativeExit::Quiet(quiet))) = &result {
                 let refill =
                     scope.with_native_local_call_entry(&self.request, |mut loan, poll, _| {
+                        if loan.code_epoch().load(std::sync::atomic::Ordering::Acquire)
+                            != quiet.frame.observed_epoch
+                        {
+                            return None;
+                        }
                         poll(
                             &mut loan,
-                            quiet.frame.observed_epoch,
+                            vm_epoch_at_entry,
                             quiet.stack_words,
                             quiet.frame.reductions,
                         )
@@ -1984,6 +2042,12 @@ impl SelectedNativeContinuation for Continuation {
                             &candidate.request,
                         ) {
                             scope.test_advance_native_code_epoch();
+                            candidate
+                                .request
+                                .callable()
+                                .module()
+                                .module_epoch()
+                                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                         }
                         if scope.commit_ready_native_external_call(
                             &self.request,
@@ -2447,8 +2511,8 @@ fn execute(
             // quiet budget refill under this same loan, packet and binding.
             // The refill changes accounting only; no parent coordinate changes.
             // First entry and every physical resume still verify the full bank.
-            let mut child_configuration = match (machine_run.as_mut(), _child_bank) {
-                (Some((child, receipt)), Some(bank)) => {
+            let mut child_configuration = match (machine_run.as_mut(), _child_bank, machine_site) {
+                (Some((child, receipt)), Some(bank), Some(site)) => {
                     let bank = &mut **bank;
                     let Continuation {
                         request,
@@ -2470,15 +2534,17 @@ fn execute(
                         .and_then(|artifact| artifact.text.as_ref())
                         .and_then(|text| text.integer_body(identity))
                         .ok_or(())?;
-                    scratch.metadata = [0, observed_epoch, 0, 0];
+                    let callee_epoch = request.callable().module().module_epoch().as_ref();
+                    let callee_observed = site.observed_epoch();
+                    scratch.metadata = [0, callee_observed, 0, 0];
                     let inputs = IntegerEntryInputs::new(
-                        reader.code_epoch(),
+                        callee_epoch,
                         &mut bank.x,
                         &mut bank.y,
                         &mut bank.parents,
                         &mut scratch.metadata,
                         0,
-                        observed_epoch,
+                        callee_observed,
                         0,
                         0,
                         None,
@@ -2489,17 +2555,22 @@ fn execute(
                         Arc::as_ptr(&binding.binding) as usize,
                         &mut **receipt,
                         inputs,
+                        callee_epoch,
                     ))
                 }
-                (None, None) => None,
+                (None, None, None) => None,
                 _ => return Err(()),
             };
-            let (child_body, child_view, child_receipt, mut child_inputs) =
+            let (child_body, child_view, child_receipt, mut child_inputs, callee_interrupt) =
                 match child_configuration.take() {
-                    Some((body, view, receipt, inputs)) => {
-                        (Some(body), view, Some(receipt), Some(inputs))
-                    }
-                    None => (None, 0, None, None),
+                    Some((body, view, receipt, inputs, callee_interrupt)) => (
+                        Some(body),
+                        view,
+                        Some(receipt),
+                        Some(inputs),
+                        Some(callee_interrupt),
+                    ),
+                    None => (None, 0, None, None, None),
                 };
             let mut child_contexts = match child_inputs.as_mut() {
                 Some(inputs) => {
@@ -2510,20 +2581,27 @@ fn execute(
                 }
                 None => None,
             };
-            let target = match (machine_site, child_body, child_contexts.as_ref()) {
-                (Some(site), Some(body), Some((code, _))) => Some(
+            let target = match (
+                machine_site,
+                child_body,
+                child_contexts.as_ref(),
+                callee_interrupt,
+            ) {
+                (Some(site), Some(body), Some((code, _)), Some(callee_interrupt)) => Some(
                     crate::execution_word_lowering::entry_adapter::MachineChildTarget::new(
                         body,
                         code,
                         child_view,
+                        site.caller_observed_epoch(),
                         site.observed_epoch(),
+                        callee_interrupt,
                         site.source().offset.index() as u64 + 1,
                         site.successor().offset.index() as u64 + 1,
                         site.debit(),
                     )
                     .ok_or(())?,
                 ),
-                (None, None, None) => None,
+                (None, None, None, None) => None,
                 _ => return Err(()),
             };
             let mut child_receipt = child_receipt;
@@ -2668,7 +2746,15 @@ fn execute(
                     let body_budget = reductions.checked_sub(entry_cost).unwrap_or(i32::MIN);
                     let mut forwarding_binding = None;
                     let result = match &call.operation {
-                        ProjectedCallOperation::Arithmetic { op, a, b } => {
+                        ProjectedCallOperation::Arithmetic {
+                            op,
+                            a,
+                            b,
+                            callee_epoch,
+                            expected_callee_epoch,
+                        } if callee_epoch.load(std::sync::atomic::Ordering::Acquire)
+                            == *expected_callee_epoch =>
+                        {
                             let projected_word = if let (
                                 NativeIntegerSlot::Small(lhs),
                                 NativeIntegerSlot::Small(rhs),

@@ -1,7 +1,7 @@
 //! Permanent VM-local call links. Publications observe generations weakly.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -79,6 +79,7 @@ impl CodeServerLinkDirectory {
         let cell = Arc::new(ModuleLinkCell {
             current: ArcSwapOption::empty(),
             publications: Arc::clone(&self.publications),
+            epoch: Arc::new(AtomicU64::new(0)),
         });
         let mut next = HashMap::clone(&current);
         next.insert(module.clone(), Arc::clone(&cell));
@@ -117,6 +118,25 @@ impl CodeServerLinkDirectory {
         let modules = self.modules.load();
         Some(f(modules.get(module)?))
     }
+
+    /// Return the permanent per-module epoch counter for `module`, interning a
+    /// permanent slot if `module` has not yet been registered.
+    #[must_use]
+    pub fn module_epoch(&self, module: &Atom) -> Arc<AtomicU64> {
+        if let Some(cell) = self.modules.load().get(module) {
+            return Arc::clone(&cell.epoch);
+        }
+        Arc::clone(&self.intern_module(module).epoch)
+    }
+
+    /// Advance every allocated per-module epoch counter (e.g. on a wildcard
+    /// `erlang:trace_pattern` code barrier).
+    pub fn bump_all_module_epochs(&self) {
+        let modules = self.modules.load();
+        for cell in modules.values() {
+            cell.bump_epoch();
+        }
+    }
 }
 
 /// Latest callable publication for one module, independent of other modules.
@@ -125,9 +145,21 @@ impl CodeServerLinkDirectory {
 pub struct ModuleLinkCell {
     current: ArcSwapOption<CallableGenerationObserver>,
     publications: Arc<AtomicUsize>,
+    epoch: Arc<AtomicU64>,
 }
 
 impl ModuleLinkCell {
+    /// Borrow this module's permanent lifetime epoch counter.
+    #[inline]
+    #[must_use]
+    pub fn epoch(&self) -> &Arc<AtomicU64> {
+        &self.epoch
+    }
+
+    #[inline]
+    pub(crate) fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
     pub(super) fn publish(&self, record: Option<&Arc<CallableGenerationRecord>>) {
         // The observer is allocated when its record is staged. Publication
         // only moves/clones preallocated handles, including during rollback.
@@ -181,6 +213,13 @@ struct ResolvedExport {
 }
 
 impl ExportLinkCell {
+    /// Borrow the target module's permanent lifetime epoch counter.
+    #[inline]
+    #[must_use]
+    pub fn module_epoch(&self) -> &Arc<AtomicU64> {
+        &self.module.epoch
+    }
+
     /// Reuse an active owner only when it remains the linked current target.
     #[inline]
     #[must_use]

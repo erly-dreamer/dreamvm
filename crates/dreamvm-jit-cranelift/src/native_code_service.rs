@@ -1756,10 +1756,40 @@ struct ServiceInner {
     plan: Arc<VmNativeTextPlan>,
     accounting: ArtifactAccountingScope,
     product_accounting: BuildProductAccounting,
+    #[cfg(feature = "execution-word-jit")]
+    owned_source_filter: [std::sync::atomic::AtomicU64; 32],
     state: Mutex<StoreState>,
 }
 
 impl ServiceInner {
+    #[cfg(feature = "execution-word-jit")]
+    #[inline]
+    fn source_filter_coords(source: RawBeamSha256) -> (usize, u64) {
+        let bytes = source.as_bytes();
+        let word = (u16::from_le_bytes([bytes[0], bytes[1]]) as usize) & 31;
+        let bit = 1u64 << (bytes[2] & 63);
+        (word, bit)
+    }
+
+    #[inline]
+    fn note_owned_source(&self, source: RawBeamSha256) {
+        #[cfg(feature = "execution-word-jit")]
+        {
+            let (word, bit) = Self::source_filter_coords(source);
+            self.owned_source_filter[word].fetch_or(bit, std::sync::atomic::Ordering::Release);
+        }
+        #[cfg(not(feature = "execution-word-jit"))]
+        {
+            let _ = source;
+        }
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    #[inline]
+    fn source_may_be_owned(&self, source: RawBeamSha256) -> bool {
+        let (word, bit) = Self::source_filter_coords(source);
+        (self.owned_source_filter[word].load(std::sync::atomic::Ordering::Acquire) & bit) != 0
+    }
     // Join only rows whose canonical selected producer was already admitted.
     // The caller retains the same store lock through lookup and reservation.
     fn join_existing_locked(
@@ -2085,7 +2115,11 @@ impl FinalInsertGuard {
         };
         let completion = {
             let mut state = lock(&inner.state);
-            state.complete(permit.source, permit.attempt, product)
+            let result = state.complete(permit.source, permit.attempt, product);
+            if result.is_ok() {
+                inner.note_owned_source(permit.source);
+            }
+            result
         };
         match completion {
             Ok(()) => {
@@ -2234,6 +2268,8 @@ impl NativeCodeService {
             plan,
             accounting: ArtifactAccountingScope::new(),
             product_accounting: BuildProductAccounting::default(),
+            #[cfg(feature = "execution-word-jit")]
+            owned_source_filter: [const { std::sync::atomic::AtomicU64::new(0) }; 32],
             state: Mutex::new(state),
         });
         let (sender, receiver) = mpsc::sync_channel(limits.capacity().max_inflight_builds().get());
@@ -2705,15 +2741,180 @@ impl NativeCodeService {
         arity: u32,
         product: dreamvm_native_code::NativeExecutionProduct,
     ) -> bool {
-        let BeamSourceIdentity::RawBeam(source) =
-            callable.module().module().metadata.source_identity
+        let activated = callable.module();
+        let BeamSourceIdentity::RawBeam(source) = activated.module().metadata.source_identity
         else {
             return false;
         };
-        let mut state = lock(&self.inner.state);
-        self.observe_cold_product_entry_locked(
-            &mut state, callable, source, entry_ip, arity, product,
-        )
+        match activated.observe_cold_warmup(entry_ip, arity, product, INTEGER_COLD_OBSERVATIONS) {
+            dreamvm_code_server::ColdWarmupObservation::Warming
+            | dreamvm_code_server::ColdWarmupObservation::DeclinedForGeneration => false,
+            dreamvm_code_server::ColdWarmupObservation::ReachedThreshold => {
+                let mut state = lock(&self.inner.state);
+                self.observe_cold_product_entry_at_threshold_locked(
+                    &mut state, callable, source, entry_ip, arity, product, true,
+                )
+            }
+            dreamvm_code_server::ColdWarmupObservation::AtThreshold => {
+                let mut state = lock(&self.inner.state);
+                self.observe_cold_product_entry_at_threshold_locked(
+                    &mut state, callable, source, entry_ip, arity, product, false,
+                )
+            }
+            dreamvm_code_server::ColdWarmupObservation::Unmapped => {
+                let mut state = lock(&self.inner.state);
+                self.observe_cold_product_entry_locked(
+                    &mut state, callable, source, entry_ip, arity, product,
+                )
+            }
+        }
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "keep exact threshold-arrival flag and generation coordinates explicit"
+    )]
+    fn observe_cold_product_entry_at_threshold_locked(
+        &self,
+        state: &mut StoreState,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        source: RawBeamSha256,
+        entry_ip: usize,
+        arity: u32,
+        product: dreamvm_native_code::NativeExecutionProduct,
+        reached_threshold: bool,
+    ) -> bool {
+        if state.lifecycle != ServiceLifecycle::Open {
+            return false;
+        }
+        if product == crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT {
+            let start = state
+                .cold_entries
+                .partition_point(|slot| slot.as_ref().is_some_and(|row| row.source < source));
+            let end = start
+                + state.cold_entries[start..]
+                    .partition_point(|slot| slot.as_ref().is_some_and(|row| row.source == source));
+            if state.cold_entries[start..end].iter().flatten().any(|row| {
+                row.product() == product
+                    && matches!(row.policy, ColdEntryPolicy::NoDefinitions)
+                    && row.generation.matches(callable)
+            }) {
+                callable.module().record_cold_source_declined(product);
+                return false;
+            }
+        }
+        let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
+        let row_index = state.cold_entries[range.clone()]
+            .iter()
+            .enumerate()
+            .find_map(|(offset, row)| {
+                row.as_ref()
+                    .is_some_and(|row| row.generation.matches(callable))
+                    .then_some(range.start + offset)
+            });
+        if let Some(index) = row_index {
+            let pending = matches!(
+                state.cold_entries[index]
+                    .as_ref()
+                    .expect("matched cold row remains present")
+                    .policy,
+                ColdEntryPolicy::Pending
+            );
+            let source_status = if pending {
+                #[cfg(any(
+                    feature = "scoped-term-control-jit",
+                    feature = "scoped-transaction-jit"
+                ))]
+                let source_slot = match product {
+                    crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT => {
+                        state
+                            .find_integer_head(source, entry_ip, arity)
+                            .or_else(|| state.find_entry(source))
+                    }
+                    dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
+                        #[cfg(feature = "scoped-term-control-jit")]
+                        {
+                            state.find_term_head(source, entry_ip, arity)
+                        }
+                        #[cfg(not(feature = "scoped-term-control-jit"))]
+                        {
+                            None
+                        }
+                    }
+                    dreamvm_native_code::NativeExecutionProduct::ScopedTransactionAbi35 => {
+                        state.find_product_head(source, entry_ip, arity, product)
+                    }
+                    dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
+                };
+                #[cfg(not(any(
+                    feature = "scoped-term-control-jit",
+                    feature = "scoped-transaction-jit"
+                )))]
+                let source_slot = state
+                    .find_integer_head(source, entry_ip, arity)
+                    .or_else(|| state.find_entry(source));
+                source_slot.map(|slot| matches!(state.entry(slot).state, EntryState::Owned { .. }))
+            } else {
+                None
+            };
+            let row = state.cold_entries[index]
+                .as_mut()
+                .expect("matched cold row remains present");
+            match row.policy {
+                ColdEntryPolicy::InterpreterOnly | ColdEntryPolicy::UnsupportedHead => {
+                    callable
+                        .module()
+                        .mark_cold_declined_for_generation(entry_ip, arity, product);
+                    return false;
+                }
+                ColdEntryPolicy::NoDefinitions => {
+                    callable.module().record_cold_source_declined(product);
+                    callable
+                        .module()
+                        .mark_cold_declined_for_generation(entry_ip, arity, product);
+                    return false;
+                }
+                ColdEntryPolicy::Pending => match source_status {
+                    Some(false) => return false,
+                    Some(true) => {
+                        row.policy = ColdEntryPolicy::InterpreterOnly;
+                        callable
+                            .module()
+                            .mark_cold_declined_for_generation(entry_ip, arity, product);
+                        return false;
+                    }
+                    None => row.policy = ColdEntryPolicy::Observing,
+                },
+                ColdEntryPolicy::Observing => {}
+            }
+            row.count = INTEGER_COLD_OBSERVATIONS;
+            return true;
+        }
+        if !reached_threshold {
+            return false;
+        }
+        let live = state.reclaim_expired_cold_entries();
+        if live == state.cold_entries.len() {
+            return false;
+        }
+        let insertion =
+            cold_product_range(&state.cold_entries, source, entry_ip, arity, product).end;
+        state.cold_entries[insertion..=live].rotate_right(1);
+        state.cold_entries[insertion] = Some(ColdEntryObservation {
+            #[cfg(any(
+                feature = "scoped-term-control-jit",
+                feature = "scoped-transaction-jit"
+            ))]
+            product,
+            generation: callable.observe(),
+            source,
+            entry_ip,
+            arity,
+            count: INTEGER_COLD_OBSERVATIONS,
+            policy: ColdEntryPolicy::Observing,
+        });
+        true
     }
 
     #[cfg(feature = "execution-word-jit")]
@@ -2940,6 +3141,22 @@ impl NativeCodeService {
             ) {
                 row.policy = policy;
             }
+            match row.policy {
+                ColdEntryPolicy::NoDefinitions => {
+                    if source_wide {
+                        callable.module().record_cold_source_declined(product);
+                    }
+                    callable
+                        .module()
+                        .mark_cold_declined_for_generation(entry_ip, arity, product);
+                }
+                ColdEntryPolicy::InterpreterOnly | ColdEntryPolicy::UnsupportedHead => {
+                    callable
+                        .module()
+                        .mark_cold_declined_for_generation(entry_ip, arity, product);
+                }
+                ColdEntryPolicy::Observing | ColdEntryPolicy::Pending => {}
+            }
             // InterpreterOnly also records successful ownership. Only an
             // explicit source rejection is a stable negative nomination fact.
             if matches!(
@@ -3121,24 +3338,76 @@ impl NativeCodeService {
         entry_ip: usize,
         arity: u32,
     ) -> IntegerEntryProbe {
-        let module = callable.module().module();
+        let activated = callable.module();
+        let module = activated.module();
         let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
             return IntegerEntryProbe::DeclinedForGeneration;
         };
+        let product = crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT;
+        if activated.cold_observation_declined_for_generation(entry_ip, arity, product) {
+            return IntegerEntryProbe::DeclinedForGeneration;
+        }
+        if !self.inner.source_may_be_owned(source) {
+            match activated.observe_cold_warmup(entry_ip, arity, product, INTEGER_COLD_OBSERVATIONS)
+            {
+                dreamvm_code_server::ColdWarmupObservation::Warming => {
+                    return IntegerEntryProbe::Declined;
+                }
+                dreamvm_code_server::ColdWarmupObservation::DeclinedForGeneration => {
+                    return IntegerEntryProbe::DeclinedForGeneration;
+                }
+                observation => {
+                    let mut state = lock(&self.inner.state);
+                    return self.finish_probe_integer_entry_locked(
+                        &mut state,
+                        callable,
+                        module,
+                        source,
+                        entry_ip,
+                        arity,
+                        product,
+                        Some(observation),
+                    );
+                }
+            }
+        }
         let mut state = lock(&self.inner.state);
+        self.finish_probe_integer_entry_locked(
+            &mut state, callable, module, source, entry_ip, arity, product, None,
+        )
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "keep locked probe state, optional pre-advanced warmup, and exact head explicit"
+    )]
+    fn finish_probe_integer_entry_locked(
+        &self,
+        state: &mut StoreState,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        module: &DreamModule,
+        source: RawBeamSha256,
+        entry_ip: usize,
+        arity: u32,
+        product: dreamvm_native_code::NativeExecutionProduct,
+        pre_observed: Option<dreamvm_code_server::ColdWarmupObservation>,
+    ) -> IntegerEntryProbe {
         if state.lifecycle != ServiceLifecycle::Open {
             return IntegerEntryProbe::Declined;
         }
-        let product = crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT;
         let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
         if state.cold_entries[range].iter().flatten().any(|row| {
             matches!(row.policy, ColdEntryPolicy::UnsupportedHead)
                 && row.generation.matches(callable)
         }) {
+            callable
+                .module()
+                .mark_cold_declined_for_generation(entry_ip, arity, product);
             return IntegerEntryProbe::DeclinedForGeneration;
         }
         if self.integer_entry_ready_locked(
-            &state,
+            state,
             module,
             source,
             entry_ip,
@@ -3147,11 +3416,37 @@ impl NativeCodeService {
         ) {
             return IntegerEntryProbe::Ready;
         }
-        if self.observe_cold_product_entry_locked(
-            &mut state, callable, source, entry_ip, arity, product,
-        ) {
+        let observation = pre_observed.unwrap_or_else(|| {
+            callable.module().observe_cold_warmup(
+                entry_ip,
+                arity,
+                product,
+                INTEGER_COLD_OBSERVATIONS,
+            )
+        });
+        let request = match observation {
+            dreamvm_code_server::ColdWarmupObservation::Warming => {
+                return IntegerEntryProbe::Declined;
+            }
+            dreamvm_code_server::ColdWarmupObservation::DeclinedForGeneration => {
+                return IntegerEntryProbe::DeclinedForGeneration;
+            }
+            dreamvm_code_server::ColdWarmupObservation::ReachedThreshold => self
+                .observe_cold_product_entry_at_threshold_locked(
+                    state, callable, source, entry_ip, arity, product, true,
+                ),
+            dreamvm_code_server::ColdWarmupObservation::AtThreshold => self
+                .observe_cold_product_entry_at_threshold_locked(
+                    state, callable, source, entry_ip, arity, product, false,
+                ),
+            dreamvm_code_server::ColdWarmupObservation::Unmapped => self
+                .observe_cold_product_entry_locked(
+                    state, callable, source, entry_ip, arity, product,
+                ),
+        };
+        if request {
             IntegerEntryProbe::Request
-        } else if cold_refusal_is_final(&state, callable, source, entry_ip, arity, product) {
+        } else if cold_refusal_is_final(state, callable, source, entry_ip, arity, product) {
             IntegerEntryProbe::DeclinedForGeneration
         } else {
             IntegerEntryProbe::Declined
@@ -8779,7 +9074,11 @@ mod tests {
                 {
                     let environment = scheduler.arc_environment();
                     let vm = Arc::clone(&environment.vm_registries);
-                    let epoch = Arc::clone(&environment.code_load_epoch);
+                    let trace_barrier = environment
+                        .code_server
+                        .lock()
+                        .unwrap()
+                        .trace_code_barrier_handle();
                     let tracer = pid.clone();
                     let signal_from = signal_from.clone();
                     let (step, published) = dreamvm_interp::with_native_call_trace_frontier(
@@ -8832,8 +9131,8 @@ mod tests {
                                 )
                                 .is_ok()
                             );
-                            // Use the original post-publication code barrier.
-                            epoch.bump();
+                            // Use the original post-publication trace code barrier so both VM and module epochs advance.
+                            trace_barrier.bump();
                         },
                         || scheduler.run_one(),
                     );
@@ -8885,6 +9184,12 @@ mod tests {
                         ) {
                             if action == RetainedCallerAction::SignalFrontier {
                                 result.signal_banks_at_pause = Some((banks, parents, reserved));
+                            } else if action == RetainedCallerAction::CandidateEpoch {
+                                assert_eq!(
+                                    (banks, parents, reserved),
+                                    (1, 8, 9),
+                                    "candidate invalidation at A->B retires A and lets re-entered B retain its own bank before uninvalidated C"
+                                );
                             } else {
                                 assert_eq!(
                                     (banks, parents, reserved),
@@ -12286,7 +12591,10 @@ mod tests {
             .server
             .admit_current_module(module.module_name())
             .expect("replacement callable");
-        assert!(!service.observe_cold_integer_entry(&replacement, entry, 1));
+        for _ in 0..7 {
+            assert!(!service.observe_cold_integer_entry(&replacement, entry, 1));
+        }
+        assert!(service.observe_cold_integer_entry(&replacement, entry, 1));
         assert_eq!(
             lock(&service.inner.state)
                 .cold_entries
@@ -12324,7 +12632,10 @@ mod tests {
             .server
             .admit_current_module(&erly_symbols::Atom::known("fib"))
             .expect("fresh exact callable");
-        assert!(!service.observe_cold_integer_entry(&fresh, entry, 1));
+        for _ in 0..7 {
+            assert!(!service.observe_cold_integer_entry(&fresh, entry, 1));
+        }
+        assert!(service.observe_cold_integer_entry(&fresh, entry, 1));
         assert_eq!(
             lock(&service.inner.state)
                 .cold_entries

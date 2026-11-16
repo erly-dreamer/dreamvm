@@ -103,7 +103,10 @@ pub mod runtime_bundle;
 #[doc(hidden)]
 pub use activated_module::ActivatedNifDescriptor;
 #[doc(hidden)]
-pub use activated_module::{ActivatedExecutionModule, ActivatedImport};
+pub use activated_module::{
+    ActivatedExecutionModule, ActivatedImport, COLD_OBSERVATION_DECLINED_FOR_GENERATION,
+    ColdWarmupObservation,
+};
 #[doc(hidden)]
 pub use activated_module::{ActivatedModuleOperandRef, ActivatedModuleOperandRejection};
 pub use application_bundle::{
@@ -154,7 +157,7 @@ pub use registry::{
     StagedModuleToken,
 };
 #[doc(hidden)]
-pub use registry::{CodeServerLinkDirectory, ExportLinkCell, ModuleLinkCell};
+pub use registry::{CodeServerLinkDirectory, CodeTraceBarrier, ExportLinkCell, ModuleLinkCell};
 /// Rustler module-keyed `init!` load-transaction compatibility types.
 ///
 /// DREAM-native extensions should use basename-keyed NIF interception and the

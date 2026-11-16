@@ -120,6 +120,24 @@ pub(super) fn emit(
         .atomic_load(I64, MemFlagsData::new(), inputs.interrupt);
     let current = builder.ins().icmp(IntCC::Equal, current, epoch);
     guard(builder, current, fallback, variables);
+    let callee_epoch = load(
+        builder,
+        target,
+        offset_of!(MachineChildTarget<'static>, callee_epoch),
+    );
+    let callee_interrupt = load(
+        builder,
+        target,
+        offset_of!(MachineChildTarget<'static>, callee_interrupt),
+    );
+    present(builder, callee_interrupt, fallback, variables);
+    let callee_current = builder
+        .ins()
+        .atomic_load(I64, MemFlagsData::new(), callee_interrupt);
+    let callee_current = builder
+        .ins()
+        .icmp(IntCC::Equal, callee_current, callee_epoch);
+    guard(builder, callee_current, fallback, variables);
     let body = load(
         builder,
         target,
@@ -223,13 +241,13 @@ pub(super) fn emit(
     let zero = builder.ins().iconst(I64, 0);
     for (offset, value) in [
         (offset_of!(FramePrefix, reductions), remaining),
-        (offset_of!(FramePrefix, observed_interrupt), epoch),
+        (offset_of!(FramePrefix, observed_interrupt), callee_epoch),
         (offset_of!(FramePrefix, resume), zero),
         (offset_of!(FramePrefix, parent_count), zero),
     ] {
         store(builder, child, offset, value);
     }
-    for (offset, value) in [(0, remaining), (8, epoch), (16, zero), (24, zero)] {
+    for (offset, value) in [(0, remaining), (8, callee_epoch), (16, zero), (24, zero)] {
         store(builder, child_metadata, offset, value);
     }
     store(
@@ -258,8 +276,8 @@ pub(super) fn emit(
         child_capacity,
         child_metadata,
         remaining,
-        epoch,
-        inputs.interrupt,
+        callee_epoch,
+        callee_interrupt,
         zero,
         zero,
         inputs.runtime_context,

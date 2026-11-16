@@ -2181,12 +2181,23 @@ impl ActivatedBytecode {
     }
 
     #[inline]
-    fn refusal_slot(&self, module: &DreamModule, entry_ip: usize, arity: u32) -> Option<&AtomicU8> {
+    pub(super) fn function_slot_index(
+        &self,
+        module: &DreamModule,
+        entry_ip: usize,
+        arity: u32,
+    ) -> Option<usize> {
         let index = self.instructions.get(entry_ip)?.function_index()?;
         let function = module.functions.get(index)?;
         if function.arity != arity {
             return None;
         }
+        Some(index)
+    }
+
+    #[inline]
+    fn refusal_slot(&self, module: &DreamModule, entry_ip: usize, arity: u32) -> Option<&AtomicU8> {
+        let index = self.function_slot_index(module, entry_ip, arity)?;
         self.nomination_refusals.get(index)
     }
 }

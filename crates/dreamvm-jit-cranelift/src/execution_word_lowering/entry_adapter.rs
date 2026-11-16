@@ -105,11 +105,13 @@ pub(crate) struct MachineChildTarget<'borrow> {
     pub(crate) code: *const CodePrefix,
     pub(crate) view: usize,
     pub(crate) epoch: u64,
+    pub(crate) callee_epoch: u64,
+    pub(crate) callee_interrupt: *const AtomicU64,
     pub(crate) source: u64,
     pub(crate) successor: u64,
     pub(crate) debit: u64,
     pub(crate) kind: u64,
-    borrowed: core::marker::PhantomData<(&'borrow [u8], &'borrow CodePrefix)>,
+    borrowed: core::marker::PhantomData<(&'borrow [u8], &'borrow CodePrefix, &'borrow AtomicU64)>,
 }
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -125,11 +127,17 @@ struct MachineChildInputs<'borrow> {
 }
 impl<'borrow> MachineChildTarget<'borrow> {
     #[cfg(feature = "execution-word-jit")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "keep caller/callee epochs and source coordinates explicit for machine child entry"
+    )]
     pub(crate) fn new(
         body: crate::safe_artifact_loader::QualifiedIntegerBody<'borrow>,
         code: &'borrow CodePrefix,
         view: usize,
         epoch: u64,
+        callee_epoch: u64,
+        callee_interrupt: &'borrow AtomicU64,
         source: u64,
         successor: u64,
         debit: u32,
@@ -145,6 +153,8 @@ impl<'borrow> MachineChildTarget<'borrow> {
             code,
             view,
             epoch,
+            callee_epoch,
+            callee_interrupt,
             source,
             successor,
             debit: u64::from(debit),
@@ -467,6 +477,8 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
         offset_of!(MachineChildTarget<'static>, code),
         offset_of!(MachineChildTarget<'static>, view),
         offset_of!(MachineChildTarget<'static>, epoch),
+        offset_of!(MachineChildTarget<'static>, callee_epoch),
+        offset_of!(MachineChildTarget<'static>, callee_interrupt),
         offset_of!(MachineChildTarget<'static>, source),
         offset_of!(MachineChildTarget<'static>, successor),
         offset_of!(MachineChildTarget<'static>, debit),

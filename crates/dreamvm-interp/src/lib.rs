@@ -6264,7 +6264,11 @@ impl ErlDebuggerBreakpointVerdict {
         })
     }
 
-    fn commit(&self, callable_epoch: &std::sync::atomic::AtomicU64) {
+    fn commit(
+        &self,
+        callable_epoch: &std::sync::atomic::AtomicU64,
+        module_epoch: Option<&std::sync::atomic::AtomicU64>,
+    ) {
         let Self::MatchCount {
             module,
             install,
@@ -6277,9 +6281,17 @@ impl ErlDebuggerBreakpointVerdict {
             return;
         }
         if *install {
-            dreamvm_bif_erlang::breakpoint::set_interpreted(module.clone(), callable_epoch);
+            dreamvm_bif_erlang::breakpoint::set_interpreted_with_module_epoch(
+                module.clone(),
+                callable_epoch,
+                module_epoch,
+            );
         } else {
-            dreamvm_bif_erlang::breakpoint::clear_interpreted(module, callable_epoch);
+            dreamvm_bif_erlang::breakpoint::clear_interpreted_with_module_epoch(
+                module,
+                callable_epoch,
+                module_epoch,
+            );
         }
     }
 }
@@ -6438,8 +6450,23 @@ impl ProcessImpl {
         self.trace_flags = flags;
         // Publish the target's canonical flag refresh before invalidating native
         // regions. Other tracees receive this refresh before their next slot.
-        if changed_calls && let Some(epoch) = self.code_load_epoch.as_ref() {
-            epoch.bump();
+        if changed_calls {
+            if let Some(module) = self.module.as_ref() {
+                module
+                    .module_epoch()
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            if let Some(owner) = self.dispatch_module.as_ref() {
+                let dispatch_epoch = owner.activated_module().module_epoch();
+                if self.module.as_ref().is_none_or(|module| {
+                    !std::sync::Arc::ptr_eq(module.module_epoch(), dispatch_epoch)
+                }) {
+                    dispatch_epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+            }
+            if let Some(epoch) = self.code_load_epoch.as_ref() {
+                epoch.bump();
+            }
         }
     }
 
@@ -9215,28 +9242,37 @@ fn resolve_direct_mfa_target(
         function: target_function,
     } = target;
     if let Some(server) = code_server {
-        let observed = code_load_epoch.load();
         let caller = caller_module.owner();
         if let Some(import) = caller.activated_module().call_import(dest) {
+            let callee_epoch = import
+                .export()
+                .module_epoch()
+                .load(std::sync::atomic::Ordering::Acquire);
             if (dest.module == caller.module().name
                 || target_module.atom() == caller.module().module_name())
                 && let Some(lease) = caller.callable_lease()
                 && let Some(entry_ip) = import.export().entry_for_current(lease)
             {
-                remember_native_import_resolution(import, server, code_load_epoch, observed);
+                remember_native_import_resolution(import, server, code_load_epoch, callee_epoch);
                 return DirectMfaTargetResolution::CurrentExport {
                     owner: caller.shared_execution_handle(),
                     entry_ip,
                 };
             }
             if let Some((lease, entry_ip)) = import.export().admit() {
-                remember_native_import_resolution(import, server, code_load_epoch, observed);
+                remember_native_import_resolution(import, server, code_load_epoch, callee_epoch);
                 return DirectMfaTargetResolution::CurrentExport {
                     owner: ExecutionModuleOwner::callable(lease),
                     entry_ip,
                 };
             }
         }
+        let callee_epoch = caller.activated_module().call_import(dest).map(|import| {
+            import
+                .export()
+                .module_epoch()
+                .load(std::sync::atomic::Ordering::Acquire)
+        });
         let resolved = resolve_dynamic_mfa_target(
             caller,
             module_table,
@@ -9247,8 +9283,9 @@ fn resolve_direct_mfa_target(
         );
         if matches!(&resolved, DirectMfaTargetResolution::CurrentExport { .. })
             && let Some(import) = caller.activated_module().call_import(dest)
+            && let Some(callee_epoch) = callee_epoch
         {
-            remember_native_import_resolution(import, server, code_load_epoch, observed);
+            remember_native_import_resolution(import, server, code_load_epoch, callee_epoch);
         }
         return resolved;
     }
@@ -18014,13 +18051,18 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     }
 
     fn current_call_import_is_linked(&self) -> bool {
-        let epoch = self.process.code_load_epoch().load();
         let module = self.cur_module.owner().activated_module();
         match module.module().instructions.get(self.process.ip) {
             Some(Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. }) => {
                 module
                     .call_import(dest)
-                    .filter(|import| import.native_resolution_is_warm(epoch))
+                    .filter(|import| {
+                        let callee_epoch = import
+                            .export()
+                            .module_epoch()
+                            .load(std::sync::atomic::Ordering::Acquire);
+                        import.native_resolution_is_warm(callee_epoch)
+                    })
                     .and_then(|import| import.export().cached_admit())
                     .is_some()
             }
@@ -18123,6 +18165,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let import_ptr = core::ptr::from_ref(import) as usize;
         let observed = self.process.code_load_epoch().load();
         let export = import.export();
+        let callee_epoch = export
+            .module_epoch()
+            .load(std::sync::atomic::Ordering::Acquire);
         let same_owner_ip = if (dest.module == self.cur_module.name
             || module.atom(dest.module).atom() == self.cur_module.module_name())
             && let Some(lease) = self.cur_module.owner().callable_lease()
@@ -18134,7 +18179,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let mut already_warm = false;
         let (peer_owner, entry_ip) = match same_owner_ip {
             Some(ip) => {
-                already_warm = import.native_resolution_is_warm(observed);
+                already_warm = import.native_resolution_is_warm(callee_epoch);
                 (None, ip)
             }
             None => {
@@ -18142,7 +18187,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     .cold_admitted_peer_import
                     .take_if(|(ptr, ep, _, _)| *ptr == import_ptr && *ep == observed)
                 {
-                    already_warm = import.native_resolution_is_warm(observed);
+                    already_warm = import.native_resolution_is_warm(callee_epoch);
                     (Some(owner), ip)
                 } else if let Some(cached_ip) = self
                     .packed_peer_import_cache
@@ -18157,7 +18202,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                 .map(|c| c.target_mod_ptr)
                     })
                 {
-                    already_warm = true;
+                    already_warm = import.native_resolution_is_warm(callee_epoch);
                     (Some(owner), cached_ip)
                 } else {
                     let (lease, ip) = export.admit()?;
@@ -18172,7 +18217,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 import,
                 server.as_ref(),
                 self.process.code_load_epoch(),
-                observed,
+                callee_epoch,
             );
         }
         if tracing::enabled!(target: "dreamvm_interp::dispatch", tracing::Level::TRACE) {
@@ -21193,7 +21238,29 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                                     )
                                     .commit(module.clone(), *line, *install);
                             }
-                            _ => verdict.commit(self.process.code_load_epoch().as_atomic()),
+                            _ => {
+                                let module_epoch = match verdict {
+                                    ErlDebuggerBreakpointVerdict::MatchCount {
+                                        module,
+                                        count,
+                                        ..
+                                    } if *count != 0 => self
+                                        .proc_ctx
+                                        .as_ref()
+                                        .and_then(|ctx| ctx.code_server)
+                                        .map(|server| {
+                                            server
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                .module_epoch(module)
+                                        }),
+                                    _ => None,
+                                };
+                                verdict.commit(
+                                    self.process.code_load_epoch().as_atomic(),
+                                    module_epoch.as_deref(),
+                                );
+                            }
                         }
                     }
                     self.process

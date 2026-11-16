@@ -2487,8 +2487,12 @@ impl Scheduler {
         // mutation deopt at their next guarded external-call site instead of
         // skipping the interpreter's call-profile and call-trace hooks.
         kernel.state_mut().set_trace_code_barrier({
-            let epoch = Arc::clone(&env.code_load_epoch);
-            Arc::new(move || epoch.bump())
+            let barrier = env
+                .code_server
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .trace_code_barrier_handle();
+            Arc::new(move || barrier.bump())
         });
         let slot_context_cache = SlotContextCache::new(&env);
         // Port IDs are shared by every scheduler-local PortTable. Bind the

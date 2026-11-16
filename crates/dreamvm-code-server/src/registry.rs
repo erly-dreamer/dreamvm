@@ -290,6 +290,23 @@ pub use boot_loaded::{
     BootLoadPosition, BootLoadedClaim, BootLoadedEntry, BootLoadedNotification, BootLoadedRejection,
 };
 
+/// Lock-free handle that advances the VM callable epoch and every allocated
+/// per-module epoch on a trace-pattern code barrier.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct CodeTraceBarrier {
+    callable_epoch: Arc<AtomicU64>,
+    links: Arc<CodeServerLinkDirectory>,
+}
+
+impl CodeTraceBarrier {
+    /// Advance the VM-wide callable epoch and every allocated per-module epoch.
+    pub fn bump(&self) {
+        self.callable_epoch.fetch_add(1, Ordering::Release);
+        self.links.bump_all_module_epochs();
+    }
+}
+
 impl CodeServer {
     /// This code server's identity as it is stamped onto every generation it
     /// publishes.
@@ -466,6 +483,40 @@ impl CodeServer {
     #[must_use]
     pub fn callable_epoch(&self) -> &Arc<AtomicU64> {
         &self.callable_epoch
+    }
+
+    /// Borrow or allocate the permanent per-module epoch counter for `name`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn module_epoch(&self, name: &Atom) -> Arc<AtomicU64> {
+        self.links.module_epoch(name)
+    }
+
+    /// Borrow this code server's permanent link directory.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn link_directory(&self) -> &Arc<CodeServerLinkDirectory> {
+        &self.links
+    }
+
+    /// Advance the VM-wide callable epoch and every allocated per-module epoch
+    /// on a trace-pattern code barrier so active native regions in every module
+    /// observe new trace patterns.
+    #[doc(hidden)]
+    pub fn bump_trace_barrier(&self) {
+        self.callable_epoch.fetch_add(1, Ordering::Release);
+        self.links.bump_all_module_epochs();
+    }
+
+    /// Return a lock-free trace-barrier handle sharing this code server's
+    /// callable epoch and permanent per-module epoch directory.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn trace_code_barrier_handle(&self) -> CodeTraceBarrier {
+        CodeTraceBarrier {
+            callable_epoch: Arc::clone(&self.callable_epoch),
+            links: Arc::clone(&self.links),
+        }
     }
 
     /// VM-local Rustler resource domain driven by scheduler auxiliary work.

@@ -112,6 +112,14 @@ impl CallableGenerationLease {
     pub fn module(&self) -> &ActivatedExecutionModule {
         &self.record.module
     }
+
+    /// Borrow the target module's permanent lifetime epoch counter in O(1)
+    /// without acquiring the code-server mutex.
+    #[inline]
+    #[must_use]
+    pub fn module_epoch(&self) -> &Arc<std::sync::atomic::AtomicU64> {
+        self.record.module.module_epoch()
+    }
 }
 
 /// Passive identity and lifetime observation of an original callable generation.

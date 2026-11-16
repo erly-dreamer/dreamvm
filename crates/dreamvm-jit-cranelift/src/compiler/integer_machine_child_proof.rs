@@ -291,6 +291,7 @@ struct ChildMemory {
     status_store: Inst,
     settlement: BTreeSet<Block>,
     returned_reductions: Inst,
+    callee_interrupt_load: Inst,
 }
 
 struct ScalarBinaryMemory {
@@ -982,7 +983,8 @@ fn verify_body_memory(
                 opcode: Opcode::AtomicLoad,
                 arg,
                 ..
-            } if same(function, arg, params[7])
+            } if (same(function, arg, params[7])
+                || child.is_some_and(|child| inst == child.callee_interrupt_load))
                 && function
                     .dfg
                     .inst_results(inst)
@@ -1061,6 +1063,8 @@ fn verify_body_memory(
                         offset_of!(MachineChildTarget<'static>, code),
                         offset_of!(MachineChildTarget<'static>, view),
                         offset_of!(MachineChildTarget<'static>, epoch),
+                        offset_of!(MachineChildTarget<'static>, callee_epoch),
+                        offset_of!(MachineChildTarget<'static>, callee_interrupt),
                         offset_of!(MachineChildTarget<'static>, source),
                         offset_of!(MachineChildTarget<'static>, successor),
                         offset_of!(MachineChildTarget<'static>, debit),
@@ -2380,6 +2384,8 @@ fn verify_call(
             })
     };
     let epoch = field(offset_of!(MachineChildTarget<'static>, epoch))?;
+    let callee_epoch = field(offset_of!(MachineChildTarget<'static>, callee_epoch))?;
+    let callee_interrupt = field(offset_of!(MachineChildTarget<'static>, callee_interrupt))?;
     let view = field(offset_of!(MachineChildTarget<'static>, view))?;
     let debit = field(offset_of!(MachineChildTarget<'static>, debit))?;
     let child_field = |offset| {
@@ -2435,8 +2441,8 @@ fn verify_call(
         (args[4], capacity),
         (args[5], metadata),
         (args[6], paid),
-        (args[7], epoch),
-        (args[8], params[7]),
+        (args[7], callee_epoch),
+        (args[8], callee_interrupt),
         (args[11], params[10]),
         (args[13], child),
     ] {
@@ -2482,7 +2488,17 @@ fn verify_call(
         return None;
     }
     for value in [
-        target, child, receipt, args[0], args[12], view, debit, x, y, metadata,
+        target,
+        child,
+        receipt,
+        args[0],
+        args[12],
+        view,
+        debit,
+        x,
+        y,
+        metadata,
+        callee_interrupt,
     ] {
         if !guard(IntCC::NotEqual, value, None, Some(0)) {
             return None;
@@ -2542,6 +2558,38 @@ fn verify_call(
                 && !cycle_bypasses(function, &cfg, call, function.layout.inst_block(inst)?)
                 && guard(IntCC::Equal, value, Some(epoch), None))
             .then_some(value)
+        })?;
+    let (callee_interrupt_load, _callee_current) = function
+        .layout
+        .blocks()
+        .flat_map(|block| function.layout.block_insts(block))
+        .find_map(|inst| {
+            let InstructionData::LoadNoOffset {
+                opcode: Opcode::AtomicLoad,
+                arg,
+                ..
+            } = function.dfg.insts[inst]
+            else {
+                return None;
+            };
+            let value = *function.dfg.inst_results(inst).first()?;
+            (same(function, arg, callee_interrupt)
+                && has_guard(
+                    function,
+                    &cfg,
+                    &dom,
+                    inst,
+                    fallback.block,
+                    IntCC::NotEqual,
+                    callee_interrupt,
+                    None,
+                    Some(0),
+                )
+                && function.dfg.value_type(value) == I64
+                && dom.dominates(inst, call, &function.layout)
+                && !cycle_bypasses(function, &cfg, call, function.layout.inst_block(inst)?)
+                && guard(IntCC::Equal, value, Some(callee_epoch), None))
+            .then_some((inst, value))
         })?;
     // Presence must precede dereferencing optional contexts, rather than only
     // dominate the eventual call. Inspect detached loads as well.
@@ -2605,7 +2653,7 @@ fn verify_call(
     };
     for (offset, expected) in [
         (offset_of!(FramePrefix, reductions), paid),
-        (offset_of!(FramePrefix, observed_interrupt), epoch),
+        (offset_of!(FramePrefix, observed_interrupt), callee_epoch),
     ] {
         if !expected_store(child, offset, expected) {
             return None;
@@ -2620,7 +2668,7 @@ fn verify_call(
         }
     }
     if !expected_store(metadata, 0, paid)
-        || !expected_store(metadata, 8, epoch)
+        || !expected_store(metadata, 8, callee_epoch)
         || !immediate_store(metadata, 16, 0)
         || !immediate_store(metadata, 24, 0)
         || !expected_store(params[4], 0, paid)
@@ -2727,6 +2775,7 @@ fn verify_call(
                 .into_iter()
                 .collect(),
             returned_reductions,
+            callee_interrupt_load,
         },
     ))
 }
