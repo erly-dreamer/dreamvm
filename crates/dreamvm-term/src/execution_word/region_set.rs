@@ -24,11 +24,12 @@ pub(in crate::execution_word) use storage::{
 pub use storage::run_map_census_consumer;
 pub use storage::{
     ActivatedInlineMapQuery, ActivatedInlineMapValue, BuiltTerm, CanonicalMapBuildBudget,
-    FlatMapImmediateLookup, LocalFunAllocationInput, ModuleLiteralTermBuildPreparationRejection,
-    NonemptyListFastPath, OwnedBinaryBytes, OwnedBitstringBytes,
-    OwnedTermTermBuildPreparationRejection, PortableSmallMessage, PreparedDirectHamtInsertRoute,
-    PreparedDirectHamtPointCandidates, PreparedDirectHamtPointTerminal,
-    PreparedGetMapElementsSelectionBatch, PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
+    DirectBinaryArithOp, FastBinaryArithResult, FlatMapImmediateLookup, LocalFunAllocationInput,
+    ModuleLiteralTermBuildPreparationRejection, NonemptyListFastPath, OwnedBinaryBytes,
+    OwnedBitstringBytes, OwnedTermTermBuildPreparationRejection, PortableSmallMessage,
+    PreparedDirectHamtInsertRoute, PreparedDirectHamtPointCandidates,
+    PreparedDirectHamtPointTerminal, PreparedGetMapElementsSelectionBatch,
+    PreparedGetMapElementsSelectionBatchOwnerRestoreStorage,
     PreparedGetMapElementsSelectionBatchOwnerTransferStorage,
     PreparedGetMapElementsSelectionBatchTransfer, PreparedLexicalSemanticOperandRef,
     PreparedLexicalSemanticPurpose, PreparedLexicalSemanticResult,

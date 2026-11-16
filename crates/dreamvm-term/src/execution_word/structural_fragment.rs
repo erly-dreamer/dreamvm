@@ -2389,7 +2389,9 @@ impl FragmentBigIntLimbs<'_> {
         self.words.get(index).map(|word| word.scalar_payload_bits())
     }
 
-    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = u64> + '_ {
+    pub(super) fn iter(
+        &self,
+    ) -> impl ExactSizeIterator<Item = u64> + DoubleEndedIterator + Clone + '_ {
         self.words.iter().map(|word| word.scalar_payload_bits())
     }
 }

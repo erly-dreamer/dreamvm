@@ -930,6 +930,36 @@ impl ProcessTermScope<'_> {
         self.with_young_cursor(|cursor| cursor.alloc_cons(head, tail))
     }
 
+    /// Evaluate binary `+`, `-`, or `*` directly into the young tail using an
+    /// already-borrowed [`dreamvm_term::YoungAllocSlot`].
+    ///
+    /// # Errors
+    /// Rejects capacity overflow or owner storage failure.
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_eval_binary_arithmetic_with_slot(
+        &mut self,
+        slot: dreamvm_term::YoungAllocSlot<'_>,
+        op: dreamvm_term::DirectBinaryArithOp,
+        left: ExecutionWord,
+        right: ExecutionWord,
+    ) -> Result<Option<(ExecutionWord, usize)>, RegionSetTermBuildRejection> {
+        if self.is_encode_fenced() {
+            return Ok(None);
+        }
+        if let Some((word, semantic_words)) = self
+            .region
+            .try_eval_binary_arithmetic_direct(op, left, right)?
+        {
+            if semantic_words > 0 {
+                self.policy.account_constructed_words(semantic_words);
+                slot.commit_words(semantic_words);
+            }
+            return Ok(Some((word, semantic_words)));
+        }
+        Ok(None)
+    }
+
     /// Allocate a cons cell using an already-borrowed [`dreamvm_term::YoungAllocSlot`].
     ///
     /// # Errors

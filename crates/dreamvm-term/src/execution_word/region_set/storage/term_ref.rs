@@ -3810,6 +3810,133 @@ impl<'owner> RegionSetTermRef<'owner> {
         })
     }
 
+    /// Evaluate binary `+`, `-`, or `*` directly over borrowed scalar/limb views
+    /// without allocating `NumBigInt` or `Vec<u32>` digit buffers on bounded inputs.
+    ///
+    /// # Errors
+    /// Returns a projection rejection on malformed resident storage or scratch
+    /// allocation failure.
+    #[doc(hidden)]
+    pub fn eval_binary_arithmetic(
+        &self,
+        other: &Self,
+        op: DirectBinaryArithOp,
+    ) -> Result<FastBinaryArithResult, RegionSetTermProjectionRejection> {
+        self.with_borrowed_ref_number(|left| {
+            other.with_borrowed_ref_number(|right| {
+                direct_bigint::eval_borrowed_ref_numbers(op, left, right)
+            })
+        })
+    }
+
+    fn with_borrowed_ref_number<R>(
+        &self,
+        visit: impl FnOnce(
+            Option<direct_bigint::BorrowedRefNumber<'_>>,
+        ) -> Result<R, RegionSetTermProjectionRejection>,
+    ) -> Result<R, RegionSetTermProjectionRejection> {
+        if let Some(value) = self.as_small() {
+            return visit(Some(direct_bigint::BorrowedRefNumber::Small(value)));
+        }
+        if let Some(bits) = self.direct_float_bits()? {
+            return visit(Some(direct_bigint::BorrowedRefNumber::Float(
+                f64::from_bits(bits),
+            )));
+        }
+        let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
+        match self.word.decode().map_err(|_| malformed())? {
+            DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Boxed => {
+                let run = |source: &LiveB5Source<'owner>| {
+                    let (space, start, _) = source
+                        .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| malformed())?;
+                    let header = LiveRegionSemanticSource::direct_header(source, space, start)
+                        .map_err(|_| malformed())?;
+                    if header.kind() != ObjectKind::BigInt {
+                        return visit(None);
+                    }
+                    let view = source
+                        .direct_bigint_view(space, start, header)
+                        .map_err(|_| malformed())?;
+                    visit(Some(direct_bigint::BorrowedRefNumber::DirectBigInt(view)))
+                };
+                if let Some(source) = self.source {
+                    return run(source);
+                }
+                let source =
+                    LiveB5Source::open_region_set_detach(self.owner).map_err(|_| malformed())?;
+                return run(&source);
+            }
+            DecodedExecutionWord::External(reference)
+                if reference.kind() == ExternalKind::Boxed =>
+            {
+                let run = |source: &LiveB5Source<'owner>| {
+                    source
+                        .validate_external(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| malformed())?;
+                    let Some(view) = literal_area_object_view(
+                        self.owner,
+                        source,
+                        reference,
+                        ExternalKind::Boxed,
+                    )
+                    .map_err(|_| malformed())?
+                    else {
+                        let _ = self.external_descriptor()?;
+                        return visit(None);
+                    };
+                    match view.shape() {
+                        FragmentObjectShape::Float => {
+                            let FragmentNumericProjection::FloatBits(bits) = view
+                                .area()
+                                .fragment_storage()
+                                .numeric_projection(view.root())
+                                .map_err(|_| malformed())?
+                            else {
+                                return Err(malformed());
+                            };
+                            visit(Some(direct_bigint::BorrowedRefNumber::Float(
+                                f64::from_bits(bits),
+                            )))
+                        }
+                        FragmentObjectShape::BigInt => {
+                            let FragmentNumericProjection::BigInt { sign, limbs } = view
+                                .area()
+                                .fragment_storage()
+                                .numeric_projection(view.root())
+                                .map_err(|_| malformed())?
+                            else {
+                                return Err(malformed());
+                            };
+                            let limb_len = limbs.len();
+                            let low = limbs.get(0).ok_or_else(malformed)?;
+                            let high = limbs
+                                .get(limb_len.saturating_sub(1))
+                                .ok_or_else(malformed)?;
+                            validate_canonical_bigint_bounds(sign, limb_len, low, high)
+                                .map_err(|_| malformed())?;
+                            visit(Some(direct_bigint::BorrowedRefNumber::LiteralBigInt {
+                                sign,
+                                limbs,
+                            }))
+                        }
+                        _ => visit(None),
+                    }
+                };
+                if let Some(source) = self.source {
+                    return run(source);
+                }
+                let source =
+                    LiveB5Source::open_region_set_detach(self.owner).map_err(|_| malformed())?;
+                return run(&source);
+            }
+            _ => {
+                let _ = self.external_descriptor()?;
+                visit(None)
+            }
+        }
+    }
+
     pub(super) fn direct_bigint_view(
         &self,
     ) -> Result<Option<DirectBigIntView<'owner>>, RegionSetTermProjectionRejection> {

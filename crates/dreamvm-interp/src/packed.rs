@@ -1683,7 +1683,7 @@ impl Dispatcher<'_, '_, '_> {
                         Some(dreamvm_bif_erlang::SelectedPackedBif2Kind::SmallArithmetic(
                             operator,
                         )) => {
-                            let (Some(left), Some(right)) = (
+                            if let (Some(left), Some(right)) = (
                                 self.packed_arithmetic_small(
                                     &proof,
                                     bytecode,
@@ -1698,25 +1698,68 @@ impl Dispatcher<'_, '_, '_> {
                                     instruction,
                                     true,
                                 ),
-                            ) else {
-                                return Ok(executed);
-                            };
-                            let Some(value) =
+                            ) && let Some(value) =
                                 evaluate_selected_small_arithmetic(operator, left, right)
-                            else {
-                                return Ok(executed);
-                            };
-                            let Ok(word) = scope.small(value) else {
-                                return Ok(executed);
-                            };
-                            if opcode == PackedOpcode::GcArithmetic2 {
-                                self.process.record_gc_live(instruction.arithmetic_live());
+                                && let Ok(word) = scope.small(value)
+                            {
+                                if opcode == PackedOpcode::GcArithmetic2 {
+                                    self.process.record_gc_live(instruction.arithmetic_live());
+                                }
+                                self.publish_packed_register_tracked(
+                                    destination,
+                                    word,
+                                    &mut non_nil_x_bound,
+                                );
+                            } else {
+                                let direct_op = match operator {
+                                    dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Add => {
+                                        dreamvm_term::DirectBinaryArithOp::Add
+                                    }
+                                    dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Subtract => {
+                                        dreamvm_term::DirectBinaryArithOp::Sub
+                                    }
+                                    dreamvm_bif_erlang::SelectedSmallArithmeticOperator::Multiply => {
+                                        dreamvm_term::DirectBinaryArithOp::Mul
+                                    }
+                                    _ => return Ok(executed),
+                                };
+                                let (Some(left_word), Some(right_word)) = (
+                                    self.packed_arithmetic_word(
+                                        scope,
+                                        bytecode,
+                                        mod_state.literal_vm_matches,
+                                        instruction,
+                                        false,
+                                    ),
+                                    self.packed_arithmetic_word(
+                                        scope,
+                                        bytecode,
+                                        mod_state.literal_vm_matches,
+                                        instruction,
+                                        true,
+                                    ),
+                                ) else {
+                                    return Ok(executed);
+                                };
+                                let Ok(Some((word, constructed_words))) = scope
+                                    .try_eval_binary_arithmetic_with_slot(
+                                        alloc_slot, direct_op, left_word, right_word,
+                                    )
+                                else {
+                                    return Ok(executed);
+                                };
+                                if opcode == PackedOpcode::GcArithmetic2 {
+                                    self.process.record_gc_live(instruction.arithmetic_live());
+                                }
+                                self.publish_packed_register_tracked(
+                                    destination,
+                                    word,
+                                    &mut non_nil_x_bound,
+                                );
+                                if constructed_words > 0 {
+                                    check_pressure = true;
+                                }
                             }
-                            self.publish_packed_register_tracked(
-                                destination,
-                                word,
-                                &mut non_nil_x_bound,
-                            );
                         }
                         Some(dreamvm_bif_erlang::SelectedPackedBif2Kind::Inline(
                             dreamvm_bif_erlang::SelectedPackedInlineBif::Element2,

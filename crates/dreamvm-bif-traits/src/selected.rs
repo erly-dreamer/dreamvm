@@ -632,6 +632,21 @@ impl<'view> TermRef<'view> {
         })
     }
 
+    /// Evaluate binary `+`, `-`, or `*` over borrowed scalar/limb views without
+    /// constructing `NumBigInt` on bounded inputs.
+    ///
+    /// # Errors
+    /// Returns a projection rejection on malformed resident storage or scratch
+    /// allocation failure.
+    #[doc(hidden)]
+    pub fn eval_binary_arithmetic(
+        self,
+        other: Self,
+        op: dreamvm_term::DirectBinaryArithOp,
+    ) -> Result<dreamvm_term::FastBinaryArithResult, RegionSetTermProjectionRejection> {
+        self.joined.eval_binary_arithmetic(&other.joined, op)
+    }
+
     /// Classify one integer without allocating an owned bignum.
     ///
     /// # Errors
@@ -2232,6 +2247,121 @@ pub trait NativeYoungCursorWriter {
     fn into_fallback(self: Box<Self>) -> NativeYoungCursorFallback;
 }
 
+struct FloatYoungCursorWriter {
+    value: f64,
+}
+
+impl NativeYoungCursorWriter for FloatYoungCursorWriter {
+    fn capacity_hint(&self) -> (usize, usize) {
+        (2, 0)
+    }
+
+    fn write(
+        &mut self,
+        ctx: &mut NativeYoungCursorContext<'_, '_>,
+    ) -> Result<NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
+        let word = ctx.cursor.alloc_float(self.value)?;
+        Ok(NativeYoungCursorOutcome::Return {
+            word,
+            extra_reductions: 0,
+        })
+    }
+
+    fn into_fallback(self: Box<Self>) -> NativeYoungCursorFallback {
+        let val = self.value;
+        match PreparedTermBuildPlan::build(0, move |builder, _| {
+            let value = builder.float(val)?;
+            builder.select_result(value)
+        }) {
+            Ok(plan) => NativeYoungCursorFallback::Build(plan),
+            Err(
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+            ) => NativeYoungCursorFallback::Exception(ExceptionSpec::SystemLimit),
+            Err(_) => NativeYoungCursorFallback::Exception(ExceptionSpec::RustPanic),
+        }
+    }
+}
+
+struct StackBigIntYoungCursorWriter {
+    negative: bool,
+    len: u8,
+    limbs: [u64; 8],
+}
+
+impl NativeYoungCursorWriter for StackBigIntYoungCursorWriter {
+    fn capacity_hint(&self) -> (usize, usize) {
+        (usize::from(self.len) + 2, 0)
+    }
+
+    fn write(
+        &mut self,
+        ctx: &mut NativeYoungCursorContext<'_, '_>,
+    ) -> Result<NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
+        let word = ctx
+            .cursor
+            .alloc_integer_from_magnitude(self.negative, &self.limbs[..usize::from(self.len)])?;
+        Ok(NativeYoungCursorOutcome::Return {
+            word,
+            extra_reductions: 0,
+        })
+    }
+
+    fn into_fallback(self: Box<Self>) -> NativeYoungCursorFallback {
+        let negative = self.negative;
+        let len = usize::from(self.len);
+        let limbs = self.limbs;
+        match PreparedTermBuildPlan::build(0, move |builder, _| {
+            let value = builder.integer_from_magnitude(negative, &limbs[..len])?;
+            builder.select_result(value)
+        }) {
+            Ok(plan) => NativeYoungCursorFallback::Build(plan),
+            Err(
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+            ) => NativeYoungCursorFallback::Exception(ExceptionSpec::SystemLimit),
+            Err(_) => NativeYoungCursorFallback::Exception(ExceptionSpec::RustPanic),
+        }
+    }
+}
+
+struct OwnedBigIntYoungCursorWriter {
+    negative: bool,
+    limbs: Vec<u64>,
+}
+
+impl NativeYoungCursorWriter for OwnedBigIntYoungCursorWriter {
+    fn capacity_hint(&self) -> (usize, usize) {
+        (self.limbs.len().saturating_add(2), 0)
+    }
+
+    fn write(
+        &mut self,
+        ctx: &mut NativeYoungCursorContext<'_, '_>,
+    ) -> Result<NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
+        let word = ctx
+            .cursor
+            .alloc_integer_from_magnitude(self.negative, &self.limbs)?;
+        Ok(NativeYoungCursorOutcome::Return {
+            word,
+            extra_reductions: 0,
+        })
+    }
+
+    fn into_fallback(self: Box<Self>) -> NativeYoungCursorFallback {
+        let negative = self.negative;
+        let limbs = self.limbs;
+        match PreparedTermBuildPlan::build(0, move |builder, _| {
+            let value = builder.integer_from_magnitude(negative, &limbs)?;
+            builder.select_result(value)
+        }) {
+            Ok(plan) => NativeYoungCursorFallback::Build(plan),
+            Err(
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+            ) => NativeYoungCursorFallback::Exception(ExceptionSpec::SystemLimit),
+            Err(_) => NativeYoungCursorFallback::Exception(ExceptionSpec::RustPanic),
+        }
+    }
+}
+
 struct OwnedBinaryYoungCursorWriter {
     bytes: Option<Vec<u8>>,
 }
@@ -3087,6 +3217,101 @@ impl<'call> NativeCall<'call> {
         Ok(Some(NativeOutcome::Return(InstalledReturn {
             _brand: PhantomData,
         })))
+    }
+
+    /// Build and install one finite `f64` as the synchronous result, using
+    /// `YoungCursor` directly when supported.
+    ///
+    /// # Errors
+    /// Returns the same brand, build, terminal-latch, and backend rejection as
+    /// [`Self::return_built`].
+    #[doc(hidden)]
+    pub fn return_float(
+        &mut self,
+        args: BifArgs<'call>,
+        value: f64,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        if self.backend.supports_young_cursor()
+            && let Some(outcome) =
+                self.try_return_young_cursor(args, || Box::new(FloatYoungCursorWriter { value }))?
+        {
+            return Ok(outcome);
+        }
+        self.return_built(args, &[], move |builder| {
+            let value = builder.float(value)?;
+            builder.select(value)
+        })
+    }
+
+    /// Build and install a stack-sized `BigInt` (`<= 8` `u64` limbs) via
+    /// `YoungCursor` when supported, falling back to `return_built`.
+    ///
+    /// # Errors
+    /// Returns the same brand, build, terminal-latch, and backend rejection as
+    /// [`Self::return_built`].
+    #[doc(hidden)]
+    pub fn return_integer_stack(
+        &mut self,
+        args: BifArgs<'call>,
+        negative: bool,
+        len: u8,
+        limbs: [u64; 8],
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        if self.backend.supports_young_cursor()
+            && let Some(outcome) = self.try_return_young_cursor(args, || {
+                Box::new(StackBigIntYoungCursorWriter {
+                    negative,
+                    len,
+                    limbs,
+                })
+            })?
+        {
+            return Ok(outcome);
+        }
+        let slice_len = usize::from(len);
+        self.return_built(args, &[], move |builder| {
+            let value = builder
+                .inner
+                .integer_from_magnitude(negative, &limbs[..slice_len])?;
+            builder.select(NativeBuilt { inner: value })
+        })
+    }
+
+    /// Build and install an owned `Vec<u64>` magnitude integer via `YoungCursor`
+    /// when supported, falling back to `return_built`.
+    ///
+    /// # Errors
+    /// Returns the same brand, build, terminal-latch, and backend rejection as
+    /// [`Self::return_built`].
+    #[doc(hidden)]
+    pub fn return_integer_owned(
+        &mut self,
+        args: BifArgs<'call>,
+        negative: bool,
+        limbs: Vec<u64>,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        if self.backend.supports_young_cursor() {
+            let mut limbs_opt = Some(limbs);
+            if let Some(outcome) = self.try_return_young_cursor(args, || {
+                Box::new(OwnedBigIntYoungCursorWriter {
+                    negative,
+                    limbs: limbs_opt.take().expect("invoked once"),
+                })
+            })? {
+                return Ok(outcome);
+            }
+            if let Some(limbs) = limbs_opt {
+                return self.return_built(args, &[], move |builder| {
+                    let value = builder.inner.integer_from_magnitude(negative, &limbs)?;
+                    builder.select(NativeBuilt { inner: value })
+                });
+            }
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        self.return_built(args, &[], move |builder| {
+            let value = builder.inner.integer_from_magnitude(negative, &limbs)?;
+            builder.select(NativeBuilt { inner: value })
+        })
     }
 
     /// Build and install one whole-byte binary as the synchronous result.

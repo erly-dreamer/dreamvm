@@ -658,6 +658,48 @@ impl<'seg> YoungCursor<'seg> {
         Ok(word)
     }
 
+    /// Normalize signed little-endian `u64` magnitude limbs to a canonical
+    /// `Small` immediate or allocate an inline `ObjectKind::BigInt` in young space.
+    ///
+    /// # Errors
+    /// Returns [`YoungAllocError::OutOfSpace`] when young capacity is exhausted
+    /// or [`YoungAllocError::Rejected`] on invalid capacity/build invariants.
+    #[doc(hidden)]
+    pub fn alloc_integer_from_magnitude(
+        &mut self,
+        negative: bool,
+        limbs: &[u64],
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        if self.compound_incomplete {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        let mut len = limbs.len();
+        while len > 0 && limbs[len - 1] == 0 {
+            len -= 1;
+        }
+        if len == 0 {
+            return ExecutionWord::small(0)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant.into());
+        }
+        if len == 1 {
+            let lo = limbs[0];
+            if !negative && lo <= crate::execution_word::SMALL_MAX as u64 {
+                return ExecutionWord::small(lo as i64)
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant.into());
+            }
+            if negative && lo <= crate::execution_word::SMALL_MIN.unsigned_abs() {
+                return ExecutionWord::small(-(lo as i64))
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant.into());
+            }
+        }
+        let sign = if negative {
+            crate::execution_word::FragmentBigIntSign::Negative
+        } else {
+            crate::execution_word::FragmentBigIntSign::Positive
+        };
+        self.alloc_bigint_limbs(sign, &limbs[..len])
+    }
+
     pub(super) fn alloc_bigint_limbs(
         &mut self,
         sign: crate::execution_word::FragmentBigIntSign,

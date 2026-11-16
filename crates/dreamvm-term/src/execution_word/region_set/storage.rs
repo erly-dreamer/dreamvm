@@ -104,6 +104,7 @@ use direct_bigint::{
     DirectBigIntView, fragment_bigint_projection, initialize_term_build_bigint,
     validate_canonical_bigint_bounds, validate_canonical_bigint_slice,
 };
+pub use direct_bigint::{DirectBinaryArithOp, FastBinaryArithResult};
 mod local_ref;
 use local_ref::LocalRefPayload;
 mod literal_area_object;

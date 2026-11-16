@@ -218,17 +218,49 @@ pub fn bif_neg_selected<'call>(
         SelectedUnaryNumber::Integer(value) => TermNumber::Integer(-value),
         SelectedUnaryNumber::Float(value) => TermNumber::Float(-value),
     };
-    match call.return_built(args, &[], move |builder| {
-        let value = match result {
-            TermNumber::Integer(value) => builder.bigint(value)?,
-            TermNumber::Float(value) => builder.float(value)?,
-        };
-        builder.select(value)
-    }) {
-        Ok(outcome) => outcome,
-        Err(rejection) => call
-            .raise(selected_install_exception(rejection))
-            .expect("a rejected negation build leaves the exception terminal available"),
+    return_selected_term_number(call, args, result)
+}
+
+fn return_selected_term_number<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    result: TermNumber,
+) -> NativeOutcome<'call> {
+    match result {
+        TermNumber::Float(value) => match call.return_float(args, value) {
+            Ok(outcome) => outcome,
+            Err(rejection) => call
+                .raise(selected_install_exception(rejection))
+                .expect("a rejected arithmetic build leaves the exception terminal available"),
+        },
+        TermNumber::Integer(value) => {
+            if call.supports_young_cursor() {
+                let negative = value.sign() == num_bigint::Sign::Minus;
+                let digits = value.magnitude().iter_u64_digits();
+                let mut limbs = Vec::new();
+                if limbs.try_reserve_exact(digits.len()).is_err() {
+                    return call
+                        .raise(ExceptionSpec::SystemLimit)
+                        .expect("allocation refusal leaves the exception terminal available");
+                }
+                limbs.extend(digits);
+                return match call.return_integer_owned(args, negative, limbs) {
+                    Ok(outcome) => outcome,
+                    Err(rejection) => call.raise(selected_install_exception(rejection)).expect(
+                        "a rejected arithmetic build leaves the exception terminal available",
+                    ),
+                };
+            }
+            match call.return_built(args, &[], move |builder| {
+                let value = builder.bigint(value)?;
+                builder.select(value)
+            }) {
+                Ok(outcome) => outcome,
+                Err(rejection) => call
+                    .raise(selected_install_exception(rejection))
+                    .expect("a rejected arithmetic build leaves the exception terminal available"),
+            }
+        }
     }
 }
 
@@ -245,11 +277,6 @@ enum SelectedBinaryArithmetic {
     Add,
     Subtract,
     Multiply,
-}
-
-enum SelectedBinaryArithmeticOperands {
-    Small(i64),
-    Numbers(Option<TermNumber>, Option<TermNumber>),
 }
 
 fn apply_selected_binary_arithmetic(
@@ -330,7 +357,12 @@ fn selected_binary_arithmetic<'call>(
     args: BifArgs<'call>,
     operation: SelectedBinaryArithmetic,
 ) -> NativeOutcome<'call> {
-    let operands = args.with_term_ref_pair(0, 1, |left, right| {
+    let direct_op = match operation {
+        SelectedBinaryArithmetic::Add => dreamvm_term::DirectBinaryArithOp::Add,
+        SelectedBinaryArithmetic::Subtract => dreamvm_term::DirectBinaryArithOp::Sub,
+        SelectedBinaryArithmetic::Multiply => dreamvm_term::DirectBinaryArithOp::Mul,
+    };
+    let fast = args.with_term_ref_pair(0, 1, |left, right| {
         if let (Some(left), Some(right)) = (left.as_small(), right.as_small()) {
             let result = match operation {
                 SelectedBinaryArithmetic::Add => left.checked_add(right),
@@ -341,16 +373,13 @@ fn selected_binary_arithmetic<'call>(
                 (dreamvm_term::fixnum::FIXNUM_MIN..=dreamvm_term::fixnum::FIXNUM_MAX)
                     .contains(result)
             }) {
-                return Ok(SelectedBinaryArithmeticOperands::Small(result));
+                return Ok(dreamvm_term::FastBinaryArithResult::Small(result));
             }
         }
-        Ok::<_, RegionSetTermProjectionRejection>(SelectedBinaryArithmeticOperands::Numbers(
-            left.as_number()?,
-            right.as_number()?,
-        ))
+        left.eval_binary_arithmetic(right, direct_op)
     });
-    let result = match operands {
-        Ok(Ok(SelectedBinaryArithmeticOperands::Small(result))) => {
+    match fast {
+        Ok(Ok(dreamvm_term::FastBinaryArithResult::Small(result))) => {
             return match call.return_small(args, result) {
                 Ok(outcome) => outcome,
                 Err(rejection) => call
@@ -358,9 +387,58 @@ fn selected_binary_arithmetic<'call>(
                     .expect("a rejected arithmetic return leaves the exception terminal available"),
             };
         }
-        Ok(Ok(SelectedBinaryArithmeticOperands::Numbers(left, right))) => {
-            apply_selected_binary_arithmetic(left, right, operation)
+        Ok(Ok(dreamvm_term::FastBinaryArithResult::Float(result))) => {
+            return match call.return_float(args, result) {
+                Ok(outcome) => outcome,
+                Err(rejection) => call
+                    .raise(selected_install_exception(rejection))
+                    .expect("a rejected arithmetic build leaves the exception terminal available"),
+            };
         }
+        Ok(Ok(dreamvm_term::FastBinaryArithResult::BigIntStack {
+            negative,
+            len,
+            limbs,
+        })) => {
+            return match call.return_integer_stack(args, negative, len, limbs) {
+                Ok(outcome) => outcome,
+                Err(rejection) => call
+                    .raise(selected_install_exception(rejection))
+                    .expect("a rejected arithmetic build leaves the exception terminal available"),
+            };
+        }
+        Ok(Ok(dreamvm_term::FastBinaryArithResult::BigIntOwned { negative, limbs })) => {
+            return match call.return_integer_owned(args, negative, limbs) {
+                Ok(outcome) => outcome,
+                Err(rejection) => call
+                    .raise(selected_install_exception(rejection))
+                    .expect("a rejected arithmetic build leaves the exception terminal available"),
+            };
+        }
+        Ok(Ok(dreamvm_term::FastBinaryArithResult::Badarith)) => {
+            return call.raise(ExceptionSpec::Badarith).expect(
+                "a rejected arithmetic projection leaves the exception terminal available",
+            );
+        }
+        Ok(Ok(dreamvm_term::FastBinaryArithResult::FallbackNumBigInt)) => {}
+        Ok(Err(rejection)) => {
+            return call.raise(selected_projection_exception(rejection)).expect(
+                "a rejected arithmetic projection leaves the exception terminal available",
+            );
+        }
+        Err(rejection) => {
+            return call
+                .raise(selected_access_exception(rejection))
+                .expect("a rejected arithmetic access leaves the exception terminal available");
+        }
+    }
+
+    // Fallback for huge (`> 128`-limb) `BigInt * BigInt` Karatsuba multiplication.
+    let operands = args.with_term_ref_pair(0, 1, |left, right| {
+        Ok::<_, RegionSetTermProjectionRejection>((left.as_number()?, right.as_number()?))
+    });
+    let result = match operands {
+        Ok(Ok((left, right))) => apply_selected_binary_arithmetic(left, right, operation),
         Ok(Err(rejection)) => Err(selected_projection_exception(rejection)),
         Err(rejection) => Err(selected_access_exception(rejection)),
     };
@@ -372,18 +450,7 @@ fn selected_binary_arithmetic<'call>(
             );
         }
     };
-    match call.return_built(args, &[], move |builder| {
-        let value = match result {
-            TermNumber::Integer(value) => builder.bigint(value)?,
-            TermNumber::Float(value) => builder.float(value)?,
-        };
-        builder.select(value)
-    }) {
-        Ok(outcome) => outcome,
-        Err(rejection) => call
-            .raise(selected_install_exception(rejection))
-            .expect("a rejected arithmetic build leaves the exception terminal available"),
-    }
+    return_selected_term_number(call, args, result)
 }
 
 /// Selected lexical `erlang:+/2` implementation.

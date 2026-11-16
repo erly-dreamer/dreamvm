@@ -902,6 +902,29 @@ impl<'o> RegionSetSegment<'o> {
         }
     }
 
+    /// Evaluate binary `+`, `-`, or `*` directly into the vacant young tail
+    /// without opening a rollback cursor or constructing `NumBigInt`.
+    /// Returns `Ok(Some((word, semantic_words)))` on success, or `Ok(None)` when
+    /// operands are non-numeric, non-finite, oversized, or young tail capacity
+    /// does not fit.
+    ///
+    /// # Errors
+    /// Rejects capacity overflow or owner storage invariant failures before
+    /// publishing.
+    #[doc(hidden)]
+    #[inline]
+    pub fn try_eval_binary_arithmetic_direct(
+        &mut self,
+        op: DirectBinaryArithOp,
+        left: ExecutionWord,
+        right: ExecutionWord,
+    ) -> Result<Option<(ExecutionWord, usize)>, RegionSetTermBuildRejection> {
+        if self.qualified_core().is_none() {
+            return Ok(None);
+        }
+        direct_bigint::try_eval_binary_arithmetic_in_owner(self.owner, op, left, right)
+    }
+
     /// Allocate a cons cell directly into the vacant young tail without
     /// opening a rollback cursor. Returns `Ok(None)` when the segment is
     /// unqualified or young capacity does not fit.
@@ -1368,26 +1391,38 @@ pub(super) fn finish_young_direct_object(
     shape: DirectStartShape,
     kind: DirectKind,
 ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
+    finish_young_direct_object_with_semantic_words(core, start, words, words, shape, kind)
+}
+
+#[inline(always)]
+pub(super) fn finish_young_direct_object_with_semantic_words(
+    core: &mut RegionSetCore,
+    start: usize,
+    physical_words: usize,
+    semantic_words: usize,
+    shape: DirectStartShape,
+    kind: DirectKind,
+) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
     let pointer = core
         .young
         .pointer(start)
         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
     let word = ExecutionWord::direct(pointer, kind)
         .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-    let end = start + words;
+    let end = start + physical_words;
     if end > core.young.words.len() {
         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
     }
     let start_bits = DirectStartMetadata::allocated(shape, HeapObjectPlacement::Heap).bits();
     let byte_idx = start / 2;
-    if words == 2 {
+    if physical_words == 2 {
         if start.is_multiple_of(2) {
             core.young.starts[byte_idx] = 0x10 | start_bits;
         } else {
             core.young.starts[byte_idx] = (core.young.starts[byte_idx] & 0x0f) | (start_bits << 4);
             core.young.starts[byte_idx + 1] = (core.young.starts[byte_idx + 1] & 0xf0) | 0x01;
         }
-    } else if words == 3 {
+    } else if physical_words == 3 {
         if start.is_multiple_of(2) {
             core.young.starts[byte_idx] = 0x10 | start_bits;
             core.young.starts[byte_idx + 1] = (core.young.starts[byte_idx + 1] & 0xf0) | 0x01;
@@ -1412,7 +1447,7 @@ pub(super) fn finish_young_direct_object(
     }
     core.descriptor.young_len = end;
     core.add_heap_word_stock(RegionSetHeapWordObservation {
-        young_words: words,
+        young_words: semantic_words,
         ..RegionSetHeapWordObservation::default()
     });
     Ok(word)

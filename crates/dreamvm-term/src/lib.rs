@@ -218,8 +218,9 @@ pub use execution_word::{
 pub(crate) use execution_word::{DecodedFragmentStorageWord, StructuralFragmentSegment};
 #[doc(hidden)]
 pub use execution_word::{
-    OwnedTermContainerShape, OwnedTermContainerShapeProgress, OwnedTermExactCompareProgress,
-    OwnedTermExactCompareWorkspace, OwnedTermValueProjectionProgress,
+    DirectBinaryArithOp, FastBinaryArithResult, OwnedTermContainerShape,
+    OwnedTermContainerShapeProgress, OwnedTermExactCompareProgress, OwnedTermExactCompareWorkspace,
+    OwnedTermValueProjectionProgress,
 };
 
 #[doc(hidden)]
