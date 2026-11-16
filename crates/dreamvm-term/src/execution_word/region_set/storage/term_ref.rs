@@ -140,15 +140,19 @@ fn with_literal_area_binary_window<R>(
     ) {
         return Ok(None);
     }
-    let binary = view
+    let projection = view
         .area()
-        .joined_binary_semantic_view(view.root())
+        .joined_binary_projection(view.root())
         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-    if binary.kind() != ObjectKind::Binary || !binary.bit_len().is_multiple_of(8) {
+    let (kind, bit_len) = match &projection {
+        JoinedFragmentBinaryProjection::Inline { kind, bit_len, .. }
+        | JoinedFragmentBinaryProjection::Leased { kind, bit_len, .. } => (*kind, *bit_len),
+    };
+    if kind != ObjectKind::Binary || !bit_len.is_multiple_of(8) {
         return Ok(None);
     }
-    let byte_len = usize::try_from(binary.bit_len() / 8)
-        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+    let byte_len =
+        usize::try_from(bit_len / 8).map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
     let len = requested_len.unwrap_or(byte_len);
     let Some(requested_end) = requested_start.checked_add(len) else {
         return Ok(None);
@@ -160,23 +164,57 @@ fn with_literal_area_binary_window<R>(
     if crate::binary_window_allocation_fault::refuse_normalization_reserve(len) {
         return Err(RegionSetTermProjectionRejection::Allocation);
     }
+    match projection {
+        JoinedFragmentBinaryProjection::Leased {
+            bit_start, owner, ..
+        } if bit_start.is_multiple_of(8) => {
+            let base = usize::try_from(bit_start / 8)
+                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+            let slice_start = base
+                .checked_add(requested_start)
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let slice_end = base
+                .checked_add(requested_end)
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let slice = owner
+                .accessible_bytes()
+                .get(slice_start..slice_end)
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            return Ok(Some(read(slice)));
+        }
+        JoinedFragmentBinaryProjection::Inline { data, .. } if data.len() <= 8 => {
+            if usize::try_from(bit_len.div_ceil(64)).ok() != Some(data.len())
+                || requested_end > data.len() * 8
+            {
+                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            }
+            let mut inline = [0_u8; 64];
+            for (chunk, word) in inline.chunks_mut(8).zip(data) {
+                chunk.copy_from_slice(&word.scalar_payload_bits().to_be_bytes());
+            }
+            return Ok(Some(read(&inline[requested_start..requested_end])));
+        }
+        _ => {}
+    }
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(len)
         .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
     bytes.resize(len, 0);
-    for (offset, byte) in bytes.iter_mut().enumerate() {
-        let index = requested_start
-            .checked_add(offset)
-            .ok_or(RegionSetTermProjectionRejection::Allocation)?;
-        let bit_start = u64::try_from(index)
-            .ok()
+    let binary = view
+        .area()
+        .joined_binary_semantic_view(view.root())
+        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+    for (offset, output) in bytes.chunks_mut(8).enumerate() {
+        let bit_start = requested_start
+            .checked_add(offset * 8)
+            .and_then(|index| u64::try_from(index).ok())
             .and_then(|index| index.checked_mul(8))
             .ok_or(RegionSetTermProjectionRejection::Allocation)?;
         let (chunk, _) = binary
             .chunk_bits(bit_start)
             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        *byte = (chunk >> 56) as u8;
+        output.copy_from_slice(&chunk.to_be_bytes()[..output.len()]);
     }
     Ok(Some(read(&bytes)))
 }
@@ -190,19 +228,55 @@ fn copy_literal_area_bitstring(
     ) {
         return Ok(None);
     }
-    let binary = view
+    let projection = view
         .area()
-        .joined_binary_semantic_view(view.root())
+        .joined_binary_projection(view.root())
         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-    if !binary.bit_len().is_multiple_of(8) {
+    let bit_len = match &projection {
+        JoinedFragmentBinaryProjection::Inline { bit_len, .. }
+        | JoinedFragmentBinaryProjection::Leased { bit_len, .. } => *bit_len,
+    };
+    if !bit_len.is_multiple_of(8) {
         return Ok(None);
     }
-    let byte_len = usize::try_from(binary.bit_len() / 8)
-        .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+    let byte_len =
+        usize::try_from(bit_len / 8).map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(byte_len)
         .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+    match projection {
+        JoinedFragmentBinaryProjection::Leased {
+            bit_start, owner, ..
+        } if bit_start.is_multiple_of(8) => {
+            let base = usize::try_from(bit_start / 8)
+                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+            let end = base
+                .checked_add(byte_len)
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let slice = owner
+                .accessible_bytes()
+                .get(base..end)
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            bytes.extend_from_slice(slice);
+            return Ok(Some(bytes));
+        }
+        JoinedFragmentBinaryProjection::Inline { data, .. } => {
+            if usize::try_from(bit_len.div_ceil(64)).ok() != Some(data.len()) {
+                return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            }
+            for word in data {
+                let len = (byte_len - bytes.len()).min(8);
+                bytes.extend_from_slice(&word.scalar_payload_bits().to_be_bytes()[..len]);
+            }
+            return Ok(Some(bytes));
+        }
+        _ => {}
+    }
+    let binary = view
+        .area()
+        .joined_binary_semantic_view(view.root())
+        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
     bytes.resize(byte_len, 0);
     for (index, byte) in bytes.iter_mut().enumerate() {
         let start = u64::try_from(index)
@@ -7588,5 +7662,135 @@ impl RegionSetTupleRef<'_> {
             source: Some(source),
             _thread_bound: PhantomData,
         }))
+    }
+}
+
+#[cfg(test)]
+mod binary_window_tests {
+    use super::*;
+    use crate::{ModuleLiteralInput, VmIdentityRuntimeOwner, atom_registry};
+
+    #[test]
+    fn literal_area_binary_window_reads_inline_and_leased_subranges() {
+        let vm = VmIdentityDomain::new();
+        let runtime_owner = VmIdentityRuntimeOwner::new(vm);
+        let (domain_owner, lease) = runtime_owner.claim_term_domain_owner().unwrap();
+        let mut cases = vec![Vec::new(), b"id".to_vec(), b"active".to_vec()];
+        for len in (9..=64).chain([65, 128]) {
+            cases.push((0..len).map(|index| index as u8).collect());
+        }
+        let literals = cases
+            .iter()
+            .cloned()
+            .map(erly_etf::Term::Binary)
+            .collect::<Vec<_>>();
+        let inputs = literals
+            .iter()
+            .map(ModuleLiteralInput::etf)
+            .collect::<Vec<_>>();
+        let cohort = lease
+            .activate_module_literal_image(
+                &inputs,
+                crate::ModuleLiteralActivationIdentity::new(
+                    core::num::NonZeroU64::new(1).unwrap(),
+                    core::num::NonZeroU64::new(1).unwrap(),
+                ),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        cohort.enable_literal_area_admission_for_test();
+        let selections = cohort
+            .roles()
+            .iter()
+            .map(|role| cohort.select_role(role).unwrap())
+            .collect();
+        let batch = crate::ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(
+            selections, &lease,
+        )
+        .unwrap();
+        let mut owner = RegionSetOwner::build_empty(&lease).unwrap();
+        let commit = owner
+            .install_prepared_same_vm_module_literal_batch(
+                &lease,
+                Box::new([]),
+                batch,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        {
+            let source = LiveB5Source::open(&owner).unwrap();
+            for (root, expected) in commit.exported_roots.iter().zip(&cases) {
+                let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+                    panic!("binary retains its literal area");
+                };
+                let view =
+                    literal_area_object_view(&owner, &source, reference, ExternalKind::Boxed)
+                        .unwrap()
+                        .unwrap();
+                let projection = view.area().joined_binary_projection(view.root()).unwrap();
+                assert_eq!(
+                    matches!(projection, JoinedFragmentBinaryProjection::Inline { .. }),
+                    expected.len() <= 64,
+                );
+                assert_eq!(
+                    copy_literal_area_bitstring(&view).unwrap(),
+                    Some(expected.clone())
+                );
+                assert_eq!(
+                    with_literal_area_binary_window(&view, 0, None, |bytes| bytes.to_vec())
+                        .unwrap(),
+                    Some(expected.clone()),
+                );
+                for (start, len) in [
+                    (0, expected.len()),
+                    (expected.len() / 2, expected.len() - expected.len() / 2),
+                    (expected.len(), 0),
+                    (0, 0),
+                ] {
+                    assert_eq!(
+                        with_literal_area_binary_window(&view, start, Some(len), |bytes| {
+                            if let JoinedFragmentBinaryProjection::Leased {
+                                owner, bit_start, ..
+                            } = &projection
+                            {
+                                let base = usize::try_from(bit_start / 8).unwrap();
+                                assert_eq!(
+                                    bytes.as_ptr(),
+                                    owner.accessible_bytes()[base + start..].as_ptr()
+                                );
+                            }
+                            bytes.to_vec()
+                        })
+                        .unwrap(),
+                        Some(expected[start..start + len].to_vec()),
+                    );
+                    let (result, attempts) =
+                        crate::with_binary_window_normalization_allocation_failure(|| {
+                            with_literal_area_binary_window(&view, start, Some(len), |bytes| {
+                                assert!(bytes.is_empty())
+                            })
+                        });
+                    if len == 0 {
+                        // Empty normalization needs no allocation and still invokes its callback.
+                        assert_eq!(result, Ok(Some(())));
+                        assert_eq!(attempts, 0);
+                    } else {
+                        assert_eq!(result, Err(RegionSetTermProjectionRejection::Allocation));
+                        assert_eq!(attempts, 1);
+                    }
+                }
+                for (start, len) in [(expected.len(), 1), (usize::MAX, 1)] {
+                    assert_eq!(
+                        with_literal_area_binary_window(&view, start, Some(len), |_| panic!(
+                            "invalid read"
+                        ))
+                        .unwrap(),
+                        None,
+                    );
+                }
+            }
+        }
+        owner.close();
+        domain_owner.begin_close();
     }
 }

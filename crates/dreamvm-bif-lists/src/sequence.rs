@@ -383,6 +383,11 @@ fn prepare_sequence_group(
     })
 }
 
+fn sequence_batch_fits(batch_groups: u64) -> bool {
+    dreamvm_term::snapshot_young_capacity(0)
+        .is_some_and(|capacity| capacity.request_fits((batch_groups * 8) as usize))
+}
+
 impl YieldingBifContinuation for SequenceContinuation {
     fn resume(
         &mut self,
@@ -393,6 +398,33 @@ impl YieldingBifContinuation for SequenceContinuation {
             if self.remaining == 0 {
                 context.return_root(self.result)?;
                 return Ok(YieldingBifStep::Complete { reductions });
+            }
+            // The first ordinary group refreshes this checked-build interval's
+            // occupancy. Later probes borrow those current scalar facts only;
+            // a failed speculative request would leave sticky, oversized GC debt.
+            if reductions != 0
+                && matches!(self.next, SequenceNext::Small { .. })
+                && self.remaining >= 4
+            {
+                let batch_groups = u64::from(SEQ_LOOP_CALLS_PER_SLICE - reductions)
+                    .min(self.remaining / 4)
+                    .min(256);
+                if batch_groups > 1 && sequence_batch_fits(batch_groups) {
+                    let batch =
+                        prepare_sequence_group(self.remaining, &self.next, batch_groups * 4)?;
+                    if context.try_replace_root_with_plan(
+                        self.result,
+                        &[self.result],
+                        batch.plan,
+                    )? {
+                        self.next = batch.next;
+                        self.remaining = batch.remaining;
+                        reductions += batch_groups as u32;
+                        continue;
+                    }
+                    // A refused batch still admits original groups until the
+                    // exact four-element heap boundary needs collection.
+                }
             }
             let elements = match self.remaining {
                 1 => 1,
@@ -428,6 +460,49 @@ fn start_big_sequence(remaining: u64, next: NumBigInt, increment: NumBigInt) -> 
 #[cfg(test)]
 mod group_tests {
     use super::*;
+
+    #[test]
+    fn speculative_batch_probe_keeps_original_group_capacity_debt() {
+        // Leave room for two original groups, but not a four-group batch.
+        dreamvm_term::set_young_alloc_cap(dreamvm_term::STACK_HEAP_RESERVED_WORDS + 16, 0);
+        for _ in 0..2 {
+            assert!(!sequence_batch_fits(4));
+            assert!(!dreamvm_term::young_alloc_pressure());
+            assert_eq!(dreamvm_term::take_young_capacity_request(), None);
+            assert!(dreamvm_term::request_young_capacity(8));
+            dreamvm_term::commit_young_alloc_words(8);
+        }
+        assert!(!sequence_batch_fits(4));
+        assert!(!dreamvm_term::request_young_capacity(8));
+        assert_eq!(
+            dreamvm_term::take_young_capacity_request()
+                .unwrap()
+                .additional_words(),
+            8,
+        );
+        dreamvm_term::clear_young_alloc_cap();
+    }
+
+    #[test]
+    fn batched_small_groups_match_sequential_group_stock_and_progress() {
+        let original = SequenceNext::Small {
+            next: 20,
+            increment: 1,
+        };
+        let batch = prepare_sequence_group(20, &original, 16).unwrap();
+        let mut remaining = 20;
+        let mut next = original;
+        let mut words = 0;
+        for _ in 0..4 {
+            let group = prepare_sequence_group(remaining, &next, 4).unwrap();
+            words += group.plan.complete_heap_words().unwrap();
+            remaining = group.remaining;
+            next = group.next;
+        }
+        assert_eq!(batch.plan.complete_heap_words(), Some(words));
+        assert_eq!(batch.remaining, remaining);
+        assert_eq!(batch.next, next);
+    }
 
     #[test]
     fn staged_three_element_sequence_keeps_two_then_one_without_advancing_source() {

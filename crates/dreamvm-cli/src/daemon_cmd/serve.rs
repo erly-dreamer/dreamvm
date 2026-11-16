@@ -163,7 +163,7 @@ pub(super) fn forced_scheduler_stop_requested(
 const HEAD_SPIN_LIMIT: u32 = 64;
 
 pub(super) async fn drive_scheduler_until_signal(
-    scheduler: Scheduler,
+    mut scheduler: Scheduler,
     scheduler_counts: SchedulerCounts,
     shutdown_time_ms: Option<u64>,
     shim_siblings: ShimSiblings,
@@ -185,7 +185,7 @@ pub(super) async fn drive_scheduler_until_signal(
     // Multi-scheduler R6: build the N-scheduler set over the booted primary's
     // shared Arc<Environment>. At N=1 (the default) the set holds just the
     // primary, installs no cross-scheduler outbox, and leaves the runtime count
-    // at 1 -- the drive loop below is byte-identical to the pre-R6 single thread.
+    // at 1. The drive loop below keeps its single-thread behavior.
     // At N>1 the set wires the cross-scheduler routing registry and sets the
     // runtime count to N, and we spawn one OS thread per scheduler: the primary
     // (index 0, holding the AC + boot fixtures) drives the authoritative
@@ -195,6 +195,9 @@ pub(super) async fn drive_scheduler_until_signal(
         // The shim already built, wired, and spawned the siblings. Their handles
         // remain in `shim_siblings`, so no fresh siblings are returned here.
         (scheduler, Vec::new())
+    } else if n <= 1 {
+        let siblings = SchedulerSet::build_siblings_for_with_online(&mut scheduler, 1, 1);
+        (scheduler, siblings)
     } else {
         let mut set_schedulers =
             SchedulerSet::build_with_online(scheduler, n, scheduler_counts.online)

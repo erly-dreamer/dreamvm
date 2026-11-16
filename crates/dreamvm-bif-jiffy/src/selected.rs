@@ -387,19 +387,16 @@ impl FastEncodeState<'_> {
             write_json_string(&mut self.out, self.options, atom.as_str().as_bytes())?;
             return self.check_bytes();
         }
-        if matches!(
-            key.class().map_err(|_| ())?,
-            dreamvm_term::LexicalTermClass::Binary { .. }
-        ) {
-            let written = key
-                .with_binary_bytes(|bytes| {
-                    if self.out.len().saturating_add(bytes.len()) > self.byte_limit {
-                        return Err(());
-                    }
-                    write_json_string(&mut self.out, self.options, bytes)
-                })
-                .map_err(|_| ())?;
-            written.ok_or(())??;
+        if let Some(written) = key
+            .with_binary_bytes(|bytes| {
+                if self.out.len().saturating_add(bytes.len()) > self.byte_limit {
+                    return Err(());
+                }
+                write_json_string(&mut self.out, self.options, bytes)
+            })
+            .map_err(|_| ())?
+        {
+            written?;
             return self.check_bytes();
         }
         Err(())

@@ -215,7 +215,8 @@ impl TraceLifecycleControl {
     }
 
     /// Replace the assembly-time topology before any control is accepted.
-    /// Existing boot producers must have restored their lexical permits.
+    /// Permits admitted during assembly remain counted across replacement and
+    /// must drain before a subsequent reservation can enter Exclusive.
     ///
     /// # Errors
     /// Returns scratch allocation refusal without changing the topology.
@@ -245,7 +246,6 @@ impl TraceLifecycleControl {
             state.generation, 0,
             "an accepted control freezes its topology"
         );
-        assert_eq!(state.admitted, 0, "assembly restores every producer permit");
         let topology = state
             .topology
             .checked_add(1)
@@ -840,6 +840,32 @@ impl Drop for TraceLifecycleReservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topology_replacement_preserves_admitted_permits_until_drained() {
+        let control = Arc::new(TraceLifecycleControl::new(1));
+        let boot_permit = control.try_admit().expect("open boot admission");
+        let mut owners = control.try_set_owners(4).expect("replacement owner grants");
+        let reservation = control
+            .try_reserve()
+            .unwrap_or_else(|_| panic!("first request"));
+        let request = control.request().expect("accepted coordinate");
+        for owner in &mut owners {
+            assert!(!owner.acknowledge(&request));
+        }
+        let reservation = match reservation.try_exclusive() {
+            Ok(_) => panic!("boot producer still needs accepted progress"),
+            Err(reservation) => reservation,
+        };
+        drop(boot_permit);
+        for owner in &mut owners {
+            assert!(owner.acknowledge(&request));
+        }
+        reservation
+            .try_exclusive()
+            .unwrap_or_else(|_| panic!("boot permit drained and every owner restored"))
+            .release();
+    }
 
     #[test]
     fn admission_and_exact_owner_boundaries_precede_exclusion() {
