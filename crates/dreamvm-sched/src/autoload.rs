@@ -5,7 +5,10 @@
 //! `on_load` hook, or taking the code-server and dispatch locks.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use dreamvm_code_server::LoadedFilename;
 use dreamvm_ir::DreamModule;
@@ -96,6 +99,7 @@ pub(crate) struct AutoloadCoordinator {
     identity_domain: VmIdentityDomain,
     next_flight: u64,
     flights: HashMap<AtomIndex, Flight>,
+    active_flight_count: Arc<AtomicUsize>,
     waiter_flights: HashMap<LocalPidKey, AtomIndex>,
     completions: HashMap<LocalPidKey, (AtomIndex, AutoloadCompletion)>,
     intent_flights: HashMap<ModuleLoadIntentId, AtomIndex>,
@@ -108,11 +112,16 @@ impl AutoloadCoordinator {
             identity_domain,
             next_flight: 1,
             flights: HashMap::new(),
+            active_flight_count: Arc::new(AtomicUsize::new(0)),
             waiter_flights: HashMap::new(),
             completions: HashMap::new(),
             intent_flights: HashMap::new(),
             intent_completions: HashMap::new(),
         }
+    }
+
+    pub(crate) fn active_flight_count(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.active_flight_count)
     }
 
     fn pid_key(&self, pid: &DreamPid) -> LocalPidKey {
@@ -162,6 +171,8 @@ impl AutoloadCoordinator {
                 candidate: None,
             },
         );
+        self.active_flight_count
+            .store(self.flights.len(), Ordering::Release);
         self.waiter_flights.insert(caller_key, module.clone());
         BeginFlight::Leader(id)
     }
@@ -205,6 +216,8 @@ impl AutoloadCoordinator {
                 candidate: None,
             },
         );
+        self.active_flight_count
+            .store(self.flights.len(), Ordering::Release);
         self.intent_flights.insert(intent, module.clone());
         BeginFlight::Leader(id)
     }
@@ -418,6 +431,8 @@ impl AutoloadCoordinator {
             .flights
             .remove(module)
             .expect("flight was just matched");
+        self.active_flight_count
+            .store(self.flights.len(), Ordering::Release);
         let mut process_wakes = Vec::with_capacity(flight.waiters.len());
         for (waiter_key, waiter) in flight.waiters {
             let indexed_module = self.waiter_flights.remove(&waiter_key);

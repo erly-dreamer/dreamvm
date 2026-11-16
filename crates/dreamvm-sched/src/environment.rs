@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::{
     Arc, Condvar, Mutex, OnceLock, RwLock, Weak,
-    atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 
 use dreamvm_atom_table::AtomTable;
@@ -833,6 +833,8 @@ pub struct Environment {
     /// it before code-path I/O, parsing, lowering, hook execution, waits, or
     /// acquiring `code_server` / `modules`.
     pub(crate) autoload: Mutex<AutoloadCoordinator>,
+    /// Lock-free active autoload flight count mirrored from [`Self::autoload`].
+    pub(crate) active_autoload_flights: Arc<AtomicUsize>,
 
     /// Serialized explicit `code:*` requests. Blocking preparation happens on
     /// workers; scheduler owners apply publication and `on_load` transitions.
@@ -1325,6 +1327,8 @@ impl Environment {
                 Arc::new(ResidentEtsRegistry::new(identity_domain.clone()))
             });
         resident_ets_registry.bind_reference_recovery();
+        let autoload_coordinator = AutoloadCoordinator::new(identity_domain.clone());
+        let active_autoload_flights = autoload_coordinator.active_flight_count();
         Self {
             native_code_service: NativeCodeServiceShutdown::new(native_code_service),
             native_executor,
@@ -1340,7 +1344,8 @@ impl Environment {
             fiber_module: OnceLock::new(),
             on_load_coordinator_module: OnceLock::new(),
             code_path: Arc::new(RwLock::new(CodePath::new())),
-            autoload: Mutex::new(AutoloadCoordinator::new(identity_domain.clone())),
+            autoload: Mutex::new(autoload_coordinator),
+            active_autoload_flights,
             code_operations: Arc::new(Mutex::new(crate::code_service::CodeOperationQueue::new(
                 #[cfg(feature = "test-observability")]
                 Arc::clone(&code_service_observation),

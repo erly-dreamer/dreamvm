@@ -95,10 +95,9 @@ impl Scheduler {
         !self.io.module_load_intents.is_empty()
             || self
                 .env
-                .autoload
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .has_active_flights()
+                .active_autoload_flights
+                .load(std::sync::atomic::Ordering::Acquire)
+                != 0
     }
 
     /// Join or lead the VM-wide load transaction for one module.
@@ -427,7 +426,14 @@ impl Scheduler {
     /// Apply off-thread preparation results under scheduler ownership.
     #[inline]
     pub(super) fn drain_autoload_preparations(&mut self) {
-        if self.io.autoload_rx.is_empty() {
+        if self.io.autoload_rx.is_empty()
+            && self.io.module_load_intents.is_empty()
+            && self
+                .env
+                .active_autoload_flights
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 0
+        {
             return;
         }
         self.drain_autoload_preparations_slow();

@@ -2834,6 +2834,7 @@ impl CrossSchedulerActivity {
 /// remain deferred indefinitely or be dropped without locking or mutating the
 /// eventual queue.
 #[doc(hidden)]
+#[derive(Debug)]
 #[must_use = "a prepared owned batch must be committed or explicitly dropped"]
 pub struct PreparedOwnedBatch<T> {
     entries: Vec<T>,
@@ -2842,6 +2843,7 @@ pub struct PreparedOwnedBatch<T> {
 }
 
 /// One allocation-complete segment retained behind the queue's current `Vec`.
+#[derive(Debug)]
 struct OwnedBatchSeal<T> {
     entries: Vec<T>,
     next: Option<OwnedBatchSealLink<T>>,

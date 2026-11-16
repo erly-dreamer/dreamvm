@@ -86,7 +86,7 @@ in the bounded screen; long-run retention stability remains unqualified.
 A reviewed incoming graph-tail experiment does not reach these host calls,
 which publish Owned messages; its binary estimates remain unchanged and it is
 removed. An independent fitting incoming-tuple placement fix is retained.
-The [term preparation plan](../plans/term-preparation-and-ownership.md#incoming-owned-binary-tails)
+The [term scope](../crates/dreamvm-term.md#root-build-and-transfer-boundaries)
 owns the actual leased-binary append and accounting boundary. The report owns
 metric boundaries, profiles, A/A variation and replay.
 

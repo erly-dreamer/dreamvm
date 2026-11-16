@@ -241,7 +241,8 @@ impl Dispatcher<'_, '_, '_> {
         {
             return;
         }
-        let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
+        let Some(ExecutionModuleOwnerKind::Callable(callable)) =
+            &self.cur_module.owner().record.kind
         else {
             return;
         };
@@ -306,7 +307,8 @@ impl Dispatcher<'_, '_, '_> {
         {
             return None;
         }
-        let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
+        let Some(ExecutionModuleOwnerKind::Callable(callable)) =
+            &self.cur_module.owner().record.kind
         else {
             return None;
         };
@@ -715,18 +717,16 @@ impl<'scope, 'dispatch, 'ctx, 'term_scope, 'plan>
                 Instruction::Move { src, dst } if matches!(src, Operand::Register(_)) => {
                     self.dispatcher.op_move_local(src, dst, owner, &mut ip)
                 }
-                Instruction::Swap { a, b } => {
-                    self.dispatcher
-                        .with_canonical_state(&mut ip, &mut fcalls, |s| {
-                            s.op_swap(a, b, owner.module())
-                        })
-                }
-                Instruction::InitYregs { regs } => {
-                    self.dispatcher
-                        .with_canonical_state(&mut ip, &mut fcalls, |s| {
-                            s.op_init_yregs(regs, owner.module())
-                        })
-                }
+                Instruction::Swap { a, b } => self
+                    .dispatcher
+                    .with_canonical_state(&mut ip, &mut fcalls, |s| s.op_swap(a, b, owner.module()))
+                    .map_err(|crate::DispatchStop| self.dispatcher.take_stop_error()),
+                Instruction::InitYregs { regs } => self
+                    .dispatcher
+                    .with_canonical_state(&mut ip, &mut fcalls, |s| {
+                        s.op_init_yregs(regs, owner.module())
+                    })
+                    .map_err(|crate::DispatchStop| self.dispatcher.take_stop_error()),
                 _ => return Err(NativeLocalCallEntryRefusal::Publication),
             };
             self.dispatcher.slot_steps = steps;
@@ -1384,6 +1384,37 @@ impl NativeTransactionOperation {
     }
 }
 
+trait IntoTransactionStepError {
+    fn into_interp_error(self, dispatcher: &mut Dispatcher<'_, '_, '_>) -> InterpError;
+}
+
+impl IntoTransactionStepError for InterpError {
+    #[inline]
+    fn into_interp_error(self, _dispatcher: &mut Dispatcher<'_, '_, '_>) -> InterpError {
+        self
+    }
+}
+
+impl IntoTransactionStepError for crate::DispatchStop {
+    #[inline]
+    fn into_interp_error(self, dispatcher: &mut Dispatcher<'_, '_, '_>) -> InterpError {
+        dispatcher.take_stop_error()
+    }
+}
+
+impl Dispatcher<'_, '_, '_> {
+    #[inline]
+    fn finish_transaction_step<E: IntoTransactionStepError>(
+        &mut self,
+        result: Result<DispatchStep, E>,
+    ) -> Result<DispatchStep, InterpError> {
+        match result {
+            Ok(step) => Ok(step),
+            Err(error) => Err(error.into_interp_error(self)),
+        }
+    }
+}
+
 // Each invocation validates only its already-selected variant. The full
 // frontier match occurs once during binding, before native execution.
 macro_rules! transaction_operations {
@@ -1399,7 +1430,8 @@ macro_rules! transaction_operations {
                 let $pattern = instruction else {
                     return Err(NativeLocalCallEntryRefusal::Publication);
                 };
-                Ok($body)
+                let step = $body;
+                Ok($dispatcher.finish_transaction_step(step))
             }
         )*
 

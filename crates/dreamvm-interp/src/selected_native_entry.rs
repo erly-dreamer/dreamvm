@@ -2445,7 +2445,7 @@ impl Dispatcher<'_, '_, '_> {
         if self.transaction_entry_enabled
             && self.process.native_local_call.active.is_none()
             && self.process.native_local_call.pending_external.is_none()
-            && let ExecutionModuleOwnerKind::Callable(callable) =
+            && let Some(ExecutionModuleOwnerKind::Callable(callable)) =
                 &self.cur_module.owner().record.kind
             && !callable.module().is_coverage_instrumented()
             && callable
