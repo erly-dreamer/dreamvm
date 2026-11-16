@@ -30,6 +30,7 @@ fn helper(name: &str) -> (Child, Vec<u16>) {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--ignored", "--nocapture"])
         .env("ERLY_HARNESS_HELPER", "1")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -94,18 +95,22 @@ fn hold_epmd() {
     if std::env::var("ERLY_HARNESS_HELPER").as_deref() != Ok("1") {
         return;
     }
+    if !erly_otp_harness::epmd_available() {
+        return;
+    }
     let epmd = EpmdGuard::start(free_port().unwrap()).expect("start helper epmd");
     println!("HARNESS_PORTS={}", epmd.port());
     std::io::stdout().flush().unwrap();
-    loop {
-        thread::park();
-    }
+    std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
 }
 
 #[test]
 #[ignore = "re-exec helper for process death test"]
 fn hold_fixture() {
     if std::env::var("ERLY_HARNESS_HELPER").as_deref() != Ok("1") {
+        return;
+    }
+    if !erly_otp_harness::epmd_available() || !erly_otp_harness::erl_available() {
         return;
     }
     let fixture =
@@ -121,7 +126,5 @@ fn hold_fixture() {
     };
     println!("HARNESS_PORTS={} {}", fixture.epmd_port(), node.port);
     std::io::stdout().flush().unwrap();
-    loop {
-        thread::park();
-    }
+    std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
 }
