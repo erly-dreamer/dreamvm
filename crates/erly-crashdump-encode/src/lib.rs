@@ -510,7 +510,8 @@ fn encode_ets(out: &mut String, table: &EtsTableEntry<'_>) {
 /// Mirrors the reader's `SchedulerInfo` projection
 /// (erl_process_dump.c scheduler dump): `Scheduler Sleep Info Flags:`,
 /// `Scheduler Sleep Info Aux Work:`, `Current Port:`, the five
-/// `Run Queue * Length:` lines, `Run Queue Flags:`, `Current Process:`,
+/// `Run Queue * Length:` lines (each omitted when the reader's field
+/// is absent), `Run Queue Flags:`, `Current Process:`,
 /// `Current Process State:`, `Current Process Program counter:`.
 fn encode_schedulers(out: &mut String, dump: &CrashDump<'_>) {
     for sched in &dump.schedulers {
@@ -530,23 +531,21 @@ fn encode_schedulers(out: &mut String, dump: &CrashDump<'_>) {
             "Current Port: {}",
             sched.current_port.as_deref().unwrap_or("")
         );
-        let _ = writeln!(out, "Run Queue Max Length: {}", sched.run_queue_max_length);
-        let _ = writeln!(
-            out,
-            "Run Queue High Length: {}",
-            sched.run_queue_high_length
-        );
-        let _ = writeln!(
-            out,
-            "Run Queue Normal Length: {}",
-            sched.run_queue_normal_length
-        );
-        let _ = writeln!(out, "Run Queue Low Length: {}", sched.run_queue_low_length);
-        let _ = writeln!(
-            out,
-            "Run Queue Port Length: {}",
-            sched.run_queue_port_length
-        );
+        if let Some(v) = sched.run_queue_max_length {
+            let _ = writeln!(out, "Run Queue Max Length: {v}");
+        }
+        if let Some(v) = sched.run_queue_high_length {
+            let _ = writeln!(out, "Run Queue High Length: {v}");
+        }
+        if let Some(v) = sched.run_queue_normal_length {
+            let _ = writeln!(out, "Run Queue Normal Length: {v}");
+        }
+        if let Some(v) = sched.run_queue_low_length {
+            let _ = writeln!(out, "Run Queue Low Length: {v}");
+        }
+        if let Some(v) = sched.run_queue_port_length {
+            let _ = writeln!(out, "Run Queue Port Length: {v}");
+        }
         let _ = writeln!(out, "Run Queue Flags: {}", sched.run_queue_flags);
         out.push_str("Current Process: ");
         if let Some(pid) = &sched.current_process {

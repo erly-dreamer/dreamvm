@@ -12,7 +12,7 @@
 
 use erly_crashdump::{
     CrashDump, CrashDumpHeader, DistributionSummary, LoadedModuleEntry, LoadedModulesSummary,
-    MemoryInfo, MfaArgs, MfaArgsKind, ProcessEntry, ProcessState, from_bytes,
+    MemoryInfo, MfaArgs, MfaArgsKind, ProcessEntry, ProcessState, SchedulerInfo, from_bytes,
 };
 use erly_crashdump_encode::encode;
 use erly_symbols::{Atom, Pid};
@@ -251,4 +251,43 @@ fn builder_zero_process_counters_round_trip_with_lines() {
     );
     assert_eq!(reparsed.processes.processes[0].heap_total_words, Some(0));
     assert_eq!(reparsed.processes.processes[0].reductions, Some(0));
+}
+
+/// A scheduler whose queue lines are absent encodes without the absent
+/// `Run Queue * Length:` lines, and a present zero still encodes as a
+/// `0` line; the re-parse recovers the same absence.
+#[test]
+fn scheduler_absent_queue_lines_are_omitted() {
+    let sched = SchedulerInfo {
+        scheduler_id: 1,
+        sleep_info_flags: String::new(),
+        sleep_info_aux_work: String::new(),
+        current_port: None,
+        run_queue_max_length: None,
+        run_queue_high_length: None,
+        run_queue_normal_length: Some(0),
+        run_queue_low_length: None,
+        run_queue_port_length: None,
+        run_queue_flags: "OUT_OF_WORK".to_string(),
+        current_process: None,
+        current_process_state: None,
+        current_process_program_counter: None,
+    };
+    let built: CrashDump<'_> = CrashDump::builder(header()).schedulers(vec![sched]).build();
+    let text = encode(&built);
+
+    assert!(text.contains("Run Queue Normal Length: 0"));
+    assert!(!text.contains("Run Queue Max Length:"));
+    assert!(!text.contains("Run Queue High Length:"));
+    assert!(!text.contains("Run Queue Low Length:"));
+    assert!(!text.contains("Run Queue Port Length:"));
+
+    let reparsed = from_bytes(text.as_bytes()).expect("encoded dump must parse back");
+    assert_eq!(reparsed.schedulers.len(), 1);
+    let back = &reparsed.schedulers[0];
+    assert_eq!(back.run_queue_normal_length, Some(0));
+    assert_eq!(back.run_queue_max_length, None);
+    assert_eq!(back.run_queue_high_length, None);
+    assert_eq!(back.run_queue_low_length, None);
+    assert_eq!(back.run_queue_port_length, None);
 }
