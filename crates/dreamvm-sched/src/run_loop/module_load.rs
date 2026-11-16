@@ -78,6 +78,27 @@ fn prepare_autoload_module(
     })
 }
 
+fn prepare_autoload_with_cache(
+    module: &AtomIndex,
+    path: CodePath,
+    atom_table: Arc<dreamvm_atom_table::AtomTable>,
+    bif_table: Arc<dreamvm_bif_erlang::BifTable>,
+    cache: &Arc<crate::code_service::PreparedModuleCache>,
+) -> Result<PreparedModule, AutoloadCompletion> {
+    let slot = cache.slot(&path, module.atom(), &bif_table);
+    if let Some(ready) = slot.as_ref().and_then(|slot| slot.ready()) {
+        return Ok(ready.into_autoload());
+    }
+    let result = prepare_autoload_module(module, path, atom_table, bif_table);
+    if let (Some(slot), Ok(prepared)) = (slot, &result)
+        && let Some(candidate) =
+            crate::code_service::PreparedCandidate::from_autoload(module.atom().clone(), prepared)
+    {
+        slot.retain_embedded(candidate);
+    }
+    result
+}
+
 fn contain_preparation_panic(
     module: &AtomIndex,
     work: impl FnOnce() -> Result<PreparedModule, AutoloadCompletion>,
@@ -386,16 +407,39 @@ impl Scheduler {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        let cache = Arc::clone(
+            &self
+                .env
+                .code_operations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .prepared,
+        );
+        let accounting = Arc::clone(&self.env.vm_registries.blocking_pool);
+        if let Some(ready) = accounting.run_tracked(|| cache.ready_embedded(&path, module.atom())) {
+            self.io.autoload_tx.send(AutoloadPrepared {
+                module,
+                flight,
+                result: Ok(ready.into_autoload()),
+            });
+            self.io.sched_inbox_notify.notify_one();
+            return Ok(());
+        }
         let atom_table = Arc::clone(&self.env.atom_table);
         let bif_table = Arc::clone(&self.env.bifs.bif_table);
         let tx = self.io.autoload_tx.clone();
         let notify = Arc::clone(&self.io.sched_inbox_notify);
-        let accounting = Arc::clone(&self.env.vm_registries.blocking_pool);
+        let allocation = self
+            .env
+            .vm_registries
+            .memory_accounting
+            .context(dreamvm_alloc::AllocationCategory::Code);
         let thread_module = module.clone();
         let work = move || {
+            let _allocation = allocation.enter();
             let result = contain_preparation_panic(&thread_module, || {
                 accounting.run_tracked(|| {
-                    prepare_autoload_module(&thread_module, path, atom_table, bif_table)
+                    prepare_autoload_with_cache(&thread_module, path, atom_table, bif_table, &cache)
                 })
             });
             tx.send(AutoloadPrepared {
@@ -917,6 +961,66 @@ mod tests {
             on_load: None,
         };
         (module, info)
+    }
+
+    #[test]
+    fn warmed_sibling_autoload_reuses_ir_and_defers_live_atom_admission() {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for name in ["factorial", "compressed_loader"] {
+            writer
+                .start_file(
+                    format!("lib/demo/ebin/{name}.beam"),
+                    zip::write::FileOptions::default(),
+                )
+                .unwrap();
+            writer
+                .write_all(dreamvm_test_fixtures::fixture_bytes(name))
+                .unwrap();
+        }
+        let root = "/__dream_autoload_warm__";
+        let archive = dreamvm_code_server::EmbeddedArchive::from_zip_bytes(
+            writer.finish().unwrap().into_inner(),
+            root,
+        );
+        let mut path = CodePath::from_dirs([std::path::Path::new(root).join("lib/demo/ebin")]);
+        path.add_embedded_archive(archive);
+        let cache = Arc::new(crate::code_service::PreparedModuleCache::default());
+        let atoms = Arc::new(dreamvm_atom_table::AtomTable::default());
+        let demand = atoms.intern("factorial").unwrap();
+        let sibling = atoms.intern("compressed_loader").unwrap();
+        let before = atoms.len();
+        let bifs = Arc::new(dreamvm_bif_erlang::BifTable::new());
+        prepare_autoload_with_cache(
+            &demand,
+            path.clone(),
+            Arc::clone(&atoms),
+            Arc::clone(&bifs),
+            &cache,
+        )
+        .unwrap_or_else(|_| panic!("real demand fixture prepares"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let ready = loop {
+            // Reoffer if another VM temporarily owns the global worker cap.
+            cache.slot(&path, sibling.atom(), &bifs);
+            if let Some(ready) = cache.ready_embedded(&path, sibling.atom()) {
+                break ready;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sibling preparation completes"
+            );
+            std::thread::yield_now();
+        }
+        .into_autoload();
+        let loaded = prepare_autoload_with_cache(&sibling, path, Arc::clone(&atoms), bifs, &cache)
+            .unwrap_or_else(|_| panic!("warmed real fixture prepares"));
+        assert!(Arc::ptr_eq(&ready.candidate, &loaded.candidate));
+        assert_eq!(atoms.len(), before);
+        let server =
+            dreamvm_code_server::CodeServer::new(dreamvm_term::VmIdentityDomain::new(), atoms);
+        assert!(!server.is_loaded(demand.atom()));
+        assert!(!server.is_loaded(sibling.atom()));
     }
 
     #[test]

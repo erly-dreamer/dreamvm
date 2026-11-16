@@ -1239,6 +1239,68 @@ impl CodePath {
         None
     }
 
+    /// Identify an embedded winner without inflating its BEAM payload.
+    ///
+    /// Ordinary path precedence is checked on every call, including filesystem,
+    /// application archive and primary archive entries before the winner. The
+    /// returned archive handle identifies immutable bytes, not just a filename;
+    /// replacing an archive under the same virtual root changes that identity.
+    pub fn selected_embedded_module(
+        &self,
+        module: &Atom,
+    ) -> Option<(crate::EmbeddedArchive, PathBuf)> {
+        if self.embedded_archives.is_empty() {
+            return None;
+        }
+        let filename = self.which(module)?;
+        let dir = filename.parent()?;
+        let archive = self
+            .embedded_archives()
+            .find(|archive| archive.contains_module(dir, module.as_str()))?;
+        Some((archive.clone(), filename))
+    }
+
+    /// Identify an embedded winner in the first code-path entry only.
+    ///
+    /// This conservative probe never performs host filesystem I/O or inflates
+    /// a payload. A miss leaves full path resolution to the loader worker,
+    /// including every later entry and mutable source that could shadow it.
+    pub fn leading_embedded_module(
+        &self,
+        module: &Atom,
+    ) -> Option<(crate::EmbeddedArchive, PathBuf)> {
+        let dir = self.dirs.first()?;
+        let archive = self
+            .embedded_archives()
+            .find(|archive| archive.contains_module(dir, module.as_str()))?;
+        Some((
+            archive.clone(),
+            dir.join(format!("{}.beam", module.as_str())),
+        ))
+    }
+
+    /// List sibling BEAM names only from the selected immutable archive.
+    ///
+    /// No host directory is enumerated. Names are sorted for deterministic
+    /// bounded speculative preparation; this does not load or activate code.
+    pub fn embedded_module_siblings(
+        &self,
+        archive: &crate::EmbeddedArchive,
+        dir: &Path,
+        limit: usize,
+    ) -> Vec<String> {
+        if !self
+            .embedded_archives()
+            .any(|registered| registered == archive)
+        {
+            return Vec::new();
+        }
+        let mut names = archive.module_stems_in_dir(dir);
+        names.sort_unstable();
+        names.truncate(limit);
+        names
+    }
+
     /// Resolve and read a module in one code-path traversal.
     ///
     /// The filename and bytes in [`ResolvedModule`] always come from the same
@@ -2590,6 +2652,48 @@ mod tests {
             zip.finish().expect("finish");
         }
         buf
+    }
+
+    #[test]
+    fn embedded_candidate_metadata_preserves_shadowing_and_archive_identity() {
+        let root = "/__dream_candidate_metadata__";
+        let dir = Path::new(root).join("lib/demo/ebin");
+        let archive = crate::EmbeddedArchive::from_zip_bytes(
+            make_zip_with_files(&[
+                ("lib/demo/ebin/inside.beam", b"first"),
+                ("lib/demo/ebin/zebra.beam", b"last"),
+                ("lib/demo/ebin/nested/hidden.beam", b"nested"),
+                ("lib/demo/ebin/demo.app", b"resource"),
+            ]),
+            root,
+        );
+        let mut path = CodePath::from_dirs([dir.clone()]);
+        path.add_embedded_archive(archive.clone());
+        let (selected, filename) = path.selected_embedded_module(&atom("inside")).unwrap();
+        assert_eq!(selected, archive);
+        assert!(path.leading_embedded_module(&atom("inside")).is_some());
+        assert_eq!(filename, dir.join("inside.beam"));
+        assert_eq!(
+            path.embedded_module_siblings(&selected, &dir, 1),
+            ["inside"]
+        );
+        let host = tempfile::tempdir().unwrap();
+        std::fs::write(host.path().join("inside.beam"), b"shadow").unwrap();
+        path.add_patha(host.path());
+        assert!(path.selected_embedded_module(&atom("inside")).is_none());
+        assert!(path.leading_embedded_module(&atom("inside")).is_none());
+        assert_eq!(
+            path.resolve_module(&atom("inside")).unwrap().unwrap().bytes,
+            b"shadow"
+        );
+        path.del_path(host.path().to_str().unwrap());
+        path.add_embedded_archive(crate::EmbeddedArchive::from_zip_bytes(
+            make_zip_with_files(&[("lib/demo/ebin/inside.beam", b"replacement")]),
+            root,
+        ));
+        let (replacement, _) = path.selected_embedded_module(&atom("inside")).unwrap();
+        assert_ne!(selected, replacement);
+        assert!(path.embedded_module_siblings(&selected, &dir, 8).is_empty());
     }
 
     fn code_path_with_embedded_file(root: &str, contents: &[u8]) -> (CodePath, PathBuf) {

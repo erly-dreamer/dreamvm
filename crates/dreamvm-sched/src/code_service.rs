@@ -2,7 +2,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -104,6 +107,7 @@ enum ClaimedCodeOperation {
 
 /// One serialized explicit-code-operation lane per VM.
 pub(crate) struct CodeOperationQueue {
+    pub(crate) prepared: Arc<PreparedModuleCache>,
     next_id: OperationId,
     waiting: VecDeque<QueuedCodeOperation>,
     active: Option<ActiveClaim>,
@@ -117,6 +121,7 @@ impl CodeOperationQueue {
         #[cfg(feature = "test-observability")] observation: Arc<CodeServiceObservation>,
     ) -> Self {
         Self {
+            prepared: Arc::new(PreparedModuleCache::default()),
             next_id: 1,
             waiting: VecDeque::new(),
             active: None,
@@ -356,6 +361,12 @@ impl CodeOperationQueue {
     }
 }
 
+impl Drop for CodeOperationQueue {
+    fn drop(&mut self) {
+        self.prepared.cancelled.store(true, Ordering::Release);
+    }
+}
+
 impl Default for CodeOperationQueue {
     fn default() -> Self {
         Self::new(
@@ -485,6 +496,399 @@ pub(crate) struct PreparedCandidate {
     source: LoadedFilename,
     line_breakpoint_instrumented: Option<bool>,
     coverage_mode: Option<dreamvm_term::CoverageMode>,
+}
+
+// Portable candidates carry no VM atom admission, literal activation or code
+// publication. Bound retained entries and background concurrency per VM.
+const PREWARM_DIRECTORY_LIMIT: usize = 256;
+const PREWARM_CANDIDATE_LIMIT: usize = 1024;
+const PREWARM_SOURCE_BYTES_LIMIT: usize = 32 * 1024 * 1024;
+const PREWARM_WORKERS: usize = 4;
+static PREWARM_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Clone, PartialEq, Eq)]
+struct PreparedDirectorySource {
+    archive: Option<dreamvm_code_server::EmbeddedArchive>,
+    dir: PathBuf,
+}
+
+struct PreparedDirectory {
+    source: PreparedDirectorySource,
+    entries: HashMap<String, Arc<PreparedModuleSlot>>,
+}
+
+// Metadata alone cannot prove freshness: equal-length replacement bytes can
+// retain an mtime. Filesystem hits also read and compare the exact source.
+struct PreparedFileSnapshot {
+    len: u64,
+    modified: std::time::SystemTime,
+    bytes: Vec<u8>,
+}
+
+pub(crate) struct PreparedModuleSlot {
+    source: PreparedDirectorySource,
+    filename: PathBuf,
+    ready: OnceLock<(PreparedCandidate, Option<PreparedFileSnapshot>)>,
+}
+
+impl PreparedModuleSlot {
+    pub(crate) fn ready(&self) -> Option<PreparedCandidate> {
+        let (candidate, snapshot) = self.ready.get()?;
+        if let Some(snapshot) = snapshot {
+            let metadata = std::fs::metadata(&self.filename).ok()?;
+            if metadata.len() != snapshot.len || metadata.modified().ok()? != snapshot.modified {
+                return None;
+            }
+            if std::fs::read(&self.filename).ok()? != snapshot.bytes {
+                return None;
+            }
+        }
+        Some(candidate.clone())
+    }
+
+    pub(crate) fn retain_embedded(&self, candidate: PreparedCandidate) {
+        if self.source.archive.is_some()
+            && matches!(&candidate.source, LoadedFilename::Path(path) if path == &self.filename)
+        {
+            let _ = self.ready.set((candidate, None));
+        }
+    }
+}
+
+struct PrewarmJob {
+    module: String,
+    slot: Arc<PreparedModuleSlot>,
+}
+
+#[derive(Default)]
+struct PreparedModuleState {
+    directories: Vec<PreparedDirectory>,
+    pending: VecDeque<PrewarmJob>,
+    candidates: usize,
+    source_bytes: usize,
+    workers: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct PreparedModuleCache {
+    state: Mutex<PreparedModuleState>,
+    cancelled: Arc<AtomicBool>,
+}
+
+// A worker never retains the VM's queue or a strong cache handle while parsing
+// or lowering. Teardown cancels queued work immediately; an in-flight pure
+// preparation may finish, but cannot publish code or claim another job.
+struct PrewarmWorker(std::sync::Weak<PreparedModuleCache>);
+
+impl Drop for PrewarmWorker {
+    fn drop(&mut self) {
+        if let Some(cache) = self.0.upgrade() {
+            cache
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .workers -= 1;
+        }
+        PREWARM_ACTIVE.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl PreparedModuleCache {
+    pub(crate) fn ready_embedded(
+        &self,
+        path: &CodePath,
+        module: &Atom,
+    ) -> Option<PreparedCandidate> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let (archive, filename) = path.leading_embedded_module(module)?;
+        // Directory discovery and worker admission may be busy on another
+        // thread. A scheduler fast probe never waits behind that work.
+        let state = self.state.try_lock().ok()?;
+        let directory = state.directories.iter().find(|entry| {
+            entry.source.archive.as_ref() == Some(&archive)
+                && Some(entry.source.dir.as_path()) == filename.parent()
+        })?;
+        directory.entries.get(module.as_str())?.ready()
+    }
+
+    pub(crate) fn slot(
+        self: &Arc<Self>,
+        path: &CodePath,
+        module: &Atom,
+        bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
+    ) -> Option<Arc<PreparedModuleSlot>> {
+        let (archive, filename) = match path.selected_embedded_module(module) {
+            Some((archive, filename)) => (Some(archive), filename),
+            None => {
+                let filename = path.which(module)?;
+                // Only runtime-style lib/<application>/ebin directories are
+                // speculated on disk. Ordinary loose test/user directories
+                // keep their existing demand-only behavior.
+                let dir = filename.parent()?;
+                if dir.file_name()? != "ebin"
+                    || dir.parent()?.parent()?.file_name()? != "lib"
+                    || !filename.is_file()
+                {
+                    return None;
+                }
+                (None, filename)
+            }
+        };
+        let source = PreparedDirectorySource {
+            archive,
+            dir: filename.parent()?.to_path_buf(),
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(directory) = state
+            .directories
+            .iter()
+            .find(|entry| entry.source == source)
+        {
+            let slot = directory.entries.get(module.as_str()).cloned();
+            self.start_workers(&mut state, bif_table);
+            return slot;
+        }
+        let limit = PREWARM_DIRECTORY_LIMIT.min(PREWARM_CANDIDATE_LIMIT - state.candidates);
+        if limit == 0 {
+            return None;
+        }
+        let mut names = match &source.archive {
+            Some(archive) => path.embedded_module_siblings(archive, &source.dir, limit),
+            None => {
+                let mut names: Vec<_> = std::fs::read_dir(&source.dir)
+                    .ok()?
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| {
+                        entry
+                            .file_name()
+                            .to_str()?
+                            .strip_suffix(".beam")
+                            .map(str::to_owned)
+                    })
+                    .take(PREWARM_DIRECTORY_LIMIT)
+                    .collect();
+                names.sort_unstable();
+                names.truncate(limit);
+                names
+            }
+        };
+        if !names.iter().any(|name| name == module.as_str()) {
+            names.truncate(limit - 1);
+            names.push(module.as_str().to_owned());
+        }
+        let mut entries = HashMap::new();
+        for name in names {
+            let slot = Arc::new(PreparedModuleSlot {
+                source: source.clone(),
+                filename: source.dir.join(format!("{name}.beam")),
+                ready: OnceLock::new(),
+            });
+            // The demand worker retains its own embedded member after normal
+            // resolution. Disk members need the worker's byte snapshot too.
+            if source.archive.is_none() || name != module.as_str() {
+                state.pending.push_back(PrewarmJob {
+                    module: name.clone(),
+                    slot: Arc::clone(&slot),
+                });
+            }
+            entries.insert(name, slot);
+        }
+        let slot = entries.get(module.as_str()).cloned();
+        state.candidates += entries.len();
+        state
+            .directories
+            .push(PreparedDirectory { source, entries });
+        self.start_workers(&mut state, bif_table);
+        slot
+    }
+
+    fn start_workers(
+        self: &Arc<Self>,
+        state: &mut PreparedModuleState,
+        bif_table: &Arc<dreamvm_bif_erlang::BifTable>,
+    ) {
+        while state.workers < PREWARM_WORKERS && state.workers < state.pending.len() {
+            // Also bound all short-lived VMs together: cancellation never
+            // creates an unbounded tail of still-finishing worker threads.
+            if PREWARM_ACTIVE
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                    (active < PREWARM_WORKERS).then_some(active + 1)
+                })
+                .is_err()
+            {
+                break;
+            }
+            let cache = Arc::downgrade(self);
+            let cancelled = Arc::clone(&self.cancelled);
+            let bif_table = Arc::clone(bif_table);
+            let allocation = dreamvm_alloc::capture_context();
+            let worker = std::thread::Builder::new()
+                .name("dreamvm-code-prewarm".into())
+                .spawn(move || {
+                    let _worker = PrewarmWorker(cache.clone());
+                    let _allocation = allocation
+                        .as_ref()
+                        .map(dreamvm_alloc::AccountingContext::enter);
+                    loop {
+                        if cancelled.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let Some(owner) = cache.upgrade() else {
+                            return;
+                        };
+                        let mut state = owner
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let job = state.pending.pop_front();
+                        drop(state);
+                        drop(owner);
+                        let Some(job) = job else {
+                            return;
+                        };
+                        if cancelled.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            Self::prepare_sibling(job, &bif_table, &cancelled, &cache);
+                        }));
+                    }
+                });
+            if worker.is_err() {
+                PREWARM_ACTIVE.fetch_sub(1, Ordering::Release);
+                break;
+            }
+            state.workers += 1;
+        }
+    }
+
+    fn prepare_sibling(
+        job: PrewarmJob,
+        bif_table: &dreamvm_bif_erlang::BifTable,
+        cancelled: &AtomicBool,
+        cache: &std::sync::Weak<PreparedModuleCache>,
+    ) {
+        if job.slot.ready.get().is_some() {
+            return;
+        }
+        let (bytes, snapshot) = if let Some(archive) = &job.slot.source.archive {
+            let Some(bytes) = archive.read_module_bytes(&job.slot.source.dir, &job.module) else {
+                return;
+            };
+            (bytes, None)
+        } else {
+            let Ok(before) = std::fs::metadata(&job.slot.filename) else {
+                return;
+            };
+            // Keep each speculative read under the archive entry bound too.
+            if before.len() > PREWARM_SOURCE_BYTES_LIMIT as u64 {
+                return;
+            }
+            use std::io::Read;
+            let Ok(file) = std::fs::File::open(&job.slot.filename) else {
+                return;
+            };
+            let mut bytes = Vec::new();
+            if file
+                .take(PREWARM_SOURCE_BYTES_LIMIT as u64 + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+                || bytes.len() > PREWARM_SOURCE_BYTES_LIMIT
+            {
+                return;
+            }
+            let Ok(after) = std::fs::metadata(&job.slot.filename) else {
+                return;
+            };
+            let (Ok(modified), Ok(after_modified)) = (before.modified(), after.modified()) else {
+                return;
+            };
+            if before.len() != after.len()
+                || modified != after_modified
+                || after.len() != bytes.len() as u64
+            {
+                return;
+            }
+            let snapshot = PreparedFileSnapshot {
+                len: after.len(),
+                modified,
+                bytes: bytes.clone(),
+            };
+            (bytes, Some(snapshot))
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(owner) = cache.upgrade() else {
+            return;
+        };
+        let mut state = owner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(source_bytes) = state.source_bytes.checked_add(bytes.len()) else {
+            return;
+        };
+        if source_bytes > PREWARM_SOURCE_BYTES_LIMIT {
+            return;
+        }
+        state.source_bytes = source_bytes;
+        drop(state);
+        drop(owner);
+        let Ok(module) = Atom::from_utf8(job.module.as_bytes()) else {
+            return;
+        };
+        let resolved = dreamvm_code_server::ResolvedModule::raw(job.slot.filename.clone(), bytes);
+        let Ok(prepared) =
+            dreamvm_code_server::prepare_resolved_module(&module, &resolved, bif_table)
+        else {
+            return;
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let candidate = PreparedCandidate {
+            module,
+            candidate: Arc::new(prepared.module),
+            info: prepared.info,
+            source: LoadedFilename::Path(job.slot.filename.clone()),
+            line_breakpoint_instrumented: None,
+            coverage_mode: None,
+        };
+        let _ = job.slot.ready.set((candidate, snapshot));
+    }
+}
+
+impl PreparedCandidate {
+    pub(crate) fn into_autoload(self) -> crate::autoload::PreparedModule {
+        crate::autoload::PreparedModule {
+            candidate: self.candidate,
+            info: self.info,
+            source: Some(self.source),
+        }
+    }
+
+    pub(crate) fn from_autoload(
+        module: Atom,
+        prepared: &crate::autoload::PreparedModule,
+    ) -> Option<Self> {
+        Some(Self {
+            module,
+            candidate: Arc::clone(&prepared.candidate),
+            info: prepared.info.clone(),
+            source: prepared.source.clone()?,
+            line_breakpoint_instrumented: None,
+            coverage_mode: None,
+        })
+    }
 }
 
 struct StagedCodeCandidate {
@@ -1377,23 +1781,41 @@ fn resolved_candidate(
     _atom_table: &dreamvm_atom_table::AtomTable,
     bif_table: &dreamvm_bif_erlang::BifTable,
 ) -> Result<PreparedCandidate, &'static str> {
-    dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
-        let resolved = path
-            .resolve_module(&module)
-            .map_err(|_| "nofile")?
-            .ok_or("nofile")?;
-        let source = LoadedFilename::Path(resolved.filename.clone());
-        let prepared = dreamvm_code_server::prepare_resolved_module(&module, &resolved, bif_table)
-            .map_err(|_| "badfile")?;
-        Ok(PreparedCandidate {
-            module,
-            candidate: Arc::new(prepared.module),
-            info: prepared.info,
-            source,
-            line_breakpoint_instrumented: None,
-            coverage_mode: None,
-        })
-    })
+    resolved_candidate_with_slot(module, path, bif_table, None)
+}
+
+fn resolved_candidate_with_slot(
+    module: Atom,
+    path: &CodePath,
+    bif_table: &dreamvm_bif_erlang::BifTable,
+    slot: Option<Arc<PreparedModuleSlot>>,
+) -> Result<PreparedCandidate, &'static str> {
+    if let Some(ready) = slot.as_ref().and_then(|slot| slot.ready()) {
+        return Ok(ready);
+    }
+    let result =
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Code, || {
+            let resolved = path
+                .resolve_module(&module)
+                .map_err(|_| "nofile")?
+                .ok_or("nofile")?;
+            let source = LoadedFilename::Path(resolved.filename.clone());
+            let prepared =
+                dreamvm_code_server::prepare_resolved_module(&module, &resolved, bif_table)
+                    .map_err(|_| "badfile")?;
+            Ok(PreparedCandidate {
+                module,
+                candidate: Arc::new(prepared.module),
+                info: prepared.info,
+                source,
+                line_breakpoint_instrumented: None,
+                coverage_mode: None,
+            })
+        });
+    if let (Some(slot), Ok(candidate)) = (slot, &result) {
+        slot.retain_embedded(candidate.clone());
+    }
+    result
 }
 
 #[derive(Clone)]
@@ -1898,6 +2320,7 @@ fn prepare_operation(
     native_imports: Arc<dreamvm_nif::imports::NativeImportState>,
     code_server: Arc<Mutex<CodeServer>>,
     path: CodePath,
+    prepared_cache: Arc<PreparedModuleCache>,
     atom_table: Arc<dreamvm_atom_table::AtomTable>,
     bif_table: Arc<dreamvm_bif_erlang::BifTable>,
     #[cfg(feature = "test-observability")] observation: &CodeServiceObservation,
@@ -1949,7 +2372,12 @@ fn prepare_operation(
                     reductions,
                 )));
             }
-            match resolved_candidate(module.clone(), &path, &atom_table, &bif_table) {
+            match resolved_candidate_with_slot(
+                module.clone(),
+                &path,
+                &bif_table,
+                prepared_cache.slot(&path, &module, &bif_table),
+            ) {
                 Ok(candidate) => Ok(PreparedCodeOperation::Single {
                     kind: SingleLoadKind::Ensure,
                     candidate,
@@ -2038,7 +2466,12 @@ fn prepare_operation(
                     .collect()
             };
             let mut prepared: HashMap<_, _> = parallel_map_indexed(unloaded, |_, module| {
-                let result = resolved_candidate(module.clone(), &path, &atom_table, &bif_table);
+                let result = resolved_candidate_with_slot(
+                    module.clone(),
+                    &path,
+                    &bif_table,
+                    prepared_cache.slot(&path, &module, &bif_table),
+                );
                 (module, result)
             })
             .into_iter()
@@ -2070,7 +2503,12 @@ fn prepare_operation(
                 !code_server_lock!(code_server, observation, observation_kind).is_loaded(module)
             });
             let prepared = parallel_map_indexed(modules, |_, module| {
-                let result = resolved_candidate(module.clone(), &path, &atom_table, &bif_table);
+                let result = resolved_candidate_with_slot(
+                    module.clone(),
+                    &path,
+                    &bif_table,
+                    prepared_cache.slot(&path, &module, &bif_table),
+                );
                 (module, result)
             });
             for (module, result) in prepared {
@@ -2514,6 +2952,9 @@ impl Scheduler {
                 }
             };
 
+            // Single activation keeps the original scheduler lease and avoids
+            // a worker round trip for tiny modules. Synchronous Fragment proof
+            // now drains reserved initialization and scalar extents in bulk.
             if let Err(error) = claim.prepare_activation(self.kernel.state().term_domain_lease()) {
                 let abort = {
                     let mut server = code_server_lock!(
@@ -3544,6 +3985,14 @@ impl Scheduler {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
 
+        let prepared_cache = Arc::clone(
+            &self
+                .env
+                .code_operations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .prepared,
+        );
         let native_imports = Arc::clone(&self.env.native_imports);
         let atom_table = Arc::clone(&self.env.atom_table);
         let bif_table = Arc::clone(&self.env.bifs.bif_table);
@@ -3582,6 +4031,7 @@ impl Scheduler {
                         native_imports,
                         code_server,
                         path,
+                        prepared_cache,
                         atom_table,
                         bif_table,
                         #[cfg(feature = "test-observability")]
@@ -5762,6 +6212,214 @@ mod tests {
     use std::task::Poll;
 
     use super::*;
+
+    fn prewarm_temp_dir(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        std::env::temp_dir().join(format!(
+            "dreamvm-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn prewarm_archive(entries: &[(&str, &[u8])]) -> dreamvm_code_server::EmbeddedArchive {
+        use std::io::Write;
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, bytes) in entries {
+            writer
+                .start_file(*name, zip::write::FileOptions::default())
+                .unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        dreamvm_code_server::EmbeddedArchive::from_zip_bytes(
+            writer.finish().unwrap().into_inner(),
+            "/__dream_prewarm__",
+        )
+    }
+
+    fn prewarm_candidate(name: &str) -> PreparedCandidate {
+        let module = Atom::from_utf8(name.as_bytes()).unwrap();
+        let bytes = dreamvm_test_fixtures::fixture_bytes(name);
+        prepare_candidate(
+            module,
+            LoadedFilename::Path(format!("{name}.beam").into()),
+            bytes,
+            &dreamvm_atom_table::AtomTable::default(),
+            &dreamvm_bif_erlang::BifTable::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn prewarm_embedded_reuses_portable_ir_without_atom_admission_or_publication() {
+        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+        let archive = prewarm_archive(&[("lib/demo/ebin/factorial.beam", bytes)]);
+        let dir = PathBuf::from(archive.root()).join("lib/demo/ebin");
+        let mut path = CodePath::from_dirs([dir.clone()]);
+        path.add_embedded_archive(archive.clone());
+        let cache = Arc::new(PreparedModuleCache::default());
+        let atoms = dreamvm_atom_table::AtomTable::default();
+        let before = atoms.len();
+        let bifs = Arc::new(dreamvm_bif_erlang::BifTable::new());
+        let module = Atom::from_utf8(b"factorial").unwrap();
+        let slot = cache.slot(&path, &module, &bifs).unwrap();
+        let first = resolved_candidate_with_slot(module.clone(), &path, &bifs, Some(slot)).unwrap();
+        let hit = cache.ready_embedded(&path, &module).unwrap();
+        assert!(Arc::ptr_eq(&first.candidate, &hit.candidate));
+        assert!(
+            matches!(&hit.source, LoadedFilename::Path(path) if path == &dir.join("factorial.beam"))
+        );
+        assert_eq!(atoms.len(), before);
+        let server = CodeServer::new(dreamvm_term::VmIdentityDomain::new(), Arc::new(atoms));
+        assert!(!server.is_loaded(&module));
+        let autoload = hit.into_autoload();
+        assert!(Arc::ptr_eq(&first.candidate, &autoload.candidate));
+
+        let host = prewarm_temp_dir("prewarm-shadow");
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("factorial.beam"), b"broken shadow").unwrap();
+        path.add_patha(&host);
+        assert!(cache.ready_embedded(&path, &module).is_none());
+        assert!(matches!(
+            resolved_candidate_with_slot(
+                module.clone(),
+                &path,
+                &bifs,
+                cache.slot(&path, &module, &bifs)
+            ),
+            Err("badfile")
+        ));
+        std::fs::remove_dir_all(&host).unwrap();
+        path.del_path(host.to_str().unwrap());
+        path.add_embedded_archive(prewarm_archive(&[(
+            "lib/demo/ebin/factorial.beam",
+            b"broken replacement",
+        )]));
+        assert!(cache.ready_embedded(&path, &module).is_none());
+    }
+
+    #[test]
+    fn prewarm_runtime_filesystem_directory_reuses_ir_and_rejects_replacement() {
+        let scratch = prewarm_temp_dir("prewarm-runtime-files");
+        let dir = scratch.join("lib/demo/ebin");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["factorial", "compressed_loader"] {
+            std::fs::write(
+                dir.join(format!("{name}.beam")),
+                dreamvm_test_fixtures::fixture_bytes(name),
+            )
+            .unwrap();
+        }
+        let path = CodePath::from_dirs([dir.clone()]);
+        let cache = Arc::new(PreparedModuleCache::default());
+        let bifs = Arc::new(dreamvm_bif_erlang::BifTable::new());
+        let module = Atom::from_utf8(b"factorial").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (slot, ready) = loop {
+            let slot = cache.slot(&path, &module, &bifs).unwrap();
+            if let Some(ready) = slot.ready() {
+                break (slot, ready);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "filesystem member prepares"
+            );
+            std::thread::yield_now();
+        };
+        let hit =
+            resolved_candidate_with_slot(module.clone(), &path, &bifs, Some(Arc::clone(&slot)))
+                .unwrap();
+        assert!(Arc::ptr_eq(&ready.candidate, &hit.candidate));
+        std::fs::write(dir.join("factorial.beam"), b"replacement").unwrap();
+        assert!(matches!(
+            resolved_candidate_with_slot(module.clone(), &path, &bifs, Some(Arc::clone(&slot))),
+            Err("badfile")
+        ));
+        std::fs::remove_file(dir.join("factorial.beam")).unwrap();
+        assert!(matches!(
+            resolved_candidate_with_slot(module, &path, &bifs, Some(slot)),
+            Err("nofile")
+        ));
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn prewarm_file_hit_rechecks_bytes_even_with_preserved_size_and_mtime() {
+        let dir = prewarm_temp_dir("prewarm-file");
+        std::fs::create_dir_all(&dir).unwrap();
+        let filename = dir.join("factorial.beam");
+        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial").to_vec();
+        std::fs::write(&filename, &bytes).unwrap();
+        let metadata = std::fs::metadata(&filename).unwrap();
+        let modified = metadata.modified().unwrap();
+        let mut candidate = prewarm_candidate("factorial");
+        candidate.source = LoadedFilename::Path(filename.clone());
+        let slot = PreparedModuleSlot {
+            source: PreparedDirectorySource {
+                archive: None,
+                dir: dir.clone(),
+            },
+            filename: filename.clone(),
+            ready: OnceLock::from((
+                candidate,
+                Some(PreparedFileSnapshot {
+                    len: metadata.len(),
+                    modified,
+                    bytes: bytes.clone(),
+                }),
+            )),
+        };
+        assert!(slot.ready().is_some());
+        let mut changed = bytes;
+        changed[0] ^= 1;
+        std::fs::write(&filename, changed).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&filename)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&filename).unwrap().modified().unwrap(),
+            modified
+        );
+        assert!(slot.ready().is_none());
+        std::fs::remove_file(&filename).unwrap();
+        assert!(slot.ready().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prewarm_bounds_directory_admission_and_cancels_with_queue() {
+        let names: Vec<_> = (0..PREWARM_DIRECTORY_LIMIT + 20)
+            .map(|index| format!("lib/demo/ebin/member_{index}.beam"))
+            .collect();
+        let entries: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), b"bad beam".as_slice()))
+            .collect();
+        let archive = prewarm_archive(&entries);
+        let mut path = CodePath::from_dirs([PathBuf::from(archive.root()).join("lib/demo/ebin")]);
+        path.add_embedded_archive(archive);
+        let queue = CodeOperationQueue::default();
+        let cache = Arc::clone(&queue.prepared);
+        let module = Atom::from_utf8(b"member_0").unwrap();
+        let bifs = Arc::new(dreamvm_bif_erlang::BifTable::new());
+        assert!(cache.slot(&path, &module, &bifs).is_some());
+        {
+            let state = cache.state.lock().unwrap();
+            assert_eq!(state.candidates, PREWARM_DIRECTORY_LIMIT);
+            assert!(state.workers <= PREWARM_WORKERS);
+        }
+        drop(queue);
+        assert!(cache.cancelled.load(Ordering::Acquire));
+        assert!(cache.slot(&path, &module, &bifs).is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cache.state.lock().unwrap().workers != 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(cache.state.lock().unwrap().workers, 0);
+    }
 
     #[derive(Default)]
     struct SelectedCodeDestination {

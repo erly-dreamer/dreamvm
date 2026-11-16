@@ -4363,12 +4363,17 @@ impl FragmentStorageSealSession {
         reason = "synchronous sealing preserves the exact rejection packet"
     )]
     fn finish(mut self) -> Result<StructuralFragmentSealSuccess, StructuralFragmentSealError> {
-        loop {
-            match self.advance(usize::MAX).result? {
-                FragmentStorageSealProgress::Pending => {}
-                FragmentStorageSealProgress::Ready => return Ok(self.take_ready()),
-            }
+        let cursor = self.cursor.as_mut().expect("seal session is pending");
+        if let Err(reason) = cursor.advance_unbounded() {
+            let cursor = self.cursor.take().expect("rejected seal owns its cursor");
+            return Err(reject(
+                reason,
+                cursor.report,
+                cursor.segment_allocations,
+                cursor.root_allocations,
+            ));
         }
+        Ok(self.take_ready())
     }
 }
 
@@ -4383,6 +4388,73 @@ impl SealCursor {
         self.roots
             .as_deref()
             .expect("pending seal retains its roots")
+    }
+
+    // Synchronous owners have no cooperative budget. Keep the same validators,
+    // allocation admissions and reports, but initialize whole reserved buffers
+    // and drain homogeneous phases without dispatching the full state machine
+    // for every word. Budgeted sessions continue to use advance_one alone.
+    fn advance_unbounded(&mut self) -> Result<(), StructuralFragmentSealRejection> {
+        loop {
+            match self.phase {
+                SealPhase::InitializeStarts => {
+                    let words = usize::try_from(self.report.segment_live_words)
+                        .map_err(|_| StructuralFragmentSealRejection::CounterOverflow)?;
+                    self.start_lookup.resize(words, EMPTY_INDEX);
+                    self.phase = SealPhase::IndexSegment(0);
+                }
+                SealPhase::InitializeColors => {
+                    self.colors.resize(self.objects.len(), ObjectColor::White);
+                    self.report.color_state_len = usize_u64(self.colors.len())?;
+                    self.phase = SealPhase::Traverse(0);
+                }
+                SealPhase::IndexObject { .. } => {
+                    while let SealPhase::IndexObject {
+                        segment,
+                        object,
+                        expected_start,
+                    } = self.phase
+                    {
+                        self.advance_object_layout::<true>(segment, object, expected_start)?;
+                    }
+                }
+                SealPhase::Fields { .. } => {
+                    while let SealPhase::Fields { object, field } = self.phase {
+                        self.advance_fields(object, field)?;
+                    }
+                }
+                SealPhase::Roots(_) => {
+                    while let SealPhase::Roots(index) = self.phase {
+                        self.advance_root(index)?;
+                    }
+                }
+                SealPhase::Traverse(_) => {
+                    while let SealPhase::Traverse(root) = self.phase {
+                        self.advance_traversal(root)?;
+                    }
+                }
+                SealPhase::Unreachable(_) => {
+                    while let SealPhase::Unreachable(index) = self.phase {
+                        self.advance_unreachable(index)?;
+                    }
+                }
+                SealPhase::SealSegments => {
+                    while matches!(self.phase, SealPhase::SealSegments) {
+                        // The packed start index has the same allocation and
+                        // fault boundaries, including its exact capacity.
+                        if let Some(sealing) = &mut self.sealing {
+                            sealing.bytes.resize(sealing.byte_len, 0);
+                        }
+                        self.advance_sealing()?;
+                    }
+                }
+                _ => {
+                    if self.advance_one()? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
     }
 
     fn advance_one(&mut self) -> Result<bool, StructuralFragmentSealRejection> {
@@ -4525,7 +4597,7 @@ impl SealCursor {
                 object,
                 expected_start,
             } => {
-                self.advance_object_layout(segment, object, expected_start)?;
+                self.advance_object_layout::<false>(segment, object, expected_start)?;
             }
             SealPhase::Fields { object, field } => self.advance_fields(object, field)?,
             SealPhase::NativeRecords(object) => self.advance_native_record(object)?,
@@ -4542,31 +4614,7 @@ impl SealCursor {
                 self.temporary.observe(&mut self.report)?;
                 self.phase = SealPhase::Roots(0);
             }
-            SealPhase::Roots(index) => {
-                if let Some(root) = self.roots().get(index).copied() {
-                    let target = resolve_target(
-                        &self.indexed_segments,
-                        &self.start_lookup,
-                        &self.objects,
-                        root.segment(),
-                        root.offset(),
-                        root.shape(),
-                    )
-                    .ok_or(StructuralFragmentSealRejection::RootTarget)?;
-                    if self
-                        .objects
-                        .get(target)
-                        .is_none_or(|object| object.private_map_allocation)
-                    {
-                        return Err(StructuralFragmentSealRejection::RootTarget);
-                    }
-                    self.root_targets.push(target);
-                    add(&mut self.report.roots_checked, 1)?;
-                    self.phase = SealPhase::Roots(index + 1);
-                } else {
-                    self.phase = SealPhase::ReserveColors;
-                }
-            }
+            SealPhase::Roots(index) => self.advance_root(index)?,
             SealPhase::ReserveColors => {
                 #[cfg(test)]
                 if self.fault == SealFault::ColorAllocation {
@@ -4592,33 +4640,7 @@ impl SealCursor {
                 }
             }
             SealPhase::Traverse(root) => self.advance_traversal(root)?,
-            SealPhase::Unreachable(index) => {
-                if let Some(object) = self.objects.get(index) {
-                    if self.colors[index] == ObjectColor::White {
-                        add(&mut self.report.unreachable_objects, 1)?;
-                        add(&mut self.report.unreachable_words, object.span_words)?;
-                    }
-                    self.phase = SealPhase::Unreachable(index + 1);
-                } else {
-                    self.report.worklist_len = usize_u64(self.worklist.len())?;
-                    self.report.worklist_capacity = usize_u64(self.worklist.capacity())?;
-                    self.report.worklist_requested_bytes =
-                        requested_bytes::<WalkFrame>(self.worklist.capacity())?;
-                    if self.report.unreachable_objects != 0 {
-                        return Err(StructuralFragmentSealRejection::UnreachableObject);
-                    }
-                    // The synchronous validator formerly released this scratch
-                    // before sealing. Retain the same lifetime boundary.
-                    self.indexed_segments = Vec::new();
-                    self.start_lookup = Vec::new();
-                    self.objects = Vec::new();
-                    self.adjacency = Vec::new();
-                    self.root_targets = Vec::new();
-                    self.colors = Vec::new();
-                    self.worklist = Vec::new();
-                    self.phase = SealPhase::ReserveSealed;
-                }
-            }
+            SealPhase::Unreachable(index) => self.advance_unreachable(index)?,
             SealPhase::ReserveSealed => {
                 #[cfg(test)]
                 if self.fault == SealFault::SealedSegmentAllocation {
@@ -4657,7 +4679,65 @@ impl SealCursor {
         Ok(false)
     }
 
-    fn advance_object_layout(
+    fn advance_root(&mut self, index: usize) -> Result<(), StructuralFragmentSealRejection> {
+        if let Some(root) = self.roots().get(index).copied() {
+            let target = resolve_target(
+                &self.indexed_segments,
+                &self.start_lookup,
+                &self.objects,
+                root.segment(),
+                root.offset(),
+                root.shape(),
+            )
+            .ok_or(StructuralFragmentSealRejection::RootTarget)?;
+            if self
+                .objects
+                .get(target)
+                .is_none_or(|object| object.private_map_allocation)
+            {
+                return Err(StructuralFragmentSealRejection::RootTarget);
+            }
+            self.root_targets.push(target);
+            add(&mut self.report.roots_checked, 1)?;
+            self.phase = SealPhase::Roots(index + 1);
+        } else {
+            self.phase = SealPhase::ReserveColors;
+        }
+
+        Ok(())
+    }
+
+    fn advance_unreachable(&mut self, index: usize) -> Result<(), StructuralFragmentSealRejection> {
+        if let Some(object) = self.objects.get(index) {
+            if self.colors[index] == ObjectColor::White {
+                add(&mut self.report.unreachable_objects, 1)?;
+                add(&mut self.report.unreachable_words, object.span_words)?;
+            }
+            self.phase = SealPhase::Unreachable(index + 1);
+        } else {
+            self.report.worklist_len = usize_u64(self.worklist.len())?;
+            self.report.worklist_capacity = usize_u64(self.worklist.capacity())?;
+            self.report.worklist_requested_bytes =
+                requested_bytes::<WalkFrame>(self.worklist.capacity())?;
+            if self.report.unreachable_objects != 0 {
+                return Err(StructuralFragmentSealRejection::UnreachableObject);
+            }
+            // The synchronous validator formerly released this scratch
+            // before sealing. Retain the same lifetime boundary.
+            self.indexed_segments = Vec::new();
+            self.start_lookup = Vec::new();
+            self.objects = Vec::new();
+            self.adjacency = Vec::new();
+            self.root_targets = Vec::new();
+            self.colors = Vec::new();
+            self.worklist = Vec::new();
+            self.phase = SealPhase::ReserveSealed;
+        }
+
+        Ok(())
+    }
+
+    fn advance_object_layout<const UNBOUNDED: bool>(
         &mut self,
         segment_index: usize,
         object_index: usize,
@@ -4668,12 +4748,24 @@ impl SealCursor {
                 // Scalar words have no term decoder, but their physical extent
                 // is still cooperative work, including arbitrarily wide limbs.
                 let segment = &self.segments.as_ref().expect("layout owns segments")[segment_index];
-                segment
-                    .words
-                    .get(layout.raw_next)
-                    .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
-                layout.raw_next += 1;
-                add(&mut self.report.published_words_scanned, 1)?;
+                if UNBOUNDED {
+                    segment
+                        .words
+                        .get(layout.raw_next..layout.raw_end)
+                        .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+                    add(
+                        &mut self.report.published_words_scanned,
+                        usize_u64(layout.raw_end - layout.raw_next)?,
+                    )?;
+                    layout.raw_next = layout.raw_end;
+                } else {
+                    segment
+                        .words
+                        .get(layout.raw_next)
+                        .ok_or(StructuralFragmentSealRejection::ObjectCoverage)?;
+                    layout.raw_next += 1;
+                    add(&mut self.report.published_words_scanned, 1)?;
+                }
                 return Ok(());
             }
             let layout = self.layout.take().expect("layout is pending");

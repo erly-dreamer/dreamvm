@@ -7,6 +7,8 @@
 //! shard lock is the only shared state. The jemalloc provider does not use
 //! this: it reads the origin from where the block lives.
 
+#![forbid(unsafe_code)]
+
 use allocator_api2::alloc::System;
 use hashbrown::{HashTable, hash_table};
 use std::sync::{
@@ -16,7 +18,7 @@ use std::sync::{
 
 // Splitting the index across shards lets threads freeing unrelated blocks
 // take different locks.
-const SHARDS: usize = 16;
+const SHARDS: usize = 256;
 
 // Keys are addresses returned by the allocator, not attacker-chosen input, so
 // a fast non-cryptographic mix is enough. A folded 128-bit multiply spreads

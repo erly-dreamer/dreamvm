@@ -3370,6 +3370,10 @@ where
             self.map_build_mode = ModuleLiteralMapBuildMode::Final;
             (image_role_count, public_root_count)
         } else {
+            // Source loci and map schedule ordinals belong to the complete
+            // image traversal, including shared non-map roots. Keep that graph
+            // intact across both passes; synchronous sealing batches its raw
+            // extents and initialization without changing those identities.
             let scratch = self.build_fragment()?;
             let schedule = prepare_module_literal_fragment_map_schedule(&scratch)
                 .map_err(|_| ModuleLiteralActivationRejection::MapSemantics)?;
