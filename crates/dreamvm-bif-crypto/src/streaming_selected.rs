@@ -6,7 +6,7 @@ use dreamvm_error::{
     YieldingBifStep, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
     YieldingRootSeed,
 };
-use dreamvm_term::RegionSetNumber;
+use dreamvm_term::{RegionSetNumber, ResourceRef};
 use num_traits::ToPrimitive as _;
 
 use crate::exception_map::{access_exception, install_exception, projection_exception};
@@ -89,12 +89,67 @@ fn clone_state(args: BifArgs<'_>, index: usize) -> Result<HashOrXofInner, Except
     }
 }
 
+struct HashStateYoungWriter {
+    resource: ResourceRef,
+}
+
+impl dreamvm_bif_traits::NativeYoungCursorWriter for HashStateYoungWriter {
+    fn capacity_hint(&self) -> (usize, usize) {
+        (0, 1)
+    }
+
+    fn write(
+        &mut self,
+        context: &mut dreamvm_bif_traits::NativeYoungCursorContext<'_, '_>,
+    ) -> Result<dreamvm_bif_traits::NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
+        let word = context
+            .cursor
+            .alloc_resource_magic_reference(&self.resource)?;
+        Ok(dreamvm_bif_traits::NativeYoungCursorOutcome::Return {
+            word,
+            extra_reductions: 0,
+        })
+    }
+
+    fn into_fallback(self: Box<Self>) -> dreamvm_bif_traits::NativeYoungCursorFallback {
+        let Self { resource } = *self;
+        match dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.resource_magic_reference(resource)?;
+            builder.select_result(value)
+        }) {
+            Ok(plan) => dreamvm_bif_traits::NativeYoungCursorFallback::Build(plan),
+            Err(
+                dreamvm_term::RegionSetTermBuildRejection::Allocation
+                | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+            ) => {
+                dreamvm_bif_traits::NativeYoungCursorFallback::Exception(ExceptionSpec::SystemLimit)
+            }
+            Err(_) => {
+                dreamvm_bif_traits::NativeYoungCursorFallback::Exception(ExceptionSpec::RustPanic)
+            }
+        }
+    }
+}
+
 fn return_resource<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
     state: HashOrXofInner,
 ) -> NativeOutcome<'call> {
     let resource = HashStateResource::new(state).into_resource_ref();
+    let mut resource = Some(resource);
+    match call.try_return_young_cursor(args, || {
+        Box::new(HashStateYoungWriter {
+            resource: resource.take().expect("writer factory runs once"),
+        })
+    }) {
+        Ok(Some(outcome)) => return outcome,
+        Ok(None) => {}
+        Err(rejection) => return raise(call, install_exception(rejection)),
+    }
+    let Some(resource) = resource else {
+        return raise(call, ExceptionSpec::RustPanic);
+    };
     match call.return_built(args, &[], move |builder| {
         let resource = builder.resource_magic_reference(resource)?;
         builder.select(resource)

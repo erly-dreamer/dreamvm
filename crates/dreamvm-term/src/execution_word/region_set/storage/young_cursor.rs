@@ -208,6 +208,34 @@ impl<'seg> YoungCursor<'seg> {
         self.alloc_cold_record(ColdRecord::ExternalPid(ResidentPidDescriptor { identity }))
     }
 
+    /// Construct a builtin resource's canonical same-VM magic reference.
+    ///
+    /// Identity comes directly from the owning VM's existing resource registry.
+    /// The borrowed resource remains available if destination admission fails.
+    ///
+    /// # Errors
+    /// Rejects exhausted cold capacity, identity admission or allocation before
+    /// publishing the cursor's suffix.
+    #[doc(hidden)]
+    pub fn alloc_resource_magic_reference(
+        &mut self,
+        resource: &ResourceRef,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        self.next_cold_slot()?;
+        let candidate =
+            crate::identity::magic_ref_counter_words(crate::identity::next_ref_counter());
+        let identity = self
+            .core()
+            .vm
+            .mint_or_reuse_builtin_resource_magic_ref(candidate, resource)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let payload = MagicPayload::new(Arc::new(resource.clone()));
+        let descriptor = ContainedMagicRefDescriptor::settled(identity, payload);
+        let record = ControlBox::try_new_in(descriptor, self.core().cold.allocator().clone())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.alloc_cold_record(ColdRecord::MagicRef(record))
+    }
+
     #[doc(hidden)]
     pub fn alloc_reference(&mut self, identity: &Ref) -> Result<ExecutionWord, YoungAllocError> {
         if let Some(payload) = LocalRefPayload::for_owner(identity, &self.core().vm)? {

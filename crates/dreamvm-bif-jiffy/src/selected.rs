@@ -356,9 +356,43 @@ struct FastEncodeState<'a> {
     byte_limit: usize,
     nodes: usize,
     out: Vec<u8>,
+    cache: [Option<(dreamvm_term::RegionSetEtfEncodeValue, usize, usize, usize)>; 16],
+    cache_len: usize,
 }
 
 impl FastEncodeState<'_> {
+    fn copy_cached(
+        &mut self,
+        reader: &dreamvm_term::RegionSetTermReadLoan<'_>,
+        value: &dreamvm_term::RegionSetEtfEncodeValue,
+        indent: usize,
+    ) -> Result<bool, ()> {
+        for entry in self.cache[..self.cache_len].iter().flatten() {
+            if entry.1 == indent && reader.etf_encode_same_word(&entry.0, value) {
+                if self.out.len().saturating_add(entry.3 - entry.2) > self.byte_limit {
+                    return Err(());
+                }
+                self.out.extend_from_within(entry.2..entry.3);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn remember(
+        &mut self,
+        value: &dreamvm_term::RegionSetEtfEncodeValue,
+        indent: usize,
+        start: usize,
+    ) {
+        if self.cache_len < self.cache.len() && self.out.len() - start <= 256 {
+            if let Ok(value) = value.try_clone() {
+                self.cache[self.cache_len] = Some((value, indent, start, self.out.len()));
+                self.cache_len += 1;
+            }
+        }
+    }
+
     fn bump(&mut self) -> Result<(), ()> {
         self.nodes += 1;
         if self.nodes > FAST_ENCODE_MAX_NODES || self.out.len() > self.byte_limit {
@@ -446,6 +480,10 @@ impl FastEncodeState<'_> {
         value: &dreamvm_term::RegionSetEtfEncodeValue,
         quoted: bool,
     ) -> Result<(), ()> {
+        if quoted && self.copy_cached(reader, value, 0)? {
+            return Ok(());
+        }
+        let start = self.out.len();
         reader
             .with_etf_encode_aligned_binary_bytes(value, |bytes| {
                 if self.out.len().saturating_add(bytes.len()) > self.byte_limit {
@@ -460,7 +498,11 @@ impl FastEncodeState<'_> {
             })
             .map_err(|_| ())?
             .ok_or(())??;
-        self.check_bytes()
+        self.check_bytes()?;
+        if quoted {
+            self.remember(value, 0, start);
+        }
+        Ok(())
     }
 
     fn write_iodata(
@@ -509,7 +551,12 @@ impl FastEncodeState<'_> {
     ) -> Result<(), ()> {
         term.with_joined(|term| {
             term.with_etf_encode_reader(|reader, value| {
-                self.write_loan_value(reader, &value, indent, depth)
+                let result = self.write_loan_value(reader, &value, indent, depth);
+                // Cached coordinates remain inside their original immutable
+                // fence, before result installation can collect this heap.
+                self.cache.fill_with(|| None);
+                self.cache_len = 0;
+                result
             })
             .map_err(|_| ())?
         })
@@ -527,7 +574,14 @@ impl FastEncodeState<'_> {
             return Err(());
         }
         self.bump()?;
-        match reader.read_step(value).map_err(|_| ())? {
+        let step = reader.read_step(value).map_err(|_| ())?;
+        let cache_compound = matches!(step, ReadStep::ListCell | ReadStep::Tuple { arity: 1 });
+        let cache_indent = if self.options.pretty { indent } else { 0 };
+        if cache_compound && self.copy_cached(reader, value, cache_indent)? {
+            return Ok(());
+        }
+        let start = self.out.len();
+        match step {
             ReadStep::Small(value) => {
                 write_small_integer(&mut self.out, value).expect("writing to Vec cannot fail");
             }
@@ -626,7 +680,11 @@ impl FastEncodeState<'_> {
             }
             _ => return Err(()),
         }
-        self.check_bytes()
+        self.check_bytes()?;
+        if cache_compound {
+            self.remember(value, cache_indent, start);
+        }
+        Ok(())
     }
 }
 
@@ -649,6 +707,8 @@ fn try_fast_encode<'call>(
         byte_limit,
         nodes: 0,
         out,
+        cache: core::array::from_fn(|_| None),
+        cache_len: 0,
     };
     let encoded = args
         .with_term_ref(0, |input| state.write_value(input, 0, 0))
@@ -4212,6 +4272,8 @@ mod tests {
                     byte_limit: FAST_SLICE_BYTES_MAX,
                     nodes: 0,
                     out: Vec::with_capacity(4096),
+                    cache: core::array::from_fn(|_| None),
+                    cache_len: 0,
                 };
                 let input = OwnerArgs {
                     owner: RefCell::new(owner),

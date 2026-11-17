@@ -221,6 +221,20 @@ fn invalid() -> RegionSetTermProjectionRejection {
 }
 
 impl RegionSetTermReadLoan<'_> {
+    /// Compare inert coordinates captured under this same synchronous reader.
+    ///
+    /// This is physical word identity, not semantic equality. Neither value
+    /// may come from a different heap or survive the reader's original fence.
+    #[doc(hidden)]
+    #[inline]
+    pub fn etf_encode_same_word(
+        &self,
+        left: &RegionSetEtfEncodeValue,
+        right: &RegionSetEtfEncodeValue,
+    ) -> bool {
+        left.word == right.word
+    }
+
     /// Project a compact scalar or shape under this immutable source.
     ///
     /// Binary bytes and bignum limbs keep their own payload validation before

@@ -20,7 +20,10 @@ The ordinary default uses the selected lexical native provider. It registers
 the private streaming leaves behind
 `crypto.beam`'s `hash_init_nif/1`, `hash_update_nif/2`, `hash_final_nif/1`,
 and `hash_final_xof_nif/2` stubs through lexical macro inventory. The public
-streaming MFAs remain BEAM wrappers. The old private callback table and its
+streaming MFAs remain BEAM wrappers. Fitting hash-state returns construct their
+magic-reference shell through the common YoungCursor and the VM's existing
+resource identity registry. Capacity refusal retains the completed state for
+the ordinary prepared-build fallback; no hash work replays. The old private callback table and its
 raw-term exception construction have been deleted.
 
 The selected composition also registers `hash_equals_nif/2`,

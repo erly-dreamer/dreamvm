@@ -120,8 +120,10 @@ Bounded synchronous encoding reuses one immutable term read loan. Its compact
 scalar and header projections borrow canonical atoms and preserve the actual
 source pin. Literal reads check public starts without creating Area admissions;
 byte reads validate the original binary window. ASCII strings copy as one
-quoted run when no escape is required. Capacity, work, unsupported shape and
-structured error cases retain the resumable encoder without publishing partial
+quoted run when no escape is required. A bounded stack cache reuses completed
+small encoded ranges for physically shared values within that same read;
+source coordinates retire before result installation can collect the heap.
+Capacity, work, unsupported shape and structured error cases retain the resumable encoder without publishing partial
 output. Flat-map enumeration preserves physical key order; other map shapes
 keep the ordinary continuation.
 

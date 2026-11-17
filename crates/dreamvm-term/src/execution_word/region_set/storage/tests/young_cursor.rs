@@ -2659,3 +2659,72 @@ fn young_cursor_list_cohorts_keep_order_and_refused_tuple_groups_roll_back() {
     );
     assert_eq!(owner_projection_state(segment.owner()), before);
 }
+
+#[test]
+fn young_cursor_resource_magic_references_reuse_identity_and_keep_custody() {
+    let domain = Domain::new();
+    let (resource, _, _) = resource_fixture(None);
+    let mut owner = copy_destination(&domain, 32, 2);
+    let mut state = RegionSetSegmentState::default();
+    let (root, report) = owner
+        .open_segment(&mut state)
+        .with_young_cursor(|cursor| {
+            let first = cursor.alloc_resource_magic_reference(&resource)?;
+            let second = cursor.alloc_resource_magic_reference(&resource)?;
+            cursor.alloc_tuple_from_slice(&[first, second])
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.allocation_words, 9);
+    assert_eq!(report.young_binary_words_added, 0);
+    let mut roots = [root];
+    for collection in [
+        RegionSetCollectionKind::Minor,
+        RegionSetCollectionKind::Full,
+    ] {
+        owner
+            .compact_stopped_roots(&domain.lease, collection, &mut roots)
+            .unwrap();
+        owner
+            .with_owner_term_ref(roots[0], |root| {
+                root.with_tuple(|tuple| {
+                    tuple
+                        .with_element(0, |first| {
+                            tuple
+                                .with_element(1, |second| {
+                                    assert!(first.exact_equal(&second).unwrap());
+                                    for reference in [first, second] {
+                                        assert_eq!(
+                                            reference.class().unwrap(),
+                                            LexicalTermClass::Reference
+                                        );
+                                        assert!(resource.ptr_eq(
+                                            &reference.as_resource_ref().unwrap().unwrap()
+                                        ));
+                                    }
+                                })
+                                .unwrap();
+                        })
+                        .unwrap();
+                })
+                .unwrap()
+                .unwrap();
+            })
+            .unwrap();
+    }
+    owner.close();
+
+    let mut owner = copy_destination(&domain, 32, 0);
+    let before = owner_projection_state(&owner);
+    let mut state = RegionSetSegmentState::default();
+    {
+        let mut segment = owner.open_segment(&mut state);
+        let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+        assert!(matches!(
+            cursor.alloc_resource_magic_reference(&resource),
+            Err(YoungAllocError::OutOfSpace { .. })
+        ));
+    }
+    assert_eq!(owner_projection_state(&owner), before);
+    owner.close();
+}

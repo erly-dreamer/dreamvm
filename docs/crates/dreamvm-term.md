@@ -204,7 +204,10 @@ under the exact publication and descriptor; replacement drafts use that same
 algorithm directly. Collision children project on demand. Private node tags,
 semantic stock and draft word-fault checkpoints retain their existing roles.
 Prepared cold leaves, immediate map-snapshot batches and sealed cons recipes
-also use this cursor. A cold leaf preadmits its exact Fragment receipt, directory
+also use this cursor. Builtin resource returns can mint their magic-reference
+identity directly through the owning VM's existing registry before the same
+cold writer publishes its shell. Refused capacity preserves the original
+resource and all committed stock. A cold leaf preadmits its exact Fragment receipt, directory
 seat and accounting before moving a normalized integer magnitude or magic
 payload out of its original recipe. Scalar snapshots retain their semantic
 batch admission and complete-root growth, then publish the list cohort once.
