@@ -1,8 +1,8 @@
 //! Compact single-box transport for small tree-shaped cross-scheduler messages.
 //!
 //! Ordinary cross-scheduler messages (`{Pid, Msg}`, `{'$gen_call', {Pid, Ref}, Req}`,
-//! `{Ref, Reply}`, and scalar atoms/integers/PIDs) contain no literal-area, map,
-//! binary, fun, bignum, or external-node carriers. Packing up to 12 tree nodes
+//! `{Ref, Reply}`, small maps and inline binaries) need no literal-area,
+//! leased binary, fun, bignum, or external-node carriers. Packing bounded trees
 //! into one `OriginAllocator`-attributed box avoids `Fragment` sealing, alias
 //! memoization, `Vec<OwnedTerm>` role allocation, and receiver atom re-interning
 //! while preserving exact BEAM semantics, reference events, and copy pricing.
@@ -30,6 +30,8 @@ enum PortableSmallNode {
     LocalRef(u8),
     Cons { head: u8, tail: u8 },
     Tuple { child_offset: u8, arity: u8 },
+    FlatMap { child_offset: u8, pair_count: u8 },
+    Binary { byte_offset: u8, byte_len: u8 },
 }
 
 #[derive(Clone, Copy)]
@@ -37,6 +39,8 @@ pub(super) struct PortableSmallTreePlan {
     nodes: [PortableSmallNode; MAX_PORTABLE_SMALL_NODES],
     child_indices: [u8; MAX_PORTABLE_SMALL_CHILDREN],
     refs: [LocalRefPayload; MAX_PORTABLE_SMALL_REFS],
+    bytes: [u8; 64],
+    byte_len: u8,
     node_len: u8,
     child_len: u8,
     ref_len: u8,
@@ -183,10 +187,21 @@ enum DetachFrame {
     Visit(ExecutionWord),
     FinishCons,
     FinishTuple { arity: u8 },
+    FinishFlatMap { pair_count: u8 },
 }
 
 #[derive(Clone, Copy)]
 enum PreparedNodeEncoding {
+    FlatMap {
+        header: ObjectStorageWord,
+        child_offset: u8,
+        pair_count: u8,
+    },
+    Binary {
+        header: ObjectStorageWord,
+        byte_offset: u8,
+        byte_len: u8,
+    },
     Immediate(ExecutionWord),
     Float {
         header: ObjectStorageWord,
@@ -285,10 +300,24 @@ impl PortableSmallMessage {
         }
         let mut built: [Option<BuiltTerm<'build>>; MAX_PORTABLE_SMALL_NODES] =
             [None; MAX_PORTABLE_SMALL_NODES];
-        let mut tuple_fields: [Option<BuiltTerm<'build>>; MAX_PORTABLE_SMALL_CHILDREN] =
-            [None; MAX_PORTABLE_SMALL_CHILDREN];
         let mut tuple_scratch: Vec<BuiltTerm<'build>> = Vec::new();
+        let mut map_keys = [false; MAX_PORTABLE_SMALL_NODES];
+        for node in &inner.nodes[..node_len] {
+            if let PortableSmallNode::FlatMap {
+                child_offset,
+                pair_count,
+            } = *node
+                && pair_count > 0
+            {
+                map_keys[usize::from(inner.child_indices[usize::from(child_offset)])] = true;
+            }
+        }
         for idx in 0..node_len {
+            // The map constructor owns its keys header. Building a separate
+            // tuple would leave an unreachable node in the sealed recipe.
+            if map_keys[idx] {
+                continue;
+            }
             let handle = match inner.nodes[idx] {
                 PortableSmallNode::Nil => builder.nil()?,
                 PortableSmallNode::EmptyTuple => builder.tuple(&[])?,
@@ -309,6 +338,59 @@ impl PortableSmallMessage {
                     }
                     let payload = inner.refs[ref_idx];
                     builder.reference(Ref::from_internal(inner.vm.clone(), payload.ids()))?
+                }
+                PortableSmallNode::Binary {
+                    byte_offset,
+                    byte_len,
+                } => {
+                    let start = usize::from(byte_offset);
+                    let end = start + usize::from(byte_len);
+                    let bytes = inner
+                        .bytes
+                        .get(start..end)
+                        .filter(|_| end <= usize::from(inner.byte_len))
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let mut owned = Vec::new();
+                    owned
+                        .try_reserve_exact(bytes.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    owned.extend_from_slice(bytes);
+                    builder.binary(OwnedBinaryBytes::from_vec(owned))?
+                }
+                PortableSmallNode::FlatMap {
+                    child_offset,
+                    pair_count,
+                } => {
+                    let offset = usize::from(child_offset);
+                    let len = usize::from(pair_count);
+                    let children = inner
+                        .child_indices
+                        .get(offset..offset + len + 1)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let keys = match inner.nodes[usize::from(children[0])] {
+                        PortableSmallNode::EmptyTuple if len == 0 => &[][..],
+                        PortableSmallNode::Tuple {
+                            child_offset,
+                            arity,
+                        } if usize::from(arity) == len => {
+                            let offset = usize::from(child_offset);
+                            &inner.child_indices[offset..offset + len]
+                        }
+                        _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+                    };
+                    let mut pairs = Vec::new();
+                    pairs
+                        .try_reserve_exact(len)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    for (key, value) in keys.iter().zip(&children[1..]) {
+                        pairs.push((
+                            built[usize::from(*key)]
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                            built[usize::from(*value)]
+                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                        ));
+                    }
+                    builder.canonical_map_from_destination_ordered_roots(&pairs)?
                 }
                 PortableSmallNode::Cons { head, tail } => {
                     let head = built
@@ -337,17 +419,13 @@ impl PortableSmallMessage {
                             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                     }
                     tuple_scratch.clear();
-                    for (slot_idx, child_node) in
-                        inner.child_indices[start..end].iter().copied().enumerate()
-                    {
+                    for child_node in inner.child_indices[start..end].iter().copied() {
                         let field = built
                             .get(usize::from(child_node))
                             .and_then(|slot| *slot)
                             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                        tuple_fields[slot_idx] = Some(field);
                         tuple_scratch.push(field);
                     }
-                    let _ = &tuple_fields;
                     builder.tuple(&tuple_scratch)?
                 }
             };
@@ -564,7 +642,7 @@ impl RegionSetOwner {
     /// Detach a small tree-shaped message into an inline carrier or one compact box.
     ///
     /// Returns `None` for non-tree (DAG-aliased) graphs, graphs exceeding 24
-    /// nodes, or terms containing maps, binaries, bignums, funs, ports, magic
+    /// nodes, or terms containing large maps, leased binaries, bignums, funs, ports, magic
     /// references, external identities, or literal-area objects so the caller
     /// falls back cleanly to the general cohort detach session.
     #[doc(hidden)]
@@ -877,6 +955,8 @@ pub(super) fn try_build_portable_small_tree_plan(
     let mut node_len = 0usize;
     let mut child_len = 0usize;
     let mut ref_len = 0usize;
+    let mut bytes = [0u8; 64];
+    let mut byte_len = 0usize;
     let mut physical_words = 0usize;
     let mut semantic_words = 0usize;
     let mut constructed_objects = 0usize;
@@ -963,11 +1043,80 @@ pub(super) fn try_build_portable_small_tree_plan(
                     visited_direct[visited_len] = visit_key;
                     visited_len += 1;
 
-                    if DirectMapAllocationView::at(source, space, start)
-                        .ok()?
-                        .is_some()
-                    {
-                        return None;
+                    if let Some(map) = DirectMapAllocationView::at(source, space, start).ok()? {
+                        let DirectMapAllocationKind::FlatMap { pair_count } = map.kind() else {
+                            return None;
+                        };
+                        if pair_count > 8
+                            || kind != DirectKind::Boxed
+                            || collection::direct_object_end(source, space, start).ok()?
+                                != map.end()
+                        {
+                            return None;
+                        }
+                        let keys = source
+                            .word(space, start + 2)
+                            .ok()?
+                            .decode_execution()
+                            .ok()?;
+                        // Literal keys have zero PayloadLitopt price. Keep those
+                        // maps on the literal-aware cohort path rather than
+                        // materializing and charging their shared keys tuple.
+                        if pair_count == 0 {
+                            if keys != ExecutionWord::empty_tuple()
+                                && !is_boxed_empty_tuple(source, keys)
+                            {
+                                return None;
+                            }
+                        } else {
+                            let DecodedExecutionWord::Direct(reference) = keys.decode().ok()?
+                            else {
+                                return None;
+                            };
+                            let (key_space, key_start, DirectKind::Boxed) = source
+                                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                                .ok()?
+                            else {
+                                return None;
+                            };
+                            let ObjectStorageControl::Header(header) = source
+                                .word(key_space, key_start)
+                                .ok()?
+                                .decode_control()
+                                .ok()?
+                            else {
+                                return None;
+                            };
+                            if header.kind() != ObjectKind::Tuple
+                                || header.payload_words() != pair_count as u64
+                            {
+                                return None;
+                            }
+                        }
+                        physical_words = physical_words.checked_add(pair_count + 3)?;
+                        semantic_words = semantic_words.checked_add(pair_count + 3)?;
+                        constructed_objects = constructed_objects.checked_add(1)?;
+                        if physical_words > MAX_PORTABLE_SMALL_COPY_WORDS
+                            || semantic_words > MAX_PORTABLE_SMALL_COPY_WORDS
+                            || stack_len + pair_count + 2 > stack.len()
+                        {
+                            return None;
+                        }
+                        stack[stack_len] = DetachFrame::FinishFlatMap {
+                            pair_count: pair_count as u8,
+                        };
+                        stack_len += 1;
+                        for field in (2..pair_count + 3).rev() {
+                            stack[stack_len] = DetachFrame::Visit(
+                                source
+                                    .word(space, start + field)
+                                    .ok()?
+                                    .decode_execution()
+                                    .ok()?,
+                            );
+                            stack_len += 1;
+                        }
+                        continue;
                     }
                     let end = collection::direct_object_end(source, space, start).ok()?;
                     if kind == DirectKind::Cons {
@@ -1000,6 +1149,39 @@ pub(super) fn try_build_portable_small_tree_plan(
                             return None;
                         };
                         match header.kind() {
+                            ObjectKind::Binary => {
+                                let window =
+                                    source.validate_binary_window(space, start, header).ok()?;
+                                let len = usize::try_from(window.bit_len / 8).ok()?;
+                                if source.word(space, start + 1).ok()?.raw() != BINARY_WINDOW_INLINE
+                                    || byte_len.checked_add(len)? > bytes.len()
+                                    || node_len >= MAX_PORTABLE_SMALL_NODES
+                                    || val_len >= MAX_PORTABLE_SMALL_NODES
+                                {
+                                    return None;
+                                }
+                                let data_words = len.div_ceil(8);
+                                physical_words = physical_words.checked_add(3 + data_words)?;
+                                semantic_words = semantic_words.checked_add(2 + data_words)?;
+                                constructed_objects = constructed_objects.checked_add(1)?;
+                                if physical_words > MAX_PORTABLE_SMALL_COPY_WORDS
+                                    || semantic_words > MAX_PORTABLE_SMALL_COPY_WORDS
+                                {
+                                    return None;
+                                }
+                                for index in 0..len {
+                                    let raw = source.word(space, start + 3 + index / 8).ok()?.raw();
+                                    bytes[byte_len + index] = raw.to_be_bytes()[index % 8];
+                                }
+                                nodes[node_len] = PortableSmallNode::Binary {
+                                    byte_offset: byte_len as u8,
+                                    byte_len: len as u8,
+                                };
+                                byte_len += len;
+                                val_stack[val_len] = node_len as u8;
+                                node_len += 1;
+                                val_len += 1;
+                            }
                             ObjectKind::Float => {
                                 let bits = source.direct_float_bits(space, start, header).ok()?;
                                 physical_words = physical_words.checked_add(2)?;
@@ -1107,8 +1289,12 @@ pub(super) fn try_build_portable_small_tree_plan(
                 node_len += 1;
                 val_len += 1;
             }
-            DetachFrame::FinishTuple { arity } => {
-                let len = usize::from(arity);
+            frame @ (DetachFrame::FinishTuple { .. } | DetachFrame::FinishFlatMap { .. }) => {
+                let len = match frame {
+                    DetachFrame::FinishTuple { arity } => usize::from(arity),
+                    DetachFrame::FinishFlatMap { pair_count } => usize::from(pair_count) + 1,
+                    _ => unreachable!(),
+                };
                 if val_len < len
                     || node_len >= MAX_PORTABLE_SMALL_NODES
                     || child_len + len > MAX_PORTABLE_SMALL_CHILDREN
@@ -1121,9 +1307,23 @@ pub(super) fn try_build_portable_small_tree_plan(
                     .copy_from_slice(&val_stack[base..val_len]);
                 child_len += len;
                 val_len = base;
-                nodes[node_len] = PortableSmallNode::Tuple {
-                    child_offset,
-                    arity,
+                nodes[node_len] = match frame {
+                    DetachFrame::FinishTuple { arity } => PortableSmallNode::Tuple {
+                        child_offset,
+                        arity,
+                    },
+                    DetachFrame::FinishFlatMap { pair_count } => {
+                        // The keys header is physical storage of the map, not
+                        // another constructed semantic object.
+                        if pair_count > 0 {
+                            constructed_objects = constructed_objects.checked_sub(1)?;
+                        }
+                        PortableSmallNode::FlatMap {
+                            child_offset,
+                            pair_count,
+                        }
+                    }
+                    _ => unreachable!(),
                 };
                 val_stack[val_len] = node_len as u8;
                 node_len += 1;
@@ -1140,6 +1340,8 @@ pub(super) fn try_build_portable_small_tree_plan(
         nodes,
         child_indices,
         refs,
+        bytes,
+        byte_len: u8::try_from(byte_len).ok()?,
         node_len: u8::try_from(node_len).ok()?,
         child_len: u8::try_from(child_len).ok()?,
         ref_len: u8::try_from(ref_len).ok()?,
@@ -1211,6 +1413,53 @@ fn prepare_portable_small_tree(
                 PreparedNodeEncoding::LocalRef {
                     words,
                     physical_words: payload.physical_words() as u8,
+                }
+            }
+            PortableSmallNode::Binary {
+                byte_offset,
+                byte_len,
+            } => {
+                if usize::from(byte_offset) + usize::from(byte_len) > usize::from(inner.byte_len)
+                    || inner.byte_len > 64
+                {
+                    return None;
+                }
+                let header = ObjectStorageWord::header(
+                    ObjectKind::Binary,
+                    2 + u64::from(byte_len).div_ceil(8),
+                )
+                .ok()?;
+                PreparedNodeEncoding::Binary {
+                    header,
+                    byte_offset,
+                    byte_len,
+                }
+            }
+            PortableSmallNode::FlatMap {
+                child_offset,
+                pair_count,
+            } => {
+                let offset = usize::from(child_offset);
+                let len = usize::from(pair_count);
+                if len > 8 || offset + len + 1 > usize::from(inner.child_len) {
+                    return None;
+                }
+                let children = &inner.child_indices[offset..offset + len + 1];
+                if children.iter().any(|child| usize::from(*child) >= idx) {
+                    return None;
+                }
+                match inner.nodes[usize::from(children[0])] {
+                    PortableSmallNode::EmptyTuple if len == 0 => {}
+                    PortableSmallNode::Tuple { arity, .. } if usize::from(arity) == len => {}
+                    _ => return None,
+                }
+                let header =
+                    ObjectStorageWord::header(ObjectKind::FlatMap, u64::from(pair_count) + 2)
+                        .ok()?;
+                PreparedNodeEncoding::FlatMap {
+                    header,
+                    child_offset,
+                    pair_count,
                 }
             }
             PortableSmallNode::Cons { head, tail } => {
@@ -1288,6 +1537,67 @@ fn write_portable_small_tree_into_core(
     for idx in 0..node_len {
         built_words[idx] = match prepared[idx] {
             PreparedNodeEncoding::Immediate(word) => word,
+            PreparedNodeEncoding::Binary {
+                header,
+                byte_offset,
+                byte_len,
+            } => {
+                let len = usize::from(byte_len);
+                let total = 3 + len.div_ceil(8);
+                core.young.words[cursor] = header;
+                core.young.words[cursor + 1] = ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE);
+                core.young.words[cursor + 2] = ObjectStorageWord::from_raw(u64::from(byte_len) * 8);
+                for (index, chunk) in inner.bytes
+                    [usize::from(byte_offset)..usize::from(byte_offset) + len]
+                    .chunks(8)
+                    .enumerate()
+                {
+                    let mut data = [0u8; 8];
+                    data[..chunk.len()].copy_from_slice(chunk);
+                    core.young.words[cursor + 3 + index] =
+                        ObjectStorageWord::from_raw(u64::from_be_bytes(data));
+                }
+                let word = write_young_direct_metadata(
+                    core,
+                    cursor,
+                    total,
+                    DirectStartShape::Boxed,
+                    DirectKind::Boxed,
+                    placement,
+                )
+                .map_err(|_| ())?;
+                cursor += total;
+                word
+            }
+            PreparedNodeEncoding::FlatMap {
+                header,
+                child_offset,
+                pair_count,
+            } => {
+                let len = usize::from(pair_count);
+                let offset = usize::from(child_offset);
+                let total = len + 3;
+                core.young.words[cursor] = header;
+                core.young.words[cursor + 1] = ObjectStorageWord::from_raw(u64::from(pair_count));
+                for (index, child) in inner.child_indices[offset..offset + len + 1]
+                    .iter()
+                    .enumerate()
+                {
+                    core.young.words[cursor + 2 + index] =
+                        ObjectStorageWord::execution(built_words[usize::from(*child)]);
+                }
+                let word = write_young_direct_metadata(
+                    core,
+                    cursor,
+                    total,
+                    DirectStartShape::Boxed,
+                    DirectKind::Boxed,
+                    placement,
+                )
+                .map_err(|_| ())?;
+                cursor += total;
+                word
+            }
             PreparedNodeEncoding::Float { header, bits } => {
                 core.young.words[cursor] = header;
                 core.young.words[cursor + 1] = ObjectStorageWord::from_raw(bits);
@@ -1672,6 +1982,459 @@ mod unit_tests {
 
         sender.close();
         fallback_receiver.close();
+    }
+
+    #[test]
+    fn portable_small_maps_and_inline_binaries_preserve_stock_placement_and_gc() {
+        let domain = TestDomain::new();
+        for pair_count in 0..=8 {
+            for binary_len in [0usize, 1, 7, 8, 9, 32, 64] {
+                let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+                let root = build_root_in(
+                    &domain,
+                    &mut sender,
+                    PreparedTermBuildPlan::build(0, |builder, _| {
+                        let mut pairs = Vec::new();
+                        for index in 0..pair_count {
+                            let key = builder.small(index as i64)?;
+                            let value = builder.small(-(index as i64))?;
+                            pairs.push((key, value));
+                        }
+                        let map = builder.canonical_map_from_destination_ordered_roots(&pairs)?;
+                        let bytes = (0..binary_len).map(|index| index as u8).collect();
+                        let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
+                        let result = builder.tuple(&[map, binary])?;
+                        builder.select_result(result)
+                    })
+                    .unwrap(),
+                );
+                let portable = sender
+                    .try_detach_portable_small_message(&domain.lease, root)
+                    .expect("small map and inline binary tree fits");
+                let map_words = if pair_count == 0 {
+                    3
+                } else {
+                    4 + 2 * pair_count
+                };
+                let expected_words = 3 + map_words + 2 + binary_len.div_ceil(8);
+                assert_eq!(portable.copy_words(), expected_words);
+                assert_eq!(sender.heap_word_observation().young_words, expected_words);
+                assert_eq!(
+                    sender
+                        .with_owner_term_ref(root, |term| term.flat_copy_words().unwrap())
+                        .unwrap() as usize,
+                    expected_words
+                );
+
+                // The ordinary detached cohort goes through MultiFragmentHeapCopy.
+                let owned = sender
+                    .detach_fragment_root_batch(&domain.lease, &[root], &mut None)
+                    .result
+                    .unwrap()
+                    .fragment
+                    .into_owned_roots()
+                    .unwrap()
+                    .into_terms()
+                    .collect();
+                let import = OwnedTerm::prepare_same_vm_process_import_batch(owned, |atom| {
+                    Ok::<_, core::convert::Infallible>(crate::atom_registry::intern_atom(&atom))
+                })
+                .unwrap();
+                let mut generic = RegionSetOwner::build_empty(&domain.lease).unwrap();
+                let generic_commit = generic
+                    .install_prepared_same_vm_owned_term_import_batch(
+                        &domain.lease,
+                        Box::new([]),
+                        import,
+                        RegionSetFragmentInstallVHeapBase::default(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    generic_commit.report.imported_allocation_words,
+                    expected_words
+                );
+
+                let mut fallback = RegionSetOwner::build_empty(&domain.lease).unwrap();
+                assert!(
+                    fallback
+                        .try_install_portable_small_message_with_fragment_slot(
+                            &domain.lease,
+                            &portable,
+                            None,
+                            RegionSetFragmentInstallVHeapBase::default(),
+                            || panic!("tail miss must precede Fragment reservation"),
+                            None
+                        )
+                        .unwrap()
+                        .is_none()
+                );
+                let fallback_root =
+                    build_root_in(&domain, &mut fallback, portable.prepare_plan().unwrap());
+                assert!(roots_exact_equal(&sender, root, &fallback, fallback_root));
+                assert_eq!(fallback.heap_word_observation().young_words, expected_words);
+
+                for allocation in [None, Some(RegionSetIncomingMessageAllocation::new(233))] {
+                    let mut receiver = build_owner_with_young_capacity(&domain, 128);
+                    let commit = receiver
+                        .try_install_portable_small_message_with_fragment_slot(
+                            &domain.lease,
+                            &portable,
+                            allocation,
+                            RegionSetFragmentInstallVHeapBase::default(),
+                            || Ok(()),
+                            None,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(commit.constructed_objects, 3);
+                    assert_eq!(commit.constructed_words, expected_words + 1);
+                    assert_eq!(commit.allocation_words, expected_words);
+                    assert_eq!(
+                        commit.fragment_words,
+                        if allocation.is_none() {
+                            expected_words
+                        } else {
+                            0
+                        }
+                    );
+                    assert_eq!(receiver.core.as_ref().unwrap().descriptor.cold_len, 0);
+                    assert!(roots_exact_equal(
+                        &sender,
+                        root,
+                        &receiver,
+                        commit.exported_root
+                    ));
+                    assert!(roots_exact_equal(
+                        &generic,
+                        generic_commit.exported_roots[0],
+                        &receiver,
+                        commit.exported_root
+                    ));
+                    let mut roots = [commit.exported_root];
+                    for kind in [
+                        RegionSetCollectionKind::Minor,
+                        RegionSetCollectionKind::Full,
+                    ] {
+                        receiver
+                            .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                            .unwrap();
+                        assert!(roots_exact_equal(&sender, root, &receiver, roots[0]));
+                        assert_eq!(
+                            receiver.heap_word_observation().young_words
+                                + receiver.heap_word_observation().old_words,
+                            expected_words
+                        );
+                    }
+                    receiver.close();
+                }
+                fallback.close();
+                generic.close();
+                sender.close();
+            }
+        }
+    }
+
+    #[test]
+    fn portable_small_nested_maps_preserve_boxed_keys_and_reject_aliases() {
+        let domain = TestDomain::new();
+        for alias in [false, true] {
+            let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let root = build_root_in(
+                &domain,
+                &mut sender,
+                PreparedTermBuildPlan::build(0, |builder, _| {
+                    let number = builder.small(7)?;
+                    let key = builder.tuple(&[number])?;
+                    let value = if alias {
+                        key
+                    } else {
+                        builder.canonical_map_from_destination_ordered_roots(&[])?
+                    };
+                    let nested = builder.singleton_map(key, value)?;
+                    let outer = builder.singleton_map(number, nested)?;
+                    builder.select_result(outer)
+                })
+                .unwrap(),
+            );
+            let portable = sender.try_detach_portable_small_message(&domain.lease, root);
+            if alias {
+                assert!(
+                    portable.is_none(),
+                    "boxed key shared with a value keeps cohort detach"
+                );
+            } else {
+                let portable = portable.unwrap();
+                assert_eq!(portable.copy_words(), 17);
+                let mut receiver = RegionSetOwner::build_empty(&domain.lease).unwrap();
+                let copied =
+                    build_root_in(&domain, &mut receiver, portable.prepare_plan().unwrap());
+                assert!(roots_exact_equal(&sender, root, &receiver, copied));
+                receiver.close();
+            }
+            sender.close();
+        }
+    }
+
+    #[test]
+    fn portable_small_top_level_maps_keep_physical_key_order() {
+        let domain = TestDomain::new();
+        for empty in [true, false] {
+            let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let root = build_root_in(
+                &domain,
+                &mut sender,
+                PreparedTermBuildPlan::build(0, |builder, _| {
+                    let mut pairs = Vec::new();
+                    if !empty {
+                        let a = builder.atom(Atom::known("z"))?;
+                        let b = builder.atom(Atom::known("a"))?;
+                        let small = builder.small(1)?;
+                        let float = builder.float(1.0)?;
+                        let tuple = builder.tuple(&[small])?;
+                        for (index, key) in [a, tuple, small, b, float].into_iter().enumerate() {
+                            let value = builder.small(index as i64)?;
+                            pairs.push((key, value));
+                        }
+                    }
+                    let map = builder.canonical_map(
+                        &pairs,
+                        CanonicalMapBuildBudget::new(8, 64, 100_000, 1 << 20),
+                    )?;
+                    builder.select_result(map)
+                })
+                .unwrap(),
+            );
+            let portable = sender
+                .try_detach_portable_small_message(&domain.lease, root)
+                .unwrap();
+            if empty {
+                assert_eq!(portable.copy_words(), 3);
+            }
+            let mut receiver = build_owner_with_young_capacity(&domain, 128);
+            let commit = receiver
+                .try_install_portable_small_message_with_fragment_slot(
+                    &domain.lease,
+                    &portable,
+                    Some(RegionSetIncomingMessageAllocation::new(233)),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    || Ok(()),
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            let physical_entries = |owner: &RegionSetOwner, root| {
+                let mut entries = Vec::new();
+                owner
+                    .with_owner_term_ref(root, |term| {
+                        term.visit_map_entries(|key, value| {
+                            entries.push((key.exact_hash().unwrap(), value.as_small().unwrap()));
+                            true
+                        })
+                        .unwrap();
+                    })
+                    .unwrap();
+                entries
+            };
+            assert_eq!(
+                physical_entries(&sender, root),
+                physical_entries(&receiver, commit.exported_root)
+            );
+            assert!(roots_exact_equal(
+                &sender,
+                root,
+                &receiver,
+                commit.exported_root
+            ));
+            let mut fallback = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let copied = build_root_in(&domain, &mut fallback, portable.prepare_plan().unwrap());
+            assert_eq!(
+                physical_entries(&sender, root),
+                physical_entries(&fallback, copied)
+            );
+            fallback.close();
+            receiver.close();
+            sender.close();
+        }
+    }
+
+    #[test]
+    fn portable_small_maps_decline_literal_keys_without_area_admission() {
+        let domain = TestDomain::new();
+        let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let root = build_root_in(
+            &domain,
+            &mut sender,
+            PreparedTermBuildPlan::build(0, |builder, _| {
+                let key = builder.small(7)?;
+                let map = builder.singleton_map(key, key)?;
+                builder.select_result(map)
+            })
+            .unwrap(),
+        );
+        let keys = erly_etf::Term::Tuple(vec![erly_etf::Term::SmallInteger(7)]);
+        let identity = crate::ModuleLiteralActivationIdentity::new(
+            core::num::NonZeroU64::new(1).unwrap(),
+            core::num::NonZeroU64::new(1).unwrap(),
+        );
+        let cohort = domain
+            .lease
+            .activate_module_literal_image(
+                &[crate::ModuleLiteralInput::etf(&keys)],
+                identity,
+                |atom| Ok::<_, core::convert::Infallible>(crate::atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let area = cohort.resident_literal_area().unwrap().clone();
+        area.enable_admission().unwrap();
+        let selection = cohort.select_role(cohort.roles().get(0).unwrap()).unwrap();
+        let prepared = crate::ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(vec![selection], &domain.lease).unwrap();
+        let installed = sender
+            .install_prepared_same_vm_module_literal_batch(
+                &domain.lease,
+                Box::new([root]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let root = installed
+            .rewritten_existing_roots
+            .map_or(root, |roots| roots[0]);
+        let literal_keys = installed.exported_roots[0];
+        assert!(matches!(
+            literal_keys.decode(),
+            Ok(DecodedExecutionWord::External(_))
+        ));
+        let start = {
+            let source = LiveB5Source::open(&sender).unwrap();
+            let DecodedExecutionWord::Direct(reference) = root.decode().unwrap() else {
+                unreachable!()
+            };
+            let (space, start, _) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .unwrap();
+            assert_eq!(space, DirectSpace::Young);
+            start
+        };
+        sender.core.as_deref_mut().unwrap().young.words[start + 2] =
+            ObjectStorageWord::execution(literal_keys);
+        let admissions = area.outstanding_admissions();
+        assert!(
+            sender
+                .try_detach_portable_small_message(&domain.lease, root)
+                .is_none()
+        );
+        assert_eq!(area.outstanding_admissions(), admissions);
+        sender.close();
+    }
+
+    #[test]
+    fn portable_small_maps_reject_shared_keys_headers_and_malformed_interiors() {
+        let domain = TestDomain::new();
+        let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let root = build_root_in(
+            &domain,
+            &mut sender,
+            PreparedTermBuildPlan::build(0, |builder, _| {
+                let key = builder.small(7)?;
+                let first = builder.singleton_map(key, key)?;
+                let second = builder.singleton_map(key, key)?;
+                let value = builder.tuple(&[first, second])?;
+                builder.select_result(value)
+            })
+            .unwrap(),
+        );
+        assert!(
+            sender
+                .try_detach_portable_small_message(&domain.lease, root)
+                .is_some()
+        );
+        let (first, second, keys) = {
+            let source = LiveB5Source::open(&sender).unwrap();
+            let DecodedExecutionWord::Direct(reference) = root.decode().unwrap() else {
+                unreachable!()
+            };
+            let (space, start, _) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .unwrap();
+            let map_start = |index| {
+                let word = source
+                    .word(space, start + index)
+                    .unwrap()
+                    .decode_execution()
+                    .unwrap();
+                let DecodedExecutionWord::Direct(reference) = word.decode().unwrap() else {
+                    unreachable!()
+                };
+                let (space, start, _) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .unwrap();
+                assert_eq!(space, DirectSpace::Young);
+                start
+            };
+            let first = map_start(1);
+            let second = map_start(2);
+            (
+                first,
+                second,
+                source.word(DirectSpace::Young, first + 2).unwrap(),
+            )
+        };
+        let saved = sender.core.as_ref().unwrap().young.words[second + 2];
+        sender.core.as_deref_mut().unwrap().young.words[second + 2] = keys;
+        assert!(
+            sender
+                .try_detach_portable_small_message(&domain.lease, root)
+                .is_none()
+        );
+        sender.core.as_deref_mut().unwrap().young.words[second + 2] = saved;
+        sender
+            .core
+            .as_deref_mut()
+            .unwrap()
+            .young
+            .set_start(
+                first + 1,
+                DirectStartMetadata::heap(DirectStartShape::Boxed),
+            )
+            .unwrap();
+        assert!(
+            sender
+                .try_detach_portable_small_message(&domain.lease, root)
+                .is_none()
+        );
+        sender.close();
+    }
+
+    #[test]
+    fn portable_small_bounds_decline_without_destination_effects() {
+        let domain = TestDomain::new();
+        for (pairs, bytes) in [(9, 0), (0, 65)] {
+            let mut sender = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let root = build_root_in(
+                &domain,
+                &mut sender,
+                PreparedTermBuildPlan::build(0, |builder, _| {
+                    let mut entries = Vec::new();
+                    for index in 0..pairs {
+                        let key = builder.small(index)?;
+                        entries.push((key, key));
+                    }
+                    let map = builder.canonical_map_from_destination_ordered_roots(&entries)?;
+                    let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![0; bytes]))?;
+                    let value = builder.tuple(&[map, binary])?;
+                    builder.select_result(value)
+                })
+                .unwrap(),
+            );
+            let before = sender.heap_word_observation();
+            assert!(
+                sender
+                    .try_detach_portable_small_message(&domain.lease, root)
+                    .is_none()
+            );
+            assert_eq!(sender.heap_word_observation(), before);
+            sender.close();
+        }
     }
 
     #[test]

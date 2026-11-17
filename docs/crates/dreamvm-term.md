@@ -309,13 +309,17 @@ from a handle.
 
 `OwnedTerm`, Fragment roots and owned cohorts retain complete values across
 process, table, literal and Rust boundaries. Bounded small compound messages
-whose nodes contain only immediates, floats, internal PIDs, and local
-references may also cross scheduler boundaries in a single compact
-`PortableSmallMessage` carrier—storing scalar immediates and immediate pairs
-inline without heap allocation and boxing wider small graphs—installing directly
-into the destination scope without Fragment manifest tables; graphs that exceed
-those bounds or carry resources, binaries, maps, or external identities use the
-ordinary Fragment session. Same-VM `OwnedTermCohort` imports of up to four roles
+whose nodes contain immediates, floats, internal PIDs, local references,
+small Direct Flat maps and byte-aligned inline binaries may cross scheduler
+boundaries in a compact `PortableSmallMessage` carrier. Scalar immediates and
+immediate pairs stay inline without allocation; wider small graphs use one
+box and install without Fragment manifest tables. Maps admit at most eight
+pairs and require a Direct keys tuple, except the empty map's intrinsic empty
+tuple. Literal keys tuples retain the ordinary literal-aware copy path.
+The tree carries at most 64 binary bytes and preserves exact semantic copy
+pricing separately from physical storage. Aliased graphs, larger values,
+leased binaries, resources and external identities use the ordinary Fragment
+session. Same-VM `OwnedTermCohort` imports of up to four roles
 use the same nonmoving Young-tail installer before complete-root replacement.
 Under a live `YoungCursor`, persistent and owned Fragment
 tuples whose elements are all immediates copy in one flat pass without frame
