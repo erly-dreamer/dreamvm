@@ -462,6 +462,12 @@ resumes its original continuation after the final busy/explicit hold clears.
 Explicit suspension pauses the receive deadline and direct-PID recipient BIF
 timers. Remaining durations survive nested holds and suspender exit; fired or
 canceled entries cannot revive. A selected timeout cannot be undone by rearm.
+Scalar timeout recipes build directly in a fitting receiver young tail even
+when ingress supplies an incoming graph-copy allocation hint. That hint does
+not select placement for receiver-owned recipes. Capacity and priority misses
+retain ordinary complete-root construction, and encode-fence refusal retains
+the original boxed recipe for retry.
+
 `infinity` retains accepted-wait classification without a wheel entry. Matching
 receive or timeout clears that state. Name-addressed timers keep fire-time name
 lookup and do not join the recipient's paused cohort.

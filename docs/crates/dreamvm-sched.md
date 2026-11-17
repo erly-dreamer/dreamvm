@@ -223,6 +223,10 @@ Receipts follow completed work through retries. Yielding BIF budget exhaustion
 charges its logical work before surrendering physical allowance; private
 service slices retain anti-spin bounds. A successful process-BIF return or
 message removal honors the existing GC-desired yield before further bytecode.
+Selected timer-reference construction attempts the physical young tail even
+with sticky pressure. Only a capacity miss admits the complete root inventory;
+the completed process-BIF return retains the same GC-desired yield.
+
 
 A selected distributed-spawn abandonment retains its original completion
 across prepublication refusal. Its source retirement is a Service boundary:

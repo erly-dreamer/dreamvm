@@ -53,7 +53,12 @@ primitives do not themselves activate suspension or change process ownership.
 A recipient timer may carry one weak, purpose-specific active-membership
 retirement capability. Cancellation and committed expiry invoke it only after
 removing the exact wheel entry. It removes active membership in the original
-recipient cohort, never a paused payload. Taking an entry for suspension does
+recipient cohort, never a paused payload.
+Selected insertion accepts the preadmitted weak capability in that original
+map insertion. Bounded cancellation checks the remaining duration through the
+same occupied entry before removal; an oversized result preserves the timer
+and recipient membership for allocating result preparation.
+Taking an entry for suspension does
 not invoke retirement. The wheel owns no strong process or cohort reference.
 Paused entries retain their original insertion sequence so the suspend owner
 can order a complete equal-deadline rearm before publication.

@@ -472,6 +472,60 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure;
 
         let now = dreamvm_timer::now_ms();
+        if cancel {
+            task.interp
+                .prepare_direct_process_bif_return_immediate(&call)?;
+            let ok = if info {
+                None
+            } else {
+                let atom = self
+                    .context
+                    .state
+                    .atom_table()
+                    .intern("ok")
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                task.interp
+                    .prepare_direct_process_bif_return_atom(heap_scope, &call, &atom)?;
+                Some(atom)
+            };
+            let maximum = if info {
+                dreamvm_term::fixnum::FIXNUM_MAX as u64
+            } else {
+                u64::MAX
+            };
+            if let Ok(remaining) = self
+                .context
+                .state
+                .timers_mut()
+                .cancel_up_to(&reference, now, maximum)
+            {
+                match (info, remaining) {
+                    (true, Some(ms)) => task
+                        .interp
+                        .finish_direct_process_bif_return_small(heap_scope, call, ms as i64)
+                        .expect("prevalidated Small timer cancellation return"),
+                    (true, None) => {
+                        let atom = self
+                            .context
+                            .state
+                            .atom_table()
+                            .intern("false")
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        task.interp
+                            .finish_direct_process_bif_return_atom(heap_scope, call, &atom)?;
+                    }
+                    (false, _) => task
+                        .interp
+                        .finish_direct_process_bif_return_atom(
+                            heap_scope,
+                            call,
+                            &ok.expect("prepared ok atom"),
+                        )
+                        .expect("prevalidated atom timer cancellation return"),
+                }
+                return Ok(RunningSelectedProcessBifSettlement::Continue);
+            }
+        }
         let remaining = self.context.state.timers().read(&reference, now);
         match (info, remaining) {
             (false, _) | (true, None) => {
@@ -707,11 +761,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_timer::SelectedTimerDestination::Name(_) => false,
         };
         let prepared = (|| {
-            if self_target {
-                self.process_mut()
-                    .prepare_recipient_bif_timer()
-                    .map_err(|()| Failure::TerminalInstall)?;
-            }
+            let held = self_target
+                && (self.process().is_suspended() || self.process().has_suspension_timer_custody());
+            let retirement = if self_target {
+                Some(
+                    self.process_mut()
+                        .prepare_recipient_bif_timer()
+                        .map_err(|()| Failure::TerminalInstall)?,
+                )
+            } else {
+                None
+            };
             self.context
                 .state
                 .reserve_selected_timer_insertion()
@@ -738,10 +798,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             // Wheel references have three identity words and occupy three
             // physical words in the local reference cursor representation.
             let build = (|| {
-                if !dreamvm_gc::young_alloc_pressure()
-                    && let Some(built) = heap_scope
-                        .with_young_built_term(3, 0, |cursor| cursor.alloc_reference(&timer_ref))
-                        .map_err(|_| Failure::TerminalInstall)?
+                if let Some(built) = heap_scope
+                    .with_young_built_term(3, 0, |cursor| cursor.alloc_reference(&timer_ref))
+                    .map_err(|_| Failure::TerminalInstall)?
                 {
                     return Ok(RunningResidentStatelessBuild {
                         built,
@@ -780,13 +839,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return Err(failure);
                 }
             };
-            if let Err((_reference, _destination, payload)) =
-                self.context.state.commit_selected_timer_message(
+            if let Err((_reference, _destination, payload)) = self
+                .context
+                .state
+                .commit_selected_timer_message_with_recipient(
                     timer_ref.clone(),
                     request.deadline,
                     request.destination,
                     payload,
                     request.kind,
+                    if held { None } else { retirement },
                 )
             {
                 report_running_resident_stateless_build_retirement(
@@ -801,8 +863,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             if self_target {
                 // Match RecipientTimerArm: suspension custody can outlive the
                 // final suspender until its timer-resume service has completed.
-                let held =
-                    self.process().is_suspended() || self.process().has_suspension_timer_custody();
                 let entry = if held {
                     let pid = self.process().pid.clone();
                     dreamvm_process::ResidentBifTimer::Paused(
@@ -817,15 +877,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         wheel: self.context.state.timers_mut().retirement_receipt(),
                     }
                 };
-                let retirement = self
-                    .process_mut()
+                self.process_mut()
                     .commit_recipient_bif_timer(timer_ref.clone(), entry);
-                if !held {
-                    self.context
-                        .state
-                        .timers_mut()
-                        .attach_recipient_retirement(&timer_ref, retirement);
-                }
             }
             Ok(build)
         })();

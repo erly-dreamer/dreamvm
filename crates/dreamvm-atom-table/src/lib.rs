@@ -343,6 +343,7 @@ pub struct AtomTable {
     cached_ok: std::sync::OnceLock<AtomIndex>,
     cached_error: std::sync::OnceLock<AtomIndex>,
     cached_undefined: std::sync::OnceLock<AtomIndex>,
+    cached_timeout: std::sync::OnceLock<AtomIndex>,
 }
 
 impl AtomTable {
@@ -360,6 +361,7 @@ impl AtomTable {
             cached_ok,
             cached_error,
             cached_undefined,
+            cached_timeout,
         } = self;
         let _: *const Box<[Shard]> = shards;
         let _: &Option<AccountingContext> = accounting;
@@ -371,6 +373,7 @@ impl AtomTable {
         let _: &std::sync::OnceLock<AtomIndex> = cached_ok;
         let _: &std::sync::OnceLock<AtomIndex> = cached_error;
         let _: &std::sync::OnceLock<AtomIndex> = cached_undefined;
+        let _: &std::sync::OnceLock<AtomIndex> = cached_timeout;
         let _: fn(&Shard) = Shard::assert_gc_field_contract;
     }
 
@@ -382,6 +385,7 @@ impl AtomTable {
             "ok" => Some(&self.cached_ok),
             "error" => Some(&self.cached_error),
             "undefined" => Some(&self.cached_undefined),
+            "timeout" => Some(&self.cached_timeout),
             _ => None,
         }
     }
@@ -446,6 +450,7 @@ impl AtomTable {
                 cached_ok: std::sync::OnceLock::new(),
                 cached_error: std::sync::OnceLock::new(),
                 cached_undefined: std::sync::OnceLock::new(),
+                cached_timeout: std::sync::OnceLock::new(),
             })
         })
     }

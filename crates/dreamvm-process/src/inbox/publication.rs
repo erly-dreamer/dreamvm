@@ -1821,7 +1821,10 @@ impl PrevalidatedResidentInboxPublication {
                 }
             }
             ResidentStagedMessageSource::NativeRecipe(recipe) => 'install_recipe: {
-                if !priority && incoming_message_allocation.is_none() {
+                // These recipes construct receiver-owned values. The incoming
+                // graph-copy hint does not require a moving root admission
+                // when their original nonmoving cursor already fits.
+                if !priority {
                     match recipe.try_build_young_timeout(heap, atoms) {
                         Ok(Some(built)) => {
                             built.publish_into(&mut payload);
@@ -5859,7 +5862,14 @@ mod routed_fragment_tests {
 
     #[test]
     fn inbox_timeout_installs_scalars_directly_and_keeps_capacity_and_priority_fallbacks() {
-        for (warm, priority) in [(true, false), (false, false), (true, true)] {
+        for (warm, priority, live_allocation) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+            (false, false, true),
+            (true, true, true),
+        ] {
             for (index, message) in [
                 OwnedTerm::portable_nil(),
                 OwnedTerm::portable_empty_tuple(),
@@ -5906,8 +5916,13 @@ mod routed_fragment_tests {
                     .unwrap();
                 let admissions = Cell::new(0);
                 let committed = heap.with_term_scope(|mut scope| {
+                    let incoming = if live_allocation {
+                        scope.incoming_message_allocation(true, 0)
+                    } else {
+                        None
+                    };
                     prepared
-                        .install_for_scheduler_terminal(&mut scope, lease, None, &atoms, |_| {
+                        .install_for_scheduler_terminal(&mut scope, lease, incoming, &atoms, |_| {
                             admissions.set(admissions.get() + 1);
                             Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0))
                         })

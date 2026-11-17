@@ -13821,7 +13821,9 @@ impl Process {
     /// Admit one exact recipient timer slot before any wheel publication.
     #[doc(hidden)]
     #[allow(clippy::result_unit_err)]
-    pub fn prepare_recipient_bif_timer(&mut self) -> Result<(), ()> {
+    pub fn prepare_recipient_bif_timer(
+        &mut self,
+    ) -> Result<std::sync::Weak<dyn dreamvm_timer::RecipientTimerRetirement>, ()> {
         if self.rare.is_none() {
             self.rare =
                 Some(ProcessRareStateBox::try_new(self.identity_domain.clone()).map_err(|_| ())?);
@@ -13839,16 +13841,26 @@ impl Process {
             .expect("recipient timer cohort lock")
             .timers
             .try_reserve(1)
-            .map_err(|_| ())
+            .map_err(|_| ())?;
+        Ok(self.recipient_bif_timer_retirement())
+    }
+
+    /// Borrow weak retirement from the original preadmitted timer cohort.
+    #[doc(hidden)]
+    pub fn recipient_bif_timer_retirement(
+        &self,
+    ) -> std::sync::Weak<dyn dreamvm_timer::RecipientTimerRetirement> {
+        let cohort = self
+            .rare_opt()
+            .and_then(|rare| rare.recipient_bif_timers.as_ref())
+            .expect("prepared timer cohort");
+        let owner = Arc::downgrade(cohort);
+        owner
     }
 
     /// Commit an admitted timer slot under the same original recipient.
     #[doc(hidden)]
-    pub fn commit_recipient_bif_timer(
-        &mut self,
-        reference: DreamRef,
-        timer: ResidentBifTimer,
-    ) -> std::sync::Weak<dyn dreamvm_timer::RecipientTimerRetirement> {
+    pub fn commit_recipient_bif_timer(&mut self, reference: DreamRef, timer: ResidentBifTimer) {
         let cohort = &self
             .rare
             .as_deref_mut()
@@ -13868,8 +13880,6 @@ impl Process {
         );
         entries.paused += usize::from(paused);
         drop(entries);
-        let owner: Arc<dyn dreamvm_timer::RecipientTimerRetirement> = Arc::clone(cohort) as Arc<_>;
-        Arc::downgrade(&owner)
     }
 
     /// Observe an unfired original receive deadline and its moved-home receipt.

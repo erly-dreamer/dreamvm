@@ -1630,6 +1630,23 @@ impl ProcessImpl {
         scope
             .atom(atom)
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        self.validate_direct_process_bif_immediate_destination(call)
+    }
+
+    /// Validate a rootless immediate terminal before an irreversible effect.
+    #[doc(hidden)]
+    pub fn prepare_direct_process_bif_return_immediate(
+        &self,
+        call: &ResidentProcessBifCall,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_direct_process_bif_call(call)?;
+        self.validate_direct_process_bif_immediate_destination(call)
+    }
+
+    fn validate_direct_process_bif_immediate_destination(
+        &self,
+        call: &ResidentProcessBifCall,
+    ) -> Result<(), ResidentStatelessBifFailure> {
         match call.prepared_destination {
             ResidentOperandDestination::X { required_len, .. }
                 if self.x_regs.capacity() < required_len =>

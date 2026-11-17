@@ -2517,7 +2517,8 @@ pub fn rearm_recipient_timers(owner: &mut impl ResidentOwner, pid: &Pid) -> Resu
                 process.commit_recipient_bif_timer(
                     reference.clone(),
                     crate::ResidentBifTimer::Active { wheel },
-                )
+                );
+                process.recipient_bif_timer_retirement()
             })
             .expect("original recipient survives local timer rearm");
         owner
@@ -13462,6 +13463,35 @@ impl ProcessState {
     > {
         self.timers
             .commit_selected_message(timer_ref, deadline, destination, payload, kind)
+    }
+
+    /// Commit a selected message with its original weak recipient capability.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn commit_selected_timer_message_with_recipient(
+        &mut self,
+        timer_ref: DreamRef,
+        deadline: u64,
+        destination: dreamvm_timer::SelectedTimerDestination,
+        payload: dreamvm_timer::SelectedTimerMessage,
+        kind: dreamvm_timer::DeliveryKind,
+        recipient: Option<std::sync::Weak<dyn dreamvm_timer::RecipientTimerRetirement>>,
+    ) -> Result<
+        (),
+        (
+            DreamRef,
+            dreamvm_timer::SelectedTimerDestination,
+            dreamvm_timer::SelectedTimerMessage,
+        ),
+    > {
+        self.timers.commit_selected_message_with_recipient(
+            timer_ref,
+            deadline,
+            destination,
+            payload,
+            kind,
+            recipient,
+        )
     }
 
     /// Remove and return every scheduler-local timer due at `now`.

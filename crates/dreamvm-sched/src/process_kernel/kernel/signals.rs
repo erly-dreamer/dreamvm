@@ -4803,7 +4803,7 @@ impl ProcessKernel {
                             }
                             continue;
                         }
-                        if admitted == Some(Err(()))
+                        if admitted.as_ref().is_some_and(|result| result.is_err())
                             || self.state.reserve_selected_timer_insertion().is_err()
                         {
                             ack.complete(SelectedTimerArmResult::SystemLimit);
@@ -4812,6 +4812,14 @@ impl ProcessKernel {
                             }
                             continue;
                         }
+                        let retirement = admitted
+                            .expect("live timer recipient")
+                            .expect("admitted timer cohort");
+                        let held = self
+                            .with_resident(pid, |process| {
+                                process.is_suspended() || process.has_suspension_timer_custody()
+                            })
+                            .unwrap_or(false);
                         let reference = self.state.reserve_selected_timer_ref();
                         let payload = match build_selected_timer_payload(
                             &self.state,
@@ -4826,12 +4834,13 @@ impl ProcessKernel {
                             }
                         };
                         if let Err((_reference, _destination, payload)) =
-                            self.state.commit_selected_timer_message(
+                            self.state.commit_selected_timer_message_with_recipient(
                                 reference.clone(),
                                 deadline,
                                 dreamvm_timer::SelectedTimerDestination::Pid(pid.clone()),
                                 payload,
                                 kind,
+                                (!held).then_some(retirement),
                             )
                         {
                             ack.complete(SelectedTimerArmResult::SystemLimit);
@@ -4840,11 +4849,6 @@ impl ProcessKernel {
                             }
                             continue;
                         }
-                        let held = self
-                            .with_resident(pid, |process| {
-                                process.is_suspended() || process.has_suspension_timer_custody()
-                            })
-                            .unwrap_or(false);
                         let entry = if held {
                             dreamvm_process::ResidentBifTimer::Paused(
                                 self.state
@@ -4861,16 +4865,10 @@ impl ProcessKernel {
                                 wheel: self.state.timers_mut().retirement_receipt(),
                             }
                         };
-                        let retirement = self
-                            .with_rescheduled_resident_mut(pid, |process| {
-                                process.commit_recipient_bif_timer(reference.clone(), entry)
-                            })
-                            .expect("the original timer recipient retains its admitted slot");
-                        if !held {
-                            self.state
-                                .timers_mut()
-                                .attach_recipient_retirement(&reference, retirement);
-                        }
+                        self.with_rescheduled_resident_mut(pid, |process| {
+                            process.commit_recipient_bif_timer(reference.clone(), entry)
+                        })
+                        .expect("the original timer recipient retains its admitted slot");
                         ack.complete(SelectedTimerArmResult::Armed(reference));
                     }
                 }

@@ -148,6 +148,40 @@ mod selected_tests {
     }
 
     #[test]
+    fn bounded_cancel_preserves_refusal_and_retires_once_after_acceptance() {
+        #[derive(Debug, Default)]
+        struct Retirement(std::sync::atomic::AtomicUsize);
+        impl RecipientTimerRetirement for Retirement {
+            fn retire_active_timer(&self, _: &Ref) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let mut wheel = timer_wheel();
+        let destination = wheel.identity_domain.mint_pid(13, 0).unwrap();
+        let reference = wheel.reserve_selected_ref();
+        wheel.reserve_selected_insertion().unwrap();
+        let retirement = Arc::new(Retirement::default());
+        let erased: Arc<dyn RecipientTimerRetirement> = retirement.clone();
+        wheel
+            .commit_selected_message_with_recipient(
+                reference.clone(),
+                100,
+                SelectedTimerDestination::Pid(destination),
+                SelectedTimerMessage::Term(OwnedTerm::portable_small(47).unwrap()),
+                DeliveryKind::Bare,
+                Some(Arc::downgrade(&erased)),
+            )
+            .unwrap();
+        assert_eq!(wheel.cancel_up_to(&reference, 10, 89), Err(90));
+        assert_eq!(wheel.read(&reference, 10), Some(90));
+        assert_eq!(retirement.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(wheel.cancel_up_to(&reference, 10, 90), Ok(Some(90)));
+        assert_eq!(wheel.cancel_up_to(&reference, 10, 90), Ok(None));
+        assert!(wheel.take_next_expired(100).is_none());
+        assert_eq!(retirement.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn selected_cancel_removes_the_owned_timer_before_expiry() {
         let mut wheel = timer_wheel();
         wheel.set_arming_home(3);
@@ -924,6 +958,7 @@ impl TimerWheel {
             paused.destination,
             paused.payload,
             paused.kind,
+            None,
         );
         Ok(reference)
     }
@@ -967,6 +1002,29 @@ impl TimerWheel {
         payload: SelectedTimerMessage,
         kind: DeliveryKind,
     ) -> Result<(), (Ref, SelectedTimerDestination, SelectedTimerMessage)> {
+        self.commit_selected_message_with_recipient(
+            timer_ref,
+            deadline,
+            destination,
+            payload,
+            kind,
+            None,
+        )
+    }
+
+    /// Install a selected message with its preadmitted recipient retirement.
+    /// The weak capability becomes observable only with this wheel entry.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn commit_selected_message_with_recipient(
+        &mut self,
+        timer_ref: Ref,
+        deadline: u64,
+        destination: SelectedTimerDestination,
+        payload: SelectedTimerMessage,
+        kind: DeliveryKind,
+        recipient: Option<Weak<dyn RecipientTimerRetirement>>,
+    ) -> Result<(), (Ref, SelectedTimerDestination, SelectedTimerMessage)> {
         if timer_ref.local_parts(&self.identity_domain).is_none()
             || !matches!(kind, DeliveryKind::Wrapped | DeliveryKind::Bare)
             || self.entries.capacity() == self.entries.len()
@@ -981,6 +1039,7 @@ impl TimerWheel {
             destination,
             Some(SelectedTimerPayload::new(payload)),
             kind,
+            recipient,
         );
         Ok(())
     }
@@ -1012,6 +1071,7 @@ impl TimerWheel {
             SelectedTimerDestination::Pid(resident),
             None,
             kind,
+            None,
         );
         Ok(())
     }
@@ -1041,6 +1101,7 @@ impl TimerWheel {
             SelectedTimerDestination::Pid(resident),
             None,
             kind,
+            None,
         );
         timer_ref
     }
@@ -1052,6 +1113,7 @@ impl TimerWheel {
         destination: SelectedTimerDestination,
         payload: Option<SelectedTimerPayload>,
         kind: DeliveryKind,
+        recipient: Option<Weak<dyn RecipientTimerRetirement>>,
     ) {
         let seq = self.seq;
         self.seq = self
@@ -1066,7 +1128,7 @@ impl TimerWheel {
                 deadline,
                 kind,
                 seq,
-                recipient: None,
+                recipient,
             },
         );
         self.heap.push(Reverse(HeapSlot {
@@ -1104,6 +1166,32 @@ impl TimerWheel {
         drop(live);
         self.compact_stale_slots();
         Some(left)
+    }
+
+    /// Cancel only when the remaining duration fits a preadmitted result.
+    ///
+    /// # Errors
+    /// Returns the remaining duration unchanged when it exceeds `maximum`.
+    /// Neither the entry nor recipient membership changes on that refusal.
+    #[doc(hidden)]
+    pub fn cancel_up_to(&mut self, r: &Ref, now: u64, maximum: u64) -> Result<Option<u64>, u64> {
+        if r.local_parts(&self.identity_domain).is_none() {
+            return Ok(None);
+        }
+        let hashbrown::hash_map::EntryRef::Occupied(entry) = self.entries.entry_ref(r) else {
+            return Ok(None);
+        };
+        let remaining = entry.get().deadline.saturating_sub(now);
+        if remaining > maximum {
+            return Err(remaining);
+        }
+        let live = entry.remove();
+        if let Some(recipient) = live.recipient.as_ref().and_then(Weak::upgrade) {
+            recipient.retire_active_timer(r);
+        }
+        drop(live);
+        self.compact_stale_slots();
+        Ok(Some(remaining))
     }
 
     /// Rebuild the heap from the live entries when tombstones outnumber them.
