@@ -18627,7 +18627,10 @@ mod immediate_service_wake_tests {
                     },
                     SpawnOpts::default(),
                 );
-                while !matches!(scheduler.run_one(), crate::RunResult::Waiting(ref pid) if pid == &target) {}
+                let waiting = (0..32).any(|_| {
+                    matches!(scheduler.run_one(), crate::RunResult::Waiting(ref pid) if pid == &target)
+                });
+                assert!(waiting, "the receiver parks before its retained receipt is installed");
                 let before = scheduler.kernel.with_resident_mut(&target, |process| {
                     // The real postpublication-panic regression establishes
                     // this state: the alias is already converted, its Action
