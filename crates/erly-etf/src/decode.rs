@@ -149,9 +149,9 @@ enum DecodeStep {
         frame: BuildFrame,
         request: Request,
     },
-    /// A tail-position `LIST_EXT` continued the open list: no frame is
-    /// pushed and the next request is already the continued list's next
-    /// element (or its tail when the segment declared no elements).
+    /// No frame is pushed: the next request is the open list's next
+    /// element. A tail-position `LIST_EXT` continues that list, and a
+    /// zero-length segment in any position passes its tail term through.
     Continue(Request),
 }
 
