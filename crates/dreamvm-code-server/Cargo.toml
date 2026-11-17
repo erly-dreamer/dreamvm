@@ -6,10 +6,6 @@ publish.workspace = true
 license.workspace = true
 description = "BEAM code paths, module loading, versioning, purge, and boot scripts for DREAM"
 
-[features]
-# Private packed-fetch comparison; enable directly on this crate.
-typed-packed-opcode = []
-
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }

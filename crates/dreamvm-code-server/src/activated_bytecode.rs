@@ -327,18 +327,7 @@ pub struct PackedMakeFun3 {
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 #[repr(transparent)]
-#[cfg(not(feature = "typed-packed-opcode"))]
 pub struct PackedInsn(u64);
-
-/// An eight-byte runtime instruction with its compiler-proven opcode.
-#[doc(hidden)]
-#[derive(Clone, Copy)]
-#[repr(C, align(8))]
-#[cfg(feature = "typed-packed-opcode")]
-pub struct PackedInsn {
-    opcode: PackedOpcode,
-    payload: [u8; 7],
-}
 
 const _: () = {
     assert!(core::mem::size_of::<PackedInsn>() == 8);
@@ -437,43 +426,22 @@ const _: () = {
 impl PackedInsn {
     #[inline(always)]
     const fn from_parts(opcode: PackedOpcode, high_bits: u64) -> Self {
-        #[cfg(not(feature = "typed-packed-opcode"))]
-        {
-            Self((high_bits & !0xff_u64) | (opcode as u64))
-        }
-        #[cfg(feature = "typed-packed-opcode")]
-        {
-            let bytes = high_bits.to_le_bytes();
-            Self {
-                opcode,
-                payload: [
-                    bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-                ],
-            }
-        }
+        Self((high_bits & !0xff_u64) | (opcode as u64))
     }
 
     #[inline(always)]
     const fn cold() -> Self {
-        Self::from_parts(PackedOpcode::ColdIr, 0)
+        Self(0)
     }
 
     #[inline(always)]
     const fn bits(self) -> u64 {
-        #[cfg(not(feature = "typed-packed-opcode"))]
-        {
-            self.0
-        }
-        #[cfg(feature = "typed-packed-opcode")]
-        {
-            let [a, b, c, d, e, f, g] = self.payload;
-            u64::from_le_bytes([self.opcode as u8, a, b, c, d, e, f, g])
-        }
+        self.0
     }
 
     #[inline(always)]
     const fn or_high_bits(self, high_bits: u64) -> Self {
-        Self::from_parts(self.opcode(), self.bits() | (high_bits & !0xff_u64))
+        Self(self.0 | (high_bits & !0xff_u64))
     }
 
     fn registers(opcode: PackedOpcode, source: u16, destination: u16) -> Self {
@@ -596,14 +564,7 @@ impl PackedInsn {
     #[must_use]
     #[inline(always)]
     pub const fn opcode(self) -> PackedOpcode {
-        #[cfg(not(feature = "typed-packed-opcode"))]
-        {
-            PackedOpcode::from_byte(self.0 as u8)
-        }
-        #[cfg(feature = "typed-packed-opcode")]
-        {
-            self.opcode
-        }
+        PackedOpcode::from_byte(self.0 as u8)
     }
 
     /// Source register index for a register move.
