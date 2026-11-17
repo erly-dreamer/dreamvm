@@ -3588,6 +3588,38 @@ impl ProcessKernel {
                 }
             }
 
+            // New BEAM folds have no retained owner that can block an earlier
+            // control admission. Reuse the original fold before native-only
+            // service probes. Retained/trace holders keep the original order.
+            #[cfg(feature = "beam")]
+            let fold_already_probed = beam_owner
+                && self
+                    .with_resident(pid, |process| {
+                        !process.has_selected_receive_trace_holder()
+                            && process.resident_signal_fold_request().is_none()
+                    })
+                    .unwrap_or(false);
+            #[cfg(not(feature = "beam"))]
+            let fold_already_probed = false;
+            if fold_already_probed {
+                match self.drive_next_selected_signal_fold(pid, &resident_pid) {
+                    SelectedSignalFoldService::Absent => {}
+                    SelectedSignalFoldService::Retry => break,
+                    SelectedSignalFoldService::Progressed => {
+                        progressed = true;
+                        #[cfg(feature = "beam")]
+                        if let Some(progress) = service_progress.as_deref_mut() {
+                            *progress = true;
+                        }
+                        continue;
+                    }
+                    SelectedSignalFoldService::Exited => {
+                        progressed = true;
+                        break;
+                    }
+                }
+            }
+
             #[cfg(feature = "beam")]
             if allow_selected_system_task_service
                 && matches!(
@@ -3878,7 +3910,11 @@ impl ProcessKernel {
                 break;
             }
 
-            match self.drive_next_selected_signal_fold(pid, &resident_pid) {
+            match if fold_already_probed {
+                SelectedSignalFoldService::Absent
+            } else {
+                self.drive_next_selected_signal_fold(pid, &resident_pid)
+            } {
                 SelectedSignalFoldService::Absent => {}
                 SelectedSignalFoldService::Retry => break,
                 SelectedSignalFoldService::Progressed => {

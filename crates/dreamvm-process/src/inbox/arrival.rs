@@ -2527,6 +2527,24 @@ impl GuardedResidentStagedFront<'_> {
         )
     }
 
+    /// Whether this front is a scalar relationship with no trace or mailbox
+    /// configuration effect. Its original signal fold still owns accounting.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn is_scalar_relationship(&self) -> bool {
+        matches!(self.entry.as_ref(), Some(StagedEntry::Signal(signal))
+            if matches!(&signal.0, StagedSignalKind::Monitor { .. } | StagedSignalKind::Demonitor { .. }))
+    }
+
+    /// Whether a following message needs only bounded plain-message import.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn is_plain_portable_small_message(&self) -> bool {
+        matches!(self.entry.as_ref(), Some(StagedEntry::ResidentMessage(message))
+            if !message.priority && matches!(message.token, ResidentStagedSeqTrace::Reset)
+                && matches!(message.source, ResidentStagedMessageSource::PortableSmall(_)))
+    }
+
     /// Whether this FIFO front names the exact receiver-local copied row.
     /// The weak Inbox brand and slot generation remain observations only.
     #[must_use]

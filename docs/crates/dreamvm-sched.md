@@ -43,7 +43,14 @@ borrows before lease settlement.
 Ordinary parked BEAM signal service qualifies absent special obligations from
 one unchanged Store body, then shares the original fold and post-fold wake
 policy with retained service. Required-prefix and retained continuation work
-keeps its prior path. Idle trap queries examine owned states before qualifying matching residents;
+keeps its prior path. One scalar monitor or demonitor and one following plain
+bounded message may enter Inbox together. The original signal fold retains
+FIFO order and raw reduction receipts. A following-front refusal restores that
+source and services the accepted scalar before retry; accumulated retirement
+incidents remain with that boundary. Priority and trace work retain their
+original paths. New BEAM signal folds run before unrelated native service
+probes; trace holders and retained fold retries preserve their original order.
+Idle trap queries examine owned states before qualifying matching residents;
 they allocate no PID snapshot and retain the same live-route checks.
 
 The default `beam` feature includes the interpreter, loader, code server, ETS,

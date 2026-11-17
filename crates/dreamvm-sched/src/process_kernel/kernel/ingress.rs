@@ -468,6 +468,15 @@ impl ProcessKernel {
             };
         }
 
+        // One scalar relationship and its following bounded message may enter
+        // together. Both stay ordered in Inbox for the original signal fold.
+        let scalar_pair_allowed = matches!(intent, ResidentStagedDrainIntent::Service)
+            && self
+                .residents
+                .ordinary_beam_signal_wakeup(target, true)
+                .ok()
+                .flatten()
+                .is_some();
         loop {
             let action_owned = self
                 .residents
@@ -487,6 +496,8 @@ impl ProcessKernel {
                     };
                     let atom_table = state.atom_table();
                     let term_lease = state.term_domain_lease();
+                    let mut scalar_pair_deferred = false;
+                    let mut paired_retirement_incident = false;
                     let transaction = match kind {
                     ResidentExecutionKind::Beam => lease
                         .with_active_beam(|scope| {
@@ -587,6 +598,16 @@ impl ProcessKernel {
                                         retirement_incident,
                                     };
                                 };
+                                if scalar_pair_deferred && !front.is_plain_portable_small_message() {
+                                    resident.process_mut().restore_arrival_owner_claim(front.restore_and_take_owner_claim());
+                                    break ResidentStagedDrainTransaction::SignalBoundary { retirement_incident };
+                                }
+                                let defer_scalar = scalar_pair_allowed
+                                    && !scalar_pair_deferred
+                                    && front.is_scalar_relationship()
+                                    && !resident.process().has_pending_signals()
+                                    && resident.process().flags.effective_trace_flags()
+                                        & dreamvm_trace::flags::TRACE_RECEIVE == 0;
                                 let routes = match prepare_selected_receive_trace_routes_for_drain(
                                     intent,
                                     receive_vm.as_deref(),
@@ -604,6 +625,7 @@ impl ProcessKernel {
                                         || resident.required_inbox_prefix_folds_signals())
                                     && front
                                     .is_signal()
+                                    && !defer_scalar
                                     && !matches!(
                                         resident.process().status,
                                         ProcessStatus::Exiting(_) | ProcessStatus::Exited
@@ -699,6 +721,10 @@ impl ProcessKernel {
                                     resident.process_mut().restore_arrival_owner_claim(owner);
                                     break ResidentStagedDrainTransaction::Parked;
                                 }
+                                if scalar_pair_deferred && transaction.requires_priority_marker_count_storage() {
+                                    resident.process_mut().restore_arrival_owner_claim(transaction.restore_and_take_owner_claim());
+                                    break ResidentStagedDrainTransaction::SignalBoundary { retirement_incident };
+                                }
                                 let publication = transaction.take_publication();
                                 let incoming_message_allocation =
                                     publication.message_data_mode().and_then(|mode| heap_scope.incoming_message_allocation(!mode.is_off_heap(), task.interp.stack_words));
@@ -743,6 +769,7 @@ impl ProcessKernel {
                                             obsolete_failure,
                                         )
                                         .is_err();
+                                        paired_retirement_incident = retirement_incident;
                                         if let Some(receive_trace) = receive_trace {
                                             resident.process_mut().install_selected_receive_trace_holder(receive_trace);
                                             let owner = transaction.commit_and_take_owner_claim();
@@ -752,7 +779,7 @@ impl ProcessKernel {
                                             resident.process_mut().restore_arrival_owner_claim(owner);
                                             break ResidentStagedDrainTransaction::Parked;
                                         }
-                                        if signal_boundary {
+                                        if signal_boundary || scalar_pair_deferred {
                                             let owner = transaction.commit_and_take_owner_claim();
                                             if matches!(intent, ResidentStagedDrainIntent::RequiredInboxPrefix) {
                                                 resident.commit_required_inbox_prefix_front(append);
@@ -774,6 +801,7 @@ impl ProcessKernel {
                                             };
                                         }
                                         transaction.commit();
+                                        scalar_pair_deferred |= defer_scalar;
                                         if matches!(intent, ResidentStagedDrainIntent::RequiredInboxPrefix) {
                                             resident.commit_required_inbox_prefix_front(append);
                                         }
@@ -1055,6 +1083,19 @@ impl ProcessKernel {
                     | ResidentExecutionKind::RustHost
                     | ResidentExecutionKind::PendingSpawn => unreachable!(),
                 };
+                    let transaction = if scalar_pair_deferred
+                        && matches!(transaction,
+                        ResidentStagedDrainTransaction::Parked
+                        | ResidentStagedDrainTransaction::MessageQueueDataConversionRequired)
+                    {
+                        // The following source is restored, but the already accepted
+                        // scalar must settle before retrying that source's admission.
+                        ResidentStagedDrainTransaction::SignalBoundary {
+                            retirement_incident: paired_retirement_incident,
+                        }
+                    } else {
+                        transaction
+                    };
                     finish_selected_staged_action_lease(lease, kind, &transaction, action_owned)
                         .expect("one staged action consumes its exact lease disposition");
                     transaction
@@ -2978,6 +3019,83 @@ mod self_signal_drain_tests {
 
         scheduler.kernel.residents.claim_current_thread().unwrap();
         (scheduler, pid)
+    }
+
+    #[test]
+    fn scalar_monitor_and_plain_message_share_intake_before_original_fold() {
+        let (mut scheduler, pid) = receiver();
+        let observer = scheduler.kernel.spawn_resident(SpawnOpts::default());
+        let reference = scheduler.kernel.state.mint_ref();
+        let small = {
+            let term_lease = scheduler.kernel.state.term_domain_lease();
+            let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            let small = lease
+                .with_active_beam(|scope| {
+                    let (_, heap, _, _) = scope.into_parts();
+                    let word = heap.small(73).unwrap();
+                    heap.try_detach_portable_small_message(term_lease, word)
+                        .unwrap()
+                })
+                .unwrap();
+            lease.restore_origin().unwrap();
+            small
+        };
+        let message = dreamvm_process::ResidentStagedMessage::from_portable_small(
+            small,
+            false,
+            dreamvm_resources::SelectedMessageFrom::Process(observer.clone()),
+        );
+        scheduler.kernel.with_resident_owner(|owner| {
+            let mut delivery = owner
+                .state
+                .prepare_resident_delivery_route(&pid)
+                .unwrap()
+                .unwrap()
+                .prepare_user_message(message)
+                .unwrap();
+            delivery
+                .prepend_process_monitor(reference.clone(), observer.clone(), None)
+                .unwrap();
+            assert!(matches!(
+                dreamvm_process::commit_prepared_resident_delivery_recover(owner, delivery),
+                Ok(Ok(true))
+            ));
+        });
+        assert!(matches!(
+            scheduler
+                .kernel
+                .drain_selected_resident_staging_with_intent(
+                    &pid,
+                    None,
+                    ResidentStagedDrainIntent::Service,
+                    None,
+                    None
+                ),
+            ResidentStagedDrainOutcome::SignalBoundary {
+                retirement_incident: false
+            }
+        ));
+        assert!(
+            !scheduler.kernel.resident_has_staged_ingress(&pid),
+            "the plain suffix enters during the monitor's original intake"
+        );
+        scheduler.kernel.with_resident(&pid, |process| {
+            assert!(!process.inbox.message_is_empty());
+            assert!(matches!(process.inbox.signal_iter().next(), Some(dreamvm_process::Signal::Monitor { ref_id, .. }) if ref_id == &reference));
+        }).unwrap();
+        assert!(
+            scheduler
+                .kernel
+                .drain_native_process_signals_without_service(&pid)
+        );
+        assert!(scheduler.kernel.complete_required_inbox_prefix(&pid));
+        scheduler
+            .kernel
+            .with_resident(&pid, |process| {
+                assert!(!process.has_pending_signals());
+                assert!(!process.inbox.message_is_empty());
+            })
+            .unwrap();
     }
 
     #[test]
