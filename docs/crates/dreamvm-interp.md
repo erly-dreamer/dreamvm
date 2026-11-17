@@ -97,19 +97,15 @@ errors, destination classification, fitting publication, retained refusal and
 result completion remain shared with ordinary dispatch. Ports, registered
 names, magic references and retained sends keep their existing intercept
 entry. The original call cost, option work and copy receipt settle once before
-the canonical instruction postlude. A successful body can retain the exact
-module and heap loan for the next packed instruction after the original action
-check. Pressure, changed controls, exceptions and scheduler handoffs end it.
+the canonical instruction postlude ends the burst.
 Exact canonical monitor and demonitor non-tail imports may invoke their
 existing call owner, BIF body and fitting result through that same physical
 heap loan. Their resolved import hint retains the original provider or Port
 intercept and exact process-table index. Operand and live observer checks still
 qualify the actual call; Port families, inactive references, custom callbacks
 and cost overlays keep ordinary dispatch. The original virtual caller frame
-materializes before invocation. Canonical instruction settlement retains its
-unchanged call, GC, retry and exception accounting. Successful nonmoving bodies
-can continue the same burst after settlement; errors and newly armed controls
-retain the original restart.
+materializes before invocation, and canonical instruction settlement ends the
+burst with its unchanged call, GC, retry and exception accounting.
 The selected native probe owns terminal nomination proof; custom probes
 keep canonical qualification unless they explicitly supply that proof. Built-in
 cold probes observe the activated generation's per-function, per-product
