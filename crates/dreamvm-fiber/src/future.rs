@@ -60,13 +60,16 @@ pub const DEFAULT_STACK_BYTES: usize = 1024 * 1024;
 const DEFAULT_STACK_POOL_CAP: usize = 8;
 
 thread_local! {
-    static DEFAULT_STACK_POOL: std::cell::RefCell<Vec<DefaultStack>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    // Stack mappings are reusable, but the cache metadata must not retain a
+    // Vec allocation charged to whichever VM first recycled a stack here.
+    static DEFAULT_STACK_POOL: std::cell::RefCell<[Option<DefaultStack>; DEFAULT_STACK_POOL_CAP]> =
+        const { std::cell::RefCell::new([const { None }; DEFAULT_STACK_POOL_CAP]) };
 }
 
 fn take_or_alloc_stack(stack_bytes: usize) -> std::io::Result<DefaultStack> {
     if stack_bytes == DEFAULT_STACK_BYTES
-        && let Some(stack) = DEFAULT_STACK_POOL.with(|pool| pool.borrow_mut().pop())
+        && let Some(stack) = DEFAULT_STACK_POOL
+            .with(|pool| pool.borrow_mut().iter_mut().rev().find_map(Option::take))
     {
         return Ok(stack);
     }
@@ -80,9 +83,9 @@ fn recycle_stack(stack_bytes: usize, stack: DefaultStack) {
     }
     let _ = DEFAULT_STACK_POOL.try_with(|pool| {
         if let Ok(mut pool) = pool.try_borrow_mut()
-            && pool.len() < DEFAULT_STACK_POOL_CAP
+            && let Some(slot) = pool.iter_mut().find(|slot| slot.is_none())
         {
-            pool.push(stack);
+            *slot = Some(stack);
         }
     });
 }
@@ -790,7 +793,7 @@ mod selected_tests {
     #[test]
     fn default_stack_pool_reuses_completed_stacks_and_caps_at_eight() {
         // Clear any leftover stacks from other tests on this thread first.
-        DEFAULT_STACK_POOL.with(|pool| pool.borrow_mut().clear());
+        DEFAULT_STACK_POOL.with(|pool| pool.borrow_mut().fill_with(|| None));
 
         let domain = VmIdentityDomain::new();
         let build = || FiberBuild {
@@ -809,7 +812,7 @@ mod selected_tests {
         let _ = channel::take_down();
         drop(first);
 
-        let pooled_count = DEFAULT_STACK_POOL.with(|pool| pool.borrow().len());
+        let pooled_count = DEFAULT_STACK_POOL.with(|pool| pool.borrow().iter().flatten().count());
         assert_eq!(
             pooled_count, 1,
             "completed fiber returns its stack to TLS pool"
@@ -817,7 +820,7 @@ mod selected_tests {
 
         let mut second = FiberFuture::from_body(build(), |_fiber| selected_normal_completion())
             .expect("stack pops from pool");
-        let after_pop = DEFAULT_STACK_POOL.with(|pool| pool.borrow().len());
+        let after_pop = DEFAULT_STACK_POOL.with(|pool| pool.borrow().iter().flatten().count());
         assert_eq!(after_pop, 0, "new fiber reuses the pooled DefaultStack");
         drop(second.coroutine.take().map(|mut c| {
             c.force_unwind();
@@ -838,11 +841,11 @@ mod selected_tests {
             let _ = channel::take_down();
         }
         drop(futures);
-        let capped = DEFAULT_STACK_POOL.with(|pool| pool.borrow().len());
+        let capped = DEFAULT_STACK_POOL.with(|pool| pool.borrow().iter().flatten().count());
         assert_eq!(capped, DEFAULT_STACK_POOL_CAP);
 
         // Clean up stacks allocated with non-default sizes do not enter the pool.
-        DEFAULT_STACK_POOL.with(|pool| pool.borrow_mut().clear());
+        DEFAULT_STACK_POOL.with(|pool| pool.borrow_mut().fill_with(|| None));
         let custom = FiberFuture::from_body(
             FiberBuild {
                 label: "custom-stack".to_owned(),
@@ -854,6 +857,9 @@ mod selected_tests {
         )
         .unwrap();
         drop(custom);
-        assert_eq!(DEFAULT_STACK_POOL.with(|pool| pool.borrow().len()), 0);
+        assert_eq!(
+            DEFAULT_STACK_POOL.with(|pool| pool.borrow().iter().flatten().count()),
+            0
+        );
     }
 }

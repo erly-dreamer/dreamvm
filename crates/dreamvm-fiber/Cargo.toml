@@ -54,4 +54,5 @@ missing_errors_doc = "warn"
 missing_panics_doc = "warn"
 
 [dev-dependencies]
+dreamvm-alloc = { path = "../dreamvm-alloc" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

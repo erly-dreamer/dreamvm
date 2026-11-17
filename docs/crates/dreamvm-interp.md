@@ -268,6 +268,10 @@ stay near their shared execution state. A file split needs an ownership seam.
 
 ## Code generations and callable admission
 
+Execution owner records retire with their final live handle. They are not
+cached in thread-local storage: a scheduler thread can outlive the VM whose
+allocation origin paid for those records.
+
 The CodeServer owns current and old generation lifecycle. An activated dispatch
 snapshot supplies instruction owners, but neither a portable module nor a
 stale snapshot grants callable admission. Static imports qualify permanent per-MFA links against the exact current

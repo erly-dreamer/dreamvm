@@ -72,7 +72,16 @@ pub fn deposit_pending_fiber(fiber: FiberFuture) -> i64 {
 /// Take (removing) the pending fiber deposited under `token`, or `None` if no
 /// fiber is registered for it (a bootstrap-vs-spawn wiring bug).
 pub fn take_pending_fiber(token: i64) -> Option<FiberFuture> {
-    PENDING_FIBERS.with(|m| m.borrow_mut().remove(&token))
+    PENDING_FIBERS.with(|m| {
+        let mut pending = m.borrow_mut();
+        let fiber = pending.remove(&token);
+        // The handoff is transient. Retaining an empty table would keep its
+        // allocating VM charged until this scheduler thread exits.
+        if pending.is_empty() {
+            *pending = HashMap::new();
+        }
+        fiber
+    })
 }
 
 /// The selected synthetic fiber-bootstrap BIF.

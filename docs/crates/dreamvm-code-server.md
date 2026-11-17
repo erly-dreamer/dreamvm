@@ -145,7 +145,12 @@ identity, and reserved generation, then becomes an allocation-complete
 prepared candidate. `stage_activated` validates that exact reservation and
 consumes the already built `Arc<ActivatedExecutionModule>` without ordinary
 user-data failure. Batch reservation, preparation, stage, and abort remain
-all-or-none.
+all-or-none. Batch workers prepare only atom and literal images. After joining
+them, the calling runtime thread binds executable candidates and permanent
+call links in input order. This keeps ArcSwap's process-global reader debt
+nodes off short-lived activation workers without excluding any runtime
+allocation from its original VM account. A failed image or binding retains the
+successful prefix under the same abort owner; no partial batch is published.
 
 `complete_activated_direct` supports internal
 execution owners that must not enter registry publication. They still return

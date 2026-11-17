@@ -2327,6 +2327,33 @@ fn parallel_batch_preparation_preserves_first_failure_and_aborts_mixed_claims() 
             .all(|name| owner.server.module_activation_retry(name).is_none())
     );
 
+    // A later image failure must retain the fully bound successful prefix
+    // until the same all-or-none abort retires every original claim.
+    let batch = reserve(&mut owner);
+    batch.claims[1]
+        .control
+        .resolve(ModuleActivationResolution::Aborted);
+    let rejected = match batch.prepare_all(&owner.lease) {
+        Ok(_) => panic!("the later image failure rejects the whole batch"),
+        Err(rejected) => rejected,
+    };
+    assert!(matches!(
+        rejected.failure(),
+        ModuleActivationBatchPreparationFailure::Activation(
+            ModuleActivationFailure::TerminalReservation { .. }
+        )
+    ));
+    let (_, mut batch) = rejected.into_failure_and_batch();
+    assert!(matches!(
+        batch.claims[0].preparation,
+        activation::ModuleActivationPreparation::Activated(_)
+    ));
+    owner
+        .server
+        .abort_module_activation_batch(&mut batch)
+        .unwrap();
+    drop(batch);
+
     let mut batch = reserve(&mut owner);
     let retries: Vec<_> = names
         .iter()
@@ -2349,7 +2376,10 @@ fn parallel_batch_preparation_preserves_first_failure_and_aborts_mixed_claims() 
             Err(ModuleActivationFailure::TerminalReservation { .. })
         ));
     });
-    assert!(batch.claims[1].activated.is_some());
+    assert!(matches!(
+        batch.claims[1].preparation,
+        activation::ModuleActivationPreparation::Activated(_)
+    ));
     owner
         .server
         .abort_module_activation_batch(&mut batch)

@@ -1723,7 +1723,7 @@ fn stateless_cancellation_retires_callbacks_and_sources_after_scope() {
     assert_eq!(owner.arguments.len(), 1);
     assert_eq!(owner.arguments[0], original);
     let durable = process.dispatch_module.as_ref().unwrap();
-    let record = Arc::downgrade(durable.record.as_arc());
+    let record = Arc::downgrade(&durable.record);
     let original_arguments = owner.arguments.as_ptr();
     let mut storage = owner
         .try_retire_nonfinal(durable)

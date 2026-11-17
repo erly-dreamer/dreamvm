@@ -1997,19 +1997,17 @@ pub const TAIL_TRACE_RETURN_SENTINEL: usize = usize::MAX - 1;
 /// resolution can turn a code-server lease into an execution owner, and a raw
 /// module Arc cannot be attached to a lease later.
 struct ExecutionModuleOwner {
-    record: SharedOwnerRecord,
+    record: Arc<ExecutionModuleOwnerRecord>,
 }
 
 struct ExecutionModuleOwnerRecord {
-    kind: Option<ExecutionModuleOwnerKind>,
+    kind: ExecutionModuleOwnerKind,
 }
 
 impl ExecutionModuleOwnerRecord {
     #[inline]
     fn kind(&self) -> &ExecutionModuleOwnerKind {
-        self.kind
-            .as_ref()
-            .expect("live execution module owner record retains its kind")
+        &self.kind
     }
 
     fn matches_old_code(&self, old: &dreamvm_code_server::OldCodeScanIdentity) -> bool {
@@ -2023,91 +2021,17 @@ impl ExecutionModuleOwnerRecord {
     }
 }
 
-const RECYCLED_MODULE_OWNER_RECORDS_CAP: usize = 16;
-
-std::thread_local! {
-    static RECYCLED_MODULE_OWNER_RECORDS: std::cell::RefCell<Vec<Arc<ExecutionModuleOwnerRecord>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-struct SharedOwnerRecord(Option<Arc<ExecutionModuleOwnerRecord>>);
-
-impl SharedOwnerRecord {
-    fn new(kind: ExecutionModuleOwnerKind) -> Self {
-        let reused = RECYCLED_MODULE_OWNER_RECORDS.with(|pool| pool.borrow_mut().pop());
-        if let Some(mut arc) = reused
-            && let Some(record) = Arc::get_mut(&mut arc)
-        {
-            record.kind = Some(kind);
-            return Self(Some(arc));
-        }
-        let arc = Arc::new(ExecutionModuleOwnerRecord { kind: Some(kind) });
-        Self(Some(arc))
-    }
-
-    #[inline]
-    fn as_arc(&self) -> &Arc<ExecutionModuleOwnerRecord> {
-        self.0
-            .as_ref()
-            .expect("live shared owner record retains its Arc")
-    }
-
-    #[inline]
-    fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(self.as_arc(), other.as_arc())
-    }
-}
-
-impl Clone for SharedOwnerRecord {
-    #[inline]
-    fn clone(&self) -> Self {
-        Self(Some(Arc::clone(self.as_arc())))
-    }
-}
-
-impl std::ops::Deref for SharedOwnerRecord {
-    type Target = Arc<ExecutionModuleOwnerRecord>;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        self.as_arc()
-    }
-}
-
-impl Drop for SharedOwnerRecord {
-    fn drop(&mut self) {
-        let Some(mut arc) = self.0.take() else {
-            return;
-        };
-        if Arc::strong_count(&arc) != 1 {
-            return;
-        }
-        if let Some(record) = Arc::get_mut(&mut arc) {
-            record.kind = None;
-            let _ = RECYCLED_MODULE_OWNER_RECORDS.try_with(|pool| {
-                let mut pool = pool.borrow_mut();
-                if pool.len() < RECYCLED_MODULE_OWNER_RECORDS_CAP {
-                    if pool.capacity() == 0 {
-                        pool.reserve(RECYCLED_MODULE_OWNER_RECORDS_CAP);
-                    }
-                    pool.push(arc);
-                }
-            });
-        }
-    }
-}
-
 /// Private continuation handle retained by one catch/try frame.
 ///
 /// Cloning the opaque owner record keeps its single underlying callable lease
 /// alive without cloning the lease or exposing a raw module owner. The handle
 /// can mint only the move-only execution owner used when unwind enters this
 /// exact handler generation.
-struct ExecutionModuleCatchOwner(SharedOwnerRecord);
+struct ExecutionModuleCatchOwner(Arc<ExecutionModuleOwnerRecord>);
 
 impl ExecutionModuleCatchOwner {
     fn same_owner(&self, owner: &ExecutionModuleOwner) -> bool {
-        self.0.ptr_eq(&owner.record)
+        Arc::ptr_eq(&self.0, &owner.record)
     }
 
     fn execution_owner(&self) -> ExecutionModuleOwner {
@@ -2143,7 +2067,7 @@ impl ExecutionModuleCatchContinuation {
     }
 }
 
-struct ExecutionModuleDispatchBorrow(SharedOwnerRecord);
+struct ExecutionModuleDispatchBorrow(Arc<ExecutionModuleOwnerRecord>);
 
 impl ExecutionModuleDispatchBorrow {
     fn shared_dispatch_borrow(&self) -> Self {
@@ -2173,11 +2097,11 @@ impl ExecutionModuleDispatchBorrow {
     }
 
     fn same_owner(&self, owner: &ExecutionModuleOwner) -> bool {
-        self.0.ptr_eq(&owner.record)
+        Arc::ptr_eq(&self.0, &owner.record)
     }
 
     fn same_dispatch_owner(&self, owner: &Self) -> bool {
-        self.0.ptr_eq(&owner.0)
+        Arc::ptr_eq(&self.0, &owner.0)
     }
 
     fn same_activated_generation(&self, owner: &Self) -> bool {
@@ -2287,19 +2211,25 @@ enum ExecutionModuleOwnerKind {
 impl ExecutionModuleOwner {
     fn activated(module: Arc<ActivatedExecutionModule>) -> Self {
         Self {
-            record: SharedOwnerRecord::new(ExecutionModuleOwnerKind::Activated(module)),
+            record: Arc::new(ExecutionModuleOwnerRecord {
+                kind: ExecutionModuleOwnerKind::Activated(module),
+            }),
         }
     }
 
     fn callable(lease: CallableGenerationLease) -> Self {
         Self {
-            record: SharedOwnerRecord::new(ExecutionModuleOwnerKind::Callable(lease)),
+            record: Arc::new(ExecutionModuleOwnerRecord {
+                kind: ExecutionModuleOwnerKind::Callable(lease),
+            }),
         }
     }
 
     fn pending_on_load(lease: PendingOnLoadExecutionLease) -> Self {
         Self {
-            record: SharedOwnerRecord::new(ExecutionModuleOwnerKind::PendingOnLoad(lease)),
+            record: Arc::new(ExecutionModuleOwnerRecord {
+                kind: ExecutionModuleOwnerKind::PendingOnLoad(lease),
+            }),
         }
     }
 
@@ -16690,7 +16620,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
     /// `None`; an already-`Some` frame is left intact.
     #[inline]
     fn enter_tail_module(&mut self, target: ExecutionModuleOwner) {
-        if self.cur_module.owner().record.ptr_eq(&target.record) {
+        if Arc::ptr_eq(&self.cur_module.owner().record, &target.record) {
             return;
         }
         let caller = self.cur_module.replace(target);
@@ -18763,11 +18693,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         if site.is_tail() {
             self.enter_tail_module(target_owner);
         } else {
-            let return_module = if self.cur_module.owner().record.ptr_eq(&target_owner.record) {
-                None
-            } else {
-                Some(self.cur_module.replace(target_owner))
-            };
+            let return_module =
+                if Arc::ptr_eq(&self.cur_module.owner().record, &target_owner.record) {
+                    None
+                } else {
+                    Some(self.cur_module.replace(target_owner))
+                };
             self.process.push_return_frame(ReturnFrame {
                 return_ip: self.process.ip + 1,
                 return_module,
@@ -21953,7 +21884,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         // Exact owner reuse inherits the caller just like a local call. A
         // different admitted record, including another generation of the same
         // module, retains its explicit return owner.
-        let caller = if self.cur_module.owner().record.ptr_eq(&target_owner.record) {
+        let caller = if Arc::ptr_eq(&self.cur_module.owner().record, &target_owner.record) {
             None
         } else {
             Some(self.cur_module.replace(target_owner))
@@ -25298,7 +25229,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     self.enter_tail_module(target_owner);
                 } else {
                     let return_module =
-                        if self.cur_module.owner().record.ptr_eq(&target_owner.record) {
+                        if Arc::ptr_eq(&self.cur_module.owner().record, &target_owner.record) {
                             None
                         } else {
                             Some(self.cur_module.replace(target_owner))
@@ -25494,11 +25425,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             self.enter_tail_module(target_owner);
             self.push_tail_trace_return_frame(return_trace_mark);
         } else {
-            let return_module = if self.cur_module.owner().record.ptr_eq(&target_owner.record) {
-                None
-            } else {
-                Some(self.cur_module.replace(target_owner))
-            };
+            let return_module =
+                if Arc::ptr_eq(&self.cur_module.owner().record, &target_owner.record) {
+                    None
+                } else {
+                    Some(self.cur_module.replace(target_owner))
+                };
             self.process.push_return_frame(ReturnFrame {
                 return_ip: self.process.ip + 1,
                 return_module,

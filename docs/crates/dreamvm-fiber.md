@@ -141,6 +141,14 @@ operation holders unnecessary. Removing retained storage requires a complete
 producer and cleanup cut with the existing root, refusal and thread-affinity
 contracts; a Fiber-specific admission exemption is not that proof.
 
+## Allocation lifetime
+
+The bounded default-stack cache uses inline thread-local metadata. It retains
+only empty coroutine stack mappings, with no heap container or VM identity.
+The one-shot pending-fiber table releases its backing when its last handoff is
+consumed or cancelled. A live scheduler thread therefore does not retain the
+retired VM's allocation charges through these containers.
+
 ## Body API
 
 `Fiber` currently provides:

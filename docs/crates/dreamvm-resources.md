@@ -578,8 +578,10 @@ must mask an active outer generation. Lookups inspect only the top frame, so an
 through B to the stale A frame. Guards cannot move between threads and restore
 the prior frame on ordinary return or unwind; accessors return owned clones,
 never a borrow into thread-local storage. With no active outer capability the
-`None` path avoids a TLS write. The shim consumes this scope for normal- and
-dirty-call `ResourceArc` allocation and codecs. DREAM's initialization
+`None` path avoids a TLS write. The outermost frame's retirement also releases
+the TLS stack backing, so a thread that outlives the VM retains neither its
+capability nor its original allocation charge. The shim consumes this scope for
+normal- and dirty-call `ResourceArc` allocation and codecs. DREAM's initialization
 callback deliberately receives a
 masking `None` frame: ERTS defines no supported `enif_alloc_resource` behavior
 in its load/upgrade contexts, so even re-entrant initialization cannot inherit

@@ -3037,7 +3037,7 @@ impl Dispatcher<'_, '_, '_> {
             .export()
             .admit()?;
         let target_owner = ExecutionModuleOwner::callable(lease);
-        if self.cur_module.owner().record.ptr_eq(&target_owner.record) {
+        if Arc::ptr_eq(&self.cur_module.owner().record, &target_owner.record) {
             return None;
         }
         let target_act = target_owner.activated_module();

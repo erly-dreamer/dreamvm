@@ -200,7 +200,14 @@ impl Drop for LoadedResourceCallGuard {
                 self.depth + 1,
                 "loaded-resource call scopes must leave in same-thread LIFO order"
             );
-            stack.pop();
+            let retired = stack.pop();
+            if stack.is_empty() {
+                *stack = Vec::new();
+            }
+            // Capability destruction can reenter native cleanup. Release the
+            // TLS borrow before retiring its original generation and domain.
+            drop(stack);
+            drop(retired);
         });
     }
 }
@@ -287,6 +294,7 @@ mod tests {
         });
 
         assert!(current_loaded_resource_call().is_none());
+        CALL_FRAMES.with(|stack| assert_eq!(stack.borrow().capacity(), 0));
     }
 
     #[test]
@@ -309,6 +317,7 @@ mod tests {
             ));
         });
         assert!(current_loaded_resource_call().is_none());
+        CALL_FRAMES.with(|stack| assert_eq!(stack.borrow().capacity(), 0));
     }
 
     #[test]

@@ -581,9 +581,9 @@ fn nested_map_manifest_shrinks_while_alive_then_retires_after_owner_death() {
         "canonical Fragment and binary manifest survive scheduler death"
     );
     drop(output);
+    let released = accounting.snapshot().unwrap();
     assert_eq!(
-        accounting.snapshot().unwrap().total,
-        0,
-        "final detached owner releases every original VM allocation"
+        released.total, 0,
+        "final detached owner releases every original VM allocation: {released:?}"
     );
 }

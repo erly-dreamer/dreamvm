@@ -177,9 +177,18 @@ pub struct ModuleActivationClaim {
     pub(super) generation: NonZeroU64,
     pub(super) control: Arc<ModuleActivationControl>,
     pub(super) payload: Option<ModuleActivationClaimPayload>,
-    pub(super) activated: Option<Arc<ActivatedExecutionModule>>,
+    pub(super) preparation: ModuleActivationPreparation,
     pub(super) owns_reservation: bool,
     pub(super) links: Arc<super::CodeServerLinkDirectory>,
+}
+
+pub(super) enum ModuleActivationPreparation {
+    Unprepared,
+    Image {
+        atoms: Vec<dreamvm_term::AtomIndex>,
+        literals: dreamvm_term::ActivatedModuleLiteralCohort,
+    },
+    Activated(Arc<ActivatedExecutionModule>),
 }
 
 /// Unforgeable witness carrying the exact claim's code-link directory.
@@ -369,13 +378,18 @@ impl ModuleActivationClaim {
     fn try_into_prepared(
         mut self,
     ) -> Result<PreparedActivatedModuleCandidate, ModuleActivationClaim> {
-        let Some(activated) = self.activated.take() else {
+        if self.payload.is_none()
+            || !matches!(self.preparation, ModuleActivationPreparation::Activated(_))
+        {
             return Err(self);
+        }
+        let ModuleActivationPreparation::Activated(activated) = std::mem::replace(
+            &mut self.preparation,
+            ModuleActivationPreparation::Unprepared,
+        ) else {
+            unreachable!("the complete activation was checked above");
         };
-        let Some(payload) = self.payload.take() else {
-            self.activated = Some(activated);
-            return Err(self);
-        };
+        let payload = self.payload.take().expect("the claim retains its payload");
         self.owns_reservation = false;
         Ok(PreparedActivatedModuleCandidate {
             module_name: self.module_name.clone(),
@@ -429,12 +443,20 @@ impl ModuleActivationClaim {
         &mut self,
         lease: dreamvm_term::ScopedModuleActivationLease<'_>,
     ) -> Result<(), ModuleActivationFailure> {
+        self.prepare_activation_image_scoped(lease)?;
+        self.bind_prepared_image()
+    }
+
+    fn prepare_activation_image_scoped(
+        &mut self,
+        lease: dreamvm_term::ScopedModuleActivationLease<'_>,
+    ) -> Result<(), ModuleActivationFailure> {
         assert!(
             self.owns_reservation,
             "a transferred module activation claim cannot prepare"
         );
         assert!(
-            self.activated.is_none(),
+            matches!(self.preparation, ModuleActivationPreparation::Unprepared),
             "a module activation claim prepares at most once"
         );
         self.ensure_preparation_open()?;
@@ -565,6 +587,26 @@ impl ModuleActivationClaim {
                 },
             )
             .map_err(ModuleActivationFailure::Literal)?;
+        self.ensure_preparation_open()?;
+        self.preparation = ModuleActivationPreparation::Image {
+            atoms: activated_atoms,
+            literals,
+        };
+        Ok(())
+    }
+
+    fn bind_prepared_image(&mut self) -> Result<(), ModuleActivationFailure> {
+        self.ensure_preparation_open()?;
+        let ModuleActivationPreparation::Image { atoms, literals } = std::mem::replace(
+            &mut self.preparation,
+            ModuleActivationPreparation::Unprepared,
+        ) else {
+            unreachable!("binding follows complete image preparation");
+        };
+        let payload = self
+            .payload
+            .as_ref()
+            .expect("a live claim retains its module");
         let activated = crate::activated_module::ActivatedExecutionModule::prepare_candidate(
             ModuleActivationBindingAuthority {
                 links: Arc::clone(&self.links),
@@ -573,12 +615,12 @@ impl ModuleActivationClaim {
             self.code_server_id,
             self.generation,
             Arc::clone(&payload.module),
-            activated_atoms,
+            atoms,
             literals,
         )
         .map_err(Self::map_build_rejection)?;
         self.ensure_preparation_open()?;
-        self.activated = Some(activated);
+        self.preparation = ModuleActivationPreparation::Activated(activated);
         Ok(())
     }
 
@@ -660,7 +702,7 @@ impl ModuleActivationBatchClaim {
                             if index > first_error.load(Ordering::Relaxed) {
                                 break;
                             }
-                            if let Err(error) = claim.prepare_activation_scoped(lease) {
+                            if let Err(error) = claim.prepare_activation_image_scoped(lease) {
                                 first_error.fetch_min(index, Ordering::Relaxed);
                                 let mut failure =
                                     failure.lock().expect("activation failure is not poisoned");
@@ -672,10 +714,20 @@ impl ModuleActivationBatchClaim {
                     });
                 }
             });
-            failure
+            let failure = failure
                 .into_inner()
-                .expect("activation failure is not poisoned")
-                .map(|(_, error)| error)
+                .expect("activation failure is not poisoned");
+            // Link binding uses ArcSwap, whose per-thread debt nodes live for
+            // the host process. Keep that work on the calling runtime thread:
+            // short-lived image workers must not leave VM-charged TLS nodes.
+            // Bind only the successful prefix to preserve input-order errors.
+            let prefix = failure
+                .as_ref()
+                .map_or(self.claims.len(), |(index, _)| *index);
+            self.claims[..prefix]
+                .iter_mut()
+                .find_map(|claim| claim.bind_prepared_image().err())
+                .or_else(|| failure.map(|(_, error)| error))
         };
         if let Some(error) = failure {
             return Err(ModuleActivationBatchPreparationRejection {
@@ -939,7 +991,7 @@ impl CodeServer {
                     info,
                     source_path,
                 }),
-                activated: None,
+                preparation: ModuleActivationPreparation::Unprepared,
                 owns_reservation: true,
                 links: Arc::clone(&self.links),
             });
