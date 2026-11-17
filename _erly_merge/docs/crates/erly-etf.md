@@ -83,9 +83,11 @@ covering the OTP-29 tag set we need:
   content-equal. Encoder follows OTP's heuristic: if every element
   is an integer in `0..=255` and the length fits in `u16`, emit
   `STRING_EXT`; otherwise `LIST_EXT`. A list may also be written as
-  a chain of `LIST_EXT` segments (each tail its own segment, the
-  chain ending in `NIL_EXT` or `STRING_EXT`), which `binary_to_term/1`
-  reads as the one list it spells; the decoder does the same, so a
+  a chain of `LIST_EXT` segments (each tail its own segment): the
+  chain ends in `NIL_EXT` or `STRING_EXT` for a proper list, or in
+  any other tail term for an improper one, and
+  `binary_to_term/1` reads the chain as the one list it spells; the
+  decoder does the same, so a
   decoded `Term::List` is never empty and its tail is never a
   `Term::List`.
 - **Binaries.** `BINARY_EXT` (109), `BIT_BINARY_EXT` (77) with the
