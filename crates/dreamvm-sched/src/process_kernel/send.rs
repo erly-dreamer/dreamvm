@@ -806,6 +806,8 @@ fn try_dispatcher_routed_send(
             }
         };
         if let Some(mode) = accepted {
+            #[cfg(feature = "test-observability")]
+            crate::effect_counters::record_routed_send_publication(true);
             *copy_debit = Some(selected_message_copy_debit(
                 words,
                 alias,
@@ -976,6 +978,8 @@ fn try_dispatcher_routed_send(
     }
     drop(seat);
     if let Some(mode) = accepted {
+        #[cfg(feature = "test-observability")]
+        crate::effect_counters::record_routed_send_publication(false);
         *copy_debit = Some(selected_message_copy_debit(
             words.expect("publication follows exact source pricing"),
             alias,
@@ -1110,12 +1114,12 @@ pub(crate) fn try_dispatcher_owner_local_effect(
 ) -> dreamvm_process::FittingOwnerLocalEffectResult {
     match effect {
         dreamvm_process::FittingOwnerLocalEffect::TimedReceiveRemoval { candidate, result } => {
-            let wheel = context.state.timers_mut();
+            let state = &mut *context.state;
             let Some(removed) = context.residents.with_current_scope(|current| {
                 current
                     .process_mut()
                     .try_remove_timed_tokenless_receive(candidate, |reference| {
-                        wheel.cancel_receive_timeout(reference, sender)
+                        state.cancel_selected_receive_timer_ref(reference, sender)
                     })
             }) else {
                 return dreamvm_process::FittingOwnerLocalEffectResult::Miss;

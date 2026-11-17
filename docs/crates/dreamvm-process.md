@@ -148,6 +148,11 @@ separately owns VM CPU-affinity policy, nonwrapping generation and realized OS
 results. Foreign policies and stale notifications cannot invoke a syscall;
 a failed syscall preserves the previous realized binding.
 
+Checked fitting receive cancellation uses the original ProcessState wheel
+owner and records the same cancellation observation as owning settlement.
+A refused kind, recipient or absent reference changes neither the wheel nor
+that receipt. Candidate removal still commits through the Process transaction.
+
 ## Arrival and mailbox ordering
 
 `Inbox` is one arrival-ordered stream of messages and typed process signals.

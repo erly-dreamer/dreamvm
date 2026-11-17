@@ -160,7 +160,16 @@ type StoppedRuntimeObservation = ();
 
 #[cfg(feature = "test-observability")]
 fn stopped_runtime_observation(scheduler: &Scheduler) -> StoppedRuntimeObservation {
-    crate::runtime_observation::StoppedRuntimeObservation::capture(scheduler)
+    let observation = crate::runtime_observation::StoppedRuntimeObservation::capture(scheduler);
+    if tracing::enabled!(target: "dreamvm_cli::effect_counts", tracing::Level::DEBUG) {
+        tracing::debug!(
+            target: "dreamvm_cli::effect_counts",
+            scheduler = scheduler.scheduler_id().get(),
+            counts = ?dreamvm_sched::effect_counters::take(),
+            "stopped scheduler effects"
+        );
+    }
+    observation
 }
 
 #[cfg(not(feature = "test-observability"))]
@@ -1275,14 +1284,6 @@ fn run_node_on_scheduler_thread(
             } else {
                 let _accounting = accounting.enter();
                 drop(runtime);
-            }
-            #[cfg(feature = "test-observability")]
-            if tracing::enabled!(target: "dreamvm_cli::effect_counts", tracing::Level::DEBUG) {
-                tracing::debug!(
-                    target: "dreamvm_cli::effect_counts",
-                    counts = ?dreamvm_sched::effect_counters::take(),
-                    "primary scheduler effects"
-                );
             }
             result
         })

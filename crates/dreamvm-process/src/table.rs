@@ -13759,6 +13759,25 @@ impl ProcessState {
         self.message_observation.record_receive_timer_cancellation();
     }
 
+    /// Cancel an original local receive deadline only after its exact candidate
+    /// and recipient have been qualified by the selected owner.
+    ///
+    /// Refusal preserves the wheel and its cancellation observation. Success
+    /// uses one checked wheel lookup and records the ordinary cancellation.
+    #[doc(hidden)]
+    pub fn cancel_selected_receive_timer_ref(
+        &mut self,
+        timer_ref: &DreamRef,
+        recipient: &Pid,
+    ) -> bool {
+        if !self.timers.cancel_receive_timeout(timer_ref, recipient) {
+            return false;
+        }
+        #[cfg(feature = "test-observability")]
+        self.message_observation.record_receive_timer_cancellation();
+        true
+    }
+
     /// Atomically claim retained cleanup for a late reply.
     pub fn take_dist_spawn_cleanup(
         &self,

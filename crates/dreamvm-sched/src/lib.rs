@@ -287,6 +287,14 @@ pub mod effect_counters {
         pub direct_monitor_sends_published: u64,
         /// Alias publications through the fitting Dispatcher consumer.
         pub fitting_alias_sends_published: u64,
+        /// Compact routed/ingress publications accepted by their destination.
+        pub compact_routed_sends_published: u64,
+        /// General-detach routed/ingress publications accepted by their destination.
+        pub detached_routed_sends_published: u64,
+        /// A deferred scalar intake stopped before another scalar relationship.
+        pub scalar_pair_relationship_boundaries: u64,
+        /// A deferred scalar intake stopped before another noncompact source.
+        pub scalar_pair_other_boundaries: u64,
         /// Original synchronous relationship results installed in dispatch.
         pub fitting_relationship_terminals: u64,
         /// Selected monitor/demonitor relationships committed in dispatch.
@@ -367,6 +375,28 @@ pub mod effect_counters {
 
     pub(crate) fn record_fitting_alias_publication() {
         COUNTS.with(|counts| counts.borrow_mut().fitting_alias_sends_published += 1);
+    }
+
+    pub(crate) fn record_routed_send_publication(compact: bool) {
+        COUNTS.with(|counts| {
+            let mut counts = counts.borrow_mut();
+            if compact {
+                counts.compact_routed_sends_published += 1;
+            } else {
+                counts.detached_routed_sends_published += 1;
+            }
+        });
+    }
+
+    pub(crate) fn record_scalar_pair_boundary(relationship: bool) {
+        COUNTS.with(|counts| {
+            let mut counts = counts.borrow_mut();
+            if relationship {
+                counts.scalar_pair_relationship_boundaries += 1;
+            } else {
+                counts.scalar_pair_other_boundaries += 1;
+            }
+        });
     }
 
     pub(crate) fn record_fitting_relationship_terminal() {

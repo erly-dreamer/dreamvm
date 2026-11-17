@@ -34,6 +34,7 @@ static GLOBAL: dreamvm_alloc::Allocator<std::alloc::System> = dreamvm_alloc::All
 struct Run {
     counts: effect_counters::EffectCounts,
     mallocs: u64,
+    receive_timer_cancellations: u64,
 }
 
 fn run_probe(entry: &str, args: &[i64]) -> Run {
@@ -259,6 +260,14 @@ fn run_checked_probe_on_homes(
     Run {
         mallocs: dreamvm_alloc::thread_allocations() - before,
         counts: effect_counters::take(),
+        receive_timer_cancellations: schedulers
+            .iter()
+            .map(|scheduler| {
+                scheduler
+                    .message_observation()
+                    .receive_timer_cancellations()
+            })
+            .sum(),
     }
 }
 
@@ -1005,6 +1014,11 @@ fn timed_tokenless_receive_removal_stays_in_dispatch() {
         long.counts.stops_of("WaitingForTimeout") > short.counts.stops_of("WaitingForTimeout") + 60,
         "the committed fixture really arms its receive deadlines: {:?}",
         long.counts
+    );
+    assert_eq!(
+        long.receive_timer_cancellations - short.receive_timer_cancellations,
+        80,
+        "each fitting removal retains its original cancellation observation"
     );
     assert!(
         long.counts.stops_of("ResidentReceiveRemovalRequested")

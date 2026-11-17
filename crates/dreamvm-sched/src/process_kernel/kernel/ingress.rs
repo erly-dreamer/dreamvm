@@ -599,6 +599,8 @@ impl ProcessKernel {
                                     };
                                 };
                                 if scalar_pair_deferred && !front.is_plain_portable_small_message() {
+                                    #[cfg(feature = "test-observability")]
+                                    crate::effect_counters::record_scalar_pair_boundary(front.is_scalar_relationship());
                                     resident.process_mut().restore_arrival_owner_claim(front.restore_and_take_owner_claim());
                                     break ResidentStagedDrainTransaction::SignalBoundary { retirement_incident };
                                 }

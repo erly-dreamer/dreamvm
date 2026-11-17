@@ -13,8 +13,10 @@ account against the exact installed global instance before VM allocation.
 Library constructors alone certify no embedding adapter.
 
 With `test-observability`, the `dreamvm_cli::effect_counts` debug target can
-report the primary worker's existing thread-local effect counters after runtime
-teardown. These are primary-worker counts rather than a scheduler-set sum.
+report each stopped worker's existing thread-local effect counters at the same
+boundary as its runtime snapshot. Each report names its scheduler; it is not a
+scheduler-set sum. Routed publications distinguish compact transport from general
+detachment, and scalar intake reports the kind of its following boundary.
 The ordinary executable omits the observation and report.
 
 Layer: 9
