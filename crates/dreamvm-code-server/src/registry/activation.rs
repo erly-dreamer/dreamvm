@@ -678,15 +678,10 @@ impl ModuleActivationBatchClaim {
                 .iter_mut()
                 .find_map(|claim| claim.prepare_activation(lease).err())
         } else {
-            let worker_cap = if cfg!(feature = "activation-worker-cap-four") {
-                4
-            } else {
-                8
-            };
             let workers = self.claims.len().min(
                 std::thread::available_parallelism()
                     .map_or(4, |n| n.get())
-                    .min(worker_cap),
+                    .min(8),
             );
             let lease = lease.scoped_module_activation_lease();
             let allocation_context = lease.allocation_context();
