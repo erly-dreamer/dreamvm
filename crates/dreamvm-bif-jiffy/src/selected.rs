@@ -3932,6 +3932,7 @@ mod tests {
             args: &[input_word, opts_word],
             nil,
             flat_map_entries: &mut noop_flat,
+            flat_map_exact_entries: &mut |_, _, _| None,
         };
         assert!(writer.prepare(&mut prep));
         let (cursor_outcome, report) = {

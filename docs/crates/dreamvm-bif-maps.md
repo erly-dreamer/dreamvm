@@ -71,7 +71,9 @@ canonical routes and exact-key collision order; copies preserve that topology.
 Public raw construction cannot mint private HAMT starts. This consumer needs no
 whole-map association list, leaf rehash, or sorting buffer. Valid raw large
 Flat maps retain their existing reconstruction. Small
-enumeration retains exact-key snapshots.
+enumeration reads paired exact-key fields through the term owner's bounded
+Flat-map reader, including cursor preparation and path-zero map-next. Physical
+key tuples remain available separately for sharing and merge operations.
 Ordered/custom-key iteration uses the existing resident exact-key point
 transaction for each admitted key. Direct and literal-area HAMTs rederive the
 requested key's actual route after bounded hashing and compare only its

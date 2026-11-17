@@ -7219,7 +7219,10 @@ fn literal_area_flat_snapshot_separates_representation_and_exact_key_order() {
     assert!(later.index() < earlier.index());
     let map = EtfTerm::Map(vec![
         (EtfTerm::Atom(later_name), EtfTerm::SmallInteger(20)),
-        (EtfTerm::Atom(earlier_name), EtfTerm::SmallInteger(10)),
+        (
+            EtfTerm::Atom(earlier_name.clone()),
+            EtfTerm::SmallInteger(10),
+        ),
     ]);
     let qualification = domain
         .lease
@@ -7251,6 +7254,38 @@ fn literal_area_flat_snapshot_separates_representation_and_exact_key_order() {
             .unwrap()
             .unwrap(),
         2,
+    );
+    let cold_before = owner_projection_state(&owner).descriptor.cold_len;
+    owner
+        .with_owner_term_ref(installed.exported_roots[0], |map| {
+            let mut keys = [ExecutionWord::nil(); 32];
+            let mut values = [ExecutionWord::nil(); 32];
+            assert_eq!(
+                map.project_flat_map_exact_entries_into(&mut keys, &mut values),
+                Ok(Some(2))
+            );
+            assert_eq!(
+                keys[..2],
+                [
+                    ExecutionWord::atom(earlier.index()).unwrap(),
+                    ExecutionWord::atom(later.index()).unwrap(),
+                ]
+            );
+            assert_eq!(values[0].decode().unwrap(), DecodedExecutionWord::Small(10));
+            assert_eq!(values[1].decode().unwrap(), DecodedExecutionWord::Small(20));
+            assert_eq!(
+                map.visit_flat_map_exact_entries(|key, value| {
+                    assert_eq!(key.as_atom().unwrap(), Some(earlier_name.clone()));
+                    assert_eq!(value.as_small(), Some(10));
+                    false
+                }),
+                Ok(Some(1))
+            );
+        })
+        .unwrap();
+    assert_eq!(
+        owner_projection_state(&owner).descriptor.cold_len,
+        cold_before
     );
     // The ETF keeps the authored physical order. ExactKey follows the
     // module area's qualified canonical lineage instead.

@@ -616,6 +616,36 @@ impl<'view> TermRef<'view> {
         })
     }
 
+    /// Visit a resident Flat map of at most 32 pairs in exact key order.
+    ///
+    /// Other values return `None`. Returning `false` stops after the current
+    /// pair; the result counts the pairs visited. The reader allocates no
+    /// scratch or cold records.
+    ///
+    /// # Errors
+    /// Returns a projection rejection if owner storage is malformed.
+    pub fn visit_flat_map_exact_entries(
+        self,
+        mut visit: impl for<'child> FnMut(TermRef<'child>, TermRef<'child>) -> bool,
+    ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        self.joined.visit_flat_map_exact_entries(|key, value| {
+            visit(
+                TermRef {
+                    original_argument: None,
+                    brand: self.brand,
+                    joined: &key,
+                    _thread_bound: PhantomData,
+                },
+                TermRef {
+                    original_argument: None,
+                    brand: self.brand,
+                    joined: &value,
+                    _thread_bound: PhantomData,
+                },
+            )
+        })
+    }
+
     /// Project one finite number into owned scalar vocabulary.
     ///
     /// # Errors
@@ -2157,6 +2187,8 @@ pub struct NativeYoungCursorPrepare<'a> {
     pub args: &'a [dreamvm_term::ExecutionWord],
     pub nil: dreamvm_term::ExecutionWord,
     pub flat_map_entries: FlatMapEntriesReader<'a>,
+    /// Read paired words in exact key order, including boxed keys and values.
+    pub flat_map_exact_entries: FlatMapEntriesReader<'a>,
 }
 
 /// Mutable `YoungCursor` context passed to [`NativeYoungCursorWriter::write`]

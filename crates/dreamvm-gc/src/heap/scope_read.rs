@@ -695,6 +695,27 @@ impl ProcessTermScope<'_> {
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
     }
 
+    /// Copy a resident Flat map of at most 32 pairs in exact key order.
+    ///
+    /// The returned count selects the paired output prefixes. Other values
+    /// return `None`. Keep the words in this synchronous scope transaction.
+    ///
+    /// # Errors
+    /// Returns a projection rejection for malformed storage. Discard outputs
+    /// on rejection.
+    #[doc(hidden)]
+    pub fn project_flat_map_exact_entries_into(
+        &mut self,
+        map: ExecutionWord,
+        keys_out: &mut [ExecutionWord; 32],
+        values_out: &mut [ExecutionWord; 32],
+    ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        self.with_term_ref(map, |term| {
+            term.project_flat_map_exact_entries_into(keys_out, values_out)
+        })
+        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+    }
+
     /// Copy one resident fun's complete captured environment into pre-sized
     /// caller-owned roots.
     ///

@@ -175,7 +175,10 @@ Not parity gaps, but durable ownership boundaries:
   read. Same-slot requester wakeup is locked by
   `dreamvm-sched/tests/cross_sched_process_info_resume.rs`.
 - Undefined map and ETS iteration order, including the exact sequence of a
-  valid `digraph_utils:topsort/1` result. The `sofs:family_to_digraph/2`
+  valid `digraph_utils:topsort/1` result. Within one map, `maps:keys/1` and
+  `maps:values/1` preserve the association order of `maps:to_list/1` and the
+  default iterator, including after updates that share a literal key tuple.
+  The `sofs:family_to_digraph/2`
   documentation example reaches that boundary; its original failed verdict
   remains recorded. See the [upstream footgun](../process/upstream-footguns.md#graph-traversal-order).
 

@@ -1101,6 +1101,11 @@ Minor cannot reclaim an occupied Old map merely because it is unreachable. Nonmo
 admitted reachable descriptors; existing resident aliases preserve their
 baseline. Borrowed literal leases and per-generation charges remain separate.
 
+`RegionSetTermRef::visit_flat_map_exact_entries` and its stack-output projection
+read small Direct and literal-area Flat maps in exact key order without scratch
+allocation or cold-record admission. They share the semantic field authority
+used by yielding snapshots and preserve paired boxed keys and values.
+
 `RegionSetTermRef::visit_map_entries` visits direct and literal-area maps and
 immutable Store-backed HAMT entries. Record options/updates and SCTP address
 decoding use this surface. Preserve source-qualified ordering, arbitrary update

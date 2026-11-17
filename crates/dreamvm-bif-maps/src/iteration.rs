@@ -4,7 +4,7 @@ use dreamvm_bif_traits::{BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCa
 use dreamvm_error::YieldingMapSnapshotRole;
 use dreamvm_term::{LexicalTermClass, RegionSetTermProjectionRejection};
 
-/// Start a reverse snapshot of the map keys in representation order.
+/// Enumerate small-map keys in exact key order and large maps by trie order.
 #[dreamvm_bif_macro::bif(
     module = "maps",
     name = "keys",
@@ -46,19 +46,21 @@ impl dreamvm_bif_traits::NativeYoungCursorWriter for MapSnapshotYoungWriter {
     }
 
     fn prepare(&mut self, prep: &mut dreamvm_bif_traits::NativeYoungCursorPrepare<'_>) -> bool {
-        if self.role == YieldingMapSnapshotRole::Key {
-            return true;
-        }
-        let mut dummy_keys = [prep.nil; 32];
+        let mut keys = [prep.nil; 32];
         let mut values = [prep.nil; 32];
-        let Some(count) = (prep.flat_map_entries)(prep.args[0], &mut dummy_keys, &mut values)
+        let Some(count) = (prep.flat_map_exact_entries)(prep.args[0], &mut keys, &mut values)
         else {
             return false;
         };
-        if count != self.pairs || count > 32 {
+        if count != self.pairs {
             return false;
         }
-        self.prepared = Some((values, count));
+        let elems = match self.role {
+            YieldingMapSnapshotRole::Key => keys,
+            YieldingMapSnapshotRole::Value => values,
+            YieldingMapSnapshotRole::Association => return false,
+        };
+        self.prepared = Some((elems, count));
         true
     }
 
@@ -68,46 +70,12 @@ impl dreamvm_bif_traits::NativeYoungCursorWriter for MapSnapshotYoungWriter {
     ) -> Result<dreamvm_bif_traits::NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
         use dreamvm_bif_traits::NativeYoungCursorOutcome;
 
-        if self.role == YieldingMapSnapshotRole::Key {
-            let mut keys_tuple = ctx.nil;
-            let is_flat = ctx
-                .cursor
-                .with_term_ref(ctx.args[0], |map| {
-                    map.project_flat_map_keys_into(&mut keys_tuple)
-                })?
-                .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-            if !is_flat {
-                return Ok(NativeYoungCursorOutcome::Fallback);
-            }
-            if keys_tuple == ctx.empty_tuple {
-                return Ok(NativeYoungCursorOutcome::Return {
-                    word: ctx.nil,
-                    extra_reductions: 0,
-                });
-            }
-            let mut keys = [ctx.nil; 32];
-            for (index, slot) in keys[..self.pairs].iter_mut().enumerate() {
-                let Some(key) = ctx.cursor.tuple_field(keys_tuple, index)? else {
-                    return Ok(NativeYoungCursorOutcome::Fallback);
-                };
-                *slot = key;
-            }
-            let mut list = ctx.nil;
-            for &key in keys[..self.pairs].iter().rev() {
-                list = ctx.cursor.alloc_cons(key, list)?;
-            }
-            return Ok(NativeYoungCursorOutcome::Return {
-                word: list,
-                extra_reductions: 0,
-            });
-        }
-
-        let Some((values, count)) = self.prepared.as_ref() else {
+        let Some((elems, count)) = self.prepared.as_ref() else {
             return Ok(NativeYoungCursorOutcome::Fallback);
         };
         let mut list = ctx.nil;
-        for &val in values[..*count].iter().rev() {
-            list = ctx.cursor.alloc_cons(val, list)?;
+        for &elem in elems[..*count].iter().rev() {
+            list = ctx.cursor.alloc_cons(elem, list)?;
         }
         Ok(NativeYoungCursorOutcome::Return {
             word: list,
@@ -145,7 +113,7 @@ fn selected_map_snapshot<'call>(
                 }
                 if pins.try_reserve_exact(pairs).is_ok() {
                     let mut pin_failed = false;
-                    let visited = map.visit_map_entries(|key, value| {
+                    let visited = map.visit_flat_map_exact_entries(|key, value| {
                         let elem = match role {
                             YieldingMapSnapshotRole::Key => key,
                             YieldingMapSnapshotRole::Value => value,

@@ -2636,6 +2636,95 @@ impl<'owner> RegionSetTermRef<'owner> {
         }
     }
 
+    /// Visit a resident Flat map of at most 32 pairs in exact key order.
+    ///
+    /// Direct and literal-area maps use the same semantic field order. This
+    /// reader allocates no scratch or cold records. Other values return `None`.
+    /// Returning `false` from the visitor stops after the current pair; the
+    /// result counts the pairs visited.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed map storage or child words.
+    pub fn visit_flat_map_exact_entries(
+        &self,
+        mut visit: impl for<'child> FnMut(RegionSetTermRef<'child>, RegionSetTermRef<'child>) -> bool,
+    ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        let semantic = self
+            .semantic_source()
+            .map_err(map_live_semantic_rejection)?;
+        let Some(pair_count) = semantic
+            .flat_map_root_pair_count()
+            .map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(None);
+        };
+        if pair_count > 32 {
+            return Ok(None);
+        }
+        let SemanticValue::Object(LiveSemanticObject::Resident(object)) =
+            semantic.root_value().map_err(map_live_semantic_rejection)?
+        else {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        };
+        let mut visited = 0;
+        for pair in 0..pair_count {
+            let key_word = semantic
+                .resident_field_word(object, pair)
+                .map_err(map_live_semantic_rejection)?;
+            let value_word = semantic
+                .resident_field_word(object, pair_count + pair)
+                .map_err(map_live_semantic_rejection)?;
+            self.owner
+                .validate_owner_term_word(key_word)
+                .and_then(|()| self.owner.validate_owner_term_word(value_word))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            visited += 1;
+            if !visit(
+                RegionSetTermRef {
+                    owner: self.owner,
+                    source: Some(semantic.b5_source()),
+                    word: key_word,
+                    _thread_bound: PhantomData,
+                },
+                RegionSetTermRef {
+                    owner: self.owner,
+                    source: Some(semantic.b5_source()),
+                    word: value_word,
+                    _thread_bound: PhantomData,
+                },
+            ) {
+                break;
+            }
+        }
+        Ok(Some(visited))
+    }
+
+    /// Copy a small resident Flat map's paired words in exact key order.
+    ///
+    /// The returned count selects the initialized prefix in each output. Other
+    /// values return `None`. Words grant no independent read or retention rights;
+    /// callers must keep them in the same synchronous owner transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed map storage or child words.
+    /// Discard the output prefixes on rejection.
+    #[doc(hidden)]
+    pub fn project_flat_map_exact_entries_into(
+        &self,
+        keys_out: &mut [ExecutionWord; 32],
+        values_out: &mut [ExecutionWord; 32],
+    ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        let mut index = 0;
+        self.visit_flat_map_exact_entries(|key, value| {
+            keys_out[index] = key.word;
+            values_out[index] = value.word;
+            index += 1;
+            true
+        })
+    }
+
     /// Visit every key-value entry in one map (flat map or HAMT map).
     ///
     /// The higher-ranked visitor callback receives borrowed [`RegionSetTermRef`]

@@ -76,7 +76,7 @@ fn try_fast_map_next_3<'call>(
                 return Ok(None);
             }
             let mut pin_failed = false;
-            let visited = map.visit_map_entries(|key, value| {
+            let visited = map.visit_flat_map_exact_entries(|key, value| {
                 let Ok(pk) = call.pin(key) else {
                     pin_failed = true;
                     return false;

@@ -6044,6 +6044,45 @@ fn flat_birth_normalizes_resolved_atom_run_with_paired_cold_values() {
                 );
                 assert_eq!(key, expected);
             }
+            let cold_before = owner_projection_state(&owner).descriptor.cold_len;
+            owner
+                .with_owner_term_ref(map, |map| {
+                    let mut keys = [ExecutionWord::nil(); 32];
+                    let mut values = [ExecutionWord::nil(); 32];
+                    assert_eq!(
+                        map.project_flat_map_exact_entries_into(&mut keys, &mut values),
+                        Ok(Some(4))
+                    );
+                    assert_eq!(keys[1..3], [roots[0], roots[1]]);
+                    let mut index = 0;
+                    assert_eq!(
+                        map.visit_flat_map_exact_entries(|key, value| {
+                            assert_eq!(key.execution_word(), keys[index]);
+                            assert_eq!(value.execution_word(), values[index]);
+                            match index {
+                                0 => assert_eq!(key.as_small(), Some(-1)),
+                                1 => {
+                                    assert_eq!(key.as_atom().unwrap(), Some(a.clone()));
+                                    assert_eq!(value.exact_f64().unwrap(), Some(11.5));
+                                }
+                                2 => {
+                                    assert_eq!(key.as_atom().unwrap(), Some(z.clone()));
+                                    assert_eq!(value.exact_f64().unwrap(), Some(22.5));
+                                }
+                                3 => assert_eq!(key.tuple_arity().unwrap(), Some(0)),
+                                _ => unreachable!(),
+                            }
+                            index += 1;
+                            true
+                        }),
+                        Ok(Some(4))
+                    );
+                })
+                .unwrap();
+            assert_eq!(
+                owner_projection_state(&owner).descriptor.cold_len,
+                cold_before
+            );
             let mut seen = 0;
             owner
                 .with_owner_term_ref(map, |map| {

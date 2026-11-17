@@ -116,7 +116,7 @@ use std::process::Command;
 const PROBE_SRC: &str = r#"-module(dream_map_semantics_probe).
 -export([main/0]).
 -compile({no_inline, [id/1, exact_order/1, exact_nested/1,
-                      assoc_a/2, exact_a/2, make_compound/0]}).
+                      assoc_a/2, exact_a/2, make_compound/0, flat_update/1]}).
 
 id(X) -> X.
 
@@ -163,6 +163,16 @@ consistency(M) ->
      ToList =:= maps:to_list(maps:iterator(M)),
      ToList =:= [{K, V} || K := V <- M]}.
 
+%% Both integer paths return the whole small map, including through maps:next.
+flat_consistency(M) ->
+    {consistency(M),
+     erts_internal:map_next(0, M, iterator) =:=
+         erts_internal:map_next(1, M, iterator),
+     maps:next([0 | M]) =:= maps:next([1 | M])}.
+
+%% Keep the update on the heap while reusing the literal's original key tuple.
+flat_update(M) -> M#{zz_dream_flat_order := make_compound()}.
+
 main() ->
     %% --- exact (CMP_TERM) order: integers before floats, by TYPE ---
     io:format("cmp_2_1.5    -> ~p~n", [erts_internal:cmp_term(2, 1.5)]),
@@ -196,6 +206,22 @@ main() ->
 
     %% --- iteration-order consistency across map sizes ---
     io:format("consist_small-> ~p~n", [consistency(#{a => 1, b => 2, c => 3})]),
+    %% The compiler interns the unique zz atom before aa in this literal.
+    FlatLiteral = id(#{zz_dream_flat_order => {last, [3]},
+                       aa_dream_flat_order => {first, [1]}}),
+    FlatUpdated = flat_update(FlatLiteral),
+    %% Runtime-only names force reversed atom interning independently of erlc.
+    ZKey = list_to_atom(id("zz_dream_runtime_flat_order")),
+    AKey = list_to_atom(id("aa_dream_runtime_flat_order")),
+    FlatRuntime = maps:from_list([{ZKey, make_compound()},
+                                  {AKey, id({first, [1]})},
+                                  {id({boxed, [key]}), id([boxed, value])}]),
+    io:format("flat_literal -> ~p~n", [flat_consistency(FlatLiteral)]),
+    io:format("flat_updated -> ~p~n", [flat_consistency(FlatUpdated)]),
+    io:format("flat_keyshare-> ~p~n",
+              [erts_debug:same(erts_internal:map_to_tuple_keys(FlatLiteral),
+                               erts_internal:map_to_tuple_keys(FlatUpdated))]),
+    io:format("flat_runtime -> ~p~n", [flat_consistency(FlatRuntime)]),
     io:format("consist_100  -> ~p~n",
               [consistency(maps:from_list([{I, I} || I <- lists:seq(1, 100)]))]),
     io:format("consist_mixed-> ~p~n",
@@ -307,7 +333,7 @@ fn disassemble_probe(erl: &Path, beam: &Path) -> String {
             "{{beam_file,_,_,_,_,Code}}=beam_disasm:file(\"{}\"), ",
             "F=[X || X={{function,N,_,_,_}} <- Code, ",
             "N=:=exact_order orelse N=:=exact_nested orelse ",
-            "N=:=assoc_a orelse N=:=exact_a], ",
+            "N=:=assoc_a orelse N=:=exact_a orelse N=:=flat_update], ",
             "io:format(\"~tp~n\", [F]), halt()."
         ),
         beam.display()
@@ -374,7 +400,7 @@ fn dream_map_semantics_match_otp() {
         &otp_root.join("bin").join("erl"),
         &dir.join("dream_map_semantics_probe.beam"),
     );
-    for function in ["exact_order", "exact_nested", "exact_a"] {
+    for function in ["exact_order", "exact_nested", "exact_a", "flat_update"] {
         let body = disassembled_function(&disassembly, function);
         assert!(
             body.contains("{put_map_exact,"),
@@ -419,6 +445,10 @@ fn dream_map_semantics_match_otp() {
         "ms_nil       -> [[],[],[]]",
         // Every consistency triple must be all-true.
         "consist_small-> {true,true,true}",
+        "flat_literal -> {{true,true,true},true,true}",
+        "flat_updated -> {{true,true,true},true,true}",
+        "flat_keyshare-> true",
+        "flat_runtime -> {{true,true,true},true,true}",
         "consist_100  -> {true,true,true}",
         "consist_mixed-> {true,true,true}",
         // Multi-key exact updates use loader order before map lookup.

@@ -52,6 +52,33 @@ fn read_flat_map_entries_on_scope(
     }
 }
 
+// Both preparation readers share one exclusive scope loan. RefCell keeps that
+// loan local to synchronous preparation, before the young cursor opens.
+fn prepare_young_cursor(
+    writer: &mut dyn dreamvm_bif_traits::NativeYoungCursorWriter,
+    args: &[dreamvm_term::ExecutionWord],
+    scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+) -> bool {
+    let nil = scope.nil();
+    let scope = std::cell::RefCell::new(scope);
+    let mut flat_map_entries = |map, keys: &mut [_; 32], values: &mut [_; 32]| {
+        read_flat_map_entries_on_scope(&mut scope.borrow_mut(), map, keys, values)
+    };
+    let mut flat_map_exact_entries = |map, keys: &mut [_; 32], values: &mut [_; 32]| {
+        scope
+            .borrow_mut()
+            .project_flat_map_exact_entries_into(map, keys, values)
+            .ok()
+            .flatten()
+    };
+    writer.prepare(&mut dreamvm_bif_traits::NativeYoungCursorPrepare {
+        args,
+        nil,
+        flat_map_entries: &mut flat_map_entries,
+        flat_map_exact_entries: &mut flat_map_exact_entries,
+    })
+}
+
 /// Exact interpreter route that requested one selected stateless BIF.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2408,7 +2435,6 @@ impl ProcessImpl {
     ) -> Result<InlineYoungCursorSettlement, ResidentStatelessBifFailure> {
         use dreamvm_bif_traits::{
             NativeYoungCursorContext, NativeYoungCursorFallback, NativeYoungCursorOutcome,
-            NativeYoungCursorPrepare,
         };
         use dreamvm_term::{RegionSetTermBuildRejection, YoungAllocError};
 
@@ -2455,17 +2481,7 @@ impl ProcessImpl {
             context.with_current_scope(|scope| {
                 let nil = scope.nil();
                 let empty_tuple = scope.empty_tuple();
-                let mut flat_map_entries =
-                    |map_word,
-                     keys_out: &mut [dreamvm_term::ExecutionWord; 32],
-                     values_out: &mut [dreamvm_term::ExecutionWord; 32]| {
-                        read_flat_map_entries_on_scope(scope, map_word, keys_out, values_out)
-                    };
-                let prepared = writer.prepare(&mut NativeYoungCursorPrepare {
-                    args,
-                    nil,
-                    flat_map_entries: &mut flat_map_entries,
-                });
+                let prepared = prepare_young_cursor(writer.as_mut(), args, scope);
                 if !prepared {
                     exit = CursorExit::Fallback;
                     return Ok(None);
@@ -3339,20 +3355,10 @@ impl ProcessImpl {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         atoms: &dreamvm_atom_table::AtomTable,
     ) -> Result<(dreamvm_gc::ProcessBuiltTerm, u32), Option<(ExceptionSpec, u32)>> {
-        use dreamvm_bif_traits::{
-            NativeYoungCursorContext, NativeYoungCursorOutcome, NativeYoungCursorPrepare,
-        };
+        use dreamvm_bif_traits::{NativeYoungCursorContext, NativeYoungCursorOutcome};
         let nil = scope.nil();
         let empty_tuple = scope.empty_tuple();
-        let mut flat_map_entries =
-            |map, keys: &mut [ProcessWord; 32], values: &mut [ProcessWord; 32]| {
-                read_flat_map_entries_on_scope(scope, map, keys, values)
-            };
-        if !writer.prepare(&mut NativeYoungCursorPrepare {
-            args,
-            nil,
-            flat_map_entries: &mut flat_map_entries,
-        }) {
+        if !prepare_young_cursor(writer, args, scope) {
             return Err(None);
         }
         let (words, cold) = writer.capacity_hint();
