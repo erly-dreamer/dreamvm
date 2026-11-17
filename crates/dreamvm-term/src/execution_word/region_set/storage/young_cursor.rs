@@ -476,6 +476,10 @@ impl<'seg> YoungCursor<'seg> {
     /// # Errors
     /// Rejects zero arity, incomplete groups, invalid fields or insufficient
     /// vacant capacity. A partial construction cannot be committed.
+    ///
+    /// # Panics
+    /// Panics if the cursor's admitted extent violates an internal storage
+    /// invariant while writing its list spine or tuple heads.
     pub fn alloc_tuple_list_from_fields(
         &mut self,
         arity: usize,
@@ -1182,6 +1186,9 @@ impl<'seg> YoungCursor<'seg> {
     /// construction, allocation refusal or insufficient tail capacity. Errors
     /// preserve the output prefix. A caught reservation or write failure
     /// leaves the cohort uncommittable.
+    ///
+    /// # Panics
+    /// Panics if the cursor's admitted extent cannot hold its binary heads.
     #[doc(hidden)]
     pub fn alloc_inline_binaries_into<'a, I>(
         &mut self,
