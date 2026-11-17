@@ -9656,11 +9656,10 @@ impl<'store> RunLease<'store> {
             .flatten();
         *progress |= folded;
         let runnable = completed?;
-        let charge = if folded {
-            self.body_mut().settle_signal_count_units()
-        } else {
-            0
-        };
+        // A direct publication may already have converted the last signal
+        // before an incident retained this Action. Its raw receipt still ends
+        // at this drained invocation, even when this attempt folds nothing.
+        let charge = self.body_mut().settle_signal_count_units();
         Some((charge, runnable))
     }
 
@@ -13510,6 +13509,7 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
         &mut self,
         pid: &Pid,
         action: PreparedPendingResident,
+        publish_charge: impl FnOnce(u32),
         visit: impl for<'heap> FnOnce(
             &mut Process,
             dreamvm_gc::ProcessTermScope<'heap>,
@@ -13570,6 +13570,14 @@ impl<'scope> ActiveBeamResidentScope<'scope> {
             .expect("a withdrawn peer retains its body");
         let (value, completed) =
             heap.with_term_scope(|scope| visit(process, scope, stopped_stack_words, ready));
+        if completed && ready {
+            let charge = body.settle_signal_count_units();
+            if charge != 0 {
+                // Settlement is irreversible even if the following queue
+                // finish refuses and leaves the original Action for retry.
+                publish_charge(charge);
+            }
+        }
         let disposition = if completed && ready && !queued {
             PeerDisposition::Queued { front: false }
         } else {
@@ -16843,6 +16851,7 @@ mod tests {
                         .with_stopped_send_peer_terms(
                             &target_pid,
                             action,
+                            |_| {},
                             |process, _, _, ready| {
                                 assert_eq!(process.pid, target_pid);
                                 assert!(ready);
@@ -16878,22 +16887,25 @@ mod tests {
         let (current_pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
         let (peer_pid, peer) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
         let mut lease = fixture.store.dequeue().unwrap().unwrap();
-        let incident =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                lease
-                    .with_active_beam(|scope| {
-                        let (_, _, _, mut resident) = scope.into_parts();
-                        let action = resident
-                            .prepare_pending_pid(&peer_pid, PendingResidentKind::Action)
-                            .unwrap();
-                        let _: Result<Option<((), bool)>, _> = resident
-                            .with_stopped_send_peer_terms(&peer_pid, action, |process, _, _, _| {
-                                process.flags.trap_exit = true;
-                                panic!("send publication incident")
-                            });
-                    })
-                    .unwrap();
-            }));
+        let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lease
+                .with_active_beam(|scope| {
+                    let (_, _, _, mut resident) = scope.into_parts();
+                    let action = resident
+                        .prepare_pending_pid(&peer_pid, PendingResidentKind::Action)
+                        .unwrap();
+                    let _: Result<Option<((), bool)>, _> = resident.with_stopped_send_peer_terms(
+                        &peer_pid,
+                        action,
+                        |_| {},
+                        |process, _, _, _| {
+                            process.flags.trap_exit = true;
+                            panic!("send publication incident")
+                        },
+                    );
+                })
+                .unwrap();
+        }));
         assert!(incident.is_err());
         assert!(matches!(
             lease.store().arena[peer.slot.index()].membership,

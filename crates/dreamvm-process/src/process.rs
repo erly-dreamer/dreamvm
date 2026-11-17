@@ -10072,6 +10072,13 @@ impl Process {
         }
     }
 
+    /// Whether accepted signal work still needs its original fold receipt.
+    #[doc(hidden)]
+    pub fn has_unsettled_signal_count_units(&self) -> bool {
+        self.rare_opt()
+            .is_some_and(|rare| rare.signal_count_units != 0)
+    }
+
     /// Consume the committed raw units at one actual signal-fold boundary and
     /// apply OTP's single outer `/ 4 + 1` fold conversion.
     #[doc(hidden)]

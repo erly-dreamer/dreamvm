@@ -906,6 +906,12 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
                         .unwrap();
                     let message = source.nil();
                     let mut copy_debit = None;
+                    let receiver_reductions = resident
+                        .context
+                        .residents
+                        .with_stopped_peer_terms(&receiver, |process, _, _, _| process.reductions)
+                        .unwrap()
+                        .unwrap();
                     assert!(
                         resident
                             .try_running_same_owner_send_copy(
@@ -954,13 +960,19 @@ fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
                                 assert_eq!(trace.routes.len(), 1);
                             }
                             if priority && !older_arrival {
-                                let charge = process
-                                    .take_signal_count_reductions()
-                                    .expect("priority insertion records its OTP work");
-                                assert_eq!(
-                                    charge.visible_reductions, 1,
-                                    "the unmatched priority insertion pays its single base unit"
-                                );
+                                if tracer.is_some() {
+                                    let charge = process
+                                        .take_signal_count_reductions()
+                                        .expect("pending receive tracing retains its raw receipt");
+                                    assert_eq!(charge.visible_reductions, 1);
+                                    assert_eq!(process.reductions, receiver_reductions);
+                                } else {
+                                    assert_eq!(process.take_signal_count_reductions(), None);
+                                    assert_eq!(
+                                        process.reductions, receiver_reductions + 1,
+                                        "completed direct priority insertion settles its single base unit"
+                                    );
+                                }
                             }
                         })
                         .unwrap()
@@ -1454,6 +1466,12 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                     let is_alias = matches!(case, Case::AliasMatching | Case::AliasUnrelated);
                     let unrelated_monitor = matches!(case, Case::Unrelated | Case::AliasUnrelated);
                     let mut copy_debit = None;
+                    let receiver_reductions = resident
+                        .context
+                        .residents
+                        .with_stopped_peer_terms(&receiver, |process, _, _, _| process.reductions)
+                        .unwrap()
+                        .unwrap();
                     let accepted = if is_alias {
                         // Exercise the owning LocalAlias fallback directly,
                         // bypassing Dispatcher classification altogether.
@@ -1531,6 +1549,18 @@ fn quiet_monitor_message_copy_is_atomic_and_preserves_misses_on_stack() {
                                 matches!(case, Case::OlderArrival),
                                 "a matching miss cannot stage an unprefixed message: {case:?}"
                             );
+                            if matches!(case, Case::AliasUnrelated) {
+                                assert_eq!(
+                                    process.reductions,
+                                    receiver_reductions + 1,
+                                    "direct alias conversion settles its receiver fold charge"
+                                );
+                                assert_eq!(
+                                    process.take_signal_count_reductions(),
+                                    None,
+                                    "a quiescent receiver retains no uncharged alias work"
+                                );
+                            }
                         })
                         .unwrap()
                         .unwrap();
@@ -1657,6 +1687,23 @@ fn accepted_stopped_send_panic_keeps_one_message_and_wakes_receiver() {
                     .residents
                     .has_pending(PendingResidentKind::Action)
             );
+            #[cfg(feature = "test-observability")]
+            {
+                let before = scheduler.kernel.with_resident(&receiver, |p| p.reductions).unwrap();
+                let metrics = Arc::clone(&scheduler.env.vm_registries.runtime_metrics);
+                let total = metrics.reductions_total();
+                // Drive the actual retained Action, without creating a Service
+                // or running a receiver opcode to hide its missing receipt.
+                for _ in 0..2 {
+                    scheduler.test_drain_resident_actions_and_services();
+                    let expected = u64::from(is_alias);
+                    assert_eq!(metrics.reductions_total(), total + expected);
+                    scheduler.kernel.with_resident_mut(&receiver, |process| {
+                        assert_eq!(process.reductions, before + expected);
+                        assert_eq!(process.take_signal_count_reductions(), None);
+                    }).unwrap();
+                }
+            }
             let mut received = false;
             for _ in 0..128 {
                 match scheduler.run_one() {

@@ -191,6 +191,7 @@ impl ResidentAccess<'_> {
         &mut self,
         pid: &DreamPid,
         action: PreparedPendingResident,
+        publish_charge: impl FnOnce(u32),
         visit: impl for<'heap> FnOnce(
             &mut dreamvm_process::Process,
             dreamvm_gc::ProcessTermScope<'heap>,
@@ -199,7 +200,9 @@ impl ResidentAccess<'_> {
         ) -> (R, bool),
     ) -> Result<Option<(R, bool)>, ResidentSeatError> {
         match self {
-            Self::Current(lease) => lease.with_stopped_send_peer_terms(pid, action, visit),
+            Self::Current(lease) => {
+                lease.with_stopped_send_peer_terms(pid, action, publish_charge, visit)
+            }
             Self::CurrentMetadata { .. } => {
                 unreachable!("a current operation must rejoin its resident lease")
             }

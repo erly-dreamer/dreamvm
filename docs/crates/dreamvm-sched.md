@@ -76,6 +76,12 @@ same reserved publication as the general fold, including token, Fragment,
 placement and epoch custody. Priority, receive tracing, owned recipes and
 reply-demonitor policy keep their existing consumers. Stale aliases keep
 owning retirement outside the resident and heap loans.
+Same-home direct conversion settles its raw signal receipt after ending the
+heap loan and before restoring receiver membership. The receipt charges the
+receiver's original allowance and VM total once. A postpublication incident
+retains that receipt for the original drained Action or Service, including a
+Service that has no remaining control signal to fold. Pending signals and
+retained fold holders keep their unfinished receipt.
 Once Action has installed the accepted cohort, a fresh ordinary General
 Service may complete under the same resident lease. An older Service keeps its
 original FIFO position and consumer. The fresh Service uses the same fold,

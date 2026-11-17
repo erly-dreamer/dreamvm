@@ -1741,6 +1741,11 @@ pub(crate) fn commit_owner_local_alias_copy(
             let result = context.residents.with_stopped_send_peer_terms(
                 &target_pid,
                 action,
+                |charge| {
+                    if let Some(vm) = vm {
+                        vm.runtime_metrics.add_reductions(u64::from(charge));
+                    }
+                },
                 |peer, mut target, stopped_stack_words, ready| {
                     // Fenced receivers retain raw codec coordinates. Keep both direct
                     // publication and the same-owner heap-copy fallback out of their
@@ -2062,6 +2067,11 @@ pub(crate) fn commit_owner_local_send_copy(
             let result = context.residents.with_stopped_send_peer_terms(
                 &target_pid,
                 action,
+                |charge| {
+                    if let Some(vm) = vm_registries {
+                        vm.runtime_metrics.add_reductions(u64::from(charge));
+                    }
+                },
                 |peer, mut target, stopped_stack_words, front_publication_ready| {
                     // Fenced receivers retain raw codec coordinates. Keep both direct
                     // publication and the same-owner heap-copy fallback out of their

@@ -1132,14 +1132,25 @@ impl Scheduler {
                             "staged delivery committed after contained owner retirement panic"
                         );
                     }
-                    if self
+                    let (special, converted_count) = self
                         .kernel
                         .with_resident(&pid, |process| {
-                            process.has_pending_system_task_signal()
-                                || process.has_pending_primitive_port_connect_grant()
+                            (
+                                process.has_pending_system_task_signal()
+                                    || process.has_pending_primitive_port_connect_grant(),
+                                process.has_unsettled_signal_count_units()
+                                    && !process.has_pending_signals()
+                                    && process.resident_signal_fold_request().is_none(),
+                            )
                         })
-                        .unwrap_or(false)
-                    {
+                        .unwrap_or((false, false));
+                    if converted_count {
+                        // Direct publication can finish conversion before an
+                        // incident retains only Action. A fully drained Action
+                        // still owns that receipt before receiver dispatch.
+                        self.settle_parked_signal_count_units(&pid);
+                    }
+                    if special {
                         self.nominate_selected_resident_service(&pid, 0);
                     }
                 }
@@ -1703,10 +1714,6 @@ impl Scheduler {
         if service_authority
             && (matches!(status, ProcessStatus::Waiting | ProcessStatus::Runnable)
                 || parked_signal_prefix)
-            && self
-                .kernel
-                .with_resident(pid, dreamvm_process::Process::has_pending_signals)
-                .unwrap_or(false)
         {
             // `ResidentSignalServiceBoundary` parks a running interpreter at
             // the same instruction and nominates this exact General service.
@@ -1723,6 +1730,9 @@ impl Scheduler {
             // resume bytecode. A live future with an interrupting exit keeps
             // the existing trap interruption path below; a no-future wait
             // retains its continuation while trappable exits become messages.
+            // An already converted direct message can retain raw fold work
+            // after postpublication containment. The same canonical drained
+            // pass settles that receipt even with no control left in Inbox.
             match self.fold_parked_signals_with_progress(pid, service_progress) {
                 ParkedFoldOutcome::Drained => {
                     if self.kernel.resident_has_pending_relationship_trace(pid) {
@@ -18591,6 +18601,54 @@ mod immediate_service_wake_tests {
             dreamvm_bif_erlang::BifTable::new(),
         )
         .expect("qualified test VM clock")
+    }
+
+    #[test]
+    fn split_service_settles_an_already_converted_signal_receipt_once() {
+        std::thread::Builder::new()
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                let mut scheduler = scheduler();
+                let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                    "selected_send_destinations",
+                ))
+                .unwrap();
+                let module = dreamvm_ir::lower(
+                    &beam,
+                    scheduler.arc_environment().bifs.bif_table.as_ref(),
+                )
+                .unwrap();
+                let module = scheduler.activate_portable_module(Arc::new(module)).unwrap();
+                let target = scheduler.spawn_activated_module(
+                    module,
+                    crate::EntryPoint {
+                        function: scheduler.atom_table().intern("receive_one").unwrap(),
+                        args: Vec::new(),
+                    },
+                    SpawnOpts::default(),
+                );
+                while !matches!(scheduler.run_one(), crate::RunResult::Waiting(ref pid) if pid == &target) {}
+                let before = scheduler.kernel.with_resident_mut(&target, |process| {
+                    // The real postpublication-panic regression establishes
+                    // this state: the alias is already converted, its Action
+                    // remains, and no later signal supplies another fold.
+                    process.try_prepare_signal_count_units().unwrap();
+                    process.add_signal_count_units(2);
+                    process.reductions
+                }).unwrap();
+                let metrics = Arc::clone(&scheduler.env.vm_registries.runtime_metrics);
+                let total = metrics.reductions_total();
+                for expected in [1, 1] {
+                    assert!(scheduler.finish_beam_signal_wakeup(
+                        &target, true, true, ProcessStatus::Waiting, &mut false,
+                    ));
+                    assert_eq!(metrics.reductions_total(), total + expected);
+                    assert_eq!(scheduler.kernel.with_resident(&target, |p| p.reductions), Some(before + expected));
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
