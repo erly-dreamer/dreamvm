@@ -400,6 +400,50 @@ pub struct PrevalidatedResidentSignalPublication {
     pub(super) _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+/// A credit-validated identity publication with no process-word roles.
+/// The existing final Signal allocation stays beside its original credit;
+/// rollback still restores the exact guarded source.
+pub(super) struct PrevalidatedRootlessSignalPublication {
+    credit: ResidentSignalPublicationCredit,
+    signal: Box<Signal>,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl PrevalidatedRootlessSignalPublication {
+    fn new(
+        credit: ResidentSignalPublicationCredit,
+        mut storage: Box<Signal>,
+        signal: Signal,
+    ) -> Self {
+        *storage = signal;
+        Self {
+            credit,
+            signal: storage,
+            _thread_bound: std::marker::PhantomData,
+        }
+    }
+
+    pub(super) fn into_identity_staged_entry(self) -> StagedEntry {
+        let Self {
+            credit,
+            signal,
+            _thread_bound: _,
+        } = self;
+        drop(credit);
+        StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(*signal)))
+    }
+
+    pub(super) fn publish_into(mut self, inbox: &mut Inbox) -> (bool, u64) {
+        self.credit.reservation.arm_postcommit();
+        let (retired, units, admissions) =
+            inbox.publish_scheduler_signal_postcommit(self.credit, self.signal, false);
+        // Match ordinary publication: literal custody retires after the Inbox
+        // publication borrow, with its original installed entry already visible.
+        drop(admissions);
+        (retired, units)
+    }
+}
+
 /// Destination-built parts for one system-task reply message.
 #[derive(Debug)]
 #[doc(hidden)]
@@ -2258,58 +2302,19 @@ impl<Parts: ResidentBuiltTermParts> PrevalidatedResidentBuiltTermPublication<Par
 }
 
 impl PrevalidatedResidentSignalPublication {
-    /// Recover one rootless identity signal which never entered publication.
-    #[doc(hidden)]
-    pub fn into_identity_staged_entry(self) -> StagedEntry {
+    #[cfg(test)]
+    #[allow(clippy::result_large_err)]
+    pub(super) fn into_rootless(self) -> Result<PrevalidatedRootlessSignalPublication, Self> {
         let Self {
             credit,
             roots,
             target,
             _thread_bound: _,
         } = self;
-        drop(credit);
-        assert!(
-            roots.is_none(),
-            "an identity publication retains no term roots"
-        );
-        let PreparedSignalTarget::Zero { storage: _, signal } = target else {
-            unreachable!("an identity publication retains one scalar target")
-        };
-        StagedEntry::Signal(Box::new(StagedSignal::from_identity_signal(signal)))
-    }
-
-    #[allow(
-        clippy::result_large_err,
-        reason = "rooted rejection returns the original prepared publication without another allocation"
-    )]
-    pub(crate) fn into_rootless_scheduler_postcommit(
-        self,
-    ) -> Result<SchedulerResidentInboxPostcommitPublication, Self> {
-        let Self {
-            mut credit,
-            roots,
-            target,
-            _thread_bound: _,
-        } = self;
         match (roots, target) {
-            (
-                None,
-                PreparedSignalTarget::Zero {
-                    mut storage,
-                    signal,
-                },
-            ) => {
-                *storage = signal;
-                credit.reservation.arm_postcommit();
-                Ok(SchedulerResidentInboxPostcommitPublication {
-                    kind: SchedulerResidentInboxPostcommitKind::Signal {
-                        credit,
-                        signal: storage,
-                    },
-                    retirement_incident: false,
-                    _thread_bound: std::marker::PhantomData,
-                })
-            }
+            (None, PreparedSignalTarget::Zero { storage, signal }) => Ok(
+                PrevalidatedRootlessSignalPublication::new(credit, storage, signal),
+            ),
             (roots, target) => Err(Self {
                 credit,
                 roots,
@@ -5072,7 +5077,7 @@ impl Inbox {
             retirement_incident,
             _thread_bound: _,
         } = publication;
-        let mut priority_insert_count_units = 0;
+        let priority_insert_count_units;
         let literal_area_admissions;
         let final_state = match kind {
             SchedulerResidentInboxPostcommitKind::Message {
@@ -5141,58 +5146,75 @@ impl Inbox {
                 literal_area_admissions = std::mem::take(&mut credit.literal_area_admissions);
                 final_state
             }
-            SchedulerResidentInboxPostcommitKind::Signal {
-                mut credit,
-                mut signal,
-            } => {
-                if let Signal::AliasMsg {
-                    publication_epoch, ..
-                } = signal.as_mut()
-                {
-                    *publication_epoch = Some(credit.reservation.epoch);
-                }
-                // The original marker binding supplies its typed identity.
-                // A cancelled binding stays inert without postcommit validation.
-                let implicit_marker = match signal.as_ref() {
-                    Signal::ImplicitReceiveMarker { reference } => {
-                        self.recv_markers.as_ref().and_then(|table| {
-                            table.slots.iter().find_map(|slot| {
-                                let RecvMarkerState::RequiredPending { ref_words } = slot.state
-                                else {
-                                    return None;
-                                };
-                                (reference.ids() == ref_words.as_slice()).then_some(ref_words)
-                            })
-                        })
-                    }
-                    _ => None,
-                };
-                if let Some(service) = &self.seq_trace_generation {
-                    match signal.as_mut() {
-                        Signal::AliasMsg { token, .. } => {
-                            token.admit_seq_trace_destination(service)
-                        }
-                        Signal::Exit {
-                            trace_token: Some(token),
-                            ..
-                        } => token.metadata.admit_destination(service),
-                        _ => {}
-                    }
-                }
-                self.capture_literal_release_frontier(signal.as_mut());
-                self.add_queued_signal_fragment_words(&signal);
-                self.entries.push_back(InboxEntry::Signal(signal));
-                self.any_signal_floor
-                    .set(self.any_signal_floor.get().min(self.entries.len() - 1));
-                if let Some(reference) = implicit_marker {
-                    self.record_required_recv_marker(reference);
-                }
-                let final_state = credit.final_state;
-                credit.reservation.finish();
-                literal_area_admissions = std::mem::take(&mut credit.literal_area_admissions);
-                final_state
+            SchedulerResidentInboxPostcommitKind::Signal { credit, signal } => {
+                return self.publish_scheduler_signal_postcommit(
+                    credit,
+                    signal,
+                    retirement_incident,
+                );
             }
         };
+        self.publish_inbox_terminal_snapshot(final_state);
+        (
+            retirement_incident,
+            priority_insert_count_units,
+            literal_area_admissions,
+        )
+    }
+
+    fn publish_scheduler_signal_postcommit(
+        &mut self,
+        mut credit: ResidentSignalPublicationCredit,
+        mut signal: Box<Signal>,
+        retirement_incident: bool,
+    ) -> (bool, u64, dreamvm_gc::ProcessLiteralAreaAdmissionCustody) {
+        if let Signal::AliasMsg {
+            publication_epoch, ..
+        } = signal.as_mut()
+        {
+            *publication_epoch = Some(credit.reservation.epoch);
+        }
+        // The original marker binding supplies its typed identity.
+        // A cancelled binding stays inert without postcommit validation.
+        let implicit_marker = match signal.as_ref() {
+            Signal::ImplicitReceiveMarker { reference } => {
+                self.recv_markers.as_ref().and_then(|table| {
+                    table.slots.iter().find_map(|slot| {
+                        let RecvMarkerState::RequiredPending { ref_words } = slot.state else {
+                            return None;
+                        };
+                        (reference.ids() == ref_words.as_slice()).then_some(ref_words)
+                    })
+                })
+            }
+            _ => None,
+        };
+        if let Some(service) = &self.seq_trace_generation {
+            match signal.as_mut() {
+                Signal::AliasMsg { token, .. } => token.admit_seq_trace_destination(service),
+                Signal::Exit {
+                    trace_token: Some(token),
+                    ..
+                } => token.metadata.admit_destination(service),
+                _ => {}
+            }
+        }
+        self.capture_literal_release_frontier(signal.as_mut());
+        self.add_queued_signal_fragment_words(&signal);
+        self.entries.push_back(InboxEntry::Signal(signal));
+        self.any_signal_floor
+            .set(self.any_signal_floor.get().min(self.entries.len() - 1));
+        if let Some(reference) = implicit_marker {
+            self.record_required_recv_marker(reference);
+        }
+        let final_state = credit.final_state;
+        credit.reservation.finish();
+        let literal_area_admissions = std::mem::take(&mut credit.literal_area_admissions);
+        self.publish_inbox_terminal_snapshot(final_state);
+        (retirement_incident, 0, literal_area_admissions)
+    }
+
+    fn publish_inbox_terminal_snapshot(&mut self, final_state: InboxPublicationSnapshot) {
         self.save_ptr = final_state.save_ptr;
         self.priority_save_ptr = final_state.priority_save_ptr;
         self.receive_private_end = final_state.receive_private_end;
@@ -5204,11 +5226,6 @@ impl Inbox {
         self.signal_count = final_state.signal_count;
         self.signal_floor = final_state.signal_floor;
         self.removals = final_state.removals;
-        (
-            retirement_incident,
-            priority_insert_count_units,
-            literal_area_admissions,
-        )
     }
 
     pub(super) fn validate_resident_mailbox_await_candidate(
@@ -5358,12 +5375,7 @@ impl Inbox {
         }
 
         let signal = front.take_rootless_identity_after_prevalidation();
-        let publication = PrevalidatedResidentSignalPublication {
-            credit,
-            roots: None,
-            target: PreparedSignalTarget::Zero { storage, signal },
-            _thread_bound: std::marker::PhantomData,
-        };
+        let publication = PrevalidatedRootlessSignalPublication::new(credit, storage, signal);
         ResidentRootlessStagedFrontPreparation::Prepared(GuardedResidentRootlessStagedPublication {
             front: Some(front),
             publication: Some(publication),

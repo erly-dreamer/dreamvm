@@ -296,14 +296,9 @@ fn publish_required_marker(inbox: &mut Inbox, reference: Ref) {
         panic!("the implicit marker retains one identity signal");
     };
     let publication = publication
-        .into_rootless_scheduler_postcommit()
+        .into_rootless()
         .unwrap_or_else(|_| panic!("the identity marker needs no heap roots"));
-    assert_eq!(
-        inbox
-            .prepare_scheduler_resident_inbox_postcommit(publication)
-            .publish(),
-        (false, 0)
-    );
+    assert_eq!(publication.publish_into(inbox), (false, 0));
 }
 
 fn apply_next_required_marker(inbox: &mut Inbox) {

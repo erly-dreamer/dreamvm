@@ -309,6 +309,8 @@ pub mod effect_counters {
         pub fitting_timer_accesses: u64,
         /// Ordinary General Services completed under one resident lease.
         pub fitting_signal_services: u64,
+        /// Scalar arrivals published through the original rootless transaction.
+        pub rootless_signal_publications: u64,
         /// Active BEAM projections that open a physical process term scope.
         pub active_beam_term_scopes: u64,
         /// Active BEAM projections lending only Task and resident metadata.
@@ -373,6 +375,11 @@ pub mod effect_counters {
     #[must_use]
     pub fn take() -> EffectCounts {
         COUNTS.with(|counts| std::mem::take(&mut *counts.borrow_mut()))
+    }
+
+    #[cfg(not(feature = "fault-inject"))]
+    pub(crate) fn record_rootless_signal_publication() {
+        COUNTS.with(|counts| counts.borrow_mut().rootless_signal_publications += 1);
     }
 
     pub(crate) fn record_active_beam_projection(terms: bool) {

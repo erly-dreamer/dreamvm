@@ -6955,12 +6955,13 @@ impl Process {
         }
     }
 
-    /// Reserve and validate one rootless native arrival front.
+    /// Reserve and validate one rootless identity arrival front.
     #[doc(hidden)]
     pub fn prepare_running_rootless_resident_inbox<'drain>(
         &mut self,
         front: crate::GuardedResidentStagedFront<'drain>,
     ) -> ResidentRootlessStagedFrontPreparation<'drain> {
+        self.cancel_conversion_before_resident_arrival(&front);
         if front.is_message_queue_data_conversion()
             && !self.has_pending_message_queue_data_conversion()
         {
@@ -6970,7 +6971,7 @@ impl Process {
             .prepare_selected_rootless_staged_publication(front)
     }
 
-    /// Publish one prevalidated rootless native arrival front.
+    /// Publish one prevalidated rootless identity arrival front.
     #[doc(hidden)]
     #[allow(
         clippy::result_large_err,
@@ -7105,6 +7106,14 @@ impl Process {
         );
     }
 
+    fn cancel_conversion_before_resident_arrival(
+        &mut self,
+        front: &crate::GuardedResidentStagedFront<'_>,
+    ) {
+        let direct_kill = front.has_staged_direct_kill() || self.inbox.has_pending_direct_kill();
+        self.cancel_message_queue_data_conversion_for_direct_kill(direct_kill);
+    }
+
     /// Reserve and validate one selected arrival front.
     #[doc(hidden)]
     pub fn prepare_running_resident_inbox<'drain>(
@@ -7112,8 +7121,7 @@ impl Process {
         placeholder: ExecutionWord,
         mut front: crate::GuardedResidentStagedFront<'drain>,
     ) -> crate::ResidentStagedFrontPreparation<'drain> {
-        let direct_kill = front.has_staged_direct_kill() || self.inbox.has_pending_direct_kill();
-        self.cancel_message_queue_data_conversion_for_direct_kill(direct_kill);
+        self.cancel_conversion_before_resident_arrival(&front);
         if front.is_message_queue_data_conversion()
             && !self.has_pending_message_queue_data_conversion()
         {

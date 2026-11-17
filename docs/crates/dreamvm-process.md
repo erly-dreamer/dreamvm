@@ -209,6 +209,13 @@ outside ingress locks. Caller exit does not revoke accepted delivery, while
 receiver exit retains no-delivery semantics. Native/socket producers must
 reserve their delivery before committing descriptor mutations.
 
+Rootless identity publication keeps its validated signal credit beside the
+existing final Signal box, without term-import roles or a generic rooted
+carrier. Native intake and ordinary BEAM monitor/demonitor intake share the
+same signal finalizer, reservation, queue snapshot and source restoration.
+Both preparation paths cancel queue conversion for an already pending direct
+kill before reserving the next arrival.
+
 An installed borrowed-literal message keeps its admissions in the existing
 publication credit beside the original inbox entry. The credit releases them
 after the entry is appended, or after a stale postcommit event drops the

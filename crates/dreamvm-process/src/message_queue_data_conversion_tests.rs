@@ -740,3 +740,62 @@ fn adjustment_cadence_charges_only_each_twenty_fifth_message() {
     assert_eq!(conversion_raw_units_for_message_count(25), 3);
     assert_eq!(conversion_raw_units_for_message_count(26), 3);
 }
+
+#[test]
+fn scalar_arrival_cancels_conversion_before_an_already_pending_direct_kill() {
+    for rootless in [false, true] {
+        let mut admission = process_admission();
+        let process = admission.process_mut();
+        let prepared = process.prepare_message_queue_data_conversion().unwrap();
+        commit_conversion(process, prepared);
+        process.set_message_queue_data_requested(true);
+        assert!(process.has_pending_message_queue_data_conversion());
+        process.push_signal(Signal::Exit {
+            from: process.pid.clone(),
+            origin: crate::ResidentSignalExitOrigin::LocalSource,
+            reason: ExitReason::Kill,
+            link_exit: false,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+        assert!(process.inbox.has_pending_direct_kill());
+        let reference = process.identity_domain.mint_ref([83, 0, 0]).unwrap();
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(Signal::Demonitor {
+            ref_id: reference,
+        })
+        .unwrap_or_else(|_| panic!("one scalar relationship reserves its source"))
+        .try_into_batch()
+        .unwrap_or_else(|_| panic!("the source retains its prepared batch"));
+        let batch = crate::PreparedOwnerLocalArrivalBatch::from_batch(batch, 0, 1, 0, 0);
+        process
+            .commit_owner_local_arrival(batch)
+            .unwrap_or_else(|_| panic!("the live target admits the scalar front"));
+        let owner = process.take_arrival_owner_claim().unwrap();
+        let mut drain = crate::ArrivalIngress::begin_guarded_resident_drain(owner);
+        let front = drain.claim_front().unwrap();
+        assert!(front.is_scalar_relationship());
+        if rootless {
+            let prepared = process.prepare_running_rootless_resident_inbox(front);
+            assert!(matches!(
+                &prepared,
+                crate::ResidentRootlessStagedFrontPreparation::Prepared(_)
+            ));
+            assert!(
+                !process.has_pending_message_queue_data_conversion(),
+                "rootless admission shares the direct-kill preflight"
+            );
+            drop(prepared);
+        } else {
+            let prepared = process
+                .prepare_running_resident_inbox(dreamvm_term::execution_word_proof().nil(), front);
+            assert!(matches!(
+                &prepared,
+                crate::ResidentStagedFrontPreparation::Prepared(_)
+            ));
+            assert!(!process.has_pending_message_queue_data_conversion());
+            drop(prepared);
+        }
+        assert!(process.inbox.has_pending_direct_kill());
+    }
+}

@@ -2,6 +2,29 @@
 
 use crate::process_kernel::*;
 
+/// Finish the original ordinary signal prefix after its front has committed.
+#[cfg(feature = "beam")]
+fn finish_ordinary_staged_signal_boundary(
+    resident: &mut crate::resident_store::ActiveBeamResidentScope<'_>,
+    owner: dreamvm_process::ArrivalOwnerClaim,
+    retirement_incident: bool,
+) -> ResidentStagedDrainTransaction {
+    let mut suffix = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+    let retained = suffix
+        .claim_front()
+        .map(|front| front.restore_and_take_owner_claim());
+    if let Some(owner) = retained {
+        resident.process_mut().restore_arrival_owner_claim(owner);
+    } else if resident.has_current_pending_action() {
+        // The guarded empty probe atomically quiets ingress. The original
+        // Service owns this prefix, so no empty Action may wake its receive.
+        resident.complete_current_pending_action();
+    }
+    ResidentStagedDrainTransaction::SignalBoundary {
+        retirement_incident,
+    }
+}
+
 impl ProcessKernel {
     #[cfg(feature = "beam")]
     pub(crate) fn resume_beam_after_autoload(
@@ -637,6 +660,50 @@ impl ProcessKernel {
                                         resident.process().status,
                                         ProcessStatus::Exiting(_) | ProcessStatus::Exited
                                     );
+                                #[cfg(not(feature = "fault-inject"))]
+                                if scalar_pair_allowed && front.is_scalar_relationship() && routes.is_empty() {
+                                    let publication = match resident.process_mut().prepare_running_rootless_resident_inbox(front) {
+                                        dreamvm_process::ResidentRootlessStagedFrontPreparation::Prepared(publication) => publication,
+                                        dreamvm_process::ResidentRootlessStagedFrontPreparation::Rooted(front)
+                                        | dreamvm_process::ResidentRootlessStagedFrontPreparation::Retry(front) => {
+                                            resident.process_mut().restore_arrival_owner_claim(front.restore_and_take_owner_claim());
+                                            break ResidentStagedDrainTransaction::Parked;
+                                        }
+                                        dreamvm_process::ResidentRootlessStagedFrontPreparation::Discard(front) => {
+                                            let (source, owner) = front.discard_and_take_owner_claim();
+                                            resident.process_mut().restore_arrival_owner_claim(owner);
+                                            break ResidentStagedDrainTransaction::Discarded { source };
+                                        }
+                                        dreamvm_process::ResidentRootlessStagedFrontPreparation::Fatal(front) => {
+                                            let retired = front.seal_admission_and_retire();
+                                            if resident.has_current_pending_action() { resident.complete_current_pending_action(); }
+                                            break ResidentStagedDrainTransaction::Fatal(contain_failed_resident_staged_front(target, retired, None));
+                                        }
+                                    };
+                                    #[cfg(feature = "test-observability")]
+                                    if resident.has_current_pending_action() && take_test_selected_resident_action_install_retry() {
+                                        drop(publication);
+                                        resident.process_mut().restore_arrival_owner_claim(drain.into_owner_claim());
+                                        break ResidentStagedDrainTransaction::Parked;
+                                    }
+                                    let incident = match resident.process_mut().publish_running_rootless_resident_inbox(publication) {
+                                        Ok(incident) => incident,
+                                        Err(publication) => {
+                                            let retired = publication.seal_admission_and_retire();
+                                            if resident.has_current_pending_action() { resident.complete_current_pending_action(); }
+                                            break ResidentStagedDrainTransaction::Fatal(contain_failed_resident_staged_front(target, retired, None));
+                                        }
+                                    };
+                                    retirement_incident |= incident;
+                                    paired_retirement_incident = retirement_incident;
+                                    #[cfg(feature = "test-observability")]
+                                    crate::effect_counters::record_rootless_signal_publication();
+                                    if signal_boundary {
+                                        break finish_ordinary_staged_signal_boundary(&mut resident, drain.into_owner_claim(), retirement_incident);
+                                    }
+                                    scalar_pair_deferred |= defer_scalar;
+                                    continue;
+                                }
                                 let front = if heap_scope.is_encode_fenced() && !front.is_rootless_identity() {
                                     let front = match resident.process_mut().admit_fenced_staged_signal_fold(front) {
                                         Ok(()) => {
@@ -793,19 +860,7 @@ impl ProcessKernel {
                                                 resident.process_mut().restore_arrival_owner_claim(owner);
                                                 break ResidentStagedDrainTransaction::SignalBoundary { retirement_incident };
                                             }
-                                            let mut suffix = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
-                                            let retained = suffix.claim_front().map(|front| front.restore_and_take_owner_claim());
-                                            if let Some(owner) = retained {
-                                                resident.process_mut().restore_arrival_owner_claim(owner);
-                                            } else if resident.has_current_pending_action() {
-                                                // The guarded empty probe atomically quiets ingress.
-                                                // Its Service owns the signal, so no empty Action
-                                                // may wake this receive-parked interpreter later.
-                                                resident.complete_current_pending_action();
-                                            }
-                                            break ResidentStagedDrainTransaction::SignalBoundary {
-                                                retirement_incident,
-                                            };
+                                            break finish_ordinary_staged_signal_boundary(&mut resident, owner, retirement_incident);
                                         }
                                         transaction.commit();
                                         scalar_pair_deferred |= defer_scalar;

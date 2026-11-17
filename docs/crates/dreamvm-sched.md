@@ -55,7 +55,12 @@ bounded message may enter Inbox together. The original signal fold retains
 FIFO order and raw reduction receipts. A following-front refusal restores that
 source and services the accepted scalar before retry; accumulated retirement
 incidents remain with that boundary. Priority and trace work retain their
-original paths. New BEAM signal folds run before unrelated native service
+original paths. Ordinary untraced scalar relationships use the existing
+rootless identity publication before generic import preparation. Their
+original Action retry, control-fetch, prefix and wake boundaries remain.
+Rooted messages keep the one heap loan spanning their batch drain;
+fault-injection builds retain the original import seam.
+New BEAM signal folds run before unrelated native service
 probes; trace holders and retained fold retries preserve their original order.
 Ordinary General Service with an empty guarded ingress and at most one scalar
 relationship or ordinary live alias reply can complete fetch, fold, receipt

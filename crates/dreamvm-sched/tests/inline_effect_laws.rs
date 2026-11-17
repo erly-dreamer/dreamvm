@@ -884,6 +884,9 @@ fn pinned_otp_gen_server_calls_use_fitting_sibling_relationships() {
             };
             let short = probe(1);
             let long = probe(20);
+            #[cfg(not(feature = "fault-inject"))]
+            assert!(long.counts.rootless_signal_publications - short.counts.rootless_signal_publications >= 19,
+                "the real OTP caller must publish scalar relationships through the rootless transaction");
             assert_eq!(long.scoped_external_sends - short.scoped_external_sends, 19,
                 "the pinned OTP caller must invoke the original send intercept under its packed loan");
             assert_eq!(

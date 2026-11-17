@@ -1,5 +1,6 @@
 //! ArrivalIngress multi-scheduler arrival staging and same-owner arrival.
 
+use super::publication::PrevalidatedRootlessSignalPublication;
 use super::*;
 
 /// Thread-safe cross-owner arrival state for one process.
@@ -2394,7 +2395,7 @@ pub struct GuardedResidentStagedFront<'drain> {
 #[doc(hidden)]
 pub struct GuardedResidentRootlessStagedPublication<'drain> {
     pub(super) front: Option<GuardedResidentStagedFront<'drain>>,
-    pub(super) publication: Option<PrevalidatedResidentSignalPublication>,
+    pub(super) publication: Option<PrevalidatedRootlessSignalPublication>,
     #[cfg(test)]
     pub(super) reject_postcommit: bool,
 }
@@ -2967,13 +2968,13 @@ impl GuardedResidentStagedFront<'_> {
 impl GuardedResidentRootlessStagedPublication<'_> {
     /// Publish the prevalidated identity signal and retire its exact source.
     ///
-    /// A rejected postcommit conversion returns the still-armed transaction.
-    /// Dropping that transaction restores the source at the producer front.
+    /// Any rejection returns the still-armed transaction. Dropping that
+    /// transaction restores the source at the producer front.
     ///
     /// # Errors
     ///
-    /// Returns the still-armed transaction if its identity publication cannot
-    /// become a rootless postcommit carrier. Drop restores the original front.
+    /// Returns the still-armed transaction on publication refusal. Drop restores
+    /// the original source at the producer front.
     ///
     /// # Panics
     ///
@@ -2981,7 +2982,7 @@ impl GuardedResidentRootlessStagedPublication<'_> {
     /// or the prevalidated destination and arrival accounting disagree.
     #[allow(
         clippy::result_large_err,
-        reason = "failed conversion returns the armed publication for exact producer-front restoration"
+        reason = "refusal returns the armed publication for exact producer-front restoration"
     )]
     pub fn publish_into(mut self, inbox: &mut Inbox) -> Result<bool, Self> {
         #[cfg(test)]
@@ -2992,16 +2993,11 @@ impl GuardedResidentRootlessStagedPublication<'_> {
             .publication
             .take()
             .expect("an armed rootless transaction retains one publication");
-        let postcommit = match publication.into_rootless_scheduler_postcommit() {
-            Ok(postcommit) => postcommit,
-            Err(publication) => {
-                self.publication = Some(publication);
-                return Err(self);
-            }
-        };
-        let (retired, _) = inbox
-            .prepare_scheduler_resident_inbox_postcommit(postcommit)
-            .publish();
+        let (retired, units) = publication.publish_into(inbox);
+        debug_assert_eq!(
+            units, 0,
+            "identity signals carry no priority-message marker work"
+        );
         self.front
             .take()
             .expect("an armed rootless transaction retains its source claim")
@@ -3009,7 +3005,7 @@ impl GuardedResidentRootlessStagedPublication<'_> {
         Ok(retired)
     }
 
-    /// Seal admission after a postcommit conversion rejects the exact source.
+    /// Seal admission and retire the exact unpublished source and its suffix.
     ///
     /// # Panics
     ///
