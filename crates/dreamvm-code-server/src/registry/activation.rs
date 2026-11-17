@@ -184,21 +184,11 @@ pub struct ModuleActivationClaim {
 
 pub(super) enum ModuleActivationPreparation {
     Unprepared,
-    Image(ModuleActivationImage),
+    Image {
+        atoms: Vec<dreamvm_term::AtomIndex>,
+        literals: dreamvm_term::ActivatedModuleLiteralCohort,
+    },
     Activated(Arc<ActivatedExecutionModule>),
-}
-
-/// Pure prepared data retained by its exact unpublished activation claim.
-pub(crate) struct ModuleActivationImage {
-    pub(crate) atoms: Vec<dreamvm_term::AtomIndex>,
-    pub(crate) literals: dreamvm_term::ActivatedModuleLiteralCohort,
-    // One fallibly allocated seat keeps the bytecode descriptor out of every
-    // claim's inline state. Its result is consumed at the original bind point.
-    #[cfg(feature = "worker-bytecode-preparation")]
-    pub(crate) bytecode: Result<
-        Vec<crate::ActivatedBytecode>,
-        crate::activated_module::ActivatedExecutionModuleBuildRejection,
-    >,
 }
 
 /// Unforgeable witness carrying the exact claim's code-link directory.
@@ -598,31 +588,16 @@ impl ModuleActivationClaim {
             )
             .map_err(ModuleActivationFailure::Literal)?;
         self.ensure_preparation_open()?;
-        #[cfg(feature = "worker-bytecode-preparation")]
-        let bytecode = (|| {
-            let bytecode =
-                crate::ActivatedBytecode::compile(&payload.module, &activated_atoms, &literals)?;
-            let mut seat = Vec::new();
-            seat.try_reserve_exact(1).map_err(|_| {
-                crate::activated_module::ActivatedExecutionModuleBuildRejection::Allocation
-            })?;
-            seat.push(bytecode);
-            Ok(seat)
-        })();
-        #[cfg(feature = "worker-bytecode-preparation")]
-        self.ensure_preparation_open()?;
-        self.preparation = ModuleActivationPreparation::Image(ModuleActivationImage {
+        self.preparation = ModuleActivationPreparation::Image {
             atoms: activated_atoms,
             literals,
-            #[cfg(feature = "worker-bytecode-preparation")]
-            bytecode,
-        });
+        };
         Ok(())
     }
 
     fn bind_prepared_image(&mut self) -> Result<(), ModuleActivationFailure> {
         self.ensure_preparation_open()?;
-        let ModuleActivationPreparation::Image(image) = std::mem::replace(
+        let ModuleActivationPreparation::Image { atoms, literals } = std::mem::replace(
             &mut self.preparation,
             ModuleActivationPreparation::Unprepared,
         ) else {
@@ -640,7 +615,8 @@ impl ModuleActivationClaim {
             self.code_server_id,
             self.generation,
             Arc::clone(&payload.module),
-            image,
+            atoms,
+            literals,
         )
         .map_err(Self::map_build_rejection)?;
         self.ensure_preparation_open()?;
@@ -1601,58 +1577,5 @@ impl CodeServer {
             self.reconcile_module_activation(&candidate.module_name);
         }
         Ok(())
-    }
-}
-
-#[cfg(all(test, feature = "worker-bytecode-preparation"))]
-mod worker_bytecode_tests {
-    use super::*;
-
-    #[test]
-    fn prepared_bytecode_refusal_keeps_original_binding_validation_order() {
-        for invalid_atoms in [false, true] {
-            let vm = VmIdentityDomain::new();
-            let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(vm.clone());
-            let (_term_owner, lease) = runtime.claim_term_domain_owner().unwrap();
-            let mut server =
-                CodeServer::new(vm, Arc::new(dreamvm_atom_table::AtomTable::default()));
-            let name = Atom::known("prepared_bytecode_refusal");
-            let module = Arc::new(
-                DreamModule::native_entry_module(
-                    &name,
-                    vec![erly_symbols::Mfa::new(name.clone(), Atom::known("run"), 0)],
-                )
-                .unwrap(),
-            );
-            let info = module.loaded_info();
-            let mut claim = server
-                .reserve_module_activation(Arc::clone(&module), info.clone(), None)
-                .unwrap();
-            claim
-                .prepare_activation_image_scoped(lease.scoped_module_activation_lease())
-                .unwrap();
-            let ModuleActivationPreparation::Image(image) = &mut claim.preparation else {
-                panic!("the exact claim retains its prepared image");
-            };
-            image.bytecode =
-                Err(crate::activated_module::ActivatedExecutionModuleBuildRejection::Allocation);
-            if invalid_atoms {
-                assert!(image.atoms.len() >= 2);
-                image.atoms.swap(0, 1);
-            }
-            let failure = claim.bind_prepared_image().unwrap_err();
-            assert!(
-                matches!(
-                    (invalid_atoms, &failure),
-                    (false, ModuleActivationFailure::Allocation)
-                        | (true, ModuleActivationFailure::AtomIdentity)
-                ),
-                "{failure:?}"
-            );
-            assert!(server.current_module(&name).is_none());
-            assert!(server.pending_module(&name).is_none());
-            drop(claim);
-            assert!(server.reserve_module_activation(module, info, None).is_ok());
-        }
     }
 }

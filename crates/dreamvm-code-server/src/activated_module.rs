@@ -313,14 +313,9 @@ impl ActivatedExecutionModule {
         code_server_id: NonZeroU64,
         generation: NonZeroU64,
         module: Arc<DreamModule>,
-        image: crate::registry::ModuleActivationImage,
+        activated_atoms: Vec<AtomIndex>,
+        cohort: ActivatedModuleLiteralCohort,
     ) -> Result<Arc<Self>, ActivatedExecutionModuleBuildRejection> {
-        let crate::registry::ModuleActivationImage {
-            atoms: activated_atoms,
-            literals: cohort,
-            #[cfg(feature = "worker-bytecode-preparation")]
-                bytecode: prepared_bytecode,
-        } = image;
         let links = authority.into_links();
         let atom_image_len = module.atom_image.len();
         if atom_image_len != activated_atoms.len() {
@@ -474,13 +469,7 @@ impl ActivatedExecutionModule {
         cold_observations.resize_with(module.functions.len(), || {
             [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)]
         });
-        #[cfg(not(feature = "worker-bytecode-preparation"))]
         let bytecode = crate::ActivatedBytecode::compile(&module, &activated_atoms, &cohort)?;
-        // Keep prepared refusals behind the original validation and link work.
-        #[cfg(feature = "worker-bytecode-preparation")]
-        let [bytecode]: [crate::ActivatedBytecode; 1] = prepared_bytecode?
-            .try_into()
-            .unwrap_or_else(|_| unreachable!("one image prepares its exact bytecode once"));
         let module_link = links.intern_module(module.module_name());
         Ok(Arc::new(Self {
             module,
