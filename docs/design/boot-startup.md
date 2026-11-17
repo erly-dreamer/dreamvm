@@ -35,6 +35,9 @@ user overrides. The original launch state carries that decision through boot;
 release-discovered VM arguments and configured paths still retain lazy loading.
 The candidate set is checked against the pinned runtime archives.
 Ordinary Erlang startup does not request this cohort.
+Portable candidates also cover kernel startup demand loads. Those requests
+retain their original publication and boot positions; the later CLI batch
+filters already loaded members before activation.
 
 Bounded portable-preparation, prewarm and activation workers opt into the
 allocation-origin thread caches before entering captured accounting contexts.
