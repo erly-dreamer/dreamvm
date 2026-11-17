@@ -258,6 +258,7 @@ impl RegionSetTermReadLoan<'_> {
     /// # Errors
     /// Rejects malformed coordinates, headers, floats or canonical immediates.
     #[doc(hidden)]
+    #[inline]
     pub fn read_step(
         &self,
         value: &RegionSetEtfEncodeValue,
@@ -1306,6 +1307,7 @@ impl RegionSetTermReadLoan<'_> {
     /// # Errors
     /// Rejects malformed tuple storage; other shapes return `None`.
     #[doc(hidden)]
+    #[inline]
     pub fn etf_encode_tuple_pair(
         &self,
         value: &RegionSetEtfEncodeValue,

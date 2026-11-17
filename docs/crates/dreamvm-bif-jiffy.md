@@ -194,8 +194,7 @@ not only a constructed expected value.
 - `dreamvm-term` supplies resident term projection and construction;
 - `dreamvm-error` supplies BIF exceptions;
 - `dreamvm-bif-macro` and `dreamvm-bif-traits` supply BIF registration;
-- `serde_json` supplies the float formatter; `serde` is used by the test oracle;
-- `num-bigint`, `num-traits`, and `itoa` support exact number conversion;
+- `num-bigint` supports exact decimal conversion outside the machine range;
 - `erly-symbols` supplies canonical atom identity;
 - `inventory` collects the BIF registrations.
 
