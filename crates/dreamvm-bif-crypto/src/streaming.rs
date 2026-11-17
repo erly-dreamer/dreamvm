@@ -344,3 +344,83 @@ impl ErasedResource for HashStateResource {
         self
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_accumulators_match_every_pinned_otp_default_digest() {
+        use dreamvm_test_toolchain::OtpInstallation;
+        use std::process::Command;
+
+        let names = [
+            "sha",
+            "sha224",
+            "sha256",
+            "sha384",
+            "sha512",
+            "sha512_224",
+            "sha512_256",
+            "sha3_224",
+            "sha3_256",
+            "sha3_384",
+            "sha3_512",
+            "ripemd160",
+            "sm3",
+            "md5",
+            "md4",
+            "blake2b",
+            "blake2s",
+            "shake128",
+            "shake256",
+        ];
+        let otp = OtpInstallation::discover().expect("pinned OTP installation");
+        otp.require_pinned_version().unwrap();
+        let eval = format!(
+            "lists:foreach(fun(A) -> lists:foreach(fun(D) -> \
+             io:format(\"~s~n\", [binary:encode_hex(crypto:hash(A,D))]) end, \
+             [<<\"prefix\">>, <<\"prefixleft\">>, <<\"prefixright\">>]) end, [{}]), halt().",
+            names.join(",")
+        );
+        let output = Command::new("timeout")
+            .args(["--signal=TERM", "--kill-after=5s", "25s"])
+            .arg(otp.executable("erl").unwrap())
+            .args([
+                "+S",
+                "1",
+                "-noshell",
+                "-boot",
+                "no_dot_erlang",
+                "-eval",
+                &eval,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = String::from_utf8(output.stdout).unwrap();
+        let mut expected = output.lines();
+        for name in names {
+            let mut base = new_hash_state(name).unwrap();
+            base.update(b"prefix");
+            let mut left = base.clone();
+            left.update(b"left");
+            let mut right = base.clone();
+            right.update(b"right");
+            for state in [base, left, right] {
+                let actual: String = state
+                    .finalize_default()
+                    .as_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02X}"))
+                    .collect();
+                assert_eq!(Some(actual.as_str()), expected.next(), "{name}");
+            }
+        }
+        assert!(expected.next().is_none());
+    }
+}
