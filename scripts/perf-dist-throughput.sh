@@ -142,9 +142,9 @@ note() { echo "perf-dist: $*" >&2; }
 skip() { echo "perf-dist: SKIP -- $*" >&2; exit 0; }
 fail() { echo "perf-dist: FAIL -- $*" >&2; exit 1; }
 
-# A scratch dir on the ON-DISK home fs (NOT /tmp -- it is RAM-backed tmpfs and
-# heavy daemon working dirs there starve memory; design Section 4.4).
-WORK="$(mktemp -d "${HOME:-/var/tmp}/perf-dist-XXXXXX")"
+# Honor the caller's on-disk scratch directory. The home filesystem remains
+# the fallback so an unset TMPDIR does not place daemon work on RAM-backed /tmp.
+WORK="$(mktemp -d "${TMPDIR:-${HOME:-/var/tmp}}/perf-dist-XXXXXX")"
 
 # ---- teardown: one EXIT trap reaps everything (kill-on-drop) ---------------
 PIDS=()
@@ -220,7 +220,7 @@ guard_fg() {
   if [ "$GUARD_KIND" = "systemd" ]; then
     systemd-run --user --scope --quiet \
       -p MemoryMax="$MEM_CAP" -p MemorySwapMax=0 -p RuntimeMaxSec="$TIME_CAP" \
-      --pty -- "$@"
+      -- "$@"
   else
     ( ulimit -v "$(to_kib "$VSZ_CAP")" 2>/dev/null
       exec timeout --signal=KILL "$TIME_CAP" "$@" )
@@ -231,11 +231,11 @@ guard_fg() {
 # erl/epmd via mise when ERLY_OTP_VERSION pins a version, else plain (mirrors
 # the acceptance harness `otp_command`).
 if [ -n "${ERLY_OTP_VERSION:-}" ]; then
-  EPMD_CMD=(mise exec "erlang@${ERLY_OTP_VERSION}" -- epmd)
-  ERL_CMD=(mise exec "erlang@${ERLY_OTP_VERSION}" -- erl)
+  EPMD_CMD=(mise -C "$ROOT" exec "erlang@${ERLY_OTP_VERSION}" -- epmd)
+  ERL_CMD=(mise -C "$ROOT" exec "erlang@${ERLY_OTP_VERSION}" -- erl)
 elif command -v mise >/dev/null 2>&1; then
-  EPMD_CMD=(mise exec -- epmd)
-  ERL_CMD=(mise exec -- erl)
+  EPMD_CMD=(mise -C "$ROOT" exec -- epmd)
+  ERL_CMD=(mise -C "$ROOT" exec -- erl)
 else
   EPMD_CMD=(epmd)
   ERL_CMD=(erl)
