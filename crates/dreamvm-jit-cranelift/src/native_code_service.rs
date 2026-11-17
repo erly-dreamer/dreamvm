@@ -575,9 +575,7 @@ fn cold_refusal_is_final(
         row.generation.matches(callable)
             && matches!(
                 row.policy,
-                ColdEntryPolicy::InterpreterOnly
-                    | ColdEntryPolicy::NoDefinitions
-                    | ColdEntryPolicy::UnsupportedHead
+                ColdEntryPolicy::NoDefinitions | ColdEntryPolicy::UnsupportedHead
             )
     });
     if settled {
@@ -2882,7 +2880,8 @@ impl NativeCodeService {
                 .as_mut()
                 .expect("matched cold row remains present");
             match row.policy {
-                ColdEntryPolicy::InterpreterOnly | ColdEntryPolicy::UnsupportedHead => {
+                ColdEntryPolicy::InterpreterOnly => return false,
+                ColdEntryPolicy::UnsupportedHead => {
                     callable
                         .module()
                         .mark_cold_declined_for_generation(entry_ip, arity, product);
@@ -2899,9 +2898,6 @@ impl NativeCodeService {
                     Some(false) => return false,
                     Some(true) => {
                         row.policy = ColdEntryPolicy::InterpreterOnly;
-                        callable
-                            .module()
-                            .mark_cold_declined_for_generation(entry_ip, arity, product);
                         return false;
                     }
                     None => row.policy = ColdEntryPolicy::Observing,
@@ -3167,12 +3163,16 @@ impl NativeCodeService {
                         .module()
                         .mark_cold_declined_for_generation(entry_ip, arity, product);
                 }
-                ColdEntryPolicy::InterpreterOnly | ColdEntryPolicy::UnsupportedHead => {
+                ColdEntryPolicy::UnsupportedHead => {
                     callable
                         .module()
                         .mark_cold_declined_for_generation(entry_ip, arity, product);
                 }
-                ColdEntryPolicy::Observing | ColdEntryPolicy::Pending => {}
+                // Ownership ends cold observation, not ready-entry nomination.
+                // The worker can finish between the probe and its request.
+                ColdEntryPolicy::InterpreterOnly
+                | ColdEntryPolicy::Observing
+                | ColdEntryPolicy::Pending => {}
             }
             // InterpreterOnly also records successful ownership. Only an
             // explicit source rejection is a stable negative nomination fact.
@@ -12894,6 +12894,57 @@ mod tests {
             "owned artifact state replaces redundant observation metadata"
         );
         assert!(service.integer_entry_ready(&original, entry, 1));
+        service.close();
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[test]
+    fn integer_owned_request_race_preserves_ready_nomination() {
+        let bifs = BifTable::new();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("fib", &bifs);
+        let mut harness = real_binding_harness(&plan);
+        let service = harness.provider.upgrade().unwrap();
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let callable = harness
+            .server
+            .admit_current_module(module.module_name())
+            .unwrap();
+        let entry = module.resolve_function(&Atom::known("fib"), 1).unwrap();
+        for _ in 1..INTEGER_COLD_OBSERVATIONS {
+            assert!(matches!(
+                service.probe_integer_entry(&callable, entry, 1),
+                IntegerEntryProbe::Declined
+            ));
+        }
+        assert!(matches!(
+            service.probe_integer_entry(&callable, entry, 1),
+            IntegerEntryProbe::Request
+        ));
+        let pending =
+            service.request_integer_head(&module, entry, 1, &bifs, declaration(plan.limits()));
+        service.observe_cold_integer_head_result(&callable, entry, 1, &pending);
+        let waiter = self::pending(pending);
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        // The worker can complete between the original probe and its request.
+        let owned =
+            service.request_integer_head(&module, entry, 1, &bifs, declaration(plan.limits()));
+        assert!(matches!(owned, NativeTextRequest::Owned));
+        service.observe_cold_integer_head_result(&callable, entry, 1, &owned);
+        for _ in 0..3 {
+            assert!(
+                matches!(
+                    service.probe_integer_entry(&callable, entry, 1),
+                    IntegerEntryProbe::Ready
+                ),
+                "successful ownership must not become a final negative nomination"
+            );
+        }
         service.close();
     }
 

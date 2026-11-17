@@ -35,6 +35,8 @@ the activated module separately for each product. Explicit NoDefinitions or
 UnsupportedHead results may settle that negative fact after the ordinary cold
 observation policy. InterpreterOnly also records successful ownership and
 does not suffice. Missing/pending text and transient failures remain retryable.
+Successful ownership never sets the activated cold-refusal sentinel, including
+a build that finishes between the probe and its follow-up request.
 Integer short-leaf refusal is nomination policy only; ready-entry and
 machine-child eligibility remain independent. Custom entry probes retain their
 own policy and do not consume built-in refusal facts. The built-in consumer
