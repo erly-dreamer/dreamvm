@@ -6,9 +6,9 @@
 // segment. The decoder must return the same `Term` for both forms, so a
 // decoded `Term::List` is never empty and its tail is never a `Term::List`.
 //
-// The two differential replies were captured from a running node that
-// chains every cons; the oracle entries give OTP's flat bytes for the
-// same values.
+// The two differential replies are the bytes of a node's replies as
+// rizer's transcript recorded them; the oracle entries give OTP's flat
+// bytes for the same values.
 
 use erly_etf::{
     DecodeError, Term, decode_term_resolving_cache_refs, decode_with_prefix, encode_with_prefix,
@@ -54,13 +54,13 @@ fn oracle_bytes(description: &str) -> Vec<u8> {
     panic!("no oracle entry described {description:?}");
 }
 
-/// A live node's `process_info/2` reply: every outer cons cell is its own
-/// `LIST_EXT` segment, and the stack trace is a one-cell chain inside an
-/// element.
+/// A node's `process_info/2` reply as rizer's transcript recorded it:
+/// every outer cons cell stands in its own `LIST_EXT` segment, and the
+/// stack trace is a one-cell chain inside an element.
 const CHAINED_PROCESS_INFO_HEX: &str = "836c000000016802770f726567697374657265645f6e616d65770f736f636b65745f72656769737472796c0000000168027706737461747573770777616974696e676c00000001680277116d6573736167655f71756575655f6c656e61006c00000001680277066d656d6f727962000007486c000000016802770a726564756374696f6e7361086c000000016802770c696e697469616c5f63616c6c6803770f736f636b65745f72656769737472797705737461727461006c0000000168026802770a64696374696f6e617279770d24696e697469616c5f63616c6c7709756e646566696e65646c000000016802771263757272656e745f737461636b74726163656c000000016804770f736f636b65745f726567697374727977046c6f6f7061016a6a6a";
 
-/// A live node's `code:is_loaded/1` reply: a chain of one-byte cells whose
-/// last tail is a `STRING_EXT` of one byte.
+/// A node's `code:is_loaded/1` reply as rizer's transcript recorded it: a
+/// chain of one-byte cells whose last tail is a `STRING_EXT` of one byte.
 const CHAINED_STRING_TAIL_HEX: &str = "836802770466696c656c0000000161726c0000000161696c00000001617a6c0000000161656c0000000161726c00000001612d6c0000000161746c0000000161726c0000000161616c0000000161636c0000000161656c00000001612d6c0000000161636c0000000161616c00000001616c6c00000001616c6c0000000161736c00000001612d6c0000000161686c0000000161656c00000001616c6c0000000161706c0000000161656c0000000161726c00000001612e6c0000000161626c0000000161656c0000000161616b00016d";
 
 // ---------------------------------------------------------------------------
