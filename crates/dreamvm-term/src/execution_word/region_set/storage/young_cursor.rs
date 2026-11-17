@@ -470,7 +470,8 @@ impl<'seg> YoungCursor<'seg> {
     /// Append a proper list of equal-arity tuples from one flat field cohort.
     ///
     /// Each consecutive group supplies one tuple's fields in their original
-    /// order. The entire cohort is qualified once before reservation.
+    /// order. The entire cohort is qualified once, then its spine and tuple payloads
+    /// are admitted together without changing their spine-first layout.
     ///
     /// # Errors
     /// Rejects zero arity, incomplete groups, invalid fields or insufficient
@@ -484,22 +485,77 @@ impl<'seg> YoungCursor<'seg> {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
         }
         self.qualify(fields)?;
+        let count = fields.len() / arity;
+        if count == 0 {
+            return Ok(ExecutionWord::nil());
+        }
+        let tuple_words = arity
+            .checked_add(1)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let spine_words = count
+            .checked_mul(2)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let total_words = fields
+            .len()
+            .checked_add(count)
+            .and_then(|words| words.checked_add(spine_words))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let header = ObjectStorageWord::header(
+            ObjectKind::Tuple,
+            u64::try_from(arity).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+        )
+        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        // Keep the logical cohort debt even when the complete reservation
+        // misses. A caller catching that failure still cannot publish it.
         self.incomplete = self
             .incomplete
             .checked_add(1)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let (word, first) = self.reserve_list_spine(fields.len() / arity)?;
+        let (first, word) = self.reserve(total_words, DirectStartShape::Cons)?;
+        let placement = self.placement;
+        let young = &mut self.core_mut().young;
+        young
+            .fill_cons_pairs(first, count, placement)
+            .expect("the cursor writes only its admitted list spine");
         for (index, fields) in fields.chunks_exact(arity).enumerate() {
-            let (tuple, start) = self.reserve_nil_tuple(arity)?;
-            for (slot, field) in self.core_mut().young.words[start + 1..start + 1 + arity]
+            let start = first + spine_words + index * tuple_words;
+            let tuple = ExecutionWord::direct(
+                young
+                    .pointer(start)
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
+                DirectKind::Boxed,
+            )
+            .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            young
+                .set_start(
+                    start,
+                    DirectStartMetadata::allocated(DirectStartShape::Boxed, placement),
+                )
+                .expect("the cursor writes only its admitted tuple heads");
+            young.words[start] = header;
+            for (slot, field) in young.words[start + 1..start + tuple_words]
                 .iter_mut()
                 .zip(fields)
             {
                 *slot = ObjectStorageWord::execution(*field);
             }
-            self.core_mut().young.words[first + 2 * index] = ObjectStorageWord::execution(tuple);
+            let cell = first + 2 * index;
+            young.words[cell] = ObjectStorageWord::execution(tuple);
+            let tail = if index + 1 == count {
+                ExecutionWord::nil()
+            } else {
+                ExecutionWord::direct(
+                    young
+                        .pointer(cell + 2)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
+                    DirectKind::Cons,
+                )
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?
+            };
+            young.words[cell + 1] = ObjectStorageWord::execution(tail);
         }
-        self.incomplete -= 1;
+        self.account(total_words)?;
+        self.incomplete -= 2;
         Ok(word)
     }
 

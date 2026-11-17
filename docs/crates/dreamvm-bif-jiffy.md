@@ -128,7 +128,8 @@ output. Flat-map enumeration preserves physical key order; other map shapes
 keep the ordinary continuation.
 
 Bounded decoding retains one parsed operation sequence and byte arena through
-Young-tail refusal. Array and EJSON member-list construction qualify complete
+Young-tail refusal. Integer tokens accumulate during their grammar scan;
+values outside the signed range retain the original decimal bignum path. Array and EJSON member-list construction qualify complete
 field cohorts under the common cursor, preserving order and transactional
 rollback. Range-fault tracking is retained only where duplicate-key removal can
 discard that fault; other range failures return to the ordinary parser and

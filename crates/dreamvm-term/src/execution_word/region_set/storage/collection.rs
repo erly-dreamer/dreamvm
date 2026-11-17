@@ -6171,6 +6171,18 @@ fn b5_reachability_totals(
     if source.descriptor.young_survivor_words > source.descriptor.young_len {
         return Err(B5RelocationRejection::CandidateReachabilityMismatch);
     }
+    let survivor_end = source.descriptor.young_survivor_words;
+    if survivor_end != 0
+        && survivor_end < source.descriptor.young_len
+        && !matches!(
+            source
+                .start_metadata(DirectSpace::Young, survivor_end)?
+                .shape,
+            DirectStartShape::Boxed | DirectStartShape::Cons
+        )
+    {
+        return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+    }
     let cold_words = reachable_cold_heap_words(source, &reachability.descriptors, literal_marks)?;
     let mut totals = B5ReachabilityTotals {
         marked_heap_words: cold_words.marked_heap_words,
@@ -6182,8 +6194,16 @@ fn b5_reachability_totals(
         ..B5ReachabilityTotals::default()
     };
     for space in [DirectSpace::Young, DirectSpace::Old] {
-        let mut index = 0usize;
-        while index < direct_live_len(source, space) {
+        // Both public and private retained starts have completed trace marks.
+        // Dead allocation headers cannot change survivor geometry or pricing.
+        for (index, mark) in reachability.object_marks(space)[..direct_live_len(source, space)]
+            .iter()
+            .copied()
+            .enumerate()
+        {
+            if mark == 0 {
+                continue;
+            }
             let end = direct_object_end(source, space, index)?;
             if space == DirectSpace::Young
                 && index < source.descriptor.young_survivor_words
@@ -6198,16 +6218,14 @@ fn b5_reachability_totals(
                 }
                 DirectSpace::Young => HeapObjectAge::Fresh,
             };
-            if reachability.object_marks(space)[index] != 0
-                && collected_direct_destination(mode, age, false) == DirectSpace::Young
-            {
+            if collected_direct_destination(mode, age, false) == DirectSpace::Young {
                 totals.destination_young_words = totals
                     .destination_young_words
                     .checked_add(end - index)
                     .ok_or(B5RelocationRejection::TraversalBoundExceeded)?;
             }
             let is_literal = literal_marks.is_some_and(|lit| lit.object_marks(space)[index] == 1);
-            if reachability.object_marks(space)[index] == 1 && !is_literal {
+            if mark == 1 && !is_literal {
                 let physical_words = end - index;
                 let direct = match space {
                     DirectSpace::Young => &mut totals.young_direct_words,
@@ -6228,7 +6246,6 @@ fn b5_reachability_totals(
                     direct_object_heap_words(source, space, index, end)?,
                 )?;
             }
-            index = end;
         }
     }
     Ok(totals)

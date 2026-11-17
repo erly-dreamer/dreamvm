@@ -129,7 +129,9 @@ cursor without a field buffer. Each outstanding reservation retains its own
 completion debt, so a caught fill failure cannot publish an unfinished child.
 A partially filled tuple cannot commit. Proper lists and lists of equal-arity
 tuples qualify their supplied field cohort once before reserving the common
-cursor suffix. A caught partial tuple-list failure remains uncommittable.
+cursor suffix. Tuple lists admit their complete spine and tuple payloads in
+one extent, retaining the spine-first layout and exact word accounting. A
+caught tuple-list capacity failure remains uncommittable.
 An original tuple-field slice is qualified as one cohort after reservation;
 callbacks retain per-field checks
 before invoking the next fill. Packed starts use bulk interior and vacant
@@ -1021,8 +1023,9 @@ reservation follows the selected Young capacity and promoted extent, without
 a separate large minimum. Later in-place Minor collections keep every existing
 Old address stable.
 
-Moving collection enumerates completed exact-start marks for survivor totals
-and forwarding plans instead of parsing dead allocation headers again. Range
+Minor and full-graph survivor totals and forwarding plans enumerate completed
+exact-start marks instead of parsing dead allocation headers again. Full-graph
+pricing preserves public/private marks and separate literal exclusions. Range
 boundaries, retained spans and semantic stock stay checked; retained Fragment
 allocations have their own marks even when unreachable from a payload root.
 Unmarked dead allocations are reclaimed without inspecting their headers.

@@ -2661,6 +2661,76 @@ fn young_cursor_list_cohorts_keep_order_and_refused_tuple_groups_roll_back() {
 }
 
 #[test]
+fn young_cursor_tuple_list_extents_keep_odd_starts_and_both_placements() {
+    let domain = Domain::new();
+    for placement in [HeapObjectPlacement::Heap, HeapObjectPlacement::Fragment] {
+        for arity in [1_usize, 2, 3, 8] {
+            for count in [0_usize, 1, 3, 16] {
+                let expected: Vec<_> = (1..=count * arity)
+                    .map(|value| i64::try_from(value).unwrap())
+                    .collect();
+                let fields: Vec<_> = expected
+                    .iter()
+                    .map(|&value| ExecutionWord::small(value).unwrap())
+                    .collect();
+                let mut owner = copy_destination(&domain, 256, 0);
+                let mut state = RegionSetSegmentState::default();
+                let (mut roots, report) = {
+                    let mut segment = owner.open_segment(&mut state);
+                    let mut cursor = segment.open_young_cursor_in(placement).unwrap().unwrap();
+                    let prefix = cursor
+                        .alloc_tuple_from_slice(&[ExecutionWord::nil(); 2])
+                        .unwrap();
+                    let root = cursor.alloc_tuple_list_from_fields(arity, &fields).unwrap();
+                    ([prefix, root], cursor.commit().unwrap())
+                };
+                let words = 3 + count * (arity + 3);
+                assert_eq!(report.allocation_words, words);
+                assert_eq!(report.physical_words, words);
+                let verify = |owner: &RegionSetOwner, root| {
+                    owner
+                        .with_owner_term_ref(root, |list| {
+                            let mut actual = Vec::new();
+                            list.visit_list(count + 1, |item| {
+                                let RegionSetListItem::Element(tuple) = item else {
+                                    panic!("proper tuple list")
+                                };
+                                for index in 0..arity {
+                                    actual.push(
+                                        tuple
+                                            .with_tuple_element(index, |field| {
+                                                field.as_small().unwrap()
+                                            })
+                                            .unwrap()
+                                            .unwrap(),
+                                    );
+                                }
+                                true
+                            })
+                            .unwrap();
+                            assert_eq!(actual, expected);
+                        })
+                        .unwrap();
+                };
+                verify(&owner, roots[1]);
+                for kind in [
+                    RegionSetCollectionKind::Minor,
+                    RegionSetCollectionKind::Full,
+                ] {
+                    owner
+                        .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                        .unwrap();
+                    verify(&owner, roots[1]);
+                    let stock = owner.heap_word_observation();
+                    assert_eq!(stock.young_words + stock.old_words, words);
+                }
+                owner.close();
+            }
+        }
+    }
+}
+
+#[test]
 fn young_cursor_resource_magic_references_reuse_identity_and_keep_custody() {
     let domain = Domain::new();
     let (resource, _, _) = resource_fixture(None);

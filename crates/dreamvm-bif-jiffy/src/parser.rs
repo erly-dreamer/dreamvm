@@ -861,7 +861,12 @@ impl Parser {
             }
         }
         let digits = p;
+        // Accumulate negatively so the signed minimum stays representable.
+        // The grammar scan already proves that every consumed digit is ASCII.
+        let mut integer = Some(0_i64);
         while digit_at(p) {
+            let digit = i64::from(input[p] - b'0');
+            integer = integer.and_then(|value| value.checked_mul(10)?.checked_sub(digit));
             p += 1;
         }
         if input[digits] == b'0' && p - digits > 1 {
@@ -897,17 +902,22 @@ impl Parser {
         }
         self.pos = p;
         let text = &input[start..p];
-        // The grammar admits only ASCII, so the text is valid UTF-8.
-        let as_str = std::str::from_utf8(text).map_err(|_| self.fault("invalid_number"))?;
         if integral {
+            let integer = if negative {
+                integer
+            } else {
+                integer.and_then(i64::checked_neg)
+            };
             return Ok((
                 text,
-                match as_str.parse::<i64>() {
-                    Ok(value) => ParsedNumber::Int(value),
-                    Err(_) => ParsedNumber::BigInt,
+                match integer {
+                    Some(value) => ParsedNumber::Int(value),
+                    None => ParsedNumber::BigInt,
                 },
             ));
         }
+        // The grammar admits only ASCII, so the float text is valid UTF-8.
+        let as_str = std::str::from_utf8(text).map_err(|_| self.fault("invalid_number"))?;
         let nearest = as_str.parse::<f64>().unwrap_or(f64::INFINITY);
         let underflow = nearest == 0.0
             && text
