@@ -68,6 +68,8 @@ pub enum RegionSetTermReadStep<'loan> {
         /// Number of fields.
         arity: usize,
     },
+    /// One-element tuple with its child projected under the same checked header.
+    UnaryTuple(RegionSetEtfEncodeValue),
     /// Canonical empty list.
     Nil,
     /// Qualified cons cell.
@@ -309,6 +311,14 @@ impl RegionSetTermReadLoan<'_> {
                 let header = LiveRegionSemanticSource::direct_header(source, space, start)
                     .map_err(|_| invalid())?;
                 match header.kind() {
+                    ObjectKind::Tuple if header.payload_words() == 1 => {
+                        let child = source
+                            .word(space, start + 1)
+                            .map_err(|_| invalid())?
+                            .decode_execution()
+                            .map_err(|_| invalid())?;
+                        Ok(Step::UnaryTuple(RegionSetEtfEncodeValue::resident(child)))
+                    }
                     ObjectKind::Tuple => Ok(Step::Tuple {
                         arity: usize::try_from(header.payload_words()).map_err(|_| invalid())?,
                     }),
@@ -346,6 +356,12 @@ impl RegionSetTermReadLoan<'_> {
                     return Ok(Step::Other);
                 };
                 match view.shape() {
+                    FragmentObjectShape::Tuple if view.words().len() == 2 => {
+                        let child = view
+                            .execution_value(view.words()[1], RelocationWordLocation::Root(0))
+                            .map_err(|_| invalid())?;
+                        Ok(Step::UnaryTuple(RegionSetEtfEncodeValue::resident(child)))
+                    }
                     FragmentObjectShape::Tuple => Ok(Step::Tuple {
                         arity: view.words().len() - 1,
                     }),
@@ -1044,12 +1060,64 @@ impl RegionSetTermReadLoan<'_> {
         RegionSetTermProjectionRejection,
     > {
         let decoded = value.word.decode().map_err(|_| invalid())?;
+        if matches!(decoded, DecodedExecutionWord::NonValue) {
+            return Err(invalid());
+        }
+        let source = self.source_for(decoded).map_err(|_| invalid())?;
+        self.etf_encode_list_cell_in_source(decoded, source, check_byte)
+    }
+
+    /// Visit list heads while reusing this loan's original immutable source.
+    ///
+    /// The visitor returns `false` to stop. The result is `true` only after
+    /// reaching a validated Nil tail; an improper tail or an early stop yields
+    /// `false`. Callers bound work in their visitor and retain no coordinates
+    /// beyond the enclosing read fence. Every cell keeps its ordinary source,
+    /// exact-start and child checks, including unpinned domain liveness.
+    ///
+    /// # Errors
+    /// Rejects malformed source coordinates, fields or terminal tails.
+    #[doc(hidden)]
+    pub fn etf_encode_visit_list_cells(
+        &self,
+        value: &RegionSetEtfEncodeValue,
+        mut visit: impl FnMut(RegionSetEtfEncodeValue) -> bool,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        let mut decoded = value.word.decode().map_err(|_| invalid())?;
+        if matches!(decoded, DecodedExecutionWord::NonValue) {
+            return Err(invalid());
+        }
+        let source = self.source_for(decoded).map_err(|_| invalid())?;
+        loop {
+            let Some((head, tail, _)) =
+                self.etf_encode_list_cell_in_source(decoded, source, false)?
+            else {
+                return Ok(matches!(decoded, DecodedExecutionWord::Nil));
+            };
+            if !visit(head) {
+                return Ok(false);
+            }
+            decoded = tail.word.decode().map_err(|_| invalid())?;
+        }
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "one checked cons supplies both coordinates and byte eligibility"
+    )]
+    #[inline(always)]
+    fn etf_encode_list_cell_in_source(
+        &self,
+        decoded: DecodedExecutionWord,
+        source: Option<&LiveB5Source<'_>>,
+        check_byte: bool,
+    ) -> Result<
+        Option<(RegionSetEtfEncodeValue, RegionSetEtfEncodeValue, Option<u8>)>,
+        RegionSetTermProjectionRejection,
+    > {
         match decoded {
             DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Cons => {
-                let source = self
-                    .source_for(decoded)
-                    .map_err(|_| invalid())?
-                    .ok_or_else(invalid)?;
+                let source = source.ok_or_else(invalid)?;
                 source.ensure_domain_live().map_err(|_| invalid())?;
                 let (space, start, kind) = source
                     .direct_coordinate(reference, RelocationWordLocation::Root(0))
@@ -1096,10 +1164,7 @@ impl RegionSetTermReadLoan<'_> {
                 )))
             }
             DecodedExecutionWord::External(reference) if reference.kind() == ExternalKind::Cons => {
-                let source = self
-                    .source_for(decoded)
-                    .map_err(|_| invalid())?
-                    .ok_or_else(invalid)?;
+                let source = source.ok_or_else(invalid)?;
                 source.ensure_domain_live().map_err(|_| invalid())?;
                 let view =
                     LiteralAreaObjectView::at(source, reference, RelocationWordLocation::Root(0))
@@ -1126,7 +1191,6 @@ impl RegionSetTermReadLoan<'_> {
             }
             DecodedExecutionWord::NonValue => Err(invalid()),
             other => {
-                let source = self.source_for(other).map_err(|_| invalid())?;
                 if let Some(source) = source {
                     source.ensure_domain_live().map_err(|_| invalid())?;
                 }

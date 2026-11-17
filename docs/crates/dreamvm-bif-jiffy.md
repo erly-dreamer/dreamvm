@@ -118,7 +118,9 @@ encoder, decoder, callbacks, and registry have been deleted.
 
 Bounded synchronous encoding reuses one immutable term read loan. Its compact
 scalar and header projections borrow canonical atoms and preserve the actual
-source pin. Literal reads check public starts without creating Area admissions;
+source pin. Unary object wrappers project their member list with the header;
+list walks keep one original source through their bounded visitor. Literal
+reads check public starts without creating Area admissions;
 byte reads validate the original binary window. ASCII strings copy as one
 quoted run when no escape is required. A bounded stack cache reuses completed
 small encoded ranges for physically shared values and complete EJSON members

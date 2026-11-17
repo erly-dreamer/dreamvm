@@ -85,7 +85,10 @@ source for immediate children even when it has no segment geometry. ETF
 classification joins that source and the original decoded word directly to
 the same coordinate and payload validator, without a duplicate root admission.
 Bounded text serializers use a compact borrowed scalar/header projection rather
-than carrying owned identity shells for every value. Binary and bignum payload
+than carrying owned identity shells for every value. Unary tuples project their
+child under the same checked header. Bounded list visitors reuse the original
+source while preserving each cell's checks and unpinned domain liveness.
+Binary and bignum payload
 readers retain their own complete validation. Literal byte readers use the
 sealed public start and original manifest without repeating a full span walk
 or admitting an Area.

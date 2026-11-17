@@ -644,7 +644,7 @@ impl FastEncodeState<'_> {
             return Ok(());
         }
         let step = reader.read_step(value).map_err(|_| ())?;
-        let cache_compound = matches!(step, ReadStep::ListCell | ReadStep::Tuple { arity: 1 });
+        let cache_compound = matches!(step, ReadStep::ListCell | ReadStep::UnaryTuple(_));
         let start = self.out.len();
         match step {
             ReadStep::Small(value) => {
@@ -668,41 +668,42 @@ impl FastEncodeState<'_> {
                     push_fast_indent(&mut self.out, indent + 1);
                 }
                 let mut first = true;
-                let mut cursor = value.try_clone().map_err(|_| ())?;
-                while let Some((head, tail, _)) = reader
-                    .etf_encode_list_cell(&cursor, false)
-                    .map_err(|_| ())?
-                {
-                    if !first {
-                        self.out.push(b',');
-                        if self.options.pretty {
-                            self.out.push(b'\n');
-                            push_fast_indent(&mut self.out, indent + 1);
+                let mut failed = false;
+                reader
+                    .etf_encode_visit_list_cells(value, |head| {
+                        if !first {
+                            self.out.push(b',');
+                            if self.options.pretty {
+                                self.out.push(b'\n');
+                                push_fast_indent(&mut self.out, indent + 1);
+                            }
                         }
-                    }
-                    first = false;
-                    self.write_loan_value(reader, &head, indent + 1, depth + 1)?;
-                    cursor = tail;
+                        first = false;
+                        failed = self
+                            .write_loan_value(reader, &head, indent + 1, depth + 1)
+                            .is_err();
+                        !failed
+                    })
+                    .map_err(|_| ())?;
+                if failed {
+                    return Err(());
                 }
                 // Jiffy ignores an array's improper tail.
                 push_fast_close(&mut self.out, self.options, indent, b']');
             }
-            ReadStep::Tuple { arity: 1 } => {
-                let mut cursor = reader
-                    .etf_encode_tuple_child_fast(value, 0)
-                    .map_err(|_| ())?;
+            ReadStep::UnaryTuple(members) => {
                 self.out.push(b'{');
                 let mut first = true;
-                while let Some((member, tail, _)) = reader
-                    .etf_encode_list_cell(&cursor, false)
-                    .map_err(|_| ())?
-                {
-                    push_fast_member_prefix(&mut self.out, self.options, indent, !first);
-                    first = false;
-                    self.write_member(reader, &member, indent, depth)?;
-                    cursor = tail;
-                }
-                if !matches!(reader.read_step(&cursor), Ok(ReadStep::Nil)) {
+                let mut failed = false;
+                let proper = reader
+                    .etf_encode_visit_list_cells(&members, |member| {
+                        push_fast_member_prefix(&mut self.out, self.options, indent, !first);
+                        first = false;
+                        failed = self.write_member(reader, &member, indent, depth).is_err();
+                        !failed
+                    })
+                    .map_err(|_| ())?;
+                if failed || !proper {
                     return Err(());
                 }
                 push_fast_close(&mut self.out, self.options, indent, b'}');

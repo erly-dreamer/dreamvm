@@ -1150,6 +1150,205 @@ fn etf_list_reader_projects_literal_area_cells_and_improper_tail() {
 }
 
 #[test]
+fn compact_unary_and_list_visitors_preserve_point_read_laws() {
+    assert!(size_of::<RegionSetTermReadStep<'_>>() <= 16);
+    for literal in [false, true] {
+        for proper in [false, true] {
+            let domain = Domain::new();
+            let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+            let root = if literal {
+                let value = EtfTerm::Tuple(vec![EtfTerm::List {
+                    elements: vec![EtfTerm::SmallInteger(42), EtfTerm::Integer(256)],
+                    tail: Box::new(if proper {
+                        EtfTerm::Nil
+                    } else {
+                        EtfTerm::SmallInteger(9)
+                    }),
+                }]);
+                let cohort = domain
+                    .lease
+                    .activate_module_literal_image(
+                        &[ModuleLiteralInput::etf(&value)],
+                        module_literal_activation_identity(),
+                        |atom| {
+                            Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom))
+                        },
+                    )
+                    .unwrap();
+                cohort.enable_literal_area_admission_for_test();
+                owner
+                    .install_prepared_same_vm_module_literal_batch(
+                        &domain.lease,
+                        Box::new([]),
+                        prepare_module_literal_batch(&cohort, &[0], &domain.lease),
+                        RegionSetFragmentInstallVHeapBase::default(),
+                    )
+                    .unwrap()
+                    .exported_roots[0]
+            } else {
+                let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                    let tail = if proper {
+                        builder.nil()?
+                    } else {
+                        builder.small(9)?
+                    };
+                    let second = builder.small(256)?;
+                    let first = builder.small(42)?;
+                    let tail = builder.cons(second, tail)?;
+                    let list = builder.cons(first, tail)?;
+                    let root = builder.tuple(&[list])?;
+                    builder.select_result(root)
+                })
+                .unwrap()
+                .prepare_same_vm_process_term_build(
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                )
+                .unwrap();
+                owner
+                    .install_prepared_term_build(
+                        &domain.lease,
+                        Box::new([]),
+                        RegionSetFragmentInstallVHeapBase::default(),
+                        plan,
+                    )
+                    .unwrap()
+                    .exported_root
+            };
+            owner
+                .with_owner_term_ref(root, |term| {
+                    term.with_etf_encode_reader(|reader, encoded_root| {
+                        let source = reader.source.get().unwrap();
+                        let pinned = source.domain_pinned;
+                        let RegionSetTermReadStep::UnaryTuple(list) =
+                            reader.read_step(&encoded_root).unwrap()
+                        else {
+                            panic!("one tuple projection includes its original list child")
+                        };
+                        let expected = reader
+                            .etf_encode_tuple_child_fast(&encoded_root, 0)
+                            .unwrap();
+                        assert!(reader.etf_encode_same_word(&list, &expected));
+                        let mut point_heads = Vec::new();
+                        let mut tail = list.try_clone().unwrap();
+                        while let Some((head, next, _)) =
+                            reader.etf_encode_list_cell(&tail, false).unwrap()
+                        {
+                            point_heads.push(head);
+                            tail = next;
+                        }
+                        let mut seen = 0;
+                        assert_eq!(
+                            reader
+                                .etf_encode_visit_list_cells(&list, |head| {
+                                    assert!(reader.etf_encode_same_word(&head, &point_heads[seen]));
+                                    seen += 1;
+                                    true
+                                })
+                                .unwrap(),
+                            proper
+                        );
+                        assert_eq!(seen, 2);
+                        let mut stopped = 0;
+                        assert!(
+                            !reader
+                                .etf_encode_visit_list_cells(&list, |_| {
+                                    stopped += 1;
+                                    false
+                                })
+                                .unwrap()
+                        );
+                        assert_eq!(stopped, 1);
+                        assert!(core::ptr::eq(reader.source.get().unwrap(), source));
+                        assert_eq!(reader.source.get().unwrap().domain_pinned, pinned);
+                        let bad = RegionSetEtfEncodeValue::resident(ExecutionWord::non_value());
+                        assert!(
+                            reader
+                                .etf_encode_visit_list_cells(&bad, |_| panic!("invalid root"))
+                                .is_err()
+                        );
+                        if let DecodedExecutionWord::Direct(reference) = root.decode().unwrap() {
+                            let (space, start, _) = source
+                                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                                .unwrap();
+                            let bad = ExecutionWord::direct(
+                                source.core.direct(space).pointer(start + 1).unwrap(),
+                                DirectKind::Cons,
+                            )
+                            .unwrap();
+                            assert!(
+                                reader
+                                    .etf_encode_visit_list_cells(
+                                        &RegionSetEtfEncodeValue::resident(bad),
+                                        |_| panic!("interior is not a cons")
+                                    )
+                                    .is_err()
+                            );
+                        }
+                    })
+                    .unwrap();
+                })
+                .unwrap();
+            owner.close();
+        }
+    }
+}
+
+#[test]
+fn list_visitor_rechecks_an_unpinned_domain_between_cells() {
+    let vm = VmIdentityDomain::new();
+    let runtime = VmIdentityRuntimeOwner::new(vm);
+    let (domain_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut owner = RegionSetOwner::build_empty(&lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let nil = builder.nil()?;
+        let value = builder.small(42)?;
+        let tail = builder.cons(value, nil)?;
+        let root = builder.cons(value, tail)?;
+        builder.select_result(root)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_term_build(
+            &lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    let mut control = Some((domain_owner, lease));
+    {
+        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        assert!(!source.domain_pinned);
+        let term = RegionSetTermRef {
+            owner: &owner,
+            word: root,
+            source: Some(&source),
+            _thread_bound: PhantomData,
+        };
+        term.with_etf_encode_reader(|reader, root| {
+            let mut seen = 0;
+            let result = reader.etf_encode_visit_list_cells(&root, |_| {
+                seen += 1;
+                drop(control.take());
+                true
+            });
+            assert!(result.is_err());
+            assert_eq!(seen, 1);
+            assert!(!reader.source.get().unwrap().domain_pinned);
+        })
+        .unwrap();
+    }
+    owner.close();
+}
+
+#[test]
 fn read_loan_reuses_open_source_for_immediate_children() {
     let domain = Domain::new();
     let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
