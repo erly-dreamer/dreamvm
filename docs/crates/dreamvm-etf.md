@@ -125,7 +125,9 @@ YoungCursor from sequential construction events. Nil, Small integers, atoms,
 finite floats, normalized integers, binaries, bitstrings, strings, tuples,
 lists, maps, pids, ports and ordinary references use this path.
 Tuple fields and list heads fill actual destination slots; an empty list prefix
-forwards its tail. The `used` tuple reports the exact first-term byte width.
+forwards its tail. The common cursor consumes these events through compact
+destination/depth frames and one mutable source borrow. Child construction and
+map finalization retain the same unpublished transaction and failure debt. The `used` tuple reports the exact first-term byte width.
 Fallible inline traversal storage supports deeper nesting without native
 recursion. Flat maps fill and sort actual paired fields. Large maps fill
 private final leaves, partition them by the existing OTP routing hash and

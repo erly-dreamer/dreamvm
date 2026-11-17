@@ -148,8 +148,10 @@ Spare direct capacity remains canonical and initialized. No root, pin, detach
 session or semantic workspace may survive that reset.
 Fresh moving drafts initialize only their live start prefix in ordinary work;
 armed fault selectors retain the original full-capacity checkpoints.
-Sequential decoded events use the same
-iterative field writer. Event transport borrows canonical atom and identity
+Sequential decoded events drive a compact pre-order stack through the same
+field writer. Frames retain destination fields and depth, while one mutable
+source supplies each event directly. One logical completion debt spans the
+whole traversal, including a caught child failure. Event transport borrows canonical atom and identity
 payloads from its reader, keeping owned identity state out of ordinary scalar
 and container events. The reader retains each borrowed payload through its
 construction; destination identity validation and retained ownership stay in

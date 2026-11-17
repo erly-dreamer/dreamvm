@@ -122,7 +122,7 @@ impl YoungCursor<'_> {
         &mut self,
         first: usize,
         pairs: usize,
-        source: BuildSource<'_>,
+        source: &mut dyn YoungBuildSource,
     ) -> Result<ExecutionWord, YoungAllocError> {
         self.decoded_map_branch(first, 0, pairs, 0, Some(pairs), source)
     }
@@ -136,7 +136,7 @@ impl YoungCursor<'_> {
         count: usize,
         depth: u32,
         root_pairs: Option<usize>,
-        source: BuildSource<'_>,
+        source: &mut dyn YoungBuildSource,
     ) -> Result<ExecutionWord, YoungAllocError> {
         if count == 1 && root_pairs.is_none() {
             return self.decoded_leaf_word(first, start);
@@ -150,7 +150,7 @@ impl YoungCursor<'_> {
                     let right = self.decoded_leaf_key(first, slot)?;
                     match self.decoded_key_order(left, right)? {
                         core::cmp::Ordering::Equal => {
-                            return Err(source.borrow_mut().duplicate_map_key());
+                            return Err(source.duplicate_map_key());
                         }
                         core::cmp::Ordering::Less => break,
                         core::cmp::Ordering::Greater => {

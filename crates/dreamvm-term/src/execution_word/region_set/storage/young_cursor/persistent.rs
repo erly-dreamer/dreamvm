@@ -4,7 +4,7 @@ use super::*;
 
 pub(crate) mod build;
 mod decoded_map;
-use build::BuildSource;
+use build::YoungBuildSource;
 
 pub(in crate::execution_word::region_set::storage) mod message;
 use crate::execution_word::fragment_lifecycle::{
@@ -26,10 +26,6 @@ fn invalid<T>(_: T) -> YoungAllocError {
 
 #[derive(Clone, Copy)]
 enum CopyValue<'a> {
-    Build {
-        source: BuildSource<'a>,
-        depth: u32,
-    },
     Message(message::MessageSource<'a>),
     Root(&'a PersistentRoot),
     Fragment {
@@ -50,10 +46,6 @@ enum CopyValue<'a> {
 }
 
 enum CopyChildren<'a> {
-    Build {
-        source: BuildSource<'a>,
-        depth: u32,
-    },
     Message {
         reader: message::MessageReader<'a>,
         fields: detach::RegionSetResidentFields,
@@ -136,10 +128,6 @@ impl<'a> CopyFrame<'a> {
             return Ok(None);
         }
         Ok(Some(match &self.children {
-            CopyChildren::Build { source, depth } => CopyValue::Build {
-                source,
-                depth: *depth,
-            },
             CopyChildren::Message { reader, fields } => {
                 CopyValue::Message(reader.child(cursor, *fields, index)?)
             }
@@ -462,11 +450,7 @@ impl YoungCursor<'_> {
                         } = parent.destination
                         && let CopyDestination::Cons { word: next, first } = frame.destination
                     {
-                        if !matches!(frame.children, CopyChildren::Build { .. }) {
-                            self.qualify(&[next])?;
-                        } else {
-                            debug_assert!(self.qualify(&[next]).is_ok());
-                        }
+                        self.qualify(&[next])?;
                         self.core_mut().young.words[previous + 1] =
                             ObjectStorageWord::execution(next);
                         parent.children = frame.children;
@@ -512,9 +496,6 @@ impl YoungCursor<'_> {
     ) -> Result<CopyStep<'a>, YoungAllocError> {
         loop {
             match value {
-                CopyValue::Build { source, depth } => {
-                    return self.begin_stream_build(source, depth);
-                }
                 CopyValue::Message(source) => return source.begin(self),
                 CopyValue::Root(root) => {
                     self.validate_vm_belongs(|vm| root.belongs_to_vm(vm))?;
@@ -879,13 +860,19 @@ impl YoungCursor<'_> {
                     Ok(())
                 })??;
             }
-        } else if !matches!(frame.children, CopyChildren::Build { .. }) {
-            self.qualify(&[child])?;
         } else {
-            debug_assert!(self.qualify(&[child]).is_ok());
+            self.qualify(&[child])?;
         }
-        let index = frame.next;
-        if let CopyDestination::FlatHead { pair_count, .. } = frame.destination
+        self.write_copy_child(frame.destination, frame.next, child)
+    }
+
+    fn write_copy_child(
+        &mut self,
+        destination: CopyDestination,
+        index: usize,
+        child: ExecutionWord,
+    ) -> Result<(), YoungAllocError> {
+        if let CopyDestination::FlatHead { pair_count, .. } = destination
             && index == 0
             && self
                 .with_term_ref(child, |term| term.tuple_arity())?
@@ -894,7 +881,7 @@ impl YoungCursor<'_> {
         {
             return Err(invalid(()));
         }
-        match frame.destination {
+        match destination {
             CopyDestination::List { first, length, .. } => {
                 let slot = if index == length {
                     first + 2 * length - 1
@@ -932,11 +919,16 @@ impl YoungCursor<'_> {
         &mut self,
         frame: CopyFrame<'_>,
     ) -> Result<ExecutionWord, YoungAllocError> {
-        let source = match frame.children {
-            CopyChildren::Build { source, .. } => Some(source),
-            _ => None,
-        };
-        match frame.destination {
+        self.finish_copy_destination(frame.destination, frame.count, None)
+    }
+
+    fn finish_copy_destination(
+        &mut self,
+        destination: CopyDestination,
+        count: usize,
+        source: Option<&mut dyn YoungBuildSource>,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        match destination {
             CopyDestination::DecodedMap { first, pairs } => {
                 self.finish_decoded_map(first, pairs, source.ok_or_else(|| invalid(()))?)
             }
@@ -956,7 +948,7 @@ impl YoungCursor<'_> {
                 if let Some(keys) = keys
                     && sort
                 {
-                    for index in 1..frame.count / 2 {
+                    for index in 1..count / 2 {
                         let mut slot = index;
                         while slot > 0 {
                             let left = self.core().young.words[keys + slot - 1]
@@ -981,7 +973,7 @@ impl YoungCursor<'_> {
                     }
                 }
                 if let (Some(keys), Some(source)) = (keys, source) {
-                    for index in 1..frame.count / 2 {
+                    for index in 1..count / 2 {
                         let left = self.core().young.words[keys + index - 1]
                             .decode_execution()
                             .map_err(invalid)?;
@@ -989,7 +981,7 @@ impl YoungCursor<'_> {
                             .decode_execution()
                             .map_err(invalid)?;
                         if self.copied_flat_key_order(left, right)?.is_eq() {
-                            return Err(source.borrow_mut().duplicate_map_key());
+                            return Err(source.duplicate_map_key());
                         }
                     }
                 }

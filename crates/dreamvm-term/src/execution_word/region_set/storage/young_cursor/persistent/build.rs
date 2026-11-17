@@ -1,7 +1,6 @@
 //! Sequential construction events filled by the common iterative writer.
 
 use super::*;
-use std::cell::RefCell;
 
 /// Canonical identity owned by a construction source until its event is filled.
 #[doc(hidden)]
@@ -199,17 +198,16 @@ pub trait YoungBuildSource {
     }
 }
 
-pub(super) type BuildSource<'a> = &'a RefCell<dyn YoungBuildSource + 'a>;
+struct BuildFrame {
+    destination: CopyDestination,
+    count: usize,
+    next: usize,
+    depth: u32,
+}
 
-struct SourceLoan<'a>(&'a mut dyn YoungBuildSource);
-impl YoungBuildSource for SourceLoan<'_> {
-    fn next(&mut self, depth: u32) -> Result<YoungBuildEvent<'_>, YoungAllocError> {
-        self.0.next(depth)
-    }
-
-    fn duplicate_map_key(&mut self) -> YoungAllocError {
-        self.0.duplicate_map_key()
-    }
+enum BuildStep {
+    Value(ExecutionWord),
+    Frame(BuildFrame),
 }
 
 impl YoungCursor<'_> {
@@ -224,11 +222,73 @@ impl YoungCursor<'_> {
         &mut self,
         source: &mut dyn YoungBuildSource,
     ) -> Result<ExecutionWord, YoungAllocError> {
-        let source = RefCell::new(SourceLoan(source));
-        self.copy_cursor_value(CopyValue::Build {
-            source: &source,
-            depth: 0,
-        })
+        // One logical debt survives every child, including a caught failure.
+        self.incomplete = self
+            .incomplete
+            .checked_add(1)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        match self.begin_stream_build(source, 0)? {
+            BuildStep::Value(word) => {
+                self.incomplete -= 1;
+                Ok(word)
+            }
+            BuildStep::Frame(frame) => self.build_cursor_frames(source, frame),
+        }
+    }
+
+    // Pre-order event sources have one sequential reader. Frames retain only
+    // final destination fields and depth, without a persistent graph source.
+    #[inline(never)]
+    fn build_cursor_frames(
+        &mut self,
+        source: &mut dyn YoungBuildSource,
+        frame: BuildFrame,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        if frame.count == 0 {
+            let word = self.finish_copy_destination(frame.destination, 0, Some(source))?;
+            self.incomplete -= 1;
+            return Ok(word);
+        }
+        let mut depth = frame.depth;
+        let mut frames = SmallVec::<[BuildFrame; 16]>::new();
+        frames.push(frame);
+        loop {
+            let mut word = match self.begin_stream_build(source, depth)? {
+                BuildStep::Value(word) => word,
+                BuildStep::Frame(frame) if frame.count != 0 => {
+                    depth = frame.depth;
+                    frames
+                        .try_reserve(1)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    frames.push(frame);
+                    continue;
+                }
+                BuildStep::Frame(frame) => {
+                    self.finish_copy_destination(frame.destination, 0, Some(source))?
+                }
+            };
+            loop {
+                let Some(parent) = frames.last_mut() else {
+                    self.incomplete -= 1;
+                    return Ok(word);
+                };
+                debug_assert!(self.qualify(&[word]).is_ok());
+                self.write_copy_child(parent.destination, parent.next, word)?;
+                parent.next += 1;
+                if parent.next < parent.count {
+                    depth = parent.depth;
+                    break;
+                }
+                let complete = frames
+                    .pop()
+                    .expect("the original build frame remains present");
+                word = self.finish_copy_destination(
+                    complete.destination,
+                    complete.count,
+                    Some(source),
+                )?;
+            }
+        }
     }
 
     fn alloc_integer_bytes(
@@ -264,12 +324,11 @@ impl YoungCursor<'_> {
         )
     }
 
-    pub(super) fn begin_stream_build<'a>(
+    fn begin_stream_build(
         &mut self,
-        source: BuildSource<'a>,
+        reader: &mut dyn YoungBuildSource,
         mut depth: u32,
-    ) -> Result<CopyStep<'a>, YoungAllocError> {
-        let mut reader = source.borrow_mut();
+    ) -> Result<BuildStep, YoungAllocError> {
         let (destination, count) = loop {
             break match reader.next(depth)? {
                 YoungBuildEvent::List(0) => {
@@ -278,22 +337,22 @@ impl YoungCursor<'_> {
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
                     continue;
                 }
-                YoungBuildEvent::Nil => return Ok(CopyStep::Value(ExecutionWord::nil())),
-                YoungBuildEvent::Small(value) => return self.small(value).map(CopyStep::Value),
+                YoungBuildEvent::Nil => return Ok(BuildStep::Value(ExecutionWord::nil())),
+                YoungBuildEvent::Small(value) => return self.small(value).map(BuildStep::Value),
                 YoungBuildEvent::Atom(atom) => {
                     return self
                         .owner
                         .atom_word(atom)
-                        .map(CopyStep::Value)
+                        .map(BuildStep::Value)
                         .map_err(invalid);
                 }
                 YoungBuildEvent::Word(word) => {
                     self.qualify(&[word])?;
-                    return Ok(CopyStep::Value(word));
+                    return Ok(BuildStep::Value(word));
                 }
                 YoungBuildEvent::Identity(identity) => match identity {
                     YoungBuildIdentity::Pid(identity) => {
-                        return self.alloc_pid(identity).map(CopyStep::Value);
+                        return self.alloc_pid(identity).map(BuildStep::Value);
                     }
                     YoungBuildIdentity::Port(identity) => {
                         if identity
@@ -314,27 +373,27 @@ impl YoungCursor<'_> {
                             .alloc_cold_record(ColdRecord::Port(ResidentPortDescriptor {
                                 identity,
                             }))
-                            .map(CopyStep::Value);
+                            .map(BuildStep::Value);
                     }
                     YoungBuildIdentity::Reference(identity) => {
-                        return self.alloc_reference(identity).map(CopyStep::Value);
+                        return self.alloc_reference(identity).map(BuildStep::Value);
                     }
                 },
                 YoungBuildEvent::Float(value) => {
-                    return self.alloc_float(value).map(CopyStep::Value);
+                    return self.alloc_float(value).map(BuildStep::Value);
                 }
                 YoungBuildEvent::Integer { negative, digits } => {
                     return self
                         .alloc_integer_bytes(negative, digits)
-                        .map(CopyStep::Value);
+                        .map(BuildStep::Value);
                 }
                 YoungBuildEvent::BitBinary { bytes, bit_len } => {
                     return self
                         .alloc_heap_bitstring(bytes, bit_len)
-                        .map(CopyStep::Value);
+                        .map(BuildStep::Value);
                 }
                 YoungBuildEvent::Binary(bytes) => {
-                    return self.alloc_heap_binary(bytes).map(CopyStep::Value);
+                    return self.alloc_heap_binary(bytes).map(BuildStep::Value);
                 }
                 YoungBuildEvent::String(bytes) => {
                     let mut tail = ExecutionWord::nil();
@@ -342,11 +401,11 @@ impl YoungCursor<'_> {
                         let head = self.small(i64::from(*byte))?;
                         tail = self.alloc_cons(head, tail)?;
                     }
-                    return Ok(CopyStep::Value(tail));
+                    return Ok(BuildStep::Value(tail));
                 }
                 YoungBuildEvent::Tuple(arity) => {
                     if arity == 0 {
-                        return Ok(CopyStep::Value(ExecutionWord::empty_tuple()));
+                        return Ok(BuildStep::Value(ExecutionWord::empty_tuple()));
                     }
                     let (word, start) = self.reserve_nil_tuple(arity)?;
                     (
@@ -389,11 +448,11 @@ impl YoungCursor<'_> {
         let depth = depth
             .checked_add(1)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        Ok(CopyStep::Frame(CopyFrame {
-            children: CopyChildren::Build { source, depth },
+        Ok(BuildStep::Frame(BuildFrame {
             destination,
             count,
             next: 0,
+            depth,
         }))
     }
 }
