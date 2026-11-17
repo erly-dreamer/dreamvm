@@ -382,6 +382,41 @@ fn enter_external_callsite(
     }))
 }
 
+#[cfg(feature = "test-observability")]
+fn observe_external_callsite(
+    process: &ProcessImpl,
+    module: &ExecutionModuleDispatchBorrow,
+    ip: usize,
+    dest: &ExtFunc,
+    site: ResidentStatelessBifSite,
+    tail: bool,
+    arity: usize,
+) -> Option<NativeBoundaryScope> {
+    let scope = enter_external_callsite(module, ip, dest);
+    if scope.is_some()
+        && !process
+            .gates
+            .resident_stateless_bif()
+            .as_ref()
+            .is_some_and(|holder| {
+                process
+                    .validate_resident_stateless_bif_replay(
+                        holder.target,
+                        site,
+                        Register::X(0),
+                        Label::NO_FAIL,
+                        tail,
+                        &module.shared(),
+                        arity,
+                    )
+                    .is_ok()
+            })
+    {
+        record_native_boundary_event(NativeBoundaryEvent::InterpreterCallsiteHit);
+    }
+    scope
+}
+
 mod code_service;
 mod resident_owner_transfer;
 mod selected_native_entry;
@@ -17986,7 +18021,20 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         } else {
             ImportRoute::Complex
         };
-        import.record_route(route.encode());
+        let scoped_relationship = process_index
+            .and_then(|index| ctx.process_bif_table.selected_index(index))
+            .filter(|index| {
+                ctx.process_bif_table
+                    .scoped_relationship_call(*index)
+                    .is_some()
+            });
+        let encoded = scoped_relationship
+            .and_then(|index| u32::try_from(index.slot()).ok())
+            .map_or_else(
+                || route.encode(),
+                |index| route.encode_scoped_relationship(index),
+            );
+        import.record_route(encoded);
         route
     }
 
@@ -19999,6 +20047,64 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             && !dreamvm_bif_erlang::debugger::attached()
     }
 
+    fn direct_demonitor_needs_flush(
+        &mut self,
+        context: impl DirectProcessBifTermReadAccess,
+    ) -> Option<bool> {
+        use dreamvm_bif_traits::{RegionSetListVisit, TermRefListItem};
+        let ctx = self.proc_ctx.as_deref_mut()?;
+        let arguments = self.process.x_regs.get(..2)?;
+        let backend = DirectProcessBifTermBackend { arguments, context };
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+        // Match the selected BIF's reference qualification before
+        // requiring its optional flush trap module.
+        let process = dreamvm_process::ProcessBifContext::from_resident_ops(&mut ctx.resident_ops);
+        let valid_reference = args
+            .with_term_ref(0, |value| match value.class().ok()? {
+                dreamvm_term::LexicalTermClass::Reference => {
+                    let reference = value.with_ordinary_ref(Clone::clone).ok()?;
+                    Some(
+                        reference
+                            .as_ref()
+                            .is_none_or(|reference| process.accepts_demonitor_reference(reference)),
+                    )
+                }
+                dreamvm_term::LexicalTermClass::Resource => Some(true),
+                _ => Some(false),
+            })
+            .ok()?
+            .unwrap_or(false);
+        if !valid_reference {
+            return Some(false);
+        }
+        let mut flush = false;
+        let mut invalid = false;
+        let visit = args
+            .with_term_ref(1, |value| {
+                value.visit_list(usize::MAX, |item| match item {
+                    TermRefListItem::ImproperTail(_) => {
+                        invalid = true;
+                        false
+                    }
+                    TermRefListItem::Element(value) => match value.as_atom() {
+                        Ok(Some(atom)) if atom.as_str() == "flush" => {
+                            flush = true;
+                            true
+                        }
+                        Ok(Some(atom)) if atom.as_str() == "info" => true,
+                        _ => {
+                            invalid = true;
+                            false
+                        }
+                    },
+                })
+            })
+            .ok()?
+            .ok()?;
+        Some(flush && !invalid && matches!(visit, RegionSetListVisit::Proper { .. }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_direct_process_bif_x_prefix(
         &mut self,
@@ -20010,6 +20116,32 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         owner: ExecutionModuleDispatchBorrow,
         argument_count: usize,
         fallback: Option<ProcessBifMfaFallback>,
+    ) -> Result<DispatchStep, InterpError> {
+        self.dispatch_direct_process_bif_x_prefix_with_scope(
+            bif,
+            site,
+            destination,
+            fail,
+            tail,
+            owner,
+            argument_count,
+            fallback,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_direct_process_bif_x_prefix_with_scope(
+        &mut self,
+        bif: dreamvm_process::ProcessBifIndex,
+        site: ResidentStatelessBifSite,
+        destination: Register,
+        fail: Label,
+        tail: bool,
+        owner: ExecutionModuleDispatchBorrow,
+        argument_count: usize,
+        fallback: Option<ProcessBifMfaFallback>,
+        mut scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
     ) -> Result<DispatchStep, InterpError> {
         // OTP demonitor traps to this preloaded receive body. Resolve it before
         // reserving the call holder, so an autoload retry cannot repeat an effect.
@@ -20024,61 +20156,15 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 })
         });
         let needs_flush = demonitor
-            && (|| {
-                use dreamvm_bif_traits::{RegionSetListVisit, TermRefListItem};
-                let ctx = self.proc_ctx.as_deref_mut()?;
-                let context = ctx.term_context?;
-                let arguments = self.process.x_regs.get(..2)?;
-                let backend = DirectProcessBifTermBackend { arguments, context };
-                let brand = NativeCallBrand::new();
-                let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
-                // Match the selected BIF's reference qualification before
-                // requiring its optional flush trap module.
-                let process =
-                    dreamvm_process::ProcessBifContext::from_resident_ops(&mut ctx.resident_ops);
-                let valid_reference = args
-                    .with_term_ref(0, |value| match value.class().ok()? {
-                        dreamvm_term::LexicalTermClass::Reference => {
-                            let reference = value.with_ordinary_ref(Clone::clone).ok()?;
-                            Some(reference.as_ref().is_none_or(|reference| {
-                                process.accepts_demonitor_reference(reference)
-                            }))
-                        }
-                        dreamvm_term::LexicalTermClass::Resource => Some(true),
-                        _ => Some(false),
-                    })
-                    .ok()?
-                    .unwrap_or(false);
-                if !valid_reference {
-                    return Some(false);
-                }
-                let mut flush = false;
-                let mut invalid = false;
-                let visit = args
-                    .with_term_ref(1, |value| {
-                        value.visit_list(usize::MAX, |item| match item {
-                            TermRefListItem::ImproperTail(_) => {
-                                invalid = true;
-                                false
-                            }
-                            TermRefListItem::Element(value) => match value.as_atom() {
-                                Ok(Some(atom)) if atom.as_str() == "flush" => {
-                                    flush = true;
-                                    true
-                                }
-                                Ok(Some(atom)) if atom.as_str() == "info" => true,
-                                _ => {
-                                    invalid = true;
-                                    false
-                                }
-                            },
-                        })
-                    })
-                    .ok()?
-                    .ok()?;
-                Some(flush && !invalid && matches!(visit, RegionSetListVisit::Proper { .. }))
-            })()
-            .unwrap_or(false);
+            && if let Some(scope) = scope.as_deref_mut() {
+                let context = dreamvm_process::ProcessTermContext::new(scope);
+                self.direct_demonitor_needs_flush(&context).unwrap_or(false)
+            } else {
+                let context = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context);
+                context
+                    .and_then(|context| self.direct_demonitor_needs_flush(context))
+                    .unwrap_or(false)
+            };
         if needs_flush {
             let module = dreamvm_term::atom_registry::intern("erts_internal");
             let function = dreamvm_term::atom_registry::intern("flush_monitor_messages");
@@ -20142,10 +20228,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let call =
                 self.process
                     .materialized_inline_process_bif_call(bif, site, argument_count)?;
-            return self.dispatch_direct_process_bif_retaining_call(
+            return self.dispatch_direct_process_bif_retaining_call_with_scope(
                 &mut Some(call),
                 true,
                 fallback,
+                scope,
             );
         }
         let call = self
@@ -20160,7 +20247,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 argument_count,
             )
             .map_err(|failure| InterpError::ProcessBifPrepublicationFailed { failure })?;
-        self.dispatch_direct_process_bif_retaining_call(&mut Some(call), true, fallback)
+        self.dispatch_direct_process_bif_retaining_call_with_scope(
+            &mut Some(call),
+            true,
+            fallback,
+            scope,
+        )
     }
 
     fn original_persistent_term_release_dependency(&self) -> bool {
@@ -20316,6 +20408,21 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         allow_prebody_stop: bool,
         fallback: Option<ProcessBifMfaFallback>,
     ) -> Result<DispatchStep, InterpError> {
+        self.dispatch_direct_process_bif_retaining_call_with_scope(
+            retained,
+            allow_prebody_stop,
+            fallback,
+            None,
+        )
+    }
+
+    fn dispatch_direct_process_bif_retaining_call_with_scope(
+        &mut self,
+        retained: &mut Option<ResidentProcessBifCall>,
+        allow_prebody_stop: bool,
+        fallback: Option<ProcessBifMfaFallback>,
+        mut scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
+    ) -> Result<DispatchStep, InterpError> {
         let call = retained.as_ref().expect("original prepared process call");
         let current_owner = self.cur_module.owner().dispatch_borrow();
         if let Some(selected) = self
@@ -20380,9 +20487,6 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             let ctx = self
                 .proc_ctx
                 .as_deref_mut()
-                .ok_or(ResidentStatelessBifFailure::Dispatch)?;
-            let term_context = ctx
-                .term_context
                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
             let table = ctx.process_bif_table;
             let loader_file_source = if table.entry_view(call.bif().slot()).is_some_and(|entry| {
@@ -20496,14 +20600,27 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             if let Some(source) = loader_file_source {
                 process = process.with_loader_file_source(source);
             }
-            self.process.invoke_direct_process_bif(
-                call,
-                &self.cur_module.owner().dispatch_borrow(),
-                term_context,
-                table,
-                &mut process,
-                &mut young_cursor_writer,
-            )
+            if let Some(scope) = scope.as_deref_mut() {
+                let context = dreamvm_process::ProcessTermContext::new(scope);
+                self.process.invoke_direct_process_bif(
+                    call,
+                    &self.cur_module.owner().dispatch_borrow(),
+                    &context,
+                    table,
+                    &mut process,
+                    &mut young_cursor_writer,
+                )
+            } else {
+                self.process.invoke_direct_process_bif(
+                    call,
+                    &self.cur_module.owner().dispatch_borrow(),
+                    ctx.term_context
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?,
+                    table,
+                    &mut process,
+                    &mut young_cursor_writer,
+                )
+            }
         })();
         match invocation {
             Ok((ResidentStatelessBifInvocation::NotHandled, effect)) => {
@@ -20593,6 +20710,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     &mut invocation,
                     effect.as_ref(),
                     &mut young_cursor_writer,
+                    scope,
                 ) {
                     return if matches!(step, DispatchStep::Continue)
                         && self.process.direct_tail_return_pending
@@ -20626,13 +20744,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         invocation: &mut Option<ResidentStatelessBifInvocation>,
         effect: Option<&dreamvm_process::SelectedProcessBifEffect>,
         young_cursor_writer: &mut Option<Box<dyn dreamvm_bif_traits::NativeYoungCursorWriter>>,
+        mut scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
     ) -> Option<DispatchStep> {
         if let Some(
             effect @ (dreamvm_process::SelectedProcessBifEffect::StartTimer(_)
             | dreamvm_process::SelectedProcessBifEffect::LocalTimerAccess { .. }),
         ) = effect
         {
-            return self.try_fitting_process_bif_timer(retained, invocation, effect);
+            return self.try_fitting_process_bif_timer(retained, invocation, effect, scope);
         }
         if effect.is_some_and(|effect| {
             !matches!(
@@ -20851,24 +20970,33 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             }
         };
         let outcome = if let Some(effect) = effect {
-            ctx.resident_ops.try_fitting_process_bif_effect(
-                dreamvm_process::FittingOwnerLocalEffect::Relationship {
-                    effect,
-                    install: &mut install,
-                },
-            )
+            let effect = dreamvm_process::FittingOwnerLocalEffect::Relationship {
+                effect,
+                install: &mut install,
+            };
+            if let Some(scope) = scope.as_deref_mut() {
+                ctx.resident_ops
+                    .try_fitting_process_bif_effect_with_scope(scope, effect)
+            } else {
+                ctx.resident_ops.try_fitting_process_bif_effect(effect)
+            }
         } else {
-            let context = ctx.term_context?;
-            let installed = ctx.resident_ops.with_term_domain_lease(|lease| {
-                context.with_current_scope(|scope| install(scope, lease))
-            });
+            let installed = if let Some(scope) = scope.as_deref_mut() {
+                ctx.resident_ops
+                    .with_term_domain_lease(|lease| install(scope, lease))
+            } else {
+                let context = ctx.term_context?;
+                ctx.resident_ops.with_term_domain_lease(|lease| {
+                    context.with_current_scope(|scope| install(scope, lease))
+                })
+            };
             if installed {
                 dreamvm_process::FittingOwnerLocalEffectResult::Published
             } else {
                 dreamvm_process::FittingOwnerLocalEffectResult::Miss
             }
         };
-        self.finish_fitting_process_bif_effect(outcome, is_non_tail_call_ext)
+        self.finish_fitting_process_bif_effect(outcome, is_non_tail_call_ext, scope.as_deref())
     }
 
     fn try_fitting_process_bif_timer(
@@ -20876,6 +21004,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         retained: &mut Option<ResidentProcessBifCall>,
         invocation: &mut Option<ResidentStatelessBifInvocation>,
         effect: &dreamvm_process::SelectedProcessBifEffect,
+        mut scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
     ) -> Option<DispatchStep> {
         if !matches!(invocation.as_ref()?, ResidentStatelessBifInvocation::Synchronous {
             terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
@@ -20909,13 +21038,17 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .expect("the fitting timer continuation remains valid");
             invocation.take();
         };
-        let outcome = ctx.resident_ops.try_fitting_process_bif_effect(
-            dreamvm_process::FittingOwnerLocalEffect::Timer {
-                effect,
-                message,
-                install: &mut install,
-            },
-        );
+        let effect = dreamvm_process::FittingOwnerLocalEffect::Timer {
+            effect,
+            message,
+            install: &mut install,
+        };
+        let outcome = if let Some(scope) = scope.as_deref_mut() {
+            ctx.resident_ops
+                .try_fitting_process_bif_effect_with_scope(scope, effect)
+        } else {
+            ctx.resident_ops.try_fitting_process_bif_effect(effect)
+        };
         if outcome == dreamvm_process::FittingOwnerLocalEffectResult::Published
             && is_non_tail_call_ext
             && dreamvm_gc::young_alloc_pressure()
@@ -20925,13 +21058,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 resume_ip: self.process.ip,
             });
         }
-        self.finish_fitting_process_bif_effect(outcome, is_non_tail_call_ext)
+        self.finish_fitting_process_bif_effect(outcome, is_non_tail_call_ext, scope.as_deref())
     }
 
     fn finish_fitting_process_bif_effect(
         &mut self,
         outcome: dreamvm_process::FittingOwnerLocalEffectResult,
         is_non_tail_call_ext: bool,
+        scope: Option<&dreamvm_gc::ProcessTermScope<'_>>,
     ) -> Option<DispatchStep> {
         if outcome != dreamvm_process::FittingOwnerLocalEffectResult::Miss {
             // The original call is complete, as at ProcessBifSettlementReady.
@@ -20941,7 +21075,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         match outcome {
             dreamvm_process::FittingOwnerLocalEffectResult::Miss => None,
             dreamvm_process::FittingOwnerLocalEffectResult::Published => {
-                if is_non_tail_call_ext && self.check_post_bif_gc_yield() {
+                if is_non_tail_call_ext && self.check_post_bif_gc_yield_with_scope(scope) {
                     Some(DispatchStep::Service {
                         resume_ip: self.process.ip,
                     })
@@ -21187,6 +21321,31 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
 
     #[inline]
     fn check_post_bif_gc_yield(&mut self) -> bool {
+        self.check_post_bif_gc_yield_with_scope(None)
+    }
+
+    fn check_post_bif_gc_yield_with_scope(
+        &mut self,
+        scope: Option<&dreamvm_gc::ProcessTermScope<'_>>,
+    ) -> bool {
+        if let Some(scope) = scope {
+            let Some(ctx) = self.proc_ctx.as_deref_mut() else {
+                return false;
+            };
+            if scope.is_bin_vheap_full() {
+                return true;
+            }
+            let (force_gc, received_fragment_words) = ctx
+                .resident_ops
+                .actor_force_gc_or_received_fragment_words(&self.process.pid);
+            return force_gc
+                || (received_fragment_words != 0
+                    && ctx.resident_ops.actor_gc_desired(
+                        &self.process.pid,
+                        &dreamvm_process::ProcessHeapObservation::from_gc(scope.observation()),
+                        self.process.stack_words,
+                    ));
+        }
         if let Some(ctx) = self.proc_ctx.as_deref_mut()
             && let Some(term_ctx) = ctx.term_context
         {
@@ -21837,30 +21996,15 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             return Err(self.request_retained_external_materialization(true));
         }
         #[cfg(feature = "test-observability")]
-        let native_boundary_scope = enter_external_callsite(module, self.process.ip, dest);
-        #[cfg(feature = "test-observability")]
-        if native_boundary_scope.is_some()
-            && !self
-                .process
-                .gates
-                .resident_stateless_bif()
-                .as_ref()
-                .is_some_and(|holder| {
-                    self.process
-                        .validate_resident_stateless_bif_replay(
-                            holder.target,
-                            ResidentStatelessBifSite::CallExt,
-                            Register::X(0),
-                            Label::NO_FAIL,
-                            false,
-                            &module.shared(),
-                            *arity as usize,
-                        )
-                        .is_ok()
-                })
-        {
-            record_native_boundary_event(NativeBoundaryEvent::InterpreterCallsiteHit);
-        }
+        let _native_boundary_scope = observe_external_callsite(
+            self.process,
+            module,
+            self.process.ip,
+            dest,
+            ResidentStatelessBifSite::CallExt,
+            false,
+            *arity as usize,
+        );
         // The opcode `arity` operand and `dest.arity` are the same value for a
         // well-formed CallExt; `dispatch_resolved_mfa` keys on `dest.arity`.
         debug_assert_eq!(*arity, dest.arity);
@@ -22296,30 +22440,15 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         #[cfg(feature = "test-observability")]
-        let native_boundary_scope = enter_external_callsite(module, self.process.ip, dest);
-        #[cfg(feature = "test-observability")]
-        if native_boundary_scope.is_some()
-            && !self
-                .process
-                .gates
-                .resident_stateless_bif()
-                .as_ref()
-                .is_some_and(|holder| {
-                    self.process
-                        .validate_resident_stateless_bif_replay(
-                            holder.target,
-                            ResidentStatelessBifSite::CallExtOnly,
-                            Register::X(0),
-                            Label::NO_FAIL,
-                            true,
-                            &module.shared(),
-                            *arity as usize,
-                        )
-                        .is_ok()
-                })
-        {
-            record_native_boundary_event(NativeBoundaryEvent::InterpreterCallsiteHit);
-        }
+        let _native_boundary_scope = observe_external_callsite(
+            self.process,
+            module,
+            self.process.ip,
+            dest,
+            ResidentStatelessBifSite::CallExtOnly,
+            true,
+            *arity as usize,
+        );
         // Borrow the MFA name views directly from `dest`. `dest` is rooted in
         // the dispatch loop's loop-local `module` Arc (see `run`'s `module_arc`),
         // NOT in `self.cur_module`, so these canonical atom loans stay valid across the

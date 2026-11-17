@@ -77,13 +77,22 @@ directly before falling back to canonical map settlement.
 The loop retains canonical IR positions, exact immediate and structural
 comparisons, and the original step limit. Bursts check pressure on entry and
 after stack-capable operations, and settle resident requests after their first
-operation. Their admitted handlers invoke no resident request setters or user
-callbacks. Fitting frame checks use the shared immutable capacity predicate.
+operation. Pure interior handlers invoke no resident request setters or user
+callbacks. Canonical relationship frontiers retain their existing effect
+publisher, caught-dispatch guard and instruction postlude. Fitting frame checks use the shared immutable capacity predicate.
 Misses leave original live-root capture and GC requests to canonical dispatch.
 Ordinary same-module calls, epoch-qualified cross-module export calls,
 current-generation local closure calls, and returns execute inside budget only
 while live trace/debugger controls, saved-call work, code-publication
 suspension, and native obligations permit.
+Exact canonical monitor and demonitor non-tail imports may invoke their
+existing call owner, BIF body and fitting result through that same physical
+heap loan. Their resolved import hint retains the original provider or Port
+intercept and exact process-table index. Operand and live observer checks still
+qualify the actual call; Port families, inactive references, custom callbacks
+and cost overlays keep ordinary dispatch. The original virtual caller frame
+materializes before invocation, and canonical instruction settlement ends the
+burst with its unchanged call, GC, retry and exception accounting.
 The selected native probe owns terminal nomination proof; custom probes
 keep canonical qualification unless they explicitly supply that proof. Built-in
 cold probes observe the activated generation's per-function, per-product

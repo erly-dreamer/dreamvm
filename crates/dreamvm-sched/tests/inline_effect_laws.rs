@@ -35,6 +35,8 @@ struct Run {
     counts: effect_counters::EffectCounts,
     mallocs: u64,
     receive_timer_cancellations: u64,
+    scoped_relationship_calls: u64,
+    reductions: u64,
 }
 
 fn run_probe(entry: &str, args: &[i64]) -> Run {
@@ -154,6 +156,7 @@ fn run_checked_probe_on_homes(
         .map(|n| OwnedTerm::portable_small(*n).expect("a small integer argument"))
         .collect();
     drop(effect_counters::take());
+    let scoped_before = dreamvm_interp::dispatch_observation::snapshot().scoped_relationship_calls;
     let before = dreamvm_alloc::thread_allocations();
     match fault {
         RelationshipFault::None => {}
@@ -258,6 +261,13 @@ fn run_checked_probe_on_homes(
         assert!(warmed_gc_checks >= u64::try_from(args_count_for_gc).unwrap_or(0));
     }
     Run {
+        reductions: schedulers[entry_home]
+            .vm_registries()
+            .runtime_metrics
+            .reductions_total(),
+        scoped_relationship_calls: dreamvm_interp::dispatch_observation::snapshot()
+            .scoped_relationship_calls
+            - scoped_before,
         mallocs: dreamvm_alloc::thread_allocations() - before,
         counts: effect_counters::take(),
         receive_timer_cancellations: schedulers
@@ -465,6 +475,41 @@ fn a_self_alias_reply_keeps_one_send_settlement() {
             mallocs: 56.0,
         },
     );
+}
+
+#[test]
+fn canonical_relationship_calls_use_the_existing_packed_heap_loan() {
+    let short = run_checked_probe(
+        "inline_effect_probes",
+        "monitor_cycles",
+        &[16],
+        erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+    );
+    let long = run_checked_probe(
+        "inline_effect_probes",
+        "monitor_cycles",
+        &[4096],
+        erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+    );
+    assert!(
+        long.scoped_relationship_calls - short.scoped_relationship_calls >= 80,
+        "the actual monitor loop must enter the scoped canonical call consumer"
+    );
+    dreamvm_interp::dispatch_observation::force_all_slow(true);
+    let full = run_checked_probe(
+        "inline_effect_probes",
+        "monitor_cycles",
+        &[4096],
+        erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
+    );
+    dreamvm_interp::dispatch_observation::force_all_slow(false);
+    assert_eq!(full.scoped_relationship_calls, 0);
+    assert_eq!(
+        long.counts.fitting_relationship_commits,
+        full.counts.fitting_relationship_commits
+    );
+    // Cross ordinary call budgets and physical result-capacity boundaries.
+    assert_eq!(long.reductions, full.reductions);
 }
 
 #[test]
@@ -832,6 +877,10 @@ fn pinned_otp_gen_server_calls_use_fitting_sibling_relationships() {
             };
             let short = probe(1);
             let long = probe(20);
+            assert!(
+                long.scoped_relationship_calls - short.scoped_relationship_calls >= 19,
+                "the pinned OTP gen_server caller must enter the scoped relationship consumer"
+            );
             assert_eq!(
                 long.counts.fitting_monitor_commits - short.counts.fitting_monitor_commits,
                 19,

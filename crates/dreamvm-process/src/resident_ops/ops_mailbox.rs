@@ -154,6 +154,25 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         })
     }
 
+    /// Lend the same fitting process effect through an already-open current
+    /// heap scope. The original invocation retains every refused outcome.
+    #[doc(hidden)]
+    pub fn try_fitting_process_bif_effect_with_scope(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        effect: FittingOwnerLocalEffect<'_>,
+    ) -> FittingOwnerLocalEffectResult {
+        let Some(current) = self.current.as_mut() else {
+            return FittingOwnerLocalEffectResult::Miss;
+        };
+        self.backend.try_fitting_owner_local_effect(
+            &mut *current.process,
+            scope,
+            current.pid,
+            effect,
+        )
+    }
+
     /// Retire canceled native receive preparation while leaving its source unread.
     ///
     /// # Panics

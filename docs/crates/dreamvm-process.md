@@ -49,7 +49,9 @@ The standalone `ProcessTable` remains
 unleased and resolves explicit target PIDs. `ProcessTermContext` lends the
 same exclusive heap through an unwind-safe `Cell` holding a typed reborrow of the exact
 `ProcessTermScope`; its guard restores the scope during unwinding. The nested
-scope shares the parent's segment and qualification state. An interior
+scope shares the parent's segment and qualification state. Fitting relationship
+calls can consume an already-open current scope through the same effect
+backend; refusing that effect retains its original invocation and result. An interior
 interpreter burst borrows that same scope once; its original lender is restored
 before cold dispatch, collection or handoff. Actual domain admission remains
 lazy at the first qualified read. Higher-ranked

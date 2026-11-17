@@ -1104,6 +1104,40 @@ impl Dispatcher<'_, '_, '_> {
                         return Ok(executed);
                     };
                     let route_word = import.route();
+                    if route_word & import_route::SCOPED_RELATIONSHIP_CALL != 0
+                        && !is_tail
+                        && proc_call_idle
+                        && mod_state.literal_vm_matches
+                        && let Some(index) =
+                            import_route::ImportRoute::scoped_relationship_index(route_word)
+                        && let Some(scope) = terms.as_deref_mut()
+                        && let Some(bif) =
+                            self.packed_relationship_call_index(scope, active_borrow, *ip, index)
+                    {
+                        if let Some((ret_ip, caller_y_top, caller_stack_words)) =
+                            top_intra_frame.take()
+                        {
+                            self.process.push_intra_return_frame_values(
+                                ret_ip,
+                                caller_y_top,
+                                caller_stack_words,
+                            );
+                        }
+                        if *y_scrub_pending {
+                            *y_scrub_pending = false;
+                            self.process.scrub_unrestorable_y_tail();
+                        }
+                        *ip = self.run_packed_relationship_call(
+                            scope,
+                            active_borrow,
+                            *ip,
+                            bif,
+                            arity_u16,
+                            fcalls,
+                            steps,
+                        )?;
+                        return Ok(true);
+                    }
                     if route_word != 1 {
                         enum PackedSpecialImport {
                             PersistentGet,
@@ -2442,6 +2476,140 @@ fn evaluate_packed_small_shift(
 }
 
 impl Dispatcher<'_, '_, '_> {
+    /// Qualify the exact builtin before the original call can execute. Port
+    /// monitor families and inactive references retain their canonical intercept.
+    #[inline(never)]
+    fn packed_relationship_call_index(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        module: &ExecutionModuleDispatchBorrow,
+        ip: usize,
+        index: u32,
+    ) -> Option<dreamvm_process::ProcessBifIndex> {
+        if scope.is_encode_fenced()
+            || !module.same_owner(self.cur_module.owner())
+            || !self.selected_call_trace_is_idle()
+            || dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
+            || dreamvm_bif_erlang::debugger::attached()
+        {
+            return None;
+        }
+        let Instruction::CallExt { dest, .. } = module.instructions.get(ip)? else {
+            return None;
+        };
+        let ctx = self.proc_ctx.as_deref_mut()?;
+        if ctx.resident_ops.exact_current_has_pending_signal() {
+            return None;
+        }
+        if dest.process_bif_index().is_some_and(|hint| hint != index) {
+            return None;
+        }
+        let index = ctx.process_bif_table.selected_index(index as usize)?;
+        let kind = ctx.process_bif_table.scoped_relationship_call(index)?;
+        let &first = self.process.x_regs.first()?;
+        match kind {
+            dreamvm_bif_erlang::process::ScopedRelationshipCall::Monitor => {
+                let process = scope
+                    .with_term_ref(first, |value| {
+                        value
+                            .as_atom()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|atom| atom.as_str() == "process")
+                    })
+                    .ok()?;
+                process.then_some(index)
+            }
+            dreamvm_bif_erlang::process::ScopedRelationshipCall::Demonitor => {
+                let reference = scope
+                    .with_term_ref(first, |value| {
+                        value.with_ordinary_ref(Clone::clone).ok().flatten()
+                    })
+                    .ok()??;
+                ctx.resident_ops
+                    .has_outgoing_monitor(&self.process.pid, &reference)
+                    .then_some(index)
+            }
+        }
+    }
+
+    /// Invoke and settle the original non-tail call under the existing scope.
+    /// A handoff ends that loan before the scheduler consumes its owned result.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn run_packed_relationship_call(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        module: &ExecutionModuleDispatchBorrow,
+        ip: usize,
+        bif: dreamvm_process::ProcessBifIndex,
+        arity: u16,
+        fcalls: &mut i32,
+        steps: &mut u32,
+    ) -> Result<usize, DispatchStop> {
+        let instruction = module
+            .instructions
+            .get(ip)
+            .expect("qualified original CallExt");
+        let cost = self.selected_instruction_cost(instruction, module, ip);
+        let before = *fcalls;
+        self.process.ip = ip;
+        self.process.fcalls = before.saturating_sub(cost as i32);
+        *steps += 1;
+        #[cfg(feature = "test-observability")]
+        {
+            dispatch_observation::note_instruction();
+            dispatch_observation::note_packed_instruction();
+            dispatch_observation::note_scoped_relationship_call();
+        }
+        let outcome = {
+            let _caught = dreamvm_resources::CaughtDispatch::new();
+            #[cfg(feature = "test-observability")]
+            let _native_boundary_scope = {
+                let Instruction::CallExt { dest, .. } = instruction else {
+                    unreachable!("the scoped call retains its original non-tail source")
+                };
+                observe_external_callsite(
+                    self.process,
+                    module,
+                    ip,
+                    dest,
+                    ResidentStatelessBifSite::CallExt,
+                    false,
+                    usize::from(arity),
+                )
+            };
+            self.dispatch_direct_process_bif_x_prefix_with_scope(
+                bif,
+                ResidentStatelessBifSite::CallExt,
+                Register::X(0),
+                Label::NO_FAIL,
+                false,
+                module.shared_dispatch_borrow(),
+                usize::from(arity),
+                None,
+                Some(scope),
+            )
+        };
+        *fcalls = self.process.fcalls;
+        let next_ip = self.process.ip;
+        match self.finish_original_instruction(
+            outcome, module, next_ip, *fcalls, before, cost, *steps, false, false, false, None,
+        ) {
+            Ok(DispatchInstructionOutcome::Continue {
+                ip,
+                fcalls: remaining,
+            }) => {
+                *fcalls = remaining;
+                Ok(ip)
+            }
+            Ok(DispatchInstructionOutcome::Finished(_)) => {
+                unreachable!("a non-tail relationship call retains its original caller")
+            }
+            Err(error) => Err(self.record_stop(error)),
+        }
+    }
+
     #[inline]
     fn compute_packed_plain_local_entries(&self, module: &ActivatedExecutionModule) -> bool {
         module.plain_local_entries(|name| {

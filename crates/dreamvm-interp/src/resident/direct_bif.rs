@@ -107,7 +107,7 @@ impl ProcessImpl {
         &mut self,
         call: &ResidentProcessBifCall,
         current_owner: &ExecutionModuleDispatchBorrow,
-        context: &dreamvm_process::ProcessTermContext<'_>,
+        context: impl DirectProcessBifTermReadAccess,
         table: &dreamvm_bif_erlang::ProcessBifTable,
         process: &mut dreamvm_process::ProcessBifContext<'_>,
         young_cursor_out: &mut Option<Box<dyn dreamvm_bif_traits::NativeYoungCursorWriter>>,

@@ -166,6 +166,7 @@ fn stopped_runtime_observation(scheduler: &Scheduler) -> StoppedRuntimeObservati
             target: "dreamvm_cli::effect_counts",
             scheduler = scheduler.scheduler_id().get(),
             counts = ?dreamvm_sched::effect_counters::take(),
+            dispatch = ?dreamvm_interp::dispatch_observation::snapshot(),
             "stopped scheduler effects"
         );
     }
