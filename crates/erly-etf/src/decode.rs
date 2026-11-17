@@ -145,7 +145,14 @@ enum Request {
 
 enum DecodeStep {
     Complete(Term),
-    Descend { frame: BuildFrame, request: Request },
+    Descend {
+        frame: BuildFrame,
+        request: Request,
+    },
+    /// A tail-position `LIST_EXT` continued the open list: no frame is
+    /// pushed and the next request is already the continued list's next
+    /// element (or its tail when the segment declared no elements).
+    Continue(Request),
 }
 
 enum FrameStep {
@@ -154,6 +161,9 @@ enum FrameStep {
 }
 
 enum BuildFrame {
+    /// Pass-through for a `LIST_EXT` segment of length 0: Erlang has no
+    /// empty cons, so the segment is its tail term.
+    Transparent,
     Tuple {
         elements: Vec<Term>,
         remaining: usize,
@@ -407,8 +417,12 @@ impl<'a, 'b> Decoder<'a, 'b> {
         let mut frames: SmallVec<[BuildFrame; 4]> = SmallVec::new();
 
         'decode: loop {
-            let mut term = match self.decode_request(request)? {
+            let mut term = match self.decode_request(request, &mut frames)? {
                 DecodeStep::Complete(term) => term,
+                DecodeStep::Continue(next) => {
+                    request = next;
+                    continue;
+                }
                 DecodeStep::Descend {
                     frame,
                     request: next,
@@ -437,15 +451,23 @@ impl<'a, 'b> Decoder<'a, 'b> {
         }
     }
 
-    fn decode_request(&mut self, request: Request) -> Result<DecodeStep, DecodeError> {
+    fn decode_request(
+        &mut self,
+        request: Request,
+        frames: &mut [BuildFrame],
+    ) -> Result<DecodeStep, DecodeError> {
         let tag = match request {
             Request::Term => self.read_u8()?,
             Request::Tagged(tag) => tag,
         };
-        self.decode_for_tag(tag)
+        self.decode_for_tag(tag, frames)
     }
 
-    fn decode_for_tag(&mut self, t: u8) -> Result<DecodeStep, DecodeError> {
+    fn decode_for_tag(
+        &mut self,
+        t: u8,
+        frames: &mut [BuildFrame],
+    ) -> Result<DecodeStep, DecodeError> {
         match t {
             // ----- rejected / out-of-scope tags -----
             tag::ATOM_CACHE_REF => {
@@ -531,7 +553,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
             // ----- lists -----
             tag::NIL_EXT => Ok(DecodeStep::Complete(Term::Nil)),
-            tag::LIST_EXT => self.decode_list(),
+            tag::LIST_EXT => self.decode_list(frames),
             tag::STRING_EXT => self.decode_string_ext().map(DecodeStep::Complete),
 
             // ----- binary / bit-string -----
@@ -695,8 +717,33 @@ impl<'a, 'b> Decoder<'a, 'b> {
 
     // ----- lists -----
 
-    fn decode_list(&mut self) -> Result<DecodeStep, DecodeError> {
+    fn decode_list(&mut self, frames: &mut [BuildFrame]) -> Result<DecodeStep, DecodeError> {
         let len = usize::try_from(self.read_u32()?).map_err(|_| DecodeError::Truncated)?;
+        // A segment read in tail position continues the open list instead
+        // of nesting: valid ETF may write a list as chained `LIST_EXT`
+        // segments (a peer may write each cons cell as its own segment,
+        // and a chain may end in a `STRING_EXT`), and the chain is the
+        // one list it spells. Continuing keeps the decode linear in the
+        // chain length, where completing each segment and splicing its
+        // elements into the parent would be quadratic. A segment that
+        // declares no elements is its tail term, so it leaves the
+        // frame expecting a tail again.
+        match frames.last_mut() {
+            Some(BuildFrame::List {
+                remaining_elements: open,
+                ..
+            }) if *open == 0 => {
+                *open = len;
+                return Ok(DecodeStep::Continue(Request::Term));
+            }
+            _ => {}
+        }
+        if len == 0 {
+            return Ok(DecodeStep::Descend {
+                frame: BuildFrame::Transparent,
+                request: Request::Term,
+            });
+        }
         Ok(DecodeStep::Descend {
             frame: BuildFrame::List {
                 elements: Vec::with_capacity(len.min(64)),
@@ -1050,6 +1097,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
 impl BuildFrame {
     fn accept(&mut self, term: Term) -> Result<FrameStep, DecodeError> {
         match self {
+            Self::Transparent => Ok(FrameStep::Complete(term)),
             Self::Tuple {
                 elements,
                 remaining,
@@ -1067,9 +1115,28 @@ impl BuildFrame {
                 remaining_elements,
             } => {
                 if *remaining_elements == 0 {
+                    // A flat list tail continues this list: a chain may
+                    // end in a `STRING_EXT`, which decodes to a list of
+                    // bytes, and a zero-length segment passes its tail
+                    // through. Erlang has no empty cons, so the tail's
+                    // elements join this list and its tail is adopted.
+                    // The tail is taken through `&mut` because `Term`'s
+                    // manual `Drop` forbids moving fields out; the husk
+                    // left behind is dropped here.
+                    let mut term = term;
+                    let tail = match &mut term {
+                        Term::List {
+                            elements: tail_elements,
+                            tail: tail_tail,
+                        } => {
+                            elements.append(&mut std::mem::take(tail_elements));
+                            std::mem::replace(tail_tail, Box::new(Term::Nil))
+                        }
+                        other => Box::new(std::mem::replace(other, Term::Nil)),
+                    };
                     Ok(FrameStep::Complete(Term::List {
                         elements: std::mem::take(elements),
-                        tail: Box::new(term),
+                        tail,
                     }))
                 } else {
                     elements.push(term);

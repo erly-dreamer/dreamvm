@@ -201,13 +201,16 @@ fn arb_term(depth: u32) -> BoxedStrategy<Term> {
         })
         .boxed();
 
-    // Improper list: [elem | non_nil_term]
+    // Improper list: [elem | non_nil_term]. The tail must not be a list
+    // either: a decoded list's tail is never a `Term::List` (a chained or
+    // flat list tail decodes as elements of the one list), so a nested
+    // tail would not survive the round trip as written.
     let improper_list = (
         prop::collection::vec(arb_term(child_depth), 1..=4usize),
         arb_term(child_depth),
     )
-        .prop_filter("improper tail must not be Nil", |(_, tail)| {
-            !matches!(tail, Term::Nil)
+        .prop_filter("improper tail must not be Nil or a list", |(_, tail)| {
+            !matches!(tail, Term::Nil | Term::List { .. })
         })
         .prop_map(|(elems, tail)| Term::List {
             elements: elems,

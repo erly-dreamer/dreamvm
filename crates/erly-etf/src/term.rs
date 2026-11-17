@@ -42,6 +42,13 @@ pub enum Term {
     /// `LIST_EXT` (108) including improper lists. `STRING_EXT` (107)
     /// decodes into this variant as a list of [`Term::SmallInteger`]
     /// for byte-for-byte parity with `binary_to_term/1`.
+    ///
+    /// A decoded list is never empty and its tail is never a
+    /// `Term::List`: valid ETF may write one list as chained
+    /// `LIST_EXT` segments (the chain may end in a `STRING_EXT`), and
+    /// decoding returns the same term the flat form produces, exactly
+    /// as `binary_to_term/1` reads the chain as the one list it
+    /// spells. Values built in Rust may still nest.
     List {
         /// The list elements in order.
         elements: Vec<Term>,
