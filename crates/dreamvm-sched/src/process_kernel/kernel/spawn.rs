@@ -405,8 +405,8 @@ impl ProcessKernel {
             return;
         }
         if let Ok(Some(mut lease)) = self.residents.lease_pid(&caller) {
-            let accepted = lease.with_active_beam(|scope| {
-                let (task, _heap, _roots, resident) = scope.into_parts();
+            let accepted = lease.with_active_beam_state(|scope| {
+                let (task, _encode_fenced, resident) = scope.into_parts();
                 if resident.process().status != ProcessStatus::TrapWaiting || task.interp.ip != resume_ip { return false; }
                 matches!(task.pending_resident_materialization.as_ref(),
                     Some(crate::task::PendingResidentMaterialization::NativeSpawn(pending))

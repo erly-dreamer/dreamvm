@@ -137,8 +137,8 @@ pub(crate) fn finish_selected_staged_action_lease(
                 && lease.process().receive_timed_out.is_none()
             {
                 let semantic_resume = lease
-                    .with_active_beam(|scope| {
-                        let (task, _heap, _roots, _resident) = scope.into_parts();
+                    .with_active_beam_state(|scope| {
+                        let (task, _encode_fenced, _resident) = scope.into_parts();
                         task.has_active_lexical_semantic_workspace()
                             || task.pending_resident_materialization.is_some()
                     })

@@ -1503,8 +1503,8 @@ impl ProcessKernel {
             .lease_pid(pid)
             .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
             .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
-        let result = lease.with_active_beam(|scope| {
-            let (task, _heap, _store, resident) = scope.into_parts();
+        let result = lease.with_active_beam_state(|scope| {
+            let (task, _encode_fenced, resident) = scope.into_parts();
             if resident.process().status != ProcessStatus::TrapWaiting
                 || resident.process().pending_trap.is_some()
                 || task.interp.has_resident_exception()
@@ -1534,8 +1534,8 @@ impl ProcessKernel {
             .lease_pid(pid)
             .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
             .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
-        let result = lease.with_active_beam(|scope| {
-            let (task, _heap, _store, resident) = scope.into_parts();
+        let result = lease.with_active_beam_state(|scope| {
+            let (task, _encode_fenced, resident) = scope.into_parts();
             if resident.process().status != ProcessStatus::TrapWaiting
                 || resident.process().pending_trap.is_some()
                 || task.interp.has_resident_exception()

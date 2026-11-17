@@ -309,6 +309,10 @@ pub mod effect_counters {
         pub fitting_timer_accesses: u64,
         /// Ordinary General Services completed under one resident lease.
         pub fitting_signal_services: u64,
+        /// Active BEAM projections that open a physical process term scope.
+        pub active_beam_term_scopes: u64,
+        /// Active BEAM projections lending only Task and resident metadata.
+        pub active_beam_state_projections: u64,
         /// How each dispatcher run ended: the `InterpError` variant name, or
         /// `Ok` for a normal return.
         pub stops: BTreeMap<&'static str, u64>,
@@ -369,6 +373,17 @@ pub mod effect_counters {
     #[must_use]
     pub fn take() -> EffectCounts {
         COUNTS.with(|counts| std::mem::take(&mut *counts.borrow_mut()))
+    }
+
+    pub(crate) fn record_active_beam_projection(terms: bool) {
+        COUNTS.with(|counts| {
+            let mut counts = counts.borrow_mut();
+            if terms {
+                counts.active_beam_term_scopes += 1;
+            } else {
+                counts.active_beam_state_projections += 1;
+            }
+        });
     }
 
     pub(crate) fn record_fitting_effect_containment_preparation() {

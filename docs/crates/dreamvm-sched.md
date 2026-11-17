@@ -40,6 +40,13 @@ the same resident through a short read scope; peer effects briefly rejoin the
 existing full scope using an explicit process borrow. Unwinding ends these
 borrows before lease settlement.
 
+Task and resident metadata operations use a fresh projection without opening
+an unused process term scope. Both projections share the original lease,
+execution-kind and complete-root qualification. The metadata projection can
+observe the existing encode fence but carries no term view or collector
+capability. Actual term and GC consumers retain the physical scope. Panic
+recovery keeps the same withdrawn body and FIFO membership.
+
 Ordinary parked BEAM signal service qualifies absent special obligations from
 one unchanged Store body, then shares the original fold and post-fold wake
 policy with retained service. Required-prefix and retained continuation work

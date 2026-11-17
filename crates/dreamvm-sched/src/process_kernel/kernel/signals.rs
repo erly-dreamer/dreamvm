@@ -2607,8 +2607,8 @@ impl ProcessKernel {
             return false;
         };
         lease
-            .with_active_beam(|scope| {
-                let (task, _heap, _roots, mut resident) = scope.into_parts();
+            .with_active_beam_state(|scope| {
+                let (task, _encode_fenced, mut resident) = scope.into_parts();
                 task.interp.abort_resident_receive_candidate();
                 resident.cancel_required_inbox_prefix_for_terminal();
             })
@@ -3238,8 +3238,8 @@ impl ProcessKernel {
             return;
         };
         let selected = lease
-            .with_active_beam(|scope| {
-                let (_task, _heap, _roots, mut resident) = scope.into_parts();
+            .with_active_beam_state(|scope| {
+                let (_task, _encode_fenced, mut resident) = scope.into_parts();
                 resident.begin_control_signal_fetch();
             })
             .is_ok();

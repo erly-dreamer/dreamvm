@@ -3973,8 +3973,8 @@ impl ProcessKernel {
             return Ok(false);
         };
         let mut pending = lease
-            .with_active_beam(|scope| {
-                let (task, _heap, _roots, _resident) = scope.into_parts();
+            .with_active_beam_state(|scope| {
+                let (task, _encode_fenced, _resident) = scope.into_parts();
                 let Some(Purpose::Send(pending)) = task.pending_resident_materialization.as_ref()
                 else {
                     return None;
@@ -4071,8 +4071,8 @@ impl ProcessKernel {
             Ok(None) => return Ok(token),
             Err(error) => return Err((error, token)),
         };
-        let _ = lease.with_active_beam(|scope| {
-            let (task, _heap, _roots, _resident) = scope.into_parts();
+        let _ = lease.with_active_beam_state(|scope| {
+            let (task, _encode_fenced, _resident) = scope.into_parts();
             token = task.interp.restore_ets_retirement_token(
                 token.take().expect("one exact ETS retirement token"),
             );

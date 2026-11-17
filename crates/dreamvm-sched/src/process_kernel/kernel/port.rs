@@ -29,8 +29,8 @@ impl ProcessKernel {
         let mut completion = Some(completion);
         let mut allocation_refused = false;
         let admitted = lease
-            .with_active_beam(|scope| {
-                let (task, _heap_scope, _store_roots, mut resident) = scope.into_parts();
+            .with_active_beam_state(|scope| {
+                let (task, _encode_fenced, mut resident) = scope.into_parts();
                 if resident.process().status != ProcessStatus::TrapWaiting
                     || resident.process().pending_trap.is_none()
                     || task.pending_resident_materialization.is_some()
@@ -243,8 +243,8 @@ impl ProcessKernel {
             return Ok(false);
         };
         let mut ordinary = lease
-            .with_active_beam(|scope| {
-                let (task, _heap, _roots, _resident) = scope.into_parts();
+            .with_active_beam_state(|scope| {
+                let (task, _encode_fenced, _resident) = scope.into_parts();
                 let Some(Purpose::Send(Send::Prepared { ordinary, .. })) =
                     task.pending_resident_materialization.as_mut()
                 else {
@@ -3574,8 +3574,8 @@ impl ProcessKernel {
             && let Ok(Some(mut lease)) = self.residents.lease_pid(&caller)
         {
             let accepted = lease
-                .with_active_beam(|scope| {
-                    let (task, _heap_scope, _store_roots, resident) = scope.into_parts();
+                .with_active_beam_state(|scope| {
+                    let (task, _encode_fenced, resident) = scope.into_parts();
                     if resident.process().status != ProcessStatus::TrapWaiting
                         || task.interp.ip != resume_ip
                     {
@@ -3843,8 +3843,8 @@ impl ProcessKernel {
                 };
                 let admitted = match owner_kind {
                     ResidentExecutionKind::Beam => lease
-                        .with_active_beam(|scope| {
-                            let (_task, _heap_scope, _store, mut resident) = scope.into_parts();
+                        .with_active_beam_state(|scope| {
+                            let (_task, _encode_fenced, mut resident) = scope.into_parts();
                             install(resident.process_mut())
                         })
                         .ok(),

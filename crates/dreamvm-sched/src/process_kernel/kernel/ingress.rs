@@ -14,8 +14,8 @@ impl ProcessKernel {
             return Ok(false);
         };
         let updated = lease
-            .with_active_beam(|scope| {
-                let (task, _heap_scope, _store_roots, mut resident) = scope.into_parts();
+            .with_active_beam_state(|scope| {
+                let (task, _encode_fenced, mut resident) = scope.into_parts();
                 task.interp.failed_autoload = failed;
                 resident.process_mut().status = ProcessStatus::Runnable;
             })

@@ -1574,8 +1574,8 @@ impl ProcessKernel {
             return Ok(None);
         };
         let event = lease
-            .with_active_beam(|scope| {
-                let (task, _heap, _roots, _resident) = scope.into_parts();
+            .with_active_beam_state(|scope| {
+                let (task, _encode_fenced, _resident) = scope.into_parts();
                 let Some(crate::task::PendingResidentMaterialization::Send(pending)) =
                     task.pending_resident_materialization.as_mut()
                 else {
@@ -1638,8 +1638,8 @@ impl ProcessKernel {
             Ok(None) => return Ok(event),
             Err(error) => return Err((error, event)),
         };
-        let _ = lease.with_active_beam(|scope| {
-            let (task, _heap, _roots, mut resident) = scope.into_parts();
+        let _ = lease.with_active_beam_state(|scope| {
+            let (task, _encode_fenced, mut resident) = scope.into_parts();
             if let Some(crate::task::PendingResidentMaterialization::Send(pending)) =
                 task.pending_resident_materialization.as_mut()
             {
@@ -1963,8 +1963,8 @@ impl ProcessKernel {
             return Ok(None);
         };
         let event = lease
-            .with_active_beam(|scope| {
-                let (task, _heap, _roots, _resident) = scope.into_parts();
+            .with_active_beam_state(|scope| {
+                let (task, _encode_fenced, _resident) = scope.into_parts();
                 match task.pending_resident_materialization.as_mut() {
                     Some(crate::task::PendingResidentMaterialization::CallTrace(pending)) => {
                         pending.take_custom_trace_event(scheduler_id)
@@ -2012,8 +2012,8 @@ impl ProcessKernel {
             Ok(None) => return Ok(event),
             Err(error) => return Err((error, event)),
         };
-        let _ = lease.with_active_beam(|scope| {
-            let (task, _heap, _roots, mut resident) = scope.into_parts();
+        let _ = lease.with_active_beam_state(|scope| {
+            let (task, _encode_fenced, mut resident) = scope.into_parts();
             if !matches!(
                 task.pending_resident_materialization.as_ref(),
                 Some(

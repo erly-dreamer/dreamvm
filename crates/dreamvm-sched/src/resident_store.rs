@@ -6387,10 +6387,9 @@ impl ResidentStore {
             return Ok(None);
         };
         let prepared = lease
-            .with_active_beam(|scope| {
+            .with_active_beam_state(|scope| {
                 use SelectedSignalFoldPreparation as Outcome;
-                let (task, heap, _roots, mut resident) = scope.into_parts();
-                let encode_fenced = heap.is_encode_fenced();
+                let (task, encode_fenced, mut resident) = scope.into_parts();
                 if resident
                     .process()
                     .inbox
@@ -6506,8 +6505,8 @@ impl ResidentStore {
             return Ok(None);
         };
         let value = lease
-            .with_active_beam(|scope| {
-                let (task, _heap_scope, _roots, _resident) = scope.into_parts();
+            .with_active_beam_state(|scope| {
+                let (task, _encode_fenced, _resident) = scope.into_parts();
 
                 write(task)
             })
@@ -9542,8 +9541,8 @@ impl<'store> RunLease<'store> {
         let mut folded = false;
         let mut control_fetch = false;
         let completed = self
-            .with_active_beam(|scope| {
-                let (task, _heap, _roots, mut resident) = scope.into_parts();
+            .with_active_beam_state(|scope| {
+                let (task, _encode_fenced, mut resident) = scope.into_parts();
                 // Use the same guarded empty probe as intake. A later source
                 // keeps its new arrival notice rather than joining this prefix.
                 if let Some(owner) = resident.process_mut().take_arrival_owner_claim() {
@@ -10457,6 +10456,50 @@ impl<'store> RunLease<'store> {
         runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
         run: impl for<'scope> FnOnce(ActiveBeamLeaseScope<'scope>) -> R,
     ) -> Result<R, ResidentExecutionKind> {
+        self.with_active_beam_storage(runtime_owner, |task, heap, store_roots, resident| {
+            heap.with_term_scope(|heap_scope| {
+                #[cfg(feature = "test-observability")]
+                crate::effect_counters::record_active_beam_projection(true);
+                run(ActiveBeamLeaseScope {
+                    task,
+                    heap_scope,
+                    store_roots,
+                    resident,
+                })
+            })
+        })
+    }
+
+    /// Lend Task and resident metadata without opening a process term scope.
+    /// The same lease, execution-kind and complete-root guards apply.
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_active_beam_state<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(ActiveBeamStateScope<'scope>) -> R,
+    ) -> Result<R, ResidentExecutionKind> {
+        self.with_active_beam_storage(None, |task, heap, _roots, resident| {
+            #[cfg(feature = "test-observability")]
+            crate::effect_counters::record_active_beam_projection(false);
+            run(ActiveBeamStateScope {
+                task,
+                encode_fenced: heap.is_encode_fenced(),
+                resident,
+            })
+        })
+    }
+
+    /// Qualify and split the original body once for either borrow capability.
+    #[cfg(feature = "beam")]
+    fn with_active_beam_storage<R>(
+        &mut self,
+        runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Task,
+            &'scope mut dreamvm_gc::ProcessHeap,
+            BeamResidentStoreRootAuthority<'scope>,
+            ActiveBeamResidentScope<'scope>,
+        ) -> R,
+    ) -> Result<R, ResidentExecutionKind> {
         self.prevalidate();
         // Membership is still checked by the original local lease geometry.
         #[cfg(debug_assertions)]
@@ -10518,34 +10561,30 @@ impl<'store> RunLease<'store> {
             unreachable!("the execution kind was classified before projection")
         };
 
-        Ok(heap.with_term_scope(|heap_scope| {
-            run(ActiveBeamLeaseScope {
-                task: execution.as_mut(),
-                heap_scope,
-                store_roots: BeamResidentStoreRootAuthority {
-                    _scope: PhantomData,
-                },
-                resident: ActiveBeamResidentScope {
-                    runtime_owner,
-                    startup_child_kind,
-                    #[cfg(feature = "beam")]
-                    terminal_attachment: ResidentTerminalAttachment::None,
-                    startup_cleanup,
-                    slot_requests,
-                    required_inbox_prefix,
-                    pending_service,
-                    #[cfg(feature = "beam")]
-                    pending_gc,
-                    process,
-                    store,
-                    address,
-                    lease_generation,
-                    origin,
-                    closing: None,
-                    _thread_bound: PhantomData,
-                },
-            })
-        }))
+        Ok(run(
+            execution.as_mut(),
+            heap,
+            BeamResidentStoreRootAuthority {
+                _scope: PhantomData,
+            },
+            ActiveBeamResidentScope {
+                runtime_owner,
+                startup_child_kind,
+                terminal_attachment: ResidentTerminalAttachment::None,
+                startup_cleanup,
+                slot_requests,
+                required_inbox_prefix,
+                pending_service,
+                pending_gc,
+                process,
+                store,
+                address,
+                lease_generation,
+                origin,
+                closing: None,
+                _thread_bound: PhantomData,
+            },
+        ))
     }
 
     /// Consume one native selected GC scope beside its pending Action token.
@@ -12184,6 +12223,22 @@ impl<'scope> ActiveBeamLeaseScope<'scope> {
             resident,
         } = self;
         (task, heap_scope, store_roots, resident)
+    }
+}
+
+/// Metadata-only projection of one active BEAM lease. It exposes no term
+/// view or collector authority and cannot recover its resident's heap.
+#[cfg(feature = "beam")]
+pub(crate) struct ActiveBeamStateScope<'scope> {
+    task: &'scope mut Task,
+    encode_fenced: bool,
+    resident: ActiveBeamResidentScope<'scope>,
+}
+
+#[cfg(feature = "beam")]
+impl<'scope> ActiveBeamStateScope<'scope> {
+    pub(crate) fn into_parts(self) -> (&'scope mut Task, bool, ActiveBeamResidentScope<'scope>) {
+        (self.task, self.encode_fenced, self.resident)
     }
 }
 
@@ -15952,37 +16007,50 @@ mod tests {
     #[cfg(feature = "beam")]
     #[test]
     fn active_beam_scope_panic_recovers_the_exact_fifo_position() {
-        let mut fixture = Fixture::new();
-        let (first, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
-        let (current, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
-        let (third, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
-        let mut lease = fixture.store.lease(address).expect("middle resident");
-        install_active_beam(&mut lease, &fixture.table);
+        for metadata_only in [false, true] {
+            let mut fixture = Fixture::new();
+            let (first, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+            let (current, address) =
+                fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+            let (third, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+            let mut lease = fixture.store.lease(address).expect("middle resident");
+            install_active_beam(&mut lease, &fixture.table);
 
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = lease.with_active_beam(|scope| {
-                let (task, _heap, _roots, _residents) = scope.into_parts();
-                task.interp.stack_words = 23;
-                panic!("injected active BEAM callback panic");
-            });
-        }));
-        assert!(result.is_err());
-        drop(lease);
-        assert!(
-            fixture
-                .store
-                .restore_one_recovery()
-                .expect("exact recovery")
-        );
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let run = |task: &mut Task| {
+                    task.interp.stack_words = 23;
+                    panic!("injected active BEAM callback panic");
+                };
+                if metadata_only {
+                    let _ = lease.with_active_beam_state(|scope| {
+                        let (task, _fenced, _resident) = scope.into_parts();
+                        run(task);
+                    });
+                } else {
+                    let _ = lease.with_active_beam(|scope| {
+                        let (task, _heap, _roots, _resident) = scope.into_parts();
+                        run(task);
+                    });
+                }
+            }));
+            assert!(result.is_err());
+            drop(lease);
+            assert!(
+                fixture
+                    .store
+                    .restore_one_recovery()
+                    .expect("exact recovery")
+            );
 
-        for expected in [first, current, third] {
-            let lease = fixture
-                .store
-                .dequeue()
-                .expect("queue remains coherent")
-                .expect("expected queued resident");
-            assert_eq!(lease.process().pid, expected);
-            lease.finish_parked();
+            for expected in [first, current, third] {
+                let lease = fixture
+                    .store
+                    .dequeue()
+                    .expect("queue remains coherent")
+                    .expect("expected queued resident");
+                assert_eq!(lease.process().pid, expected);
+                lease.finish_parked();
+            }
         }
     }
 
@@ -17250,6 +17318,8 @@ mod tests {
                 })
                 .unwrap();
             lease.restore_origin().unwrap();
+            #[cfg(feature = "test-observability")]
+            let _ = crate::effect_counters::take();
             let mut progress = false;
             assert_eq!(
                 fixture
@@ -17259,6 +17329,12 @@ mod tests {
                 Some(expected)
             );
             assert!(progress);
+            #[cfg(feature = "test-observability")]
+            {
+                let counts = crate::effect_counters::take();
+                assert_eq!(counts.active_beam_term_scopes, 0);
+                assert_eq!(counts.active_beam_state_projections, 1);
+            }
             assert_eq!(
                 fixture.store.with_resident(&pid, |p| p.reductions).unwrap(),
                 Some(42 + u64::from(expected))

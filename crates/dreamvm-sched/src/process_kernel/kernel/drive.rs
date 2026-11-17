@@ -62,8 +62,8 @@ impl ProcessKernel {
         let returned = request.is_return_resume();
         let continuation = if returned {
             lease
-                .with_active_beam(|scope| {
-                    let (task, _heap, _store, _resident) = scope.into_parts();
+                .with_active_beam_state(|scope| {
+                    let (task, _encode_fenced, _resident) = scope.into_parts();
                     task.parked_native_callers
                         .iter()
                         .rposition(|control| control.matches(&request))
@@ -97,8 +97,8 @@ impl ProcessKernel {
         };
         let (mut lease, outcome) = result.into_parts();
         let outcome = lease
-            .with_active_beam(|scope| {
-                let (task, _heap, _store, _resident) = scope.into_parts();
+            .with_active_beam_state(|scope| {
+                let (task, _encode_fenced, _resident) = scope.into_parts();
                 assert!(task.pending_native_execution.is_none());
                 match outcome {
                     crate::SelectedNativeOutcome::Yield(continuation) => {

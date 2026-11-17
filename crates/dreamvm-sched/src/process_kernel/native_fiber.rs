@@ -3081,8 +3081,8 @@ impl ProcessKernel {
             return false;
         };
         let installed = lease
-            .with_active_beam(|scope| {
-                let (task, _heap_scope, _store_roots, mut resident) = scope.into_parts();
+            .with_active_beam_state(|scope| {
+                let (task, _encode_fenced, mut resident) = scope.into_parts();
                 if !resident.process().flags.is_fiber || task.pending_fiber_receive.is_some() {
                     return false;
                 }
@@ -3124,8 +3124,8 @@ impl ProcessKernel {
             return false;
         };
         let installed = lease
-            .with_active_beam(|scope| {
-                let (task, _heap_scope, _store_roots, mut resident) = scope.into_parts();
+            .with_active_beam_state(|scope| {
+                let (task, _encode_fenced, mut resident) = scope.into_parts();
                 if !resident.process().flags.is_fiber || task.pending_fiber_receive.is_some() {
                     return false;
                 }
