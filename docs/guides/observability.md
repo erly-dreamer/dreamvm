@@ -124,7 +124,10 @@ Ref = spawn_request(Peer, worker, run, [Input], []).
 The request header and arguments produce separate trace events. An accepted
 child inherits the label, and its reply and first send continue the serial
 sequence. A refused request attributes its reply to the target node. Labels
-can contain tuples, lists and binaries and survive garbage collection.
+can contain tuples, lists, binaries, floats, large integers and references.
+Labels retain their values through garbage collection and changes to
+`message_queue_data`, including when they originate in module literals or
+`persistent_term`.
 Receiving an older reply preserves the parent's higher trace clock.
 Compare event order separately for each node's tracer; delivery from different
 nodes does not establish a single total order.

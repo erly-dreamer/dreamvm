@@ -415,7 +415,7 @@ fn describe_literal_message_node(
             fields.field_count = count;
         }
         FragmentObjectShape::Float => {
-            node.cold_slots = 1;
+            node.direct_words = FLOAT_HEAP_WORDS;
             node.allocation_words = FLOAT_HEAP_WORDS;
         }
         FragmentObjectShape::BigInt => {
@@ -424,7 +424,10 @@ fn describe_literal_message_node(
             else {
                 return Err(bad());
             };
-            node.cold_slots = 1;
+            node.direct_words = limbs
+                .len()
+                .checked_add(2)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
             node.allocation_words = normalized_bigint_heap_words(limbs.len())
                 .ok_or(RegionSetTermBuildRejection::Capacity)?;
         }
@@ -435,12 +438,13 @@ fn describe_literal_message_node(
             {
                 identity.flat_copy_words()
             } else {
-                match backing
-                    .identity_projection(root)
-                    .map_err(|_| bad())?
-                    .materialize(owner.vm())
-                {
-                    LocalIdentityMaterialization::Ref(value) => value.beam_heap_words(),
+                let payload = backing.identity_projection(root).map_err(|_| bad())?;
+                match payload.materialize(owner.vm()) {
+                    LocalIdentityMaterialization::Ref(value) => {
+                        node.direct_words =
+                            LocalRefPayload::from_validated(payload)?.physical_words();
+                        value.beam_heap_words()
+                    }
                     LocalIdentityMaterialization::Pid(value) => value.beam_heap_words(),
                     LocalIdentityMaterialization::Port(value) => value.beam_heap_words(),
                 }
@@ -453,7 +457,7 @@ fn describe_literal_message_node(
             {
                 return Ok(MessageNode::unchanged(word));
             }
-            node.cold_slots = 1;
+            node.cold_slots = usize::from(node.direct_words == 0);
             node.allocation_words =
                 usize::try_from(words).map_err(|_| RegionSetTermBuildRejection::Capacity)?;
         }

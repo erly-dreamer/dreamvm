@@ -1,6 +1,7 @@
 //! Term builder tests.
 
 use super::*;
+use crate::execution_word::region_set::storage::young_cursor::persistent::message::MessageMeasure;
 
 fn literal_area_binding_slot(
     owner: &RegionSetOwner,
@@ -1441,6 +1442,184 @@ fn same_owner_message_conversion_copies_literal_area_label_independently() {
         original.descriptor.cold_len,
         owner_projection_state(&owner).descriptor.cold_len
     );
+    owner.close();
+}
+
+#[test]
+fn same_owner_message_conversion_copies_literal_area_direct_leaf_labels() {
+    let domain = Domain::new();
+    let references = [
+        domain.vm.mint_ref_words(&[1]).unwrap(),
+        domain.vm.mint_ref_words(&[1, 2, 3]).unwrap(),
+        domain.vm.mint_ref_words(&[1, 2, 3, 4]).unwrap(),
+        domain.vm.mint_ref_words(&[1, 2, 3, 4, 5]).unwrap(),
+    ];
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let mut fields = vec![
+            builder.float(-0.0)?,
+            builder.float(1.5)?,
+            builder.bigint(NumBigInt::from(1_u64) << 59_usize)?,
+            builder.bigint(NumBigInt::from(1_u64) << 80_usize)?,
+            builder.bigint(-(NumBigInt::from(1_u64) << 1024_usize))?,
+        ];
+        for reference in &references {
+            fields.push(builder.reference(reference.clone())?);
+        }
+        let tuple = builder.tuple(&fields)?;
+        builder.select_result(tuple)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build_with_transient_pins(
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+        0,
+        0,
+    )
+    .unwrap();
+    let mut source = RegionSetOwner::build_empty(&domain.lease).unwrap();
+    let root = source
+        .install_prepared_term_build(
+            &domain.lease,
+            Box::new([]),
+            RegionSetFragmentInstallVHeapBase::default(),
+            plan,
+        )
+        .unwrap()
+        .exported_root;
+    let literal = source
+        .detach_fragment_root_batch_for_test(&domain.lease, &[root])
+        .result
+        .unwrap()
+        .fragment
+        .into_owned_roots()
+        .unwrap()
+        .into_terms()
+        .next()
+        .unwrap();
+    source.close();
+    let mutation =
+        crate::ResidentPersistentTermStoreVersion::new(domain.owner.fragment_publication_domain())
+            .put(OwnedTerm::portable_small(1).unwrap(), literal)
+            .unwrap();
+    let area = mutation.candidate_literal_area().unwrap().clone();
+    let version = publish_persistent_term_mutation(mutation);
+    let prepared = OwnedTerm::prepare_same_vm_process_import_batch(
+        vec![
+            version
+                .lookup(OwnedTerm::portable_small(1).unwrap())
+                .unwrap()
+                .unwrap(),
+        ],
+        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+    )
+    .unwrap();
+    let mut young = FreshDirectInput::empty();
+    young.capacity = 256;
+    let mut owner = RegionSetOwner::build(
+        &domain.lease,
+        FreshB5Input {
+            young,
+            old: FreshDirectInput::empty(),
+            resident_descriptors: Box::new([]),
+            descriptor_capacity: 16,
+        },
+    )
+    .unwrap();
+    let root = owner
+        .install_prepared_same_vm_owned_term_import_batch(
+            &domain.lease,
+            Box::new([]),
+            prepared,
+            RegionSetFragmentInstallVHeapBase::default(),
+        )
+        .unwrap()
+        .exported_roots[0];
+    literal_area_binding_slot(&owner, root, &area);
+    // Destination physical extents differ from the Fragment shells and from
+    // semantic heap charges, especially for BigInt and four-ID references.
+    let extents = [
+        (2, 2),
+        (2, 2),
+        (3, 2),
+        (4, 3),
+        (19, 18),
+        (3, 3),
+        (3, 3),
+        (4, 3),
+        (4, 4),
+    ];
+    let compound_extent = extents.iter().fold((10, 10), |(direct, semantic), (d, s)| {
+        (direct + d, semantic + s)
+    });
+    for (index, (direct, semantic)) in extents.into_iter().chain([compound_extent]).enumerate() {
+        let mut label = root;
+        if index < extents.len() {
+            assert!(
+                owner
+                    .project_owner_tuple_element_into(root, index, &mut label)
+                    .unwrap()
+            );
+        }
+        literal_area_binding_slot(&owner, label, &area);
+        let before = owner_projection_state(&owner);
+        let mut commit = owner
+            .with_prepared_same_owner_message_conversion(
+                &domain.lease,
+                root,
+                Some(label),
+                RegionSetFragmentInstallVHeapBase::default(),
+                |attempt| match attempt {
+                    RegionSetSameOwnerMessageConversionAttempt::Fit(loan) => loan.commit().unwrap(),
+                    RegionSetSameOwnerMessageConversionAttempt::NeedsInventory(_) => {
+                        panic!("the literal label fits the reserved direct tail")
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(commit.constructed_words, direct);
+        assert_eq!(commit.allocation_words, semantic);
+        assert_eq!(commit.fragment_words, semantic);
+        let outputs = commit.take_cohort_outputs().unwrap();
+        assert_eq!(outputs[0], root, "the payload keeps its literal backing");
+        assert_ne!(outputs[1], label, "the label gets a fresh ordinary copy");
+        assert!(matches!(
+            outputs[1].decode(),
+            Ok(DecodedExecutionWord::Direct(_))
+        ));
+        let after = owner_projection_state(&owner);
+        assert_eq!(
+            after.descriptor.young_len - before.descriptor.young_len,
+            direct
+        );
+        assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len);
+        let source = LiveB5Source::open_region_set_detach(&owner).unwrap();
+        let MessageMeasure::Ready(measured) =
+            YoungCursor::measure_message_root(&source, label, true, false, direct, 0, None, &mut 0)
+                .unwrap()
+        else {
+            panic!("direct literal labels need no cold slots");
+        };
+        assert_eq!(measured.direct_words, direct);
+        assert_eq!(measured.cold_slots, 0);
+        assert_eq!(measured.allocation_words, semantic);
+        owner
+            .with_owner_term_ref(outputs[1], |copied| {
+                owner
+                    .with_owner_term_ref(label, |original| {
+                        assert_eq!(copied.exact_equal(&original), Ok(true));
+                    })
+                    .unwrap();
+                if index == 0 {
+                    assert_eq!(
+                        copied.exact_f64().unwrap().unwrap().to_bits(),
+                        (-0.0_f64).to_bits()
+                    );
+                }
+            })
+            .unwrap();
+        if (5..9).contains(&index) {
+            assert_resident_ref(&owner, outputs[1], &references[index - 5]);
+        }
+    }
     owner.close();
 }
 
