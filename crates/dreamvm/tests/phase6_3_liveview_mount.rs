@@ -324,6 +324,7 @@ fn phase6_3_get_root_returns_liveview_html() {
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
             let _guard = handle.enter();
+            dreamvm_host_runtime::install_compiled_native_child_factories(&sched, &handle);
             if let Err(error) = BootExecutor::new(&mut sched).run(&script) {
                 let _ = ready_tx.send(Err(format!("phase6.3 boot failed:\n  {error}")));
                 return;

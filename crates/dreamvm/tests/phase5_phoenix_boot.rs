@@ -144,14 +144,9 @@ fn phase5_application_ensure_all_started_phoenix() {
     }
     let script = make_script(instructions);
 
-    // The acceptance app supervises a native child (`:pool_manager`, the
-    // Tokenboard demo's Rust gen_server -- v0.8 E5 element 2), so this in-process
-    // harness installs the same native-spawn seam the daemon does. Unlike the
-    // phase6 probes this test had no tokio runtime at all; it needs one now,
-    // because the spawn traps and the reply is bridged onto the runtime's
-    // blocking pool. Without the seam `dreamvm:spawn_native/3` answers `notsup`,
-    // the supervisor fails to start the child, and `dream_acceptance` -- which
-    // this probe exists to assert is RUNNING -- never comes up.
+    // os_mon and the acceptance app start native children through the same
+    // compiled factory inventory as the daemon. Keep that inventory bound to
+    // the runtime which drives their initialization and scheduler replies.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -166,6 +161,7 @@ fn phase5_application_ensure_all_started_phoenix() {
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
             let _guard = handle.enter();
+            dreamvm_host_runtime::install_compiled_native_child_factories(&sched, &handle);
             let outcome = BootExecutor::new(&mut sched).run(&script);
             let application_running = sched.is_application_running("dream_acceptance");
             (outcome, application_running)

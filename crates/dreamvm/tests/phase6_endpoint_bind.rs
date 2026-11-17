@@ -332,9 +332,8 @@ fn phase6_endpoint_binds_on_per_node_port() {
         .expect("tokio runtime for phase6 probe");
 
     let _guard = runtime.handle().enter();
+    dreamvm_host_runtime::install_compiled_native_child_factories(&sched, runtime.handle());
 
-    // The acceptance app supervises a NATIVE child (`:pool_manager`, the
-    // Tokenboard demo's Rust gen_server -- v0.8 E5 element 2), so this
     let outcome = BootExecutor::new(&mut sched).run(&script);
 
     if let Err(e) = outcome {

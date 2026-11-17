@@ -340,6 +340,7 @@ fn phase6_endpoint_binds_on_https_port() {
         .expect("tokio runtime for phase6 https probe");
 
     let _guard = runtime.handle().enter();
+    dreamvm_host_runtime::install_compiled_native_child_factories(&sched, runtime.handle());
 
     let outcome = BootExecutor::new(&mut sched).run(&script);
 
