@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 description = "BEAM code paths, module loading, versioning, purge, and boot scripts for DREAM"
 
+[features]
+# Direct cold-start experiment for scoped activation-worker setup cost.
+activation-worker-cap-four = []
+
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
