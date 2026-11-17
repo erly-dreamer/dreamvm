@@ -97,7 +97,7 @@ use backend::{CallbackBackend, visit_process_mut_owned, visit_process_owned};
 pub use backend::{
     CurrentResident, FittingOwnerLocalEffect, FittingOwnerLocalEffectResult,
     FittingOwnerLocalEffects, FittingOwnerLocalSendTarget, FittingProcessBifTerminal,
-    ResidentCallbackBackend, ResidentCallbacks,
+    FittingTimerTerminal, ResidentCallbackBackend, ResidentCallbacks,
 };
 mod custody;
 mod ops_relationships;

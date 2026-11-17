@@ -134,13 +134,12 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         (result, copy_debit)
     }
 
-    /// Lend a selected relationship and its original synchronous result installer.
+    /// Lend an original synchronous process effect and its result installer.
     /// A miss leaves the original invocation with its owning caller.
     #[doc(hidden)]
-    pub fn try_fitting_process_bif_relationship<'call>(
+    pub fn try_fitting_process_bif_effect(
         &mut self,
-        effect: &'call crate::SelectedProcessBifEffect,
-        install: &'call mut FittingProcessBifTerminal<'call>,
+        effect: FittingOwnerLocalEffect<'_>,
     ) -> FittingOwnerLocalEffectResult {
         let (Some(current), Some(source)) = (self.current.as_mut(), self.current_heap) else {
             return FittingOwnerLocalEffectResult::Miss;
@@ -150,10 +149,7 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
                 &mut *current.process,
                 scope,
                 current.pid,
-                FittingOwnerLocalEffect::Relationship {
-                    effect,
-                    install: &mut *install,
-                },
+                effect,
             )
         })
     }

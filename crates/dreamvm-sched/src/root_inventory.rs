@@ -2615,6 +2615,30 @@ pub(crate) struct RunningRootInventory<'roots> {
     plan: RootCountPlan,
 }
 
+/// The original stopped running scope, with census deferred until inbox admission.
+pub(crate) struct RunningInboxRootInventory<'roots> {
+    scope: RootScope<'roots>,
+}
+
+impl<'roots> RunningInboxRootInventory<'roots> {
+    pub(crate) fn new(scope: RootScope<'roots>) -> Self { Self { scope } }
+
+    pub(crate) fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
+        self.scope.try_reserve_next_inbox_fragment_slot()
+    }
+
+    pub(crate) fn admit(
+        self,
+        admission: &mut ProcessRegionRootAdmission<'_>,
+    ) -> Result<RootInventory<'roots>, RootInventoryAdmissionError> {
+        let ExecutionRoots::Running { interp, parked, x_extent, y_extent, .. } = &self.scope.execution else {
+            unreachable!("a running inbox inventory retains running execution roots");
+        };
+        let plan = RootCountPlan::running(self.scope.process.process, interp, *x_extent, *y_extent, parked.as_deref());
+        RootInventory::admit(self.scope, plan, admission)
+    }
+}
+
 /// Original owning input retired only after the resident and heap restore.
 pub(crate) enum DeferredSliceRetirement {
     Message(dreamvm_process::DeferredMessageEntry),

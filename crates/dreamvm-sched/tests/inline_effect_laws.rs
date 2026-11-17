@@ -973,3 +973,23 @@ fn measured_cursor_refusal_precedes_cold_reservation_and_callback() {
         );
     });
 }
+
+#[test]
+fn fitting_self_timers_do_not_escape_on_each_arm_or_cancel() {
+    let short = run_probe("timer_start_cancel", &[16]);
+    let long = run_probe("timer_start_cancel", &[96]);
+    assert!(
+        long.counts.fitting_timer_arms > short.counts.fitting_timer_arms,
+        "{:?}",
+        long.counts
+    );
+    assert_eq!(
+        long.counts.fitting_timer_accesses - short.counts.fitting_timer_accesses,
+        80
+    );
+    assert!(
+        long.counts.settlement_stops() - short.counts.settlement_stops() < 4,
+        "{:?}",
+        long.counts
+    );
+}

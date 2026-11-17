@@ -1129,6 +1129,11 @@ pub(crate) fn try_dispatcher_owner_local_effect(
             retained,
             retirement,
         ),
+        dreamvm_process::FittingOwnerLocalEffect::Timer {
+            effect,
+            message,
+            install,
+        } => try_dispatcher_timer(context, source, sender, effect, message, install),
         dreamvm_process::FittingOwnerLocalEffect::Relationship { effect, install } => {
             try_dispatcher_relationship(
                 context,
@@ -1253,6 +1258,187 @@ impl<'context, 'store>
                 .pending
                 .as_ref()
                 .is_none_or(NativeSelectedPendingWork::has_pending)
+    }
+}
+
+/// A nonmoving timer transaction under the same current process and wheel.
+/// All fallible preparation precedes result publication and wheel mutation.
+#[cfg(feature = "beam")]
+fn try_dispatcher_timer(
+    context: &mut ResidentCallbackContext<'_, '_>,
+    source: &mut dreamvm_gc::ProcessTermScope<'_>,
+    sender: &DreamPid,
+    effect: &dreamvm_process::SelectedProcessBifEffect,
+    message: Option<dreamvm_term::ExecutionWord>,
+    install: &mut dreamvm_process::FittingTimerTerminal<'_>,
+) -> dreamvm_process::FittingOwnerLocalEffectResult {
+    use dreamvm_process::{
+        FittingOwnerLocalEffectResult as Outcome, SelectedProcessBifEffect as Effect,
+    };
+    match effect {
+        Effect::StartTimer(request) => {
+            // Suspension, compound payloads and capacity misses retain owning settlement.
+            if !matches!(&request.destination, dreamvm_timer::SelectedTimerDestination::Pid(pid) if pid == sender)
+                || !source.has_young_cursor_capacity(3)
+                || context
+                    .residents
+                    .with_current_read(|current| {
+                        current.process().is_suspended()
+                            || current.process().has_suspension_timer_custody()
+                            || current.process().flags.max_heap_size.is_some()
+                    })
+                    .unwrap_or(true)
+            {
+                return Outcome::Miss;
+            }
+            if source
+                .validate_guarded_resident_inbox_domain(context.state.term_domain_lease())
+                .is_err()
+            {
+                return Outcome::Miss;
+            }
+            let payload = match message.and_then(|word| {
+                dreamvm_term::execution_word_proof()
+                    .classify_public(word)
+                    .ok()
+            }) {
+                Some(dreamvm_term::DecodedExecutionWord::Nil) => OwnedTerm::portable_nil(),
+                Some(dreamvm_term::DecodedExecutionWord::EmptyTuple) => {
+                    OwnedTerm::portable_empty_tuple()
+                }
+                Some(dreamvm_term::DecodedExecutionWord::Small(value)) => {
+                    let Ok(value) = OwnedTerm::portable_small(value) else {
+                        return Outcome::Miss;
+                    };
+                    value
+                }
+                Some(dreamvm_term::DecodedExecutionWord::Atom(index)) => {
+                    let Some(entry) = dreamvm_term::atom_registry::resolve(index) else {
+                        return Outcome::Miss;
+                    };
+                    OwnedTerm::portable_atom(entry.atom_index().atom().clone())
+                }
+                _ => return Outcome::Miss,
+            };
+            let retirement = match context
+                .residents
+                .with_current_scope(|current| current.process_mut().prepare_recipient_bif_timer())
+            {
+                Some(Ok(retirement)) => retirement,
+                _ => return Outcome::Miss,
+            };
+            if context.state.reserve_selected_timer_insertion().is_err() {
+                return Outcome::Miss;
+            }
+            let reference = context.state.reserve_selected_timer_ref();
+            let payload = match build_selected_timer_payload(
+                context.state,
+                &reference,
+                payload,
+                request.kind,
+            ) {
+                Ok(payload) => payload,
+                Err(_) => return Outcome::Miss,
+            };
+            let Ok(Some(built)) =
+                source.with_young_built_term(3, 0, |cursor| cursor.alloc_reference(&reference))
+            else {
+                return Outcome::Miss;
+            };
+            let mut word = source.nil();
+            built.publish_into(&mut word);
+            install(word);
+            context
+                .state
+                .commit_selected_timer_message_with_recipient(
+                    reference.clone(),
+                    request.deadline,
+                    request.destination.clone(),
+                    payload,
+                    request.kind,
+                    Some(retirement),
+                )
+                .expect("an exclusive wheel retains its admitted insertion");
+            let wheel = context.state.timers_mut().retirement_receipt();
+            context
+                .residents
+                .with_current_scope(|current| {
+                    current.process_mut().commit_recipient_bif_timer(
+                        reference,
+                        dreamvm_process::ResidentBifTimer::Active { wheel },
+                    );
+                })
+                .expect("the original timer recipient remains selected");
+            #[cfg(feature = "test-observability")]
+            crate::effect_counters::record_fitting_timer(true);
+            Outcome::Published
+        }
+        Effect::LocalTimerAccess {
+            reference,
+            cancel,
+            info,
+        } => {
+            let now = dreamvm_timer::now_ms();
+            let ok = if !info {
+                match context
+                    .state
+                    .atom_table()
+                    .intern("ok")
+                    .ok()
+                    .and_then(|atom| source.atom(&atom).ok())
+                {
+                    Some(word) => Some(word),
+                    None => return Outcome::Miss,
+                }
+            } else {
+                None
+            };
+            let maximum = if *info {
+                dreamvm_term::fixnum::FIXNUM_MAX as u64
+            } else {
+                u64::MAX
+            };
+            let remaining = if *cancel {
+                match context
+                    .state
+                    .timers_mut()
+                    .cancel_up_to(reference, now, maximum)
+                {
+                    Ok(remaining) => remaining,
+                    Err(_) => return Outcome::Miss,
+                }
+            } else {
+                let remaining = context.state.timers().read(reference, now);
+                if remaining.is_some_and(|ms| ms > maximum) {
+                    return Outcome::Miss;
+                }
+                remaining
+            };
+            let word = if let Some(word) = ok {
+                word
+            } else if let Some(ms) = remaining {
+                source
+                    .small(ms as i64)
+                    .expect("the bounded timer return fits Small")
+            } else {
+                // No live entry changed; atom admission can still use normal fallback.
+                let Some(word) = context
+                    .state
+                    .atom_table()
+                    .intern("false")
+                    .ok()
+                    .and_then(|atom| source.atom(&atom).ok())
+                else {
+                    return Outcome::Miss;
+                };
+                word
+            };
+            install(word);
+            #[cfg(feature = "test-observability")]
+            crate::effect_counters::record_fitting_timer(false);
+            Outcome::Published
+        }
+        _ => Outcome::Miss,
     }
 }
 

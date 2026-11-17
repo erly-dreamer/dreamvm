@@ -1296,6 +1296,20 @@ pub(crate) trait ResidentInboxRootInventory<'roots> {
 }
 
 #[cfg(feature = "beam")]
+impl<'roots> ResidentInboxRootInventory<'roots> for RunningInboxRootInventory<'roots> {
+    fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
+        RunningInboxRootInventory::try_reserve_next_inbox_fragment_slot(self)
+    }
+
+    fn admit(
+        self,
+        admission: &mut dreamvm_gc::ProcessRegionRootAdmission<'_>,
+    ) -> Result<RootInventory<'roots>, crate::root_inventory::RootInventoryAdmissionError> {
+        RunningInboxRootInventory::admit(self, admission)
+    }
+}
+
+#[cfg(feature = "beam")]
 impl<'roots> ResidentInboxRootInventory<'roots> for RunningRootInventory<'roots> {
     fn try_reserve_next_inbox_fragment_slot(&mut self) -> Result<(), ()> {
         RunningRootInventory::try_reserve_next_inbox_fragment_slot(self)

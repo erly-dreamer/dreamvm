@@ -20631,6 +20631,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         effect: Option<&dreamvm_process::SelectedProcessBifEffect>,
         young_cursor_writer: &mut Option<Box<dyn dreamvm_bif_traits::NativeYoungCursorWriter>>,
     ) -> Option<DispatchStep> {
+        if let Some(
+            effect @ (dreamvm_process::SelectedProcessBifEffect::StartTimer(_)
+            | dreamvm_process::SelectedProcessBifEffect::LocalTimerAccess { .. }),
+        ) = effect
+        {
+            return self.try_fitting_process_bif_timer(retained, invocation, effect);
+        }
         if effect.is_some_and(|effect| {
             !matches!(
                 effect,
@@ -20848,8 +20855,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
             }
         };
         let outcome = if let Some(effect) = effect {
-            ctx.resident_ops
-                .try_fitting_process_bif_relationship(effect, &mut install)
+            ctx.resident_ops.try_fitting_process_bif_effect(
+                dreamvm_process::FittingOwnerLocalEffect::Relationship {
+                    effect,
+                    install: &mut install,
+                },
+            )
         } else {
             let context = ctx.term_context?;
             let installed = ctx.resident_ops.with_term_domain_lease(|lease| {
@@ -20861,6 +20872,71 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 dreamvm_process::FittingOwnerLocalEffectResult::Miss
             }
         };
+        self.finish_fitting_process_bif_effect(outcome, is_non_tail_call_ext)
+    }
+
+    fn try_fitting_process_bif_timer(
+        &mut self,
+        retained: &mut Option<ResidentProcessBifCall>,
+        invocation: &mut Option<ResidentStatelessBifInvocation>,
+        effect: &dreamvm_process::SelectedProcessBifEffect,
+    ) -> Option<DispatchStep> {
+        if !matches!(invocation.as_ref()?, ResidentStatelessBifInvocation::Synchronous {
+            terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom), retained_pins,
+        } if atom.as_str() == "ok" && retained_pins.is_empty())
+        {
+            return None;
+        }
+        let call = retained.as_ref()?;
+        let owner = self.cur_module.owner().dispatch_borrow();
+        self.process
+            .prepare_fitting_direct_process_bif_return(call, &owner, true)
+            .ok()?;
+        let is_non_tail_call_ext = call.site() == ResidentStatelessBifSite::CallExt;
+        let message = match effect {
+            dreamvm_process::SelectedProcessBifEffect::StartTimer(request) => Some(
+                self.process
+                    .validated_direct_process_bif_argument_word(call, request.message_argument)
+                    .ok()?,
+            ),
+            _ => None,
+        };
+        let ctx = self.proc_ctx.as_deref_mut()?;
+        let process = &mut *self.process;
+        let mut install = |word| {
+            let call = retained.take().expect("one prevalidated timer result");
+            process
+                .publish_validated_direct_process_bif_word(&call, word)
+                .expect("the fitting timer destination remains valid");
+            process
+                .advance_validated_direct_process_bif_call(&call)
+                .expect("the fitting timer continuation remains valid");
+            invocation.take();
+        };
+        let outcome = ctx.resident_ops.try_fitting_process_bif_effect(
+            dreamvm_process::FittingOwnerLocalEffect::Timer {
+                effect,
+                message,
+                install: &mut install,
+            },
+        );
+        if outcome == dreamvm_process::FittingOwnerLocalEffectResult::Published
+            && is_non_tail_call_ext
+            && dreamvm_gc::young_alloc_pressure()
+        {
+            self.process.gates.clear_paid_call_source();
+            return Some(DispatchStep::Service {
+                resume_ip: self.process.ip,
+            });
+        }
+        self.finish_fitting_process_bif_effect(outcome, is_non_tail_call_ext)
+    }
+
+    fn finish_fitting_process_bif_effect(
+        &mut self,
+        outcome: dreamvm_process::FittingOwnerLocalEffectResult,
+        is_non_tail_call_ext: bool,
+    ) -> Option<DispatchStep> {
         if outcome != dreamvm_process::FittingOwnerLocalEffectResult::Miss {
             // The original call is complete, as at ProcessBifSettlementReady.
             // Reentry must neither reuse its opcode payment nor invoke it again.

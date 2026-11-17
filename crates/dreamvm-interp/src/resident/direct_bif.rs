@@ -435,6 +435,14 @@ impl ProcessImpl {
         index: usize,
     ) -> Result<ProcessWord, ResidentStatelessBifFailure> {
         self.validate_direct_process_bif_call(call)?;
+        self.validated_direct_process_bif_argument_word(call, index)
+    }
+
+    pub(crate) fn validated_direct_process_bif_argument_word(
+        &self,
+        call: &ResidentProcessBifCall,
+        index: usize,
+    ) -> Result<ProcessWord, ResidentStatelessBifFailure> {
         if let Some(target) = call.materialized_target {
             return self
                 .gates

@@ -571,7 +571,9 @@ use crate::root_inventory::{
     DeferredMessageSliceOutcome, ResidentSignalFoldSliceOutcome, RustHostRootInventory,
 };
 #[cfg(feature = "beam")]
-use crate::root_inventory::{HibernateRootInventory, RunningRootInventory};
+use crate::root_inventory::{
+    HibernateRootInventory, RunningInboxRootInventory, RunningRootInventory,
+};
 #[cfg(feature = "beam")]
 use crate::root_inventory::{RootCountPlan, RootInventory, RootScope};
 

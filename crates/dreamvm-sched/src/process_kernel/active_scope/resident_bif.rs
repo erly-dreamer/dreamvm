@@ -227,8 +227,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 "young cursor collection",
             );
         }
-        self.ensure_running_young_cursor_capacity(task, heap_scope, words, cold)
-            .map_err(|_| Failure::TerminalInstall)?;
+        // Collection may already have supplied the physical cursor tail.
+        // Cold-seat reservation still needs the original inventory path.
+        if cold != 0 || !heap_scope.has_young_cursor_capacity(words) {
+            self.ensure_running_young_cursor_capacity(task, heap_scope, words, cold)
+                .map_err(|_| Failure::TerminalInstall)?;
+        }
         if before.young_len == 0 && dreamvm_gc::young_alloc_pressure() {
             let (limit, occupied) = heap_scope.young_allocation_pressure_base();
             if occupied < limit {

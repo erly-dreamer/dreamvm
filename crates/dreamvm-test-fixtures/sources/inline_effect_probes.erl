@@ -8,7 +8,7 @@
 %% the OTP control also runs the real gen_server and gen call implementations.
 %% `server/0` answers the same way gen:reply/2 does.
 -module(inline_effect_probes).
--export([gen_calls/1, gen_calls_sibling/1, gen_calls_sibling_flush/1,
+-export([timer_start_cancel/1, gen_calls/1, gen_calls_sibling/1, gen_calls_sibling_flush/1,
          otp_gen_calls_sibling/1, ring_hops/2, self_sends/1, self_sends_hoisted/1,
          self_heap_identity/0, self_offheap_identity/0,
          self_heap_gc/0, self_offheap_gc/0, alias_replies/1,
@@ -288,3 +288,10 @@ etf_old_reserve() ->
 
 etf_zeros([]) -> ok;
 etf_zeros([0 | Tail]) -> etf_zeros(Tail).
+
+%% A long deadline isolates arm/cancel effects from wall-clock expiry.
+timer_start_cancel(0) -> ok;
+timer_start_cancel(N) ->
+    Ref = erlang:start_timer(60000, self(), ok),
+    true = is_integer(erlang:cancel_timer(Ref)),
+    timer_start_cancel(N - 1).

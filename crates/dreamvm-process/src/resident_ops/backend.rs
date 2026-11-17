@@ -318,6 +318,10 @@ pub enum FittingOwnerLocalSendTarget<'a> {
 pub type FittingProcessBifTerminal<'call> =
     dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>, &SchedulerTermLease) -> bool + 'call;
 
+/// Install a prevalidated timer result before wheel publication.
+#[doc(hidden)]
+pub type FittingTimerTerminal<'call> = dyn FnMut(ExecutionWord) + 'call;
+
 /// Borrowed work for the original slot's owner-local effect consumer.
 #[doc(hidden)]
 pub enum FittingOwnerLocalEffect<'call> {
@@ -328,6 +332,12 @@ pub enum FittingOwnerLocalEffect<'call> {
         priority: bool,
         /// Written only after the copy or shared self-send commits.
         copy_debit: &'call mut Option<u32>,
+    },
+    /// Settle a fitting local timer under the original wheel and heap owners.
+    Timer {
+        effect: &'call crate::SelectedProcessBifEffect,
+        message: Option<ExecutionWord>,
+        install: &'call mut FittingTimerTerminal<'call>,
     },
     /// Prepare a relationship, install its original result, then commit once.
     Relationship {

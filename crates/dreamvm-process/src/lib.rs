@@ -365,7 +365,7 @@ pub use resident_ops::ProcessTermContext;
 #[doc(hidden)]
 pub use resident_ops::{
     FittingOwnerLocalEffect, FittingOwnerLocalEffectResult, FittingOwnerLocalEffects,
-    FittingOwnerLocalSendTarget, FittingProcessBifTerminal,
+    FittingOwnerLocalSendTarget, FittingProcessBifTerminal, FittingTimerTerminal,
 };
 
 #[doc(hidden)]

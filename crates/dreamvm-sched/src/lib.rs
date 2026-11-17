@@ -295,6 +295,10 @@ pub mod effect_counters {
         pub fitting_monitor_commits: u64,
         /// Fitting local process demonitors committed in dispatch.
         pub fitting_demonitor_commits: u64,
+        /// Self-targeted timer arms committed in dispatch.
+        pub fitting_timer_arms: u64,
+        /// Local timer accesses settled in dispatch.
+        pub fitting_timer_accesses: u64,
         /// How each dispatcher run ended: the `InterpError` variant name, or
         /// `Ok` for a normal return.
         pub stops: BTreeMap<&'static str, u64>,
@@ -390,6 +394,17 @@ pub mod effect_counters {
     /// Panic at the same post-terminal checkpoint as the typed refusal probe.
     pub fn panic_next_fitting_relationship_commit() {
         crate::process_kernel::panic_next_fitting_relationship_commit();
+    }
+
+    pub(crate) fn record_fitting_timer(arm: bool) {
+        COUNTS.with(|counts| {
+            let mut counts = counts.borrow_mut();
+            if arm {
+                counts.fitting_timer_arms += 1;
+            } else {
+                counts.fitting_timer_accesses += 1;
+            }
+        });
     }
 
     pub(crate) fn record_fitting_send_publication() {

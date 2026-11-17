@@ -231,6 +231,12 @@ message removal honors the existing GC-desired yield before further bytecode.
 Selected timer-reference construction attempts the physical young tail even
 with sticky pressure. Only a capacity miss admits the complete root inventory;
 the completed process-BIF return retains the same GC-desired yield.
+Fitting local timer arms and wheel accesses also settle through the running
+slot's existing effect lender. Self arms preadmit recipient and wheel capacity,
+prepare the detached payload and reference, then publish the prevalidated return
+before the infallible wheel and cohort commits. Compound payloads, suspension,
+capacity misses and allocating duration results retain ordinary settlement.
+
 
 
 A selected distributed-spawn abandonment retains its original completion

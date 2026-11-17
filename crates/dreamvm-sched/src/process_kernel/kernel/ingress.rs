@@ -704,11 +704,6 @@ impl ProcessKernel {
                                     publication.message_data_mode().and_then(|mode| heap_scope.incoming_message_allocation(!mode.is_off_heap(), task.interp.stack_words));
                                 let (x_extent, y_extent) =
                                     task.interp.suspended_execution_root_extents();
-                                let plan = RootCountPlan::running(
-                                    resident.process(),
-                                    &task.interp,
-                                    x_extent,
-                                    y_extent, task.parked_apply_task(), );
                                 let authorities = BeamResidentRootAuthorities {
                                     state: state.gc_root_authorities(),
                                     store: store_roots.reborrow(),
@@ -724,7 +719,7 @@ impl ProcessKernel {
                                     y_extent,
                                     authorities,
                                 );
-                                let inventory = RunningRootInventory::new(scope, plan);
+                                let inventory = RunningInboxRootInventory::new(scope);
                                 match install_running_resident_inbox_publication(
                                     publication,
                                     &mut heap_scope,
