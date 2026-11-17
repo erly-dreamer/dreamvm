@@ -1241,7 +1241,10 @@ impl ResidentMessageBuildRecipe {
         let (Some(timeout), Some(message)) = (timeout, message) else {
             return Ok(None);
         };
-        heap.with_young_built_term(9, 0, |cursor| {
+        // Local references use three physical words, or four for a wide
+        // reference. Their arity-three envelope adds four tuple words.
+        let words = if envelope_ref.ids().len() > 3 { 8 } else { 7 };
+        heap.with_young_built_term(words, 0, |cursor| {
             let reference = cursor.alloc_reference(envelope_ref)?;
             let fields = [timeout, reference, message];
             cursor.alloc_tuple_with(fields.len(), |_, index| Ok(fields[index]))

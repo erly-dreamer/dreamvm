@@ -5874,13 +5874,15 @@ mod routed_fragment_tests {
 
     #[test]
     fn inbox_timeout_installs_scalars_directly_and_keeps_capacity_and_priority_fallbacks() {
-        for (warm, priority, live_allocation) in [
-            (true, false, false),
-            (false, false, false),
-            (true, true, false),
-            (true, false, true),
-            (false, false, true),
-            (true, true, true),
+        for (warm, priority, live_allocation, tight_tail) in [
+            (true, false, false, false),
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (false, false, true, false),
+            (true, true, true, false),
+            (true, false, false, true),
+            (true, false, true, true),
         ] {
             for (index, message) in [
                 OwnedTerm::portable_nil(),
@@ -5905,6 +5907,20 @@ mod routed_fragment_tests {
                             .unwrap_or_else(|_| {
                                 panic!("the empty heap admits its cursor capacity")
                             });
+                        if tight_tail {
+                            // Leave seven or eight physical words, enough for
+                            // the original reference and arity-three tuple.
+                            while scope.segment().has_young_cursor_capacity(9) {
+                                let nil = scope.nil();
+                                scope
+                                    .with_young_built_term(2, 0, |cursor| {
+                                        cursor.alloc_cons(nil, nil)
+                                    })
+                                    .unwrap()
+                                    .expect("two words fit before the seven-word tail");
+                            }
+                            assert!(scope.segment().has_young_cursor_capacity(7));
+                        }
                     });
                 }
                 let mut staged = ResidentStagedMessage::try_from_selected_timer_payload(
