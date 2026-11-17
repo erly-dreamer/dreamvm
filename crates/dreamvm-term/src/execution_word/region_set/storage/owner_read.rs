@@ -1686,6 +1686,19 @@ impl RegionSetOwner {
                     index: 0,
                     rejection: RegionRootValidationRejection::Word(error),
                 })?;
+            // Decode already proves the canonical immediate representation.
+            // Keep this fast path throughout the cohort, including after its
+            // first stored child has opened the shared source.
+            if matches!(
+                decoded,
+                DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::LocalPid { .. }
+                    | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::EmptyTuple
+                    | DecodedExecutionWord::Nil
+            ) {
+                continue;
+            }
             if matches!(
                 decoded,
                 DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
