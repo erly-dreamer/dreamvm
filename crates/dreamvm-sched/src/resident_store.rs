@@ -83,6 +83,21 @@ type ShutdownPreparedTerminalParts = (
     Option<crate::task::OnLoadCoordinatorTerminalEffect>,
 );
 
+/// Rootless result of canonical fold admission under the original owner.
+pub(crate) enum SelectedSignalFoldPreparation {
+    Absent,
+    Retry,
+    Suspension {
+        request: dreamvm_process::ResidentSignalFoldRequest,
+        requester: Pid,
+        control: dreamvm_process::signal_queue::ProcessSuspensionControl,
+    },
+    Accepted {
+        request: dreamvm_process::ResidentSignalFoldRequest,
+        snapshot: dreamvm_process::ResidentSignalFoldSnapshot,
+    },
+}
+
 /// Why an inbound selected spawn could not cross its private publication.
 #[cfg(feature = "beam")]
 pub(crate) enum SelectedDistSpawnAdmissionFailure {
@@ -6277,6 +6292,104 @@ impl ResidentStore {
             return Ok(None);
         };
         Ok(Some(read(execution)))
+    }
+
+    /// Settle the original signal receipt into its co-owned Process and Task.
+    #[cfg(feature = "beam")]
+    pub(crate) fn settle_signal_count_units(
+        &mut self,
+        pid: &Pid,
+    ) -> Result<Option<u32>, ResidentSeatError> {
+        let Some(mut lease) = self.lease_pid(pid)? else {
+            return Ok(None);
+        };
+        let body = lease.body_mut();
+        let charge = body
+            .process
+            .take_signal_count_reductions()
+            .map_or(0, |charge| charge.visible_reductions);
+        if charge != 0 {
+            body.process.reductions = body.process.reductions.saturating_add(u64::from(charge));
+            if let ResidentExecution::Active(ActiveExecution::Beam(task)) = &mut body.execution
+                && task.reduction_accounting.open
+            {
+                task.charge_published_reductions(charge);
+            }
+        }
+        lease.restore_origin()?;
+        Ok(Some(charge))
+    }
+
+    /// Qualify and admit one canonical signal fold without withdrawing the
+    /// same body separately for each Process, Task and prefix observation.
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_beam_signal_fold(
+        &mut self,
+        pid: &Pid,
+    ) -> Result<Option<SelectedSignalFoldPreparation>, ResidentSeatError> {
+        let Some(mut lease) = self.lease_pid(pid)? else {
+            return Ok(None);
+        };
+        let prepared = lease
+            .with_active_beam(|scope| {
+                use SelectedSignalFoldPreparation as Outcome;
+                let (task, heap, _roots, mut resident) = scope.into_parts();
+                let encode_fenced = heap.is_encode_fenced();
+                if resident
+                    .process()
+                    .inbox
+                    .front_has_high_priority_signal(encode_fenced)
+                {
+                    return Outcome::Absent;
+                }
+                if resident.process().has_selected_receive_trace_holder() {
+                    return Outcome::Retry;
+                }
+                let required = matches!(
+                    *resident.required_inbox_prefix,
+                    RequiredInboxPrefix::Draining {
+                        reason: RequiredInboxPrefixReason::SelfSignals
+                            | RequiredInboxPrefixReason::SelfSignalSnapshot
+                            | RequiredInboxPrefixReason::PrivateSignals
+                            | RequiredInboxPrefixReason::ControlSignals,
+                        ..
+                    }
+                );
+                if task.interp.has_active_resident_receive_candidate() && !required {
+                    return Outcome::Retry;
+                }
+                let process = resident.process_mut();
+                let request = match process.admit_next_resident_signal_fold(encode_fenced) {
+                    dreamvm_process::ResidentSignalFoldAdmission::NotFront => {
+                        return Outcome::Absent;
+                    }
+                    dreamvm_process::ResidentSignalFoldAdmission::Retry => return Outcome::Retry,
+                    dreamvm_process::ResidentSignalFoldAdmission::Accepted(request) => request,
+                };
+                if let Ok(Some((requester, control))) =
+                    process.with_resident_signal_fold(request, |signal| match signal {
+                        dreamvm_process::Signal::ProcessSuspensionRequest {
+                            requester,
+                            control,
+                            ..
+                        } => Some((requester.clone(), *control)),
+                        _ => None,
+                    })
+                {
+                    return Outcome::Suspension {
+                        request,
+                        requester,
+                        control,
+                    };
+                }
+                match process.resident_signal_fold_snapshot(request) {
+                    Ok(snapshot) => Outcome::Accepted { request, snapshot },
+                    Err(_) => Outcome::Retry,
+                }
+            })
+            .ok();
+        lease.restore_origin()?;
+        Ok(prepared)
     }
 
     /// Qualify the ordinary signal/wake continuation through one unchanged
@@ -16824,6 +16937,57 @@ mod tests {
                 snapshot().pid_local_parts_calls - before,
                 if bound { 0 } else { 2 }
             );
+            lease.finish_parked();
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn signal_receipt_charges_its_original_process_and_open_task_once() {
+        for open in [false, true] {
+            let mut fixture = Fixture::new();
+            let (pid, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+            let mut lease = fixture.store.lease(address).unwrap();
+            install_active_beam(&mut lease, &fixture.table);
+            lease
+                .with_active_beam(|scope| {
+                    let (task, _heap, _roots, mut resident) = scope.into_parts();
+                    resident
+                        .process_mut()
+                        .try_prepare_signal_count_units()
+                        .unwrap();
+                    resident.process_mut().add_signal_count_units(20);
+                    resident.process_mut().reductions = 42;
+                    task.reduction_accounting.open = open;
+                    task.interp.fcalls = 1000;
+                })
+                .unwrap();
+            lease.restore_origin().unwrap();
+            assert_eq!(
+                fixture.store.settle_signal_count_units(&pid).unwrap(),
+                Some(6)
+            );
+            assert_eq!(
+                fixture.store.settle_signal_count_units(&pid).unwrap(),
+                Some(0)
+            );
+            assert_eq!(
+                fixture
+                    .store
+                    .with_resident(&pid, |process| process.reductions)
+                    .unwrap(),
+                Some(48)
+            );
+            assert_eq!(
+                fixture
+                    .store
+                    .with_beam_task(&pid, |task| task.interp.fcalls)
+                    .unwrap(),
+                Some(if open { 994 } else { 1000 })
+            );
+            assert_eq!(fixture.store.queued_count(), 1);
+            let lease = fixture.store.dequeue().unwrap().unwrap();
+            assert_eq!(lease.body().process.pid, pid);
             lease.finish_parked();
         }
     }

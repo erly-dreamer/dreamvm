@@ -793,6 +793,14 @@ custom callbacks on an arbitrary thread. The
 [finalization design](../design/native/rustler-resource-finalization.md) owns
 that lifecycle.
 
+Signal-fold preparation qualifies the exact BEAM candidate, trace holder,
+encode fence and required prefix through one lease before canonical admission.
+The original Process retains its fold holder across publication retries.
+Completed signal counts settle once into the co-owned Process and open Task
+under one lease, then publish the same visible debit to runtime metrics.
+Non-BEAM owners share that receipt settlement and retain their existing fold
+preparation.
+
 ## Observability and scheduler controls
 
 Trace events, process/system information, statistics and monitor messages are

@@ -2650,13 +2650,13 @@ impl ProcessKernel {
         completed
     }
 
-    fn drive_next_selected_signal_fold(
+    fn prepare_native_signal_fold(
         &mut self,
         pid: &DreamPid,
-        resident_pid: &DreamPid,
-    ) -> SelectedSignalFoldService {
+    ) -> crate::resident_store::SelectedSignalFoldPreparation {
+        use crate::resident_store::SelectedSignalFoldPreparation as Prepared;
         let Some(encode_fenced) = self.resident_encode_fenced(pid) else {
-            return SelectedSignalFoldService::Retry;
+            return Prepared::Retry;
         };
         // A front direct kill needs no term fold. Earlier installed markers
         // remain ahead of it in the original arrival queue.
@@ -2666,7 +2666,7 @@ impl ProcessKernel {
             })
             .unwrap_or(false)
         {
-            return SelectedSignalFoldService::Absent;
+            return Prepared::Absent;
         }
         #[cfg(feature = "beam")]
         if self
@@ -2676,36 +2676,7 @@ impl ProcessKernel {
             )
             .unwrap_or(false)
         {
-            // The original receive-trace owner settles this accepted message
-            // before another signal can change its route or consume its roots.
-            return SelectedSignalFoldService::Retry;
-        }
-        // Ordinary folds remove physical Inbox seats. Preserve the exact
-        // selected receive coordinate until its original task commits removal.
-        // Front direct kill keeps the preceding scalar path.
-        #[cfg(feature = "beam")]
-        let required_signal_service = matches!(
-            self.residents
-                .resident_required_inbox_prefix(resident_pid)
-                .ok()
-                .flatten(),
-            Some(crate::resident_store::RequiredInboxPrefix::Draining {
-                reason: crate::resident_store::RequiredInboxPrefixReason::SelfSignals
-                    | crate::resident_store::RequiredInboxPrefixReason::SelfSignalSnapshot
-                    | crate::resident_store::RequiredInboxPrefixReason::PrivateSignals
-                    | crate::resident_store::RequiredInboxPrefixReason::ControlSignals,
-                ..
-            })
-        );
-        #[cfg(feature = "beam")]
-        if self
-            .with_beam_task(pid, |task| {
-                task.interp.has_active_resident_receive_candidate()
-            })
-            .unwrap_or(false)
-            && !required_signal_service
-        {
-            return SelectedSignalFoldService::Retry;
+            return Prepared::Retry;
         }
         let admission = self
             .with_resident_mut(pid, |process| {
@@ -2713,8 +2684,8 @@ impl ProcessKernel {
             })
             .unwrap_or(ResidentSignalFoldAdmission::NotFront);
         let request = match admission {
-            ResidentSignalFoldAdmission::NotFront => return SelectedSignalFoldService::Absent,
-            ResidentSignalFoldAdmission::Retry => return SelectedSignalFoldService::Retry,
+            ResidentSignalFoldAdmission::NotFront => return Prepared::Absent,
+            ResidentSignalFoldAdmission::Retry => return Prepared::Retry,
             ResidentSignalFoldAdmission::Accepted(request) => request,
         };
         let suspension = self
@@ -2731,7 +2702,11 @@ impl ProcessKernel {
             })
             .flatten();
         if let Some((requester, control)) = suspension {
-            return self.drive_selected_suspension_fold(pid, request, requester, control);
+            return Prepared::Suspension {
+                request,
+                requester,
+                control,
+            };
         }
         let Some(snapshot) = self
             .with_resident(pid, |process| {
@@ -2739,7 +2714,45 @@ impl ProcessKernel {
             })
             .and_then(Result::ok)
         else {
-            return SelectedSignalFoldService::Retry;
+            return Prepared::Retry;
+        };
+
+        Prepared::Accepted { request, snapshot }
+    }
+
+    fn drive_next_selected_signal_fold(
+        &mut self,
+        pid: &DreamPid,
+        resident_pid: &DreamPid,
+        beam_owner: bool,
+    ) -> SelectedSignalFoldService {
+        use crate::resident_store::SelectedSignalFoldPreparation as Prepared;
+        #[cfg(feature = "beam")]
+        let prepared = if beam_owner {
+            self.residents
+                .prepare_beam_signal_fold(pid)
+                .ok()
+                .flatten()
+                .unwrap_or(Prepared::Retry)
+        } else {
+            self.prepare_native_signal_fold(pid)
+        };
+        #[cfg(not(feature = "beam"))]
+        let prepared = {
+            let _ = beam_owner;
+            self.prepare_native_signal_fold(pid)
+        };
+        let (request, snapshot) = match prepared {
+            Prepared::Absent => return SelectedSignalFoldService::Absent,
+            Prepared::Retry => return SelectedSignalFoldService::Retry,
+            Prepared::Suspension {
+                request,
+                requester,
+                control,
+            } => {
+                return self.drive_selected_suspension_fold(pid, request, requester, control);
+            }
+            Prepared::Accepted { request, snapshot } => (request, snapshot),
         };
 
         match snapshot {
@@ -3356,6 +3369,8 @@ impl ProcessKernel {
         let tracer_scheduler_id = self.selected_tracer_runtime.as_ref().map(|(_, id)| *id);
         #[cfg(feature = "beam")]
         let beam_owner = self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Beam);
+        #[cfg(not(feature = "beam"))]
+        let beam_owner = false;
         while let Some(encode_fenced) = self.resident_encode_fenced(pid) {
             #[cfg(feature = "beam")]
             if beam_owner
@@ -3602,7 +3617,7 @@ impl ProcessKernel {
             #[cfg(not(feature = "beam"))]
             let fold_already_probed = false;
             if fold_already_probed {
-                match self.drive_next_selected_signal_fold(pid, &resident_pid) {
+                match self.drive_next_selected_signal_fold(pid, &resident_pid, beam_owner) {
                     SelectedSignalFoldService::Absent => {}
                     SelectedSignalFoldService::Retry => break,
                     SelectedSignalFoldService::Progressed => {
@@ -3913,7 +3928,7 @@ impl ProcessKernel {
             match if fold_already_probed {
                 SelectedSignalFoldService::Absent
             } else {
-                self.drive_next_selected_signal_fold(pid, &resident_pid)
+                self.drive_next_selected_signal_fold(pid, &resident_pid, beam_owner)
             } {
                 SelectedSignalFoldService::Absent => {}
                 SelectedSignalFoldService::Retry => break,

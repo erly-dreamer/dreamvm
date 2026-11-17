@@ -3020,19 +3020,11 @@ impl Scheduler {
     /// Settle one combined OTP raw-count receipt at a fully drained signal
     /// invocation. A refused Service leaves the raw suffix on ProcessRareState.
     fn settle_parked_signal_count_units(&mut self, pid: &DreamPid) {
-        let charge = self
-            .kernel
-            .with_resident_mut(pid, |process| process.take_signal_count_reductions())
-            .flatten();
-        let Some(charge) = charge else {
-            return;
-        };
-        self.charge_parked_system_reductions(pid, charge.visible_reductions);
-        self.kernel.with_beam_task_mut(pid, |task| {
-            if task.reduction_accounting.open {
-                task.charge_published_reductions(charge.visible_reductions);
-            }
-        });
+        if let Ok(Some(charge)) = self.kernel.residents.settle_signal_count_units(pid)
+            && charge != 0
+        {
+            self.env.vm_registries.runtime_metrics.add_reductions(u64::from(charge));
+        }
     }
 
     fn charge_parked_system_reductions(&mut self, pid: &DreamPid, reductions: u32) {
