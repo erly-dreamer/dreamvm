@@ -697,3 +697,65 @@ fn dream_iex_version_exits_and_prints_banner() {
         dream.stdout
     );
 }
+
+#[cfg(unix)]
+fn compare_elixir_cohort_path_override(emulator_path: bool) {
+    let (Some(otp_root), Some(elixir_root)) = (support::otp_root(), support::elixir_root()) else {
+        return;
+    };
+    let dir = support::tempdir("elixir-cohort-path");
+    std::fs::write(
+        dir.join("Elixir.URI.beam"),
+        dreamvm_test_fixtures::fixture_bytes("elixir_uri_path_override"),
+    )
+    .unwrap();
+    let expression = "Code.ensure_loaded!(URI); IO.puts(if function_exported?(URI, :dream_path_marker, 0), do: apply(URI, :dream_path_marker, []), else: :stock_path)";
+    let flags = if emulator_path {
+        vec!["--erl".to_owned(), format!("-pa {}", dir.display())]
+    } else {
+        vec!["-pa".to_owned(), dir.display().to_string()]
+    };
+    let mut oracle = std::process::Command::new(elixir_root.join("bin/elixir"));
+    oracle.args(&flags).args(["-e", expression]);
+    let oracle = command_output_with_timeout(
+        oracle,
+        std::time::Duration::from_secs(30),
+        "Elixir cohort path oracle",
+    );
+    let mut dream = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"));
+    dream
+        .arg("elixir")
+        .args(&flags)
+        .args(["-e", expression])
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAM_ELIXIR_ROOT", elixir_root)
+        .env("DREAM_LOG", "warn");
+    let dream = command_output_with_timeout(
+        dream,
+        std::time::Duration::from_secs(45),
+        "Elixir cohort path candidate",
+    );
+    assert!(oracle.status.success(), "oracle: {}", oracle.stderr);
+    assert!(dream.status.success(), "candidate: {}", dream.stderr);
+    assert_eq!(dream.stdout, oracle.stdout);
+    assert_eq!(
+        dream.stdout,
+        if emulator_path {
+            "stock_path\n"
+        } else {
+            "selected_user_path\n"
+        }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn elixir_cli_path_override_precedes_cohort_activation() {
+    compare_elixir_cohort_path_override(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn elixir_emulator_path_override_precedes_cohort_activation() {
+    compare_elixir_cohort_path_override(true);
+}

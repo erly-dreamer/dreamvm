@@ -1040,6 +1040,7 @@ name = "dreamvm-code-server"
 version = "0.8.0-dev"
 dependencies = [
  "arc-swap",
+ "dreamvm-alloc",
  "dreamvm-atom-table",
  "dreamvm-bif-traits",
  "dreamvm-boot-image",

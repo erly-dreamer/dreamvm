@@ -18,6 +18,23 @@ own those measurements.
 exact-source artifact admission. BootImage production and generated-project
 carriage remain dormant; diagnostic activation is separate from production.
 
+## Elixir CLI activation
+
+Elixir tools admit the existing startup candidate cohort through ordinary
+`code:ensure_modules_loaded/1` before CLI startup. Preparation and activation
+share the existing bounded batch workers and resolve the current CodePath in
+its exact order. These are ordinary code loads, so they create no boot-script
+`init:fetch_loaded/0` notices. Customized launch paths retain ordinary lazy activation. This includes
+plain `-pa` and `-pz`, emulator options, environment-supplied options and paths,
+and configured code paths. Elixir's own application path setup precedes CLI
+path arguments, so an emulator path cannot be treated as the final search
+order before startup.
+Ordinary Erlang startup does not request this cohort.
+
+Bounded portable-preparation, prewarm and activation workers opt into the
+allocation-origin thread caches before entering captured accounting contexts.
+Their thread-local cache owners flush and destroy the caches on thread exit.
+
 ## Artifact and cleanup boundary
 
 Dormant production bytes can be removed without changing ordinary raw-BEAM

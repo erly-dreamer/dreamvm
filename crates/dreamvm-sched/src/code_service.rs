@@ -500,7 +500,9 @@ pub(crate) struct PreparedCandidate {
 
 // Portable candidates carry no VM atom admission, literal activation or code
 // publication. Bound retained entries and background concurrency per VM.
-const ELIXIR_STARTUP_PREWARM_COHORT: &[&str] = &[
+/// Core Elixir CLI candidates, resolved through the current code path.
+#[doc(hidden)]
+pub const ELIXIR_STARTUP_PREWARM_COHORT: &[&str] = &[
     // Heaviest IR/literal modules & immediate Elixir boot spine first:
     "unicode_util",
     "elixir_parser",
@@ -882,6 +884,7 @@ impl PreparedModuleCache {
             let worker = std::thread::Builder::new()
                 .name("dreamvm-code-prewarm".into())
                 .spawn(move || {
+                    dreamvm_alloc::use_thread_caches();
                     let _worker = PrewarmWorker(cache.clone());
                     let _allocation = allocation
                         .as_ref()
@@ -2438,6 +2441,7 @@ fn parallel_map_indexed<T: Send, R: Send>(
             let results = &results;
             let allocation_context = &allocation_context;
             scope.spawn(move || {
+                dreamvm_alloc::use_thread_caches();
                 let _allocation_scope = allocation_context.as_ref().map(|context| context.enter());
                 loop {
                     let next = queue

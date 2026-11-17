@@ -312,6 +312,7 @@ pub(crate) struct DaemonLaunchState {
     pub(crate) loaded_sys_config: Option<Vec<LoadedSysConfig>>,
     pub(crate) prepared_env: Option<Vec<EnvTuple>>,
     pub(crate) erlexec_prepared: bool,
+    elixir_cli_startup: bool,
 }
 
 /// Arguments for `dreamvm daemon` and `dreamvm erl`.
@@ -593,6 +594,23 @@ pub(crate) fn prepare_erl_tool_daemon_args(
     // the OTP-tool launcher, so its operator-facing progress lines (scraped by the
     // integration tests) are unaffected.
     mark_quiet_launcher();
+    // Both Kernel.CLI paths and emulator options can change the later Elixir
+    // application path setup. Preserve lazy loading for customized launches.
+    let elixir_cli_startup = matches!(tool, "elixir" | "elixirc" | "iex" | "mix")
+        && args.vm_args.is_none()
+        && !args
+            .erl_flags
+            .iter()
+            .any(|flag| matches!(flag.as_str(), "-pa" | "-pz" | "--erl"))
+        && [
+            "ELIXIR_ERL_OPTIONS",
+            "ERL_AFLAGS",
+            "ERL_FLAGS",
+            "ERL_ZFLAGS",
+            "ERL_LIBS",
+        ]
+        .into_iter()
+        .all(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()));
     let erl_flags = prepare_erlexec_args(tool, args.erl_flags)?;
     // CB-4f (Elixir follow-up): the erlexec classifier above stops at `-extra`,
     // but the Elixir/iex/mix user-facing flags (`-e`, `--erl`, `--pipe-to`, ...)
@@ -656,6 +674,7 @@ pub(crate) fn prepare_erl_tool_daemon_args(
     args.erl_flags = erl_flags;
     let launch_state = DaemonLaunchState {
         erlexec_prepared: true,
+        elixir_cli_startup,
         eval_erlangrc,
         ..DaemonLaunchState::default()
     };
@@ -1856,6 +1875,10 @@ async fn run_node(
     // AFTER the `sync_nodes` barrier connects the mandatory peers (see the
     // deferred application pass below). On a non-distributed node this list is
     // always empty and boot is byte-identical to the pre-R5b path.
+    if launch_state.elixir_cli_startup && config.code_paths.is_empty() {
+        boot::activate_elixir_cli_cohort(&mut scheduler, early_distribution.as_mut())?;
+    }
+
     let deferred_distributed_apps = run_start_apps(
         &mut scheduler,
         &args,

@@ -1276,6 +1276,7 @@ static FIXTURES: &[(&str, &[u8])] = fixture_table![
     // Real Rustler initialization target for the custom tracer oracle.
     // Source: sources/Elixir.PortedNif.Native.erl. OTP 29.0.5.
     "Elixir.PortedNif.Native",
+    "elixir_uri_path_override",
     // Selected persistent-term bounded Hybrid detach and table round-trip oracle.
     // Source: sources/selected_persistent_term_hybrid_detach.erl. OTP 29.0.5.
     "selected_persistent_term_hybrid_detach",
@@ -1539,6 +1540,7 @@ pub fn fixture_path(name: &str) -> PathBuf {
 /// name, and lifecycle differentials install the second generation themselves
 /// with `code:load_binary/3`, so they must not find it by autoload.
 const SHARED_MODULE_FIXTURES: &[&str] = &[
+    "elixir_uri_path_override",
     "convergence_fun_gen_v1",
     "convergence_fun_gen_v2",
     "convergence_mixed_target_v2",

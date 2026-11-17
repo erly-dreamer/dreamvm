@@ -34,6 +34,9 @@ mod task;
 #[cfg(feature = "test-observability")]
 pub mod work_observation;
 
+#[doc(hidden)]
+pub use code_service::ELIXIR_STARTUP_PREWARM_COHORT;
+
 pub use controllers::application::{
     AppCallback, AppKeys, AppKeysLoadError, MaxLimit, kernel_app_keys_from_code_path,
     load_app_keys_from_bytes, pack_app_descriptor_etf,

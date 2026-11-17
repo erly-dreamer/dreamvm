@@ -691,6 +691,7 @@ impl ModuleActivationBatchClaim {
             std::thread::scope(|scope| {
                 for _ in 0..workers {
                     scope.spawn(|| {
+                        dreamvm_alloc::use_thread_caches();
                         let _allocation_scope =
                             allocation_context.as_ref().map(|context| context.enter());
                         loop {

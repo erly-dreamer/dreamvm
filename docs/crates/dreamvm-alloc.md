@@ -38,8 +38,8 @@ DREAM measures memory this way.
 - **Placement (feature `jemalloc`).** With `Allocator<tikv_jemallocator::Jemalloc>`,
   each slot owns an explicit jemalloc arena whose extent hooks round requests
   to 2 MiB chunks, record the chunk's slot in a static chunk map, and retain
-  the chunk forever. `use_thread_caches` opts a scheduler thread in: it then
-  allocates in the slot's arena through an explicit per-slot tcache, destroyed
+  the chunk forever. `use_thread_caches` opts scheduler and bounded
+  code-loading workers in: each then allocates in the slot's arena through an explicit per-slot tcache, destroyed
   at thread exit. Other threads allocate from the automatic arena and are
   tracked in the slim index; blocks of an arena freed on those threads go
   through `MALLOCX_TCACHE_NONE`.

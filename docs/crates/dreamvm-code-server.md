@@ -145,8 +145,11 @@ identity, and reserved generation, then becomes an allocation-complete
 prepared candidate. `stage_activated` validates that exact reservation and
 consumes the already built `Arc<ActivatedExecutionModule>` without ordinary
 user-data failure. Batch reservation, preparation, stage, and abort remain
-all-or-none. Batch workers prepare only atom and literal images. After joining
-them, the calling runtime thread binds executable candidates and permanent
+all-or-none. Batch workers prepare only atom and literal images.
+Bounded activation workers opt into allocation-origin thread caches before
+entering their captured accounting context. Thread exit destroys those caches;
+no worker lifetime is retained by the activated module. After joining them,
+the calling runtime thread binds executable candidates and permanent
 call links in input order. This keeps ArcSwap's process-global reader debt
 nodes off short-lived activation workers without excluding any runtime
 allocation from its original VM account. A failed image or binding retains the
@@ -880,6 +883,7 @@ The crate depends directly on:
 
 - DREAM's term, error, loader, IR, native-code, process, and persistent-term
   crates;
+- `dreamvm-alloc` for bounded activation-worker thread caches;
 - `dreamvm-resources` for weak cleanup immediately before a hard process exit;
 - erly's ETF, symbols, boot-script, config, and application-resource crates;
 - `tokio` for the async file-loader seam;

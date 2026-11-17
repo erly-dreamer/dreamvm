@@ -820,3 +820,32 @@ pub(super) fn register_init_relay(
     dreamvm_sched::controllers::boot_executor::admit_boot_init_identity(scheduler)
         .map_err(|e| DaemonError::load(format!("init identity admission: {e}")))
 }
+
+/// Admit ordinary CLI candidates through code's path-ordered batch loader.
+/// This is not a boot-script primLoad and contributes no fetch_loaded notices.
+pub(super) fn activate_elixir_cli_cohort(
+    scheduler: &mut Scheduler,
+    boot_distribution: Option<&mut BootDistribution>,
+) -> Result<(), DaemonError> {
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+    use erly_etf::Term;
+    use erly_symbols::Atom;
+
+    let modules = dreamvm_sched::ELIXIR_STARTUP_PREWARM_COHORT
+        .iter()
+        .map(|name| Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static module atom")))
+        .collect();
+    let script = BootScript {
+        name: "elixir_cli_modules".into(),
+        version: "1.0".into(),
+        instructions: vec![BootInstruction::Apply(ApplyEntry {
+            module: Atom::known("code"),
+            function: Atom::known("ensure_modules_loaded"),
+            args: vec![Term::List {
+                elements: modules,
+                tail: Box::new(Term::Nil),
+            }],
+        })],
+    };
+    run_configured_boot_executor(scheduler, &script, boot_distribution, |executor| executor)
+}
