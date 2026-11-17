@@ -13,7 +13,7 @@
 //! only one shard. A lookup racing exit observes either side of the serialized
 //! update; callers must not use this boolean as a synchronization barrier.
 
-use crate::identity_index::IdentityMap as HashMap;
+use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard, Weak};
 
@@ -591,13 +591,13 @@ struct PublicationShard {
     ///
     /// Liveness and routing are projections of the stable arrival cell. There
     /// is no parallel membership set or route table.
-    entries: HashMap<LocalLivePidKey, PublicationEntry>,
+    entries: FxHashMap<LocalLivePidKey, PublicationEntry>,
 }
 
 impl PublicationShard {
     fn assert_detached_root_contract(&self) {
         let Self { entries } = self;
-        let _: &HashMap<LocalLivePidKey, PublicationEntry> = entries;
+        let _: &FxHashMap<LocalLivePidKey, PublicationEntry> = entries;
         let _: fn(&LocalLivePidKey) = LocalLivePidKey::assert_gc_field_contract;
 
         let _: fn(&ArrivalIngress) = ArrivalIngress::assert_detached_root_contract;

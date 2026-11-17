@@ -13,7 +13,7 @@
 //! aliases are not visible to BEAM code, so they do not change ordinary alias
 //! behavior.
 
-use crate::identity_index::{IdentityMap as HashMap, IdentitySet as HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
@@ -292,16 +292,16 @@ struct PriorityAliasOwner {
 /// The node-global alias table: exact VM-local alias [`Ref`] -> [`AliasTarget`].
 pub struct AliasRegistry {
     domain: VmIdentityDomain,
-    alias_to_target: HashMap<AliasRefKey, (Ref, AliasTarget)>,
+    alias_to_target: FxHashMap<AliasRefKey, (Ref, AliasTarget)>,
     /// Exact live and reserved process-alias cohorts. Scalar keys retain no
     /// additional PID, reference or execution-root owner.
-    process_aliases_by_owner: HashMap<AliasPidKey, HashSet<AliasRefKey>>,
+    process_aliases_by_owner: FxHashMap<AliasPidKey, FxHashSet<AliasRefKey>>,
     /// Monitored off-VM channel routes indexed by target, so process exit can
     /// complete every operation watching that process without scanning
     /// unrelated aliases. The matching forward edge lives on the channel entry
     /// itself; completion and cancellation therefore do not maintain a second
     /// alias-keyed map.
-    channel_monitors_by_target: HashMap<AliasPidKey, (Pid, HashSet<AliasRefKey>)>,
+    channel_monitors_by_target: FxHashMap<AliasPidKey, (Pid, FxHashSet<AliasRefKey>)>,
     /// The subset of live aliases created as *priority aliases*
     /// (`erlang:alias([priority])`, OTP 28+ / EEP-76). A message sent to one of
     /// these via `erlang:send(Alias, Msg, [priority])` is inserted at the head of
@@ -311,12 +311,12 @@ pub struct AliasRegistry {
     /// existing target map -- an ordinary alias behaves byte-identically. Only
     /// `Pid` aliases are ever priority aliases (channel aliases are not
     /// BEAM-visible).
-    priority_aliases: HashSet<AliasRefKey>,
+    priority_aliases: FxHashSet<AliasRefKey>,
     /// Original owner query metadata. Reserved credit retains its map seat
     /// across publication, but only live process aliases enable reception.
-    priority_owners: HashMap<AliasPidKey, PriorityAliasOwner>,
+    priority_owners: FxHashMap<AliasPidKey, PriorityAliasOwner>,
     /// Process aliases consumed by their first admitted alias message.
-    reply_aliases: HashSet<AliasRefKey>,
+    reply_aliases: FxHashSet<AliasRefKey>,
 
     next_channel_reservation: core::num::NonZeroU64,
 
@@ -340,17 +340,17 @@ impl AliasRegistry {
             next_process_reservation,
         } = self;
         let _: &VmIdentityDomain = domain;
-        let _: &HashMap<AliasRefKey, (Ref, AliasTarget)> = alias_to_target;
-        let _: &HashMap<AliasPidKey, HashSet<AliasRefKey>> = process_aliases_by_owner;
-        let _: &HashMap<AliasPidKey, (Pid, HashSet<AliasRefKey>)> = channel_monitors_by_target;
-        let _: &HashSet<AliasRefKey> = priority_aliases;
-        let _: &HashMap<AliasPidKey, PriorityAliasOwner> = priority_owners;
+        let _: &FxHashMap<AliasRefKey, (Ref, AliasTarget)> = alias_to_target;
+        let _: &FxHashMap<AliasPidKey, FxHashSet<AliasRefKey>> = process_aliases_by_owner;
+        let _: &FxHashMap<AliasPidKey, (Pid, FxHashSet<AliasRefKey>)> = channel_monitors_by_target;
+        let _: &FxHashSet<AliasRefKey> = priority_aliases;
+        let _: &FxHashMap<AliasPidKey, PriorityAliasOwner> = priority_owners;
         let _: fn(&PriorityAliasOwner) = |owner| {
             let PriorityAliasOwner { live, reserved } = owner;
             let _: &usize = live;
             let _: &usize = reserved;
         };
-        let _: &HashSet<AliasRefKey> = reply_aliases;
+        let _: &FxHashSet<AliasRefKey> = reply_aliases;
 
         let _: &core::num::NonZeroU64 = next_channel_reservation;
 
@@ -367,12 +367,12 @@ impl AliasRegistry {
     pub fn new(domain: VmIdentityDomain) -> Self {
         Self {
             domain,
-            alias_to_target: HashMap::default(),
-            process_aliases_by_owner: HashMap::default(),
-            channel_monitors_by_target: HashMap::default(),
-            priority_aliases: HashSet::default(),
-            priority_owners: HashMap::default(),
-            reply_aliases: HashSet::default(),
+            alias_to_target: FxHashMap::default(),
+            process_aliases_by_owner: FxHashMap::default(),
+            channel_monitors_by_target: FxHashMap::default(),
+            priority_aliases: FxHashSet::default(),
+            priority_owners: FxHashMap::default(),
+            reply_aliases: FxHashSet::default(),
 
             next_channel_reservation: core::num::NonZeroU64::MIN,
 
@@ -393,25 +393,25 @@ impl AliasRegistry {
     fn try_prepare_process_owner(
         &mut self,
         owner: AliasPidKey,
-    ) -> Result<Option<HashSet<AliasRefKey>>, std::collections::TryReserveError> {
+    ) -> Result<Option<FxHashSet<AliasRefKey>>, std::collections::TryReserveError> {
         if let Some(aliases) = self.process_aliases_by_owner.get_mut(&owner) {
             aliases.try_reserve(1)?;
             Ok(None)
         } else {
             self.process_aliases_by_owner.try_reserve(1)?;
-            let mut aliases = HashSet::default();
+            let mut aliases = FxHashSet::default();
             aliases.try_reserve(1)?;
             Ok(Some(aliases))
         }
     }
 
-    fn prepare_process_owner(&mut self, owner: AliasPidKey) -> Option<HashSet<AliasRefKey>> {
+    fn prepare_process_owner(&mut self, owner: AliasPidKey) -> Option<FxHashSet<AliasRefKey>> {
         if let Some(aliases) = self.process_aliases_by_owner.get_mut(&owner) {
             aliases.reserve(1);
             None
         } else {
             self.process_aliases_by_owner.reserve(1);
-            Some(HashSet::with_capacity_and_hasher(1, Default::default()))
+            Some(FxHashSet::with_capacity_and_hasher(1, Default::default()))
         }
     }
 
@@ -443,7 +443,7 @@ impl AliasRegistry {
         &mut self,
         alias: AliasRefKey,
         owner: AliasPidKey,
-        prepared: Option<HashSet<AliasRefKey>>,
+        prepared: Option<FxHashSet<AliasRefKey>>,
     ) {
         if let Some(aliases) = prepared {
             self.process_aliases_by_owner.insert(owner, aliases);
@@ -710,7 +710,7 @@ impl AliasRegistry {
             .insert(alias_key.clone(), (alias, AliasTarget::Channel(sender)));
         self.channel_monitors_by_target
             .entry(target_key)
-            .or_insert_with(|| (target, HashSet::default()))
+            .or_insert_with(|| (target, FxHashSet::default()))
             .1
             .insert(alias_key);
     }
@@ -748,7 +748,7 @@ impl AliasRegistry {
                 if self.channel_monitors_by_target.try_reserve(1).is_err() {
                     return Err(sender);
                 }
-                let mut aliases = HashSet::default();
+                let mut aliases = FxHashSet::default();
                 if aliases.try_reserve(1).is_err() {
                     return Err(sender);
                 }
@@ -1398,7 +1398,7 @@ mod tests {
     }
 
     fn assert_process_owner_index(registry: &AliasRegistry) {
-        let mut expected: HashMap<AliasPidKey, HashSet<AliasRefKey>> = HashMap::default();
+        let mut expected: FxHashMap<AliasPidKey, FxHashSet<AliasRefKey>> = FxHashMap::default();
         for (alias, (_, target)) in &registry.alias_to_target {
             if let AliasTarget::Pid(owner) | AliasTarget::PidReserved { owner, .. } = target {
                 expected
