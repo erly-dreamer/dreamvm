@@ -2380,8 +2380,7 @@ impl ResidentCallbackContext<'_, '_> {
             None => {
                 assert!(
                     self.state.cross_sched_home().is_none_or(|local| {
-                        dreamvm_timer::arming_home_of_ref(timer_ref)
-                            .is_none_or(|home| home == local)
+                        dreamvm_timer::arming_home_of_ref(timer_ref).unwrap_or(0) == local
                     }),
                     "a moved armed timer requires original preadmitted cancellation custody"
                 );
@@ -3189,7 +3188,7 @@ impl ResidentCallbackContext<'_, '_> {
         } else {
             None
         };
-        let dead_target = route.is_none();
+        let mut dead_target = route.is_none();
         let delivery = match route {
             Some(route) => route.prepare_process_monitor_with_name(
                 reference.clone(),
@@ -3200,20 +3199,39 @@ impl ResidentCallbackContext<'_, '_> {
                 .prepare_selected_process_monitor_down(
                     observer,
                     &reference,
-                    object,
+                    object.clone(),
                     erly_symbols::Atom::known("noproc"),
                 )
                 .map_err(|_| ())?,
         };
-        let Some(publication) = delivery.prepare_signal_commit(self)? else {
-            // A vanished destination is reclassified through the retained origin.
-            return Err(());
+        let delivered = match delivery.prepare_signal_commit(self)? {
+            Some(publication) => publication.commit(self).map_err(|incident| {
+                crate::host_attachment::retire_panic_contained(incident);
+            })?,
+            None => false,
         };
-        let delivered = publication.commit(self).map_err(|incident| {
-            crate::host_attachment::retire_panic_contained(incident);
-        })?;
         if !delivered {
-            return Err(());
+            if dead_target {
+                return Err(());
+            }
+            // Terminal preparation can seal ingress before the directory
+            // withdraws its live route. Rejection proves that this MONITOR
+            // cannot join the peer's exit fanout, even if it still looks live.
+            let down = self
+                .prepare_selected_process_monitor_down(
+                    observer,
+                    &reference,
+                    object,
+                    erly_symbols::Atom::known("noproc"),
+                )
+                .map_err(|_| ())?;
+            let publication = down.prepare_signal_commit(self)?.ok_or(())?;
+            if !publication.commit(self).map_err(|incident| {
+                crate::host_attachment::retire_panic_contained(incident);
+            })? {
+                return Err(());
+            }
+            dead_target = true;
         }
         self.write_process(observer, |process| {
             if let Some(rare) = process.and_then(|process| process.rare_opt_mut()) {

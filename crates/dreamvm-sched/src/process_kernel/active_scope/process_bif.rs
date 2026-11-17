@@ -2,6 +2,13 @@
 
 use crate::process_kernel::*;
 
+#[cfg(test)]
+thread_local! {
+    // Force an exact peer close between route preparation and signal commit.
+    static BEFORE_DIRECT_EXIT_COMMIT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static DIRECT_EXIT_COMMIT_REJECTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Settle one already invoked selected process BIF without replaying its
@@ -747,11 +754,34 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         match receipt {
             Receipt::Local(delivery, self_target) => {
+                #[cfg(test)]
+                if let Some(before_commit) =
+                    BEFORE_DIRECT_EXIT_COMMIT.with(|hook| hook.borrow_mut().take())
+                {
+                    before_commit();
+                }
                 match self
                     .context
                     .commit_signal_with_pending_monitor(delivery, None, None, |_| {})
                 {
                     Ok(dreamvm_process::PreparedResidentLinkDeliveryCommit::Settled) => {}
+                    Ok(dreamvm_process::PreparedResidentLinkDeliveryCommit::Rejected(delivery)) => {
+                        #[cfg(test)]
+                        DIRECT_EXIT_COMMIT_REJECTED.with(|rejected| rejected.set(true));
+                        // OTP send_exit_signal_bif returns true even when the
+                        // local peer closes between lookup and publication.
+                        // The parked MONITOR still owes its noproc DOWN.
+                        let peer = delivery.destination_pid().clone();
+                        if let Some(incident) = retire_selected_send_values(delivery) {
+                            retain_first_panic(
+                                Err(incident),
+                                &mut containment.terminal.holder_drop_panic,
+                            );
+                        }
+                        self.context
+                            .flush_pending_local_monitor(Some(&peer))
+                            .map_err(|_| Failure::HolderAllocation)?;
+                    }
                     Ok(_) => return Err(Failure::HolderAllocation),
                     Err(incident) => retain_first_panic(
                         Err(incident),
@@ -4674,5 +4704,154 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         }
         *self.terminal = Some(PreparedBeamTerminal::Selected(selected));
+    }
+}
+
+#[cfg(test)]
+mod direct_exit_tests {
+    use super::{BEFORE_DIRECT_EXIT_COMMIT, DIRECT_EXIT_COMMIT_REJECTED};
+    use crate::{EntryPoint, RunResult, Scheduler, SchedulerSet};
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_process::SpawnOpts;
+    use erly_etf::Term;
+    use erly_symbols::Atom;
+
+    fn call(scheduler: &mut Scheduler, name: &str, args: &[Term]) -> dreamvm_term::Pid {
+        let name_atom = scheduler
+            .atom_table()
+            .intern("monitor_exit_shutdown")
+            .unwrap();
+        let module = if let Some(module) = scheduler.acquire_current_dispatch_module(&name_atom) {
+            module
+        } else {
+            let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "monitor_exit_shutdown",
+            ))
+            .unwrap();
+            let module =
+                dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref())
+                    .unwrap();
+            scheduler
+                .activate_portable_module(std::sync::Arc::new(module))
+                .unwrap()
+        };
+        let function = scheduler.atom_table().intern(name).unwrap();
+        let entry: EntryPoint = scheduler
+            .prepare_selected_direct_entry(function, args)
+            .unwrap();
+        scheduler.spawn_activated_module(module, entry, SpawnOpts::default())
+    }
+
+    #[test]
+    fn rejected_exit_commit_flushes_monitor_and_returns_true() {
+        use crate::process_kernel::{ResidentExitMode, ResidentTerminalStart};
+        use dreamvm_process::ExitReason;
+        for fully_closed in [false, true] {
+            DIRECT_EXIT_COMMIT_REJECTED.with(|rejected| rejected.set(false));
+            let mut bifs = BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let primary = Scheduler::new(AtomTable::default(), bifs).unwrap();
+            let mut schedulers = SchedulerSet::build(primary, 2).into_schedulers();
+            let mut peer = schedulers.pop().unwrap();
+            let mut sender = schedulers.pop().unwrap();
+            let target = call(&mut peer, "resident", &[]);
+            for _ in 0..8 {
+                let _ = peer.run_one();
+            }
+            let caller = call(&mut sender, "race", &[Term::Pid(target.to_erly())]);
+            let peer = std::rc::Rc::new(std::cell::RefCell::new(peer));
+            let closing_peer = std::rc::Rc::clone(&peer);
+            BEFORE_DIRECT_EXIT_COMMIT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    let mut peer = closing_peer.borrow_mut();
+                    // Establish the same retained ingress owner as a live OTP server
+                    // before its terminal seals that owner's admission.
+                    let route = peer
+                        .process_state()
+                        .prepare_resident_delivery_route(&target)
+                        .unwrap()
+                        .unwrap();
+                    let message =
+                        dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
+                            dreamvm_term::OwnedTerm::portable_atom(Atom::known("prime")),
+                            dreamvm_resources::SelectedMessageFrom::Atom(Atom::known(
+                                "test_driver",
+                            )),
+                        )
+                        .unwrap();
+                    let delivery = route
+                        .prepare_user_message(message)
+                        .unwrap_or_else(|_| panic!("the prime arrival prepares"));
+                    assert!(
+                        peer.kernel
+                            .with_resident_owner(|owner| {
+                                dreamvm_process::commit_prepared_resident_signal_delivery(
+                                    owner, delivery,
+                                )
+                            })
+                            .unwrap()
+                    );
+                    let ResidentTerminalStart::Ready(selected) = peer
+                        .kernel
+                        .select_resident_exit_with_mode(
+                            &target,
+                            ExitReason::Normal,
+                            ResidentExitMode::Ordinary,
+                            None,
+                            None,
+                        )
+                        .unwrap()
+                    else {
+                        panic!("the original peer selects its terminal");
+                    };
+                    assert!(
+                        peer.kernel
+                            .prepare_selected_resident_terminal(selected)
+                            .unwrap_or_else(|_| panic!("the original terminal prefix prepares"))
+                            .is_none()
+                    );
+                    assert!(peer.process_state().live_set_handle().contains(&target));
+                    if fully_closed {
+                        for _ in 0..64 {
+                            let _ = peer.run_one();
+                            if !peer.test_contains_resident(&target) {
+                                return;
+                            }
+                        }
+                        panic!("the peer must complete its terminal");
+                    }
+                    // Retain the actual scheduler after this hook. Its ingress
+                    // is sealed while its directory generation is still live.
+                }));
+            });
+            let mut completed = false;
+            for _ in 0..64 {
+                if let RunResult::Exited(pid, reason, value) = sender.run_one()
+                    && pid == caller
+                {
+                    assert!(
+                        matches!(reason, crate::SchedulerExitReason::Normal),
+                        "exit to a closed peer must succeed: {reason:?}"
+                    );
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).unwrap(),
+                        Term::Atom(Atom::known("ok"))
+                    );
+                    completed = true;
+                    break;
+                }
+            }
+            assert!(
+                completed,
+                "the rejected exit must deliver its pending noproc DOWN"
+            );
+            assert!(BEFORE_DIRECT_EXIT_COMMIT.with(|hook| hook.borrow().is_none()));
+            assert!(
+                DIRECT_EXIT_COMMIT_REJECTED.with(std::cell::Cell::get),
+                "the test forces rejection of the original prepared exit"
+            );
+            drop(peer);
+        }
     }
 }

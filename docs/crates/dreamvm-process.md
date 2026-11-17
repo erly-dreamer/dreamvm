@@ -476,7 +476,11 @@ cannot resume the body while timer restoration still owns custody.
 Timer BIF effects keep message argument roots until scheduler detachment.
 After arming, detached payload lifetime is independent of caller exit. Timer
 access routes canonical local references to their arming home, using one scalar
-reply for sibling work; external references gain no wheel authority. Async
+reply for sibling work; external references gain no wheel authority. Timers
+armed before sibling wiring retain their original unstamped references and
+remain owned by primary home zero through access, suspension, movement and
+recipient exit. A closing target rejects new signals without turning local
+`exit/2` into a resource error; its pending monitor still settles as `noproc`. Async
 access prepares `ok` and optional info output before wheel mutation/publication.
 
 ## Introspection, system tasks and heap limits

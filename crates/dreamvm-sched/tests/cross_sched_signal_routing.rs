@@ -498,3 +498,47 @@ fn send_to_registered_name_on_sibling_scheduler_routes_not_badarg() {
         .any(|message| dreamvm_etf::owned_to_etf(message).unwrap() == Term::SmallInteger(7));
     assert!(got, "registered-name send must reach the sibling mailbox");
 }
+
+// Boot applications start before SchedulerSet wires the final topology. Both
+// the same-home and routed producer must wake that original resident after
+// external ingress closes, including its parked MONITOR prefix.
+#[test]
+fn monitor_exit_wakes_prewired_trapping_resident_during_shutdown() {
+    for producer_home in [0, 1] {
+        for reason in ["shutdown", "kill"] {
+            let mut bifs = BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let mut primary = Scheduler::new(AtomTable::default(), bifs).unwrap();
+            let target = start_call(&mut primary, "monitor_exit_shutdown", "resident", &[]);
+            settle(&mut primary);
+            let mut scheds = SchedulerSet::build(primary, 4).into_schedulers();
+            scheds[0].begin_cooperative_shutdown();
+            scheds[0].begin_shutdown_drain();
+            let producer = start_call(
+                &mut scheds[producer_home],
+                "monitor_exit_shutdown",
+                "stop",
+                &[Term::Pid(target.to_erly()), atom(reason)],
+            );
+            let mut returned = false;
+            for _ in 0..128 {
+                for sched in &mut scheds {
+                    if let RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value) =
+                        sched.run_one()
+                        && pid == producer
+                    {
+                        assert_eq!(
+                            dreamvm_etf::owned_to_etf(value).unwrap(),
+                            atom(if reason == "kill" { "killed" } else { "normal" })
+                        );
+                        returned = true;
+                    }
+                }
+                if returned {
+                    break;
+                }
+            }
+            assert!(returned, "monitor/exit must finish on home {producer_home}");
+        }
+    }
+}

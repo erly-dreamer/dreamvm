@@ -59,14 +59,19 @@ const SCHED_B: usize = 1; // the arming scheduler (its wheel holds the timer)
 const FIXTURE: &str = "selected_inbox_timer_authority";
 
 fn spawn_entry(scheduler: &mut Scheduler, function: &str, args: Vec<OwnedTerm>) -> DreamPid {
-    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
-        .expect("parse real timer fixture");
-    let environment = scheduler.arc_environment();
-    let module =
-        lower(&repr, environment.bifs.bif_table.as_ref()).expect("lower real timer fixture");
-    let module = scheduler
-        .activate_portable_module(Arc::new(module))
-        .expect("activate real timer fixture");
+    let name = scheduler.atom_table().intern(FIXTURE).unwrap();
+    let module = if let Some(module) = scheduler.acquire_current_dispatch_module(&name) {
+        module
+    } else {
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(FIXTURE))
+            .expect("parse real timer fixture");
+        let environment = scheduler.arc_environment();
+        let module =
+            lower(&repr, environment.bifs.bif_table.as_ref()).expect("lower real timer fixture");
+        scheduler
+            .activate_portable_module(Arc::new(module))
+            .expect("activate real timer fixture")
+    };
     let function = scheduler.atom_table().intern(function).expect("entry atom");
     scheduler.spawn_activated_module(module, EntryPoint { function, args }, SpawnOpts::default())
 }
@@ -372,4 +377,44 @@ fn a_fiber_armed_timer_encodes_its_arming_scheduler() {
         Some(SCHED_B),
         "a fiber-armed timer ref must encode the scheduler whose wheel holds it"
     );
+}
+
+#[test]
+fn sibling_access_routes_unstamped_boot_timer_to_original_wheel() {
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut primary = Scheduler::new(AtomTable::default(), bifs).unwrap();
+    let delay = 600_000;
+    let owner = spawn_entry(
+        &mut primary,
+        "arm",
+        vec![OwnedTerm::portable_small(delay).unwrap()],
+    );
+    let mut timer = None;
+    for _ in 0..64 {
+        if let RunResult::Exited(pid, dreamvm_sched::SchedulerExitReason::Normal, value) =
+            primary.run_one()
+            && pid == owner
+        {
+            timer = Some(value);
+            break;
+        }
+    }
+    let timer = timer.expect("the boot timer arms before sibling wiring");
+    assert_eq!(dreamvm_timer::arming_home_of_ref(&reference(&timer)), None);
+    let mut scheds = SchedulerSet::build(primary, 2).into_schedulers();
+    remaining_ms(
+        run_entry(&mut scheds, 1, "read_timer", vec![timer.clone()]),
+        delay as u64,
+    );
+    remaining_ms(
+        run_entry(&mut scheds, 1, "cancel_timer", vec![timer.clone()]),
+        delay as u64,
+    );
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(run_entry(&mut scheds, 1, "read_timer", vec![timer.clone()]))
+            .unwrap(),
+        EtfTerm::Atom(erly_symbols::Atom::known("false"))
+    );
+    assert_eq!(dreamvm_timer::arming_home_of_ref(&reference(&timer)), None);
 }

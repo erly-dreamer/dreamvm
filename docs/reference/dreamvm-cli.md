@@ -175,7 +175,9 @@ Later `-pa` flag groups take precedence over earlier groups, while directory
 order within each group is preserved. Inline `-pa` groups precede groups from
 `--vm-args`; `-pz` directories remain in source order at the end of the path.
 
-After readiness, `SIGTERM` and `SIGINT` begin a graceful shutdown. Before
+After readiness, `SIGTERM` and `SIGINT` begin a graceful shutdown. All scheduler
+homes continue application cleanup, including processes and timers created
+before the final `+S` topology is wired. Before
 readiness, `SIGTERM` cancels boot immediately. A second signal during shutdown
 terminates the process immediately. See the [deployment guide](operations/deployment.md)
 for the complete process contract.

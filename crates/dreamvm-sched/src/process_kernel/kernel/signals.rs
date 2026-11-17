@@ -2427,8 +2427,8 @@ impl ProcessKernel {
                             Some((Result::SystemLimit, false)),
                         );
                     }
-                    let wheel = if dreamvm_timer::arming_home_of_ref(&reference)
-                        == self.state.cross_sched_home()
+                    let wheel = if dreamvm_timer::arming_home_of_ref(&reference).unwrap_or(0)
+                        == self.state.cross_sched_home().unwrap_or(0)
                     {
                         self.state.timers_mut().retirement_receipt()
                     } else {
@@ -2450,8 +2450,8 @@ impl ProcessKernel {
                     );
                 }
                 for (reference, wheel) in timers {
-                    if dreamvm_timer::arming_home_of_ref(&reference)
-                        == self.state.cross_sched_home()
+                    if dreamvm_timer::arming_home_of_ref(&reference).unwrap_or(0)
+                        == self.state.cross_sched_home().unwrap_or(0)
                     {
                         local.push(reference);
                     } else {

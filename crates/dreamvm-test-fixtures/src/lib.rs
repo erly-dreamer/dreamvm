@@ -51,6 +51,7 @@ macro_rules! fixture_table {
 }
 
 static FIXTURES: &[(&str, &[u8])] = fixture_table![
+    "monitor_exit_shutdown",
     "port_driver_callbacks_probe",
     "classic_descriptor_lifecycle",
     "standalone_entry_status",

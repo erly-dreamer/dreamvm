@@ -227,8 +227,8 @@ impl ProcessKernel {
         };
         let requested_home = match &op {
             HostOp::ArmSubstrateTimer { owner, .. } => Some((router.home_of)(owner)),
-            HostOp::CancelSubstrateTimer { owner, ref_, .. } => {
-                dreamvm_timer::arming_home_of_ref(ref_).or_else(|| Some((router.home_of)(owner)))
+            HostOp::CancelSubstrateTimer { ref_, .. } => {
+                Some(dreamvm_timer::arming_home_of_ref(ref_).unwrap_or(0))
             }
             _ => return Some(op),
         };

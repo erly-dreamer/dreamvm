@@ -2961,11 +2961,13 @@ impl<'resident> ProcessBifContext<'resident> {
         {
             return SelectedTimerAccessRoute::NoTimer;
         }
-        match dreamvm_timer::arming_home_of_ref(reference) {
-            Some(home) if self.residents.timer_is_sibling_owned(home) => {
-                SelectedTimerAccessRoute::Remote(home)
-            }
-            _ => SelectedTimerAccessRoute::Local,
+        // Timers armed by the original singleton keep their unstamped
+        // references when that scheduler becomes home zero of a larger VM.
+        let home = dreamvm_timer::arming_home_of_ref(reference).unwrap_or(0);
+        if self.residents.timer_is_sibling_owned(home) {
+            SelectedTimerAccessRoute::Remote(home)
+        } else {
+            SelectedTimerAccessRoute::Local
         }
     }
 

@@ -6027,7 +6027,9 @@ pub fn prepare_selected_owner_exit<DetachError>(
         if retirement.is_retired() {
             continue;
         }
-        if dreamvm_timer::arming_home_of_ref(&reference) == owner.state().cross_sched_home() {
+        if dreamvm_timer::arming_home_of_ref(&reference).unwrap_or(0)
+            == owner.state().cross_sched_home().unwrap_or(0)
+        {
             local_recipient_timer_refs.push(reference);
         } else {
             recipient_timer_cancellations.push(
@@ -8225,7 +8227,15 @@ impl ProcessState {
             Err(crate::PidMigrationError::NotLive | crate::PidMigrationError::StaleGeneration) => {
                 return Ok(None);
             }
-            Err(crate::PidMigrationError::NotActive) => {
+            Err(crate::PidMigrationError::NotActive | crate::PidMigrationError::StaleEpoch) => {
+                // A retained route can lose its epoch before close withdraws
+                // it. Death is an absent destination, never storage refusal.
+                if matches!(
+                    self.pid_directory.re_resolve_route(ingress_route),
+                    crate::PidRouteRelation::NotLive | crate::PidRouteRelation::StaleGeneration
+                ) {
+                    return Ok(None);
+                }
                 let refreshed = match ingress_route.state() {
                     ResolvedPidRouteState::PendingSpawn { home } => {
                         match self.pid_directory.re_resolve_route(ingress_route) {
@@ -13613,7 +13623,7 @@ impl ProcessState {
             {
                 continue;
             }
-            if dreamvm_timer::arming_home_of_ref(timer_ref) != Some(home) {
+            if dreamvm_timer::arming_home_of_ref(timer_ref).unwrap_or(0) != home {
                 return Err(());
             }
             let mut batch = PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?;
@@ -13644,7 +13654,7 @@ impl ProcessState {
         reference: DreamRef,
         retirement: dreamvm_timer::TimerWheelRetirementReceipt,
     ) -> Result<PreparedResidentTimerCancellation, ()> {
-        let home = dreamvm_timer::arming_home_of_ref(&reference).ok_or(())?;
+        let home = dreamvm_timer::arming_home_of_ref(&reference).unwrap_or(0);
         let sender = self
             .cross_sched
             .as_ref()
@@ -13679,7 +13689,7 @@ impl ProcessState {
         reference: DreamRef,
         retirement: dreamvm_timer::TimerWheelRetirementReceipt,
     ) -> Result<PreparedResidentTimerPause, ()> {
-        let home = dreamvm_timer::arming_home_of_ref(&reference).ok_or(())?;
+        let home = dreamvm_timer::arming_home_of_ref(&reference).unwrap_or(0);
         let outbox = self.cross_sched.as_ref().ok_or(())?;
         let sender = outbox.senders.get(home).ok_or(())?.clone();
         let (ack, wait) = dreamvm_resources::SelectedTimerPauseAck::channel();
@@ -17694,6 +17704,49 @@ mod selected_tests {
                 .prepare_selected_resolved_publication_route(route, false),
             Ok(None)
         ));
+    }
+
+    #[test]
+    fn resolved_publication_route_closing_before_ingress_is_missing() {
+        use dreamvm_resources::cross_sched::Channel;
+
+        for opened in [false, true] {
+            let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+            let (sender, _receiver) = Channel::<CrossSchedSignal>::new();
+            table.install_cross_sched_outbox(0, vec![sender], Box::new(|_| 0));
+            let directory = table.pid_directory_handle();
+            table.install_inbox_directory(directory.enable_inbox_routes());
+            let (sender, _receiver) = Channel::<crate::ArrivalWakeNotice>::new();
+            table.install_arrival_cross_sched_outbox(vec![sender]);
+            let reserved = table.reserve_direct_process(SpawnOpts::default()).unwrap();
+            let target = reserved.pid().clone();
+            reserved.publish(&mut table);
+            let route = directory.resolve_route(&target).unwrap();
+            if opened {
+                route.open_arrival_ingress().unwrap();
+            }
+            let claim = table
+                .get_mut(&target)
+                .unwrap()
+                .take_generation_claim()
+                .unwrap();
+            let closing = directory
+                .claim_resident_close(claim, &target)
+                .unwrap_or_else(|_| panic!("the original resident claims close"));
+            assert!(
+                matches!(
+                    table
+                        .state
+                        .prepare_selected_resolved_publication_route(route, false),
+                    Ok(None)
+                ),
+                "closing target is absent even before physical retirement"
+            );
+            let key = table.packed_local_pid_key(&target).unwrap();
+            let process = table.processes.remove_by_key(key).unwrap();
+            drop_resident_then_finish_close(process, closing, "test closes original resident")
+                .unwrap();
+        }
     }
 
     #[test]
