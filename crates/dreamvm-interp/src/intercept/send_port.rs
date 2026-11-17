@@ -34,6 +34,14 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         &mut self,
         holder: &mut SelectedSendOptionsHolder,
     ) -> Result<SelectedSendOptionsStep, InterpError> {
+        self.scan_selected_send_options_with_scope(holder, None)
+    }
+
+    fn scan_selected_send_options_with_scope(
+        &mut self,
+        holder: &mut SelectedSendOptionsHolder,
+        mut scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
+    ) -> Result<SelectedSendOptionsStep, InterpError> {
         const OPTIONS_PER_SLICE: usize = 32;
         let context = self
             .proc_ctx
@@ -43,9 +51,11 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         let mut work = 0_u32;
         for _ in 0..OPTIONS_PER_SLICE {
             let mut head = self.process.nil_word;
-            let shape = context
-                .project_list_cell_into(&mut holder.cursor, &mut head)
-                .map_err(|_| SelectedSendFailure::StaleRequest)?;
+            let shape = match scope.as_deref_mut() {
+                Some(scope) => scope.project_list_cell_into(&mut holder.cursor, &mut head),
+                None => context.project_list_cell_into(&mut holder.cursor, &mut head),
+            }
+            .map_err(|_| SelectedSendFailure::StaleRequest)?;
             match shape {
                 dreamvm_term::RegionSetResidentListCell::Nil => {
                     self.process.charge_raw_reductions(work);
@@ -58,9 +68,15 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 dreamvm_term::RegionSetResidentListCell::Cons => {}
             }
             work = work.saturating_add(1);
-            let option =
-                with_selected_resident_term(context, head, |term| term.as_atom().map_err(|_| ()))
-                    .map_err(|_| SelectedSendFailure::StaleRequest)?;
+            let option = match scope.as_deref_mut() {
+                Some(scope) => scope
+                    .with_term_ref(head, |term| term.as_atom().map_err(|_| ()))
+                    .map_err(|_| SelectedSendFailure::StaleRequest)?,
+                None => with_selected_resident_term(context, head, |term| {
+                    term.as_atom().map_err(|_| ())
+                }),
+            }
+            .map_err(|_| SelectedSendFailure::StaleRequest)?;
             let Some(option) = option else {
                 self.process.charge_raw_reductions(work);
                 return Ok(SelectedSendOptionsStep::Badopt);
@@ -87,6 +103,27 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         arity: u32,
         is_tail: bool,
         dispatch_site: DispatchSite,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        self.try_intercept_send_with_scope(
+            module_name,
+            func_name,
+            arity,
+            is_tail,
+            dispatch_site,
+            None,
+        )
+    }
+
+    /// A supplied scope requires a prequalified PID or ordinary alias target
+    /// and no retained send. Other destinations retain the original intercept.
+    pub(crate) fn try_intercept_send_with_scope(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+        dispatch_site: DispatchSite,
+        mut scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
     ) -> Option<Result<DispatchStep, InterpError>> {
         if module_name != "erlang" || !matches!((func_name, arity), ("send", 2 | 3) | ("!", 2)) {
             return None;
@@ -124,7 +161,8 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     cursor,
                     policy: SelectedSendPolicy::default(),
                 };
-                let step = self.scan_selected_send_options(&mut holder);
+                let step =
+                    self.scan_selected_send_options_with_scope(&mut holder, scope.as_deref_mut());
                 if matches!(step, Ok(SelectedSendOptionsStep::Pending)) {
                     self.process.selected_send = Some(SelectedSendState::Options(
                         SelectedSendOptionsOwner::new_boxed(holder),
@@ -174,8 +212,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .first()
                 .copied()
                 .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
-            let designator = decode_selected_send_designator(context, &ctx.services, target_word)
-                .map_err(|()| ResidentStatelessBifFailure::ForeignOperand)?;
+            let designator = match scope.as_deref_mut() {
+                Some(scope) => {
+                    decode_selected_send_designator_with_scope(scope, &ctx.services, target_word)
+                }
+                None => decode_selected_send_designator(context, &ctx.services, target_word),
+            }
+            .map_err(|()| ResidentStatelessBifFailure::ForeignOperand)?;
             let operation = matches!(designator, SelectedSendDesignator::Port { .. })
                 .then(|| {
                     let backend = DirectProcessBifTermBackend { arguments, context };
@@ -201,9 +244,13 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         } = designator
         else {
             return Some(match designator {
-                SelectedSendDesignator::Process(target) => {
-                    self.selected_process_send_opcode(Some(target), site, Some(policy))
-                }
+                SelectedSendDesignator::Process(target) => self
+                    .selected_process_send_opcode_with_scope(
+                        Some(target),
+                        site,
+                        Some(policy),
+                        scope,
+                    ),
                 SelectedSendDesignator::MalformedTuple => {
                     if function == "send" && arity == 2 {
                         self.trace_selected_send_roles(dispatch_site.trace_label());

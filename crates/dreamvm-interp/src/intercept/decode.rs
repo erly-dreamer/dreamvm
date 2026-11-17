@@ -339,106 +339,133 @@ pub(crate) fn decode_selected_send_designator(
         }
     }
     with_selected_resident_term(context, word, |value| {
-        if let Some(target) = value
-            .with_pid(|pid| SelectedSendDesignator::Process(SelectedSendTarget::Pid(pid.clone())))
-            .map_err(|_| ())?
-        {
-            return Ok(target);
-        }
-        if let Some(port) = value.as_port().map_err(|_| ())? {
-            return Ok(SelectedSendDesignator::Port {
-                target: port.clone(),
-                authored: dreamvm_process::ResidentSendTraceTarget::Port(port),
-            });
-        }
-        if let Some(reference) = value.with_ordinary_ref(Clone::clone).map_err(|_| ())? {
-            return Ok(SelectedSendDesignator::Process(SelectedSendTarget::Alias(
-                reference,
-            )));
-        }
-        if let Some(reference) = value
-            .with_magic_ref(|reference, _payload| reference.clone())
-            .map_err(|_| ())?
-        {
-            return Ok(SelectedSendDesignator::Process(SelectedSendTarget::Alias(
-                reference,
-            )));
-        }
-        if let Some(name) = value.as_atom().map_err(|_| ())? {
-            let lookup = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
-            return Ok(match services.whereis_name(&lookup) {
-                Some(dreamvm_process::RegName::Pid(target)) => {
-                    SelectedSendDesignator::Process(SelectedSendTarget::Registered { name, target })
-                }
-                Some(dreamvm_process::RegName::Port(target)) => SelectedSendDesignator::Port {
-                    target: target.clone(),
-                    authored: dreamvm_process::ResidentSendTraceTarget::Port(target),
-                },
-                None => {
-                    SelectedSendDesignator::Process(SelectedSendTarget::MissingRegistered { name })
-                }
-            });
-        }
+        selected_send_designator(value, services)
+    })
+}
 
-        let Some(parsed) = value
-            .with_tuple(|tuple| {
-                if tuple.arity() != 2 {
-                    return Err(SelectedSendDesignator::MalformedTuple);
-                }
-                let Some(name) = tuple
-                    .with_element(0, |field| field.as_atom())
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten()
-                else {
-                    return Err(SelectedSendDesignator::MalformedTuple);
-                };
-                let Some(node) = tuple
-                    .with_element(1, |field| field.as_atom())
-                    .ok()
-                    .and_then(Result::ok)
-                    .flatten()
-                else {
-                    return Err(SelectedSendDesignator::MalformedTuple);
-                };
-                Ok((name, node))
-            })
+/// Decode the same send designator under an already-open current heap loan.
+pub(crate) fn decode_selected_send_designator_with_scope(
+    scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    services: &ProcessServices,
+    word: ExecutionWord,
+) -> Result<SelectedSendDesignator, ()> {
+    if let Ok(dreamvm_term::DecodedExecutionWord::LocalPid { id, serial }) =
+        dreamvm_term::execution_word_proof().classify(word)
+        && id < (1 << 28)
+    {
+        scope
+            .owner_lexical_class(word)
             .map_err(|_| ())?
-        else {
-            return Ok(SelectedSendDesignator::InvalidTraceable);
-        };
-        let (name, node) = match parsed {
-            Ok(parsed) => parsed,
-            Err(malformed) => return Ok(malformed),
-        };
-        if services.is_local_node(&node) {
-            let lookup = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
-            return Ok(match services.whereis_name(&lookup) {
-                Some(dreamvm_process::RegName::Pid(target)) => {
-                    SelectedSendDesignator::Process(SelectedSendTarget::LocalRegistered {
-                        name,
-                        node,
-                        target: Some(target),
-                    })
-                }
-                Some(dreamvm_process::RegName::Port(target)) => SelectedSendDesignator::Port {
-                    target,
-                    authored: dreamvm_process::ResidentSendTraceTarget::RegisteredAtNode {
-                        name,
-                        node,
-                    },
-                },
-                None => SelectedSendDesignator::Process(SelectedSendTarget::LocalRegistered {
+            .map_err(|_| ())?;
+        if let Some(pid) = Pid::try_from_internal_domain(services.identity_domain(), id, serial) {
+            return Ok(SelectedSendDesignator::Process(SelectedSendTarget::Pid(
+                pid,
+            )));
+        }
+    }
+    scope
+        .with_term_ref(word, |value| selected_send_designator(value, services))
+        .map_err(|_| ())?
+}
+
+fn selected_send_designator(
+    value: RegionSetTermRef<'_>,
+    services: &ProcessServices,
+) -> Result<SelectedSendDesignator, ()> {
+    if let Some(target) = value
+        .with_pid(|pid| SelectedSendDesignator::Process(SelectedSendTarget::Pid(pid.clone())))
+        .map_err(|_| ())?
+    {
+        return Ok(target);
+    }
+    if let Some(port) = value.as_port().map_err(|_| ())? {
+        return Ok(SelectedSendDesignator::Port {
+            target: port.clone(),
+            authored: dreamvm_process::ResidentSendTraceTarget::Port(port),
+        });
+    }
+    if let Some(reference) = value.with_ordinary_ref(Clone::clone).map_err(|_| ())? {
+        return Ok(SelectedSendDesignator::Process(SelectedSendTarget::Alias(
+            reference,
+        )));
+    }
+    if let Some(reference) = value
+        .with_magic_ref(|reference, _payload| reference.clone())
+        .map_err(|_| ())?
+    {
+        return Ok(SelectedSendDesignator::Process(SelectedSendTarget::Alias(
+            reference,
+        )));
+    }
+    if let Some(name) = value.as_atom().map_err(|_| ())? {
+        let lookup = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
+        return Ok(match services.whereis_name(&lookup) {
+            Some(dreamvm_process::RegName::Pid(target)) => {
+                SelectedSendDesignator::Process(SelectedSendTarget::Registered { name, target })
+            }
+            Some(dreamvm_process::RegName::Port(target)) => SelectedSendDesignator::Port {
+                target: target.clone(),
+                authored: dreamvm_process::ResidentSendTraceTarget::Port(target),
+            },
+            None => SelectedSendDesignator::Process(SelectedSendTarget::MissingRegistered { name }),
+        });
+    }
+
+    let Some(parsed) = value
+        .with_tuple(|tuple| {
+            if tuple.arity() != 2 {
+                return Err(SelectedSendDesignator::MalformedTuple);
+            }
+            let Some(name) = tuple
+                .with_element(0, |field| field.as_atom())
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+            else {
+                return Err(SelectedSendDesignator::MalformedTuple);
+            };
+            let Some(node) = tuple
+                .with_element(1, |field| field.as_atom())
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+            else {
+                return Err(SelectedSendDesignator::MalformedTuple);
+            };
+            Ok((name, node))
+        })
+        .map_err(|_| ())?
+    else {
+        return Ok(SelectedSendDesignator::InvalidTraceable);
+    };
+    let (name, node) = match parsed {
+        Ok(parsed) => parsed,
+        Err(malformed) => return Ok(malformed),
+    };
+    if services.is_local_node(&node) {
+        let lookup = dreamvm_term::AtomIndex::pack(name.clone(), 0, 0);
+        return Ok(match services.whereis_name(&lookup) {
+            Some(dreamvm_process::RegName::Pid(target)) => {
+                SelectedSendDesignator::Process(SelectedSendTarget::LocalRegistered {
                     name,
                     node,
-                    target: None,
-                }),
-            });
-        }
-        Ok(SelectedSendDesignator::Process(
-            SelectedSendTarget::RemoteRegistered { name, node },
-        ))
-    })
+                    target: Some(target),
+                })
+            }
+            Some(dreamvm_process::RegName::Port(target)) => SelectedSendDesignator::Port {
+                target,
+                authored: dreamvm_process::ResidentSendTraceTarget::RegisteredAtNode { name, node },
+            },
+            None => SelectedSendDesignator::Process(SelectedSendTarget::LocalRegistered {
+                name,
+                node,
+                target: None,
+            }),
+        });
+    }
+    Ok(SelectedSendDesignator::Process(
+        SelectedSendTarget::RemoteRegistered { name, node },
+    ))
 }
 
 pub(crate) fn decode_selected_boolean(

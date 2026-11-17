@@ -194,6 +194,16 @@ impl ProcessImpl {
         terms: &dreamvm_process::ProcessTermContext<'_>,
         atom_table: &dreamvm_atom_table::AtomTable,
     ) -> Result<ExecutionWord, SelectedSendFailure> {
+        self.prepare_selected_send_site_completion_with_scope(site, terms, atom_table, None)
+    }
+
+    pub(crate) fn prepare_selected_send_site_completion_with_scope(
+        &self,
+        site: SelectedSendSite,
+        terms: &dreamvm_process::ProcessTermContext<'_>,
+        atom_table: &dreamvm_atom_table::AtomTable,
+        scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
+    ) -> Result<ExecutionWord, SelectedSendFailure> {
         let role = match site {
             SelectedSendSite::Opcode => SelectedSendReturnRole::Message,
             SelectedSendSite::External { return_role, .. } => return_role,
@@ -208,9 +218,11 @@ impl ProcessImpl {
                 let atom = atom_table
                     .existing("ok")
                     .ok_or(SelectedSendFailure::StaleRequest)?;
-                terms
-                    .atom_word(&atom)
-                    .map_err(|_| SelectedSendFailure::StaleRequest)
+                match scope {
+                    Some(scope) => scope.atom(&atom),
+                    None => terms.atom_word(&atom),
+                }
+                .map_err(|_| SelectedSendFailure::StaleRequest)
             }
         }
     }

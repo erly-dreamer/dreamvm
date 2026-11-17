@@ -174,9 +174,9 @@ use intercept::decode::{
     decode_selected_atom_list, decode_selected_boolean, decode_selected_charlist,
     decode_selected_charlist_ref, decode_selected_code_paths, decode_selected_integer_list_ref,
     decode_selected_pid, decode_selected_prepared_code_handles, decode_selected_send_designator,
-    decode_selected_term_string, decode_selected_trace_pattern_flag,
-    decode_selected_trace_pattern_meta_flag, decode_selected_trace_pattern_subject,
-    decode_selected_virtual_file_time_option,
+    decode_selected_send_designator_with_scope, decode_selected_term_string,
+    decode_selected_trace_pattern_flag, decode_selected_trace_pattern_meta_flag,
+    decode_selected_trace_pattern_subject, decode_selected_virtual_file_time_option,
 };
 pub use intercept::service_intercepts::{
     InitArgs, InitStartedGate, ProcessCodeScan, resolve_dream_root, scan_process_code,
@@ -24052,6 +24052,16 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         site: SelectedSendSite,
         policy: Option<SelectedSendPolicy>,
     ) -> Result<DispatchStep, InterpError> {
+        self.selected_process_send_opcode_with_scope(target, site, policy, None)
+    }
+
+    fn selected_process_send_opcode_with_scope(
+        &mut self,
+        target: Option<SelectedSendTarget>,
+        site: SelectedSendSite,
+        policy: Option<SelectedSendPolicy>,
+        mut scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
+    ) -> Result<DispatchStep, InterpError> {
         if let Some(holder) = self
             .process
             .selected_send
@@ -24155,17 +24165,28 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     .as_deref_mut()
                     .ok_or(SelectedSendFailure::StaleRequest)?;
                 let terms = ctx.term_context.ok_or(SelectedSendFailure::StaleRequest)?;
-                let result = self.process.prepare_selected_send_site_completion(
-                    site,
-                    terms,
-                    ctx.atom_table,
-                )?;
+                let result = self
+                    .process
+                    .prepare_selected_send_site_completion_with_scope(
+                        site,
+                        terms,
+                        ctx.atom_table,
+                        scope.as_deref_mut(),
+                    )?;
                 let message = self.process.x_regs[1];
-                let (outcome, debit) = ctx.resident_ops.try_fitting_owner_local_send(
-                    fitting_target,
-                    message,
-                    policy.priority,
-                );
+                let (outcome, debit) = match scope {
+                    Some(scope) => ctx.resident_ops.try_fitting_owner_local_send_with_scope(
+                        scope,
+                        fitting_target,
+                        message,
+                        policy.priority,
+                    ),
+                    None => ctx.resident_ops.try_fitting_owner_local_send(
+                        fitting_target,
+                        message,
+                        policy.priority,
+                    ),
+                };
                 attempted_fitting = true;
                 match (outcome, debit) {
                     (

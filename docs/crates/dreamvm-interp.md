@@ -91,6 +91,13 @@ The receiver still resolves live alias policy in original signal order;
 magic references, traced sends and refused effects retain ordinary dispatch.
 The original send generation, result, copy debit and virtual reduction charge
 commit once at that source.
+Quiet non-tail external sends to a PID or ordinary alias can invoke their
+original intercept under that same heap loan. Option decoding, bad-option
+errors, destination classification, fitting publication, retained refusal and
+result completion remain shared with ordinary dispatch. Ports, registered
+names, magic references and retained sends keep their existing intercept
+entry. The original call cost, option work and copy receipt settle once before
+the canonical instruction postlude ends the burst.
 Exact canonical monitor and demonitor non-tail imports may invoke their
 existing call owner, BIF body and fitting result through that same physical
 heap loan. Their resolved import hint retains the original provider or Port

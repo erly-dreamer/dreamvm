@@ -37,6 +37,7 @@ struct Run {
     receive_timer_cancellations: u64,
     scoped_relationship_calls: u64,
     packed_alias_sends: u64,
+    scoped_external_sends: u64,
     reductions: u64,
 }
 
@@ -271,6 +272,9 @@ fn run_checked_probe_on_homes(
             - dispatch_before.scoped_relationship_calls,
         packed_alias_sends: dreamvm_interp::dispatch_observation::snapshot().packed_alias_sends
             - dispatch_before.packed_alias_sends,
+        scoped_external_sends: dreamvm_interp::dispatch_observation::snapshot()
+            .scoped_external_sends
+            - dispatch_before.scoped_external_sends,
         mallocs: dreamvm_alloc::thread_allocations() - before,
         counts: effect_counters::take(),
         receive_timer_cancellations: schedulers
@@ -880,6 +884,8 @@ fn pinned_otp_gen_server_calls_use_fitting_sibling_relationships() {
             };
             let short = probe(1);
             let long = probe(20);
+            assert_eq!(long.scoped_external_sends - short.scoped_external_sends, 19,
+                "the pinned OTP caller must invoke the original send intercept under its packed loan");
             assert_eq!(
                 long.packed_alias_sends - short.packed_alias_sends,
                 19,
@@ -890,6 +896,7 @@ fn pinned_otp_gen_server_calls_use_fitting_sibling_relationships() {
             let full = probe(20);
             dreamvm_interp::dispatch_observation::force_all_slow(false);
             assert_eq!(full.packed_alias_sends, 0);
+            assert_eq!(full.scoped_external_sends, 0);
             assert_eq!(short.reductions, full_short.reductions);
             assert_eq!(long.reductions, full.reductions);
             assert!(
