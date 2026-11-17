@@ -351,6 +351,9 @@ fn parse_fast_encode_options(args: BifArgs<'_>) -> Option<EncodeOptions> {
     Some(options)
 }
 
+const FAST_ENCODE_CACHE_CAPACITY: usize = 16;
+const FAST_ENCODE_CACHE_SLOTS: usize = 32;
+
 struct FastEncodedRange {
     source: dreamvm_term::RegionSetEtfEncodeValue,
     // Strings have identical key/value spelling. Compound output belongs only
@@ -364,7 +367,7 @@ struct FastEncodeState<'a> {
     byte_limit: usize,
     nodes: usize,
     out: Vec<u8>,
-    cache: [Option<FastEncodedRange>; 16],
+    cache: [Option<FastEncodedRange>; FAST_ENCODE_CACHE_SLOTS],
     cache_len: usize,
 }
 
@@ -376,10 +379,13 @@ impl FastEncodeState<'_> {
         indent: usize,
         key: bool,
     ) -> Result<bool, ()> {
-        if !value.may_share_storage() {
+        let Some(hash) = value.storage_identity_hash() else {
             return Ok(false);
-        }
-        for entry in self.cache[..self.cache_len].iter().flatten() {
+        };
+        let mut slot = hash & (FAST_ENCODE_CACHE_SLOTS - 1);
+        // At most half the table is occupied, and entries are never deleted
+        // within a read. An empty slot therefore terminates every miss.
+        while let Some(entry) = &self.cache[slot] {
             if (!key || entry.indent.is_none())
                 && entry.indent.is_none_or(|level| level == indent)
                 && reader.etf_encode_same_word(&entry.source, value)
@@ -390,6 +396,7 @@ impl FastEncodeState<'_> {
                 self.out.extend_from_within(entry.range.clone());
                 return Ok(true);
             }
+            slot = (slot + 1) & (FAST_ENCODE_CACHE_SLOTS - 1);
         }
         Ok(false)
     }
@@ -400,11 +407,16 @@ impl FastEncodeState<'_> {
         indent: Option<usize>,
         start: usize,
     ) {
-        if self.cache_len < self.cache.len()
+        if self.cache_len < FAST_ENCODE_CACHE_CAPACITY
             && self.out.len() - start <= 256
+            && let Some(hash) = value.storage_identity_hash()
             && let Ok(source) = value.try_clone()
         {
-            self.cache[self.cache_len] = Some(FastEncodedRange {
+            let mut slot = hash & (FAST_ENCODE_CACHE_SLOTS - 1);
+            while self.cache[slot].is_some() {
+                slot = (slot + 1) & (FAST_ENCODE_CACHE_SLOTS - 1);
+            }
+            self.cache[slot] = Some(FastEncodedRange {
                 source,
                 indent,
                 range: start..self.out.len(),
@@ -4433,7 +4445,11 @@ mod tests {
                     nodes: 0,
                     out: Vec::new(),
                     cache: core::array::from_fn(|_| None),
-                    cache_len: if cache_enabled { 0 } else { 16 },
+                    cache_len: if cache_enabled {
+                        0
+                    } else {
+                        FAST_ENCODE_CACHE_CAPACITY
+                    },
                 };
                 let brand = NativeCallBrand::new();
                 let args = BifArgs::from_scope(TermScope::from_backend(&brand, &input));
@@ -4450,6 +4466,72 @@ mod tests {
                 }
             }
         }
+
+        // Distinct real coordinates with the same initial bucket must remain
+        // distinct cache entries, and both must be found past the collision.
+        let mut owner = RegionSetOwner::new_with_capacity(&lease, 8192, 8).unwrap();
+        let root = build_word(
+            &mut owner,
+            &lease,
+            &intern_name,
+            dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                let mut tail = builder.nil()?;
+                for index in 0..=FAST_ENCODE_CACHE_SLOTS {
+                    let bytes = format!("collision-{index}").into_bytes();
+                    let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
+                    tail = builder.cons(binary, tail)?;
+                }
+                builder.select_result(tail)
+            })
+            .unwrap(),
+        );
+        owner
+            .with_term_ref(&lease, root, |term| {
+                term.with_etf_encode_reader(|reader, mut cursor| {
+                    let mut buckets: [Option<dreamvm_term::RegionSetEtfEncodeValue>;
+                        FAST_ENCODE_CACHE_SLOTS] = core::array::from_fn(|_| None);
+                    let (first, second) = loop {
+                        let (head, tail, _) = reader
+                            .etf_encode_list_cell(&cursor, false)
+                            .unwrap()
+                            .expect("more coordinates than cache buckets");
+                        let bucket =
+                            head.storage_identity_hash().unwrap() & (FAST_ENCODE_CACHE_SLOTS - 1);
+                        if let Some(first) = &buckets[bucket] {
+                            assert!(!reader.etf_encode_same_word(first, &head));
+                            break (first.try_clone().unwrap(), head);
+                        }
+                        buckets[bucket] = Some(head);
+                        cursor = tail;
+                    };
+                    let options = EncodeOptions::default();
+                    let mut state = FastEncodeState {
+                        options: &options,
+                        byte_limit: FAST_SLICE_BYTES_MAX,
+                        nodes: 0,
+                        out: Vec::new(),
+                        cache: core::array::from_fn(|_| None),
+                        cache_len: 0,
+                    };
+                    state.write_binary(reader, &first, true).unwrap();
+                    let first_output = state.out.clone();
+                    state.write_binary(reader, &second, true).unwrap();
+                    let second_output = state.out[first_output.len()..].to_vec();
+                    assert_eq!(state.cache_len, 2);
+                    assert!(state.copy_cached(reader, &first, 0, false).unwrap());
+                    assert!(state.copy_cached(reader, &second, 0, true).unwrap());
+                    let expected = [
+                        first_output.as_slice(),
+                        second_output.as_slice(),
+                        first_output.as_slice(),
+                        second_output.as_slice(),
+                    ]
+                    .concat();
+                    assert_eq!(state.out, expected);
+                })
+                .unwrap();
+            })
+            .unwrap();
     }
 }
 

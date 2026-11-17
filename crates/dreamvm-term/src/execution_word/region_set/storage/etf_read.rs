@@ -115,18 +115,24 @@ impl RegionSetEtfEncodeValue {
         Ok(Self { word: self.word })
     }
 
-    /// Whether this inert coordinate can refer to shared stored structure.
+    /// Hash a potentially shared storage identity for a fenced read cache.
     ///
-    /// This is only a cache prefilter. It grants no access or validity proof;
-    /// the ordinary reader still qualifies every uncached coordinate.
+    /// Immediate values return `None`. Collisions require exact coordinate
+    /// comparison under the original reader. This grants no access, retention
+    /// or validity proof; the reader still qualifies uncached coordinates.
     #[doc(hidden)]
     #[inline]
-    pub fn may_share_storage(&self) -> bool {
-        let tag = self.word.raw() & TAG_MASK;
-        tag == ExecutionPrimaryTag::DirectBoxed.bits()
-            || tag == ExecutionPrimaryTag::DirectCons.bits()
-            || tag == ExecutionPrimaryTag::ExternalBoxed.bits()
-            || tag == ExecutionPrimaryTag::ExternalCons.bits()
+    pub fn storage_identity_hash(&self) -> Option<usize> {
+        let raw = self.word.raw();
+        let tag = raw & TAG_MASK;
+        if tag != ExecutionPrimaryTag::DirectBoxed.bits()
+            && tag != ExecutionPrimaryTag::DirectCons.bits()
+            && tag != ExecutionPrimaryTag::ExternalBoxed.bits()
+            && tag != ExecutionPrimaryTag::ExternalCons.bits()
+        {
+            return None;
+        }
+        Some(((raw ^ (raw >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize)
     }
 }
 
@@ -258,7 +264,6 @@ impl RegionSetTermReadLoan<'_> {
     /// # Errors
     /// Rejects malformed coordinates, headers, floats or canonical immediates.
     #[doc(hidden)]
-    #[inline]
     pub fn read_step(
         &self,
         value: &RegionSetEtfEncodeValue,
@@ -1307,7 +1312,6 @@ impl RegionSetTermReadLoan<'_> {
     /// # Errors
     /// Rejects malformed tuple storage; other shapes return `None`.
     #[doc(hidden)]
-    #[inline]
     pub fn etf_encode_tuple_pair(
         &self,
         value: &RegionSetEtfEncodeValue,
