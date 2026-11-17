@@ -23,7 +23,12 @@ carriage remain dormant; diagnostic activation is separate from production.
 Elixir tools admit the existing startup candidate cohort through ordinary
 `code:ensure_modules_loaded/1` before CLI startup. Preparation and activation
 share the existing bounded batch workers and resolve the current CodePath in
-its exact order. These are ordinary code loads, so they create no boot-script
+its exact order. The cohort contains normal startup demands, rather than
+additional library, inspection or compiler-definition modules. The complete
+Elixir-owned loaded-module sets after a minimal evaluation and a hello
+evaluation match pinned OTP. Expression-dependent candidates keep portable
+preparation but activate on demand; later library demands retain lazy loading.
+These are ordinary code loads, so they create no boot-script
 `init:fetch_loaded/0` notices. Customized launch paths retain ordinary lazy activation. This includes
 plain `-pa` and `-pz`, emulator options, environment-supplied options and paths,
 and configured code paths. Elixir's own application path setup precedes CLI

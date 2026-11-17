@@ -761,20 +761,20 @@ fn elixir_emulator_path_override_precedes_cohort_activation() {
 }
 
 #[cfg(unix)]
-#[test]
-fn default_elixir_cli_publishes_cohort_before_eval() {
+fn compare_elixir_startup_modules(expression: &str, expected_prefix: &str) {
     let (Some(otp_root), Some(elixir_root)) = (support::otp_root(), support::elixir_root()) else {
         return;
     };
+    // Display the original module list without loading inspection, string or
+    // enumeration helpers just to observe it. OTP's kernel module inventory
+    // differs from DREAM's; compare the complete Elixir-owned subset.
+    let mut oracle = std::process::Command::new(elixir_root.join("bin/elixir"));
+    oracle.args(["-e", expression]);
     let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"));
     command
-        .args([
-            "elixir",
-            "-e",
-            "IO.puts(:code.is_loaded(URI) != false and :code.is_loaded(Registry) != false)",
-        ])
+        .args(["elixir", "-e", expression])
         .env("DREAM_OTP_ROOT", otp_root)
-        .env("DREAM_ELIXIR_ROOT", elixir_root)
+        .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("DREAM_LOG", "warn");
     for name in [
         "ELIXIR_ERL_OPTIONS",
@@ -784,12 +784,49 @@ fn default_elixir_cli_publishes_cohort_before_eval() {
         "ERL_LIBS",
     ] {
         command.env_remove(name);
+        oracle.env_remove(name);
     }
+    let oracle = command_output_with_timeout(
+        oracle,
+        std::time::Duration::from_secs(30),
+        "Elixir startup module oracle",
+    );
     let output = command_output_with_timeout(
         command,
         std::time::Duration::from_secs(45),
-        "Elixir default cohort publication",
+        "Elixir startup module candidate",
     );
+    assert!(oracle.status.success(), "{}", oracle.stderr);
     assert!(output.status.success(), "{}", output.stderr);
-    assert_eq!(output.stdout, "true\n", "{}", output.stderr);
+    let modules = |stdout: &str| {
+        let list = stdout
+            .strip_prefix(expected_prefix)
+            .expect("completed evaluation output")
+            .trim();
+        let list = list
+            .strip_prefix('[')
+            .and_then(|list| list.strip_suffix(']'))
+            .expect("erlang:display emits a module list");
+        list.split(',')
+            .map(|name| name.trim_matches('\''))
+            .filter(|name| name.starts_with("Elixir.") || name.starts_with("elixir"))
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(modules(&output.stdout), modules(&oracle.stdout));
+}
+
+#[cfg(unix)]
+#[test]
+fn elixir_cli_startup_module_availability_matches_otp() {
+    compare_elixir_startup_modules(
+        "IO.puts(\"hello\"); :erlang.display(:lists.sort(:erlang.loaded()))",
+        "hello\n",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn elixir_cli_minimal_module_availability_matches_otp() {
+    compare_elixir_startup_modules(":erlang.display(:lists.sort(:erlang.loaded()))", "");
 }

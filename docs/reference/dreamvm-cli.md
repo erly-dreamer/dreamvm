@@ -184,6 +184,9 @@ for the complete process contract.
 
 ## Use Erlang and Elixir tools
 
+Elixir startup prepares its core modules in parallel. Library modules used
+only by your expression retain ordinary loading on demand.
+
 The language-tool commands run the modules included in the selected DREAM
 runtime. They do not shell out to a separately installed Erlang or Elixir
 runtime.
