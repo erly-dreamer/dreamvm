@@ -116,6 +116,22 @@ exit drops the continuation, snapshots, and process-owned root slab together;
 no raw term or detached heap owner crosses a slice boundary. The raw owning-term
 encoder, decoder, callbacks, and registry have been deleted.
 
+Bounded synchronous encoding reuses one immutable term read loan. Its compact
+scalar and header projections borrow canonical atoms and preserve the actual
+source pin. Literal reads check public starts without creating Area admissions;
+byte reads validate the original binary window. ASCII strings copy as one
+quoted run when no escape is required. Capacity, work, unsupported shape and
+structured error cases retain the resumable encoder without publishing partial
+output. Flat-map enumeration preserves physical key order; other map shapes
+keep the ordinary continuation.
+
+Bounded decoding retains one parsed operation sequence and byte arena through
+Young-tail refusal. Array and EJSON member-list construction qualify complete
+field cohorts under the common cursor, preserving order and transactional
+rollback. Range-fault tracking is retained only where duplicate-key removal can
+discard that fault; other range failures return to the ordinary parser and
+exception continuation.
+
 Decoding is a port of the state machine in jiffy 2.0.1's `decoder.c`
 (`parser.rs`), so accepted documents, error kinds, and error positions match the
 NIF. It keeps container nesting on a heap stack, so depth is bounded only by

@@ -84,6 +84,11 @@ current-domain and wire-identity checks. An immutable loan reuses its opened
 source for immediate children even when it has no segment geometry. ETF
 classification joins that source and the original decoded word directly to
 the same coordinate and payload validator, without a duplicate root admission.
+Bounded text serializers use a compact borrowed scalar/header projection rather
+than carrying owned identity shells for every value. Binary and bignum payload
+readers retain their own complete validation. Literal byte readers use the
+sealed public start and original manifest without repeating a full span walk
+or admitting an Area.
 Geometry is reusable only while the
 segment retains its actual term-domain pin; structural validity alone cannot
 stand in for domain liveness.
@@ -122,8 +127,11 @@ in place through private finalization. Explicit cursor users retain consuming
 commit; no borrowed publication method exposes a reusable finalized writer. Tuple and map callbacks can construct completed children through the same
 cursor without a field buffer. Each outstanding reservation retains its own
 completion debt, so a caught fill failure cannot publish an unfinished child.
-A partially filled tuple cannot commit. An original tuple-field slice is
-qualified as one cohort after reservation; callbacks retain per-field checks
+A partially filled tuple cannot commit. Proper lists and lists of equal-arity
+tuples qualify their supplied field cohort once before reserving the common
+cursor suffix. A caught partial tuple-list failure remains uncommittable.
+An original tuple-field slice is qualified as one cohort after reservation;
+callbacks retain per-field checks
 before invoking the next fill. Packed starts use bulk interior and vacant
 bytes, preserving boundary nibbles, private heads and Fragment placement.
 

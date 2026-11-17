@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
+use crate::execution_word::structural_fragment::FragmentNumericProjection;
 
 /// Inert progress anchored in the original fenced process heap.
 ///
@@ -43,6 +45,41 @@ pub enum RegionSetEtfEncodeStep {
         fields: usize,
     },
     Resource,
+}
+
+/// Compact scalar or structural projection for a synchronous serializer.
+///
+/// Binary payload validation stays with the byte-slice read. Unsupported
+/// families retain their ordinary semantic encoder. Atoms borrow their
+/// canonical registry identity under the original reader.
+#[doc(hidden)]
+pub enum RegionSetTermReadStep<'loan> {
+    /// Canonical immediate integer.
+    Small(i64),
+    /// Validated finite float.
+    Float(f64),
+    /// Borrowed canonical atom identity.
+    Atom(&'loan Atom),
+    /// Boxed integer whose magnitude uses the limb reader.
+    BigInt,
+    /// Tuple with its checked header arity.
+    Tuple {
+        /// Number of fields.
+        arity: usize,
+    },
+    /// Canonical empty list.
+    Nil,
+    /// Qualified cons cell.
+    ListCell,
+    /// Flat map with its checked head size.
+    FlatMap {
+        /// Number of associations.
+        pairs: usize,
+    },
+    /// Binary family whose payload is checked by the byte reader.
+    Binary,
+    /// Valid source requiring the ordinary semantic encoder.
+    Other,
 }
 
 /// Canonical identity shells copied by the ETF reader, with the existing
@@ -184,6 +221,135 @@ fn invalid() -> RegionSetTermProjectionRejection {
 }
 
 impl RegionSetTermReadLoan<'_> {
+    /// Project a compact scalar or shape under this immutable source.
+    ///
+    /// Binary bytes and bignum limbs keep their own payload validation before
+    /// use. Identities, resources and non-Flat maps return `Other`.
+    ///
+    /// # Errors
+    /// Rejects malformed coordinates, headers, floats or canonical immediates.
+    #[doc(hidden)]
+    pub fn read_step(
+        &self,
+        value: &RegionSetEtfEncodeValue,
+    ) -> Result<RegionSetTermReadStep<'_>, RegionSetTermProjectionRejection> {
+        use RegionSetTermReadStep as Step;
+        let decoded = value.word.decode().map_err(|_| invalid())?;
+        let source = self.source_for(decoded).map_err(|_| invalid())?;
+        if let Some(source) = source {
+            source.ensure_domain_live().map_err(|_| invalid())?;
+        }
+        match decoded {
+            DecodedExecutionWord::Small(small) => {
+                self.owner
+                    .validate_decoded_owner_term_in_source(decoded, source)
+                    .map_err(|_| invalid())?;
+                Ok(Step::Small(small))
+            }
+            DecodedExecutionWord::Atom(index) => {
+                self.owner
+                    .validate_decoded_owner_term_in_source(decoded, source)
+                    .map_err(|_| invalid())?;
+                let atom = crate::atom_registry::resolve(index).ok_or_else(invalid)?;
+                Ok(Step::Atom(atom.atom_index().atom()))
+            }
+            DecodedExecutionWord::Nil | DecodedExecutionWord::EmptyTuple => {
+                self.owner
+                    .validate_decoded_owner_term_in_source(decoded, source)
+                    .map_err(|_| invalid())?;
+                Ok(if matches!(decoded, DecodedExecutionWord::Nil) {
+                    Step::Nil
+                } else {
+                    Step::Tuple { arity: 0 }
+                })
+            }
+            DecodedExecutionWord::Direct(reference) => {
+                let source = source.ok_or_else(invalid)?;
+                let (space, start, kind) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?;
+                if kind == DirectKind::Cons {
+                    return Ok(Step::ListCell);
+                }
+                let header = LiveRegionSemanticSource::direct_header(source, space, start)
+                    .map_err(|_| invalid())?;
+                match header.kind() {
+                    ObjectKind::Tuple => Ok(Step::Tuple {
+                        arity: usize::try_from(header.payload_words()).map_err(|_| invalid())?,
+                    }),
+                    ObjectKind::Float => Ok(Step::Float(f64::from_bits(
+                        source
+                            .direct_float_bits(space, start, header)
+                            .map_err(|_| invalid())?,
+                    ))),
+                    ObjectKind::BigInt => Ok(Step::BigInt),
+                    ObjectKind::Binary | ObjectKind::BitBinary => Ok(Step::Binary),
+                    ObjectKind::FlatMap => {
+                        let view = DirectMapAllocationView::at(source, space, start)
+                            .map_err(|_| invalid())?
+                            .ok_or_else(invalid)?;
+                        let DirectMapAllocationKind::FlatMap { pair_count } = view.kind() else {
+                            return Err(invalid());
+                        };
+                        Ok(Step::FlatMap { pairs: pair_count })
+                    }
+                    _ => Ok(Step::Other),
+                }
+            }
+            DecodedExecutionWord::External(reference) => {
+                let source = source.ok_or_else(invalid)?;
+                let Some(view) = term_ref::literal_area_object_view(
+                    self.owner,
+                    source,
+                    reference,
+                    reference.kind(),
+                )?
+                else {
+                    source
+                        .validate_external(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| invalid())?;
+                    return Ok(Step::Other);
+                };
+                match view.shape() {
+                    FragmentObjectShape::Tuple => Ok(Step::Tuple {
+                        arity: view.words().len() - 1,
+                    }),
+                    FragmentObjectShape::Cons => Ok(Step::ListCell),
+                    FragmentObjectShape::BigInt => Ok(Step::BigInt),
+                    FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
+                        Ok(Step::Binary)
+                    }
+                    FragmentObjectShape::Float => {
+                        let FragmentNumericProjection::FloatBits(bits) = view
+                            .area()
+                            .fragment_storage()
+                            .numeric_projection(view.root())
+                            .map_err(|_| invalid())?
+                        else {
+                            return Err(invalid());
+                        };
+                        Ok(Step::Float(f64::from_bits(bits)))
+                    }
+                    FragmentObjectShape::FlatMap => {
+                        let pairs = view.words().len().checked_sub(3).ok_or_else(invalid)?;
+                        if view.words()[1].scalar_payload_bits() != pairs as u64 {
+                            return Err(invalid());
+                        }
+                        Ok(Step::FlatMap { pairs })
+                    }
+                    _ => Ok(Step::Other),
+                }
+            }
+            DecodedExecutionWord::LocalPid { .. } => {
+                self.owner
+                    .validate_decoded_owner_term_in_source(decoded, source)
+                    .map_err(|_| invalid())?;
+                Ok(Step::Other)
+            }
+            DecodedExecutionWord::NonValue => Err(invalid()),
+        }
+    }
+
     /// Read the original VM identity domain for local encoding options.
     ///
     /// # Errors
@@ -688,6 +854,31 @@ impl RegionSetTermReadLoan<'_> {
                 }
             }
             DecodedExecutionWord::External(reference) => {
+                if let Some(view) = term_ref::literal_area_object_view(
+                    self.owner,
+                    source,
+                    reference,
+                    reference.kind(),
+                )? {
+                    match view.shape() {
+                        FragmentObjectShape::Tuple => {
+                            return Ok(RegionSetEtfEncodeStep::Tuple {
+                                arity: view.words().len() - 1,
+                            });
+                        }
+                        FragmentObjectShape::Cons => return Ok(RegionSetEtfEncodeStep::ListCell),
+                        FragmentObjectShape::Binary | FragmentObjectShape::BitBinary => {
+                            let projection = view
+                                .area()
+                                .joined_binary_projection(view.root())
+                                .map_err(|_| invalid())?;
+                            let (_, bit_len) = validate_fragment_binary_projection(&projection)
+                                .map_err(|_| invalid())?;
+                            return Ok(RegionSetEtfEncodeStep::Binary { bit_len });
+                        }
+                        _ => {}
+                    }
+                }
                 source
                     .validate_external(reference, RelocationWordLocation::Root(0))
                     .map_err(|_| invalid())?;
@@ -870,27 +1061,33 @@ impl RegionSetTermReadLoan<'_> {
                 )))
             }
             DecodedExecutionWord::External(reference) if reference.kind() == ExternalKind::Cons => {
-                self.with_encode_read(value, |read| match read {
-                    EncodeRead::Resident(term) => term
-                        .with_cons(|head, tail| {
-                            let byte = if check_byte {
-                                if let Some(small) = head.as_small() {
-                                    u8::try_from(small).ok()
-                                } else {
-                                    let _ = head.class()?;
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-                            Ok((
-                                RegionSetEtfEncodeValue::resident(head.word),
-                                RegionSetEtfEncodeValue::resident(tail.word),
-                                byte,
-                            ))
-                        })?
-                        .transpose(),
-                })
+                let source = self
+                    .source_for(decoded)
+                    .map_err(|_| invalid())?
+                    .ok_or_else(invalid)?;
+                source.ensure_domain_live().map_err(|_| invalid())?;
+                let view =
+                    LiteralAreaObjectView::at(source, reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| invalid())?;
+                let Some((head, tail)) = view
+                    .cons_fields(RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?
+                else {
+                    return Ok(None);
+                };
+                let byte = if check_byte {
+                    match head.decode().map_err(|_| invalid())? {
+                        DecodedExecutionWord::Small(small) => u8::try_from(small).ok(),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                Ok(Some((
+                    RegionSetEtfEncodeValue::resident(head),
+                    RegionSetEtfEncodeValue::resident(tail),
+                    byte,
+                )))
             }
             DecodedExecutionWord::NonValue => Err(invalid()),
             other => {
@@ -908,7 +1105,7 @@ impl RegionSetTermReadLoan<'_> {
 
     /// Borrow an aligned byte slice for a whole-byte resident binary without
     /// chunk-loop decoding. Returns `Ok(None)` for bitstrings, unaligned
-    /// sub-binaries, non-binaries, or large literal-area binaries so callers can
+    /// sub-binaries or non-binaries so callers can
     /// stream through [`Self::etf_encode_binary_chunk`].
     ///
     /// # Errors
@@ -999,9 +1196,6 @@ impl RegionSetTermReadLoan<'_> {
                     .map_err(|_| invalid())?
                     .ok_or_else(invalid)?;
                 source.ensure_domain_live().map_err(|_| invalid())?;
-                source
-                    .validate_external(reference, RelocationWordLocation::Root(0))
-                    .map_err(|_| invalid())?;
                 let Some(view) = term_ref::literal_area_object_view(
                     self.owner,
                     source,
@@ -1009,6 +1203,9 @@ impl RegionSetTermReadLoan<'_> {
                     reference.kind(),
                 )?
                 else {
+                    source
+                        .validate_external(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| invalid())?;
                     return Ok(None);
                 };
                 if !matches!(
@@ -1017,36 +1214,49 @@ impl RegionSetTermReadLoan<'_> {
                 ) {
                     return Ok(None);
                 }
-                let binary = view
+                let projection = view
                     .area()
-                    .joined_binary_semantic_view(view.root())
+                    .joined_binary_projection(view.root())
                     .map_err(|_| invalid())?;
-                if binary.kind() != ObjectKind::Binary || !binary.bit_len().is_multiple_of(8) {
+                let (kind, bit_len) =
+                    validate_fragment_binary_projection(&projection).map_err(|_| invalid())?;
+                if kind != ObjectKind::Binary {
                     return Ok(None);
                 }
-                let byte_len = usize::try_from(binary.bit_len() / 8)
+                let byte_len = usize::try_from(bit_len / 8)
                     .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-                if byte_len > 64 {
-                    return Ok(None);
-                }
-                let mut inline = [0_u8; 64];
-                let mut offset = 0;
-                while offset < byte_len {
-                    let (chunk, bits) =
-                        binary.chunk_bits((offset as u64) * 8).ok_or_else(invalid)?;
-                    let chunk_bytes = usize::from(bits / 8);
-                    if chunk_bytes == 0 || !bits.is_multiple_of(8) {
-                        return Err(invalid());
+                match projection {
+                    JoinedFragmentBinaryProjection::Inline { data, .. } => {
+                        let mut inline = [0u8; 64];
+                        for (index, word) in data.iter().enumerate() {
+                            let offset = index * 8;
+                            let take = (byte_len - offset).min(8);
+                            inline[offset..offset + take]
+                                .copy_from_slice(&word.scalar_payload_bits().to_be_bytes()[..take]);
+                        }
+                        #[cfg(feature = "test-observability")]
+                        if byte_len > 0 {
+                            crate::storage_access_observation::note_etf_binary_chunk_read();
+                        }
+                        Ok(Some(read(&inline[..byte_len])))
                     }
-                    let take = chunk_bytes.min(byte_len - offset);
-                    inline[offset..offset + take].copy_from_slice(&chunk.to_be_bytes()[..take]);
-                    offset += take;
+                    JoinedFragmentBinaryProjection::Leased {
+                        owner, bit_start, ..
+                    } if bit_start.is_multiple_of(8) => {
+                        let start = usize::try_from(bit_start / 8).map_err(|_| invalid())?;
+                        let end = start.checked_add(byte_len).ok_or_else(invalid)?;
+                        let bytes = owner
+                            .accessible_bytes()
+                            .get(start..end)
+                            .ok_or_else(invalid)?;
+                        #[cfg(feature = "test-observability")]
+                        if byte_len > 0 {
+                            crate::storage_access_observation::note_etf_binary_chunk_read();
+                        }
+                        Ok(Some(read(bytes)))
+                    }
+                    _ => Ok(None),
                 }
-                #[cfg(feature = "test-observability")]
-                if byte_len > 0 {
-                    crate::storage_access_observation::note_etf_binary_chunk_read();
-                }
-                Ok(Some(read(&inline[..byte_len])))
             }
             DecodedExecutionWord::NonValue => Err(invalid()),
             other => {
@@ -1060,6 +1270,83 @@ impl RegionSetTermReadLoan<'_> {
                 Ok(None)
             }
         }
+    }
+
+    /// Capture both fields of a checked two-element tuple in one projection.
+    ///
+    /// # Errors
+    /// Rejects malformed tuple storage; other shapes return `None`.
+    #[doc(hidden)]
+    pub fn etf_encode_tuple_pair(
+        &self,
+        value: &RegionSetEtfEncodeValue,
+    ) -> Result<
+        Option<(RegionSetEtfEncodeValue, RegionSetEtfEncodeValue)>,
+        RegionSetTermProjectionRejection,
+    > {
+        let decoded = value.word.decode().map_err(|_| invalid())?;
+        let source = self.source_for(decoded).map_err(|_| invalid())?;
+        let pair = match decoded {
+            DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Boxed => {
+                let source = source.ok_or_else(invalid)?;
+                source.ensure_domain_live().map_err(|_| invalid())?;
+                let (space, start, _) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?;
+                let header = LiveRegionSemanticSource::direct_header(source, space, start)
+                    .map_err(|_| invalid())?;
+                if header.kind() != ObjectKind::Tuple || header.payload_words() != 2 {
+                    return Ok(None);
+                }
+                (
+                    source
+                        .word(space, start + 1)
+                        .map_err(|_| invalid())?
+                        .decode_execution()
+                        .map_err(|_| invalid())?,
+                    source
+                        .word(space, start + 2)
+                        .map_err(|_| invalid())?
+                        .decode_execution()
+                        .map_err(|_| invalid())?,
+                )
+            }
+            DecodedExecutionWord::External(reference) => {
+                let source = source.ok_or_else(invalid)?;
+                source.ensure_domain_live().map_err(|_| invalid())?;
+                let Some(view) = term_ref::literal_area_object_view(
+                    self.owner,
+                    source,
+                    reference,
+                    reference.kind(),
+                )?
+                else {
+                    source
+                        .validate_external(reference, RelocationWordLocation::Root(0))
+                        .map_err(|_| invalid())?;
+                    return Ok(None);
+                };
+                if view.shape() != FragmentObjectShape::Tuple || view.words().len() != 3 {
+                    return Ok(None);
+                }
+                (
+                    view.execution_value(view.words()[1], RelocationWordLocation::Root(0))
+                        .map_err(|_| invalid())?,
+                    view.execution_value(view.words()[2], RelocationWordLocation::Root(0))
+                        .map_err(|_| invalid())?,
+                )
+            }
+            _ => {
+                self.owner
+                    .validate_decoded_owner_term_in_source(decoded, source)
+                    .map_err(|_| invalid())?;
+                return Ok(None);
+            }
+        };
+        Ok(Some((
+            RegionSetEtfEncodeValue::resident(pair.0),
+            RegionSetEtfEncodeValue::resident(pair.1),
+        )))
     }
 
     /// Capture one direct or literal-area tuple child directly from this reader.
@@ -1113,6 +1400,31 @@ impl RegionSetTermReadLoan<'_> {
                 .map_err(|_| invalid())?;
             return Ok(RegionSetEtfEncodeValue::resident(word));
         }
+        if let DecodedExecutionWord::External(reference) = decoded {
+            let source = self
+                .source_for(decoded)
+                .map_err(|_| invalid())?
+                .ok_or_else(invalid)?;
+            source.ensure_domain_live().map_err(|_| invalid())?;
+            let view =
+                LiteralAreaObjectView::at(source, reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?;
+            if view.shape() != FragmentObjectShape::Tuple {
+                return Err(invalid());
+            }
+            let arity = view.words().len() - 1;
+            if index >= arity {
+                return Err(RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                    index,
+                    arity,
+                });
+            }
+            let word = view
+                .public_value_at(index + 1, RelocationWordLocation::Root(0))
+                .map_err(|_| invalid())?
+                .ok_or_else(invalid)?;
+            return Ok(RegionSetEtfEncodeValue::resident(word));
+        }
         let word = self
             .etf_encode_tuple_child(value.word, index)?
             .ok_or_else(invalid)?;
@@ -1148,6 +1460,34 @@ impl RegionSetTermReadLoan<'_> {
                 Ok(RegionSetEtfEncodeValue::resident(word))
             }
         })
+    }
+
+    /// Capture the next Flat map pair in its original physical order.
+    ///
+    /// Other map representations decline before advancing the cursor, so a
+    /// synchronous consumer can retain its ordinary map-ordering fallback.
+    ///
+    /// # Errors
+    /// Rejects malformed map storage or a stale cursor.
+    #[doc(hidden)]
+    pub fn etf_encode_flat_map_next(
+        &self,
+        value: &RegionSetEtfEncodeValue,
+        cursor: &mut RegionSetEtfEncodeMapCursor,
+    ) -> Result<
+        Option<(RegionSetEtfEncodeValue, RegionSetEtfEncodeValue)>,
+        RegionSetTermProjectionRejection,
+    > {
+        if matches!(cursor.phase, MapPhase::Initial)
+            && !self.with_encode_read(value, |read| match read {
+                EncodeRead::Resident(term) => {
+                    term.with_flat_map_keys(|_| ()).map(|keys| keys.is_some())
+                }
+            })?
+        {
+            return Ok(None);
+        }
+        self.etf_encode_map_next(value, cursor)
     }
 
     /// Capture the next physical map pair without root admission or replay.
@@ -1435,7 +1775,7 @@ impl RegionSetTermReadLoan<'_> {
 }
 
 impl RegionSetTermRef<'_> {
-    /// Run synchronous ETF sizing through the original immutable owner.
+    /// Run bounded synchronous serialization through the original immutable owner.
     ///
     /// The callback receives no heap mutation authority. Its source coordinate
     /// is inert and must not be retained after this synchronous read.

@@ -423,6 +423,58 @@ impl<'seg> YoungCursor<'seg> {
         Ok(word)
     }
 
+    /// Append a proper list from one qualified field cohort.
+    ///
+    /// # Errors
+    /// Rejects invalid fields or insufficient vacant capacity.
+    pub fn alloc_list_from_slice(
+        &mut self,
+        fields: &[ExecutionWord],
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        self.qualify(fields)?;
+        let (word, first) = self.reserve_list_spine(fields.len())?;
+        for (index, field) in fields.iter().copied().enumerate() {
+            self.core_mut().young.words[first + 2 * index] = ObjectStorageWord::execution(field);
+        }
+        Ok(word)
+    }
+
+    /// Append a proper list of equal-arity tuples from one flat field cohort.
+    ///
+    /// Each consecutive group supplies one tuple's fields in their original
+    /// order. The entire cohort is qualified once before reservation.
+    ///
+    /// # Errors
+    /// Rejects zero arity, incomplete groups, invalid fields or insufficient
+    /// vacant capacity. A partial construction cannot be committed.
+    pub fn alloc_tuple_list_from_fields(
+        &mut self,
+        arity: usize,
+        fields: &[ExecutionWord],
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        if arity == 0 || !fields.len().is_multiple_of(arity) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        self.qualify(fields)?;
+        self.incomplete = self
+            .incomplete
+            .checked_add(1)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let (word, first) = self.reserve_list_spine(fields.len() / arity)?;
+        for (index, fields) in fields.chunks_exact(arity).enumerate() {
+            let (tuple, start) = self.reserve_nil_tuple(arity)?;
+            for (slot, field) in self.core_mut().young.words[start + 1..start + 1 + arity]
+                .iter_mut()
+                .zip(fields)
+            {
+                *slot = ObjectStorageWord::execution(*field);
+            }
+            self.core_mut().young.words[first + 2 * index] = ObjectStorageWord::execution(tuple);
+        }
+        self.incomplete -= 1;
+        Ok(word)
+    }
+
     /// Append a tuple without an arity-specific staging buffer.
     ///
     /// # Errors

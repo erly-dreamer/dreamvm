@@ -798,6 +798,7 @@ impl<'owner> RegionSetTermReadLoan<'owner> {
         }))
     }
 
+    #[inline]
     pub(super) fn source_for<'loan>(
         &'loan self,
         decoded: DecodedExecutionWord,

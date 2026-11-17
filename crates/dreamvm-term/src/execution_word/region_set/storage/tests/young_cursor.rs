@@ -2576,3 +2576,86 @@ fn large_bigint_minor_slice_copy_preserves_limbs_and_word_faults() {
             .unwrap();
     }
 }
+
+#[test]
+fn young_cursor_list_cohorts_keep_order_and_refused_tuple_groups_roll_back() {
+    let domain = Domain::new();
+    let fields: Vec<_> = (1..=4).map(|n| ExecutionWord::small(n).unwrap()).collect();
+    let mut owner = copy_destination(&domain, 64, 0);
+    let mut state = RegionSetSegmentState::default();
+    let (root, report) = owner
+        .open_segment(&mut state)
+        .with_young_cursor(|cursor| {
+            let tuples = cursor.alloc_tuple_list_from_fields(2, &fields)?;
+            let list = cursor.alloc_list_from_slice(&fields)?;
+            cursor.alloc_tuple_from_slice(&[tuples, list])
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.allocation_words, 21);
+    owner
+        .with_owner_term_ref(root, |root| {
+            root.with_tuple_element(0, |tuples| {
+                let mut seen = Vec::new();
+                tuples
+                    .visit_list(8, |item| {
+                        let RegionSetListItem::Element(tuple) = item else {
+                            panic!("proper tuple list")
+                        };
+                        let left = tuple
+                            .with_tuple_element(0, |value| value.as_small().unwrap())
+                            .unwrap()
+                            .unwrap();
+                        let right = tuple
+                            .with_tuple_element(1, |value| value.as_small().unwrap())
+                            .unwrap()
+                            .unwrap();
+                        seen.push((left, right));
+                        true
+                    })
+                    .unwrap();
+                assert_eq!(seen, [(1, 2), (3, 4)]);
+            })
+            .unwrap()
+            .unwrap();
+            root.with_tuple_element(1, |list| {
+                let mut seen = Vec::new();
+                list.visit_list(8, |item| {
+                    let RegionSetListItem::Element(value) = item else {
+                        panic!("proper scalar list")
+                    };
+                    seen.push(value.as_small().unwrap());
+                    true
+                })
+                .unwrap();
+                assert_eq!(seen, [1, 2, 3, 4]);
+            })
+            .unwrap()
+            .unwrap();
+        })
+        .unwrap();
+    let mut roots = [root];
+    owner
+        .compact_stopped_roots(&domain.lease, RegionSetCollectionKind::Full, &mut roots)
+        .unwrap();
+    assert_eq!(owner.heap_word_observation().young_words, 21);
+    owner.close();
+
+    let mut owner = copy_destination(&domain, 16, 0);
+    let before = owner_projection_state(&owner);
+    let mut state = RegionSetSegmentState::default();
+    let mut segment = owner.open_segment(&mut state);
+    let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+    assert!(cursor.alloc_tuple_list_from_fields(0, &fields).is_err());
+    assert!(cursor.alloc_tuple_list_from_fields(3, &fields).is_err());
+    assert!(
+        cursor
+            .alloc_tuple_list_from_fields(1, &[fields[0]; 5])
+            .is_err()
+    );
+    assert!(
+        cursor.commit().is_err(),
+        "caught partial cohort cannot publish"
+    );
+    assert_eq!(owner_projection_state(segment.owner()), before);
+}

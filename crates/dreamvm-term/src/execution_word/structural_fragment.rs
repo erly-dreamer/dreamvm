@@ -3328,19 +3328,18 @@ impl FragmentBackingV1 {
         &self,
         resolved: ResolvedFragmentRoot,
     ) -> Result<FragmentBinaryProjection<'_>, FragmentProjectionRejection> {
-        let resolved = self
-            .resolve_location(resolved.location)
-            .filter(|current| current.shape == resolved.shape)
+        let (current, words) = self
+            .sealed_public_location_and_words(resolved.location)
+            .filter(|(current, _)| current.shape == resolved.shape)
             .ok_or(FragmentProjectionRejection::MalformedObject)?;
-        let expected = match resolved.shape {
+        let expected = match current.shape {
             FragmentObjectShape::Binary => ObjectKind::Binary,
             FragmentObjectShape::BitBinary => ObjectKind::BitBinary,
             _ => return Err(FragmentProjectionRejection::MalformedObject),
         };
-        let segment = self.segment_for(resolved)?;
-        let offset = usize::try_from(resolved.word_offset())
+        let offset = usize::try_from(current.word_offset())
             .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
-        fragment_binary_payload(expected, boxed_payload(segment, offset, expected)?, offset)
+        fragment_binary_payload(expected, &words[1..], offset)
     }
 
     pub(super) fn resource_projection(

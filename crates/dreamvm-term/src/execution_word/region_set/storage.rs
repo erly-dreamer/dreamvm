@@ -81,7 +81,7 @@ mod etf_read;
 mod exact_equality;
 pub use etf_read::{
     RegionSetEtfEncodeIdentity, RegionSetEtfEncodeMapCursor, RegionSetEtfEncodeStep,
-    RegionSetEtfEncodeValue,
+    RegionSetEtfEncodeValue, RegionSetTermReadStep,
 };
 mod inline_exact;
 mod persistent_literal_copy;
@@ -7968,15 +7968,8 @@ impl<'owner> LiveB5Source<'owner> {
             }
             DescriptorRecordKind::ResidentLiteralArea => {
                 let area = record.literal_area();
-                let root = area.resolve_external_root(reference).ok_or(
-                    B5RelocationRejection::ExternalOffsetNotRoot {
-                        location,
-                        offset: reference.word_offset(),
-                    },
-                )?;
-                if !area.contains_public_root(root) {
-                    return Err(B5RelocationRejection::PrivateDescriptorEscaped { location });
-                }
+                area.resolve_public_external_root_and_words(reference)
+                    .ok_or(B5RelocationRejection::PrivateDescriptorEscaped { location })?;
             }
             DescriptorRecordKind::ResidentBinaryLease => {
                 return Err(B5RelocationRejection::BinaryLeaseEscaped { location });
