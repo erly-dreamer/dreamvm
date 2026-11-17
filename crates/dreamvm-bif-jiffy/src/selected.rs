@@ -351,14 +351,20 @@ fn parse_fast_encode_options(args: BifArgs<'_>) -> Option<EncodeOptions> {
     Some(options)
 }
 
-const FAST_ENCODE_CACHE_CAPACITY: usize = 16;
-const FAST_ENCODE_CACHE_SLOTS: usize = 32;
+const FAST_ENCODE_CACHE_CAPACITY: usize = 32;
+const FAST_ENCODE_CACHE_SLOTS: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastEncodedContext {
+    // Quoted binaries have identical spelling as keys and values.
+    Text,
+    Value(usize),
+    Member(usize),
+}
 
 struct FastEncodedRange {
     source: dreamvm_term::RegionSetEtfEncodeValue,
-    // Strings have identical key/value spelling. Compound output belongs only
-    // to a value at this effective pretty-print indentation.
-    indent: Option<usize>,
+    context: FastEncodedContext,
     range: core::ops::Range<usize>,
 }
 
@@ -376,8 +382,7 @@ impl FastEncodeState<'_> {
         &mut self,
         reader: &dreamvm_term::RegionSetTermReadLoan<'_>,
         value: &dreamvm_term::RegionSetEtfEncodeValue,
-        indent: usize,
-        key: bool,
+        context: FastEncodedContext,
     ) -> Result<bool, ()> {
         let Some(hash) = value.storage_identity_hash() else {
             return Ok(false);
@@ -386,10 +391,12 @@ impl FastEncodeState<'_> {
         // At most half the table is occupied, and entries are never deleted
         // within a read. An empty slot therefore terminates every miss.
         while let Some(entry) = &self.cache[slot] {
-            if (!key || entry.indent.is_none())
-                && entry.indent.is_none_or(|level| level == indent)
-                && reader.etf_encode_same_word(&entry.source, value)
-            {
+            let compatible = entry.context == context
+                || matches!(
+                    (entry.context, context),
+                    (FastEncodedContext::Text, FastEncodedContext::Value(_))
+                );
+            if compatible && reader.etf_encode_same_word(&entry.source, value) {
                 if self.out.len().saturating_add(entry.range.len()) > self.byte_limit {
                     return Err(());
                 }
@@ -404,7 +411,7 @@ impl FastEncodeState<'_> {
     fn remember(
         &mut self,
         value: &dreamvm_term::RegionSetEtfEncodeValue,
-        indent: Option<usize>,
+        context: FastEncodedContext,
         start: usize,
     ) {
         if self.cache_len < FAST_ENCODE_CACHE_CAPACITY
@@ -418,7 +425,7 @@ impl FastEncodeState<'_> {
             }
             self.cache[slot] = Some(FastEncodedRange {
                 source,
-                indent,
+                context,
                 range: start..self.out.len(),
             });
             self.cache_len += 1;
@@ -449,7 +456,7 @@ impl FastEncodeState<'_> {
     ) -> Result<(), ()> {
         use dreamvm_term::RegionSetTermReadStep as ReadStep;
         self.bump()?;
-        if self.copy_cached(reader, key, 0, true)? {
+        if self.copy_cached(reader, key, FastEncodedContext::Text)? {
             return Ok(());
         }
         match reader.read_step(key).map_err(|_| ())? {
@@ -475,6 +482,31 @@ impl FastEncodeState<'_> {
             _ => return Err(()),
         }
         self.check_bytes()
+    }
+
+    fn write_member(
+        &mut self,
+        reader: &dreamvm_term::RegionSetTermReadLoan<'_>,
+        member: &dreamvm_term::RegionSetEtfEncodeValue,
+        indent: usize,
+        depth: usize,
+    ) -> Result<(), ()> {
+        self.bump()?;
+        let context = FastEncodedContext::Member(if self.options.pretty { indent } else { 0 });
+        if self.copy_cached(reader, member, context)? {
+            return Ok(());
+        }
+        let start = self.out.len();
+        let (key, value) = reader
+            .etf_encode_tuple_pair(member)
+            .map_err(|_| ())?
+            .ok_or(())?;
+        self.write_key(reader, &key)?;
+        self.out
+            .extend_from_slice(if self.options.pretty { b" : " } else { b":" });
+        self.write_loan_value(reader, &value, indent + 1, depth + 1)?;
+        self.remember(member, context, start);
+        Ok(())
     }
 
     fn write_bigint(
@@ -532,7 +564,7 @@ impl FastEncodeState<'_> {
             .ok_or(())??;
         self.check_bytes()?;
         if quoted {
-            self.remember(value, None, start);
+            self.remember(value, FastEncodedContext::Text, start);
         }
         Ok(())
     }
@@ -607,7 +639,7 @@ impl FastEncodeState<'_> {
         }
         self.bump()?;
         let cache_indent = if self.options.pretty { indent } else { 0 };
-        if self.copy_cached(reader, value, cache_indent, false)? {
+        if self.copy_cached(reader, value, FastEncodedContext::Value(cache_indent))? {
             return Ok(());
         }
         let step = reader.read_step(value).map_err(|_| ())?;
@@ -664,16 +696,9 @@ impl FastEncodeState<'_> {
                     .etf_encode_list_cell(&cursor, false)
                     .map_err(|_| ())?
                 {
-                    let (key, val) = reader
-                        .etf_encode_tuple_pair(&member)
-                        .map_err(|_| ())?
-                        .ok_or(())?;
                     push_fast_member_prefix(&mut self.out, self.options, indent, !first);
                     first = false;
-                    self.write_key(reader, &key)?;
-                    self.out
-                        .extend_from_slice(if self.options.pretty { b" : " } else { b":" });
-                    self.write_loan_value(reader, &val, indent + 1, depth + 1)?;
+                    self.write_member(reader, &member, indent, depth)?;
                     cursor = tail;
                 }
                 if !matches!(reader.read_step(&cursor), Ok(ReadStep::Nil)) {
@@ -714,7 +739,7 @@ impl FastEncodeState<'_> {
         }
         self.check_bytes()?;
         if cache_compound {
-            self.remember(value, Some(cache_indent), start);
+            self.remember(value, FastEncodedContext::Value(cache_indent), start);
         }
         Ok(())
     }
@@ -4405,7 +4430,7 @@ mod tests {
 
         // A shared value can later occupy a key position or a different
         // pretty indentation. Its cached bytes do not change either contract.
-        for invalid_key in [false, true] {
+        for (invalid_key, invalid_value) in [(true, false), (false, true), (false, false)] {
             let mut owner = RegionSetOwner::new_with_capacity(&lease, 233, 8).unwrap();
             let root = build_word(
                 &mut owner,
@@ -4413,12 +4438,19 @@ mod tests {
                 &intern_name,
                 dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
                     let nil = builder.nil()?;
-                    let shared = builder.tuple(&[nil])?;
+                    let key = builder.binary(OwnedBinaryBytes::from_vec(b"key".to_vec()))?;
+                    let value = builder.small(1)?;
+                    let value = builder.cons(value, nil)?;
+                    let member = builder.tuple(&[key, value])?;
+                    let members = builder.cons(member, nil)?;
+                    let shared = builder.tuple(&[members])?;
                     let second = if invalid_key {
                         let value = builder.small(7)?;
                         let member = builder.tuple(&[shared, value])?;
                         let members = builder.cons(member, nil)?;
                         builder.tuple(&[members])?
+                    } else if invalid_value {
+                        member
                     } else {
                         builder.cons(shared, nil)?
                     };
@@ -4434,7 +4466,7 @@ mod tests {
                 args: vec![root],
             };
             let options = EncodeOptions {
-                pretty: !invalid_key,
+                pretty: !invalid_key && !invalid_value,
                 ..EncodeOptions::default()
             };
             let mut reference = None;
@@ -4456,7 +4488,7 @@ mod tests {
                 let result = args
                     .with_term_ref(0, |value| state.write_value(value, 0, 0))
                     .unwrap();
-                assert_eq!(result.is_err(), invalid_key);
+                assert_eq!(result.is_err(), invalid_key || invalid_value);
                 assert_eq!(state.cache_len, 0);
                 assert!(state.cache.iter().all(Option::is_none));
                 if let Some(reference) = &reference {
@@ -4518,8 +4550,16 @@ mod tests {
                     state.write_binary(reader, &second, true).unwrap();
                     let second_output = state.out[first_output.len()..].to_vec();
                     assert_eq!(state.cache_len, 2);
-                    assert!(state.copy_cached(reader, &first, 0, false).unwrap());
-                    assert!(state.copy_cached(reader, &second, 0, true).unwrap());
+                    assert!(
+                        state
+                            .copy_cached(reader, &first, FastEncodedContext::Value(0))
+                            .unwrap()
+                    );
+                    assert!(
+                        state
+                            .copy_cached(reader, &second, FastEncodedContext::Text)
+                            .unwrap()
+                    );
                     let expected = [
                         first_output.as_slice(),
                         second_output.as_slice(),

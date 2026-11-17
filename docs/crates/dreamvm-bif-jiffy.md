@@ -121,9 +121,11 @@ scalar and header projections borrow canonical atoms and preserve the actual
 source pin. Literal reads check public starts without creating Area admissions;
 byte reads validate the original binary window. ASCII strings copy as one
 quoted run when no escape is required. A bounded stack cache reuses completed
-small encoded ranges for physically shared values within that same read.
+small encoded ranges for physically shared values and complete EJSON members
+within that same read.
 An opaque identity hash selects a bounded table probe; every hit still checks
-exact coordinates and the original key or indentation contract.
+exact coordinates and a typed text, value or member context. Members and
+compound values also preserve their effective pretty-print indentation.
 Immediate coordinates skip the cache probe;
 source coordinates retire before result installation can collect the heap.
 Capacity, work, unsupported shape and structured error cases retain the resumable encoder without publishing partial
