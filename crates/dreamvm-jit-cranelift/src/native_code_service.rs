@@ -1179,6 +1179,36 @@ impl StoreState {
         live
     }
 
+    #[cfg(feature = "execution-word-jit")]
+    fn prepare_cold_entry_slot(&mut self) -> Option<usize> {
+        // Use the same bounded rotating slice for expiry and positive rows, so
+        // misses cannot repeatedly scan a full live boot directory.
+        let occupied = self.cold_entries.partition_point(|slot| slot.is_some());
+        let start = self.cold_prune_cursor.min(occupied.saturating_sub(1));
+        let live = self.reclaim_expired_cold_entries();
+        if live < self.cold_entries.len() {
+            return Some(live);
+        }
+        let end = start.saturating_add(COLD_ENTRY_RECLAIM_BATCH).min(live);
+        let index = (start..end).find(|&index| {
+            let row = self.cold_entries[index]
+                .as_ref()
+                .expect("occupied cold prefix");
+            row.product()
+                == crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT
+                && matches!(row.policy, ColdEntryPolicy::InterpreterOnly)
+                && self
+                    .find_integer_head(row.source, row.entry_ip, row.arity)
+                    .or_else(|| self.find_entry(row.source))
+                    .is_some_and(|slot| matches!(self.entry(slot).state, EntryState::Owned { .. }))
+        })?;
+        // Readiness remains in the owned artifact directory. Never evict
+        // source or head refusals, whose sibling-head queries still need them.
+        self.cold_entries[index..live].rotate_left(1);
+        self.cold_entries[live - 1] = None;
+        Some(live - 1)
+    }
+
     #[cfg(feature = "scoped-term-control-jit")]
     fn find_term_head(&self, source: RawBeamSha256, entry_ip: usize, arity: u32) -> Option<usize> {
         #[cfg(test)]
@@ -2749,16 +2779,11 @@ impl NativeCodeService {
         match activated.observe_cold_warmup(entry_ip, arity, product, INTEGER_COLD_OBSERVATIONS) {
             dreamvm_code_server::ColdWarmupObservation::Warming
             | dreamvm_code_server::ColdWarmupObservation::DeclinedForGeneration => false,
-            dreamvm_code_server::ColdWarmupObservation::ReachedThreshold => {
+            dreamvm_code_server::ColdWarmupObservation::ReachedThreshold
+            | dreamvm_code_server::ColdWarmupObservation::AtThreshold => {
                 let mut state = lock(&self.inner.state);
                 self.observe_cold_product_entry_at_threshold_locked(
-                    &mut state, callable, source, entry_ip, arity, product, true,
-                )
-            }
-            dreamvm_code_server::ColdWarmupObservation::AtThreshold => {
-                let mut state = lock(&self.inner.state);
-                self.observe_cold_product_entry_at_threshold_locked(
-                    &mut state, callable, source, entry_ip, arity, product, false,
+                    &mut state, callable, source, entry_ip, arity, product,
                 )
             }
             dreamvm_code_server::ColdWarmupObservation::Unmapped => {
@@ -2771,10 +2796,6 @@ impl NativeCodeService {
     }
 
     #[cfg(feature = "execution-word-jit")]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "keep exact threshold-arrival flag and generation coordinates explicit"
-    )]
     fn observe_cold_product_entry_at_threshold_locked(
         &self,
         state: &mut StoreState,
@@ -2783,7 +2804,6 @@ impl NativeCodeService {
         entry_ip: usize,
         arity: u32,
         product: dreamvm_native_code::NativeExecutionProduct,
-        reached_threshold: bool,
     ) -> bool {
         if state.lifecycle != ServiceLifecycle::Open {
             return false;
@@ -2891,13 +2911,11 @@ impl NativeCodeService {
             row.count = INTEGER_COLD_OBSERVATIONS;
             return true;
         }
-        if !reached_threshold {
+        // The activated module retains the threshold across a directory miss.
+        // Admission can retry without asking for a second threshold crossing.
+        let Some(live) = state.prepare_cold_entry_slot() else {
             return false;
-        }
-        let live = state.reclaim_expired_cold_entries();
-        if live == state.cold_entries.len() {
-            return false;
-        }
+        };
         let insertion =
             cold_product_range(&state.cold_entries, source, entry_ip, arity, product).end;
         state.cold_entries[insertion..=live].rotate_right(1);
@@ -3028,10 +3046,9 @@ impl NativeCodeService {
         // A miss checks a bounded portion of the weak directory. If every row
         // remains live at capacity, repeated misses advance the cursor instead
         // of repeating a full-directory prune.
-        let live = state.reclaim_expired_cold_entries();
-        if live == state.cold_entries.len() {
+        let Some(live) = state.prepare_cold_entry_slot() else {
             return false;
-        }
+        };
         let insertion =
             cold_product_range(&state.cold_entries, source, entry_ip, arity, product).end;
         state.cold_entries[insertion..=live].rotate_right(1);
@@ -3431,13 +3448,10 @@ impl NativeCodeService {
             dreamvm_code_server::ColdWarmupObservation::DeclinedForGeneration => {
                 return IntegerEntryProbe::DeclinedForGeneration;
             }
-            dreamvm_code_server::ColdWarmupObservation::ReachedThreshold => self
+            dreamvm_code_server::ColdWarmupObservation::ReachedThreshold
+            | dreamvm_code_server::ColdWarmupObservation::AtThreshold => self
                 .observe_cold_product_entry_at_threshold_locked(
-                    state, callable, source, entry_ip, arity, product, true,
-                ),
-            dreamvm_code_server::ColdWarmupObservation::AtThreshold => self
-                .observe_cold_product_entry_at_threshold_locked(
-                    state, callable, source, entry_ip, arity, product, false,
+                    state, callable, source, entry_ip, arity, product,
                 ),
             dreamvm_code_server::ColdWarmupObservation::Unmapped => self
                 .observe_cold_product_entry_locked(
@@ -12764,6 +12778,122 @@ mod tests {
                     .all(|pair| pair[0].entry_ip < pair[1].entry_ip)
             );
         }
+        service.close();
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[test]
+    fn cold_integer_retries_threshold_after_full_directory_miss() {
+        let bifs = BifTable::new();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("fib", &bifs);
+        let mut harness = real_binding_harness(&plan);
+        let service = harness.provider.upgrade().unwrap();
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let callable = harness
+            .server
+            .admit_current_module(module.module_name())
+            .unwrap();
+        let entry = module.resolve_function(&Atom::known("fib"), 1).unwrap();
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            unreachable!()
+        };
+        {
+            let mut state = lock(&service.inner.state);
+            for (offset, slot) in state.cold_entries.iter_mut().enumerate() {
+                *slot = Some(ColdEntryObservation {
+                    #[cfg(any(
+                        feature = "scoped-term-control-jit",
+                        feature = "scoped-transaction-jit"
+                    ))]
+                    product:
+                        crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT,
+                    generation: callable.observe(),
+                    source,
+                    entry_ip: entry + offset + 1,
+                    arity: 1,
+                    count: INTEGER_COLD_OBSERVATIONS,
+                    policy: ColdEntryPolicy::UnsupportedHead,
+                });
+            }
+        }
+        for _ in 0..INTEGER_COLD_OBSERVATIONS {
+            assert!(!service.observe_cold_integer_entry(&callable, entry, 1));
+        }
+        lock(&service.inner.state)
+            .cold_entries
+            .last_mut()
+            .unwrap()
+            .take();
+        assert!(
+            service.observe_cold_integer_entry(&callable, entry, 1),
+            "the atomic threshold survives temporary directory refusal"
+        );
+        service.close();
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "execution-word-jit"
+    ))]
+    #[test]
+    fn cold_integer_owned_observations_do_not_starve_another_generation() {
+        let bifs = BifTable::new();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("fib", &bifs);
+        let mut harness = real_binding_harness(&plan);
+        let service = harness.provider.upgrade().unwrap();
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let original = harness
+            .server
+            .admit_current_module(module.module_name())
+            .unwrap();
+        let entry = module.resolve_function(&Atom::known("fib"), 1).unwrap();
+        let waiter = pending(service.request_module(&module, &bifs, declaration(plan.limits())));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let fresh = harness
+            .server
+            .admit_current_module(module.module_name())
+            .unwrap();
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            unreachable!()
+        };
+        {
+            let mut state = lock(&service.inner.state);
+            for (offset, slot) in state.cold_entries.iter_mut().enumerate() {
+                *slot = Some(ColdEntryObservation {
+                    #[cfg(any(
+                        feature = "scoped-term-control-jit",
+                        feature = "scoped-transaction-jit"
+                    ))]
+                    product:
+                        crate::execution_word_lowering::entry_adapter::INTEGER_EXECUTION_PRODUCT,
+                    generation: original.observe(),
+                    source,
+                    entry_ip: entry + offset,
+                    arity: 1,
+                    count: INTEGER_COLD_OBSERVATIONS,
+                    policy: ColdEntryPolicy::InterpreterOnly,
+                });
+            }
+        }
+        for _ in 1..INTEGER_COLD_OBSERVATIONS {
+            assert!(!service.observe_cold_integer_entry(&fresh, entry, 1));
+        }
+        assert!(
+            service.observe_cold_integer_entry(&fresh, entry, 1),
+            "owned artifact state replaces redundant observation metadata"
+        );
+        assert!(service.integer_entry_ready(&original, entry, 1));
         service.close();
     }
 

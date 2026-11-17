@@ -841,8 +841,11 @@ preadmits a fixed directory bounded by its existing entry ceiling. Rows retain
 weak exact-generation identity, source, head, arity and threshold state for
 admission and request outcomes. Each new observation miss checks at most 32 weak
 generations from the directory's persistent cursor. A live full-directory miss
-advances the cursor and stays in bytecode; repeated misses do not repeat a
-full prune. When a checked slice finds an expired generation, one stable pass
+checks that same bounded slice for redundant integer observations whose
+positive ownership remains in the artifact directory, then reclaims one such
+row if present. Source and head refusals remain retained for sibling queries.
+A saturated miss stays in bytecode and retries admission after its original
+atomic warmup threshold; it never requires another threshold crossing. When a checked slice finds an expired generation, one stable pass
 removes all currently expired rows and restores the sorted prefix. Directory
 capacity or storage refusal leaves execution in bytecode. These rows grant no
 eligibility, binding or invocation authority. A completed exhaustive
