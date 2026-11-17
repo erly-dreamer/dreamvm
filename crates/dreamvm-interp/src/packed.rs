@@ -1156,7 +1156,7 @@ impl Dispatcher<'_, '_, '_> {
                                 *y_scrub_pending = false;
                                 self.process.scrub_unrestorable_y_tail();
                             }
-                            *ip = self.run_packed_process_call(
+                            let (next, succeeded) = self.run_packed_process_call(
                                 scope,
                                 active_borrow,
                                 *ip,
@@ -1164,7 +1164,25 @@ impl Dispatcher<'_, '_, '_> {
                                 fcalls,
                                 steps,
                             )?;
-                            return Ok(true);
+                            *ip = next;
+                            // The canonical postlude has already consumed this
+                            // call's action. A successful nonmoving body keeps
+                            // this exact module and scope available; errors and
+                            // newly armed controls retain the ordinary restart.
+                            if !succeeded
+                                || alloc_slot.pressure()
+                                || self.process.gates.bits() != 0
+                                || self.process.selected_call_trace.is_some()
+                                || self.process.debugger_entry_pending()
+                                || !active_borrow.same_owner(self.cur_module.owner())
+                            {
+                                return Ok(true);
+                            }
+                            non_nil_x_bound = self.process.x_regs.len();
+                            executed = true;
+                            #[cfg(feature = "test-observability")]
+                            dispatch_observation::note_packed_process_call_continuation();
+                            continue;
                         }
                     }
                     if route_word != 1 {
@@ -2651,7 +2669,7 @@ impl Dispatcher<'_, '_, '_> {
         call: PackedProcessCall,
         fcalls: &mut i32,
         steps: &mut u32,
-    ) -> Result<usize, DispatchStop> {
+    ) -> Result<(usize, bool), DispatchStop> {
         let arity = match call {
             PackedProcessCall::Relationship { arity, .. }
             | PackedProcessCall::Send { arity, .. } => arity,
@@ -2718,6 +2736,7 @@ impl Dispatcher<'_, '_, '_> {
                     .expect("an exact send intercept retains its original body"),
             }
         };
+        let succeeded = matches!(&outcome, Ok(DispatchStep::Continue));
         *fcalls = self.process.fcalls;
         let next_ip = self.process.ip;
         match self.finish_original_instruction(
@@ -2728,7 +2747,7 @@ impl Dispatcher<'_, '_, '_> {
                 fcalls: remaining,
             }) => {
                 *fcalls = remaining;
-                Ok(ip)
+                Ok((ip, succeeded))
             }
             Ok(DispatchInstructionOutcome::Finished(_)) => {
                 unreachable!("a non-tail process call retains its original caller")

@@ -17,6 +17,8 @@ pub struct DispatchCounts {
     pub packed_alias_sends: u64,
     /// External sends invoked through the original intercept under a packed heap loan.
     pub scoped_external_sends: u64,
+    /// Successful process calls whose canonical postlude retained the packed burst.
+    pub packed_process_call_continuations: u64,
     /// Instructions whose prologue ran the per-instruction gate checks.
     pub gate_checks: u64,
     /// Original instruction-step cap stops before their source executes.
@@ -34,6 +36,7 @@ thread_local! {
             scoped_relationship_calls: 0,
             packed_alias_sends: 0,
             scoped_external_sends: 0,
+            packed_process_call_continuations: 0,
             gate_checks: 0,
             step_cap_stops: 0,
             construction_requests: 0,
@@ -132,4 +135,12 @@ pub(crate) fn all_slow() -> bool {
     static ENVIRONMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     FORCE_ALL_SLOW.with(Cell::get)
         || *ENVIRONMENT.get_or_init(|| std::env::var_os("DREAM_FORCE_ALL_SLOW_DISPATCH").is_some())
+}
+
+pub(crate) fn note_packed_process_call_continuation() {
+    COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.packed_process_call_continuations += 1;
+        counts.set(value);
+    });
 }

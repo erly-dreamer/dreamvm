@@ -38,6 +38,7 @@ struct Run {
     scoped_relationship_calls: u64,
     packed_alias_sends: u64,
     scoped_external_sends: u64,
+    packed_process_call_continuations: u64,
     reductions: u64,
 }
 
@@ -275,6 +276,9 @@ fn run_checked_probe_on_homes(
         scoped_external_sends: dreamvm_interp::dispatch_observation::snapshot()
             .scoped_external_sends
             - dispatch_before.scoped_external_sends,
+        packed_process_call_continuations: dreamvm_interp::dispatch_observation::snapshot()
+            .packed_process_call_continuations
+            - dispatch_before.packed_process_call_continuations,
         mallocs: dreamvm_alloc::thread_allocations() - before,
         counts: effect_counters::take(),
         receive_timer_cancellations: schedulers
@@ -900,6 +904,9 @@ fn pinned_otp_gen_server_calls_use_fitting_sibling_relationships() {
             dreamvm_interp::dispatch_observation::force_all_slow(false);
             assert_eq!(full.packed_alias_sends, 0);
             assert_eq!(full.scoped_external_sends, 0);
+            assert_eq!(full.packed_process_call_continuations, 0);
+            assert!(long.packed_process_call_continuations - short.packed_process_call_continuations >= 19,
+                "the real OTP caller must retain successful canonical calls inside its burst");
             assert_eq!(short.reductions, full_short.reductions);
             assert_eq!(long.reductions, full.reductions);
             assert!(
