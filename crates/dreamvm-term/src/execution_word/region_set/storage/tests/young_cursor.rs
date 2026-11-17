@@ -2731,6 +2731,122 @@ fn young_cursor_tuple_list_extents_keep_odd_starts_and_both_placements() {
 }
 
 #[test]
+fn young_cursor_inline_binary_cohorts_preserve_bytes_stock_and_collection() {
+    let domain = Domain::new();
+    let bytes: Vec<Vec<u8>> = [0, 1, 7, 8, 9, 31, 32, 63, 64]
+        .into_iter()
+        .enumerate()
+        .map(|(index, len)| {
+            (0..len)
+                .map(|offset| u8::try_from((index + offset * 29) % 256).unwrap())
+                .collect()
+        })
+        .collect();
+    for placement in [HeapObjectPlacement::Heap, HeapObjectPlacement::Fragment] {
+        let mut owner = copy_destination(&domain, 256, 0);
+        let mut state = RegionSetSegmentState::default();
+        let (mut roots, report) = {
+            let mut segment = owner.open_segment(&mut state);
+            let mut cursor = segment.open_young_cursor_in(placement).unwrap().unwrap();
+            let prefix = cursor
+                .alloc_tuple_from_slice(&[ExecutionWord::nil(); 2])
+                .unwrap();
+            let mut binaries = Vec::new();
+            cursor
+                .alloc_inline_binaries_into(0, 0, core::iter::empty(), &mut binaries)
+                .unwrap();
+            assert!(binaries.is_empty());
+            cursor
+                .alloc_inline_binaries_into(
+                    bytes.len(),
+                    bytes.iter().map(|value| 3 + value.len().div_ceil(8)).sum(),
+                    bytes.iter().map(Vec::as_slice),
+                    &mut binaries,
+                )
+                .unwrap();
+            let root = cursor.alloc_tuple_from_slice(&binaries).unwrap();
+            ([prefix, root], cursor.commit().unwrap())
+        };
+        let semantic = 4
+            + bytes.len()
+            + bytes
+                .iter()
+                .map(|value| 2 + value.len().div_ceil(8))
+                .sum::<usize>();
+        assert_eq!(report.allocation_words, semantic);
+        assert_eq!(report.physical_words, semantic + bytes.len());
+        assert_eq!(report.young_binary_words_added, 0);
+        let verify = |owner: &RegionSetOwner, root| {
+            owner
+                .with_owner_term_ref(root, |tuple| {
+                    for (index, expected) in bytes.iter().enumerate() {
+                        tuple
+                            .with_tuple_element(index, |binary| {
+                                binary
+                                    .with_binary_bytes(|actual| {
+                                        assert_eq!(actual, expected.as_slice());
+                                    })
+                                    .unwrap()
+                                    .unwrap();
+                            })
+                            .unwrap()
+                            .unwrap();
+                    }
+                })
+                .unwrap();
+        };
+        verify(&owner, roots[1]);
+        for kind in [
+            RegionSetCollectionKind::Minor,
+            RegionSetCollectionKind::Full,
+        ] {
+            owner
+                .compact_stopped_roots(&domain.lease, kind, &mut roots)
+                .unwrap();
+            verify(&owner, roots[1]);
+            let stock = owner.heap_word_observation();
+            assert_eq!(stock.young_words + stock.old_words, semantic);
+        }
+        owner.close();
+    }
+}
+
+#[test]
+fn young_cursor_inline_binary_cohort_refusal_and_plan_mismatch_leave_no_publication() {
+    let domain = Domain::new();
+    let bytes = [7_u8; 64];
+    let oversized = [0_u8; 65];
+    let small = &bytes[..1];
+    let mut owner = copy_destination(&domain, 16, 0);
+    let before = owner_projection_state(&owner);
+    let mut state = RegionSetSegmentState::default();
+    for (count, physical, inputs) in [
+        (1, 12, vec![oversized.as_slice()]),
+        (2, 22, vec![bytes.as_slice(); 2]),
+        (2, 8, vec![small]),
+        (1, 4, vec![small, small]),
+        (1, 4, vec![&bytes[..9]]),
+        (1, 5, vec![small]),
+    ] {
+        let mut segment = owner.open_segment(&mut state);
+        let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+        cursor
+            .alloc_tuple_from_slice(&[ExecutionWord::nil(); 2])
+            .unwrap();
+        let mut output = vec![ExecutionWord::nil()];
+        assert!(
+            cursor
+                .alloc_inline_binaries_into(count, physical, inputs.into_iter(), &mut output)
+                .is_err()
+        );
+        assert_eq!(output, [ExecutionWord::nil()]);
+        assert!(cursor.commit().is_err());
+        assert_eq!(owner_projection_state(segment.owner()), before);
+    }
+    owner.close();
+}
+
+#[test]
 fn young_cursor_resource_magic_references_reuse_identity_and_keep_custody() {
     let domain = Domain::new();
     let (resource, _, _) = resource_fixture(None);

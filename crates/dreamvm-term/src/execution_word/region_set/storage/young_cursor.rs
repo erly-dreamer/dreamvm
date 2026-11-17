@@ -1171,6 +1171,106 @@ impl<'seg> YoungCursor<'seg> {
         self.alloc_heap_bitstring(bytes, bit_len)
     }
 
+    /// Append coordinates for a cohort of byte-aligned inline binaries.
+    ///
+    /// Each input is at most 64 bytes. The producer supplies its measured count
+    /// and physical extent; emitted spans must match before accounting or
+    /// publication. Coordinates stay unpublished until cursor commit.
+    ///
+    /// # Errors
+    /// Rejects unsupported extents, inconsistent plans, incomplete compound
+    /// construction, allocation refusal or insufficient tail capacity. Errors
+    /// preserve the output prefix. A caught reservation or write failure
+    /// leaves the cohort uncommittable.
+    #[doc(hidden)]
+    pub fn alloc_inline_binaries_into<'a, I>(
+        &mut self,
+        count: usize,
+        physical_words: usize,
+        mut inputs: I,
+        output: &mut Vec<ExecutionWord>,
+    ) -> Result<(), YoungAllocError>
+    where
+        I: Iterator<Item = &'a [u8]>,
+    {
+        if self.compound_incomplete {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        let minimum_words = count
+            .checked_mul(3)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if physical_words < minimum_words || (count == 0 && physical_words != 0) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        if count == 0 {
+            return if inputs.next().is_none() {
+                Ok(())
+            } else {
+                Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into())
+            };
+        }
+        // Each inline binary has one physical metadata word beyond its exact
+        // BEAM-semantic header and data stock.
+        let semantic_words = physical_words - count;
+        self.incomplete = self
+            .incomplete
+            .checked_add(1)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let (first, _) = self.reserve(physical_words, DirectStartShape::Boxed)?;
+        let end = first + physical_words;
+        let output_start = output.len();
+        let result: Result<(), YoungAllocError> = (|| {
+            output
+                .try_reserve_exact(count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            let placement = self.placement;
+            let young = &mut self.core_mut().young;
+            let mut start = first;
+            for bytes in inputs {
+                if bytes.len() > 64 || output.len() - output_start == count {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+                }
+                let data_words = bytes.len().div_ceil(8);
+                let next = start
+                    .checked_add(3 + data_words)
+                    .filter(|&next| next <= end)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let word = ExecutionWord::direct(
+                    young
+                        .pointer(start)
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
+                    DirectKind::Boxed,
+                )
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+                young
+                    .set_start(
+                        start,
+                        DirectStartMetadata::allocated(DirectStartShape::Boxed, placement),
+                    )
+                    .expect("the cursor writes only its admitted binary heads");
+                let header = ObjectStorageWord::header(ObjectKind::Binary, (2 + data_words) as u64)
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                Self::write_inline_binary_header(young, start, header, (bytes.len() * 8) as u64);
+                for index in 0..data_words {
+                    young.words[start + 3 + index] =
+                        ObjectStorageWord::from_raw(Self::inline_binary_data_word(bytes, index));
+                }
+                output.push(word);
+                start = next;
+            }
+            if start != end || output.len() - output_start != count {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+            }
+            self.account_as(semantic_words, semantic_words)?;
+            self.incomplete -= 2;
+            Ok(())
+        })();
+        if result.is_err() {
+            output.truncate(output_start);
+        }
+        result
+    }
+
     /// Copy an exact bit extent, normalizing unused trailing payload bits.
     /// # Errors
     /// Rejects a mismatched byte extent, capacity or backing admission.
@@ -1312,14 +1412,28 @@ impl<'seg> YoungCursor<'seg> {
             ObjectKind::Binary,
             (bytes.len() * 8) as u64,
             allocation_words,
-            |index| {
-                let start = index * 8;
-                let source = &bytes[start..bytes.len().min(start + 8)];
-                let mut chunk = [0; 8];
-                chunk[..source.len()].copy_from_slice(source);
-                u64::from_be_bytes(chunk)
-            },
+            |index| Self::inline_binary_data_word(bytes, index),
         )
+    }
+
+    #[inline]
+    fn inline_binary_data_word(bytes: &[u8], index: usize) -> u64 {
+        let start = index * 8;
+        let source = &bytes[start..bytes.len().min(start + 8)];
+        let mut chunk = [0; 8];
+        chunk[..source.len()].copy_from_slice(source);
+        u64::from_be_bytes(chunk)
+    }
+
+    fn write_inline_binary_header(
+        young: &mut physical::DirectBuffer,
+        start: usize,
+        header: ObjectStorageWord,
+        bit_len: u64,
+    ) {
+        young.words[start] = header;
+        young.words[start + 1] = ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE);
+        young.words[start + 2] = ObjectStorageWord::from_raw(bit_len);
     }
 
     fn alloc_inline_binary_words(
@@ -1344,10 +1458,7 @@ impl<'seg> YoungCursor<'seg> {
         let header = ObjectStorageWord::header(kind, (2 + data_words) as u64)
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
         let (start, word) = self.reserve(3 + data_words, DirectStartShape::Boxed)?;
-        let core = self.core_mut();
-        core.young.words[start] = header;
-        core.young.words[start + 1] = ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE);
-        core.young.words[start + 2] = ObjectStorageWord::from_raw(bit_len);
+        Self::write_inline_binary_header(&mut self.core_mut().young, start, header, bit_len);
         for index in 0..data_words {
             let value = data(self, index)?;
             self.core_mut().young.words[start + 3 + index] = ObjectStorageWord::from_raw(value);

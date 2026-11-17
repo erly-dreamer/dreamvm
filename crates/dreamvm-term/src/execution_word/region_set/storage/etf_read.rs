@@ -7,6 +7,7 @@
 use super::*;
 use crate::execution_word::fragment_lifecycle::JoinedFragmentBinaryProjection;
 use crate::execution_word::structural_fragment::FragmentNumericProjection;
+use crate::execution_word::{ExecutionPrimaryTag, TAG_MASK};
 
 /// Inert progress anchored in the original fenced process heap.
 ///
@@ -112,6 +113,20 @@ impl RegionSetEtfEncodeValue {
     /// This operation does not allocate.
     pub fn try_clone(&self) -> Result<Self, RegionSetTermProjectionRejection> {
         Ok(Self { word: self.word })
+    }
+
+    /// Whether this inert coordinate can refer to shared stored structure.
+    ///
+    /// This is only a cache prefilter. It grants no access or validity proof;
+    /// the ordinary reader still qualifies every uncached coordinate.
+    #[doc(hidden)]
+    #[inline]
+    pub fn may_share_storage(&self) -> bool {
+        let tag = self.word.raw() & TAG_MASK;
+        tag == ExecutionPrimaryTag::DirectBoxed.bits()
+            || tag == ExecutionPrimaryTag::DirectCons.bits()
+            || tag == ExecutionPrimaryTag::ExternalBoxed.bits()
+            || tag == ExecutionPrimaryTag::ExternalCons.bits()
     }
 }
 

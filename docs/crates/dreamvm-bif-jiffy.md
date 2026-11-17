@@ -121,7 +121,8 @@ scalar and header projections borrow canonical atoms and preserve the actual
 source pin. Literal reads check public starts without creating Area admissions;
 byte reads validate the original binary window. ASCII strings copy as one
 quoted run when no escape is required. A bounded stack cache reuses completed
-small encoded ranges for physically shared values within that same read;
+small encoded ranges for physically shared values within that same read.
+Immediate coordinates skip the cache probe;
 source coordinates retire before result installation can collect the heap.
 Capacity, work, unsupported shape and structured error cases retain the resumable encoder without publishing partial
 output. Flat-map enumeration preserves physical key order; other map shapes
@@ -129,7 +130,11 @@ keep the ordinary continuation.
 
 Bounded decoding retains one parsed operation sequence and byte arena through
 Young-tail refusal. Integer tokens accumulate during their grammar scan;
-values outside the signed range retain the original decimal bignum path. Array and EJSON member-list construction qualify complete
+values outside the signed range retain the original decimal bignum path.
+Dense cohorts of inline strings share one cursor admission and accounting
+update using the existing parsed size facts. One fallibly admitted word buffer
+holds their unpublished coordinates and the value stack for that write; larger
+strings keep the ordinary leased-binary path. Array and EJSON member-list construction qualify complete
 field cohorts under the common cursor, preserving order and transactional
 rollback. Range-fault tracking is retained only where duplicate-key removal can
 discard that fault; other range failures return to the ordinary parser and

@@ -376,6 +376,9 @@ impl FastEncodeState<'_> {
         indent: usize,
         key: bool,
     ) -> Result<bool, ()> {
+        if !value.may_share_storage() {
+            return Ok(false);
+        }
         for entry in self.cache[..self.cache_len].iter().flatten() {
             if (!key || entry.indent.is_none())
                 && entry.indent.is_none_or(|level| level == indent)
@@ -1074,6 +1077,8 @@ struct JiffyDecodeYoungWriter {
     extra_reductions: u32,
     min_direct_words: usize,
     cold_slots: usize,
+    inline_binary_count: usize,
+    inline_binary_words: usize,
 }
 
 impl NativeYoungCursorWriter for JiffyDecodeYoungWriter {
@@ -1091,10 +1096,35 @@ impl NativeYoungCursorWriter for JiffyDecodeYoungWriter {
         let mut true_word: Option<ExecutionWord> = None;
         let mut false_word: Option<ExecutionWord> = None;
 
+        // Dense string documents share one admission and accounting update.
+        // The same word buffer retains their coordinates below the value stack.
+        let grouped_binaries = self.inline_binary_count >= 8;
+        let stack_base = if grouped_binaries {
+            self.inline_binary_count
+        } else {
+            0
+        };
+        let word_capacity = stack_base
+            .checked_add(self.ops.len())
+            .ok_or(RegionSetTermBuildRejection::Allocation)?;
         let mut stack: Vec<ExecutionWord> = Vec::new();
         stack
-            .try_reserve(self.ops.len().min(1024))
+            .try_reserve_exact(word_capacity)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if grouped_binaries {
+            ctx.cursor.alloc_inline_binaries_into(
+                self.inline_binary_count,
+                self.inline_binary_words,
+                self.ops.iter().filter_map(|op| match op {
+                    FastDecodeOp::String(slice) if slice.len <= 64 => {
+                        Some(slice.as_bytes(&self.arena))
+                    }
+                    _ => None,
+                }),
+                &mut stack,
+            )?;
+        }
+        let mut inline_index = 0;
         for op in &self.ops {
             match op {
                 FastDecodeOp::Null => stack.push(null_word),
@@ -1121,7 +1151,17 @@ impl NativeYoungCursorWriter for JiffyDecodeYoungWriter {
                     stack.push(w);
                 }
                 FastDecodeOp::String(slice) => {
-                    let w = ctx.cursor.alloc_heap_binary(slice.as_bytes(&self.arena))?;
+                    let w = if grouped_binaries && slice.len <= 64 {
+                        let word = stack
+                            .get(inline_index)
+                            .filter(|_| inline_index < stack_base)
+                            .copied()
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        inline_index += 1;
+                        word
+                    } else {
+                        ctx.cursor.alloc_heap_binary(slice.as_bytes(&self.arena))?
+                    };
                     stack.push(w);
                 }
                 FastDecodeOp::Int(value) => {
@@ -1156,6 +1196,7 @@ impl NativeYoungCursorWriter for JiffyDecodeYoungWriter {
                     let start = stack
                         .len()
                         .checked_sub(len)
+                        .filter(|&start| start >= stack_base)
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                     let tail = ctx.cursor.alloc_list_from_slice(&stack[start..])?;
                     stack.truncate(start);
@@ -1167,6 +1208,7 @@ impl NativeYoungCursorWriter for JiffyDecodeYoungWriter {
                     let start = stack
                         .len()
                         .checked_sub(consumed)
+                        .filter(|&start| start >= stack_base)
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                     let map = alloc_map_in_cursor(ctx, &stack[start..], pairs, keep.as_deref())?;
                     stack.truncate(start);
@@ -1178,6 +1220,7 @@ impl NativeYoungCursorWriter for JiffyDecodeYoungWriter {
                     let start = stack
                         .len()
                         .checked_sub(consumed)
+                        .filter(|&start| start >= stack_base)
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                     let list = if keep.is_none() {
                         ctx.cursor
@@ -1202,10 +1245,10 @@ impl NativeYoungCursorWriter for JiffyDecodeYoungWriter {
                 }
             }
         }
-        if stack.len() != 1 {
+        if stack.len() != stack_base + 1 || inline_index != stack_base {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
         }
-        let result = stack[0];
+        let result = stack[stack_base];
         let final_word = if self.with_trailer {
             let tag = ctx.atom("has_trailer")?;
             let trailer_bin = ctx.cursor.alloc_heap_binary(&self.trailer)?;
@@ -1411,15 +1454,25 @@ fn try_fast_decode<'call>(
                 }
                 let mut min_words = 0usize;
                 let mut cold_slots = 0usize;
-                let string_cost = |len: u32, min_words: &mut usize, cold_slots: &mut usize| {
-                    let len = len as usize;
-                    if len <= 64 {
-                        *min_words = min_words.saturating_add(3 + len.div_ceil(8));
-                    } else {
-                        *min_words = min_words.saturating_add(6);
-                        *cold_slots = cold_slots.saturating_add(1);
-                    }
-                };
+                let mut inline_binary_count = 0usize;
+                let mut inline_binary_words = 0usize;
+                let string_cost =
+                    |len: u32,
+                     min_words: &mut usize,
+                     cold_slots: &mut usize,
+                     inline_binary_count: &mut usize,
+                     inline_binary_words: &mut usize| {
+                        let len = len as usize;
+                        if len <= 64 {
+                            let words = 3 + len.div_ceil(8);
+                            *min_words = min_words.saturating_add(words);
+                            *inline_binary_count += 1;
+                            *inline_binary_words += words;
+                        } else {
+                            *min_words = min_words.saturating_add(6);
+                            *cold_slots = cold_slots.saturating_add(1);
+                        }
+                    };
                 loop {
                     let event = match parser.step_arena(bytes, &mut arena) {
                         Ok(ArenaStep::Event(event)) => event,
@@ -1433,7 +1486,16 @@ fn try_fast_decode<'call>(
                             if faults.first().is_some_and(|f| f.fault.is_some()) {
                                 return None;
                             }
-                            return Some((bytes.len(), ops, arena, trailer, min_words, cold_slots));
+                            return Some((
+                                bytes.len(),
+                                ops,
+                                arena,
+                                trailer,
+                                min_words,
+                                cold_slots,
+                                inline_binary_count,
+                                inline_binary_words,
+                            ));
                         }
                         Err(_) => return None,
                     };
@@ -1465,7 +1527,13 @@ fn try_fast_decode<'call>(
                                 ArenaScalar::True => FastDecodeOp::True,
                                 ArenaScalar::False => FastDecodeOp::False,
                                 ArenaScalar::String(s) => {
-                                    string_cost(s.len, &mut min_words, &mut cold_slots);
+                                    string_cost(
+                                        s.len,
+                                        &mut min_words,
+                                        &mut cold_slots,
+                                        &mut inline_binary_count,
+                                        &mut inline_binary_words,
+                                    );
                                     FastDecodeOp::String(s)
                                 }
                                 ArenaScalar::Int(v) => {
@@ -1495,7 +1563,13 @@ fn try_fast_decode<'call>(
                         }
                         ArenaEvent::Key(slice) => {
                             ops.try_reserve(1).ok()?;
-                            string_cost(slice.len, &mut min_words, &mut cold_slots);
+                            string_cost(
+                                slice.len,
+                                &mut min_words,
+                                &mut cold_slots,
+                                &mut inline_binary_count,
+                                &mut inline_binary_words,
+                            );
                             if track_faults {
                                 faults.try_reserve(1).ok()?;
                                 faults.push(FastFaultEntry {
@@ -1623,7 +1697,16 @@ fn try_fast_decode<'call>(
         .ok()?
         .ok()??;
 
-    let (byte_len, ops, arena, trailer, mut min_direct_words, mut cold_slots) = parsed;
+    let (
+        byte_len,
+        ops,
+        arena,
+        trailer,
+        mut min_direct_words,
+        mut cold_slots,
+        inline_binary_count,
+        inline_binary_words,
+    ) = parsed;
     let reductions = slice_reductions(byte_len, options.bytes_per_red);
     let extra = reductions.saturating_sub(10);
 
@@ -1657,6 +1740,8 @@ fn try_fast_decode<'call>(
                 extra_reductions: 0,
                 min_direct_words,
                 cold_slots,
+                inline_binary_count,
+                inline_binary_words,
             })
         }) {
             return Some(outcome);
@@ -4436,6 +4521,8 @@ mod cursor_fallback_tests {
                 extra_reductions: 0,
                 min_direct_words: 0,
                 cold_slots: 0,
+                inline_binary_count: 0,
+                inline_binary_words: 0,
             });
             let NativeYoungCursorFallback::Build(plan) = writer.into_fallback() else {
                 panic!("discarded compound values and long keys retain a complete plan");

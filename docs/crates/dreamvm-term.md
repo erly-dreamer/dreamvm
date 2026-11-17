@@ -131,7 +131,10 @@ A partially filled tuple cannot commit. Proper lists and lists of equal-arity
 tuples qualify their supplied field cohort once before reserving the common
 cursor suffix. Tuple lists admit their complete spine and tuple payloads in
 one extent, retaining the spine-first layout and exact word accounting. A
-caught tuple-list capacity failure remains uncommittable.
+caught tuple-list capacity failure remains uncommittable. Inline-binary
+cohorts likewise reserve their producer-measured aggregate extent once, use
+the common header and byte packing, and retain separate physical and semantic
+stock. Emitted count or extent mismatches reject the unpublished cohort.
 An original tuple-field slice is qualified as one cohort after reservation;
 callbacks retain per-field checks
 before invoking the next fill. Packed starts use bulk interior and vacant
