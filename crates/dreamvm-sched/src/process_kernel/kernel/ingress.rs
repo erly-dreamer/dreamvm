@@ -397,6 +397,9 @@ impl ProcessKernel {
                 return ResidentStagedDrainOutcome::Fatal(fatal);
             }
         }
+        #[cfg(not(feature = "fault-inject"))]
+        let may_finish_action_service = matches!(intent, ResidentStagedDrainIntent::Service)
+            && !self.has_selected_receive_trace_batch(target);
         let receive_vm = self.vm_registries.clone();
         let Some(kind) = self.resident_execution_kind(target) else {
             return ResidentStagedDrainOutcome::Missing;
@@ -482,6 +485,8 @@ impl ProcessKernel {
                 .residents
                 .resident_has_pending_action(target)
                 .unwrap_or(false);
+            #[cfg(not(feature = "fault-inject"))]
+            let mut completed_action_service = None;
             let transaction = match kind {
                 ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless => {
                     let Ok((state, residents, absence)) = self.split_resident_gc_owner(target)
@@ -1098,9 +1103,65 @@ impl ProcessKernel {
                     } else {
                         transaction
                     };
-                    finish_selected_staged_action_lease(lease, kind, &transaction, action_owned)
+                    #[cfg(not(feature = "fault-inject"))]
+                    if may_finish_action_service
+                        && action_owned
+                        && kind == ResidentExecutionKind::Beam
+                        && lease.can_start_action_signal_service()
+                        && matches!(
+                            transaction,
+                            ResidentStagedDrainTransaction::SignalBoundary {
+                                retirement_incident: false
+                            }
+                        )
+                    {
+                        // Mint the same General Service which the Action's
+                        // disposition otherwise publishes. An older Service
+                        // keeps its FIFO position and its existing consumer.
+                        lease.retain_immediate_general_service();
+                        let mut progress = false;
+                        if let Some((charge, runnable)) = lease
+                            .try_complete_ordinary_beam_signal_service(state, target, &mut progress)
+                        {
+                            lease.clear_pending_service();
+                            lease
+                                .finish_ordinary_signal_service_membership(runnable)
+                                .expect("completed Action service retains its original membership");
+                            completed_action_service = Some(charge);
+                            ResidentStagedDrainTransaction::Drained {
+                                retirement_incident: false,
+                            }
+                        } else {
+                            finish_selected_staged_action_lease(
+                                lease,
+                                kind,
+                                &transaction,
+                                action_owned,
+                            )
+                            .expect("a refused Action service retains its original continuation");
+                            transaction
+                        }
+                    } else {
+                        finish_selected_staged_action_lease(
+                            lease,
+                            kind,
+                            &transaction,
+                            action_owned,
+                        )
                         .expect("one staged action consumes its exact lease disposition");
-                    transaction
+                        transaction
+                    }
+                    #[cfg(feature = "fault-inject")]
+                    {
+                        finish_selected_staged_action_lease(
+                            lease,
+                            kind,
+                            &transaction,
+                            action_owned,
+                        )
+                        .expect("one staged action consumes its exact lease disposition");
+                        transaction
+                    }
                 }
                 ResidentExecutionKind::RustHost => {
                     let owner_exit = matches!(intent, ResidentStagedDrainIntent::OwnerExit);
@@ -1506,6 +1567,18 @@ impl ProcessKernel {
                 ResidentExecutionKind::PendingSpawn => unreachable!(),
             };
 
+            #[cfg(not(feature = "fault-inject"))]
+            if let Some(charge) = completed_action_service {
+                #[cfg(feature = "test-observability")]
+                crate::effect_counters::record_fitting_signal_service();
+                if charge != 0 {
+                    self.vm_registries
+                        .as_ref()
+                        .expect("BEAM signal service retains its VM registries")
+                        .runtime_metrics
+                        .add_reductions(u64::from(charge));
+                }
+            }
             return match transaction {
                 ResidentStagedDrainTransaction::OwnedSystemTaskAccepted { obsolete_failure } => {
                     if let Err(incident) = retire_obsolete_system_task_failure(obsolete_failure) {
@@ -3023,7 +3096,7 @@ mod self_signal_drain_tests {
         (scheduler, pid)
     }
 
-    fn admitted_monitor_and_plain_message() -> (crate::Scheduler, DreamPid) {
+    fn delivered_monitor_and_plain_message() -> (crate::Scheduler, DreamPid, DreamRef) {
         let (mut scheduler, pid) = receiver();
         let observer = scheduler.kernel.spawn_resident(SpawnOpts::default());
         let reference = scheduler.kernel.state.mint_ref();
@@ -3062,6 +3135,16 @@ mod self_signal_drain_tests {
                 Ok(Ok(true))
             ));
         });
+        (scheduler, pid, reference)
+    }
+
+    fn admitted_monitor_and_plain_message() -> (crate::Scheduler, DreamPid) {
+        let (mut scheduler, pid, reference) = delivered_monitor_and_plain_message();
+        // A retained Service keeps the original split intake/fold contract.
+        scheduler
+            .kernel
+            .nominate_pending_resident_service(&pid, 0, 0)
+            .unwrap();
         assert!(matches!(
             scheduler
                 .kernel
@@ -3085,6 +3168,73 @@ mod self_signal_drain_tests {
             assert!(matches!(process.inbox.signal_iter().next(), Some(dreamvm_process::Signal::Monitor { ref_id, .. }) if ref_id == &reference));
         }).unwrap();
         (scheduler, pid)
+    }
+
+    #[cfg(not(feature = "fault-inject"))]
+    #[test]
+    fn action_signal_service_settles_its_original_receipt_and_membership() {
+        let (mut scheduler, pid, _) = delivered_monitor_and_plain_message();
+        scheduler.kernel.with_resident_mut(&pid, |process| {
+            process.try_prepare_signal_count_units().unwrap();
+            process.add_signal_count_units(2);
+        });
+        assert!(matches!(
+            scheduler.kernel.drain_selected_resident_staging(&pid, None),
+            ResidentStagedDrainOutcome::Drained {
+                retirement_incident: false
+            }
+        ));
+        assert!(!scheduler.kernel.resident_has_pending_service(&pid));
+        assert!(!scheduler.kernel.has_required_inbox_prefix(&pid));
+        assert!(!scheduler.kernel.resident_has_staged_ingress(&pid));
+        scheduler
+            .kernel
+            .with_resident(&pid, |process| {
+                assert_eq!(process.status, ProcessStatus::Runnable);
+                assert!(!process.has_pending_signals());
+                assert!(!process.inbox.message_is_empty());
+                // Original outer monitor unit, its two fold units, and the prior
+                // raw pair share the same single / 4 + 1 conversion.
+                assert_eq!(process.reductions, 2);
+            })
+            .unwrap();
+        let lease = scheduler.kernel.residents.dequeue().unwrap().unwrap();
+        assert_eq!(lease.process().pid, pid);
+        lease.finish_parked();
+        assert!(scheduler.kernel.residents.dequeue().unwrap().is_none());
+        assert_eq!(
+            scheduler
+                .kernel
+                .residents
+                .settle_signal_count_units(&pid)
+                .unwrap(),
+            Some(0)
+        );
+    }
+
+    #[cfg(not(feature = "fault-inject"))]
+    #[test]
+    fn action_signal_service_keeps_an_older_service_in_order() {
+        let (mut scheduler, pid, _) = delivered_monitor_and_plain_message();
+        let older = scheduler.kernel.spawn_resident(SpawnOpts::default());
+        scheduler
+            .kernel
+            .nominate_pending_resident_service(&older, 3, 17)
+            .unwrap();
+        assert!(matches!(
+            scheduler.kernel.drain_selected_resident_staging(&pid, None),
+            ResidentStagedDrainOutcome::SignalBoundary {
+                retirement_incident: false
+            }
+        ));
+        assert!(scheduler.kernel.resident_has_pending_service(&pid));
+        let front = scheduler
+            .kernel
+            .pending_resident_service_due(u64::MAX)
+            .unwrap();
+        assert_eq!(front.pid(), &older);
+        assert_eq!(front.retry.attempt, 3);
+        assert_eq!(front.retry.retry_not_before_ms, 17);
     }
 
     #[test]
@@ -3185,6 +3335,12 @@ mod self_signal_drain_tests {
                     Ok(true)
                 ));
             });
+            // Exercise the retained-Service consumer independently from the
+            // fresh Action/Service join below it.
+            scheduler
+                .kernel
+                .nominate_pending_resident_service(&pid, 0, 0)
+                .unwrap();
             assert!(matches!(
                 scheduler.kernel.drain_selected_resident_staging(&pid, None),
                 ResidentStagedDrainOutcome::SignalBoundary {

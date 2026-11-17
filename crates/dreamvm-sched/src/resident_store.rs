@@ -6476,164 +6476,13 @@ impl ResidentStore {
         let Some(mut lease) = self.lease_pid(pid)? else {
             return Ok(None);
         };
-        let body = lease.body();
-        let scalar = body.process.inbox.has_single_selected_scalar_relationship();
-        let alias = !scalar
-            && body.process.resident_signal_fold_request().is_none()
-            && body
-                .process
-                .inbox
-                .single_selected_alias_reference()
-                .is_some_and(|alias| {
-                    body.process.flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_RECEIVE
-                        == 0
-                        && !body.process.rare_opt().is_some_and(|rare| {
-                            rare.alias_monitors_out.get(alias)
-                                == Some(&dreamvm_process::AliasMonitorMode::ReplyDemonitor)
-                        })
-                        && state.resolve_alias(alias).as_ref() == Some(pid)
-                });
-        if body.ordinary_beam_signal_wakeup(true).is_none()
-            || !body
-                .pending_service
-                .is_some_and(|service| service.kind == PendingResidentServiceKind::General)
-            || body.process.receive_timed_out.is_some()
-            || (body.process.has_pending_signals() && !(scalar || alias))
-        {
-            lease.restore_origin()?;
-            return Ok(None);
-        }
-        let mut folded = false;
-        let mut control_fetch = false;
-        let completed = lease
-            .with_active_beam(|scope| {
-                let (task, _heap, _roots, mut resident) = scope.into_parts();
-                // Use the same guarded empty probe as intake. A later source
-                // keeps its new arrival notice rather than joining this prefix.
-                if let Some(owner) = resident.process_mut().take_arrival_owner_claim() {
-                    let mut drain =
-                        dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
-                    if let Some(front) = drain.claim_front() {
-                        resident
-                            .process_mut()
-                            .restore_arrival_owner_claim(front.restore_and_take_owner_claim());
-                        return None;
-                    }
-                    if resident.has_current_pending_action() {
-                        resident.complete_current_pending_action();
-                    }
-                }
-                if resident.process().has_pending_signals() {
-                    let limit = task.reduction_accounting.open.then(|| {
-                        let remaining = task.interp.fcalls.max(0) as u32;
-                        dreamvm_process::SignalInvocationLimit {
-                            preferred_reductions: remaining,
-                            absolute_reductions: remaining,
-                            receive_fetch: false,
-                        }
-                    });
-                    let process = resident.process_mut();
-                    process.begin_signal_invocation(limit);
-                    if process.signal_invocation_yield(
-                        true,
-                        process.inbox.has_private_receive_candidate(),
-                    ) {
-                        return None;
-                    }
-                    if process.inbox.next_signal_fetches_outer_prefix(false) {
-                        resident.begin_control_signal_fetch();
-                        control_fetch = true;
-                    }
-                    if scalar {
-                        if resident
-                            .process_mut()
-                            .try_fold_selected_scalar_relationship(false)
-                            != Ok(true)
-                        {
-                            return None;
-                        }
-                    } else {
-                        let process = resident.process_mut();
-                        let dreamvm_process::ResidentSignalFoldAdmission::Accepted(request) =
-                            process.admit_next_resident_signal_fold(false)
-                        else {
-                            return None;
-                        };
-                        let Ok(dreamvm_process::ResidentSignalFoldSnapshot::AliasMessage {
-                            alias,
-                            ..
-                        }) = process.resident_signal_fold_snapshot(request)
-                        else {
-                            return None;
-                        };
-                        // Recheck at the canonical fold decision point. A stale
-                        // source remains in its holder for off-loan retirement.
-                        if state.resolve_alias(&alias).as_ref() != Some(pid) {
-                            return None;
-                        }
-                        let Ok(message) = process.resident_signal_fold_alias_message_word(request)
-                        else {
-                            return None;
-                        };
-                        let Ok(publication) = process
-                            .reserve_resident_signal_fold_message_publication(request, false, None)
-                        else {
-                            return None;
-                        };
-                        // Share the live receiver transaction, including its
-                        // token, Fragment span, placement and publication epoch.
-                        let units =
-                            process.publish_resident_signal_fold(request, publication, message);
-                        process.add_signal_count_units(2 + units);
-                        state.consume_selected_reply_alias(&alias, pid);
-                    }
-                    folded = true;
-                    resident
-                        .process_mut()
-                        .inbox
-                        .promote_handled_receive_prefix();
-                    if control_fetch {
-                        if !resident.required_inbox_prefix_work_complete(false) {
-                            return None;
-                        }
-                        task.interp
-                            .refresh_receive_candidate_after_self_signal_drain(
-                                &mut resident.process_mut().inbox,
-                            )
-                            .expect("ordinary signal service preserves its original receive seat");
-                        resident.complete_required_inbox_prefix();
-                    }
-                }
-                if resident.process().has_pending_signals()
-                    || resident.process().has_staged_arrival()
-                {
-                    return None;
-                }
-                let process = resident.process_mut();
-                if process.status == ProcessStatus::Waiting
-                    && (process.synchronous_port_call || process.inbox.has_unscanned_message())
-                {
-                    process.status = ProcessStatus::Runnable;
-                }
-                Some(process.status == ProcessStatus::Runnable)
-            })
-            .ok()
-            .flatten();
-        *progress |= folded;
-        let Some(runnable) = completed else {
+        let Some((charge, runnable)) =
+            lease.try_complete_ordinary_beam_signal_service(state, pid, progress)
+        else {
             lease.restore_origin()?;
             return Ok(None);
         };
-        let charge = if folded {
-            lease.body_mut().settle_signal_count_units()
-        } else {
-            0
-        };
-        if lease.origin_is_queued() || !runnable {
-            lease.restore_origin()?;
-        } else {
-            lease.finish_queued(false);
-        }
+        lease.finish_ordinary_signal_service_membership(runnable)?;
         Ok(Some(charge))
     }
 
@@ -9655,6 +9504,185 @@ impl Drop for PendingBeamIntentClaim<'_, '_> {
 }
 
 impl<'store> RunLease<'store> {
+    /// Complete the original ordinary fold without restoring and reacquiring
+    /// its resident between Action intake and Service settlement.
+    #[cfg(all(feature = "beam", not(feature = "fault-inject")))]
+    pub(crate) fn try_complete_ordinary_beam_signal_service(
+        &mut self,
+        state: &ProcessState,
+        pid: &Pid,
+        progress: &mut bool,
+    ) -> Option<(u32, bool)> {
+        let body = self.body();
+        let scalar = body.process.inbox.has_single_selected_scalar_relationship();
+        let alias = !scalar
+            && body.process.resident_signal_fold_request().is_none()
+            && body
+                .process
+                .inbox
+                .single_selected_alias_reference()
+                .is_some_and(|alias| {
+                    body.process.flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_RECEIVE
+                        == 0
+                        && !body.process.rare_opt().is_some_and(|rare| {
+                            rare.alias_monitors_out.get(alias)
+                                == Some(&dreamvm_process::AliasMonitorMode::ReplyDemonitor)
+                        })
+                        && state.resolve_alias(alias).as_ref() == Some(pid)
+                });
+        if body.ordinary_beam_signal_wakeup(true).is_none()
+            || !body
+                .pending_service
+                .is_some_and(|service| service.kind == PendingResidentServiceKind::General)
+            || body.process.receive_timed_out.is_some()
+            || (body.process.has_pending_signals() && !(scalar || alias))
+        {
+            return None;
+        }
+        let mut folded = false;
+        let mut control_fetch = false;
+        let completed = self
+            .with_active_beam(|scope| {
+                let (task, _heap, _roots, mut resident) = scope.into_parts();
+                // Use the same guarded empty probe as intake. A later source
+                // keeps its new arrival notice rather than joining this prefix.
+                if let Some(owner) = resident.process_mut().take_arrival_owner_claim() {
+                    let mut drain =
+                        dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+                    if let Some(front) = drain.claim_front() {
+                        resident
+                            .process_mut()
+                            .restore_arrival_owner_claim(front.restore_and_take_owner_claim());
+                        return None;
+                    }
+                    if resident.has_current_pending_action() {
+                        resident.complete_current_pending_action();
+                    }
+                }
+                if resident.process().has_pending_signals() {
+                    let limit = task.reduction_accounting.open.then(|| {
+                        let remaining = task.interp.fcalls.max(0) as u32;
+                        dreamvm_process::SignalInvocationLimit {
+                            preferred_reductions: remaining,
+                            absolute_reductions: remaining,
+                            receive_fetch: false,
+                        }
+                    });
+                    let process = resident.process_mut();
+                    process.begin_signal_invocation(limit);
+                    if process.signal_invocation_yield(
+                        true,
+                        process.inbox.has_private_receive_candidate(),
+                    ) {
+                        return None;
+                    }
+                    if process.inbox.next_signal_fetches_outer_prefix(false) {
+                        resident.begin_control_signal_fetch();
+                        control_fetch = true;
+                    }
+                    if scalar {
+                        if resident
+                            .process_mut()
+                            .try_fold_selected_scalar_relationship(false)
+                            != Ok(true)
+                        {
+                            return None;
+                        }
+                    } else {
+                        let process = resident.process_mut();
+                        let dreamvm_process::ResidentSignalFoldAdmission::Accepted(request) =
+                            process.admit_next_resident_signal_fold(false)
+                        else {
+                            return None;
+                        };
+                        let Ok(dreamvm_process::ResidentSignalFoldSnapshot::AliasMessage {
+                            alias,
+                            ..
+                        }) = process.resident_signal_fold_snapshot(request)
+                        else {
+                            return None;
+                        };
+                        // Recheck at the canonical fold decision point. A stale
+                        // source remains in its holder for off-loan retirement.
+                        if state.resolve_alias(&alias).as_ref() != Some(pid) {
+                            return None;
+                        }
+                        let Ok(message) = process.resident_signal_fold_alias_message_word(request)
+                        else {
+                            return None;
+                        };
+                        let Ok(publication) = process
+                            .reserve_resident_signal_fold_message_publication(request, false, None)
+                        else {
+                            return None;
+                        };
+                        // Share the live receiver transaction, including its
+                        // token, Fragment span, placement and publication epoch.
+                        let units =
+                            process.publish_resident_signal_fold(request, publication, message);
+                        process.add_signal_count_units(2 + units);
+                        state.consume_selected_reply_alias(&alias, pid);
+                    }
+                    folded = true;
+                    resident
+                        .process_mut()
+                        .inbox
+                        .promote_handled_receive_prefix();
+                    if control_fetch {
+                        if !resident.required_inbox_prefix_work_complete(false) {
+                            return None;
+                        }
+                        task.interp
+                            .refresh_receive_candidate_after_self_signal_drain(
+                                &mut resident.process_mut().inbox,
+                            )
+                            .expect("ordinary signal service preserves its original receive seat");
+                        resident.complete_required_inbox_prefix();
+                    }
+                }
+                if resident.process().has_pending_signals()
+                    || resident.process().has_staged_arrival()
+                {
+                    return None;
+                }
+                let process = resident.process_mut();
+                if process.status == ProcessStatus::Waiting
+                    && (process.synchronous_port_call || process.inbox.has_unscanned_message())
+                {
+                    process.status = ProcessStatus::Runnable;
+                }
+                Some(process.status == ProcessStatus::Runnable)
+            })
+            .ok()
+            .flatten();
+        *progress |= folded;
+        let runnable = completed?;
+        let charge = if folded {
+            self.body_mut().settle_signal_count_units()
+        } else {
+            0
+        };
+        Some((charge, runnable))
+    }
+
+    #[cfg(all(feature = "beam", not(feature = "fault-inject")))]
+    pub(crate) fn finish_ordinary_signal_service_membership(
+        self,
+        runnable: bool,
+    ) -> Result<(), ResidentSeatError> {
+        if self.origin_is_queued() || !runnable {
+            self.restore_origin()
+        } else {
+            self.finish_queued(false);
+            Ok(())
+        }
+    }
+
+    #[cfg(all(feature = "beam", not(feature = "fault-inject")))]
+    pub(crate) fn can_start_action_signal_service(&self) -> bool {
+        self.body().pending_service.is_none() && self.store().pending_service.order.is_empty()
+    }
+
     fn store(&self) -> &ResidentStore {
         self.store
             .as_deref()
@@ -10243,8 +10271,8 @@ impl<'store> RunLease<'store> {
             .restore_prepared_front(prepared.address);
     }
 
-    /// Cancel the exact coalesced service nomination before a stronger
-    /// terminal purpose restores this lease.
+    /// Retire the exact coalesced service nomination after completion or
+    /// before a stronger terminal purpose restores this lease.
     pub(crate) fn clear_pending_service(&mut self) {
         self.remove_pending(PendingResidentKind::Service);
         self.body_mut().pending_service = None;

@@ -64,8 +64,13 @@ same reserved publication as the general fold, including token, Fragment,
 placement and epoch custody. Priority, receive tracing, owned recipes and
 reply-demonitor policy keep their existing consumers. Stale aliases keep
 owning retirement outside the resident and heap loans.
-Once Action has installed the accepted cohort, its General Service attempts
-this completion before repeating intake. A retained kernel trace batch keeps
+Once Action has installed the accepted cohort, a fresh ordinary General
+Service may complete under the same resident lease. An older Service keeps its
+original FIFO position and consumer. The fresh Service uses the same fold,
+receipt, prefix and wake operations, and retires its nomination only after
+completion. A refusal preserves that nomination and any admitted prefix for
+retry. Retained General Service attempts this completion before repeating
+intake. A retained kernel trace batch keeps
 its original service even after its Process holder has retired. A declined
 attempt preserves progress and any opened prefix for ordinary intake retry.
 Idle trap queries examine owned states before qualifying matching residents;
