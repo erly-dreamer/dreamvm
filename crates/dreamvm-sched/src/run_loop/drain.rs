@@ -1188,6 +1188,14 @@ impl Scheduler {
         if !self.kernel.settle_suspension_timer_release(pid) {
             return false;
         }
+        if let Some((status, may_service_selected_tasks)) = self.kernel.residents
+            .ordinary_beam_signal_wakeup(pid, service_authority)
+            .ok().flatten()
+        {
+            return self.finish_beam_signal_wakeup(
+                pid, service_authority, may_service_selected_tasks, status, service_progress,
+            );
+        }
         if self.kernel.has_required_inbox_prefix(pid) {
             let control_fetch = self.kernel.is_control_signal_fetch(pid);
             if !self.kernel.required_inbox_prefix_ready(pid) {
@@ -1645,6 +1653,21 @@ impl Scheduler {
             return false;
         }
 
+        self.finish_beam_signal_wakeup(
+            pid, service_authority, may_service_selected_tasks, status, service_progress,
+        )
+    }
+
+    // Both ordinary and retained service paths reach this same signal fold and
+    // wake policy. The resulting process state is observed after folding.
+    fn finish_beam_signal_wakeup(
+        &mut self,
+        pid: &DreamPid,
+        service_authority: bool,
+        may_service_selected_tasks: bool,
+        status: ProcessStatus,
+        service_progress: &mut bool,
+    ) -> bool {
         let parked_signal_prefix = status == ProcessStatus::TrapWaiting
             && self
                 .kernel

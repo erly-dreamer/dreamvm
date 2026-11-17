@@ -13897,8 +13897,7 @@ impl Process {
             .rare_opt()
             .and_then(|rare| rare.recipient_bif_timers.as_ref())
             .expect("prepared timer cohort");
-        let owner = Arc::downgrade(cohort);
-        owner
+        Arc::downgrade(cohort) as std::sync::Weak<dyn dreamvm_timer::RecipientTimerRetirement>
     }
 
     /// Commit an admitted timer slot under the same original recipient.

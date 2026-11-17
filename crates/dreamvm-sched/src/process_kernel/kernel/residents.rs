@@ -377,6 +377,13 @@ impl ProcessKernel {
         self.residents.resident_pid_list()
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn has_trap_waiting_resident(&self) -> bool {
+        self.residents
+            .has_trap_waiting_resident()
+            .expect("an idle trap query observes a coherent store")
+    }
+
     /// Read every resident in turn without collecting their identities.
     ///
     /// The allocation-free enumeration: `ResidentStore::visit_residents` is its

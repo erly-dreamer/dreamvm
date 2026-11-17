@@ -40,6 +40,12 @@ the same resident through a short read scope; peer effects briefly rejoin the
 existing full scope using an explicit process borrow. Unwinding ends these
 borrows before lease settlement.
 
+Ordinary parked BEAM signal service qualifies absent special obligations from
+one unchanged Store body, then shares the original fold and post-fold wake
+policy with retained service. Required-prefix and retained continuation work
+keeps its prior path. Idle trap queries examine owned states before qualifying matching residents;
+they allocate no PID snapshot and retain the same live-route checks.
+
 The default `beam` feature includes the interpreter, loader, code server, ETS,
 ports, distribution integration and OTP services. `native-processes` provides
 the smaller kernel without those BEAM facilities. It uses the same process

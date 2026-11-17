@@ -6007,6 +6007,41 @@ impl ResidentStore {
             .collect()
     }
 
+    /// Check owned trap waits without allocating a PID snapshot or resolving
+    /// residents whose state cannot satisfy the query.
+    #[cfg(feature = "beam")]
+    pub(crate) fn has_trap_waiting_resident(&self) -> Result<bool, ResidentSeatError> {
+        for (key, slot_id) in &self.index {
+            let slot = self
+                .arena
+                .get(slot_id.index())
+                .ok_or(ResidentSeatError::StaleDirectory)?;
+            if matches!(slot.membership, Membership::Migrating { .. }) {
+                continue;
+            }
+            let body = slot
+                .body
+                .as_ref()
+                .ok_or(ResidentSeatError::StaleDirectory)?;
+            if slot.key != *key {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            if body.process.status != dreamvm_process::ProcessStatus::TrapWaiting {
+                continue;
+            }
+            if self.pid_key(&body.process.pid) != Some(*key) {
+                return Err(ResidentSeatError::StaleDirectory);
+            }
+            if let Some(address) = self.live_observation_address(&body.process.pid)? {
+                if address.slot != *slot_id {
+                    return Err(ResidentSeatError::StaleDirectory);
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Observe the sole live read authority or validate and exclude an exact
     /// retained closing owner. Foreign or inconsistent routes remain errors.
     fn live_observation_address(
@@ -6242,6 +6277,61 @@ impl ResidentStore {
             return Ok(None);
         };
         Ok(Some(read(execution)))
+    }
+
+    /// Qualify the ordinary signal/wake continuation through one unchanged
+    /// resident body. Special service purposes retain their existing consumers.
+    #[cfg(feature = "beam")]
+    pub(crate) fn ordinary_beam_signal_wakeup(
+        &self,
+        pid: &Pid,
+        service_authority: bool,
+    ) -> Result<Option<(ProcessStatus, bool)>, ResidentSeatError> {
+        let Some(address) = self.observe(pid)? else {
+            return Ok(None);
+        };
+        let body = self.resident_body(address);
+        let ResidentExecution::Active(ActiveExecution::Beam(task)) = &body.execution else {
+            return Ok(None);
+        };
+        let process = &body.process;
+        if !matches!(
+            process.status,
+            ProcessStatus::Waiting | ProcessStatus::Runnable
+        ) || body.required_inbox_prefix != RequiredInboxPrefix::Idle
+            || body.pending_owner_exit.is_some()
+            || body.deferred_owner_exit.is_some()
+            || body.pending_relationship_trace.is_some()
+            || body.pending_gc.is_some()
+            || body.heap.is_encode_fenced()
+            || process.flags.is_fiber
+            || process.pending_trap.is_some()
+            || process.has_suspend_hold()
+            || process.has_suspension_timer_custody()
+            || process.has_selected_receive_trace_holder()
+            || process.has_deferred_message_builders()
+            || process.has_pending_selected_system_tasks()
+            || process.has_pending_selected_introspect_signal()
+            || process.has_pending_system_task_signal()
+            || process.has_pending_owned_system_task_ids()
+            || process.has_pending_message_queue_data_conversion()
+            || process.has_pending_persistent_literal_release()
+            || process
+                .rare_opt()
+                .is_some_and(|rare| rare.pending_purge_scan.is_some())
+            || task.process_apply_parent.is_some()
+            || task.interp.hibernate_park.is_some()
+            || task.interp.has_active_resident_receive_candidate()
+            || task.interp.has_retained_load_binary_signal_barrier()
+            || task.has_active_lexical_semantic_workspace()
+            || task.pending_resident_materialization.is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            process.status.clone(),
+            service_authority || body.pending_service.is_none(),
+        )))
     }
 
     /// Mutate the BEAM task co-owned by one idle resident and restore its exact
@@ -16736,6 +16826,70 @@ mod tests {
             );
             lease.finish_parked();
         }
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn ordinary_beam_wakeup_retains_special_service_purposes() {
+        let mut fixture = Fixture::new();
+        let (pid, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        let mut lease = fixture.store.lease(address).unwrap();
+        install_active_beam(&mut lease, &fixture.table);
+        lease.body_mut().process.status = ProcessStatus::Waiting;
+        // Ordinary relationship state must not disable the common consumer.
+        lease.body_mut().process.rare_mut();
+        lease.finish_parked();
+        assert_eq!(
+            fixture
+                .store
+                .ordinary_beam_signal_wakeup(&pid, false)
+                .unwrap(),
+            Some((ProcessStatus::Waiting, true))
+        );
+
+        let mut lease = fixture.store.lease(address).unwrap();
+        lease.body_mut().required_inbox_prefix =
+            RequiredInboxPrefix::Ready(RequiredInboxPrefixReason::SelfSignals);
+        lease.finish_parked();
+        assert_eq!(
+            fixture
+                .store
+                .ordinary_beam_signal_wakeup(&pid, true)
+                .unwrap(),
+            None
+        );
+
+        let mut lease = fixture.store.lease(address).unwrap();
+        lease.body_mut().required_inbox_prefix = RequiredInboxPrefix::Idle;
+        lease.body_mut().process.status = ProcessStatus::TrapWaiting;
+        lease.finish_parked();
+        assert_eq!(
+            fixture
+                .store
+                .ordinary_beam_signal_wakeup(&pid, true)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn idle_trap_query_qualifies_only_matching_residents() {
+        let mut fixture = Fixture::new();
+        for _ in 0..128 {
+            fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        }
+        fixture.store.dequeue_validation_visits.set(0);
+        assert!(!fixture.store.has_trap_waiting_resident().unwrap());
+        assert_eq!(fixture.store.dequeue_validation_visits.get(), 0);
+
+        let (_, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        let mut lease = fixture.store.lease(address).unwrap();
+        lease.body_mut().process.status = dreamvm_process::ProcessStatus::TrapWaiting;
+        lease.finish_parked();
+        fixture.store.dequeue_validation_visits.set(0);
+        assert!(fixture.store.has_trap_waiting_resident().unwrap());
+        assert_eq!(fixture.store.dequeue_validation_visits.get(), 1);
     }
 
     #[cfg(feature = "beam")]

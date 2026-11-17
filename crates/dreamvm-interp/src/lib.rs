@@ -20385,16 +20385,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 .term_context
                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
             let table = ctx.process_bif_table;
-            let loader_file_source = if ["get_file", "list_dir"].into_iter().any(|function| {
-                table
-                    .lookup("erl_prim_loader", function, 1)
-                    .and_then(|index| table.selected_index(index))
-                    == Some(call.bif())
-            }) || table
-                .lookup("prim_file", "open", 2)
-                .and_then(|index| table.selected_index(index))
-                == Some(call.bif())
-            {
+            let loader_file_source = if table.entry_view(call.bif().slot()).is_some_and(|entry| {
+                matches!(
+                    (entry.module, entry.function, entry.arity),
+                    ("erl_prim_loader", "get_file" | "list_dir", 1) | ("prim_file", "open", 2)
+                )
+            }) {
                 let source = ctx.code_path.map(|handle| {
                     handle
                         .read()

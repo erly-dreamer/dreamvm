@@ -5978,11 +5978,7 @@ impl Scheduler {
     }
 
     pub(crate) fn has_trap_waiting_resident(&self) -> bool {
-        self.kernel.resident_pids().into_iter().any(|pid| {
-            self.kernel
-                .with_resident(&pid, |process| process.status == ProcessStatus::TrapWaiting)
-                .unwrap_or(false)
-        })
+        self.kernel.has_trap_waiting_resident()
     }
 
     pub(crate) fn sibling_may_compute_for(&self, pid: &DreamPid) -> bool {
