@@ -139,6 +139,11 @@ facade's scoped execution thread and uses the same OS-status mapping as the
 `erl` launcher. It emits no returned value or scheduler-fault diagnostic for a
 halt. Ordinary numeric process exits remain exceptions, not requested statuses.
 
+Elixir CLI tools classify their raw user arguments before adding generated
+standard-library paths. Their launch state preserves that provenance through
+boot, so default tools can activate the core cohort while customized paths,
+emulator options and release VM arguments retain ordinary lazy loading.
+
 ## Ownership boundaries
 
 This crate owns:

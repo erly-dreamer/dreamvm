@@ -759,3 +759,37 @@ fn elixir_cli_path_override_precedes_cohort_activation() {
 fn elixir_emulator_path_override_precedes_cohort_activation() {
     compare_elixir_cohort_path_override(true);
 }
+
+#[cfg(unix)]
+#[test]
+fn default_elixir_cli_publishes_cohort_before_eval() {
+    let (Some(otp_root), Some(elixir_root)) = (support::otp_root(), support::elixir_root()) else {
+        return;
+    };
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"));
+    command
+        .args([
+            "elixir",
+            "-e",
+            "IO.puts(:code.is_loaded(URI) != false and :code.is_loaded(Registry) != false)",
+        ])
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAM_ELIXIR_ROOT", elixir_root)
+        .env("DREAM_LOG", "warn");
+    for name in [
+        "ELIXIR_ERL_OPTIONS",
+        "ERL_AFLAGS",
+        "ERL_FLAGS",
+        "ERL_ZFLAGS",
+        "ERL_LIBS",
+    ] {
+        command.env_remove(name);
+    }
+    let output = command_output_with_timeout(
+        command,
+        std::time::Duration::from_secs(45),
+        "Elixir default cohort publication",
+    );
+    assert!(output.status.success(), "{}", output.stderr);
+    assert_eq!(output.stdout, "true\n", "{}", output.stderr);
+}

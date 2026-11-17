@@ -69,6 +69,10 @@ pub(crate) struct CodeServiceReply {
 }
 
 fn code_reply(outcome: CodeServiceOutcome, reductions: u32) -> CodeServiceReply {
+    if let Ok(CodeServiceValue::ErrorList(errors)) = &outcome {
+        tracing::debug!(target: "dreamvm_sched::code_service", ?errors,
+            "code operation module errors");
+    }
     CodeServiceReply {
         completion: selected_code_completion(outcome),
         reductions,
@@ -533,7 +537,6 @@ pub const ELIXIR_STARTUP_PREWARM_COHORT: &[&str] = &[
     "elixir_fn",
     "elixir_clauses",
     "elixir_def",
-    "elixir_locals",
     "elixir_overridable",
     "elixir_import",
     // Standard Elixir runtime & Logger startup modules:
@@ -560,9 +563,7 @@ pub const ELIXIR_STARTUP_PREWARM_COHORT: &[&str] = &[
     "Elixir.Registry",
     "Elixir.Logger",
     "Elixir.Logger.App",
-    "Elixir.Logger.BackendSupervisor",
     "Elixir.Logger.Formatter",
-    "Elixir.Logger.Handler",
     "Elixir.Logger.Utils",
     "Elixir.Regex",
     "re",
@@ -5157,6 +5158,9 @@ impl Scheduler {
             match self.check_code_candidate(&candidate.candidate) {
                 Ok(_) => {}
                 Err(error) => {
+                    tracing::debug!(target: "dreamvm_sched::code_service",
+                        module = %candidate.module, %error,
+                        "ensure_modules_loaded native import refusal");
                     self.finish_code_operation(code_reply(
                         Ok(self.native_import_error_term(&error)),
                         reductions,

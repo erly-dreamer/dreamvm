@@ -5878,3 +5878,21 @@ fn unreadable_vm_args_fails_fast_across_flag_consumers() {
     shell_args.vm_args = Some(missing_vm_args.clone());
     assert!(has_erl_remsh_arg(&shell_args, Some(&missing_vm_args)).is_err());
 }
+
+#[cfg(all(feature = "embedded-otp", feature = "embedded-elixir"))]
+#[test]
+fn elixir_startup_cohort_exists_in_the_embedded_runtime() {
+    let archives = [
+        crate::embedded_otp::embedded_otp().expect("embedded OTP runtime"),
+        crate::embedded_elixir::embedded_elixir().expect("embedded Elixir runtime"),
+    ];
+    for module in dreamvm_sched::ELIXIR_STARTUP_PREWARM_COHORT {
+        assert!(
+            archives.iter().any(|archive| archive
+                .lib_ebin_dirs()
+                .iter()
+                .any(|dir| archive.contains_module(dir, module))),
+            "startup candidate {module} must exist in the pinned runtime"
+        );
+    }
+}

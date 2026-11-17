@@ -29,6 +29,11 @@ plain `-pa` and `-pz`, emulator options, environment-supplied options and paths,
 and configured code paths. Elixir's own application path setup precedes CLI
 path arguments, so an emulator path cannot be treated as the final search
 order before startup.
+Named tools classify user paths before translating their raw arguments into
+the launcher prefix. Generated standard-library paths cannot masquerade as
+user overrides. The original launch state carries that decision through boot;
+release-discovered VM arguments and configured paths still retain lazy loading.
+The candidate set is checked against the pinned runtime archives.
 Ordinary Erlang startup does not request this cohort.
 
 Bounded portable-preparation, prewarm and activation workers opt into the

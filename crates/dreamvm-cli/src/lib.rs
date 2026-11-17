@@ -277,6 +277,7 @@ fn run_as_escript_with_native_text_plan(
         escript_erl_flags(user_args),
         bundle,
         native_text_plan_input,
+        false,
     )
 }
 
@@ -1614,12 +1615,14 @@ fn dispatch_named_erl_tool(
     bundle: &RuntimeBundle,
     native_text_plan_input: Option<dreamvm_native_code::VmNativeTextPlanInput>,
 ) -> ExitCode {
+    let elixir_cli_startup = daemon_cmd::elixir_cli_startup_eligible(tool, &user_args);
     match tool {
         "erlc" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
             "erlc",
             erlc_erl_flags(user_args),
             bundle.clone(),
             native_text_plan_input,
+            elixir_cli_startup,
         ),
         "escript" => {
             run_as_escript_with_native_text_plan(user_args, bundle.clone(), native_text_plan_input)
@@ -1629,18 +1632,21 @@ fn dispatch_named_erl_tool(
             ct_run_erl_flags(user_args),
             bundle.clone(),
             native_text_plan_input,
+            elixir_cli_startup,
         ),
         "dialyzer" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
             "dialyzer",
             dialyzer_erl_flags(user_args),
             bundle.clone(),
             native_text_plan_input,
+            elixir_cli_startup,
         ),
         "typer" => daemon_cmd::run_as_erl_tool_with_bundle_and_native_text_plan(
             "typer",
             typer_erl_flags(user_args),
             bundle.clone(),
             native_text_plan_input,
+            elixir_cli_startup,
         ),
         "elixir" => {
             let flags = elixir_erl_flags_for_bundle(user_args, bundle);
@@ -1649,6 +1655,7 @@ fn dispatch_named_erl_tool(
                 flags,
                 bundle.clone(),
                 native_text_plan_input,
+                elixir_cli_startup,
             )
         }
         "elixirc" => {
@@ -1658,6 +1665,7 @@ fn dispatch_named_erl_tool(
                 flags,
                 bundle.clone(),
                 native_text_plan_input,
+                elixir_cli_startup,
             )
         }
         "iex" => {
@@ -1667,6 +1675,7 @@ fn dispatch_named_erl_tool(
                 flags,
                 bundle.clone(),
                 native_text_plan_input,
+                elixir_cli_startup,
             )
         }
         "mix" => {
@@ -1676,6 +1685,7 @@ fn dispatch_named_erl_tool(
                 flags,
                 bundle.clone(),
                 native_text_plan_input,
+                elixir_cli_startup,
             )
         }
         _ => unreachable!("unsupported named erl tool: {tool}"),
@@ -1726,6 +1736,7 @@ fn dispatch_compat_tool_with_bundle_and_native_text_plan(
                     user_args,
                     bundle.clone(),
                     native_text_plan_input.clone(),
+                    false,
                 )
             }
         }
@@ -1928,6 +1939,7 @@ fn run_with_bundle_provider(mut provider: RuntimeBundleProvider) -> ExitCode {
                 args,
                 bundle,
                 native_text_plan_input,
+                false,
             );
         }
     }
