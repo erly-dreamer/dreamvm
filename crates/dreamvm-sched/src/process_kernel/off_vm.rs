@@ -425,6 +425,14 @@ impl ProcessKernel {
     /// and owner sources on every recoverable terminal.
     #[cfg(feature = "beam")]
     pub(crate) fn drive_selected_off_vm_eval(&mut self) -> Option<PreparedSelectedOffVmEval> {
+        self.pending_selected_off_vm_eval.as_ref()?;
+        self.drive_pending_selected_off_vm_eval()
+    }
+
+    // Keep the large owned phase transport out of the empty service probe.
+    #[cfg(feature = "beam")]
+    #[inline(never)]
+    fn drive_pending_selected_off_vm_eval(&mut self) -> Option<PreparedSelectedOffVmEval> {
         let mut pending = self.pending_selected_off_vm_eval.take()?;
         if !self.has_pending_eval(&pending.alias) {
             drop(pending);
@@ -643,6 +651,15 @@ impl ProcessKernel {
 
     /// Advance one bounded selected fire-and-forget send state transition.
     pub(crate) fn drive_selected_off_vm_send(&mut self) -> bool {
+        if self.pending_selected_off_vm_send.is_none() {
+            return false;
+        }
+        self.drive_pending_selected_off_vm_send()
+    }
+
+    // Keep the large owned phase transport out of the empty service probe.
+    #[inline(never)]
+    fn drive_pending_selected_off_vm_send(&mut self) -> bool {
         loop {
             let Some(mut pending) = self.pending_selected_off_vm_send.take() else {
                 return false;
@@ -1344,6 +1361,15 @@ impl ProcessKernel {
 
     /// Advance one bounded selected off-VM call preparation or publication.
     pub(crate) fn drive_selected_off_vm_call(&mut self) -> SelectedOffVmCallDrive {
+        if self.pending_selected_off_vm_call.is_none() {
+            return SelectedOffVmCallDrive::Idle;
+        }
+        self.drive_pending_selected_off_vm_call()
+    }
+
+    // Keep the large owned phase transport out of the empty service probe.
+    #[inline(never)]
+    fn drive_pending_selected_off_vm_call(&mut self) -> SelectedOffVmCallDrive {
         let Some(mut pending) = self.pending_selected_off_vm_call.take() else {
             return SelectedOffVmCallDrive::Idle;
         };

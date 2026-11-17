@@ -667,15 +667,24 @@ impl ProcessKernel {
     pub(crate) fn take_one_spawn_child_request(&mut self) -> Option<SpawnChildRequest> {
         #[cfg(not(feature = "beam"))]
         {
-            self.spawn_child_rx.try_recv().ok()
+            let Ok(request) = self.spawn_child_rx.try_recv() else {
+                return None;
+            };
+            Some(request)
         }
         #[cfg(feature = "beam")]
         {
             loop {
-                let request = self
-                    .retained_spawn_child_request
-                    .take()
-                    .or_else(|| self.spawn_child_rx.try_recv().ok())?;
+                let request = if self.retained_spawn_child_request.is_some() {
+                    self.retained_spawn_child_request
+                        .take()
+                        .expect("an observed child request stays owned")
+                } else {
+                    let Ok(request) = self.spawn_child_rx.try_recv() else {
+                        return None;
+                    };
+                    request
+                };
                 let Some((pid, generation)) = request.beam_owner_target() else {
                     return Some(request);
                 };

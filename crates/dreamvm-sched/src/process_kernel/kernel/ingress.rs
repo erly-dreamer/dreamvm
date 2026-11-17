@@ -2237,10 +2237,16 @@ impl ProcessKernel {
         if self.selected_host_op_cutoff_active() {
             return None;
         }
-        let operation = self
-            .peeked_trusted_host_op
-            .take()
-            .or_else(|| self.host_op_rx.try_recv().ok())?;
+        let operation = if self.peeked_trusted_host_op.is_some() {
+            self.peeked_trusted_host_op
+                .take()
+                .expect("an observed trusted operation stays owned")
+        } else {
+            let Ok(operation) = self.host_op_rx.try_recv() else {
+                return None;
+            };
+            operation
+        };
         #[cfg(feature = "beam")]
         let mut operation = operation;
         // Channel acceptance establishes queued execution. Same-head retries
@@ -2260,7 +2266,9 @@ impl ProcessKernel {
         {
             return None;
         }
-        let operation = self.bounded_rx.try_recv().ok()?;
+        let Ok(operation) = self.bounded_rx.try_recv() else {
+            return None;
+        };
         #[cfg(feature = "beam")]
         let mut operation = operation;
         // Channel acceptance establishes queued execution. Same-head retries

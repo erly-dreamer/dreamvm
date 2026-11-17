@@ -252,6 +252,10 @@ queries, child requests, file-device service and sibling controls. A second
 resident-action drain after inbound effects prevents a newly runnable process
 from being mistaken for quiescence. Retained work reports its actual wait
 outcome, including `ResidentActionWait`, rather than `Drained`.
+Empty off-VM service probes inspect their existing optional owner before
+entering the large phase driver. Child and host-channel probes branch directly
+on channel acceptance, preserving their original retained head and cutoff.
+Inactive work creates no phase transport, allocation or replacement queue.
 
 Run-lane membership is the scheduling authority. Sibling observers can read
 queue depth but cannot steal another home's token. Priority and fairness rules
