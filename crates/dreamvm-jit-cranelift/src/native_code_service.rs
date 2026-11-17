@@ -6024,7 +6024,19 @@ mod tests {
                 let (construction, provider) =
                     execution_word_invocation::build_selected_integer((*plan).clone());
                 let service = provider.upgrade().unwrap();
-                match service.request_module(&module, &bifs, declaration(plan.limits())) {
+                // This law compares entry and deopt debits, so finish the exact
+                // head before running either side. A module request may prebuild
+                // another function and leave this short run racing compilation.
+                let entry = module
+                    .resolve_function(&erly_symbols::Atom::known("pdkeys1"), 2)
+                    .unwrap();
+                match service.request_integer_head(
+                    &module,
+                    entry,
+                    2,
+                    &bifs,
+                    declaration(plan.limits()),
+                ) {
                     NativeTextRequest::Pending(waiter) => {
                         assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned)
                     }

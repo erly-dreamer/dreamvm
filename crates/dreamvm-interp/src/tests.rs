@@ -13337,6 +13337,7 @@ impl dreamvm_bif_traits::NativeYoungCursorWriter for DirectProcessCursorProbe {
     }
 }
 
+#[cfg(test)]
 #[dreamvm_bif_macro::bif(
     module = "direct_cursor_probe",
     name = "list",

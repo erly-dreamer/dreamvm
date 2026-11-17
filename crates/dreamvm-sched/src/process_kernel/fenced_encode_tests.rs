@@ -34,6 +34,7 @@ impl Drop for Reset {
     fn drop(&mut self) {
         PROBE.with(|probe| *probe.borrow_mut() = Probe::default());
         yielding_plan_refusal::reset();
+        dreamvm_bif_erlang::test_set_etf_encode_synchronous_admission(true);
     }
 }
 
@@ -194,6 +195,7 @@ fn real_encoder_retains_original_publication_and_root_slab_across_host_yields() 
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
         .spawn(|| {
             let _reset = Reset;
+            dreamvm_bif_erlang::test_set_etf_encode_synchronous_admission(false);
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -298,6 +300,7 @@ fn with_named_fixture(
         .stack_size(crate::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
             let _reset = Reset;
+            dreamvm_bif_erlang::test_set_etf_encode_synchronous_admission(false);
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -1149,6 +1152,7 @@ fn real_raw_encoder_resumes_after_owner_migration_or_original_source_rollback() 
                 .stack_size(crate::BEAM_INTERP_STACK_SIZE)
                 .spawn(move || {
                     let _reset = Reset;
+                    dreamvm_bif_erlang::test_set_etf_encode_synchronous_admission(false);
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()

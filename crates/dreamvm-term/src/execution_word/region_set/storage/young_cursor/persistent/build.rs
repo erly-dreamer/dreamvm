@@ -126,12 +126,7 @@ impl YoungBuildEvent<'_> {
                 if layout.small.is_some() {
                     (0, 0, 0, 0)
                 } else {
-                    (
-                        0,
-                        1,
-                        normalized_bigint_heap_words(layout.limbs).ok_or_else(capacity)?,
-                        0,
-                    )
+                    (layout.limbs.checked_add(2).ok_or_else(capacity)?, 0, 0, 0)
                 }
             }
             Self::Binary(bytes) | Self::BitBinary { bytes, .. } => {

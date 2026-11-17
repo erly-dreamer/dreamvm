@@ -617,18 +617,20 @@ fn term_to_binary_medium_list_uses_one_synchronous_budget() {
                     )
                     .is_none()
                 );
-                assert!(
-                    synchronous_bounded(
-                        reader,
-                        source.try_clone().unwrap(),
-                        options(),
-                        options(),
-                        false,
-                        4,
-                        65_536
-                    )
-                    .is_none()
-                );
+                for remaining in [4, 7, 8] {
+                    assert!(
+                        synchronous_bounded(
+                            reader,
+                            source.try_clone().unwrap(),
+                            options(),
+                            options(),
+                            false,
+                            remaining,
+                            65_536
+                        )
+                        .is_none()
+                    );
+                }
                 let (bytes, reductions) =
                     synchronous_bounded(reader, source, options(), options(), false, 4000, 65_536)
                         .expect("medium list fits the ordinary synchronous allowance");

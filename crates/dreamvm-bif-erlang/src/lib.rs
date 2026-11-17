@@ -176,6 +176,9 @@ pub use term_printer::{
     selected_match_spec_diagnostic_start,
 };
 mod term_to_binary;
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub use term_to_binary::test_set_etf_encode_synchronous_admission;
 #[doc(hidden)]
 pub use term_to_binary::{
     SelectedEtfCursorBuild, start_selected_binary_to_term,

@@ -3830,7 +3830,7 @@ mod tests {
                 let args = BifArgs::from_scope(TermScope::from_backend(&brand, &input_args));
                 let mut call = NativeCall::from_backend(&brand, &mut backend);
                 assert!(matches!(
-                    bif_decode2_selected_shim(&mut call, args),
+                    bif_decode2_selected_inner(&mut call, args),
                     NativeOutcome::YieldingBifStart(_)
                 ));
                 assert_eq!(call.take_extra_reductions(), 0);
@@ -3871,7 +3871,7 @@ mod tests {
                 let args = BifArgs::from_scope(TermScope::from_backend(&brand, &input_args));
                 let mut call = NativeCall::from_backend(&brand, &mut backend);
                 assert!(matches!(
-                    bif_encode2_selected_shim(&mut call, args),
+                    bif_encode2_selected_inner(&mut call, args),
                     NativeOutcome::YieldingBifStart(_)
                 ));
                 assert_eq!(call.take_extra_reductions(), 0);

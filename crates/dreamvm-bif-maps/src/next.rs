@@ -31,79 +31,6 @@ pub fn map_next_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(Seed { enumeration: None }))
 }
 
-struct MapNextYoungWriter {
-    list_mode: bool,
-    pairs: usize,
-    prepared: Option<(
-        [dreamvm_term::ExecutionWord; 32],
-        [dreamvm_term::ExecutionWord; 32],
-        usize,
-    )>,
-}
-
-impl dreamvm_bif_traits::NativeYoungCursorWriter for MapNextYoungWriter {
-    fn capacity_hint(&self) -> (usize, usize) {
-        if self.list_mode {
-            (self.pairs.saturating_mul(5), 0)
-        } else {
-            (self.pairs.saturating_mul(4), 0)
-        }
-    }
-
-    fn prepare(&mut self, prep: &mut dreamvm_bif_traits::NativeYoungCursorPrepare<'_>) -> bool {
-        let mut keys = [prep.nil; 32];
-        let mut values = [prep.nil; 32];
-        let Some(count) = (prep.flat_map_entries)(prep.args[1], &mut keys, &mut values) else {
-            return false;
-        };
-        if count != self.pairs || count > 32 {
-            return false;
-        }
-        self.prepared = Some((keys, values, count));
-        true
-    }
-
-    fn write(
-        &mut self,
-        ctx: &mut dreamvm_bif_traits::NativeYoungCursorContext<'_, '_>,
-    ) -> Result<dreamvm_bif_traits::NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
-        use dreamvm_bif_traits::NativeYoungCursorOutcome;
-
-        let Some((keys, values, count)) = self.prepared.as_ref() else {
-            return Ok(NativeYoungCursorOutcome::Fallback);
-        };
-        if self.list_mode {
-            let mut acc = ctx.args[2];
-            for index in (0..*count).rev() {
-                let entry = ctx
-                    .cursor
-                    .alloc_tuple_from_slice(&[keys[index], values[index]])?;
-                acc = ctx.cursor.alloc_cons(entry, acc)?;
-            }
-            return Ok(NativeYoungCursorOutcome::Return {
-                word: acc,
-                extra_reductions: 0,
-            });
-        }
-        let mut acc = ctx.atom("none")?;
-        for index in (0..*count).rev() {
-            acc = ctx
-                .cursor
-                .alloc_tuple_from_slice(&[keys[index], values[index], acc])?;
-        }
-        Ok(NativeYoungCursorOutcome::Return {
-            word: acc,
-            extra_reductions: 0,
-        })
-    }
-
-    fn into_fallback(self: Box<Self>) -> dreamvm_bif_traits::NativeYoungCursorFallback {
-        dreamvm_bif_traits::NativeYoungCursorFallback::Yielding(YieldingBifStart::new(Seed {
-            enumeration: None,
-        }))
-    }
-}
-
 fn try_fast_map_next_3<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -133,7 +60,6 @@ fn try_fast_map_next_3<'call>(
         .ok()?
         .ok()??;
 
-    let supports_cursor = call.supports_young_cursor();
     let mut pins: Vec<dreamvm_bif_traits::NativePinned<'call>> = Vec::new();
     let pair_count = args
         .with_term_ref(1, |map| {
@@ -145,9 +71,6 @@ fn try_fast_map_next_3<'call>(
             }
             if pairs == 0 {
                 return Ok(Some(0));
-            }
-            if supports_cursor {
-                return Ok(Some(pairs));
             }
             if pins.try_reserve_exact(pairs * 2).is_err() {
                 return Ok(None);
@@ -183,18 +106,9 @@ fn try_fast_map_next_3<'call>(
         };
     }
 
-    if supports_cursor
-        && let Ok(Some(outcome)) = call.try_return_young_cursor(args, || {
-            Box::new(MapNextYoungWriter {
-                list_mode,
-                pairs: pair_count,
-                prepared: None,
-            })
-        })
-    {
-        return Some(outcome);
-    }
-
+    // Keep the bounded FlatMap result in the original pinned build terminal.
+    // Post-read cursor settlement changes the enclosing iterator drain's
+    // reduction receipt even when its entry receipt and values agree.
     if list_mode {
         call.return_built_with_pins(args, &[2], &pins, move |builder| {
             let mut acc = builder.argument(0)?;

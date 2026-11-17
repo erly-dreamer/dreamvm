@@ -6919,6 +6919,8 @@ pub fn bif_binary_to_float_1_selected<'call>(
 ///   - a nested iolist (recursively valid).
 ///
 /// A bare whole-byte bitstring is also accepted and returned unchanged.
+/// A single-element list containing one whole-byte binary returns that
+/// original binary, preserving its identity and referenced backing size.
 ///
 /// Raises `error:badarg` on:
 ///   - a non-iolist / non-binary argument at the top level,
@@ -7140,6 +7142,27 @@ fn try_selected_iolist_fast_path<'call>(
             _ => None,
         },
         LexicalTermClass::ListCell => {
+            // OTP erl_iolist.c::list_to_bitstring_bif returns [Binary]'s
+            // original aligned head before sizing or copying its payload.
+            if result_form == IolistResultForm::Binary {
+                let single = args.with_term_ref(0, |root| {
+                    root.with_cons(|head, tail| {
+                        if matches!(tail.class(), Ok(LexicalTermClass::Nil))
+                            && matches!(head.class(), Ok(LexicalTermClass::Binary { bit_len })
+                                if bit_len.is_multiple_of(8))
+                        {
+                            Some(call.return_term(head))
+                        } else {
+                            None
+                        }
+                    })
+                });
+                match single {
+                    Ok(Ok(Some(Some(Ok(outcome))))) => return Some(outcome),
+                    Ok(Ok(Some(None))) => {}
+                    _ => return None,
+                }
+            }
             let mut nodes = 0_usize;
             let mut visits = 0_usize;
             let mut bytes_len = 0_usize;

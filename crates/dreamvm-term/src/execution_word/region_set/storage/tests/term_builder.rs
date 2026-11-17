@@ -6670,3 +6670,42 @@ fn ets_borrowed_candidate_element_and_persistent_term_bound_literal_fast_paths()
     assert_eq!(rebound_val, Some(bound_word));
     heap.close();
 }
+
+#[test]
+fn selected_term_build_session_seals_inline_integer_starts_in_bounded_slices() {
+    for negative in [false, true] {
+        for limbs in [vec![1_u64 << 60], vec![3, 1], vec![7, 0, 4]] {
+            for budget in [1, 64] {
+                let mut session = SelectedTermBuildSession::with_source_root_count(1);
+                session.apply_existing_source_root(0).unwrap();
+                session
+                    .apply_owned_integer_magnitude(negative, limbs.clone())
+                    .unwrap();
+                while matches!(
+                    session
+                        .apply_bounded(SelectedTermBuildStep::Tuple(2), budget)
+                        .unwrap(),
+                    SelectedTermBuildProgress::Pending { .. }
+                ) {}
+                let plan = loop {
+                    if let (Some(plan), _) = session.finish_bounded(budget).unwrap() {
+                        break plan;
+                    }
+                };
+                let graph = semantic_graph(&plan);
+                let integer_words = limbs.len() + 2;
+                assert_eq!(graph.direct_words, integer_words + 3);
+                assert_eq!(graph.direct_starts.len(), graph.direct_words);
+                assert_eq!(
+                    graph.direct_starts[0],
+                    PlannedDirectStart::public(DirectStartShape::Boxed)
+                );
+                assert_eq!(
+                    graph.direct_starts[integer_words],
+                    PlannedDirectStart::public(DirectStartShape::Boxed)
+                );
+                assert_eq!(graph.cold_descriptors, 0);
+            }
+        }
+    }
+}

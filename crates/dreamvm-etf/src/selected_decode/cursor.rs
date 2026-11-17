@@ -1142,7 +1142,7 @@ mod scalar_tests {
     }
 
     #[test]
-    fn borrowed_integer_layout_matches_normalized_values_and_cold_pressure() {
+    fn borrowed_integer_layout_matches_normalized_values_and_direct_pressure() {
         let cases = [
             (true, vec![0, 0, 0], BigInt::from(0), 0),
             (
@@ -1161,25 +1161,25 @@ mod scalar_tests {
                 false,
                 (1_u64 << 59).to_le_bytes().to_vec(),
                 BigInt::from(1_u64 << 59),
-                2,
+                3,
             ),
             (
                 true,
                 ((1_u64 << 59) + 1).to_le_bytes().to_vec(),
                 -BigInt::from((1_u64 << 59) + 1),
-                2,
+                3,
             ),
             (
                 true,
                 (1_u64 << 63).to_le_bytes().to_vec(),
                 BigInt::from(i64::MIN),
-                2,
+                3,
             ),
             (
                 false,
                 vec![3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
                 (BigInt::from(1) << 64) + 3,
-                3,
+                4,
             ),
         ];
         for (negative, digits, expected, words) in cases {
@@ -1190,9 +1190,9 @@ mod scalar_tests {
                 b2t_measure_uncompressed(&bytes, false, limits, usize::MAX, &mut |_| Ok(()))
                     .unwrap()
                     .unwrap();
-            assert_eq!(measure.direct_words, 0);
+            assert_eq!(measure.direct_words, words);
             assert_eq!(measure.physical_words, words);
-            assert_eq!(measure.cold_slots, usize::from(words != 0));
+            assert_eq!(measure.cold_slots, 0);
             let identity_domain = VmIdentityDomain::new();
             let runtime = VmIdentityRuntimeOwner::new(identity_domain.clone());
             let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();

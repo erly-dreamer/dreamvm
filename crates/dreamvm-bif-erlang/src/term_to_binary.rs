@@ -2445,11 +2445,29 @@ fn synchronous_encode_options(
     }
 }
 
+// Fence and refusal laws exercise the retained continuation deliberately.
+// Their scheduler hooks run after admission, so they must select that path
+// before a fitting synchronous encode can complete.
+#[cfg(feature = "test-observability")]
+thread_local! {
+    static SYNCHRONOUS_ENCODE_ADMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub fn test_set_etf_encode_synchronous_admission(admitted: bool) {
+    SYNCHRONOUS_ENCODE_ADMITTED.with(|state| state.set(admitted));
+}
+
 fn synchronous_term_to_binary<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
     has_options: bool,
 ) -> Option<dreamvm_bif_traits::NativeOutcome<'call>> {
+    #[cfg(feature = "test-observability")]
+    if !SYNCHRONOUS_ENCODE_ADMITTED.with(std::cell::Cell::get) {
+        return None;
+    }
     let remaining = call.reductions_remaining();
     if remaining <= 1 {
         return None;
