@@ -263,6 +263,16 @@ source = "{[1, 2], #{a => b}, <<\"binary\">>}"
 description = "deep tuple: 1023 unary levels (decoder boundary)"
 source = "lists:foldl(fun(_, Acc) -> {Acc} end, ok, lists:seq(1, 1023))"
 
+# Process_info reply fields of a socket_registry process, as a peer node
+# writes them (one LIST_EXT segment per outer cons cell).
+[[input]]
+description = "process_info reply fields of a socket_registry process"
+source = "[{registered_name, socket_registry}, {status, waiting}, {message_queue_len, 0}, {memory, 1864}, {reductions, 8}, {initial_call, {socket_registry, start, 0}}, {{dictionary, '$initial_call'}, undefined}, {current_stacktrace, [{socket_registry, loop, 1, []}]}]"
+
+[[input]]
+description = "tuple naming a beam file by its string name"
+source = '{file, "rizer-trace-calls-helper.beam"}'
+
 [[input]]
 description = "mixed: [{ok, 1}, {error, 2}]"
 source = "[{ok, 1}, {error, 2}]"
