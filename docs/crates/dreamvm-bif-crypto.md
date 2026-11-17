@@ -552,8 +552,12 @@ Current focused evidence includes:
 - `selected_streaming_resume_fault` for retained exception-terminal retry;
 - selected `pkey_selected_kat`, `mlkem_kat_vectors` and `mldsa_kat_vectors`;
 - the selected certificate materializer tests;
-- existing real-BEAM host-runtime `crypto_streaming_diff`, facade
-  `pubkey_crypto_diff`, and CLI metadata, random and wrapper differentials.
+- the host-runtime `selected_crypto_hash_nif_error_terminal` test, facade
+  `crypto_aead_selected_diff` and `pubkey_crypto_diff`, and CLI metadata,
+  random and wrapper differentials;
+- the retained [streaming fixture](../../crates/dreamvm-test-fixtures/sources/crypto_streaming_oracle.erl),
+  whose public-wrapper values, copied updates and structured errors compare
+  by exact Erlang term equality against pinned OTP.
 
 Inverse direct-table integration tests and the old key-integer conversion
 comparison benchmark are retired with their callback authority. Committed
