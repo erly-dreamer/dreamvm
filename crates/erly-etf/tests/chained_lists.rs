@@ -46,10 +46,9 @@ fn oracle_bytes(description: &str) -> Vec<u8> {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("description = ") {
             current = rest.trim_matches('"').to_owned();
-        } else if let Some(rest) = line.strip_prefix("encoded_hex = ") {
-            if current == description {
-                return hex_bytes(rest.trim_matches('"'));
-            }
+        } else if line.starts_with("encoded_hex = ") && current == description {
+            let hex = line.trim_start_matches("encoded_hex = ").trim_matches('"');
+            return hex_bytes(hex);
         }
     }
     panic!("no oracle entry described {description:?}");
@@ -89,8 +88,11 @@ fn a_chain_that_ends_in_a_string_ext_tail_is_one_proper_charlist() {
     assert_eq!(chained_term, flat_term);
     // The charlist is one list: every byte is an element, the tail is Nil,
     // and re-encoding writes one STRING_EXT for the whole charlist.
-    let Term::List { elements, tail } = &chained_term else {
-        panic!("expected a list, got {chained_term:?}");
+    let Term::Tuple(fields) = &chained_term else {
+        panic!("expected a tuple, got {chained_term:?}");
+    };
+    let Term::List { elements, tail } = &fields[1] else {
+        panic!("expected a charlist, got {:?}", fields[1]);
     };
     assert_eq!(elements.len(), 29);
     assert!(matches!(**tail, Term::Nil));
@@ -145,8 +147,7 @@ fn a_list_in_element_position_is_an_element_not_a_tail() {
     let bytes = with_prefix(vec![
         108, 0, 0, 0, 1, // LIST_EXT len=1
         108, 0, 0, 0, 1, // element position: its own list
-        97, 9,
-        106, // inner tail Nil
+        97, 9, 106, // inner tail Nil
         106, // outer tail Nil
     ]);
     assert_eq!(
@@ -205,7 +206,7 @@ fn mixed_segment_lengths_join_in_order() {
         108, 0, 0, 0, 2, // LIST_EXT len=2
         97, 1, 97, 2, // elements a b
         108, 0, 0, 0, 1, // tail segment len=1
-        97, 3, // element c
+        97, 3,   // element c
         106, // tail Nil
     ]);
     assert_eq!(
@@ -224,16 +225,21 @@ fn mixed_segment_lengths_join_in_order() {
 #[test]
 fn a_chained_proper_list_re_encodes_to_the_flat_form() {
     // [a, b] written as two chained segments re-encodes the way OTP writes it.
-    let chained = with_prefix(vec![
-        108, 0, 0, 0, 1, 97, 1, // segment with a
-        108, 0, 0, 0, 1, 97, 2, // segment with b
-        106, // tail Nil
-    ]);
+    let a = &[119, 1, b'a']; // SMALL_ATOM_UTF8_EXT "a"
+    let b = &[119, 1, b'b'];
+    let mut chained = with_prefix(vec![108, 0, 0, 0, 1]);
+    chained.extend_from_slice(a); // segment with a
+    let mut chained_tail = vec![108, 0, 0, 0, 1];
+    chained_tail.extend_from_slice(b); // segment with b
+    chained_tail.push(106); // tail Nil
+    chained.extend_from_slice(&chained_tail);
+
     let term = decode_with_prefix(&chained).unwrap();
-    assert_eq!(
-        encode_with_prefix(&term),
-        with_prefix(vec![108, 0, 0, 0, 2, 97, 1, 97, 2, 106])
-    );
+    let mut flat = with_prefix(vec![108, 0, 0, 0, 2]);
+    flat.extend_from_slice(a);
+    flat.extend_from_slice(b);
+    flat.push(106);
+    assert_eq!(encode_with_prefix(&term), flat);
 }
 
 #[test]
@@ -268,7 +274,10 @@ fn a_million_one_cell_segments_decode_in_linear_time() {
 fn truncation_and_lying_lengths_keep_their_errors() {
     // A chain cut before its tail is truncated.
     let cut = with_prefix(vec![108, 0, 0, 0, 1, 97, 1]);
-    assert_eq!(decode_with_prefix(&cut).unwrap_err(), DecodeError::Truncated);
+    assert_eq!(
+        decode_with_prefix(&cut).unwrap_err(),
+        DecodeError::Truncated
+    );
 
     // A tail-position segment that declares 2^32-1 elements with no bytes
     // behind it is truncated, not an allocation.
@@ -279,8 +288,7 @@ fn truncation_and_lying_lengths_keep_their_errors() {
     );
 
     // The same lying length continued with one element still runs out.
-    let lying_continued =
-        with_prefix(vec![108, 0, 0, 0, 1, 97, 1, 108, 255, 255, 255, 255, 97, 1]);
+    let lying_continued = with_prefix(vec![108, 0, 0, 0, 1, 97, 1, 108, 255, 255, 255, 255, 97, 1]);
     assert_eq!(
         decode_with_prefix(&lying_continued).unwrap_err(),
         DecodeError::Truncated
@@ -294,17 +302,14 @@ fn an_atom_cache_ref_inside_a_chain_resolves() {
         108, 0, 0, 0, 1, // LIST_EXT len=1
         82, 0, // element: cache ref a
         108, 0, 0, 0, 1, // tail segment
-        82, 1, // element: cache ref b
+        82, 1,   // element: cache ref b
         106, // tail Nil
     ];
     assert_eq!(
         decode_term_resolving_cache_refs(&bytes, &attab).unwrap(),
         (
             Term::List {
-                elements: vec![
-                    Term::Atom(Atom::known("a")),
-                    Term::Atom(Atom::known("b")),
-                ],
+                elements: vec![Term::Atom(Atom::known("a")), Term::Atom(Atom::known("b")),],
                 tail: Box::new(Term::Nil),
             },
             &[][..],
