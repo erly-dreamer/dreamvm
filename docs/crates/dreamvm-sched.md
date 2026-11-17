@@ -219,7 +219,12 @@ reported as invented BEAM reductions.
 
 Budget, call, BIF, send, receive and collection charging follows the
 [reduction model](../design/scheduler/reduction-cost-model.md).
-Receipts follow completed work through retries. Yielding BIF budget exhaustion
+Receipts follow completed work through retries.
+Scalar monitor and demonitor fronts share one original resident lease after
+the control fetch and invocation budget boundary. Capacity and raw-count
+receipt admission precede FIFO removal; empty BEAM queues skip unrelated front
+classification while retained system work and prefix promotion stay ordered.
+ Yielding BIF budget exhaustion
 charges its logical work before surrendering physical allowance; private
 service slices retain anti-spin bounds. A successful process-BIF return or
 message removal honors the existing GC-desired yield before further bytecode.

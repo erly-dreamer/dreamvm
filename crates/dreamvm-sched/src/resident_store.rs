@@ -5877,7 +5877,14 @@ impl ResidentStore {
         let Some(address) = self.observe(pid)? else {
             return Ok(None);
         };
-        self.lease(address).map(Some)
+        // This exclusive borrow has not changed the slot since observe minted
+        // its exact address. Reuse that proof and qualify only lease ownership.
+        self.require_home()?;
+        if self.recovery.is_some() {
+            return Err(ResidentSeatError::RecoveryPending);
+        }
+        self.prevalidate_lease_membership(address)?;
+        Ok(Some(self.lease_prevalidated(address)))
     }
 
     /// Lease the resident only if it is still exactly `expected` and no
@@ -8131,6 +8138,13 @@ impl ResidentStore {
             return Err(ResidentSeatError::RecoveryPending);
         }
         self.prevalidate_address(address)?;
+        self.prevalidate_lease_membership(address)
+    }
+
+    fn prevalidate_lease_membership(
+        &self,
+        address: ResidentAddress,
+    ) -> Result<(), ResidentSeatError> {
         let origin = match self.arena[address.slot.index()].membership {
             Membership::Parked => LeaseOrigin::Parked,
             Membership::Queued(gap) => LeaseOrigin::Queued(gap),
@@ -16089,6 +16103,24 @@ mod tests {
             .expect("second resident");
         assert_eq!(lease.body().process.pid, second);
         lease.finish_parked();
+    }
+
+    #[test]
+    fn a_fresh_pid_lease_validates_its_current_address_once() {
+        let mut fixture = Fixture::new();
+        let (pid, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+        fixture.store.dequeue_validation_visits.set(0);
+        let lease = fixture.store.lease_pid(&pid).unwrap().unwrap();
+        assert_eq!(
+            lease
+                .store
+                .as_ref()
+                .unwrap()
+                .dequeue_validation_visits
+                .get(),
+            1
+        );
+        lease.restore_origin().unwrap();
     }
 
     /// Deterministic xorshift so a failing seed reproduces exactly.

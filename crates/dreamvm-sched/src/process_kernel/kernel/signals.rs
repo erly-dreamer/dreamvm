@@ -3354,7 +3354,23 @@ impl ProcessKernel {
         }
         #[cfg(feature = "beam")]
         let tracer_scheduler_id = self.selected_tracer_runtime.as_ref().map(|(_, id)| *id);
+        #[cfg(feature = "beam")]
+        let beam_owner = self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Beam);
         while let Some(encode_fenced) = self.resident_encode_fenced(pid) {
+            #[cfg(feature = "beam")]
+            if beam_owner
+                && self
+                    .with_resident(pid, |process| {
+                        !process.has_pending_signals()
+                            && !process.has_deferred_message_builders()
+                            && !process.has_pending_selected_system_tasks()
+                            && !process.has_pending_system_code_checks()
+                            && !process.has_pending_persistent_literal_release()
+                    })
+                    .unwrap_or(true)
+            {
+                break;
+            }
             #[cfg(feature = "beam")]
             {
                 let state = self
@@ -3553,6 +3569,23 @@ impl ProcessKernel {
                     break;
                 }
                 self.begin_control_signal_fetch(pid, encode_fenced);
+            }
+
+            #[cfg(feature = "beam")]
+            if beam_owner {
+                match self.with_resident_mut(pid, |process| {
+                    process.try_fold_selected_scalar_relationship(encode_fenced)
+                }) {
+                    Some(Ok(true)) => {
+                        progressed = true;
+                        if let Some(progress) = service_progress.as_deref_mut() {
+                            *progress = true;
+                        }
+                        continue;
+                    }
+                    Some(Ok(false)) => {}
+                    Some(Err(())) | None => break,
+                }
             }
 
             #[cfg(feature = "beam")]

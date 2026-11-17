@@ -11383,6 +11383,49 @@ impl Process {
             .next_signal_selected_monitor_has_registered_name(encode_fenced)
     }
 
+    /// Fold one selected scalar monitor front under its original control fetch.
+    /// Capacity and count admission precede removal from the exact FIFO slot.
+    ///
+    /// # Errors
+    /// Returns refusal without consuming the signal when admission fails.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn try_fold_selected_scalar_relationship(
+        &mut self,
+        encode_fenced: bool,
+    ) -> Result<bool, ()> {
+        if let Some(named) = self
+            .inbox
+            .next_signal_selected_monitor_has_registered_name(encode_fenced)
+        {
+            self.try_reserve_selected_process_monitor_target(named)
+                .map_err(|_| ())?;
+        } else if !self.inbox.next_signal_is_selected_demonitor(encode_fenced) {
+            return Ok(false);
+        }
+        self.try_prepare_signal_count_units().map_err(|_| ())?;
+        let signal = self
+            .next_signal(encode_fenced)
+            .expect("the admitted scalar front remains selected");
+        let outer = signal.otp_selected_outer_count_units();
+        match signal {
+            Signal::Monitor {
+                ref_id,
+                by,
+                registered_name,
+            } => {
+                self.record_incoming_monitor(ref_id, by, registered_name);
+                self.add_signal_count_units(outer + 2);
+            }
+            Signal::Demonitor { ref_id } => {
+                let removed = self.remove_incoming_monitor(&ref_id);
+                self.add_signal_count_units(outer + 1 + u64::from(removed));
+            }
+            _ => unreachable!("the scalar front cannot change during its exclusive fold"),
+        }
+        Ok(true)
+    }
+
     /// Read the exact selected link and in-flight unlink state without
     /// materializing cold process storage.
     #[must_use]

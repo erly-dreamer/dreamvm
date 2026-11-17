@@ -6353,6 +6353,15 @@ impl Inbox {
         }
     }
 
+    /// Whether the exact selected scalar front removes an incoming monitor.
+    #[doc(hidden)]
+    pub(crate) fn next_signal_is_selected_demonitor(&self, encode_fenced: bool) -> bool {
+        matches!(
+            self.front_signal(encode_fenced),
+            Some(Signal::Demonitor { .. })
+        )
+    }
+
     /// Snapshot the next link identity and inherited sessions without consuming it.
     #[doc(hidden)]
     pub fn next_signal_selected_link_source(
