@@ -737,3 +737,17 @@ Use affected checks for the changed boundary and the
 [working loop](../process/loop.md) for integration and final acceptance.
 Physical counters prove only their named ownership/work domains; they do not
 replace matched timing or complete memory accounting.
+
+## Identity-index hasher comparison
+
+The direct, default-off `identity-index-fxhash` feature compares FxHash with
+RandomState in the existing local PID publication, alias and qualified
+relationship indexes. It changes only their private build hasher. Exact
+canonical keys, VM qualification, reservations, ownership and lock boundaries
+remain unchanged; no runtime selector or facade feature forwards it.
+
+The decision is whether these fixed identity keys need repeated SipHash work
+on ordinary monitor/send paths. Compare the exact mixed daemon command with
+ordinary release binaries and require unchanged output and affected lifecycle,
+relationship and fault coverage. Retain the simpler selected hasher only with
+a measured reduction in executed work; remove the comparison after the verdict.

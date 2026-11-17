@@ -3590,7 +3590,7 @@ impl RefRegistryKey {
 #[derive(Clone)]
 pub struct RefRegistryMap<V> {
     domain: VmIdentityDomain,
-    entries: HashMap<RefRegistryKey, (DreamRef, V)>,
+    entries: crate::identity_index::IdentityMap<RefRegistryKey, (DreamRef, V)>,
 }
 
 impl<V> RefRegistryMap<V> {
@@ -3603,13 +3603,13 @@ impl<V> RefRegistryMap<V> {
     fn assert_gc_storage_contract(&self) {
         let Self { domain, entries } = self;
         let _: &VmIdentityDomain = domain;
-        let _: &HashMap<RefRegistryKey, (DreamRef, V)> = entries;
+        let _: &crate::identity_index::IdentityMap<RefRegistryKey, (DreamRef, V)> = entries;
     }
 
     pub(crate) fn new(domain: VmIdentityDomain) -> Self {
         Self {
             domain,
-            entries: HashMap::new(),
+            entries: crate::identity_index::IdentityMap::default(),
         }
     }
 
@@ -3710,7 +3710,7 @@ impl<V> std::ops::Index<&DreamRef> for RefRegistryMap<V> {
 #[derive(Clone)]
 pub struct RefRegistrySet {
     domain: VmIdentityDomain,
-    entries: HashMap<RefRegistryKey, DreamRef>,
+    entries: crate::identity_index::IdentityMap<RefRegistryKey, DreamRef>,
 }
 
 impl RefRegistrySet {
@@ -3722,13 +3722,13 @@ impl RefRegistrySet {
     fn assert_gc_field_contract(&self) {
         let Self { domain, entries } = self;
         let _: &VmIdentityDomain = domain;
-        let _: &HashMap<RefRegistryKey, DreamRef> = entries;
+        let _: &crate::identity_index::IdentityMap<RefRegistryKey, DreamRef> = entries;
     }
 
     fn new(domain: VmIdentityDomain) -> Self {
         Self {
             domain,
-            entries: HashMap::new(),
+            entries: crate::identity_index::IdentityMap::default(),
         }
     }
 
@@ -3807,7 +3807,7 @@ impl PidRegistryKey {
 #[doc(hidden)]
 pub struct PidRegistryMap<V> {
     domain: VmIdentityDomain,
-    entries: HashMap<PidRegistryKey, (Pid, V)>,
+    entries: crate::identity_index::IdentityMap<PidRegistryKey, (Pid, V)>,
 }
 
 impl<V> PidRegistryMap<V> {
@@ -3820,13 +3820,13 @@ impl<V> PidRegistryMap<V> {
     fn assert_gc_storage_contract(&self) {
         let Self { domain, entries } = self;
         let _: &VmIdentityDomain = domain;
-        let _: &HashMap<PidRegistryKey, (Pid, V)> = entries;
+        let _: &crate::identity_index::IdentityMap<PidRegistryKey, (Pid, V)> = entries;
     }
 
     pub(crate) fn new(domain: VmIdentityDomain) -> Self {
         Self {
             domain,
-            entries: HashMap::new(),
+            entries: crate::identity_index::IdentityMap::default(),
         }
     }
 

@@ -13,7 +13,7 @@
 //! only one shard. A lookup racing exit observes either side of the serialized
 //! update; callers must not use this boolean as a synchronization barrier.
 
-use std::collections::HashMap;
+use crate::identity_index::IdentityMap as HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard, Weak};
 

@@ -13,7 +13,7 @@
 //! aliases are not visible to BEAM code, so they do not change ordinary alias
 //! behavior.
 
-use std::collections::{HashMap, HashSet};
+use crate::identity_index::{IdentityMap as HashMap, IdentitySet as HashSet};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
@@ -367,12 +367,12 @@ impl AliasRegistry {
     pub fn new(domain: VmIdentityDomain) -> Self {
         Self {
             domain,
-            alias_to_target: HashMap::new(),
-            process_aliases_by_owner: HashMap::new(),
-            channel_monitors_by_target: HashMap::new(),
-            priority_aliases: HashSet::new(),
-            priority_owners: HashMap::new(),
-            reply_aliases: HashSet::new(),
+            alias_to_target: HashMap::default(),
+            process_aliases_by_owner: HashMap::default(),
+            channel_monitors_by_target: HashMap::default(),
+            priority_aliases: HashSet::default(),
+            priority_owners: HashMap::default(),
+            reply_aliases: HashSet::default(),
 
             next_channel_reservation: core::num::NonZeroU64::MIN,
 
@@ -399,7 +399,7 @@ impl AliasRegistry {
             Ok(None)
         } else {
             self.process_aliases_by_owner.try_reserve(1)?;
-            let mut aliases = HashSet::new();
+            let mut aliases = HashSet::default();
             aliases.try_reserve(1)?;
             Ok(Some(aliases))
         }
@@ -411,7 +411,7 @@ impl AliasRegistry {
             None
         } else {
             self.process_aliases_by_owner.reserve(1);
-            Some(HashSet::with_capacity(1))
+            Some(HashSet::with_capacity_and_hasher(1, Default::default()))
         }
     }
 
@@ -710,7 +710,7 @@ impl AliasRegistry {
             .insert(alias_key.clone(), (alias, AliasTarget::Channel(sender)));
         self.channel_monitors_by_target
             .entry(target_key)
-            .or_insert_with(|| (target, HashSet::new()))
+            .or_insert_with(|| (target, HashSet::default()))
             .1
             .insert(alias_key);
     }
@@ -748,7 +748,7 @@ impl AliasRegistry {
                 if self.channel_monitors_by_target.try_reserve(1).is_err() {
                     return Err(sender);
                 }
-                let mut aliases = HashSet::new();
+                let mut aliases = HashSet::default();
                 if aliases.try_reserve(1).is_err() {
                     return Err(sender);
                 }
@@ -1398,7 +1398,7 @@ mod tests {
     }
 
     fn assert_process_owner_index(registry: &AliasRegistry) {
-        let mut expected: HashMap<AliasPidKey, HashSet<AliasRefKey>> = HashMap::new();
+        let mut expected: HashMap<AliasPidKey, HashSet<AliasRefKey>> = HashMap::default();
         for (alias, (_, target)) in &registry.alias_to_target {
             if let AliasTarget::Pid(owner) | AliasTarget::PidReserved { owner, .. } = target {
                 expected

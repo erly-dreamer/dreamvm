@@ -103,6 +103,7 @@ pub mod authority_observation;
 pub mod clock_monitor;
 mod dist_signal;
 mod dist_spawn_cleanup_limit;
+mod identity_index;
 pub mod inbox;
 pub mod inbox_directory;
 mod literal_release;

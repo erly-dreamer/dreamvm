@@ -7,6 +7,8 @@ license.workspace = true
 description = "BEAM process lifecycle, links, monitors, signals, and process tables for DREAM"
 
 [features]
+# Private comparison of existing canonical identity indexes, off by default.
+identity-index-fxhash = ["dep:rustc-hash"]
 # Normal-library owning standalone alias workload, identical in both peers.
 alias-owner-bench = ["dep:core_affinity"]
 # Test-only hooks for forcing narrow delivery race windows. The feature forwards
@@ -17,6 +19,7 @@ fault-inject = ["dreamvm-resources/fault-inject"]
 test-observability = ["dreamvm-resources/test-observability"]
 
 [dependencies]
+rustc-hash = { workspace = true, optional = true }
 core_affinity = { version = "0.8.3", optional = true }
 dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-alloc = { path = "../dreamvm-alloc" }
