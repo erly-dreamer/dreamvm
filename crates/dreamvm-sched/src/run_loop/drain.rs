@@ -1176,6 +1176,27 @@ impl Scheduler {
         }
     }
 
+    #[cfg(not(feature = "fault-inject"))]
+    fn finish_ordinary_beam_signal_service(&mut self, pid: &DreamPid, progress: &mut bool) -> bool {
+        // A retained event batch can outlive its Process trace holder. Keep
+        // that kernel-owned continuation on the original trace-service path.
+        if self.kernel.has_selected_receive_trace_batch(pid) {
+            return false;
+        }
+        let Ok(Some(charge)) = self.kernel.residents
+            .finish_ordinary_beam_signal_service(pid, progress)
+        else {
+            return false;
+        };
+        #[cfg(feature = "test-observability")]
+        crate::effect_counters::record_fitting_signal_service();
+        if charge != 0 {
+            self.env.vm_registries.runtime_metrics
+                .add_reductions(u64::from(charge));
+        }
+        true
+    }
+
     /// Apply the full holder and status wake policy after arrival is drained.
     /// `false` retains selected signal-fold or system-task work behind its
     /// purpose-bound service retry rather than an allocating ordinary wake.
@@ -1186,15 +1207,7 @@ impl Scheduler {
         service_progress: &mut bool,
     ) -> bool {
         #[cfg(not(feature = "fault-inject"))]
-        if service_authority
-            && let Ok(Some(charge)) = self.kernel.residents
-                .finish_ordinary_beam_signal_service(pid, service_progress)
-        {
-            #[cfg(feature = "test-observability")]
-            crate::effect_counters::record_fitting_signal_service();
-            if charge != 0 {
-                self.env.vm_registries.runtime_metrics.add_reductions(u64::from(charge));
-            }
+        if service_authority && self.finish_ordinary_beam_signal_service(pid, service_progress) {
             return true;
         }
         if !self.kernel.settle_suspension_timer_release(pid) {
@@ -2479,6 +2492,15 @@ impl Scheduler {
                 break;
             };
             let pid = observed.pid();
+            let mut service_progress = false;
+            #[cfg(not(feature = "fault-inject"))]
+            if observed.retry.kind == crate::resident_store::PendingResidentServiceKind::General
+                && self.finish_ordinary_beam_signal_service(pid, &mut service_progress)
+            {
+                let _ = self.kernel.complete_pending_resident_service(&observed);
+                continue;
+            }
+
             if observed.retry.kind
                 == crate::resident_store::PendingResidentServiceKind::ReceiveRemoval
                 && self
@@ -2553,7 +2575,6 @@ impl Scheduler {
                 self.schedule_timer_wake(delay);
                 continue;
             }
-            let mut service_progress = false;
             let mut completed = if self.kernel.gc_source_is_frozen(pid)
                 && !self.kernel.resident_has_staged_high_priority_signal(pid)
                 && !self

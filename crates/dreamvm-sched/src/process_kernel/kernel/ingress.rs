@@ -3023,8 +3023,7 @@ mod self_signal_drain_tests {
         (scheduler, pid)
     }
 
-    #[test]
-    fn scalar_monitor_and_plain_message_share_intake_before_original_fold() {
+    fn admitted_monitor_and_plain_message() -> (crate::Scheduler, DreamPid) {
         let (mut scheduler, pid) = receiver();
         let observer = scheduler.kernel.spawn_resident(SpawnOpts::default());
         let reference = scheduler.kernel.state.mint_ref();
@@ -3085,6 +3084,12 @@ mod self_signal_drain_tests {
             assert!(!process.inbox.message_is_empty());
             assert!(matches!(process.inbox.signal_iter().next(), Some(dreamvm_process::Signal::Monitor { ref_id, .. }) if ref_id == &reference));
         }).unwrap();
+        (scheduler, pid)
+    }
+
+    #[test]
+    fn scalar_monitor_and_plain_message_share_intake_before_original_fold() {
+        let (mut scheduler, pid) = admitted_monitor_and_plain_message();
         assert!(
             scheduler
                 .kernel
@@ -3098,6 +3103,38 @@ mod self_signal_drain_tests {
                 assert!(!process.inbox.message_is_empty());
             })
             .unwrap();
+    }
+
+    #[cfg(all(feature = "test-observability", not(feature = "fault-inject")))]
+    #[test]
+    fn drained_general_service_retires_its_original_retry_after_scalar_intake() {
+        let (mut scheduler, pid) = admitted_monitor_and_plain_message();
+        scheduler
+            .kernel
+            .nominate_pending_resident_service(&pid, 3, 0)
+            .unwrap();
+        assert_eq!(
+            scheduler
+                .kernel
+                .pending_resident_service_due(u64::MAX)
+                .unwrap()
+                .retry
+                .attempt,
+            3
+        );
+        scheduler.test_drain_resident_actions_and_services();
+        assert!(
+            !scheduler.kernel.resident_has_pending_service(&pid),
+            "completed scalar intake must retire its original General Service retry"
+        );
+        assert_eq!(
+            scheduler.kernel.with_resident(&pid, |process| (
+                process.has_pending_signals(),
+                process.inbox.message_is_empty()
+            )),
+            Some((false, false))
+        );
+        assert!(!scheduler.kernel.has_required_inbox_prefix(&pid));
     }
 
     #[test]

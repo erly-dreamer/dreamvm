@@ -31,6 +31,12 @@ impl ProcessKernel {
         )
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn has_selected_receive_trace_batch(&self, target: &DreamPid) -> bool {
+        !self.pending_selected_receive_traces.is_empty()
+            && self.pending_selected_receive_traces.contains_key(target)
+    }
+
     /// Prepare and advance the complete trace cohort for one visible message.
     /// No destination observes a prefix while a matcher, copy, encoder, or
     /// destination reservation still needs work.
@@ -42,7 +48,7 @@ impl ProcessKernel {
         context: Option<&crate::selected_tracer_event::SelectedTracerEventContext>,
         scheduler_id: Option<u32>,
     ) -> SelectedReceiveTraceService {
-        let pending_batch = self.pending_selected_receive_traces.contains_key(target);
+        let pending_batch = self.has_selected_receive_trace_batch(target);
         if !pending_batch
             && !self
                 .with_resident(

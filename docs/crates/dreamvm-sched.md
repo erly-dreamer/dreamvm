@@ -58,6 +58,10 @@ fired receive deadlines retain the full service path. An already queued owner
 keeps its original position, and the caller retires its original Service
 observation after completion. Fault-injection builds retain the split wake
 path so the status-to-queue race seam stays observable.
+Once Action has installed the accepted cohort, its General Service attempts
+this completion before repeating intake. A retained kernel trace batch keeps
+its original service even after its Process holder has retired. A declined
+attempt preserves progress and any opened prefix for ordinary intake retry.
 Idle trap queries examine owned states before qualifying matching residents;
 they allocate no PID snapshot and retain the same live-route checks.
 
