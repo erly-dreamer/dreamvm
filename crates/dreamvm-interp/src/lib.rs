@@ -20153,8 +20153,9 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         });
         let needs_flush = demonitor
             && if let Some(scope) = scope.as_deref_mut() {
-                let context = dreamvm_process::ProcessTermContext::new(scope);
-                self.direct_demonitor_needs_flush(&context).unwrap_or(false)
+                scope.with_term_read_loan(|loan| {
+                    self.direct_demonitor_needs_flush(loan).unwrap_or(false)
+                })
             } else {
                 let context = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context);
                 context
@@ -20597,19 +20598,24 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                 process = process.with_loader_file_source(source);
             }
             if let Some(scope) = scope.as_deref_mut() {
-                let context = dreamvm_process::ProcessTermContext::new(scope);
-                self.process.invoke_direct_process_bif(
-                    call,
-                    &self.cur_module.owner().dispatch_borrow(),
-                    &context,
-                    table,
-                    &mut process,
-                    &mut young_cursor_writer,
-                )
+                // Only attested packed process callbacks lend this scope.
+                // Their bodies stage owned results and effects; physical
+                // settlement below starts after this read loan has ended.
+                debug_assert!(table.scoped_process_call(call.bif()).is_some());
+                scope.with_term_read_loan(|loan| {
+                    self.process.invoke_direct_process_bif(
+                        call,
+                        &current_owner,
+                        loan,
+                        table,
+                        &mut process,
+                        &mut young_cursor_writer,
+                    )
+                })
             } else {
                 self.process.invoke_direct_process_bif(
                     call,
-                    &self.cur_module.owner().dispatch_borrow(),
+                    &current_owner,
                     ctx.term_context
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?,
                     table,
