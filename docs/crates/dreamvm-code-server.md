@@ -457,6 +457,12 @@ module or file wins. `CodePath::from_sources` assembles this order:
 - paths from the boot script;
 - `-pz` directories.
 
+Registered embedded roots own their virtual namespaces, including missing
+members. Module and file resolution continue to later code-path entries after
+an owned miss, without probing a same-spelled host path. Virtual metadata
+resolves directory targets as well as files. Absolute host filenames retain
+their host ownership even when the search path contains embedded directories.
+
 A directly supplied directory that does not exist is dropped during assembly,
 matching OTP's startup: `code_server:strip_path/2` filters the boot path
 through `check_path/1` in interactive mode, and `-pa` / `-pz` reach the path

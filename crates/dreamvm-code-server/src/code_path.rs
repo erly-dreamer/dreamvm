@@ -1186,9 +1186,12 @@ impl CodePath {
     ///
     /// Mirrors OTP's `code:which/1`, which resolves through
     /// `where_is_file/2`: first match in path order wins.
+    /// Registered embedded roots are virtual namespaces. A missing member
+    /// continues to later entries without probing the host at that filename.
     pub fn which(&self, module: &Atom) -> Option<PathBuf> {
         let filename = format!("{}{}", module.as_str(), OBJFILE_EXTENSION);
         for dir in &self.dirs {
+            let candidate = dir.join(&filename);
             // Case 0: embedded virtual dir. A code-path entry under its
             // registered root resolves from the in-memory blob; the returned path
             // is the virtual `<dir>/<module>.beam` (callers needing bytes use
@@ -1197,10 +1200,12 @@ impl CodePath {
                 .embedded_archives()
                 .any(|e| e.contains_module(dir, module.as_str()))
             {
-                return Some(dir.join(&filename));
+                return Some(candidate);
+            }
+            if self.embedded_owns(&candidate) {
+                continue;
             }
             // Case 1: regular directory.
-            let candidate = dir.join(&filename);
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -1309,6 +1314,8 @@ impl CodePath {
     /// OTP's uncached loader fallback: a later success wins, otherwise the
     /// first failure is returned. `Ok(None)` therefore means every source was
     /// checked successfully and the module was absent.
+    /// Owned embedded entries never fall through to host filesystem reads;
+    /// their errors remain retained while later path entries are checked.
     ///
     /// # Errors
     ///
@@ -1338,13 +1345,14 @@ impl CodePath {
         let filename = format!("{}{}", module.as_str(), OBJFILE_EXTENSION);
         let mut first_error = None;
         for dir in &self.dirs {
+            let candidate = dir.join(&filename);
             // Case 0: embedded virtual dir.
             for archive in self.embedded_archives() {
                 match archive.resolve_module_bytes(dir, module.as_str()) {
                     Ok(Some(bytes)) => {
                         trace_success("embedded_archive", bytes.len());
                         return Ok(Some(ResolvedModule {
-                            filename: dir.join(&filename),
+                            filename: candidate,
                             bytes,
                             boot_image_origin: self.embedded_boot_image_origin(
                                 archive,
@@ -1357,9 +1365,11 @@ impl CodePath {
                     Err(error) => remember_first_error(&mut first_error, error),
                 }
             }
+            if self.embedded_owns(&candidate) {
+                continue;
+            }
 
             // Case 1: regular directory.
-            let candidate = dir.join(&filename);
             match std::fs::read(&candidate) {
                 Ok(bytes) => {
                     trace_success("filesystem", bytes.len());
@@ -1491,14 +1501,19 @@ impl CodePath {
     ///
     /// Mirrors OTP's `code:where_is_file/1`: first match in path order wins;
     /// the filename is taken verbatim (no extension appended).
+    /// Embedded entries use virtual metadata, including directory targets.
+    /// An owned miss continues to the next entry without host fallback.
     pub fn where_is_file(&self, filename: &str) -> Option<PathBuf> {
         for dir in &self.dirs {
             let candidate = dir.join(filename);
             // Case 0: embedded virtual dir. An `.app` resource
             // (or any sibling file) inside an embedded set resolves to its
             // virtual path; `embedded_read_file` serves the bytes.
-            if self.embedded_read_file(&candidate).is_some() {
-                return Some(candidate);
+            if self.embedded_owns(&candidate) {
+                if self.embedded_metadata(&candidate).is_some() {
+                    return Some(candidate);
+                }
+                continue;
             }
             // Case 1: regular filesystem entry. OTP accepts any target whose
             // `erl_prim_loader:read_file_info/1` succeeds, including a
@@ -2356,6 +2371,78 @@ mod tests {
                 ebin.join("inside.beam"),
                 b"embedded beam".to_vec(),
             ))
+        );
+    }
+
+    #[test]
+    fn embedded_miss_uses_later_entries_instead_of_a_host_overlay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("virtual");
+        let ebin = root.join("demo/ebin");
+        let later = tmp.path().join("later");
+        let earlier = tmp.path().join("earlier");
+        for dir in [&ebin, &later, &earlier] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("missing.beam"), dir.to_string_lossy().as_bytes()).unwrap();
+        }
+        let mut path = CodePath::from_dirs([ebin.clone()]);
+        path.add_embedded_archive(crate::EmbeddedArchive::from_zip_bytes(
+            make_zip_with_files(&[("demo/ebin/present.beam", b"embedded beam")]),
+            root.to_str().unwrap(),
+        ));
+        let module = atom("missing");
+        assert_eq!(path.which(&module), None);
+        assert_eq!(path.resolve_module(&module).unwrap(), None);
+        assert_eq!(path.where_is_file("missing.beam"), None);
+
+        path.add_pathz(later.clone());
+        assert_eq!(path.which(&module), Some(later.join("missing.beam")));
+        assert_eq!(
+            path.resolve_module(&module).unwrap(),
+            Some(ResolvedModule::raw(
+                later.join("missing.beam"),
+                later.to_string_lossy().as_bytes().to_vec(),
+            ))
+        );
+        assert_eq!(
+            path.where_is_file("missing.beam"),
+            Some(later.join("missing.beam"))
+        );
+
+        path.add_patha(earlier.clone());
+        assert_eq!(path.which(&module), Some(earlier.join("missing.beam")));
+        assert_eq!(
+            path.resolve_module(&module).unwrap().unwrap().bytes,
+            earlier.to_string_lossy().as_bytes(),
+        );
+        assert_eq!(
+            path.where_is_file("missing.beam"),
+            Some(earlier.join("missing.beam"))
+        );
+    }
+
+    #[test]
+    fn embedded_lookup_keeps_directory_and_absolute_host_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("virtual");
+        let ebin = root.join("demo/ebin");
+        let host = tmp.path().join("absolute.beam");
+        fs::write(&host, b"host beam").unwrap();
+        let mut path = CodePath::from_dirs([ebin.clone()]);
+        path.add_embedded_archive(crate::EmbeddedArchive::from_zip_bytes(
+            make_zip_with_files(&[("demo/ebin/nested/item", b"virtual file")]),
+            root.to_str().unwrap(),
+        ));
+        assert_eq!(path.where_is_file("nested"), Some(ebin.join("nested")));
+        assert_eq!(
+            path.where_is_file(host.to_str().unwrap()),
+            Some(host.clone())
+        );
+        let absolute_module = atom(host.with_extension("").to_str().unwrap());
+        assert_eq!(path.which(&absolute_module), Some(host.clone()));
+        assert_eq!(
+            path.resolve_module(&absolute_module).unwrap(),
+            Some(ResolvedModule::raw(host, b"host beam".to_vec()))
         );
     }
 
