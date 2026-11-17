@@ -6,6 +6,10 @@ publish.workspace = true
 license.workspace = true
 description = "BEAM code paths, module loading, versioning, purge, and boot scripts for DREAM"
 
+[features]
+# Direct experiment for pure bytecode construction on existing image workers.
+worker-bytecode-preparation = []
+
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }

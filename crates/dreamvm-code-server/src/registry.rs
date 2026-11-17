@@ -125,7 +125,6 @@ pub use entry::{
 use entry::{ModuleNifBinding, OldGeneration, OnLoadWaitGuard};
 
 mod activation;
-pub(crate) use activation::ModuleActivationBindingAuthority;
 #[cfg(test)]
 use activation::resolve_module_activation_during_retry_probe;
 pub use activation::{
@@ -136,6 +135,7 @@ pub use activation::{
     PreparedActivatedModuleCandidate,
 };
 use activation::{CodeServerVmDomain, ModuleActivationReservation};
+pub(crate) use activation::{ModuleActivationBindingAuthority, ModuleActivationImage};
 
 mod native_generation;
 pub use native_generation::{
