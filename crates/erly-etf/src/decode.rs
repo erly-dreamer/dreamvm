@@ -161,9 +161,6 @@ enum FrameStep {
 }
 
 enum BuildFrame {
-    /// Pass-through for a `LIST_EXT` segment of length 0: Erlang has no
-    /// empty cons, so the segment is its tail term.
-    Transparent,
     Tuple {
         elements: Vec<Term>,
         remaining: usize,
@@ -739,10 +736,7 @@ impl<'a, 'b> Decoder<'a, 'b> {
             _ => {}
         }
         if len == 0 {
-            return Ok(DecodeStep::Descend {
-                frame: BuildFrame::Transparent,
-                request: Request::Term,
-            });
+            return Ok(DecodeStep::Continue(Request::Term));
         }
         Ok(DecodeStep::Descend {
             frame: BuildFrame::List {
@@ -1097,7 +1091,6 @@ impl<'a, 'b> Decoder<'a, 'b> {
 impl BuildFrame {
     fn accept(&mut self, term: Term) -> Result<FrameStep, DecodeError> {
         match self {
-            Self::Transparent => Ok(FrameStep::Complete(term)),
             Self::Tuple {
                 elements,
                 remaining,
