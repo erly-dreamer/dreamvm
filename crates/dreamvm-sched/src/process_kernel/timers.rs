@@ -728,6 +728,23 @@ impl ProcessKernel {
     // tombstone rather than a retained ref for a timer that was never armed.
     // -----------------------------------------------------------------------
 
+    /// Advance a bounded FIFO cohort through the common resident delivery.
+    ///
+    /// OTP-29.0.5 time.c gives wheel bumping 10000 work units and charges
+    /// 100 per timeout. Keep the same timeout bound without retaining a batch
+    /// of removed sources: each head commits before taking its successor.
+    pub(crate) fn expire_timers(&mut self, now: u64) -> usize {
+        let mut attempted = 0;
+        for _ in 0..100 {
+            let count = self.expire_next_timer(now);
+            attempted += count;
+            if count == 0 || self.pending_selected_timer_delivery.is_some() {
+                break;
+            }
+        }
+        attempted
+    }
+
     /// Advance one selected fired timer through the common resident delivery.
     ///
     /// The wheel yields only its FIFO head. Once removed, that exact head stays
@@ -735,7 +752,7 @@ impl ProcessKernel {
     /// timer from overtaking it. Registered names resolve once at the first
     /// fire-time pass. A prepared route and message then retain that result
     /// without a second registry read.
-    pub(crate) fn expire_timers(&mut self, now: u64) -> usize {
+    fn expire_next_timer(&mut self, now: u64) -> usize {
         fn retire_contained<T>(source: T) {
             if let Err(incident) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source)))
@@ -1089,6 +1106,55 @@ impl ProcessKernel {
 #[cfg(all(test, feature = "beam"))]
 mod scalar_timer_tests {
     use super::*;
+
+    #[test]
+    fn due_timer_drain_is_a_bounded_fifo_cohort() {
+        let mut scheduler =
+            crate::Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new())
+                .unwrap();
+        let pid = scheduler.test_admit_resident(SpawnOpts::default());
+        let mut refs = Vec::new();
+        for index in 0..107 {
+            let reference = scheduler.kernel.state.reserve_selected_timer_ref();
+            scheduler
+                .kernel
+                .state
+                .reserve_selected_timer_insertion()
+                .unwrap();
+            scheduler
+                .kernel
+                .state
+                .commit_selected_timer(
+                    reference.clone(),
+                    100,
+                    dreamvm_timer::SelectedTimerDestination::Pid(pid.clone()),
+                    OwnedTerm::portable_small(index).unwrap(),
+                    dreamvm_timer::DeliveryKind::Bare,
+                )
+                .unwrap();
+            refs.push(reference);
+        }
+        assert_eq!(scheduler.test_expire_timers(100), 100);
+        assert!(
+            scheduler
+                .kernel
+                .state
+                .timers()
+                .read(&refs[100], 100)
+                .is_some(),
+            "the scheduler keeps a bounded expiry allowance"
+        );
+        assert_eq!(scheduler.test_expire_timers(100), 7);
+        assert_eq!(scheduler.test_expire_timers(100), 0);
+        for index in 0..107 {
+            scheduler.test_drain_resident_signal_wakeups();
+            let message = scheduler.test_take_mailbox_message(&pid).unwrap().unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(message).unwrap(),
+                erly_etf::Term::SmallInteger(index)
+            );
+        }
+    }
 
     #[test]
     fn scalar_timer_envelopes_build_in_recipient_and_keep_original_ref() {

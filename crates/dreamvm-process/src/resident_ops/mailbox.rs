@@ -22,7 +22,7 @@ pub enum LoopRecResidentStep {
 /// Result of attempting to remove a tokenless receive candidate from the current process mailbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenlessReceiveRemoval {
-    /// The candidate was not removed (e.g. stale candidate, receive timer active, or seq trace token active).
+    /// The candidate was not removed (e.g. stale candidate, unavailable timer owner, or seq trace token active).
     NotRemoved,
     /// The candidate was successfully removed, and the process has neither GC request nor fragment words.
     RemovedNoGcPressure,

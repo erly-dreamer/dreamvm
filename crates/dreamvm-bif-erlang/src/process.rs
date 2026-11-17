@@ -2369,15 +2369,17 @@ fn selected_monitor_target(
     target: TermRef<'_>,
     local_node: impl FnOnce() -> Atom,
 ) -> Result<SelectedMonitorTarget, ExceptionSpec> {
+    if let Some(pid) = target
+        .with_pid(Clone::clone)
+        .map_err(crate::arith::selected_projection_exception)?
+    {
+        return Ok(SelectedMonitorTarget::Pid(pid));
+    }
     match target
         .class()
         .map_err(crate::arith::selected_projection_exception)?
     {
-        LexicalTermClass::Pid => target
-            .with_pid(Clone::clone)
-            .map_err(crate::arith::selected_projection_exception)?
-            .map(SelectedMonitorTarget::Pid)
-            .ok_or(ExceptionSpec::RustPanic),
+        LexicalTermClass::Pid => Err(ExceptionSpec::RustPanic),
         LexicalTermClass::Atom => target
             .as_atom()
             .map_err(crate::arith::selected_projection_exception)?
@@ -3824,15 +3826,17 @@ fn selected_timer_access_sync<'call>(
 /// Classify OTP references without exporting a resident term. A MagicRef is
 /// still a reference, but cannot name an ordinary timer-wheel entry.
 fn selected_timer_reference(value: TermRef<'_>) -> Result<Option<Ref>, ExceptionSpec> {
-    let class = value.class().map_err(|_| ExceptionSpec::RustPanic)?;
-    if class != LexicalTermClass::Reference {
-        return Err(ExceptionSpec::Badarg);
-    }
+    // The exact identity projection already qualifies an ordinary reference.
+    // Broader classification is needed only for the nonordinary fallback.
     if let Some(reference) = value
         .with_ordinary_ref(Clone::clone)
         .map_err(|_| ExceptionSpec::RustPanic)?
     {
         return Ok(Some(reference));
+    }
+    let class = value.class().map_err(|_| ExceptionSpec::RustPanic)?;
+    if class != LexicalTermClass::Reference {
+        return Err(ExceptionSpec::Badarg);
     }
     if value
         .with_magic_ref(|_| ())
@@ -4197,20 +4201,22 @@ fn selected_arm_timer<'call>(
         Err(error) => return selected_process_observation_raise(call, error),
     };
     let destination = match args.with_term_ref(1, |value| {
+        if let Some(pid) = value
+            .with_pid(Clone::clone)
+            .map_err(crate::arith::selected_projection_exception)?
+        {
+            return Ok(SelectedTimerDestination::Pid(pid));
+        }
         match value
             .class()
             .map_err(crate::arith::selected_projection_exception)?
         {
-            LexicalTermClass::Pid => value
-                .with_pid(Clone::clone)
-                .map_err(crate::arith::selected_projection_exception)?
-                .map(SelectedTimerDestination::Pid)
-                .ok_or(ExceptionSpec::RustPanic),
             LexicalTermClass::Atom => value
                 .as_atom()
                 .map_err(crate::arith::selected_projection_exception)?
                 .map(SelectedTimerDestination::Name)
                 .ok_or(ExceptionSpec::RustPanic),
+            LexicalTermClass::Pid => Err(ExceptionSpec::RustPanic),
             _ => Err(ExceptionSpec::Badarg),
         }
     }) {

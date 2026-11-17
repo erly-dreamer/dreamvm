@@ -2355,7 +2355,7 @@ impl Dispatcher<'_, '_, '_> {
                     };
                     let removal = ctx
                         .resident_ops
-                        .try_remove_tokenless_current_receive(candidate);
+                        .try_remove_tokenless_current_receive_with_scope(scope, candidate);
                     if !removal.is_removed() {
                         return Ok(executed);
                     }

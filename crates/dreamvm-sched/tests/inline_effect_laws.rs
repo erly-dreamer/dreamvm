@@ -234,6 +234,9 @@ fn run_checked_probe_on_homes(
                 panic!("{entry} failed: {error:?}")
             }
             RunResult::Drained => {
+                if entry == "timer_receive" {
+                    schedulers[home].park_for_io_public(1);
+                }
                 drained += 1;
                 if drained > 1000 {
                     break;
@@ -990,6 +993,24 @@ fn fitting_self_timers_do_not_escape_on_each_arm_or_cancel() {
     assert!(
         long.counts.settlement_stops() - short.counts.settlement_stops() < 4,
         "{:?}",
+        long.counts
+    );
+}
+
+#[test]
+fn timed_tokenless_receive_removal_stays_in_dispatch() {
+    let short = run_probe("timer_receive", &[16]);
+    let long = run_probe("timer_receive", &[96]);
+    assert!(
+        long.counts.stops_of("WaitingForTimeout") > short.counts.stops_of("WaitingForTimeout") + 60,
+        "the committed fixture really arms its receive deadlines: {:?}",
+        long.counts
+    );
+    assert!(
+        long.counts.stops_of("ResidentReceiveRemovalRequested")
+            - short.counts.stops_of("ResidentReceiveRemovalRequested")
+            < 4,
+        "a timed removal does not need one owning settlement per message: {:?}",
         long.counts
     );
 }

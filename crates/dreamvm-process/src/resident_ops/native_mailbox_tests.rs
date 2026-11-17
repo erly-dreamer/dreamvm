@@ -1376,6 +1376,17 @@ fn borrowed_tokenless_receive_preserves_timed_miss_and_consumes_exact_candidate(
     assert_eq!(selected, payload);
     process.receive_timer = Some(timer.clone());
     let roots = process.inbox.resident_root_counts();
+    let mut cancellation_calls = 0;
+    assert!(
+        !process.try_remove_timed_tokenless_receive(&candidate, |reference| {
+            cancellation_calls += 1;
+            assert_eq!(reference, &timer);
+            false
+        })
+    );
+    assert_eq!(cancellation_calls, 1);
+    assert_eq!(process.receive_timer.as_ref(), Some(&timer));
+    assert_eq!(process.inbox.resident_root_counts(), roots);
     let callbacks = super::tests::table_callbacks();
     {
         let lender = CurrentResident::new(&pid, &key, &domain, &mut process);

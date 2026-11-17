@@ -21,6 +21,11 @@ continuations report the exact byte quanta owned by the checksum algorithm.
 Context initialization/finalization and checksum combination retain their
 original validation and result construction. GC and return-build receipts
 remain separate from these declarations.
+Timer references and PID monitor/timer destinations use their exact identity
+projection before broader type fallback. This avoids repeating the same
+identity validation while retaining option/time/destination error order,
+MagicRef no-timer results and canonical local/foreign routing.
+
 
 The original VM cookie store distinguishes an unseeded default from an
 explicitly empty cookie atom. Live `get_cookie/0,1` and `set_cookie/1,2`

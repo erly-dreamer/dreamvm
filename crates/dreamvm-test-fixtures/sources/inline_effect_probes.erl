@@ -8,7 +8,7 @@
 %% the OTP control also runs the real gen_server and gen call implementations.
 %% `server/0` answers the same way gen:reply/2 does.
 -module(inline_effect_probes).
--export([timer_start_cancel/1, gen_calls/1, gen_calls_sibling/1, gen_calls_sibling_flush/1,
+-export([timer_receive/1, timer_start_cancel/1, gen_calls/1, gen_calls_sibling/1, gen_calls_sibling_flush/1,
          otp_gen_calls_sibling/1, ring_hops/2, self_sends/1, self_sends_hoisted/1,
          self_heap_identity/0, self_offheap_identity/0,
          self_heap_gc/0, self_offheap_gc/0, alias_replies/1,
@@ -295,3 +295,13 @@ timer_start_cancel(N) ->
     Ref = erlang:start_timer(60000, self(), ok),
     true = is_integer(erlang:cancel_timer(Ref)),
     timer_start_cancel(N - 1).
+
+%% Leave a genuine armed receive deadline for each message removal.
+timer_receive(0) -> ok;
+timer_receive(N) ->
+    erlang:send_after(10, self(), tick),
+    receive
+        tick -> timer_receive(N - 1)
+    after 60000 ->
+        timer_receive_timeout
+    end.

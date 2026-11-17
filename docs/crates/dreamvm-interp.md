@@ -470,8 +470,10 @@ messages. `loop_rec` lends the candidate into a register but retains an exact
 scalar lane, seat and generation barrier; the inbox remains its root owner.
 `loop_rec_end` advances that candidate. `remove_message` commits removal and
 sequence state once, after required trace preparation. A refusal preserves the
-original candidate, timer, registers and IP. Untimed tokenless fitting removal
-can finish in the original dispatcher loan under the same checks.
+original candidate, timer, registers and IP. Tokenless fitting removal uses the
+packed loop's existing heap loan. An armed receive deadline can join that
+transaction when its original local wheel entry still matches the receiver;
+traced or unavailable cases retain owning settlement.
 
 Receive markers bind a mailbox watermark to a reference so a later matching
 receive can skip older mail. A receive timeout accepts `infinity` or integer

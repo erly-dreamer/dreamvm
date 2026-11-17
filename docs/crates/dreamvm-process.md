@@ -393,8 +393,11 @@ cancelled preparation retires after the heap loan ends.
 Bounded detach revalidates the original lane/index/generation each resumed
 turn. A signal removal or new preferred lane can invalidate a candidate while
 leaving its message unread. That refusal consumes no message or trace token.
-Tokenless fitted removal uses the ordinary exact proof; active tokens and
-armed timers retain the full owning path. Native reference scans do not alter
+Tokenless fitted removal uses the ordinary exact proof. The packed loop can
+also cancel an exact local receive deadline through its selected owner before
+the infallible candidate commit. Active tokens and unavailable, migrated or
+already-expired timer entries retain the full owning path. A cancellation
+refusal preserves the candidate, timeout bookkeeping and source roots. Native reference scans do not alter
 BEAM save pointers. The existing receive-coordinate generation also advances
 when a skipped signal becomes a deferred ordering barrier or visible message
 in place. Publication reserves that increment before mutation, so a retained

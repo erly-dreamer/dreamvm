@@ -78,6 +78,32 @@ mod selected_tests {
     }
 
     #[test]
+    fn checked_receive_cancellation_preserves_other_deadline_owners() {
+        let domain = VmIdentityDomain::new();
+        let pid = domain.mint_pid(71, 0).unwrap();
+        let other = domain.mint_pid(72, 0).unwrap();
+        let mut wheel = TimerWheel::new_in_domain(domain);
+        for kind in [
+            DeliveryKind::ReceiveTimeout,
+            DeliveryKind::AwaitTimeout,
+            DeliveryKind::FiberWake,
+        ] {
+            let reference = wheel.start_selected_resident_deadline(100, pid.clone(), kind);
+            assert!(!wheel.cancel_receive_timeout(&reference, &other));
+            assert_eq!(wheel.read(&reference, 0), Some(100));
+            if kind == DeliveryKind::ReceiveTimeout {
+                assert!(wheel.cancel_receive_timeout(&reference, &pid));
+                assert!(!wheel.cancel_receive_timeout(&reference, &pid));
+                assert_eq!(wheel.read(&reference, 0), None);
+            } else {
+                assert!(!wheel.cancel_receive_timeout(&reference, &pid));
+                assert_eq!(wheel.read(&reference, 0), Some(100));
+                assert_eq!(wheel.cancel(&reference, 0), Some(100));
+            }
+        }
+    }
+
+    #[test]
     fn retirement_receipt_observes_only_original_wheel_destruction() {
         let mut original = timer_wheel();
         let mut other = timer_wheel();
@@ -1192,6 +1218,32 @@ impl TimerWheel {
         drop(live);
         self.compact_stale_slots();
         Ok(Some(remaining))
+    }
+
+    /// Cancel the exact recipient's payload-free receive deadline.
+    ///
+    /// A missing entry, another timer kind or another recipient leaves the
+    /// wheel unchanged. The original heap slot follows normal lazy deletion.
+    #[doc(hidden)]
+    pub fn cancel_receive_timeout(&mut self, reference: &Ref, recipient: &Pid) -> bool {
+        if reference.local_parts(&self.identity_domain).is_none() {
+            return false;
+        }
+        let hashbrown::hash_map::EntryRef::Occupied(entry) = self.entries.entry_ref(reference)
+        else {
+            return false;
+        };
+        let live = entry.get();
+        if live.kind != DeliveryKind::ReceiveTimeout
+            || !matches!(&live.destination, SelectedTimerDestination::Pid(pid) if pid == recipient)
+            || live.payload.is_some()
+            || live.recipient.is_some()
+        {
+            return false;
+        }
+        drop(entry.remove());
+        self.compact_stale_slots();
+        true
     }
 
     /// Rebuild the heap from the live entries when tombstones outnumber them.

@@ -40,6 +40,12 @@ from cancellation or replacement cannot fire. Equal deadlines preserve
 insertion order. Relative deadline computation saturates at `u64::MAX`; the
 BIF layer rejects values outside OTP's narrower monotonic-time range.
 
+A checked receive cancellation validates the exact reference, recipient and
+payload-free ReceiveTimeout kind through one occupied-entry lookup. Other
+kinds, recipients and absent entries remain unchanged. Successful removal uses
+the same lazy slot deletion and optional compaction as ordinary cancellation.
+The scheduler uses it only after qualifying its original receive candidate.
+
 The wheel exposes an exact-entry pause move for recipient suspension. Only a
 live timer addressed directly to the qualified PID can leave the wheel;
 name-addressed, cancelled and already fired timers cannot enter that cohort.

@@ -325,6 +325,11 @@ pub type FittingTimerTerminal<'call> = dyn FnMut(ExecutionWord) + 'call;
 /// Borrowed work for the original slot's owner-local effect consumer.
 #[doc(hidden)]
 pub enum FittingOwnerLocalEffect<'call> {
+    /// Remove a validated tokenless receive and its exact local deadline.
+    TimedReceiveRemoval {
+        candidate: &'call crate::ResidentReceiveCandidate,
+        result: &'call mut TokenlessReceiveRemoval,
+    },
     /// Publish an ordinary PID or alias send.
     Send {
         target: FittingOwnerLocalSendTarget<'call>,

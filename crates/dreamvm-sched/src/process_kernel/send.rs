@@ -1109,6 +1109,24 @@ pub(crate) fn try_dispatcher_owner_local_effect(
     retirement: &FittingSendRetirementSlot,
 ) -> dreamvm_process::FittingOwnerLocalEffectResult {
     match effect {
+        dreamvm_process::FittingOwnerLocalEffect::TimedReceiveRemoval { candidate, result } => {
+            let wheel = context.state.timers_mut();
+            let Some(removed) = context.residents.with_current_scope(|current| {
+                current
+                    .process_mut()
+                    .try_remove_timed_tokenless_receive(candidate, |reference| {
+                        wheel.cancel_receive_timeout(reference, sender)
+                    })
+            }) else {
+                return dreamvm_process::FittingOwnerLocalEffectResult::Miss;
+            };
+            *result = removed;
+            if removed.is_removed() {
+                dreamvm_process::FittingOwnerLocalEffectResult::Published
+            } else {
+                dreamvm_process::FittingOwnerLocalEffectResult::Miss
+            }
+        }
         dreamvm_process::FittingOwnerLocalEffect::Send {
             target,
             message,

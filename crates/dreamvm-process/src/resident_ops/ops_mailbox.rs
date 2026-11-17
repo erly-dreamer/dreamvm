@@ -478,6 +478,39 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
         })
     }
 
+    /// Remove a tokenless candidate under the packed loop's existing heap loan.
+    /// An exact local receive deadline can cancel through the same selected owner;
+    /// unavailable entries and traced candidates retain ordinary settlement.
+    #[doc(hidden)]
+    pub fn try_remove_tokenless_current_receive_with_scope(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        candidate: &crate::ResidentReceiveCandidate,
+    ) -> TokenlessReceiveRemoval {
+        let removed = self.try_remove_tokenless_current_receive(candidate);
+        if removed.is_removed() {
+            return removed;
+        }
+        let Some(current) = self.current.as_mut() else {
+            return TokenlessReceiveRemoval::NotRemoved;
+        };
+        let mut result = TokenlessReceiveRemoval::NotRemoved;
+        let outcome = self.backend.try_fitting_owner_local_effect(
+            &mut *current.process,
+            scope,
+            current.pid,
+            FittingOwnerLocalEffect::TimedReceiveRemoval {
+                candidate,
+                result: &mut result,
+            },
+        );
+        debug_assert_eq!(
+            outcome == FittingOwnerLocalEffectResult::Published,
+            result.is_removed()
+        );
+        result
+    }
+
     /// Commit one trace-settled selected receive without allocation.
     #[doc(hidden)]
     pub fn commit_exact_current_receive_removal(
@@ -1051,5 +1084,50 @@ impl<'a, 'heap> ResidentOps<'a, 'heap> {
                 process.inbox.clear_recv_marker(ref_words, token);
             }
         });
+    }
+}
+
+impl Process {
+    /// Commit a tokenless timed receive through its exact cancellation owner.
+    ///
+    /// The cancellation closure must remove only the original local receive
+    /// deadline, and leave its wheel unchanged on refusal. Every candidate and
+    /// token check precedes that cancellation; the remaining commit is infallible.
+    ///
+    /// # Panics
+    /// Panics if the exclusive owner loses its prevalidated candidate or timer.
+    #[doc(hidden)]
+    pub fn try_remove_timed_tokenless_receive(
+        &mut self,
+        candidate: &crate::ResidentReceiveCandidate,
+        cancel: impl FnOnce(&DreamRef) -> bool,
+    ) -> TokenlessReceiveRemoval {
+        if self.has_selected_seq_trace_token() {
+            return TokenlessReceiveRemoval::NotRemoved;
+        }
+        let Some(timer) = self.receive_timer.as_ref() else {
+            return TokenlessReceiveRemoval::NotRemoved;
+        };
+        let prepared =
+            self.inbox
+                .with_resident_receive_candidate_words(candidate, |_, live_trace| {
+                    live_trace
+                        .is_none()
+                        .then(|| PreparedResidentReceiveRemoval::tokenless(candidate.generation()))
+                });
+        let Ok(Some(prepared)) = prepared else {
+            return TokenlessReceiveRemoval::NotRemoved;
+        };
+        if !cancel(timer) {
+            return TokenlessReceiveRemoval::NotRemoved;
+        }
+        commit_prepared_resident_receive_payload_from(self, prepared);
+        self.take_armed_receive_timer()
+            .expect("the prevalidated timed receive clears its original deadline");
+        if self.flags.gc_request.is_none() && self.inbox.received_fragment_words() == 0 {
+            TokenlessReceiveRemoval::RemovedNoGcPressure
+        } else {
+            TokenlessReceiveRemoval::RemovedCheckGc
+        }
     }
 }

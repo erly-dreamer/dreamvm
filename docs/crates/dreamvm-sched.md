@@ -249,6 +249,17 @@ slot's existing effect lender. Self arms preadmit recipient and wheel capacity,
 prepare the detached payload and reference, then publish the prevalidated return
 before the infallible wheel and cohort commits. Compound payloads, suspension,
 capacity misses and allocating duration results retain ordinary settlement.
+A timer pass advances at most one hundred due heads through the same delivery
+consumer, using one captured clock observation. It stops immediately when a
+head retains a retry owner, so no later timer overtakes that source. This
+matches the timeout scale of OTP's bounded wheel bump and avoids making a
+receiver park between every already-due message.
+Tokenless timed receive removal qualifies the original candidate before one
+checked cancellation of its exact local receive-deadline entry. Candidate
+commit and timeout reset then use the common process transaction without a
+root-inventory admission. Missing or migrated entries, retained expiry and
+trace work preserve the original owning path.
+
 
 
 
