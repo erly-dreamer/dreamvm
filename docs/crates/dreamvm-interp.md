@@ -109,10 +109,6 @@ zero body declaration while relationship callbacks retain their one-reduction
 declaration. The original virtual caller frame
 materializes before invocation, and canonical instruction settlement ends the
 burst with its unchanged call, GC, retry and exception accounting.
-These attested bodies share one immutable term-read loan across their argument
-reads, qualifying each word independently. Demonitor's flush preflight uses a
-separate short loan. Both loans end before result installation, effect
-publication, collection or resident handoff.
 The selected native probe owns terminal nomination proof; custom probes
 keep canonical qualification unless they explicitly supply that proof. Built-in
 cold probes observe the activated generation's per-function, per-product
