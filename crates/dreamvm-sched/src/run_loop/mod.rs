@@ -6717,6 +6717,19 @@ impl Scheduler {
                     return self.finish_selected_system_slot(slot);
                 }
                 let head_trace_request = self.env.trace_lifecycle.request();
+                if head_trace_request.is_none() && self.io.doorbell.has_pending() {
+                    // Consume old prompts before checking their work sources.
+                    // Doorbell-driven service can otherwise leave a stored
+                    // permit that buys an empty turn at the next park. A new
+                    // publication after these polls keeps its own prompt.
+                    // Lifecycle exclusion has a separate wake and owner.
+                    use futures_util::FutureExt;
+                    let _ = self.io.port_table.data_notify().notified().now_or_never();
+                    let _ = self.io.sched_inbox_notify.notified().now_or_never();
+                    let _ = self.io.socket_delivery_notify.notified().now_or_never();
+                    let _ = self.kernel.external_ingress_notify().notified().now_or_never();
+                    let _ = self.io.dist_inbox_notify.notified().now_or_never();
+                }
                 if let Err(incident) = self
                     .kernel
                     .retire_stale_exclusive_trace_probe(head_trace_request.as_ref())

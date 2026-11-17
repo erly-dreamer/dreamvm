@@ -105,6 +105,14 @@ the resident runnable; the owner resolves it before acquiring another lease.
 The Store is the sole run-lane authority. Retained service or transfer work
 reports its actual wait outcome rather than false quiescence.
 
+On an ordinary full head with a pending doorbell, the worker consumes at most
+one stored prompt from each ordinary I/O notifier before checking its source.
+This retires notifications for work already discovered through the doorbell
+without buying a later empty turn. The original doorbell claim still precedes
+ingress drains, and a later publication keeps its own prompt. Profile delivery
+guards run first; lifecycle exclusion retains its independent notifier and
+skips this cleanup while a lifecycle request is active.
+
 `schedulers_online` gates ordinary BEAM dispatch and birth placement. Offline
 workers continue timers, ingress, finalizers and control work. Online reduction
 evacuates eligible unbound BEAM residents and pending spawn intents; explicitly

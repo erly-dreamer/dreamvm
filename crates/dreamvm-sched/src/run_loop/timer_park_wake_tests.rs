@@ -292,6 +292,37 @@ mod tests {
     }
 
     #[test]
+    fn serviced_ingress_consumes_its_old_wake_without_touching_lifecycle() {
+        std::thread::Builder::new()
+            .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                use futures_util::FutureExt;
+                let mut scheduler = Scheduler::new(
+                    dreamvm_atom_table::AtomTable::default(),
+                    dreamvm_bif_erlang::BifTable::new(),
+                ).unwrap();
+                let target = scheduler.test_admit_resident(dreamvm_process::SpawnOpts::default());
+                let timer_ref = scheduler.kernel.state.mint_ref();
+                // This real control has no matching receive deadline. Its queue
+                // publication is still a complete external ingress transaction.
+                scheduler.io.sched_inbox_tx.send(
+                    dreamvm_resources::CrossSchedSignal::SelectedReceiveTimeout { target, timer_ref }
+                );
+                scheduler.io.sched_inbox_notify.notify_one();
+                scheduler.env.trace_lifecycle.wake().notify_one();
+                assert!(scheduler.io.doorbell.has_pending());
+                let _ = scheduler.run_one();
+                assert!(scheduler.io.sched_inbox_rx.is_empty());
+                assert!(
+                    scheduler.io.sched_inbox_notify.notified().now_or_never().is_none(),
+                    "serviced ingress must not leave an old permit for an empty turn"
+                );
+                assert!(scheduler.env.trace_lifecycle.wake().notified().now_or_never().is_some(),
+                    "lifecycle wake is independent of ordinary ingress");
+            }).unwrap().join().unwrap();
+    }
+
+    #[test]
     fn timer_park_wakes_for_late_host_ingress() {
         late_publication(Publication::Host);
     }
