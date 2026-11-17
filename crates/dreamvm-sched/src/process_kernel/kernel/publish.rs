@@ -75,7 +75,10 @@ fn build_classic_async_io_direct_term(
 }
 
 #[cfg(feature = "beam")]
-fn is_quiet_local_beam_eligible(
+// Routed delivery holds the exact ingress quiet guard across this check.
+// Rechecking the generation ingress here would recursively lock that guard;
+// the process-local frontier is qualified separately before Inbox publication.
+fn is_guarded_quiet_local_beam_eligible(
     resident: &crate::resident_store::ActiveBeamResidentScope<'_>,
     heap_scope: &dreamvm_gc::ProcessTermScope<'_>,
     task: &crate::Task,
@@ -87,7 +90,6 @@ fn is_quiet_local_beam_eligible(
         && !process.has_pending_signals()
         && !process.has_pending_fatal_exit()
         && !process.has_staged_arrival()
-        && !resident.generation_has_staged_arrival()
         && !process.flags.is_fiber
         && !process.trap_wants_mailbox
         && process.pending_trap.is_none()
@@ -1358,7 +1360,7 @@ impl ProcessKernel {
                 };
                 let result = lease.with_active_beam(|scope| {
                     let (task, mut heap_scope, store, mut resident) = scope.into_parts();
-                    if !is_quiet_local_beam_eligible(&resident, &heap_scope, task) {
+                    if !is_guarded_quiet_local_beam_eligible(&resident, &heap_scope, task) {
                         return Ok(None);
                     }
                     let Ok(routes) = prepare_selected_receive_trace_routes(
@@ -1604,7 +1606,7 @@ impl ProcessKernel {
 
                     let (task, mut heap_scope, store, mut resident) = scope.into_parts();
                     let mut store = Some(store);
-                    if !is_quiet_local_beam_eligible(&resident, &heap_scope, task) {
+                    if !is_guarded_quiet_local_beam_eligible(&resident, &heap_scope, task) {
                         return Err(());
                     }
                     let routes = prepare_selected_receive_trace_routes(

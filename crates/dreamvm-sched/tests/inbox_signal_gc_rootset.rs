@@ -51,7 +51,8 @@ fn record_collection(snapshot: CollectionAllocationSnapshot) {
     phases[index] = Some((snapshot, AllocatorObservation::capture()));
 }
 
-// Test-only observation for the isolated synchronous backlog lifetime.
+// Allocator diagnostics for the synchronous collection phases. Final lifetime
+// assertions use the original VM account, including activation worker requests.
 // Global statistics include all allocator users; thread totals are cumulative
 // usable-byte allocations/deallocations on the invoking scheduler thread.
 #[derive(Clone, Copy, Debug)]
@@ -93,7 +94,8 @@ impl AllocatorObservation {
 }
 
 #[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+static GLOBAL: dreamvm_alloc::Allocator<tikv_jemallocator::Jemalloc> =
+    dreamvm_alloc::Allocator::from_allocator(tikv_jemallocator::Jemalloc);
 
 const FIXTURE: &str = "selected_inbox_timer_authority";
 
@@ -208,7 +210,12 @@ fn assert_pinned_fixture_semantics() {
     assert_eq!(output.stdout, b"ok\n");
 }
 
-fn run_inbox_backlog_lifetime() -> OwnedTerm {
+fn run_inbox_backlog_lifetime() -> (OwnedTerm, dreamvm_alloc::VmAccounting) {
+    let accounting = dreamvm_alloc::VmAccounting::new();
+    accounting.certify_complete_contexts(GLOBAL.observe_global().expect("installed observer"));
+    let _scope = accounting
+        .context(dreamvm_alloc::AllocationCategory::Other)
+        .enter();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
     // OTP erlang.erl:garbage_collect/0 calls the selected
@@ -216,8 +223,16 @@ fn run_inbox_backlog_lifetime() -> OwnedTerm {
     let erlang = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
         .expect("parse pinned OTP erlang wrapper");
     let erlang = lower(&erlang, &bifs).expect("lower pinned OTP erlang wrapper");
-    let mut scheduler =
-        Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
+    let mut scheduler = Scheduler::with_shared_state_and_accounting(
+        Arc::new(AtomTable::default()),
+        bifs,
+        Arc::new(dreamvm_logging::Backend::default()),
+        None,
+        None,
+        Default::default(),
+        accounting.clone(),
+    )
+    .expect("qualified test VM clock");
     scheduler
         .activate_portable_module(Arc::new(erlang))
         .expect("activate ordinary erlang self-GC wrapper");
@@ -339,9 +354,11 @@ fn run_inbox_backlog_lifetime() -> OwnedTerm {
     for binary in backlog {
         assert_eq!(binary, &EtfTerm::Binary(vec![42; 65536]));
     }
-    // All process owners die here while this one detached complete graph lives.
+    // Activation workers allocate code that the scheduler thread retires.
+    // The original VM account follows those blocks across threads, unlike
+    // scheduler-thread jemalloc totals. Keep it through final detached death.
     drop(scheduler);
-    result
+    (result, accounting)
 }
 
 // This case needs the last complete Full at each explicit receive boundary:
@@ -355,15 +372,28 @@ fn record_latest_collection(snapshot: CollectionAllocationSnapshot) {
     record_collection(snapshot);
 }
 
-fn run_assembled_shrink_lifetime() -> OwnedTerm {
+fn run_assembled_shrink_lifetime() -> (OwnedTerm, dreamvm_alloc::VmAccounting) {
+    let accounting = dreamvm_alloc::VmAccounting::new();
+    accounting.certify_complete_contexts(GLOBAL.observe_global().expect("installed observer"));
+    let _scope = accounting
+        .context(dreamvm_alloc::AllocationCategory::Other)
+        .enter();
     let entry_alloc = AllocatorObservation::capture();
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
     let erlang = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("otp/erlang"))
         .expect("parse pinned self-GC wrapper");
     let erlang = lower(&erlang, &bifs).expect("lower pinned self-GC wrapper");
-    let mut scheduler =
-        Scheduler::new(AtomTable::default(), bifs).expect("qualified test VM clock");
+    let mut scheduler = Scheduler::with_shared_state_and_accounting(
+        Arc::new(AtomTable::default()),
+        bifs,
+        Arc::new(dreamvm_logging::Backend::default()),
+        None,
+        None,
+        Default::default(),
+        accounting.clone(),
+    )
+    .expect("qualified test VM clock");
     scheduler
         .activate_portable_module(Arc::new(erlang))
         .expect("activate self-GC");
@@ -459,7 +489,7 @@ fn run_assembled_shrink_lifetime() -> OwnedTerm {
                 assert!(matches!(reason, SchedulerExitReason::Normal));
                 assert_eq!(dreamvm_etf::owned_to_etf(value.clone()).unwrap(), expected);
                 drop(scheduler);
-                return value;
+                return (value, accounting);
             }
             RunResult::Exception(pid, error) if pid == receiver => {
                 panic!("shrinking receiver failed: {error:?}");
@@ -473,6 +503,9 @@ fn run_assembled_shrink_lifetime() -> OwnedTerm {
 #[test]
 fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
     assert_pinned_fixture_semantics();
+    GLOBAL
+        .observe_global()
+        .expect("installed observing allocator");
     let _ = AllocatorObservation::capture();
     drop(run_inbox_backlog_lifetime());
     let _observer =
@@ -481,7 +514,7 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
         )
         .unwrap_or_else(|_| panic!("isolated test owns its collection observer"));
     let baseline = AllocatorObservation::capture();
-    let output = run_inbox_backlog_lifetime();
+    let (output, accounting) = run_inbox_backlog_lifetime();
     let held = AllocatorObservation::capture();
     let phases = std::mem::take(&mut *PHASES.lock().unwrap());
     let [
@@ -499,22 +532,20 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
     assert_eq!(settled.source_bytes, 0);
     assert_eq!(retired.candidate_bytes, prepared.candidate_bytes);
     assert_eq!(settled.candidate_bytes, prepared.candidate_bytes);
-    // All sources and shared backing enter after baseline. Thread allocation
-    // totals count each physical allocation once. Twice gross usable requests
-    // conservatively covers old/new realloc overlap; B5 capacities below are
-    // requested bytes, not per-owner usable observations.
+    // Collection requests occur on this scheduler thread. Twice its gross
+    // usable requests conservatively covers old/new realloc overlap; B5
+    // capacities below are requested bytes, not per-owner usable observations.
     let upper = held.allocated_since(baseline).checked_mul(2).unwrap();
     assert!(upper >= (prepared.source_bytes + prepared.candidate_bytes) as u64);
     assert!(
-        held.allocated_since(baseline) > held.deallocated_since(baseline),
-        "detached backlog retains usable allocation after scheduler death"
+        accounting.snapshot().unwrap().total > 0,
+        "detached backlog retains its original VM allocation after scheduler death"
     );
     drop(output);
-    let final_totals = AllocatorObservation::capture();
     assert_eq!(
-        final_totals.allocated_since(baseline),
-        final_totals.deallocated_since(baseline),
-        "scope-born usable allocation retires after final detached output"
+        accounting.snapshot().unwrap().total,
+        0,
+        "every original VM allocation retires after final detached output"
     );
     eprintln!(
         "majorGC requested source={} candidate={}; usable gross overlap upper={upper}; shared payload allocated once",
@@ -535,24 +566,24 @@ fn heap_message_and_signal_coexist_in_inbox_across_self_gc() {
 #[test]
 fn nested_map_manifest_shrinks_while_alive_then_retires_after_owner_death() {
     assert_pinned_fixture_semantics();
+    GLOBAL
+        .observe_global()
+        .expect("installed observing allocator");
     let _observer =
         dreamvm_term::collection_allocation_observation::observe_collection_allocations(
             record_latest_collection,
         )
         .unwrap_or_else(|_| panic!("isolated test owns its collection observer"));
     drop(run_assembled_shrink_lifetime());
-    let baseline = AllocatorObservation::capture();
-    let output = run_assembled_shrink_lifetime();
-    let held = AllocatorObservation::capture();
+    let (output, accounting) = run_assembled_shrink_lifetime();
     assert!(
-        held.allocated_since(baseline) > held.deallocated_since(baseline),
+        accounting.snapshot().unwrap().total > 0,
         "canonical Fragment and binary manifest survive scheduler death"
     );
     drop(output);
-    let retired = AllocatorObservation::capture();
     assert_eq!(
-        retired.allocated_since(baseline),
-        retired.deallocated_since(baseline),
-        "final detached owner releases all scope-born usable allocation"
+        accounting.snapshot().unwrap().total,
+        0,
+        "final detached owner releases every original VM allocation"
     );
 }

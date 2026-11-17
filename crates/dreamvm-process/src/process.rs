@@ -3027,13 +3027,14 @@ pub struct SpawnDefaultsStore {
 struct SpawnDefaultsCache {
     store_id: u64,
     generation: u64,
-    snapshot: Arc<SpawnDefaults>,
+    snapshot: SpawnDefaults,
 }
 
 thread_local! {
     // This is a read cache, not a VM-state access channel. The store id and
     // generation prevent a scheduler thread that drives a different VM later
-    // from reusing the prior VM's snapshot.
+    // from reusing the prior VM's snapshot. Cache the scalar value rather
+    // than its Arc so this thread cannot retain a dead VM's allocation.
     static SPAWN_DEFAULTS_CACHE: std::cell::RefCell<Option<SpawnDefaultsCache>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -3079,7 +3080,7 @@ impl SpawnDefaultsStore {
                 && cached.store_id == self.id
                 && cached.generation == generation
             {
-                return cached.snapshot.as_ref().clone();
+                return cached.snapshot.clone();
             }
 
             let (snapshot, observed_generation) = loop {
@@ -3094,7 +3095,7 @@ impl SpawnDefaultsStore {
             *cache = Some(SpawnDefaultsCache {
                 store_id: self.id,
                 generation: observed_generation,
-                snapshot,
+                snapshot: defaults.clone(),
             });
             defaults
         })
@@ -15485,6 +15486,19 @@ mod migration_tests {
     use dreamvm_term::OwnedTermCohort;
 
     #[test]
+    fn spawn_defaults_cache_does_not_retain_a_retired_store_snapshot() {
+        let defaults = SpawnDefaultsStore::new();
+        let snapshot = Arc::downgrade(&defaults.current.load_full());
+        assert_eq!(defaults.get().min_heap_size, dreamvm_gc::INITIAL_HEAP_SIZE);
+        assert_eq!(defaults.get().min_heap_size, dreamvm_gc::INITIAL_HEAP_SIZE);
+        drop(defaults);
+        assert!(
+            snapshot.upgrade().is_none(),
+            "a warm scheduler-thread cache must not retain the dead VM's snapshot"
+        );
+    }
+
+    #[test]
     fn system_flag_default_preparation_reentry_retries_current_snapshot() {
         let defaults = SpawnDefaultsStore::new();
         let mut first = true;
@@ -17544,23 +17558,27 @@ mod migration_tests {
                 .inbox
                 .prevalidate_resident_signal_publication(prepared)
                 .unwrap();
-            let result = heap.with_term_scope(|mut scope| {
-                prevalidated.install_for_scheduler_terminal_with_fragment_slot(
-                    &mut scope,
-                    &lease,
-                    &atoms,
-                    |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
-                    || {
-                        if refuse {
-                            Err(RegionSetTermBuildRejection::Allocation)
-                        } else {
-                            process
-                                .try_reserve_next_inbox_fragment_slot()
-                                .map_err(|_| RegionSetTermBuildRejection::Allocation)
-                        }
-                    },
-                )
-            });
+            let result = heap
+                .with_term_scope(|mut scope| {
+                    prevalidated
+                        .install_for_scheduler_terminal_with_fragment_slot(
+                            &mut scope,
+                            &lease,
+                            &atoms,
+                            |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                            || {
+                                if refuse {
+                                    Err(RegionSetTermBuildRejection::Allocation)
+                                } else {
+                                    process
+                                        .try_reserve_next_inbox_fragment_slot()
+                                        .map_err(|_| RegionSetTermBuildRejection::Allocation)
+                                }
+                            },
+                        )
+                        .map_err(Box::new)
+                })
+                .map_err(|failure| *failure);
             if refuse {
                 let Err(crate::inbox::ResidentInboxPublicationInstallFailure::RetrySignal {
                     recipe: retained,

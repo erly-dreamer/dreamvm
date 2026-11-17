@@ -5678,19 +5678,25 @@ mod routed_fragment_tests {
             let prepared = inbox
                 .prevalidate_resident_message_publication(prepared)
                 .unwrap();
-            let refusal = heap.with_term_scope(|mut scope| {
-                prepared.install_for_scheduler_terminal_with_fragment_slot(
-                    &mut scope,
-                    lease,
-                    None,
-                    &atoms,
-                    |_| -> Result<Rootset<'_>, ()> { panic!("refusal must not admit roots") },
-                    || {
-                        assert!(!fenced);
-                        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation)
-                    },
-                )
-            });
+            let refusal = heap
+                .with_term_scope(|mut scope| {
+                    prepared
+                        .install_for_scheduler_terminal_with_fragment_slot(
+                            &mut scope,
+                            lease,
+                            None,
+                            &atoms,
+                            |_| -> Result<Rootset<'_>, ()> {
+                                panic!("refusal must not admit roots")
+                            },
+                            || {
+                                assert!(!fenced);
+                                Err(dreamvm_term::RegionSetTermBuildRejection::Allocation)
+                            },
+                        )
+                        .map_err(Box::new)
+                })
+                .map_err(|failure| *failure);
             let Err(ResidentInboxPublicationInstallFailure::RetryMessage { failure, message }) =
                 refusal
             else {
@@ -5778,18 +5784,24 @@ mod routed_fragment_tests {
             let prepared = inbox
                 .prevalidate_resident_signal_publication(prepared)
                 .unwrap();
-            let refusal = heap.with_term_scope(|mut scope| {
-                prepared.install_for_scheduler_terminal_with_fragment_slot(
-                    &mut scope,
-                    lease,
-                    &atoms,
-                    |_| -> Result<Rootset<'_>, ()> { panic!("refusal must not admit roots") },
-                    || {
-                        assert!(!fenced);
-                        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation)
-                    },
-                )
-            });
+            let refusal = heap
+                .with_term_scope(|mut scope| {
+                    prepared
+                        .install_for_scheduler_terminal_with_fragment_slot(
+                            &mut scope,
+                            lease,
+                            &atoms,
+                            |_| -> Result<Rootset<'_>, ()> {
+                                panic!("refusal must not admit roots")
+                            },
+                            || {
+                                assert!(!fenced);
+                                Err(dreamvm_term::RegionSetTermBuildRejection::Allocation)
+                            },
+                        )
+                        .map_err(Box::new)
+                })
+                .map_err(|failure| *failure);
             let Err(ResidentInboxPublicationInstallFailure::RetrySignal { failure, recipe }) =
                 refusal
             else {

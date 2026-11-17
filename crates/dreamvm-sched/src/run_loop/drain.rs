@@ -16871,7 +16871,10 @@ impl Scheduler {
                     None => return,
                 },
             };
-            consumed_installed_receive = false;
+            // A completed receive alone does not open another receive slice.
+            // Keep its park boundary until the body yields separate work,
+            // such as a decoder slice, before consuming another queued value.
+            consumed_installed_receive = matches!(&resume, Resume::Message(_));
 
             let reply_scope = self.kernel.reply_scope();
             let polled = self.kernel.with_resident_mut(pid, |proc| {

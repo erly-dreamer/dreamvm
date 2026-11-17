@@ -1671,6 +1671,16 @@ impl TermBuildNode {
                 ),
                 empty,
             ]),
+            Self::BigInt { limbs, .. } => Ok([
+                (
+                    DirectStartShape::Boxed,
+                    limbs
+                        .len()
+                        .checked_add(2)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?,
+                ),
+                empty,
+            ]),
             Self::Float { .. } => Ok([(DirectStartShape::Boxed, FLOAT_HEAP_WORDS), empty]),
             Self::Cons { .. } => Ok([(DirectStartShape::Cons, 2), empty]),
             Self::Tuple { .. } | Self::TupleUpdate { .. } => Ok([
