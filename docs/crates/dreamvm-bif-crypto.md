@@ -202,6 +202,14 @@ the pinned runtime. `hash_update/2` returns a new state resource rather than
 mutating its input. This preserves BEAM value semantics while keeping the
 underlying accumulator opaque.
 
+Common fixed-length accumulators stay inline in a bounded hash-state enum;
+SHA-512, SHA-3, BLAKE2b and SHAKE contexts use boxed variants. SHA-1 uses the
+existing RustCrypto implementation so its inline accumulator fits that bound.
+Hash update and one-shot calls read their argument pair under one owner loan,
+validating the state or algorithm before inspecting data. Default digests use
+stack bytes and the selected inline-binary writer rather than a temporary
+payload vector.
+
 Fixed-length digest contexts also reach OTP's XOF finalizers. DREAM accepts the
 exact digest width and refuses over-length output rather than reproduce pinned
 OTP's uninitialized-memory exposure. The streaming private-NIF boundary
@@ -295,6 +303,14 @@ ChaCha20-Poly1305 in typed state. They construct ciphertext and tags under the
 destination owner and discard plaintext when authentication fails. The raw
 cipher module and its owning-term callbacks are deleted; ordinary crypto
 has one cipher engine authority.
+
+Standard-nonce AES-128/256-GCM with a complete tag uses ring's separate-tag
+operations. Encryption and decryption reserve exactly the data length, and
+failed authentication discards the private plaintext buffer. Each thread
+retains at most one stateless expanded ring key. Replacement and thread exit
+zeroize its stored key bytes through `zeroize`; ring owns the opaque expanded
+schedule and exposes no schedule-zeroization operation. The cache retains no
+nonce, authentication result or process-owned value.
 
 Aliases such as `aes_cbc`, `aes_ctr`, and `aes_gcm` resolve from key length.
 Authenticated decryption returns the same failure value or exception shape as

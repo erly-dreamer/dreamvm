@@ -61,34 +61,6 @@ use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256};
 use sm3::Sm3;
 
 // ---------------------------------------------------------------------------
-// SHA-1 shim (ring::digest does not implement the RustCrypto Digest trait)
-// ---------------------------------------------------------------------------
-
-/// Cloneable accumulator wrapping `ring::digest::Context` for SHA-1.
-///
-/// `ring::digest::Context` is `Clone` (ring 0.17).
-#[derive(Clone)]
-pub(crate) struct RingSha1Ctx {
-    ctx: ring::digest::Context,
-}
-
-impl RingSha1Ctx {
-    fn new() -> Self {
-        Self {
-            ctx: ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY),
-        }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        self.ctx.update(data);
-    }
-
-    fn finalize(self) -> Vec<u8> {
-        self.ctx.finish().as_ref().to_vec()
-    }
-}
-
-// ---------------------------------------------------------------------------
 // HashStateInner -- enum over concrete hasher types
 // ---------------------------------------------------------------------------
 
@@ -101,70 +73,69 @@ impl RingSha1Ctx {
 /// digest in the one-shot set that the streaming path cannot start is an
 /// observable OTP divergence (OTP's `hash_init` accepts every
 /// `hash_algorithm()`, including `md4`).
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub(crate) enum HashStateInner {
-    Sha1(RingSha1Ctx),
+    Sha1(sha1::Sha1),
     Sha224(Sha224),
     Sha256(Sha256),
-    Sha384(Sha384),
-    Sha512(Sha512),
-    Sha512_224(Sha512_224),
-    Sha512_256(Sha512_256),
-    Sha3_224(Sha3_224),
-    Sha3_256(Sha3_256),
-    Sha3_384(Sha3_384),
-    Sha3_512(Sha3_512),
+    Sha384(Box<Sha384>),
+    Sha512(Box<Sha512>),
+    Sha512_224(Box<Sha512_224>),
+    Sha512_256(Box<Sha512_256>),
+    Sha3_224(Box<Sha3_224>),
+    Sha3_256(Box<Sha3_256>),
+    Sha3_384(Box<Sha3_384>),
+    Sha3_512(Box<Sha3_512>),
     Ripemd160(Ripemd160),
     Sm3(Sm3),
     Md5(Md5),
     Md4(Md4),
-    Blake2b512(Blake2b512),
+    Blake2b512(Box<Blake2b512>),
     Blake2s256(Blake2s256),
 }
 
 impl HashStateInner {
     fn update(&mut self, data: &[u8]) {
         match self {
-            Self::Sha1(h) => h.update(data),
+            Self::Sha1(h) => Digest::update(h, data),
             Self::Sha224(h) => Digest::update(h, data),
             Self::Sha256(h) => Digest::update(h, data),
-            Self::Sha384(h) => Digest::update(h, data),
-            Self::Sha512(h) => Digest::update(h, data),
-            Self::Sha512_224(h) => Digest::update(h, data),
-            Self::Sha512_256(h) => Digest::update(h, data),
-            Self::Sha3_224(h) => Digest::update(h, data),
-            Self::Sha3_256(h) => Digest::update(h, data),
-            Self::Sha3_384(h) => Digest::update(h, data),
-            Self::Sha3_512(h) => Digest::update(h, data),
+            Self::Sha384(h) => Digest::update(h.as_mut(), data),
+            Self::Sha512(h) => Digest::update(h.as_mut(), data),
+            Self::Sha512_224(h) => Digest::update(h.as_mut(), data),
+            Self::Sha512_256(h) => Digest::update(h.as_mut(), data),
+            Self::Sha3_224(h) => Digest::update(h.as_mut(), data),
+            Self::Sha3_256(h) => Digest::update(h.as_mut(), data),
+            Self::Sha3_384(h) => Digest::update(h.as_mut(), data),
+            Self::Sha3_512(h) => Digest::update(h.as_mut(), data),
             Self::Ripemd160(h) => Digest::update(h, data),
             Self::Sm3(h) => Digest::update(h, data),
             Self::Md5(h) => Digest::update(h, data),
             Self::Md4(h) => Digest::update(h, data),
-            Self::Blake2b512(h) => Digest::update(h, data),
+            Self::Blake2b512(h) => Digest::update(h.as_mut(), data),
             Self::Blake2s256(h) => Digest::update(h, data),
         }
     }
 
-    pub(crate) fn finalize(self) -> Vec<u8> {
+    pub(crate) fn finalize(self) -> StackDigest {
         match self {
-            Self::Sha1(h) => h.finalize(),
-            Self::Sha224(h) => Digest::finalize(h).to_vec(),
-            Self::Sha256(h) => Digest::finalize(h).to_vec(),
-            Self::Sha384(h) => Digest::finalize(h).to_vec(),
-            Self::Sha512(h) => Digest::finalize(h).to_vec(),
-            Self::Sha512_224(h) => Digest::finalize(h).to_vec(),
-            Self::Sha512_256(h) => Digest::finalize(h).to_vec(),
-            Self::Sha3_224(h) => Digest::finalize(h).to_vec(),
-            Self::Sha3_256(h) => Digest::finalize(h).to_vec(),
-            Self::Sha3_384(h) => Digest::finalize(h).to_vec(),
-            Self::Sha3_512(h) => Digest::finalize(h).to_vec(),
-            Self::Ripemd160(h) => Digest::finalize(h).to_vec(),
-            Self::Sm3(h) => Digest::finalize(h).to_vec(),
-            Self::Md5(h) => Digest::finalize(h).to_vec(),
-            Self::Md4(h) => Digest::finalize(h).to_vec(),
-            Self::Blake2b512(h) => Digest::finalize(h).to_vec(),
-            Self::Blake2s256(h) => Digest::finalize(h).to_vec(),
+            Self::Sha1(h) => Digest::finalize(h).into(),
+            Self::Sha224(h) => Digest::finalize(h).into(),
+            Self::Sha256(h) => Digest::finalize(h).into(),
+            Self::Sha384(h) => Digest::finalize(*h).into(),
+            Self::Sha512(h) => Digest::finalize(*h).into(),
+            Self::Sha512_224(h) => Digest::finalize(*h).into(),
+            Self::Sha512_256(h) => Digest::finalize(*h).into(),
+            Self::Sha3_224(h) => Digest::finalize(*h).into(),
+            Self::Sha3_256(h) => Digest::finalize(*h).into(),
+            Self::Sha3_384(h) => Digest::finalize(*h).into(),
+            Self::Sha3_512(h) => Digest::finalize(*h).into(),
+            Self::Ripemd160(h) => Digest::finalize(h).into(),
+            Self::Sm3(h) => Digest::finalize(h).into(),
+            Self::Md5(h) => Digest::finalize(h).into(),
+            Self::Md4(h) => Digest::finalize(h).into(),
+            Self::Blake2b512(h) => Digest::finalize(*h).into(),
+            Self::Blake2s256(h) => Digest::finalize(h).into(),
         }
     }
 }
@@ -190,23 +161,6 @@ impl XofStateInner {
             Self::Shake128(h) => Update::update(h, data),
             Self::Shake256(h) => Update::update(h, data),
         }
-    }
-
-    /// Finalize and produce exactly `out_len` bytes without an infallible
-    /// intermediate boxed allocation.
-    fn finalize_xof(self, out_len: usize) -> Result<Vec<u8>, HashStateFailure> {
-        use sha3::digest::{ExtendableOutput, XofReader};
-
-        let mut output = Vec::new();
-        output
-            .try_reserve_exact(out_len)
-            .map_err(|_| HashStateFailure::Allocation)?;
-        output.resize(out_len, 0);
-        match self {
-            Self::Shake128(h) => h.finalize_xof().read(&mut output),
-            Self::Shake256(h) => h.finalize_xof().read(&mut output),
-        }
-        Ok(output)
     }
 
     pub(crate) fn into_reader(self) -> XofReaderInner {
@@ -241,12 +195,13 @@ impl XofReaderInner {
 // ---------------------------------------------------------------------------
 
 /// Holds either a fixed-length hash state or a XOF state.
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub(crate) enum HashOrXofInner {
     Fixed(HashStateInner),
-    Xof(XofStateInner),
+    Xof(Box<XofStateInner>),
 }
+
+const _: () = assert!(core::mem::size_of::<HashOrXofInner>() <= 160);
 
 impl HashOrXofInner {
     pub(crate) fn update(&mut self, data: &[u8]) {
@@ -256,46 +211,80 @@ impl HashOrXofInner {
         }
     }
 
-    pub(crate) fn finalize_default(self) -> Result<Vec<u8>, HashStateFailure> {
+    pub(crate) fn finalize_default(self) -> StackDigest {
         match self {
-            Self::Fixed(hash) => Ok(hash.finalize()),
-            Self::Xof(XofStateInner::Shake128(hash)) => {
-                XofStateInner::Shake128(hash).finalize_xof(16)
-            }
-            Self::Xof(XofStateInner::Shake256(hash)) => {
-                XofStateInner::Shake256(hash).finalize_xof(32)
+            Self::Fixed(hash) => hash.finalize(),
+            Self::Xof(hash) => {
+                let len = match hash.as_ref() {
+                    XofStateInner::Shake128(_) => 16,
+                    XofStateInner::Shake256(_) => 32,
+                };
+                let mut output = StackDigest {
+                    bytes: [0; 64],
+                    len,
+                };
+                hash.into_reader().read(&mut output.bytes[..len]);
+                output
             }
         }
+    }
+}
+
+/// Fixed-width digest bytes stay on the stack until destination installation.
+pub(crate) struct StackDigest {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl StackDigest {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl<N: digest::generic_array::ArrayLength<u8>> From<digest::generic_array::GenericArray<u8, N>>
+    for StackDigest
+{
+    fn from(digest: digest::generic_array::GenericArray<u8, N>) -> Self {
+        let mut output = Self {
+            bytes: [0; 64],
+            len: digest.len(),
+        };
+        output.bytes[..output.len].copy_from_slice(&digest);
+        output
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HashStateFailure {
     Badarg,
-    Allocation,
 }
 
 pub(crate) fn new_hash_state(name: &str) -> Option<HashOrXofInner> {
     let state = match name {
-        "sha" => HashOrXofInner::Fixed(HashStateInner::Sha1(RingSha1Ctx::new())),
+        "sha" => HashOrXofInner::Fixed(HashStateInner::Sha1(sha1::Sha1::new())),
         "sha224" => HashOrXofInner::Fixed(HashStateInner::Sha224(Sha224::new())),
         "sha256" => HashOrXofInner::Fixed(HashStateInner::Sha256(Sha256::new())),
-        "sha384" => HashOrXofInner::Fixed(HashStateInner::Sha384(Sha384::new())),
-        "sha512" => HashOrXofInner::Fixed(HashStateInner::Sha512(Sha512::new())),
-        "sha512_224" => HashOrXofInner::Fixed(HashStateInner::Sha512_224(Sha512_224::new())),
-        "sha512_256" => HashOrXofInner::Fixed(HashStateInner::Sha512_256(Sha512_256::new())),
-        "sha3_224" => HashOrXofInner::Fixed(HashStateInner::Sha3_224(Sha3_224::new())),
-        "sha3_256" => HashOrXofInner::Fixed(HashStateInner::Sha3_256(Sha3_256::new())),
-        "sha3_384" => HashOrXofInner::Fixed(HashStateInner::Sha3_384(Sha3_384::new())),
-        "sha3_512" => HashOrXofInner::Fixed(HashStateInner::Sha3_512(Sha3_512::new())),
+        "sha384" => HashOrXofInner::Fixed(HashStateInner::Sha384(Box::new(Sha384::new()))),
+        "sha512" => HashOrXofInner::Fixed(HashStateInner::Sha512(Box::new(Sha512::new()))),
+        "sha512_224" => {
+            HashOrXofInner::Fixed(HashStateInner::Sha512_224(Box::new(Sha512_224::new())))
+        }
+        "sha512_256" => {
+            HashOrXofInner::Fixed(HashStateInner::Sha512_256(Box::new(Sha512_256::new())))
+        }
+        "sha3_224" => HashOrXofInner::Fixed(HashStateInner::Sha3_224(Box::new(Sha3_224::new()))),
+        "sha3_256" => HashOrXofInner::Fixed(HashStateInner::Sha3_256(Box::new(Sha3_256::new()))),
+        "sha3_384" => HashOrXofInner::Fixed(HashStateInner::Sha3_384(Box::new(Sha3_384::new()))),
+        "sha3_512" => HashOrXofInner::Fixed(HashStateInner::Sha3_512(Box::new(Sha3_512::new()))),
         "ripemd160" => HashOrXofInner::Fixed(HashStateInner::Ripemd160(Ripemd160::new())),
         "sm3" => HashOrXofInner::Fixed(HashStateInner::Sm3(Sm3::new())),
         "md5" => HashOrXofInner::Fixed(HashStateInner::Md5(Md5::new())),
         "md4" => HashOrXofInner::Fixed(HashStateInner::Md4(Md4::new())),
-        "blake2b" => HashOrXofInner::Fixed(HashStateInner::Blake2b512(Blake2b512::new())),
+        "blake2b" => HashOrXofInner::Fixed(HashStateInner::Blake2b512(Box::new(Blake2b512::new()))),
         "blake2s" => HashOrXofInner::Fixed(HashStateInner::Blake2s256(Blake2s256::new())),
-        "shake128" => HashOrXofInner::Xof(XofStateInner::Shake128(Shake128::default())),
-        "shake256" => HashOrXofInner::Xof(XofStateInner::Shake256(Shake256::default())),
+        "shake128" => HashOrXofInner::Xof(Box::new(XofStateInner::Shake128(Shake128::default()))),
+        "shake256" => HashOrXofInner::Xof(Box::new(XofStateInner::Shake256(Shake256::default()))),
         // OTP's canonical SHA-1 atom is `sha`; `sha1` is not an alias.
         "sha1" => return None,
         _ => return None,

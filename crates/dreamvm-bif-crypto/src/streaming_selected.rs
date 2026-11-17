@@ -84,7 +84,6 @@ fn clone_state(args: BifArgs<'_>, index: usize) -> Result<HashOrXofInner, Except
         .map_err(projection_exception)?;
     match projected {
         Some(Ok(state)) => Ok(state),
-        Some(Err(HashStateFailure::Allocation)) => Err(ExceptionSpec::SystemLimit),
         Some(Err(HashStateFailure::Badarg)) | None => Err(ExceptionSpec::Badarg),
     }
 }
@@ -162,9 +161,9 @@ fn return_resource<'call>(
 fn return_binary<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
-    bytes: Vec<u8>,
+    bytes: &[u8],
 ) -> NativeOutcome<'call> {
-    match call.return_binary(args, bytes) {
+    match call.return_inline_binary(args, bytes) {
         Ok(outcome) => outcome,
         Err(rejection) => raise(call, install_exception(rejection)),
     }
@@ -183,27 +182,28 @@ pub fn bif_hash_nif_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let algorithm = match args.with_term_ref(0, |value| value.as_atom()) {
-        Ok(Ok(Some(algorithm))) => algorithm,
-        Ok(Ok(None)) => return nif_error(CryptoHashNifErrorKind::OneShotBadDigestType),
-        Ok(Err(rejection)) => return raise(call, projection_exception(rejection)),
-        Err(rejection) => return raise(call, access_exception(rejection)),
-    };
-    let Some(mut state) = new_hash_state(algorithm.as_str()) else {
-        return nif_error(CryptoHashNifErrorKind::OneShotBadDigestType);
-    };
-    match args.with_term_ref(1, |value| {
-        value.with_binary_bytes(|data| state.update(data))
-    }) {
-        Ok(Ok(Some(()))) => {}
-        Ok(Ok(None)) => return nif_error(CryptoHashNifErrorKind::OneShotNotIolist),
-        Ok(Err(rejection)) => return raise(call, projection_exception(rejection)),
-        Err(rejection) => return raise(call, access_exception(rejection)),
-    }
-    match state.finalize_default() {
-        Ok(digest) => return_binary(call, args, digest),
-        Err(HashStateFailure::Allocation) => raise(call, ExceptionSpec::SystemLimit),
-        Err(HashStateFailure::Badarg) => raise(call, ExceptionSpec::Badarg),
+    let state = args.with_term_ref_pair(0, 1, |algorithm, data| {
+        let algorithm = algorithm.as_atom().map_err(projection_exception)?;
+        let Some(mut state) = algorithm
+            .as_ref()
+            .and_then(|name| new_hash_state(name.as_str()))
+        else {
+            return Ok(Err(CryptoHashNifErrorKind::OneShotBadDigestType));
+        };
+        if data
+            .with_binary_bytes(|bytes| state.update(bytes))
+            .map_err(projection_exception)?
+            .is_none()
+        {
+            return Ok(Err(CryptoHashNifErrorKind::OneShotNotIolist));
+        }
+        Ok(Ok(state))
+    });
+    match state {
+        Ok(Ok(Ok(state))) => return_binary(call, args, state.finalize_default().as_bytes()),
+        Ok(Ok(Err(error))) => nif_error(error),
+        Ok(Err(exception)) => raise(call, exception),
+        Err(rejection) => raise(call, access_exception(rejection)),
     }
 }
 
@@ -246,20 +246,31 @@ pub fn bif_hash_update_nif_2_selected<'call>(
     // crypto.erl validates and chunks iodata before entering this private NIF.
     // The leaf therefore accepts a binary only and preserves hash.c's own
     // state-before-data validation order.
-    let mut state = match clone_state(args, 0) {
-        Ok(state) => state,
-        Err(ExceptionSpec::Badarg) => return nif_error(CryptoHashNifErrorKind::UpdateBadState),
-        Err(exception) => return raise(call, exception),
-    };
-    match args.with_term_ref(1, |value| {
-        value.with_binary_bytes(|data| state.update(data))
-    }) {
-        Ok(Ok(Some(()))) => {}
-        Ok(Ok(None)) => return raise(call, ExceptionSpec::Badarg),
-        Ok(Err(rejection)) => return raise(call, projection_exception(rejection)),
-        Err(rejection) => return raise(call, access_exception(rejection)),
+    let state = args.with_term_ref_pair(0, 1, |state, data| {
+        let state = state
+            .with_resource(|resource| {
+                resource.with_downcast::<HashStateResource, _>(HashStateResource::clone_inner)
+            })
+            .map_err(projection_exception)?
+            .flatten();
+        let Some(Ok(mut state)) = state else {
+            return Ok(Err(CryptoHashNifErrorKind::UpdateBadState));
+        };
+        if data
+            .with_binary_bytes(|bytes| state.update(bytes))
+            .map_err(projection_exception)?
+            .is_none()
+        {
+            return Err(ExceptionSpec::Badarg);
+        }
+        Ok(Ok(state))
+    });
+    match state {
+        Ok(Ok(Ok(state))) => return_resource(call, args, state),
+        Ok(Ok(Err(error))) => nif_error(error),
+        Ok(Err(exception)) => raise(call, exception),
+        Err(rejection) => raise(call, access_exception(rejection)),
     }
-    return_resource(call, args, state)
 }
 
 /// Selected private `crypto:hash_final_nif/1` leaf.
@@ -279,11 +290,7 @@ pub fn bif_hash_final_nif_1_selected<'call>(
         Err(ExceptionSpec::Badarg) => return nif_error(CryptoHashNifErrorKind::FinalBadState),
         Err(exception) => return raise(call, exception),
     };
-    match state.finalize_default() {
-        Ok(digest) => return_binary(call, args, digest),
-        Err(HashStateFailure::Allocation) => raise(call, ExceptionSpec::SystemLimit),
-        Err(HashStateFailure::Badarg) => nif_error(CryptoHashNifErrorKind::FinalBadState),
-    }
+    return_binary(call, args, state.finalize_default().as_bytes())
 }
 
 struct XofSeed;
@@ -371,7 +378,6 @@ impl XofContinuation {
         match state.clone_inner() {
             Ok(state) => Ok(Some(state)),
             Err(HashStateFailure::Badarg) => Ok(None),
-            Err(HashStateFailure::Allocation) => Err(YieldingResumeFailure::Allocation),
         }
     }
 
@@ -437,10 +443,10 @@ impl YieldingBifContinuation for XofContinuation {
                     self.phase = match state {
                         HashOrXofInner::Fixed(hash) => {
                             let digest = hash.finalize();
-                            if digest.len() != out_len {
+                            if digest.as_bytes().len() != out_len {
                                 XofPhase::Error(CryptoHashNifErrorKind::XofLowLevel)
                             } else {
-                                XofPhase::Ready(digest)
+                                XofPhase::Ready(digest.as_bytes().to_vec())
                             }
                         }
                         HashOrXofInner::Xof(hash) => {
@@ -560,7 +566,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::streaming::{XofStateInner, new_hash_state};
+    use crate::streaming::new_hash_state;
 
     #[derive(Default)]
     struct RefusingDestination {
@@ -682,13 +688,11 @@ mod tests {
 
     #[test]
     fn xof_output_uses_multiple_bounded_slices_without_replay() {
-        let HashOrXofInner::Xof(XofStateInner::Shake128(hash)) =
-            new_hash_state("shake128").expect("shake128 state")
-        else {
+        let HashOrXofInner::Xof(hash) = new_hash_state("shake128").expect("shake128 state") else {
             panic!("shake128 must create an XOF state")
         };
         let mut output = XofOutput {
-            reader: XofStateInner::Shake128(hash).into_reader(),
+            reader: hash.into_reader(),
             remaining: 17,
             bytes: Vec::new(),
         };

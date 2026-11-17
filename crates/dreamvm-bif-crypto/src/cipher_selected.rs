@@ -3089,6 +3089,26 @@ where
     }
 }
 
+// One stateless expanded key per scheduler thread, with bounded secret retention.
+struct CachedAesGcmKey {
+    key_len: u8,
+    key_bytes: [u8; 32],
+    key: ring::aead::LessSafeKey,
+}
+
+impl Drop for CachedAesGcmKey {
+    fn drop(&mut self) {
+        use p256::elliptic_curve::zeroize::Zeroize;
+        self.key_bytes.zeroize();
+    }
+}
+
+thread_local! {
+    static AES_GCM_KEY: std::cell::RefCell<Option<CachedAesGcmKey>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
 /// Fused AES-GCM for the standard nonce and full tag. Other wire shapes
 /// retain the generic GCM construction, including its length/error contract.
 fn aes_gcm_ring_fast(
@@ -3119,43 +3139,60 @@ fn aes_gcm_ring_fast(
     {
         return Ok(None);
     }
-    let Ok(key) = UnboundKey::new(algorithm, key) else {
-        return Ok(None);
-    };
-    let key = LessSafeKey::new(key);
-    match tag {
-        AeadTag::Length(_) => {
-            let mut ciphertext = Vec::new();
-            ciphertext
-                .try_reserve_exact(data.len())
-                .map_err(|_| CipherFailure::Allocation)?;
-            ciphertext.extend_from_slice(data);
-            let Ok(tag) = key.seal_in_place_separate_tag(nonce, Aad::from(aad), &mut ciphertext)
-            else {
+    AES_GCM_KEY.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if !slot.as_ref().is_some_and(|cached| {
+            usize::from(cached.key_len) == key.len() && cached.key_bytes[..key.len()] == *key
+        }) {
+            let Ok(expanded) = UnboundKey::new(algorithm, key) else {
                 return Ok(None);
             };
-            Ok(Some(AeadOutput::Encrypted {
-                ciphertext,
-                tag: tag.as_ref().to_vec(),
-            }))
+            let mut key_bytes = [0; 32];
+            key_bytes[..key.len()].copy_from_slice(key);
+            *slot = Some(CachedAesGcmKey {
+                key_len: key.len() as u8,
+                key_bytes,
+                key: LessSafeKey::new(expanded),
+            });
         }
-        AeadTag::Bytes(expected) => {
-            let mut buf = Vec::new();
-            buf.try_reserve_exact(
-                data.len()
-                    .checked_add(16)
-                    .ok_or(CipherFailure::Allocation)?,
-            )
-            .map_err(|_| CipherFailure::Allocation)?;
-            buf.extend_from_slice(data);
-            buf.extend_from_slice(expected);
-            if key.open_in_place(nonce, Aad::from(aad), &mut buf).is_err() {
-                return Ok(Some(AeadOutput::AuthenticationFailed));
+        let key = &slot
+            .as_ref()
+            .expect("the admitted key occupies the cache")
+            .key;
+        match tag {
+            AeadTag::Length(_) => {
+                let mut ciphertext = Vec::new();
+                ciphertext
+                    .try_reserve_exact(data.len())
+                    .map_err(|_| CipherFailure::Allocation)?;
+                ciphertext.extend_from_slice(data);
+                let Ok(tag) =
+                    key.seal_in_place_separate_tag(nonce, Aad::from(aad), &mut ciphertext)
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(AeadOutput::Encrypted {
+                    ciphertext,
+                    tag: tag.as_ref().to_vec(),
+                }))
             }
-            buf.truncate(data.len());
-            Ok(Some(AeadOutput::Plain(buf)))
+            AeadTag::Bytes(expected) => {
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(data.len())
+                    .map_err(|_| CipherFailure::Allocation)?;
+                buf.extend_from_slice(data);
+                let expected = aead::Tag::try_from(*expected)
+                    .expect("the fast path admits only complete tags");
+                if key
+                    .open_in_place_separate_tag(nonce, Aad::from(aad), expected, &mut buf, 0..)
+                    .is_err()
+                {
+                    return Ok(Some(AeadOutput::AuthenticationFailed));
+                }
+                Ok(Some(AeadOutput::Plain(buf)))
+            }
         }
-    }
+    })
 }
 
 fn aead_run(
@@ -3882,6 +3919,42 @@ mod gcm_pipeline_tests {
         bytes.iter().map(|byte| format!("{byte:02X}")).collect()
     }
 
+    #[test]
+    fn ring_key_cache_replaces_same_width_keys_and_bounds_retention() {
+        for (len, byte) in [(16, 1), (16, 2), (32, 3), (32, 4), (16, 1)] {
+            let key = vec![byte; len];
+            let iv = [0x19; 12];
+            let data = [0x37; 129];
+            let Some(AeadOutput::Encrypted { ciphertext, tag }) =
+                aes_gcm_ring_fast(&key, &iv, &data, &[], &AeadTag::Length(16)).unwrap()
+            else {
+                panic!("admitted encryption");
+            };
+            let reference = if len == 16 {
+                gcm_op::<aes::Aes128>(&key, &iv, &data, &[], &AeadTag::Length(16))
+            } else {
+                gcm_op::<aes::Aes256>(&key, &iv, &data, &[], &AeadTag::Length(16))
+            }
+            .unwrap();
+            let AeadOutput::Encrypted {
+                ciphertext: expected,
+                tag: expected_tag,
+            } = reference
+            else {
+                panic!("generic encryption");
+            };
+            assert_eq!(ciphertext, expected);
+            assert_eq!(tag, expected_tag);
+            AES_GCM_KEY.with(|slot| {
+                let slot = slot.borrow();
+                let cached = slot.as_ref().unwrap();
+                assert_eq!(usize::from(cached.key_len), len);
+                assert_eq!(&cached.key_bytes[..len], &key);
+                assert!(cached.key_bytes[len..].iter().all(|&byte| byte == 0));
+            });
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn aes_gcm_parallel_boundaries_match_pinned_otp() {
@@ -4072,6 +4145,7 @@ mod gcm_pipeline_tests {
                         panic!("fast decrypt");
                     };
                     assert_eq!(plain, data);
+                    assert_eq!(plain.capacity(), data.len());
                     let mut bad_tag = tag.clone();
                     bad_tag[0] ^= 1;
                     let bad_aad = [aad, &[1]].concat();
