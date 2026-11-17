@@ -6609,18 +6609,22 @@ struct ProcessBifSlot {
     /// Immutable call classification derived from this resolved row.
     call_facts: crate::dispatch::BifCallFacts,
     is_canonical_self_0: bool,
-    scoped_relationship_call: Option<ScopedRelationshipCall>,
+    scoped_process_call: Option<ScopedProcessCall>,
     body: ProcessBifBody,
 }
 
-/// Exact canonical relationship callbacks admitted under an existing heap loan.
+/// Exact canonical callbacks admitted under an existing heap loan.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScopedRelationshipCall {
+pub enum ScopedProcessCall {
     /// Process monitor argument decoding and its ordinary monitor effect.
     Monitor,
     /// Process demonitor argument decoding and its ordinary demonitor effect.
     Demonitor,
+    /// Timer arm argument decoding and its original timer effect.
+    StartTimer,
+    /// Timer access argument decoding and its original wheel effect.
+    TimerAccess,
 }
 
 /// Cold inspection record for one resolved process-context BIF slot.
@@ -6749,11 +6753,35 @@ impl ProcessBifTable {
                 origin: reg.origin,
             });
             let self_callback: SelectedProcessBifFn = bif_self_selected_shim;
-            let relationship_callback: Option<SelectedProcessBifFn> = match key {
-                ("erlang", "monitor", 2) => Some(bif_monitor_2_selected_shim),
-                ("erlang", "monitor", 3) => Some(bif_monitor_3_selected_shim),
-                ("erlang", "demonitor", 1) => Some(bif_demonitor_1_selected_shim),
-                ("erlang", "demonitor", 2) => Some(bif_demonitor_2_selected_shim),
+            use ScopedProcessCall as Scoped;
+            let scoped_callback: Option<(SelectedProcessBifFn, ScopedProcessCall, u32)> = match key
+            {
+                ("erlang", "monitor", 2) => Some((bif_monitor_2_selected_shim, Scoped::Monitor, 1)),
+                ("erlang", "monitor", 3) => Some((bif_monitor_3_selected_shim, Scoped::Monitor, 1)),
+                ("erlang", "demonitor", 1) => {
+                    Some((bif_demonitor_1_selected_shim, Scoped::Demonitor, 1))
+                }
+                ("erlang", "demonitor", 2) => {
+                    Some((bif_demonitor_2_selected_shim, Scoped::Demonitor, 1))
+                }
+                ("erlang", "start_timer", 3) => {
+                    Some((bif_start_timer_3_selected_shim, Scoped::StartTimer, 0))
+                }
+                ("erlang", "start_timer", 4) => {
+                    Some((bif_start_timer_4_selected_shim, Scoped::StartTimer, 0))
+                }
+                ("erlang", "cancel_timer", 1) => {
+                    Some((bif_cancel_timer_1_selected_shim, Scoped::TimerAccess, 0))
+                }
+                ("erlang", "cancel_timer", 2) => {
+                    Some((bif_cancel_timer_2_selected_shim, Scoped::TimerAccess, 0))
+                }
+                ("erlang", "read_timer", 1) => {
+                    Some((bif_read_timer_1_selected_shim, Scoped::TimerAccess, 0))
+                }
+                ("erlang", "read_timer", 2) => {
+                    Some((bif_read_timer_2_selected_shim, Scoped::TimerAccess, 0))
+                }
                 _ => None,
             };
             table.slots.push(ProcessBifSlot {
@@ -6772,15 +6800,11 @@ impl ProcessBifTable {
                     && resolved.provenance == ResolvedBifCostProvenance::SourceExplicit
                     && resolved.model.constant() == Some(1)
                     && std::ptr::fn_addr_eq(reg.func, self_callback),
-                scoped_relationship_call: (resolved.provenance
-                    == ResolvedBifCostProvenance::SourceExplicit
-                    && resolved.model.constant() == Some(1)
-                    && relationship_callback
-                        .is_some_and(|callback| std::ptr::fn_addr_eq(reg.func, callback)))
-                .then_some(if reg.function == "monitor" {
-                    ScopedRelationshipCall::Monitor
-                } else {
-                    ScopedRelationshipCall::Demonitor
+                scoped_process_call: scoped_callback.and_then(|(callback, kind, cost)| {
+                    (resolved.provenance == ResolvedBifCostProvenance::SourceExplicit
+                        && resolved.model.constant() == Some(cost)
+                        && std::ptr::fn_addr_eq(reg.func, callback))
+                    .then_some(kind)
                 }),
                 body: ProcessBifBody::Selected(reg.func),
             });
@@ -6802,15 +6826,12 @@ impl ProcessBifTable {
         Some(self.slots.get(idx.slot())?.call_facts.saved_call_dispatch)
     }
 
-    /// Whether the exact canonical relationship callback can use an existing
+    /// Whether the exact canonical callback can use an existing
     /// current heap loan and its unchanged constant call-entry accounting.
     #[doc(hidden)]
     #[must_use]
-    pub fn scoped_relationship_call(
-        &self,
-        index: ProcessBifIndex,
-    ) -> Option<ScopedRelationshipCall> {
-        self.slots.get(index.slot())?.scoped_relationship_call
+    pub fn scoped_process_call(&self, index: ProcessBifIndex) -> Option<ScopedProcessCall> {
+        self.slots.get(index.slot())?.scoped_process_call
     }
 
     /// Borrow the source-free Rustler callback metadata for one canonical slot.
@@ -7020,16 +7041,22 @@ impl Default for ProcessBifTable {
 mod original_process_dispatch_tests;
 
 #[cfg(test)]
-mod scoped_relationship_call_tests {
+mod scoped_process_call_tests {
     use super::*;
 
     #[test]
-    fn scoped_relationship_calls_pin_exact_canonical_callbacks() {
+    fn scoped_process_calls_pin_exact_canonical_callbacks() {
         for (function, arity, kind) in [
-            ("monitor", 2, ScopedRelationshipCall::Monitor),
-            ("monitor", 3, ScopedRelationshipCall::Monitor),
-            ("demonitor", 1, ScopedRelationshipCall::Demonitor),
-            ("demonitor", 2, ScopedRelationshipCall::Demonitor),
+            ("monitor", 2, ScopedProcessCall::Monitor),
+            ("monitor", 3, ScopedProcessCall::Monitor),
+            ("demonitor", 1, ScopedProcessCall::Demonitor),
+            ("demonitor", 2, ScopedProcessCall::Demonitor),
+            ("start_timer", 3, ScopedProcessCall::StartTimer),
+            ("start_timer", 4, ScopedProcessCall::StartTimer),
+            ("cancel_timer", 1, ScopedProcessCall::TimerAccess),
+            ("cancel_timer", 2, ScopedProcessCall::TimerAccess),
+            ("read_timer", 1, ScopedProcessCall::TimerAccess),
+            ("read_timer", 2, ScopedProcessCall::TimerAccess),
         ] {
             let mut registration = PROCESS_BIF_REGISTRY
                 .iter()
@@ -7044,12 +7071,16 @@ mod scoped_relationship_call_tests {
                 .unwrap();
             let canonical = ProcessBifTable::build([registration], EmbeddedBifCostOverlay::EMPTY);
             let index = canonical.selected_index(0).unwrap();
-            assert_eq!(canonical.scoped_relationship_call(index), Some(kind));
+            assert_eq!(canonical.scoped_process_call(index), Some(kind));
+            let mut recosted = registration;
+            recosted.cost_model = SelectedBifCostModel::Constant(2);
+            let recosted = ProcessBifTable::build([recosted], EmbeddedBifCostOverlay::EMPTY);
+            assert_eq!(recosted.scoped_process_call(index), None);
             // The same declaration and implementation name cannot qualify a
             // substituted callback with a different body or outcome contract.
             registration.func = bif_self_selected_shim;
             let substituted = ProcessBifTable::build([registration], EmbeddedBifCostOverlay::EMPTY);
-            assert_eq!(substituted.scoped_relationship_call(index), None);
+            assert_eq!(substituted.scoped_process_call(index), None);
         }
     }
 }

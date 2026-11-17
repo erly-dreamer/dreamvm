@@ -98,12 +98,15 @@ result completion remain shared with ordinary dispatch. Ports, registered
 names, magic references and retained sends keep their existing intercept
 entry. The original call cost, option work and copy receipt settle once before
 the canonical instruction postlude ends the burst.
-Exact canonical monitor and demonitor non-tail imports may invoke their
+Exact canonical monitor, demonitor, start_timer, cancel_timer and read_timer
+non-tail imports may invoke their
 existing call owner, BIF body and fitting result through that same physical
 heap loan. Their resolved import hint retains the original provider or Port
 intercept and exact process-table index. Operand and live observer checks still
 qualify the actual call; Port families, inactive references, custom callbacks
-and cost overlays keep ordinary dispatch. The original virtual caller frame
+and cost overlays keep ordinary dispatch. Timer callbacks retain their original
+zero body declaration while relationship callbacks retain their one-reduction
+declaration. The original virtual caller frame
 materializes before invocation, and canonical instruction settlement ends the
 burst with its unchanged call, GC, retry and exception accounting.
 The selected native probe owns terminal nomination proof; custom probes

@@ -69,7 +69,7 @@ impl InterceptId {
 // An immutable fact of the exact resolved process row. Canonical decoding
 // retains its original intercept/provider route; only the packed consumer
 // uses this hint before qualifying the original call and current operands.
-pub(super) const SCOPED_RELATIONSHIP_CALL: u64 = 1 << 63;
+pub(super) const SCOPED_PROCESS_CALL: u64 = 1 << 63;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ImportRoute {
@@ -103,24 +103,24 @@ impl ImportRoute {
             Self::Ets(point_kind) => 6 | (u64::from(point_kind) << 8),
         }
     }
-    pub(super) fn encode_scoped_relationship(self, index: u32) -> u64 {
+    pub(super) fn encode_scoped_process(self, index: u32) -> u64 {
         match self {
             Self::Process(original, _) => {
                 assert_eq!(original, index, "the hint retains its exact process row");
-                self.encode() | SCOPED_RELATIONSHIP_CALL
+                self.encode() | SCOPED_PROCESS_CALL
             }
             Self::Intercept(InterceptId::MonitorPort | InterceptId::DemonitorPort) => {
-                self.encode() | SCOPED_RELATIONSHIP_CALL | (u64::from(index) << 16)
+                self.encode() | SCOPED_PROCESS_CALL | (u64::from(index) << 16)
             }
             _ => self.encode(),
         }
     }
 
-    pub(super) fn scoped_relationship_index(word: u64) -> Option<u32> {
-        if word & SCOPED_RELATIONSHIP_CALL == 0 {
+    pub(super) fn scoped_process_index(word: u64) -> Option<u32> {
+        if word & SCOPED_PROCESS_CALL == 0 {
             return None;
         }
-        let payload = word & !SCOPED_RELATIONSHIP_CALL;
+        let payload = word & !SCOPED_PROCESS_CALL;
         match payload & 255 {
             4 if payload >> 40 <= 4 => Some((payload >> 8) as u32),
             5 if payload >> 48 == 0
@@ -136,11 +136,11 @@ impl ImportRoute {
     }
 
     pub(super) fn decode(word: u64) -> Self {
-        let scoped_relationship = word & SCOPED_RELATIONSHIP_CALL != 0;
-        if scoped_relationship && Self::scoped_relationship_index(word).is_none() {
+        let scoped_process = word & SCOPED_PROCESS_CALL != 0;
+        if scoped_process && Self::scoped_process_index(word).is_none() {
             return Self::Complex;
         }
-        let word = word & !SCOPED_RELATIONSHIP_CALL;
+        let word = word & !SCOPED_PROCESS_CALL;
         match word & 255 {
             0 => Self::Unclassified,
             1 => Self::PureUser,
@@ -156,7 +156,7 @@ impl ImportRoute {
                 };
                 Self::Process((word >> 8) as u32, entry)
             }
-            5 => InterceptId::decode(if scoped_relationship {
+            5 => InterceptId::decode(if scoped_process {
                 (word >> 8) & 255
             } else {
                 word >> 8
@@ -426,7 +426,7 @@ impl Dispatcher<'_, '_, '_> {
 }
 
 #[cfg(test)]
-mod scoped_relationship_route_tests {
+mod scoped_process_route_tests {
     use super::*;
 
     #[test]
@@ -434,14 +434,13 @@ mod scoped_relationship_route_tests {
         let send = ImportRoute::Intercept(InterceptId::Send);
         assert!(ImportRoute::decode(send.encode()) == send);
         for malformed in [
-            send.encode() | SCOPED_RELATIONSHIP_CALL,
-            send.encode() | SCOPED_RELATIONSHIP_CALL | (3 << 16),
-            ImportRoute::Intercept(InterceptId::MonitorPort).encode_scoped_relationship(7)
-                | (1 << 55),
-            ImportRoute::Process(7, None).encode_scoped_relationship(7) | (5 << 40),
-            SCOPED_RELATIONSHIP_CALL,
+            send.encode() | SCOPED_PROCESS_CALL,
+            send.encode() | SCOPED_PROCESS_CALL | (3 << 16),
+            ImportRoute::Intercept(InterceptId::MonitorPort).encode_scoped_process(7) | (1 << 55),
+            ImportRoute::Process(7, None).encode_scoped_process(7) | (5 << 40),
+            SCOPED_PROCESS_CALL,
         ] {
-            assert_eq!(ImportRoute::scoped_relationship_index(malformed), None);
+            assert_eq!(ImportRoute::scoped_process_index(malformed), None);
             assert!(ImportRoute::decode(malformed) == ImportRoute::Complex);
         }
     }
@@ -458,17 +457,17 @@ mod scoped_relationship_route_tests {
         ] {
             for index in [0, 1, u32::MAX] {
                 let route = ImportRoute::Process(index, entry);
-                let encoded = route.encode_scoped_relationship(index);
+                let encoded = route.encode_scoped_process(index);
                 assert!(ImportRoute::decode(encoded) == route);
-                assert_eq!(ImportRoute::scoped_relationship_index(encoded), Some(index));
+                assert_eq!(ImportRoute::scoped_process_index(encoded), Some(index));
             }
         }
         for id in [InterceptId::MonitorPort, InterceptId::DemonitorPort] {
             let route = ImportRoute::Intercept(id);
             for index in [0, 1, u32::MAX] {
-                let encoded = route.encode_scoped_relationship(index);
+                let encoded = route.encode_scoped_process(index);
                 assert!(ImportRoute::decode(encoded) == route);
-                assert_eq!(ImportRoute::scoped_relationship_index(encoded), Some(index));
+                assert_eq!(ImportRoute::scoped_process_index(encoded), Some(index));
             }
         }
     }

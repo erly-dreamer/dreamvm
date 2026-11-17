@@ -10,8 +10,8 @@ The crate owns BIF behavior and registration. It does not own bytecode
 dispatch, process scheduling, distribution driving, or the higher-level OTP
 services that call these BIFs.
 
-The process table qualifies canonical relationship callbacks by exact function
-identity and their source-declared constant call cost. This immutable fact
+The process table qualifies canonical relationship and timer callbacks by exact
+function identity and their source-declared constant call cost. This immutable fact
 permits the interpreter to reuse an existing current heap loan without
 replacing the BIF body. Callback substitution and cost overlays retain ordinary
 dispatch, even when their declaration names match.

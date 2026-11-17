@@ -11,8 +11,8 @@ pub struct DispatchCounts {
     pub instructions: u64,
     /// Instructions executed from compact activated bytecode.
     pub packed_instructions: u64,
-    /// Canonical relationship calls invoked through an existing packed heap loan.
-    pub scoped_relationship_calls: u64,
+    /// Canonical process BIF calls invoked through an existing packed heap loan.
+    pub scoped_process_bif_calls: u64,
     /// Alias sends committed through the existing packed heap loan.
     pub packed_alias_sends: u64,
     /// External sends invoked through the original intercept under a packed heap loan.
@@ -31,7 +31,7 @@ thread_local! {
         Cell::new(DispatchCounts {
             instructions: 0,
             packed_instructions: 0,
-            scoped_relationship_calls: 0,
+            scoped_process_bif_calls: 0,
             packed_alias_sends: 0,
             scoped_external_sends: 0,
             gate_checks: 0,
@@ -68,10 +68,10 @@ pub(crate) fn note_packed_instruction() {
     });
 }
 
-pub(crate) fn note_scoped_relationship_call() {
+pub(crate) fn note_scoped_process_bif_call() {
     COUNTS.with(|counts| {
         let mut value = counts.get();
-        value.scoped_relationship_calls += 1;
+        value.scoped_process_bif_calls += 1;
         counts.set(value);
     });
 }

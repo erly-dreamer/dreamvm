@@ -18023,16 +18023,12 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
         };
         let scoped_relationship = process_index
             .and_then(|index| ctx.process_bif_table.selected_index(index))
-            .filter(|index| {
-                ctx.process_bif_table
-                    .scoped_relationship_call(*index)
-                    .is_some()
-            });
+            .filter(|index| ctx.process_bif_table.scoped_process_call(*index).is_some());
         let encoded = scoped_relationship
             .and_then(|index| u32::try_from(index.slot()).ok())
             .map_or_else(
                 || route.encode(),
-                |index| route.encode_scoped_relationship(index),
+                |index| route.encode_scoped_process(index),
             );
         import.record_route(encoded);
         route

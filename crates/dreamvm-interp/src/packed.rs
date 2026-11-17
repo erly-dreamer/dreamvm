@@ -41,7 +41,7 @@ struct PackedBurstModuleState {
 }
 
 enum PackedProcessCall {
-    Relationship {
+    Bif {
         bif: dreamvm_process::ProcessBifIndex,
         arity: u16,
     },
@@ -1115,7 +1115,7 @@ impl Dispatcher<'_, '_, '_> {
                         return Ok(executed);
                     };
                     let route_word = import.route();
-                    if (route_word & import_route::SCOPED_RELATIONSHIP_CALL != 0
+                    if (route_word & import_route::SCOPED_PROCESS_CALL != 0
                         || route_word
                             == import_route::ImportRoute::Intercept(
                                 import_route::InterceptId::Send,
@@ -1127,10 +1127,10 @@ impl Dispatcher<'_, '_, '_> {
                         && let Some(scope) = terms.as_deref_mut()
                     {
                         let call = if let Some(index) =
-                            import_route::ImportRoute::scoped_relationship_index(route_word)
+                            import_route::ImportRoute::scoped_process_index(route_word)
                         {
-                            self.packed_relationship_call_index(scope, active_borrow, *ip, index)
-                                .map(|bif| PackedProcessCall::Relationship {
+                            self.packed_process_call_index(scope, active_borrow, *ip, index)
+                                .map(|bif| PackedProcessCall::Bif {
                                     bif,
                                     arity: arity_u16,
                                 })
@@ -2539,7 +2539,7 @@ impl Dispatcher<'_, '_, '_> {
     /// Qualify the exact builtin before the original call can execute. Port
     /// monitor families and inactive references retain their canonical intercept.
     #[inline(never)]
-    fn packed_relationship_call_index(
+    fn packed_process_call_index(
         &mut self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         module: &ExecutionModuleDispatchBorrow,
@@ -2557,10 +2557,10 @@ impl Dispatcher<'_, '_, '_> {
             return None;
         }
         let index = ctx.process_bif_table.selected_index(index as usize)?;
-        let kind = ctx.process_bif_table.scoped_relationship_call(index)?;
+        let kind = ctx.process_bif_table.scoped_process_call(index)?;
         let &first = self.process.x_regs.first()?;
         match kind {
-            dreamvm_bif_erlang::process::ScopedRelationshipCall::Monitor => {
+            dreamvm_bif_erlang::process::ScopedProcessCall::Monitor => {
                 let process = scope
                     .with_term_ref(first, |value| {
                         value
@@ -2572,7 +2572,9 @@ impl Dispatcher<'_, '_, '_> {
                     .ok()?;
                 process.then_some(index)
             }
-            dreamvm_bif_erlang::process::ScopedRelationshipCall::Demonitor => {
+            dreamvm_bif_erlang::process::ScopedProcessCall::StartTimer
+            | dreamvm_bif_erlang::process::ScopedProcessCall::TimerAccess => Some(index),
+            dreamvm_bif_erlang::process::ScopedProcessCall::Demonitor => {
                 let reference = scope
                     .with_term_ref(first, |value| {
                         value.with_ordinary_ref(Clone::clone).ok().flatten()
@@ -2653,8 +2655,7 @@ impl Dispatcher<'_, '_, '_> {
         steps: &mut u32,
     ) -> Result<usize, DispatchStop> {
         let arity = match call {
-            PackedProcessCall::Relationship { arity, .. }
-            | PackedProcessCall::Send { arity, .. } => arity,
+            PackedProcessCall::Bif { arity, .. } | PackedProcessCall::Send { arity, .. } => arity,
         };
         let instruction = module
             .instructions
@@ -2670,8 +2671,8 @@ impl Dispatcher<'_, '_, '_> {
             dispatch_observation::note_instruction();
             dispatch_observation::note_packed_instruction();
             match call {
-                PackedProcessCall::Relationship { .. } => {
-                    dispatch_observation::note_scoped_relationship_call()
+                PackedProcessCall::Bif { .. } => {
+                    dispatch_observation::note_scoped_process_bif_call()
                 }
                 PackedProcessCall::Send { .. } => dispatch_observation::note_scoped_external_send(),
             }
@@ -2694,7 +2695,7 @@ impl Dispatcher<'_, '_, '_> {
                 )
             };
             match call {
-                PackedProcessCall::Relationship { bif, .. } => self
+                PackedProcessCall::Bif { bif, .. } => self
                     .dispatch_direct_process_bif_x_prefix_with_scope(
                         bif,
                         ResidentStatelessBifSite::CallExt,

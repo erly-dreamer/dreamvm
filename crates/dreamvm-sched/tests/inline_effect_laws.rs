@@ -35,7 +35,7 @@ struct Run {
     counts: effect_counters::EffectCounts,
     mallocs: u64,
     receive_timer_cancellations: u64,
-    scoped_relationship_calls: u64,
+    scoped_process_bif_calls: u64,
     packed_alias_sends: u64,
     scoped_external_sends: u64,
     reductions: u64,
@@ -267,9 +267,9 @@ fn run_checked_probe_on_homes(
             .vm_registries()
             .runtime_metrics
             .reductions_total(),
-        scoped_relationship_calls: dreamvm_interp::dispatch_observation::snapshot()
-            .scoped_relationship_calls
-            - dispatch_before.scoped_relationship_calls,
+        scoped_process_bif_calls: dreamvm_interp::dispatch_observation::snapshot()
+            .scoped_process_bif_calls
+            - dispatch_before.scoped_process_bif_calls,
         packed_alias_sends: dreamvm_interp::dispatch_observation::snapshot().packed_alias_sends
             - dispatch_before.packed_alias_sends,
         scoped_external_sends: dreamvm_interp::dispatch_observation::snapshot()
@@ -499,7 +499,7 @@ fn canonical_relationship_calls_use_the_existing_packed_heap_loan() {
         erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
     );
     assert!(
-        long.scoped_relationship_calls - short.scoped_relationship_calls >= 80,
+        long.scoped_process_bif_calls - short.scoped_process_bif_calls >= 80,
         "the actual monitor loop must enter the scoped canonical call consumer"
     );
     dreamvm_interp::dispatch_observation::force_all_slow(true);
@@ -510,7 +510,7 @@ fn canonical_relationship_calls_use_the_existing_packed_heap_loan() {
         erly_etf::Term::Atom(erly_symbols::Atom::known("ok")),
     );
     dreamvm_interp::dispatch_observation::force_all_slow(false);
-    assert_eq!(full.scoped_relationship_calls, 0);
+    assert_eq!(full.scoped_process_bif_calls, 0);
     assert_eq!(
         long.counts.fitting_relationship_commits,
         full.counts.fitting_relationship_commits
@@ -903,7 +903,7 @@ fn pinned_otp_gen_server_calls_use_fitting_sibling_relationships() {
             assert_eq!(short.reductions, full_short.reductions);
             assert_eq!(long.reductions, full.reductions);
             assert!(
-                long.scoped_relationship_calls - short.scoped_relationship_calls >= 19,
+                long.scoped_process_bif_calls - short.scoped_process_bif_calls >= 19,
                 "the pinned OTP gen_server caller must enter the scoped relationship consumer"
             );
             assert_eq!(
@@ -1065,6 +1065,10 @@ fn fitting_self_timers_do_not_escape_on_each_arm_or_cancel() {
     let short = run_probe("timer_start_cancel", &[16]);
     let long = run_probe("timer_start_cancel", &[96]);
     assert!(
+        long.scoped_process_bif_calls - short.scoped_process_bif_calls >= 80,
+        "the real timer loop must use the scoped canonical BIF consumer"
+    );
+    assert!(
         long.counts.fitting_timer_arms > short.counts.fitting_timer_arms,
         "{:?}",
         long.counts
@@ -1078,6 +1082,11 @@ fn fitting_self_timers_do_not_escape_on_each_arm_or_cancel() {
         "{:?}",
         long.counts
     );
+    dreamvm_interp::dispatch_observation::force_all_slow(true);
+    let full = run_probe("timer_start_cancel", &[96]);
+    dreamvm_interp::dispatch_observation::force_all_slow(false);
+    assert_eq!(full.scoped_process_bif_calls, 0);
+    assert_eq!(long.reductions, full.reductions);
 }
 
 #[test]
