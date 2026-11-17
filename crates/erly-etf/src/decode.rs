@@ -1115,14 +1115,13 @@ impl BuildFrame {
                 remaining_elements,
             } => {
                 if *remaining_elements == 0 {
-                    // A flat list tail continues this list: a chain may
-                    // end in a `STRING_EXT`, which decodes to a list of
-                    // bytes, and a zero-length segment passes its tail
-                    // through. Erlang has no empty cons, so the tail's
-                    // elements join this list and its tail is adopted.
-                    // The tail is taken through `&mut` because `Term`'s
-                    // manual `Drop` forbids moving fields out; the husk
-                    // left behind is dropped here.
+                    // A flat list tail continues this list: the only way
+                    // one arrives here is a chain ending in a `STRING_EXT`,
+                    // which decodes to a list of bytes. Erlang has no empty
+                    // cons, so the tail's elements join this list and its
+                    // tail is adopted. The tail is taken through `&mut`
+                    // because `Term`'s manual `Drop` forbids moving fields
+                    // out; the husk left behind is dropped here.
                     let mut term = term;
                     let tail = match &mut term {
                         Term::List {
