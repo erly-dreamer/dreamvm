@@ -1276,6 +1276,14 @@ fn run_node_on_scheduler_thread(
                 let _accounting = accounting.enter();
                 drop(runtime);
             }
+            #[cfg(feature = "test-observability")]
+            if tracing::enabled!(target: "dreamvm_cli::effect_counts", tracing::Level::DEBUG) {
+                tracing::debug!(
+                    target: "dreamvm_cli::effect_counts",
+                    counts = ?dreamvm_sched::effect_counters::take(),
+                    "primary scheduler effects"
+                );
+            }
             result
         })
         .map_err(|e| DaemonError::load(format!("failed to spawn scheduler thread: {e}")))?;

@@ -12,6 +12,11 @@ thread drive, parking and final field destruction. Both certify their original
 account against the exact installed global instance before VM allocation.
 Library constructors alone certify no embedding adapter.
 
+With `test-observability`, the `dreamvm_cli::effect_counts` debug target can
+report the primary worker's existing thread-local effect counters after runtime
+teardown. These are primary-worker counts rather than a scheduler-set sum.
+The ordinary executable omits the observation and report.
+
 Layer: 9
 
 `dreamvm-cli` is DREAM's process-level composition crate. It provides the
