@@ -3389,17 +3389,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             if !literal_slots.is_empty()
                 && !task.interp.resident_stateless_bif_literals_ready(target)?
             {
+                // Operand binding, like Move, adds no BEAM operation. The
+                // original BIF body and any actual GC retain their own charges.
                 let term_lease = self.context.state.term_domain_lease();
                 let reused = heap_scope
                     .try_reuse_activated_module_literals(
                         term_lease,
                         literal_slots.len(),
                         |index| request.literal_selection(index),
-                        |work| {
-                            task.interp.charge_resident_yielding_reductions(
-                                u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
-                            )
-                        },
+                        |_| {},
                     )
                     .map_err(|failure| match failure.rejection {
                         dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure
@@ -3432,11 +3430,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let direct = heap_scope.try_install_direct_module_literal_batch(
                             term_lease,
                             literals,
-                            |work| {
-                                task.interp.charge_resident_yielding_reductions(
-                                    u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
-                                );
-                            },
+                            |_| {},
                         );
                         match direct {
                             Ok(Ok(built)) => built,

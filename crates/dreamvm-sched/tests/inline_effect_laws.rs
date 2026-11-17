@@ -36,6 +36,7 @@ struct Run {
     mallocs: u64,
     receive_timer_cancellations: u64,
     scoped_relationship_calls: u64,
+    packed_alias_sends: u64,
     reductions: u64,
 }
 
@@ -156,7 +157,7 @@ fn run_checked_probe_on_homes(
         .map(|n| OwnedTerm::portable_small(*n).expect("a small integer argument"))
         .collect();
     drop(effect_counters::take());
-    let scoped_before = dreamvm_interp::dispatch_observation::snapshot().scoped_relationship_calls;
+    let dispatch_before = dreamvm_interp::dispatch_observation::snapshot();
     let before = dreamvm_alloc::thread_allocations();
     match fault {
         RelationshipFault::None => {}
@@ -267,7 +268,9 @@ fn run_checked_probe_on_homes(
             .reductions_total(),
         scoped_relationship_calls: dreamvm_interp::dispatch_observation::snapshot()
             .scoped_relationship_calls
-            - scoped_before,
+            - dispatch_before.scoped_relationship_calls,
+        packed_alias_sends: dreamvm_interp::dispatch_observation::snapshot().packed_alias_sends
+            - dispatch_before.packed_alias_sends,
         mallocs: dreamvm_alloc::thread_allocations() - before,
         counts: effect_counters::take(),
         receive_timer_cancellations: schedulers
@@ -877,6 +880,18 @@ fn pinned_otp_gen_server_calls_use_fitting_sibling_relationships() {
             };
             let short = probe(1);
             let long = probe(20);
+            assert_eq!(
+                long.packed_alias_sends - short.packed_alias_sends,
+                19,
+                "the pinned OTP server reply must use the packed alias consumer"
+            );
+            dreamvm_interp::dispatch_observation::force_all_slow(true);
+            let full_short = probe(1);
+            let full = probe(20);
+            dreamvm_interp::dispatch_observation::force_all_slow(false);
+            assert_eq!(full.packed_alias_sends, 0);
+            assert_eq!(short.reductions, full_short.reductions);
+            assert_eq!(long.reductions, full.reductions);
             assert!(
                 long.scoped_relationship_calls - short.scoped_relationship_calls >= 19,
                 "the pinned OTP gen_server caller must enter the scoped relationship consumer"

@@ -39,7 +39,9 @@ Its *pole* says which calling context it needs: `stateless` for an ordinary or
 dirty function, `process` for direct process-table access, or `env` for a
 call-scoped environment. `native_impl` is the Cargo package that contributed
 the registration. A reduction cost is a charge against a BEAM process's
-cooperative scheduler budget; it is not elapsed time.
+cooperative scheduler budget; it is not elapsed time. Binding a BIF's literal
+arguments adds no separate reduction charge. The call instruction, native body,
+and any garbage collection retain their own charges.
 
 ## What the status means
 

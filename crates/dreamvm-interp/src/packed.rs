@@ -2120,45 +2120,76 @@ impl Dispatcher<'_, '_, '_> {
                     else {
                         return Ok(executed);
                     };
-                    let Ok(dreamvm_term::DecodedExecutionWord::LocalPid { id, serial }) =
-                        dreamvm_term::execution_word_proof().classify(target_word)
-                    else {
-                        return Ok(executed);
+                    let decoded = dreamvm_term::execution_word_proof().classify(target_word);
+                    let alias = match decoded {
+                        Ok(dreamvm_term::DecodedExecutionWord::LocalPid { id, .. })
+                            if id < (1 << 28) =>
+                        {
+                            if !Self::ensure_packed_domain_qualified(
+                                target_word,
+                                scope,
+                                &mut immediate_domain_qualified,
+                            ) {
+                                return Ok(executed);
+                            }
+                            None
+                        }
+                        Ok(
+                            dreamvm_term::DecodedExecutionWord::Direct(_)
+                            | dreamvm_term::DecodedExecutionWord::External(_),
+                        ) => {
+                            let Ok(Some(reference)) = scope.with_term_ref(target_word, |value| {
+                                value.with_ordinary_ref(Clone::clone).ok().flatten()
+                            }) else {
+                                return Ok(executed);
+                            };
+                            Some(reference)
+                        }
+                        _ => return Ok(executed),
                     };
-                    if id >= (1 << 28)
-                        || !Self::ensure_packed_domain_qualified(
-                            target_word,
-                            scope,
-                            &mut immediate_domain_qualified,
-                        )
-                    {
-                        return Ok(executed);
-                    }
                     let Some(ctx) = self.proc_ctx.as_deref_mut() else {
                         return Ok(executed);
                     };
-                    let domain = ctx.services.identity_domain();
-                    let rebound = self
-                        .scratch_send_pid
-                        .as_mut()
-                        .is_some_and(|pid| pid.rebind_internal_in_domain(domain, id, serial));
-                    if !rebound {
-                        let Some(pid) = Pid::try_from_internal_domain(domain, id, serial) else {
-                            return Ok(executed);
+                    let target = if let Some(alias) = &alias {
+                        dreamvm_process::FittingOwnerLocalSendTarget::Alias(alias)
+                    } else {
+                        let Ok(dreamvm_term::DecodedExecutionWord::LocalPid { id, serial }) =
+                            decoded
+                        else {
+                            unreachable!("the qualified non-alias retains its original PID fields")
                         };
-                        self.scratch_send_pid = Some(pid);
+                        let domain = ctx.services.identity_domain();
+                        let rebound = self
+                            .scratch_send_pid
+                            .as_mut()
+                            .is_some_and(|pid| pid.rebind_internal_in_domain(domain, id, serial));
+                        if !rebound {
+                            let Some(pid) = Pid::try_from_internal_domain(domain, id, serial)
+                            else {
+                                return Ok(executed);
+                            };
+                            self.scratch_send_pid = Some(pid);
+                        }
+                        dreamvm_process::FittingOwnerLocalSendTarget::Pid(
+                            self.scratch_send_pid
+                                .as_ref()
+                                .expect("the qualified PID is rebound"),
+                        )
+                    };
+                    let (outcome, copy_debit) = ctx
+                        .resident_ops
+                        .try_fitting_owner_local_send_with_scope(scope, target, msg_word, false);
+                    #[cfg(feature = "test-observability")]
+                    if alias.is_some()
+                        && copy_debit.is_some()
+                        && matches!(
+                            outcome,
+                            dreamvm_process::FittingOwnerLocalEffectResult::Published
+                                | dreamvm_process::FittingOwnerLocalEffectResult::PublishedStop
+                        )
+                    {
+                        dispatch_observation::note_packed_alias_send();
                     }
-                    let pid_ref = self
-                        .scratch_send_pid
-                        .as_ref()
-                        .expect("populated scratch_send_pid above");
-                    let (outcome, copy_debit) =
-                        ctx.resident_ops.try_fitting_owner_local_send_with_scope(
-                            scope,
-                            dreamvm_process::FittingOwnerLocalSendTarget::Pid(pid_ref),
-                            msg_word,
-                            false,
-                        );
                     match (outcome, copy_debit) {
                         (dreamvm_process::FittingOwnerLocalEffectResult::Miss, None) => {
                             return Ok(executed);

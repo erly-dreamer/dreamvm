@@ -85,6 +85,12 @@ Ordinary same-module calls, epoch-qualified cross-module export calls,
 current-generation local closure calls, and returns execute inside budget only
 while live trace/debugger controls, saved-call work, code-publication
 suspension, and native obligations permit.
+Untraced send opcodes qualify ordinary alias references under the same heap
+loan as PID destinations, then call the existing fitting send transaction.
+The receiver still resolves live alias policy in original signal order;
+magic references, traced sends and refused effects retain ordinary dispatch.
+The original send generation, result, copy debit and virtual reduction charge
+commit once at that source.
 Exact canonical monitor and demonitor non-tail imports may invoke their
 existing call owner, BIF body and fitting result through that same physical
 heap loan. Their resolved import hint retains the original provider or Port
@@ -215,6 +221,10 @@ delegate argument decisions to the subsystem that owns the behavior. Atom admiss
 canonical process providers. Local calls to registered public native entries
 use ordinary tracing, exact generation, arguments and return frames; private
 NIF registrations bind actual `nif_start` instructions.
+
+Binding a BIF operand to its activated code literal adds no BEAM reduction
+charge, just as a Move from that literal does not. The original instruction,
+BIF body and any actual collection keep their independent receipts.
 
 Fixed BIF opcodes qualify their lowered provider index and arity. A stale index
 is refused rather than silently resolved as a different provider. Guard errors

@@ -13,6 +13,8 @@ pub struct DispatchCounts {
     pub packed_instructions: u64,
     /// Canonical relationship calls invoked through an existing packed heap loan.
     pub scoped_relationship_calls: u64,
+    /// Alias sends committed through the existing packed heap loan.
+    pub packed_alias_sends: u64,
     /// Instructions whose prologue ran the per-instruction gate checks.
     pub gate_checks: u64,
     /// Original instruction-step cap stops before their source executes.
@@ -28,6 +30,7 @@ thread_local! {
             instructions: 0,
             packed_instructions: 0,
             scoped_relationship_calls: 0,
+            packed_alias_sends: 0,
             gate_checks: 0,
             step_cap_stops: 0,
             construction_requests: 0,
@@ -66,6 +69,14 @@ pub(crate) fn note_scoped_relationship_call() {
     COUNTS.with(|counts| {
         let mut value = counts.get();
         value.scoped_relationship_calls += 1;
+        counts.set(value);
+    });
+}
+
+pub(crate) fn note_packed_alias_send() {
+    COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.packed_alias_sends += 1;
         counts.set(value);
     });
 }
