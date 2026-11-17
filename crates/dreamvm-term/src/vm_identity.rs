@@ -1565,10 +1565,20 @@ fn next_local_ext_seed() -> u32 {
     LOCAL_EXT_PROCESS_SECRET.wrapping_add(ordinal.wrapping_mul(0x9e37_79b9))
 }
 
-#[derive(Default)]
 struct BuiltinResourceMagicTable {
+    sweep_threshold: usize,
     by_ref: HashMap<[u32; 3], (std::sync::Weak<dyn crate::ErasedResource>, &'static str)>,
     by_ptr: HashMap<usize, ([u32; 3], std::sync::Weak<dyn crate::ErasedResource>)>,
+}
+
+impl Default for BuiltinResourceMagicTable {
+    fn default() -> Self {
+        Self {
+            by_ref: HashMap::new(),
+            by_ptr: HashMap::new(),
+            sweep_threshold: 64,
+        }
+    }
 }
 
 struct VmIdentityState {
@@ -1787,9 +1797,10 @@ impl VmIdentityDomain {
         resource: &crate::ResourceRef,
     ) -> Result<Ref, VmIdentityError> {
         let mut table = lock_unpoisoned(&self.0.builtin_resource_magic);
-        if table.by_ref.len() >= 64 {
+        if table.by_ref.len() >= table.sweep_threshold {
             table.by_ref.retain(|_, (weak, _)| weak.strong_count() > 0);
             table.by_ptr.retain(|_, (_, weak)| weak.strong_count() > 0);
+            table.sweep_threshold = table.by_ref.len().saturating_mul(2).max(64);
         }
         let ptr_addr = resource.raw_ptr_address();
         if let Some((words, weak)) = table.by_ptr.get(&ptr_addr) {
@@ -2890,6 +2901,56 @@ impl std::error::Error for TermDomainOwnerClaimRejection {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builtin_resource_magic_sweeps_grow_with_live_entries_and_reclaim_dead_entries() {
+        struct Payload;
+        impl crate::ErasedResource for Payload {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            fn force_close(&self) {}
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        let vm = VmIdentityDomain::new();
+        let mut resources = Vec::new();
+        for _ in 0..256 {
+            let resource = crate::ResourceRef::from_erased(std::sync::Arc::new(Payload), "payload");
+            let candidate =
+                crate::identity::magic_ref_counter_words(crate::identity::next_ref_counter());
+            let reference = vm
+                .mint_or_reuse_builtin_resource_magic_ref(candidate, &resource)
+                .unwrap();
+            assert_eq!(
+                vm.mint_or_reuse_builtin_resource_magic_ref(candidate, &resource)
+                    .unwrap(),
+                reference
+            );
+            resources.push(resource);
+        }
+        {
+            let table = lock_unpoisoned(&vm.0.builtin_resource_magic);
+            assert_eq!(table.by_ref.len(), 256);
+            assert_eq!(table.sweep_threshold, 512);
+        }
+        resources.truncate(1);
+        // Reach the next sweep with fresh live resources. Dead weak entries
+        // retire while the surviving resource keeps its original identity.
+        for _ in 0..257 {
+            let resource = crate::ResourceRef::from_erased(std::sync::Arc::new(Payload), "payload");
+            let candidate =
+                crate::identity::magic_ref_counter_words(crate::identity::next_ref_counter());
+            vm.mint_or_reuse_builtin_resource_magic_ref(candidate, &resource)
+                .unwrap();
+            resources.push(resource);
+        }
+        let table = lock_unpoisoned(&vm.0.builtin_resource_magic);
+        assert_eq!(table.by_ref.len(), resources.len());
+        assert_eq!(table.by_ptr.len(), resources.len());
+        assert_eq!(table.sweep_threshold, 514);
+    }
 
     #[test]
     fn boot_init_projection_retains_first_identity_and_original_fun_anchor() {

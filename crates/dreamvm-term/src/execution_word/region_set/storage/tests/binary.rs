@@ -3,6 +3,51 @@
 use super::*;
 
 #[test]
+fn retained_heap_binary_cursor_keeps_payload_for_rollback_and_retry() {
+    let domain = Domain::new();
+    let mut owner = RegionSetOwner::new_with_capacity(&domain.lease, 128, 4).unwrap();
+    let mut bytes = vec![0x73; 1024];
+    let pointer = bytes.as_ptr();
+    let retained = RetainedBinaryRange::try_from_prepared_bytes_in_place(&mut bytes).unwrap();
+    let mut state = RegionSetSegmentState::default();
+    let root = {
+        let mut segment = owner.open_segment(&mut state);
+        let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+        assert!(cursor.ensure_capacity(usize::MAX, 1).is_err());
+        assert!(matches!(
+            cursor.ensure_capacity(6, usize::MAX),
+            Err(YoungAllocError::OutOfSpace { .. })
+        ));
+        let first = cursor.alloc_retained_heap_binary(&retained).unwrap();
+        cursor
+            .with_term_ref(first, |term| {
+                term.with_binary_bytes(|bytes| assert_eq!(bytes.as_ptr(), pointer))
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        drop(cursor);
+        assert_eq!(retained.bytes().as_ptr(), pointer);
+        let mut cursor = segment.open_young_cursor().unwrap().unwrap();
+        let root = cursor.alloc_retained_heap_binary(&retained).unwrap();
+        assert_eq!(cursor.allocation_report().allocation_words, 8);
+        cursor.commit().unwrap();
+        root
+    };
+    owner
+        .with_owner_term_ref(root, |term| {
+            term.with_binary_bytes(|bytes| {
+                assert_eq!(bytes.as_ptr(), pointer);
+                assert_eq!(bytes, &[0x73; 1024]);
+            })
+            .unwrap()
+            .unwrap();
+        })
+        .unwrap();
+    assert_heap_stock_matches_census(&owner);
+}
+
+#[test]
 fn retained_binary_input_survives_collection_and_source_close() {
     let domain = Domain::new();
     for len in [0_usize, 2, 64, 65, 1024] {

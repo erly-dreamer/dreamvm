@@ -1175,6 +1175,60 @@ impl<'seg> YoungCursor<'seg> {
         self.alloc_heap_bitstring(bytes, bit_len)
     }
 
+    /// Check the complete direct and cold extent before withdrawing host input.
+    /// No capacity is consumed; the exclusive cursor prevents intervening writes.
+    /// # Errors
+    /// Rejects an incomplete compound or insufficient current tail capacity.
+    pub fn ensure_capacity(
+        &self,
+        young_words: usize,
+        cold_seats: usize,
+    ) -> Result<(), YoungAllocError> {
+        if self.compound_incomplete {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        }
+        let core = self.core();
+        let end = core
+            .descriptor
+            .young_len
+            .checked_add(young_words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let available =
+            core.free_cold_slots.len() + (core.descriptor.cold_capacity - core.cold.len());
+        if end > self.young_limit || cold_seats > available {
+            return Err(YoungAllocError::OutOfSpace {
+                needed_words: end - self.initial.young_len,
+            });
+        }
+        Ok(())
+    }
+
+    /// Install immutable retained bytes without copying the payload allocation.
+    /// The caller retains the range for fallback if this transaction rolls back.
+    /// Small ranges follow the ordinary inline copy rule.
+    /// # Errors
+    /// Rejects capacity, backing admission or accounting overflow.
+    pub fn alloc_retained_heap_binary(
+        &mut self,
+        range: &RetainedBinaryRange,
+    ) -> Result<ExecutionWord, YoungAllocError> {
+        if range.bit_len <= BINARY_INLINE_BITS_LIMIT {
+            return self.alloc_heap_bitstring(range.bytes(), range.bit_len);
+        }
+        self.ensure_capacity(6, 1)?;
+        let PreparedResidentBinaryMatchBacking::Leased {
+            descriptor,
+            bit_start,
+        } = &range.source.backing
+        else {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+        };
+        let start = bit_start
+            .checked_add(range.bit_start)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        self.alloc_heap_binary_lease(range.bit_len, start, descriptor.owner().clone_exact())
+    }
+
     /// Append coordinates for a cohort of byte-aligned inline binaries.
     ///
     /// Each input is at most 64 bytes. The producer supplies its measured count
@@ -1388,6 +1442,15 @@ impl<'seg> YoungCursor<'seg> {
         }
         let lease = BinaryOwnerLease::try_from_prepared_bytes(owned)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.alloc_heap_binary_lease(bit_len, 0, lease)
+    }
+
+    fn alloc_heap_binary_lease(
+        &mut self,
+        bit_len: u64,
+        bit_start: u64,
+        lease: BinaryOwnerLease,
+    ) -> Result<ExecutionWord, YoungAllocError> {
         // From the first cold mutation through its complete public window,
         // a caught error must not authorize publication of a private BinRef.
         self.compound_incomplete = true;
@@ -1405,7 +1468,7 @@ impl<'seg> YoungCursor<'seg> {
                 .get(),
             _ => unreachable!("the new lease has a cold seat"),
         };
-        let result = self.alloc_leased_binary_window(bit_len, 0, word, generation)?;
+        let result = self.alloc_leased_binary_window(bit_len, bit_start, word, generation)?;
         self.compound_incomplete = false;
         Ok(result)
     }

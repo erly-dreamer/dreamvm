@@ -201,6 +201,14 @@ sibling links. Constructed documents retain indexed child access, and public
 random child projection remains unchanged. Stable key sorting, last-duplicate
 selection and iterative task order are unchanged.
 
+Owned binary returns preflight their complete cursor extent before moving
+large buffers into retained backing. A binary pair includes both payloads and
+its tuple in that check. Refused words or cold seats preserve the original
+buffers; later refusal preserves the same retained backing for prepared-binary
+fallback. Accepted large results share the original allocation, while values
+through 64 bytes copy inline. `return_inline_binary` carries bounded bytes in
+the writer itself, avoiding a temporary payload vector on a fitting return.
+
 ## BEAM behavior
 
 `BifArgs` holds the exact evaluated argument cohort. `TermRef` equality,

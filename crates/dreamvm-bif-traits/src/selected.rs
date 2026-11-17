@@ -2398,13 +2398,91 @@ impl NativeYoungCursorWriter for OwnedBigIntYoungCursorWriter {
     }
 }
 
+struct InlineBinaryYoungCursorWriter {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl NativeYoungCursorWriter for InlineBinaryYoungCursorWriter {
+    fn capacity_hint(&self) -> (usize, usize) {
+        (3 + self.len.div_ceil(8), 0)
+    }
+
+    fn write(
+        &mut self,
+        ctx: &mut NativeYoungCursorContext<'_, '_>,
+    ) -> Result<NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
+        let word = ctx.cursor.alloc_heap_binary(&self.bytes[..self.len])?;
+        Ok(NativeYoungCursorOutcome::Return {
+            word,
+            extra_reductions: 0,
+        })
+    }
+
+    fn into_fallback(self: Box<Self>) -> NativeYoungCursorFallback {
+        Box::new(OwnedBinaryYoungCursorWriter {
+            bytes: Some(self.bytes[..self.len].to_vec()),
+            retained: None,
+        })
+        .into_fallback()
+    }
+}
+
+fn prepare_binary_return(
+    bytes: &mut Option<Vec<u8>>,
+    retained: &mut Option<dreamvm_term::RetainedBinaryRange>,
+) -> Result<(), dreamvm_term::YoungAllocError> {
+    if let Some(buffer) = bytes.as_mut()
+        && buffer.len() > 64
+    {
+        *retained =
+            Some(dreamvm_term::RetainedBinaryRange::try_from_prepared_bytes_in_place(buffer)?);
+        *bytes = None;
+    }
+    Ok(())
+}
+
+fn write_binary_return(
+    cursor: &mut dreamvm_term::YoungCursor<'_>,
+    bytes: &Option<Vec<u8>>,
+    retained: &Option<dreamvm_term::RetainedBinaryRange>,
+) -> Result<dreamvm_term::ExecutionWord, dreamvm_term::YoungAllocError> {
+    if let Some(range) = retained {
+        cursor.alloc_retained_heap_binary(range)
+    } else {
+        cursor.alloc_heap_binary(
+            bytes
+                .as_ref()
+                .expect("an unprepared binary retains its bytes"),
+        )
+    }
+}
+
+fn build_binary_return<'build>(
+    builder: &mut TermBuilder<'build>,
+    bytes: Option<Vec<u8>>,
+    retained: Option<dreamvm_term::RetainedBinaryRange>,
+) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    if let Some(range) = retained {
+        builder.prepared_binary_bytes(&range)
+    } else {
+        builder.binary(OwnedBinaryBytes::from_vec(
+            bytes.expect("binary return retains its input"),
+        ))
+    }
+}
+
 struct OwnedBinaryYoungCursorWriter {
     bytes: Option<Vec<u8>>,
+    retained: Option<dreamvm_term::RetainedBinaryRange>,
 }
 
 impl NativeYoungCursorWriter for OwnedBinaryYoungCursorWriter {
     fn capacity_hint(&self) -> (usize, usize) {
-        let len = self.bytes.as_ref().map_or(0, Vec::len);
+        let len = self.retained.as_ref().map_or_else(
+            || self.bytes.as_ref().map_or(0, Vec::len),
+            |range| range.bytes().len(),
+        );
         if len <= 64 {
             (3 + len.div_ceil(8), 0)
         } else {
@@ -2416,12 +2494,10 @@ impl NativeYoungCursorWriter for OwnedBinaryYoungCursorWriter {
         &mut self,
         ctx: &mut NativeYoungCursorContext<'_, '_>,
     ) -> Result<NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
-        let Some(bytes) = self.bytes.as_ref() else {
-            return Ok(NativeYoungCursorOutcome::Fallback);
-        };
-        // Keep the source until the complete cursor transaction commits. Even
-        // a late cold-seat or tuple refusal must retain a usable fallback.
-        let word = ctx.cursor.alloc_heap_binary(bytes)?;
+        let (words, cold) = self.capacity_hint();
+        ctx.cursor.ensure_capacity(words, cold)?;
+        prepare_binary_return(&mut self.bytes, &mut self.retained)?;
+        let word = write_binary_return(ctx.cursor, &self.bytes, &self.retained)?;
         Ok(NativeYoungCursorOutcome::Return {
             word,
             extra_reductions: 0,
@@ -2429,11 +2505,8 @@ impl NativeYoungCursorWriter for OwnedBinaryYoungCursorWriter {
     }
 
     fn into_fallback(mut self: Box<Self>) -> NativeYoungCursorFallback {
-        let Some(bytes) = self.bytes.take() else {
-            return NativeYoungCursorFallback::Exception(ExceptionSpec::SystemLimit);
-        };
         match PreparedTermBuildPlan::build(0, |builder, _| {
-            let value = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
+            let value = build_binary_return(builder, self.bytes.take(), self.retained.take())?;
             builder.select_result(value)
         }) {
             Ok(plan) => NativeYoungCursorFallback::Build(plan),
@@ -2448,6 +2521,8 @@ impl NativeYoungCursorWriter for OwnedBinaryYoungCursorWriter {
 struct OwnedBinaryPairYoungCursorWriter {
     first: Option<Vec<u8>>,
     second: Option<Vec<u8>>,
+    retained_first: Option<dreamvm_term::RetainedBinaryRange>,
+    retained_second: Option<dreamvm_term::RetainedBinaryRange>,
 }
 
 impl NativeYoungCursorWriter for OwnedBinaryPairYoungCursorWriter {
@@ -2459,8 +2534,14 @@ impl NativeYoungCursorWriter for OwnedBinaryPairYoungCursorWriter {
                 (6, 1)
             }
         };
-        let (w1, c1) = bin_cost(self.first.as_ref().map_or(0, Vec::len));
-        let (w2, c2) = bin_cost(self.second.as_ref().map_or(0, Vec::len));
+        let (w1, c1) = bin_cost(self.retained_first.as_ref().map_or_else(
+            || self.first.as_ref().map_or(0, Vec::len),
+            |range| range.bytes().len(),
+        ));
+        let (w2, c2) = bin_cost(self.retained_second.as_ref().map_or_else(
+            || self.second.as_ref().map_or(0, Vec::len),
+            |range| range.bytes().len(),
+        ));
         (w1 + w2 + 3, c1 + c2)
     }
 
@@ -2468,11 +2549,12 @@ impl NativeYoungCursorWriter for OwnedBinaryPairYoungCursorWriter {
         &mut self,
         ctx: &mut NativeYoungCursorContext<'_, '_>,
     ) -> Result<NativeYoungCursorOutcome, dreamvm_term::YoungAllocError> {
-        let (Some(first), Some(second)) = (self.first.as_ref(), self.second.as_ref()) else {
-            return Ok(NativeYoungCursorOutcome::Fallback);
-        };
-        let w1 = ctx.cursor.alloc_heap_binary(first)?;
-        let w2 = ctx.cursor.alloc_heap_binary(second)?;
+        let (words, cold) = self.capacity_hint();
+        ctx.cursor.ensure_capacity(words, cold)?;
+        prepare_binary_return(&mut self.first, &mut self.retained_first)?;
+        prepare_binary_return(&mut self.second, &mut self.retained_second)?;
+        let w1 = write_binary_return(ctx.cursor, &self.first, &self.retained_first)?;
+        let w2 = write_binary_return(ctx.cursor, &self.second, &self.retained_second)?;
         let tuple = ctx.cursor.alloc_tuple_from_slice(&[w1, w2])?;
         Ok(NativeYoungCursorOutcome::Return {
             word: tuple,
@@ -2481,12 +2563,11 @@ impl NativeYoungCursorWriter for OwnedBinaryPairYoungCursorWriter {
     }
 
     fn into_fallback(mut self: Box<Self>) -> NativeYoungCursorFallback {
-        let (Some(first), Some(second)) = (self.first.take(), self.second.take()) else {
-            return NativeYoungCursorFallback::Exception(ExceptionSpec::SystemLimit);
-        };
         match PreparedTermBuildPlan::build(0, |builder, _| {
-            let first = builder.binary(OwnedBinaryBytes::from_vec(first))?;
-            let second = builder.binary(OwnedBinaryBytes::from_vec(second))?;
+            let first =
+                build_binary_return(builder, self.first.take(), self.retained_first.take())?;
+            let second =
+                build_binary_return(builder, self.second.take(), self.retained_second.take())?;
             let pair = builder.tuple(&[first, second])?;
             builder.select_result(pair)
         }) {
@@ -3325,6 +3406,38 @@ impl<'call> NativeCall<'call> {
         })
     }
 
+    /// Install a binary through 64 bytes without allocating a payload vector
+    /// on a fitting young-cursor return. Refused capacity keeps ordinary build
+    /// fallback and call-brand validation.
+    /// # Errors
+    /// Returns the same installation errors as [`Self::return_built`], or a
+    /// capacity rejection when the input exceeds the inline binary limit.
+    #[doc(hidden)]
+    pub fn return_inline_binary(
+        &mut self,
+        args: BifArgs<'call>,
+        bytes: &[u8],
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        if bytes.len() > 64 {
+            return Err(NativeCallInstallRejection::Build(
+                RegionSetTermBuildRejection::Capacity,
+            ));
+        }
+        if self.backend.supports_young_cursor() {
+            if let Some(outcome) = self.try_return_young_cursor(args, || {
+                let mut storage = [0; 64];
+                storage[..bytes.len()].copy_from_slice(bytes);
+                Box::new(InlineBinaryYoungCursorWriter {
+                    bytes: storage,
+                    len: bytes.len(),
+                })
+            })? {
+                return Ok(outcome);
+            }
+        }
+        self.return_binary(args, bytes.to_vec())
+    }
+
     /// Build and install one whole-byte binary as the synchronous result.
     ///
     /// # Errors
@@ -3341,6 +3454,7 @@ impl<'call> NativeCall<'call> {
             if let Some(outcome) = self.try_return_young_cursor(args, || {
                 Box::new(OwnedBinaryYoungCursorWriter {
                     bytes: bytes_opt.take(),
+                    retained: None,
                 })
             })? {
                 return Ok(outcome);
@@ -3380,6 +3494,8 @@ impl<'call> NativeCall<'call> {
                 Box::new(OwnedBinaryPairYoungCursorWriter {
                     first: Some(first),
                     second: Some(second),
+                    retained_first: None,
+                    retained_second: None,
                 })
             })? {
                 return Ok(outcome);
@@ -3950,6 +4066,8 @@ mod tests {
         let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
         let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
         for lengths in [
+            vec![0],
+            vec![32],
             vec![64],
             vec![65],
             vec![64, 64],
@@ -3957,27 +4075,32 @@ mod tests {
             vec![64, 65],
             vec![65, 64],
         ] {
-            for exhaust in [false, true] {
+            for refusal in 0..5 {
                 let mut backend = CursorCall::default();
                 let expected: Vec<Vec<u8>> = lengths
                     .iter()
                     .enumerate()
                     .map(|(i, &len)| vec![i as u8 + 17; len])
                     .collect();
+                let buffers = expected.clone();
+                let pointers: Vec<_> = buffers.iter().map(|bytes| bytes.as_ptr()).collect();
                 {
                     let brand = NativeCallBrand::new();
                     let scope = TermScope::from_backend(&brand, &EmptyArgs);
                     let args = BifArgs::from_scope(scope);
                     let mut call = NativeCall::from_backend(&brand, &mut backend);
-                    if expected.len() == 1 {
-                        call.return_binary(args, expected[0].clone()).unwrap();
+                    let mut buffers = buffers.into_iter();
+                    let first = buffers.next().unwrap();
+                    if let Some(second) = buffers.next() {
+                        call.return_binary_pair(args, first, second).unwrap();
+                    } else if first.len() == 32 {
+                        call.return_inline_binary(args, &first).unwrap();
                     } else {
-                        call.return_binary_pair(args, expected[0].clone(), expected[1].clone())
-                            .unwrap();
+                        call.return_binary(args, first).unwrap();
                     }
                 }
                 let mut writer = backend.writer.take().unwrap();
-                let mut owner = RegionSetOwner::new_with_capacity(&lease, 512, 64).unwrap();
+                let mut owner = RegionSetOwner::new_with_capacity(&lease, 4096, 64).unwrap();
                 let nil = owner.nil_word();
                 let empty_tuple = owner.empty_tuple_word();
                 let mut state = RegionSetSegmentState::default();
@@ -3989,14 +4112,34 @@ mod tests {
                 }
                 drop(cursor);
                 let mut cursor = segment.open_young_cursor().unwrap().unwrap();
-                if exhaust {
+                if matches!(refusal, 1 | 2) {
                     // Leave enough room for both binary payloads, but refuse
                     // the final pair tuple after those allocations succeed.
-                    let leave = writer.capacity_hint().0.saturating_sub(2);
+                    let leave = if refusal == 1 {
+                        writer.capacity_hint().0.saturating_sub(2)
+                    } else {
+                        writer.capacity_hint().0.saturating_sub(1).min(7)
+                    };
                     for _ in 0..(available - leave).div_ceil(2) {
                         cursor.alloc_cons(nil, nil).unwrap();
                     }
                 }
+                if refusal >= 3 {
+                    let mut cold_count = 0;
+                    while cursor.alloc_heap_binary(&[0; 65]).is_ok() {
+                        cold_count += 1;
+                    }
+                    drop(cursor);
+                    cursor = segment.open_young_cursor().unwrap().unwrap();
+                    let leave = usize::from(refusal == 4);
+                    for _ in 0..cold_count - leave {
+                        cursor.alloc_heap_binary(&[0; 65]).unwrap();
+                    }
+                }
+                let needs_cold = writer.capacity_hint().1;
+                let exhaust = matches!(refusal, 1 | 2)
+                    || (refusal == 3 && needs_cold > 0)
+                    || (refusal == 4 && needs_cold > 1);
                 let mut intern = |_: &str| -> Result<
                     dreamvm_term::AtomIndex,
                     RegionSetTermBuildRejection,
@@ -4057,7 +4200,12 @@ mod tests {
                     owner
                         .with_term_ref(&lease, binary, |value| {
                             value
-                                .with_binary_bytes(|actual| assert_eq!(actual, bytes))
+                                .with_binary_bytes(|actual| {
+                                    assert_eq!(actual, bytes);
+                                    if bytes.len() > 64 {
+                                        assert_eq!(actual.as_ptr(), pointers[index]);
+                                    }
+                                })
                                 .unwrap()
                                 .unwrap();
                         })

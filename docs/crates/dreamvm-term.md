@@ -387,7 +387,9 @@ Parent and sibling work and the original source remain under the same cursor.
 `ResourceRef`, `MagicPayload` and native resource binary leases retain typed
 payloads without exporting execution-word authority. OTP resource emulations
 use magic-reference shells with ordinary reference semantics and weak same-VM
-recovery while retaining the actual resource allocation. `MagicPayload`
+recovery while retaining the actual resource allocation. The weak builtin-resource
+registry sweeps at a geometric live-entry threshold, retaining identity reuse
+without scanning the complete table on every resource birth. `MagicPayload`
 contains a panic from its final destructor and forgets the panic payload; it
 cannot retry destruction. A separately returned `Arc` has ordinary Rust
 ownership. Terminal cleanup contains each independent role and continues after
@@ -628,8 +630,13 @@ their original growable vector. Both use the same segment and padding writer.
 A prepared owned output can move directly into the cursor's ordinary lease and
 window publication without another payload vector. Completed buffers can also
 admit a retained owner before withdrawing their vector, then lend it to ordinary
-binary result recipes across allocation refusal. Small results follow the inline
-rule; larger results keep that original allocation through plan retries. Only the owner publishes a binary or bitstring. Semantic size limits
+binary result recipes across allocation refusal. Native return writers check
+the complete result's direct and cold extent before withdrawing any buffer,
+including both binaries and the enclosing tuple for a pair. The cursor installs
+large retained buffers without copying, and rollback leaves their original
+backing available to the ordinary prepared-binary fallback. Small results
+follow the inline rule; larger results keep that original allocation through
+plan retries. Only the owner publishes a binary or bitstring. Semantic size limits
 remain distinct from recoverable host allocation failure; oversized results
 can reject before host output reservation and face the same limit at final
 publication.
