@@ -6469,6 +6469,7 @@ impl ResidentStore {
     #[cfg(all(feature = "beam", not(feature = "fault-inject")))]
     pub(crate) fn finish_ordinary_beam_signal_service(
         &mut self,
+        state: &ProcessState,
         pid: &Pid,
         progress: &mut bool,
     ) -> Result<Option<u32>, ResidentSeatError> {
@@ -6476,13 +6477,28 @@ impl ResidentStore {
             return Ok(None);
         };
         let body = lease.body();
+        let scalar = body.process.inbox.has_single_selected_scalar_relationship();
+        let alias = !scalar
+            && body.process.resident_signal_fold_request().is_none()
+            && body
+                .process
+                .inbox
+                .single_selected_alias_reference()
+                .is_some_and(|alias| {
+                    body.process.flags.effective_trace_flags() & dreamvm_trace::flags::TRACE_RECEIVE
+                        == 0
+                        && !body.process.rare_opt().is_some_and(|rare| {
+                            rare.alias_monitors_out.get(alias)
+                                == Some(&dreamvm_process::AliasMonitorMode::ReplyDemonitor)
+                        })
+                        && state.resolve_alias(alias).as_ref() == Some(pid)
+                });
         if body.ordinary_beam_signal_wakeup(true).is_none()
             || !body
                 .pending_service
                 .is_some_and(|service| service.kind == PendingResidentServiceKind::General)
             || body.process.receive_timed_out.is_some()
-            || (body.process.has_pending_signals()
-                && !body.process.inbox.has_single_selected_scalar_relationship())
+            || (body.process.has_pending_signals() && !(scalar || alias))
         {
             lease.restore_origin()?;
             return Ok(None);
@@ -6528,12 +6544,48 @@ impl ResidentStore {
                         resident.begin_control_signal_fetch();
                         control_fetch = true;
                     }
-                    if resident
-                        .process_mut()
-                        .try_fold_selected_scalar_relationship(false)
-                        != Ok(true)
-                    {
-                        return None;
+                    if scalar {
+                        if resident
+                            .process_mut()
+                            .try_fold_selected_scalar_relationship(false)
+                            != Ok(true)
+                        {
+                            return None;
+                        }
+                    } else {
+                        let process = resident.process_mut();
+                        let dreamvm_process::ResidentSignalFoldAdmission::Accepted(request) =
+                            process.admit_next_resident_signal_fold(false)
+                        else {
+                            return None;
+                        };
+                        let Ok(dreamvm_process::ResidentSignalFoldSnapshot::AliasMessage {
+                            alias,
+                            ..
+                        }) = process.resident_signal_fold_snapshot(request)
+                        else {
+                            return None;
+                        };
+                        // Recheck at the canonical fold decision point. A stale
+                        // source remains in its holder for off-loan retirement.
+                        if state.resolve_alias(&alias).as_ref() != Some(pid) {
+                            return None;
+                        }
+                        let Ok(message) = process.resident_signal_fold_alias_message_word(request)
+                        else {
+                            return None;
+                        };
+                        let Ok(publication) = process
+                            .reserve_resident_signal_fold_message_publication(request, false, None)
+                        else {
+                            return None;
+                        };
+                        // Share the live receiver transaction, including its
+                        // token, Fragment span, placement and publication epoch.
+                        let units =
+                            process.publish_resident_signal_fold(request, publication, message);
+                        process.add_signal_count_units(2 + units);
+                        state.consume_selected_reply_alias(&alias, pid);
                     }
                     folded = true;
                     resident
@@ -6548,7 +6600,7 @@ impl ResidentStore {
                             .refresh_receive_candidate_after_self_signal_drain(
                                 &mut resident.process_mut().inbox,
                             )
-                            .expect("ordinary scalar service preserves its original receive seat");
+                            .expect("ordinary signal service preserves its original receive seat");
                         resident.complete_required_inbox_prefix();
                     }
                 }
@@ -17174,7 +17226,7 @@ mod tests {
             assert_eq!(
                 fixture
                     .store
-                    .finish_ordinary_beam_signal_service(&pid, &mut progress)
+                    .finish_ordinary_beam_signal_service(&fixture.table, &pid, &mut progress)
                     .unwrap(),
                 Some(expected)
             );
@@ -17200,7 +17252,7 @@ mod tests {
             assert_eq!(
                 fixture
                     .store
-                    .finish_ordinary_beam_signal_service(&pid, &mut progress)
+                    .finish_ordinary_beam_signal_service(&fixture.table, &pid, &mut progress)
                     .unwrap(),
                 Some(0)
             );
@@ -17253,7 +17305,7 @@ mod tests {
         assert_eq!(
             fixture
                 .store
-                .finish_ordinary_beam_signal_service(&pid, &mut progress)
+                .finish_ordinary_beam_signal_service(&fixture.table, &pid, &mut progress)
                 .unwrap(),
             None
         );

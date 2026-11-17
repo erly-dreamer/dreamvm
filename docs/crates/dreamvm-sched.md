@@ -51,13 +51,19 @@ incidents remain with that boundary. Priority and trace work retain their
 original paths. New BEAM signal folds run before unrelated native service
 probes; trace holders and retained fold retries preserve their original order.
 Ordinary General Service with an empty guarded ingress and at most one scalar
-relationship can complete fetch, fold, receipt and wake under one lease. It
+relationship or ordinary live alias reply can complete fetch, fold, receipt
+and wake under one lease. It
 uses the same ordinary qualification, signal budget and prefix completion;
 message-only wake creates no fetch debit. Other controls, retained work and
 fired receive deadlines retain the full service path. An already queued owner
 keeps its original position, and the caller retires its original Service
 observation after completion. Fault-injection builds retain the split wake
 path so the status-to-queue race seam stays observable.
+Alias completion resolves the original registry at the receiver and uses the
+same reserved publication as the general fold, including token, Fragment,
+placement and epoch custody. Priority, receive tracing, owned recipes and
+reply-demonitor policy keep their existing consumers. Stale aliases keep
+owning retirement outside the resident and heap loans.
 Once Action has installed the accepted cohort, its General Service attempts
 this completion before repeating intake. A retained kernel trace batch keeps
 its original service even after its Process holder has retired. A declined

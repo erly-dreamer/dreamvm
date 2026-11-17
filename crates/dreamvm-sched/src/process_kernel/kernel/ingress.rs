@@ -3137,6 +3137,124 @@ mod self_signal_drain_tests {
         assert!(!scheduler.kernel.has_required_inbox_prefix(&pid));
     }
 
+    #[cfg(not(feature = "fault-inject"))]
+    #[test]
+    fn ordinary_alias_service_preserves_live_payload_and_stale_fallback() {
+        for (live, prior_units, expected) in
+            [(false, 0, None), (true, 1, Some(1)), (true, 2, Some(2))]
+        {
+            let (mut scheduler, pid) = receiver();
+            let alias = scheduler.kernel.state.mint_ref();
+            assert!(
+                scheduler
+                    .kernel
+                    .state
+                    .insert_alias(alias.clone(), pid.clone())
+            );
+            let small = {
+                let term_lease = scheduler.kernel.state.term_domain_lease();
+                let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+                let small = lease
+                    .with_active_beam(|scope| {
+                        let (_, heap, _, _) = scope.into_parts();
+                        heap.try_detach_portable_small_message(term_lease, heap.small(73).unwrap())
+                            .unwrap()
+                    })
+                    .unwrap();
+                lease.restore_origin().unwrap();
+                small
+            };
+            let recipe =
+                dreamvm_process::ResidentSignalPublicationRecipe::from_portable_small_alias(
+                    alias.clone(),
+                    small,
+                    dreamvm_resources::SelectedMessageFrom::Process(pid.clone()),
+                    false,
+                );
+            scheduler.kernel.with_resident_owner(|owner| {
+                let route = owner
+                    .state
+                    .prepare_resident_delivery_route(&pid)
+                    .unwrap()
+                    .unwrap();
+                let delivery = route
+                    .prepare_signal_recipe_recover(recipe)
+                    .unwrap_or_else(|_| panic!("the actual alias recipe prepares"));
+                assert!(matches!(
+                    dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery),
+                    Ok(true)
+                ));
+            });
+            assert!(matches!(
+                scheduler.kernel.drain_selected_resident_staging(&pid, None),
+                ResidentStagedDrainOutcome::SignalBoundary {
+                    retirement_incident: false
+                }
+            ));
+            if !live {
+                assert_eq!(
+                    scheduler.kernel.state.remove_alias(&alias),
+                    Some(pid.clone())
+                );
+            }
+            scheduler.kernel.with_resident_mut(&pid, |process| {
+                process.try_prepare_signal_count_units().unwrap();
+                process.add_signal_count_units(prior_units);
+            });
+            let mut progress = false;
+            let fitted = scheduler
+                .kernel
+                .finish_ordinary_beam_signal_service(&pid, &mut progress)
+                .unwrap();
+            assert_eq!(fitted, expected);
+            assert_eq!(progress, live);
+            if live {
+                assert_eq!(
+                    scheduler.kernel.state.resolve_alias(&alias),
+                    Some(pid.clone())
+                );
+                let mut lease = scheduler.kernel.residents.lease_pid(&pid).unwrap().unwrap();
+                lease
+                    .with_active_beam(|scope| {
+                        let (_, mut heap, _, resident) = scope.into_parts();
+                        let mut seen = false;
+                        resident.process().inbox.visit_inner_message_words(|word| {
+                            assert_eq!(
+                                heap.with_term_ref(word, |value| value.as_small()),
+                                Ok(Some(73))
+                            );
+                            seen = true;
+                        });
+                        assert!(seen, "the original alias payload becomes an inner message");
+                        assert!(!resident.process().has_pending_signals());
+                    })
+                    .unwrap();
+                lease.restore_origin().unwrap();
+            } else {
+                assert_eq!(
+                    scheduler.kernel.with_resident(&pid, |process| process
+                        .resident_signal_fold_request()
+                        .is_none()),
+                    Some(true),
+                    "stale refusal leaves original source retirement to its owning path"
+                );
+                assert!(
+                    scheduler
+                        .kernel
+                        .drain_native_process_signals_without_service(&pid)
+                );
+                assert!(scheduler.kernel.complete_required_inbox_prefix(&pid));
+                assert_eq!(
+                    scheduler.kernel.with_resident(&pid, |process| (
+                        !process.has_pending_signals(),
+                        process.inbox.message_is_empty()
+                    )),
+                    Some((true, true))
+                );
+            }
+        }
+    }
+
     #[test]
     fn required_self_signal_prefix_retains_later_arrival_and_original_claim() {
         let (mut scheduler, pid) = receiver();

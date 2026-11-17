@@ -1183,7 +1183,7 @@ impl Scheduler {
         if self.kernel.has_selected_receive_trace_batch(pid) {
             return false;
         }
-        let Ok(Some(charge)) = self.kernel.residents
+        let Ok(Some(charge)) = self.kernel
             .finish_ordinary_beam_signal_service(pid, progress)
         else {
             return false;

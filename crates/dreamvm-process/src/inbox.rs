@@ -6373,6 +6373,24 @@ impl Inbox {
             )
     }
 
+    /// Borrow the identity of one ordinary resident alias-message control.
+    /// Other controls, retained folds and priority messages stay unselected.
+    #[must_use]
+    #[doc(hidden)]
+    pub fn single_selected_alias_reference(&self) -> Option<&Ref> {
+        if self.signal_count != 1 {
+            return None;
+        }
+        match self.first_signal_from_floor(false)? {
+            Signal::AliasMsg {
+                alias,
+                priority: false,
+                ..
+            } => Some(alias),
+            _ => None,
+        }
+    }
+
     /// Snapshot the next link identity and inherited sessions without consuming it.
     #[doc(hidden)]
     pub fn next_signal_selected_link_source(

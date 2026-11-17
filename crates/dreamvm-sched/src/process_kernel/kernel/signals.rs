@@ -64,6 +64,16 @@ impl From<dreamvm_process::InboxMessageConversionPrepareError>
 }
 
 impl ProcessKernel {
+    #[cfg(all(feature = "beam", not(feature = "fault-inject")))]
+    pub(crate) fn finish_ordinary_beam_signal_service(
+        &mut self,
+        pid: &DreamPid,
+        progress: &mut bool,
+    ) -> Result<Option<u32>, ResidentSeatError> {
+        self.residents
+            .finish_ordinary_beam_signal_service(&self.state, pid, progress)
+    }
+
     #[cfg(feature = "beam")]
     #[allow(
         clippy::result_large_err,
