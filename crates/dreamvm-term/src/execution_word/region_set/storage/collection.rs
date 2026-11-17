@@ -6246,10 +6246,15 @@ fn minor_reachability_totals(
         totals.binary_vheap.old_words = source.core.physical_binary_stock.old_words;
         totals.binary_vheap.old_leases = source.core.physical_binary_stock.old_leases;
     }
-    let mut index = 0;
-    while index < source.descriptor.young_len {
-        let end = direct_object_end(source, DirectSpace::Young, index)?;
-        if marks.young_object_starts[index] != 0 {
+    // The completed trace qualifies these exact live starts. Dead allocation
+    // headers do not contribute to the retained geometry or semantic stock.
+    for (index, mark) in marks.young_object_starts[..source.descriptor.young_len]
+        .iter()
+        .copied()
+        .enumerate()
+    {
+        if mark != 0 {
+            let end = direct_object_end(source, DirectSpace::Young, index)?;
             let survivor = index < source.descriptor.young_survivor_words;
             let age = if survivor {
                 HeapObjectAge::Survivor
@@ -6277,7 +6282,6 @@ fn minor_reachability_totals(
                 direct_object_heap_words_for_minor(source, DirectSpace::Young, index, end)?,
             )?;
         }
-        index = end;
     }
     for &raw_index in &source.core.young_cold_slots {
         let index = raw_index as usize;
@@ -7911,10 +7915,28 @@ impl DirectCollectionPlan {
         destination_by_source_start.resize(source_range.len(), COLLECTION_UNMAPPED);
         reserve_gc_buffer(&mut destination_starts, source_range.len())?;
 
-        let mut source_index = source_range.start;
+        // Range boundaries remain allocation boundaries even when the first
+        // allocation is dead. The trace already validates every marked start.
+        if !source_range.is_empty() {
+            if direct_object_end(source, space, source_range.start)? > source_range.end {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            if source_range.end < live_len
+                && !matches!(
+                    source.start_metadata(space, source_range.end)?.shape,
+                    DirectStartShape::Boxed | DirectStartShape::Cons
+                )
+            {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+        }
         let mut live_objects = 0_usize;
         let mut fragment_words = 0_usize;
-        while source_index < source_range.end {
+        for (local_index, mark) in marks[source_range.clone()].iter().copied().enumerate() {
+            if mark == 0 {
+                continue;
+            }
+            let source_index = source_range.start + local_index;
             let mut start = source.start_metadata(space, source_index)?;
             if !retain_fragment {
                 start.placement = start.placement.after_collection(mode);
@@ -7926,35 +7948,32 @@ impl DirectCollectionPlan {
             let span = end
                 .checked_sub(source_index)
                 .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
-            if marks[source_index] != 0 {
-                if retain_fragment
-                    && (start.placement != HeapObjectPlacement::Fragment
-                        || space != DirectSpace::Young
-                        || source_index < source.descriptor.young_survivor_words)
-                {
-                    return Err(B5RelocationRejection::CandidateReachabilityMismatch);
-                }
-                let destination_index = destination_offset
-                    .checked_add(destination_starts.len())
-                    .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
-                destination_by_source_start[source_index - source_range.start] = destination_index;
-                grow_gc_buffer(&mut live_spans)?;
-                live_spans.push((source_index, end));
-                if start.placement == HeapObjectPlacement::Fragment {
-                    fragment_words = fragment_words
-                        .checked_add(span)
-                        .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
-                }
-                destination_starts.push(start);
-                destination_starts.extend(std::iter::repeat_n(
-                    DirectStartMetadata::heap(DirectStartShape::Interior),
-                    span.saturating_sub(1),
-                ));
-                live_objects = live_objects
-                    .checked_add(1)
+            if retain_fragment
+                && (start.placement != HeapObjectPlacement::Fragment
+                    || space != DirectSpace::Young
+                    || source_index < source.descriptor.young_survivor_words)
+            {
+                return Err(B5RelocationRejection::CandidateReachabilityMismatch);
+            }
+            let destination_index = destination_offset
+                .checked_add(destination_starts.len())
+                .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
+            destination_by_source_start[source_index - source_range.start] = destination_index;
+            grow_gc_buffer(&mut live_spans)?;
+            live_spans.push((source_index, end));
+            if start.placement == HeapObjectPlacement::Fragment {
+                fragment_words = fragment_words
+                    .checked_add(span)
                     .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
             }
-            source_index = end;
+            destination_starts.push(start);
+            destination_starts.extend(std::iter::repeat_n(
+                DirectStartMetadata::heap(DirectStartShape::Interior),
+                span.saturating_sub(1),
+            ));
+            live_objects = live_objects
+                .checked_add(1)
+                .ok_or(B5BuildRejection::InvalidAllocationLayout)?;
         }
         let live_words = destination_starts.len();
         Ok(Self {

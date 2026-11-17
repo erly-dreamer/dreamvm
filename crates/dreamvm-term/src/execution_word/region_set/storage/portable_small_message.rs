@@ -2286,7 +2286,7 @@ mod unit_tests {
             .unwrap();
         let area = cohort.resident_literal_area().unwrap().clone();
         area.enable_admission().unwrap();
-        let selection = cohort.select_role(cohort.roles().get(0).unwrap()).unwrap();
+        let selection = cohort.select_role(cohort.roles().first().unwrap()).unwrap();
         let prepared = crate::ActivatedModuleLiteralSelection::prepare_same_vm_process_module_literal_batch_import(vec![selection], &domain.lease).unwrap();
         let installed = sender
             .install_prepared_same_vm_module_literal_batch(

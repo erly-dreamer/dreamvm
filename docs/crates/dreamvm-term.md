@@ -1021,8 +1021,13 @@ reservation follows the selected Young capacity and promoted extent, without
 a separate large minimum. Later in-place Minor collections keep every existing
 Old address stable.
 
+Moving collection enumerates completed exact-start marks for survivor totals
+and forwarding plans instead of parsing dead allocation headers again. Range
+boundaries, retained spans and semantic stock stay checked; retained Fragment
+allocations have their own marks even when unreachable from a payload root.
+Unmarked dead allocations are reclaimed without inspecting their headers.
 Moving collection retains checked source traversal, forwarding, candidate
-layout validation and all relocation fault boundaries. An independent second
+layout validation and relocation fault boundaries for retained values. An independent second
 trace of the complete candidate checks the writer's reachability and binary
 stock in tests and debug builds. Ordinary release publication uses the checked
 writer's marked facts instead of reconstructing that same graph again.

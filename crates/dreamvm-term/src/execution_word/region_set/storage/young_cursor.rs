@@ -1100,7 +1100,14 @@ impl<'seg> YoungCursor<'seg> {
     ///
     /// # Errors
     /// Rejects unsupported extents, backing refusal or insufficient tail seats.
+    #[inline]
     pub fn alloc_heap_binary(&mut self, bytes: &[u8]) -> Result<ExecutionWord, YoungAllocError> {
+        if bytes.len() <= 64 {
+            if self.compound_incomplete {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
+            }
+            return self.alloc_inline_binary(bytes, 2 + bytes.len().div_ceil(8));
+        }
         let bit_len = u64::try_from(bytes.len())
             .ok()
             .and_then(|len| len.checked_mul(8))
@@ -1182,7 +1189,11 @@ impl<'seg> YoungCursor<'seg> {
         bit_len: u64,
     ) -> Result<ExecutionWord, YoungAllocError> {
         if owned.len() <= 64 {
-            return self.alloc_heap_bitstring(&owned, bit_len);
+            return if bit_len == (owned.len() * 8) as u64 {
+                self.alloc_heap_binary(&owned)
+            } else {
+                self.alloc_heap_bitstring(&owned, bit_len)
+            };
         }
         if usize::try_from(bit_len.div_ceil(8)).ok() != Some(owned.len())
             || !crate::resident_binary_bit_extent_supported(bit_len)

@@ -351,12 +351,20 @@ fn parse_fast_encode_options(args: BifArgs<'_>) -> Option<EncodeOptions> {
     Some(options)
 }
 
+struct FastEncodedRange {
+    source: dreamvm_term::RegionSetEtfEncodeValue,
+    // Strings have identical key/value spelling. Compound output belongs only
+    // to a value at this effective pretty-print indentation.
+    indent: Option<usize>,
+    range: core::ops::Range<usize>,
+}
+
 struct FastEncodeState<'a> {
     options: &'a EncodeOptions,
     byte_limit: usize,
     nodes: usize,
     out: Vec<u8>,
-    cache: [Option<(dreamvm_term::RegionSetEtfEncodeValue, usize, usize, usize)>; 16],
+    cache: [Option<FastEncodedRange>; 16],
     cache_len: usize,
 }
 
@@ -366,13 +374,17 @@ impl FastEncodeState<'_> {
         reader: &dreamvm_term::RegionSetTermReadLoan<'_>,
         value: &dreamvm_term::RegionSetEtfEncodeValue,
         indent: usize,
+        key: bool,
     ) -> Result<bool, ()> {
         for entry in self.cache[..self.cache_len].iter().flatten() {
-            if entry.1 == indent && reader.etf_encode_same_word(&entry.0, value) {
-                if self.out.len().saturating_add(entry.3 - entry.2) > self.byte_limit {
+            if (!key || entry.indent.is_none())
+                && entry.indent.is_none_or(|level| level == indent)
+                && reader.etf_encode_same_word(&entry.source, value)
+            {
+                if self.out.len().saturating_add(entry.range.len()) > self.byte_limit {
                     return Err(());
                 }
-                self.out.extend_from_within(entry.2..entry.3);
+                self.out.extend_from_within(entry.range.clone());
                 return Ok(true);
             }
         }
@@ -382,14 +394,19 @@ impl FastEncodeState<'_> {
     fn remember(
         &mut self,
         value: &dreamvm_term::RegionSetEtfEncodeValue,
-        indent: usize,
+        indent: Option<usize>,
         start: usize,
     ) {
-        if self.cache_len < self.cache.len() && self.out.len() - start <= 256 {
-            if let Ok(value) = value.try_clone() {
-                self.cache[self.cache_len] = Some((value, indent, start, self.out.len()));
-                self.cache_len += 1;
-            }
+        if self.cache_len < self.cache.len()
+            && self.out.len() - start <= 256
+            && let Ok(source) = value.try_clone()
+        {
+            self.cache[self.cache_len] = Some(FastEncodedRange {
+                source,
+                indent,
+                range: start..self.out.len(),
+            });
+            self.cache_len += 1;
         }
     }
 
@@ -417,6 +434,9 @@ impl FastEncodeState<'_> {
     ) -> Result<(), ()> {
         use dreamvm_term::RegionSetTermReadStep as ReadStep;
         self.bump()?;
+        if self.copy_cached(reader, key, 0, true)? {
+            return Ok(());
+        }
         match reader.read_step(key).map_err(|_| ())? {
             ReadStep::Small(value) => {
                 self.out.push(b'"');
@@ -480,9 +500,6 @@ impl FastEncodeState<'_> {
         value: &dreamvm_term::RegionSetEtfEncodeValue,
         quoted: bool,
     ) -> Result<(), ()> {
-        if quoted && self.copy_cached(reader, value, 0)? {
-            return Ok(());
-        }
         let start = self.out.len();
         reader
             .with_etf_encode_aligned_binary_bytes(value, |bytes| {
@@ -500,7 +517,7 @@ impl FastEncodeState<'_> {
             .ok_or(())??;
         self.check_bytes()?;
         if quoted {
-            self.remember(value, 0, start);
+            self.remember(value, None, start);
         }
         Ok(())
     }
@@ -574,12 +591,12 @@ impl FastEncodeState<'_> {
             return Err(());
         }
         self.bump()?;
-        let step = reader.read_step(value).map_err(|_| ())?;
-        let cache_compound = matches!(step, ReadStep::ListCell | ReadStep::Tuple { arity: 1 });
         let cache_indent = if self.options.pretty { indent } else { 0 };
-        if cache_compound && self.copy_cached(reader, value, cache_indent)? {
+        if self.copy_cached(reader, value, cache_indent, false)? {
             return Ok(());
         }
+        let step = reader.read_step(value).map_err(|_| ())?;
+        let cache_compound = matches!(step, ReadStep::ListCell | ReadStep::Tuple { arity: 1 });
         let start = self.out.len();
         match step {
             ReadStep::Small(value) => {
@@ -682,7 +699,7 @@ impl FastEncodeState<'_> {
         }
         self.check_bytes()?;
         if cache_compound {
-            self.remember(value, cache_indent, start);
+            self.remember(value, Some(cache_indent), start);
         }
         Ok(())
     }
@@ -4286,6 +4303,66 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(state.out, document.as_bytes());
+            }
+        }
+
+        // A shared value can later occupy a key position or a different
+        // pretty indentation. Its cached bytes do not change either contract.
+        for invalid_key in [false, true] {
+            let mut owner = RegionSetOwner::new_with_capacity(&lease, 233, 8).unwrap();
+            let root = build_word(
+                &mut owner,
+                &lease,
+                &intern_name,
+                dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {
+                    let nil = builder.nil()?;
+                    let shared = builder.tuple(&[nil])?;
+                    let second = if invalid_key {
+                        let value = builder.small(7)?;
+                        let member = builder.tuple(&[shared, value])?;
+                        let members = builder.cons(member, nil)?;
+                        builder.tuple(&[members])?
+                    } else {
+                        builder.cons(shared, nil)?
+                    };
+                    let tail = builder.cons(second, nil)?;
+                    let root = builder.cons(shared, tail)?;
+                    builder.select_result(root)
+                })
+                .unwrap(),
+            );
+            let input = OwnerArgs {
+                owner: RefCell::new(owner),
+                lease: &lease,
+                args: vec![root],
+            };
+            let options = EncodeOptions {
+                pretty: !invalid_key,
+                ..EncodeOptions::default()
+            };
+            let mut reference = None;
+            for cache_enabled in [false, true] {
+                let mut state = FastEncodeState {
+                    options: &options,
+                    byte_limit: FAST_SLICE_BYTES_MAX,
+                    nodes: 0,
+                    out: Vec::new(),
+                    cache: core::array::from_fn(|_| None),
+                    cache_len: if cache_enabled { 0 } else { 16 },
+                };
+                let brand = NativeCallBrand::new();
+                let args = BifArgs::from_scope(TermScope::from_backend(&brand, &input));
+                let result = args
+                    .with_term_ref(0, |value| state.write_value(value, 0, 0))
+                    .unwrap();
+                assert_eq!(result.is_err(), invalid_key);
+                assert_eq!(state.cache_len, 0);
+                assert!(state.cache.iter().all(Option::is_none));
+                if let Some(reference) = &reference {
+                    assert_eq!(&state.out, reference);
+                } else {
+                    reference = Some(state.out);
+                }
             }
         }
     }
