@@ -3423,19 +3423,22 @@ impl<'call> NativeCall<'call> {
                 RegionSetTermBuildRejection::Capacity,
             ));
         }
-        if self.backend.supports_young_cursor() {
-            if let Some(outcome) = self.try_return_young_cursor(args, || {
+        if self.backend.supports_young_cursor()
+            && let Some(outcome) = self.try_return_young_cursor(args, || {
                 let mut storage = [0; 64];
                 storage[..bytes.len()].copy_from_slice(bytes);
                 Box::new(InlineBinaryYoungCursorWriter {
                     bytes: storage,
                     len: bytes.len(),
                 })
-            })? {
-                return Ok(outcome);
-            }
+            })?
+        {
+            return Ok(outcome);
         }
-        self.return_binary(args, bytes.to_vec())
+        self.return_built(args, &[], |builder| {
+            let value = builder.binary(bytes.to_vec())?;
+            builder.select(value)
+        })
     }
 
     /// Build and install one whole-byte binary as the synchronous result.
