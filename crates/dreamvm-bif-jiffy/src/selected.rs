@@ -378,6 +378,7 @@ struct FastEncodeState<'a> {
 }
 
 impl FastEncodeState<'_> {
+    #[inline]
     fn copy_cached(
         &mut self,
         reader: &dreamvm_term::RegionSetTermReadLoan<'_>,
