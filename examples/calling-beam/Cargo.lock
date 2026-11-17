@@ -1499,6 +1499,7 @@ dependencies = [
  "erly-symbols",
  "inventory",
  "loom",
+ "rustc-hash",
  "tracing",
 ]
 

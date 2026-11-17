@@ -5912,7 +5912,7 @@ mod routed_fragment_tests {
                             // the original reference and arity-three tuple.
                             while scope.segment().has_young_cursor_capacity(9) {
                                 let nil = scope.nil();
-                                scope
+                                let _ = scope
                                     .with_young_built_term(2, 0, |cursor| {
                                         cursor.alloc_cons(nil, nil)
                                     })
