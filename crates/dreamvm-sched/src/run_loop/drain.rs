@@ -1185,6 +1185,18 @@ impl Scheduler {
         service_authority: bool,
         service_progress: &mut bool,
     ) -> bool {
+        #[cfg(not(feature = "fault-inject"))]
+        if service_authority
+            && let Ok(Some(charge)) = self.kernel.residents
+                .finish_ordinary_beam_signal_service(pid, service_progress)
+        {
+            #[cfg(feature = "test-observability")]
+            crate::effect_counters::record_fitting_signal_service();
+            if charge != 0 {
+                self.env.vm_registries.runtime_metrics.add_reductions(u64::from(charge));
+            }
+            return true;
+        }
         if !self.kernel.settle_suspension_timer_release(pid) {
             return false;
         }

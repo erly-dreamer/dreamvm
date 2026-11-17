@@ -50,6 +50,14 @@ source and services the accepted scalar before retry; accumulated retirement
 incidents remain with that boundary. Priority and trace work retain their
 original paths. New BEAM signal folds run before unrelated native service
 probes; trace holders and retained fold retries preserve their original order.
+Ordinary General Service with an empty guarded ingress and at most one scalar
+relationship can complete fetch, fold, receipt and wake under one lease. It
+uses the same ordinary qualification, signal budget and prefix completion;
+message-only wake creates no fetch debit. Other controls, retained work and
+fired receive deadlines retain the full service path. An already queued owner
+keeps its original position, and the caller retires its original Service
+observation after completion. Fault-injection builds retain the split wake
+path so the status-to-queue race seam stays observable.
 Idle trap queries examine owned states before qualifying matching residents;
 they allocate no PID snapshot and retain the same live-route checks.
 

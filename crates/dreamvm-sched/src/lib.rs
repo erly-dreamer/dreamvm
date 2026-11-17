@@ -307,6 +307,8 @@ pub mod effect_counters {
         pub fitting_timer_arms: u64,
         /// Local timer accesses settled in dispatch.
         pub fitting_timer_accesses: u64,
+        /// Ordinary General Services completed under one resident lease.
+        pub fitting_signal_services: u64,
         /// How each dispatcher run ended: the `InterpError` variant name, or
         /// `Ok` for a normal return.
         pub stops: BTreeMap<&'static str, u64>,
@@ -439,6 +441,11 @@ pub mod effect_counters {
 
     pub(crate) fn record_fitting_send_publication() {
         COUNTS.with(|counts| counts.borrow_mut().fitting_sends_published += 1);
+    }
+
+    #[cfg(not(feature = "fault-inject"))]
+    pub(crate) fn record_fitting_signal_service() {
+        COUNTS.with(|counts| counts.borrow_mut().fitting_signal_services += 1);
     }
 
     pub(crate) fn record_native_copy_receipt(debit: u32) {

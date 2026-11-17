@@ -1410,6 +1410,74 @@ impl core::ops::DerefMut for ResidentBody {
 }
 
 impl ResidentBody {
+    #[cfg(feature = "beam")]
+    fn ordinary_beam_signal_wakeup(
+        &self,
+        service_authority: bool,
+    ) -> Option<(ProcessStatus, bool)> {
+        let ResidentExecution::Active(ActiveExecution::Beam(task)) = &self.execution else {
+            return None;
+        };
+        let process = &self.process;
+        if !matches!(
+            process.status,
+            ProcessStatus::Waiting | ProcessStatus::Runnable
+        ) || self.required_inbox_prefix != RequiredInboxPrefix::Idle
+            || self.pending_owner_exit.is_some()
+            || self.deferred_owner_exit.is_some()
+            || self.pending_relationship_trace.is_some()
+            || self
+                .pending_gc
+                .as_ref()
+                .is_some_and(|seat| seat[0].is_some())
+            || self.heap.is_encode_fenced()
+            || process.flags.is_fiber
+            || process.pending_trap.is_some()
+            || process.has_suspend_hold()
+            || process.has_suspension_timer_custody()
+            || process.has_selected_receive_trace_holder()
+            || process.has_deferred_message_builders()
+            || process.has_pending_selected_system_tasks()
+            || process.has_pending_selected_introspect_signal()
+            || process.has_pending_system_task_signal()
+            || process.has_pending_owned_system_task_ids()
+            || process.has_pending_message_queue_data_conversion()
+            || process.has_pending_persistent_literal_release()
+            || process
+                .rare_opt()
+                .is_some_and(|rare| rare.pending_purge_scan.is_some())
+            || task.process_apply_parent.is_some()
+            || task.interp.hibernate_park.is_some()
+            || task.interp.has_active_resident_receive_candidate()
+            || task.interp.has_retained_load_binary_signal_barrier()
+            || task.has_active_lexical_semantic_workspace()
+            || task.pending_resident_materialization.is_some()
+        {
+            return None;
+        }
+        Some((
+            process.status.clone(),
+            service_authority || self.pending_service.is_none(),
+        ))
+    }
+
+    #[cfg(feature = "beam")]
+    fn settle_signal_count_units(&mut self) -> u32 {
+        let charge = self
+            .process
+            .take_signal_count_reductions()
+            .map_or(0, |charge| charge.visible_reductions);
+        if charge != 0 {
+            self.process.reductions = self.process.reductions.saturating_add(u64::from(charge));
+            if let ResidentExecution::Active(ActiveExecution::Beam(task)) = &mut self.execution
+                && task.reduction_accounting.open
+            {
+                task.charge_published_reductions(charge);
+            }
+        }
+        charge
+    }
+
     /// Withdraw every original field while retaining this allocation locally.
     #[cfg(feature = "beam")]
     fn take_transfer_contents(&mut self) -> ResidentBodyContents {
@@ -6303,19 +6371,7 @@ impl ResidentStore {
         let Some(mut lease) = self.lease_pid(pid)? else {
             return Ok(None);
         };
-        let body = lease.body_mut();
-        let charge = body
-            .process
-            .take_signal_count_reductions()
-            .map_or(0, |charge| charge.visible_reductions);
-        if charge != 0 {
-            body.process.reductions = body.process.reductions.saturating_add(u64::from(charge));
-            if let ResidentExecution::Active(ActiveExecution::Beam(task)) = &mut body.execution
-                && task.reduction_accounting.open
-            {
-                task.charge_published_reductions(charge);
-            }
-        }
+        let charge = lease.body_mut().settle_signal_count_units();
         lease.restore_origin()?;
         Ok(Some(charge))
     }
@@ -6403,48 +6459,130 @@ impl ResidentStore {
         let Some(address) = self.observe(pid)? else {
             return Ok(None);
         };
-        let body = self.resident_body(address);
-        let ResidentExecution::Active(ActiveExecution::Beam(task)) = &body.execution else {
+        Ok(self
+            .resident_body(address)
+            .ordinary_beam_signal_wakeup(service_authority))
+    }
+
+    /// Complete an ordinary General Service under its original owner. The
+    /// existing caller still retires its exact observed Service nomination.
+    #[cfg(all(feature = "beam", not(feature = "fault-inject")))]
+    pub(crate) fn finish_ordinary_beam_signal_service(
+        &mut self,
+        pid: &Pid,
+        progress: &mut bool,
+    ) -> Result<Option<u32>, ResidentSeatError> {
+        let Some(mut lease) = self.lease_pid(pid)? else {
             return Ok(None);
         };
-        let process = &body.process;
-        if !matches!(
-            process.status,
-            ProcessStatus::Waiting | ProcessStatus::Runnable
-        ) || body.required_inbox_prefix != RequiredInboxPrefix::Idle
-            || body.pending_owner_exit.is_some()
-            || body.deferred_owner_exit.is_some()
-            || body.pending_relationship_trace.is_some()
-            || body.pending_gc.is_some()
-            || body.heap.is_encode_fenced()
-            || process.flags.is_fiber
-            || process.pending_trap.is_some()
-            || process.has_suspend_hold()
-            || process.has_suspension_timer_custody()
-            || process.has_selected_receive_trace_holder()
-            || process.has_deferred_message_builders()
-            || process.has_pending_selected_system_tasks()
-            || process.has_pending_selected_introspect_signal()
-            || process.has_pending_system_task_signal()
-            || process.has_pending_owned_system_task_ids()
-            || process.has_pending_message_queue_data_conversion()
-            || process.has_pending_persistent_literal_release()
-            || process
-                .rare_opt()
-                .is_some_and(|rare| rare.pending_purge_scan.is_some())
-            || task.process_apply_parent.is_some()
-            || task.interp.hibernate_park.is_some()
-            || task.interp.has_active_resident_receive_candidate()
-            || task.interp.has_retained_load_binary_signal_barrier()
-            || task.has_active_lexical_semantic_workspace()
-            || task.pending_resident_materialization.is_some()
+        let body = lease.body();
+        if body.ordinary_beam_signal_wakeup(true).is_none()
+            || !body
+                .pending_service
+                .is_some_and(|service| service.kind == PendingResidentServiceKind::General)
+            || body.process.receive_timed_out.is_some()
+            || (body.process.has_pending_signals()
+                && !body.process.inbox.has_single_selected_scalar_relationship())
         {
+            lease.restore_origin()?;
             return Ok(None);
         }
-        Ok(Some((
-            process.status.clone(),
-            service_authority || body.pending_service.is_none(),
-        )))
+        let mut folded = false;
+        let mut control_fetch = false;
+        let completed = lease
+            .with_active_beam(|scope| {
+                let (task, _heap, _roots, mut resident) = scope.into_parts();
+                // Use the same guarded empty probe as intake. A later source
+                // keeps its new arrival notice rather than joining this prefix.
+                if let Some(owner) = resident.process_mut().take_arrival_owner_claim() {
+                    let mut drain =
+                        dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+                    if let Some(front) = drain.claim_front() {
+                        resident
+                            .process_mut()
+                            .restore_arrival_owner_claim(front.restore_and_take_owner_claim());
+                        return None;
+                    }
+                    if resident.has_current_pending_action() {
+                        resident.complete_current_pending_action();
+                    }
+                }
+                if resident.process().has_pending_signals() {
+                    let limit = task.reduction_accounting.open.then(|| {
+                        let remaining = task.interp.fcalls.max(0) as u32;
+                        dreamvm_process::SignalInvocationLimit {
+                            preferred_reductions: remaining,
+                            absolute_reductions: remaining,
+                            receive_fetch: false,
+                        }
+                    });
+                    let process = resident.process_mut();
+                    process.begin_signal_invocation(limit);
+                    if process.signal_invocation_yield(
+                        true,
+                        process.inbox.has_private_receive_candidate(),
+                    ) {
+                        return None;
+                    }
+                    if process.inbox.next_signal_fetches_outer_prefix(false) {
+                        resident.begin_control_signal_fetch();
+                        control_fetch = true;
+                    }
+                    if resident
+                        .process_mut()
+                        .try_fold_selected_scalar_relationship(false)
+                        != Ok(true)
+                    {
+                        return None;
+                    }
+                    folded = true;
+                    resident
+                        .process_mut()
+                        .inbox
+                        .promote_handled_receive_prefix();
+                    if control_fetch {
+                        if !resident.required_inbox_prefix_work_complete(false) {
+                            return None;
+                        }
+                        task.interp
+                            .refresh_receive_candidate_after_self_signal_drain(
+                                &mut resident.process_mut().inbox,
+                            )
+                            .expect("ordinary scalar service preserves its original receive seat");
+                        resident.complete_required_inbox_prefix();
+                    }
+                }
+                if resident.process().has_pending_signals()
+                    || resident.process().has_staged_arrival()
+                {
+                    return None;
+                }
+                let process = resident.process_mut();
+                if process.status == ProcessStatus::Waiting
+                    && (process.synchronous_port_call || process.inbox.has_unscanned_message())
+                {
+                    process.status = ProcessStatus::Runnable;
+                }
+                Some(process.status == ProcessStatus::Runnable)
+            })
+            .ok()
+            .flatten();
+        *progress |= folded;
+        let Some(runnable) = completed else {
+            lease.restore_origin()?;
+            return Ok(None);
+        };
+        let charge = if folded {
+            lease.body_mut().settle_signal_count_units()
+        } else {
+            0
+        };
+        if lease.origin_is_queued() || !runnable {
+            lease.restore_origin()?;
+        } else {
+            lease.finish_queued(false);
+        }
+        Ok(Some(charge))
     }
 
     /// Mutate the BEAM task co-owned by one idle resident and restore its exact
@@ -16992,6 +17130,156 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "beam", not(feature = "fault-inject")))]
+    #[test]
+    fn ordinary_signal_service_keeps_receipts_and_queued_position() {
+        for open in [false, true] {
+            let mut fixture = Fixture::new();
+            let (pid, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+            let (tail, _) = fixture.seat(ProcessPriority::Normal, InitialMembership::Queued);
+            let reference = fixture
+                .table
+                .identity_domain()
+                .mint_ref([37, 0, 0])
+                .unwrap();
+            let signal = dreamvm_process::Signal::Demonitor { ref_id: reference };
+            let raw = 20 + signal.otp_selected_outer_count_units() + 1;
+            let expected = (raw / 4 + 1) as u32;
+            let mut lease = fixture.store.lease(address).unwrap();
+            lease.retain_immediate_general_service();
+            lease.body_mut().process.status = ProcessStatus::Runnable;
+            lease.body_mut().pending_gc = Some(Box::new([None]));
+            let retry = PendingResidentServiceRetry {
+                kind: PendingResidentServiceKind::General,
+                attempt: 3,
+                retry_not_before_ms: 17,
+            };
+            lease.body_mut().pending_service = Some(retry);
+            lease
+                .with_active_beam(|scope| {
+                    let (task, _heap, _roots, mut resident) = scope.into_parts();
+                    resident
+                        .process_mut()
+                        .try_prepare_signal_count_units()
+                        .unwrap();
+                    resident.process_mut().add_signal_count_units(20);
+                    resident.process_mut().inbox.push_signal(signal);
+                    resident.process_mut().reductions = 42;
+                    task.reduction_accounting.open = open;
+                    task.interp.fcalls = 1000;
+                })
+                .unwrap();
+            lease.restore_origin().unwrap();
+            let mut progress = false;
+            assert_eq!(
+                fixture
+                    .store
+                    .finish_ordinary_beam_signal_service(&pid, &mut progress)
+                    .unwrap(),
+                Some(expected)
+            );
+            assert!(progress);
+            assert_eq!(
+                fixture.store.with_resident(&pid, |p| p.reductions).unwrap(),
+                Some(42 + u64::from(expected))
+            );
+            assert_eq!(
+                fixture
+                    .store
+                    .with_beam_task(&pid, |task| task.interp.fcalls)
+                    .unwrap(),
+                Some(if open { 1000 - expected as i32 } else { 1000 })
+            );
+            assert_eq!(
+                fixture.store.resident_required_inbox_prefix(&pid).unwrap(),
+                Some(RequiredInboxPrefix::Idle)
+            );
+            // The original caller owns Service completion, and a second visit
+            // cannot publish the scalar receipt a second time.
+            let mut progress = false;
+            assert_eq!(
+                fixture
+                    .store
+                    .finish_ordinary_beam_signal_service(&pid, &mut progress)
+                    .unwrap(),
+                Some(0)
+            );
+            assert!(!progress);
+            assert!(fixture.store.resident_has_pending_service(&pid).unwrap());
+            assert_eq!(
+                fixture.store.resident_body(address).pending_service,
+                Some(retry)
+            );
+            let first = fixture.store.dequeue().unwrap().unwrap();
+            assert_eq!(first.process().pid, pid);
+            first.finish_parked();
+            let next = fixture.store.dequeue().unwrap().unwrap();
+            assert_eq!(next.process().pid, tail);
+            next.finish_parked();
+        }
+    }
+
+    #[cfg(all(feature = "beam", not(feature = "fault-inject")))]
+    #[test]
+    fn ordinary_signal_service_leaves_budget_refusal_with_its_source() {
+        let mut fixture = Fixture::new();
+        let (pid, address) = fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
+        let reference = fixture
+            .table
+            .identity_domain()
+            .mint_ref([38, 0, 0])
+            .unwrap();
+        let mut lease = fixture.store.lease(address).unwrap();
+        lease.body_mut().process.status = ProcessStatus::Waiting;
+        lease.retain_immediate_general_service();
+        lease
+            .with_active_beam(|scope| {
+                let (task, _heap, _roots, mut resident) = scope.into_parts();
+                resident
+                    .process_mut()
+                    .try_prepare_signal_count_units()
+                    .unwrap();
+                resident.process_mut().add_signal_count_units(20);
+                resident
+                    .process_mut()
+                    .inbox
+                    .push_signal(dreamvm_process::Signal::Demonitor { ref_id: reference });
+                task.reduction_accounting.open = true;
+                task.interp.fcalls = 0;
+            })
+            .unwrap();
+        lease.finish_parked();
+        let mut progress = false;
+        assert_eq!(
+            fixture
+                .store
+                .finish_ordinary_beam_signal_service(&pid, &mut progress)
+                .unwrap(),
+            None
+        );
+        assert!(!progress);
+        assert_eq!(
+            fixture
+                .store
+                .with_resident(&pid, |p| p.has_pending_signals())
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(fixture.store.queued_count(), 0);
+        assert_eq!(
+            fixture.store.resident_required_inbox_prefix(&pid).unwrap(),
+            Some(RequiredInboxPrefix::Idle)
+        );
+        assert_eq!(
+            fixture.store.settle_signal_count_units(&pid).unwrap(),
+            Some(6)
+        );
+        assert_eq!(
+            fixture.store.settle_signal_count_units(&pid).unwrap(),
+            Some(0)
+        );
+    }
+
     #[cfg(feature = "beam")]
     #[test]
     fn ordinary_beam_wakeup_retains_special_service_purposes() {
@@ -17002,6 +17290,9 @@ mod tests {
         lease.body_mut().process.status = ProcessStatus::Waiting;
         // Ordinary relationship state must not disable the common consumer.
         lease.body_mut().process.rare_mut();
+        // Completed collections retain preadmitted retry capacity. An empty
+        // seat carries no collection or source-freeze obligation.
+        lease.body_mut().pending_gc = Some(Box::new([None]));
         lease.finish_parked();
         assert_eq!(
             fixture

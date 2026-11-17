@@ -6362,6 +6362,17 @@ impl Inbox {
         )
     }
 
+    /// Whether the complete control queue contains one scalar relationship.
+    /// Message entries do not require a scan to establish the control count.
+    #[doc(hidden)]
+    pub fn has_single_selected_scalar_relationship(&self) -> bool {
+        self.signal_count == 1
+            && matches!(
+                self.first_signal_from_floor(false),
+                Some(Signal::Monitor { .. } | Signal::Demonitor { .. })
+            )
+    }
+
     /// Snapshot the next link identity and inherited sessions without consuming it.
     #[doc(hidden)]
     pub fn next_signal_selected_link_source(
