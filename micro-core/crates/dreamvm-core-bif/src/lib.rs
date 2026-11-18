@@ -12,7 +12,16 @@ use core::hint::cold_path;
 use core::marker::PhantomData;
 
 pub mod registry;
+pub mod stdlib_ext;
 pub use registry::{CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifRegistry};
+pub use stdlib_ext::{
+    EXT_STDLIB_BIF_TABLE, ExtStdlibBifRegistry, bif_binary_to_integer, bif_binary_to_integer_base,
+    bif_binary_to_list, bif_binary_to_list_range, bif_erts_internal_map_next,
+    bif_integer_to_binary, bif_integer_to_binary_10, bif_integer_to_list, bif_integer_to_list_10,
+    bif_iolist_size, bif_list_to_integer, bif_list_to_integer_base, bif_list_to_tuple,
+    bif_lists_append, bif_lists_flatten, bif_lists_seq2, bif_lists_seq3, bif_maps_from_list,
+    bif_maps_keys, bif_maps_to_list, bif_maps_values, bif_tuple_to_list,
+};
 
 use dreamvm_core_heap::binary::{
     ON_HEAP_BIN_LIMIT, alloc_binary_raw, binary_byte_size_raw, binary_part_signed_raw,

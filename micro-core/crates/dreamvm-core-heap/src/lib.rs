@@ -25,6 +25,8 @@ pub mod bigint;
 #[forbid(unsafe_code)]
 pub mod binary;
 #[forbid(unsafe_code)]
+pub mod bs_create;
+#[forbid(unsafe_code)]
 pub mod bs_match;
 pub mod cold_resources;
 #[forbid(unsafe_code)]
