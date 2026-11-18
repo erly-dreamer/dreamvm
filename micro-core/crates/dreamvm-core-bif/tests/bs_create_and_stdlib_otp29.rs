@@ -1403,8 +1403,10 @@ fn bs_create_and_stdlib_overflow_scratch_and_self_append() {
         .unwrap();
 
     // Boxed binary keys in maps:from_list/1 + iolist_size over OverflowScratch binary!
+    // Allocate `key_b` BEFORE `key_a` inside `OverflowScratch` (`capacity = 2`) so raw scratch
+    // indices are in reverse order of lexicographical binary order (`key_b < key_a` by raw index).
     let mut owner3 = RegionOwner::with_capacity(2, 64);
-    let (iolist_sz, boxed_map, ov3) = owner3
+    let ((iolist_sz, mut ks_raw, mut vs_raw), ov3) = owner3
         .with_bif_ctx(|ctx| {
             let ov_bin = ctx.binary(b"hello_ov");
             let list = ctx.cons(ov_bin, BifVal::nil());
@@ -1414,8 +1416,8 @@ fn bs_create_and_stdlib_overflow_scratch_and_self_append() {
                 .as_small()
                 .unwrap();
 
-            let k1 = ctx.binary(b"key_a");
             let k2 = ctx.binary(b"key_b");
+            let k1 = ctx.binary(b"key_a");
             let k1_dup = ctx.binary(b"key_a");
             let p1 = ctx.tuple2(k1, BifVal::small(1));
             let p2 = ctx.tuple2(k2, BifVal::small(2));
@@ -1427,16 +1429,782 @@ fn bs_create_and_stdlib_overflow_scratch_and_self_append() {
                 .into_result()
                 .unwrap();
             let ks = bif_maps_keys(ctx, m).into_result().unwrap().raw();
-            (sz, ks, m.raw())
+            let vs = bif_maps_values(ctx, m).into_result().unwrap().raw();
+            (sz, ks, vs)
         })
-        .unwrap()
-        .0;
+        .unwrap();
     assert_eq!(iolist_sz, 8);
-    let _ = boxed_map;
-    let _ = ov3;
+    assert!(ov3.is_some());
+    let mut roots3 = [ks_raw, vs_raw];
+    owner3.collect_minor(&mut roots3, ov3.as_ref());
+    ks_raw = roots3[0];
+    vs_raw = roots3[1];
+    let key_words = read_proper_list(&owner3, ks_raw);
+    assert_eq!(key_words.len(), 2);
+    owner3
+        .with_turn_read(key_words[0], |read, bw| {
+            assert_eq!(read_binary(read, bw).unwrap().as_slice(), b"key_a");
+        })
+        .unwrap();
+    owner3
+        .with_turn_read(key_words[1], |read, bw| {
+            assert_eq!(read_binary(read, bw).unwrap().as_slice(), b"key_b");
+        })
+        .unwrap();
+    let val_ints: Vec<i64> = read_proper_list(&owner3, vs_raw)
+        .into_iter()
+        .map(|w| w.as_small().unwrap())
+        .collect();
+    assert_eq!(val_ints, vec![99, 2]);
 
     drop(owner);
     drop(owner2);
     drop(owner3);
     assert_eq!(Binary::live_bytes(), 0);
+}
+
+#[test]
+fn remediation_h2_d1_bigint_bs_create_and_integer_conversions_otp29_differential() {
+    let _guard = BINARY_ACCOUNTING_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut owner = RegionOwner::with_capacity(4096, 256);
+
+    // 1. Exact i61 boundary + multi-limb HDR_BIG_INT roundtrips across bases 2, 10, 16, 36.
+    let (small_min_w, plus_2p60_w, minus_2p60_m1_w, u64_max_w, big128_dec, neg100_hex, bad_tail) =
+        owner
+            .with_bif_ctx(|ctx| {
+                let b_smin = ctx.binary(b"-1152921504606846976"); // -(1 << 60) == SMALL_MIN
+                let smin = bif_binary_to_integer(ctx, b_smin).into_result().unwrap();
+
+                let b_p60 = ctx.binary(b"1152921504606846976"); // +(1 << 60) == SMALL_MAX + 1 -> HDR_BIG_INT!
+                let p60 = bif_binary_to_integer(ctx, b_p60).into_result().unwrap();
+
+                let b_m60_1 = ctx.binary(b"-1152921504606846977"); // -(1 << 60) - 1 -> HDR_BIG_INT!
+                let m60_1 = bif_binary_to_integer(ctx, b_m60_1).into_result().unwrap();
+
+                let b_u64 = ctx.binary(b"FFFFFFFFFFFFFFFF");
+                let u64_max = bif_binary_to_integer_base(ctx, b_u64, BifVal::small(16))
+                    .into_result()
+                    .unwrap();
+
+                // 2^128 + 12345 = 340282366920938463463374607431768223801
+                let b_128 = ctx.binary(b"340282366920938463463374607431768223801");
+                let big128 = bif_binary_to_integer(ctx, b_128).into_result().unwrap();
+                let big128_b10 = bif_integer_to_binary_10(ctx, big128)
+                    .into_result()
+                    .unwrap()
+                    .raw();
+                let big128_l36 = bif_integer_to_list(ctx, big128, BifVal::small(36))
+                    .into_result()
+                    .unwrap();
+                let big128_rt = bif_list_to_integer_base(ctx, big128_l36, BifVal::small(36))
+                    .into_result()
+                    .unwrap();
+                let big128_rt_b10 = bif_integer_to_binary_10(ctx, big128_rt)
+                    .into_result()
+                    .unwrap()
+                    .raw();
+                assert_eq!(
+                    ctx.heap
+                        .object_tail(big128_b10, dreamvm_core_word::TAG_BOXED)
+                        .and_then(|s| s.get(..6)),
+                    ctx.heap
+                        .object_tail(big128_rt_b10, dreamvm_core_word::TAG_BOXED)
+                        .and_then(|s| s.get(..6))
+                );
+
+                // -(1 << 100) = -1267650600228229401496703205376 -> "-10000000000000000000000000" in base 16
+                let b_neg100 = ctx.binary(b"-1267650600228229401496703205376");
+                let neg100 = bif_binary_to_integer(ctx, b_neg100).into_result().unwrap();
+                let neg100_b16 = bif_integer_to_binary(ctx, neg100, BifVal::small(16))
+                    .into_result()
+                    .unwrap()
+                    .raw();
+
+                // Invalid trailing syntax after overflowing u64 MUST return BadArg, not SystemLimit!
+                let b_bad = ctx.binary(b"99999999999999999999999999999xyz");
+                let bad_res = bif_binary_to_integer(ctx, b_bad)
+                    .into_result()
+                    .map(BifVal::raw);
+
+                (
+                    smin.raw(),
+                    p60.raw(),
+                    m60_1.raw(),
+                    u64_max.raw(),
+                    big128_b10,
+                    neg100_b16,
+                    bad_res,
+                )
+            })
+            .unwrap()
+            .0;
+
+    assert_eq!(small_min_w.as_small(), Some(SMALL_MIN));
+    assert!(
+        plus_2p60_w.as_small().is_none(),
+        "+(1<<60) must be HDR_BIG_INT"
+    );
+    assert!(
+        minus_2p60_m1_w.as_small().is_none(),
+        "-(1<<60)-1 must be HDR_BIG_INT"
+    );
+    assert_eq!(bad_tail, Err(BifErr::BadArg));
+
+    owner
+        .with_turn_read(big128_dec, |read, bw| {
+            assert_eq!(
+                read_binary(read, bw).unwrap().as_slice(),
+                b"340282366920938463463374607431768223801"
+            );
+        })
+        .unwrap();
+    owner
+        .with_turn_read(neg100_hex, |read, bw| {
+            assert_eq!(
+                read_binary(read, bw).unwrap().as_slice(),
+                b"-10000000000000000000000000"
+            );
+        })
+        .unwrap();
+
+    // 2. Differential check against live OTP 29.0.5 `erl` for `BsCreateBin` with `HDR_BIG_INT`
+    // integer, float, and size operands!
+    let erl_out = run_erl(
+        "Id = fun(X) -> X end, \
+         B1 = <<(Id(16#FFFFFFFFFFFFFFFF)):64>>, \
+         B2 = <<(Id(16#F123456789ABCDEF0)):68/little>>, \
+         B3 = <<(Id(-(1 bsl 80))):96>>, \
+         B4 = <<(Id(-(1 bsl 80))):96/little>>, \
+         B5 = <<(Id(1 bsl 60)):64/float>>, \
+         Fmt = fun(Bin) -> lists:join(\",\", [integer_to_list(X) || <<X:8>> <= Bin]) end, \
+         Nib = fun(Bin) -> lists:join(\",\", [integer_to_list(X) || <<X:4>> <= Bin]) end, \
+         io:format(\"~s|~s|~s|~s|~s\", [Fmt(B1), Nib(B2), Fmt(B3), Fmt(B4), Fmt(B5)]), halt().",
+    );
+    let parts: Vec<&str> = erl_out.split('|').collect();
+    assert_eq!(parts.len(), 5);
+
+    let (b1_w, b2_w, b3_w, b4_w, b5_w, err_pos_sz, err_neg_sz, err_float_ovf) = owner
+        .with_bif_ctx(|ctx| {
+            let bin_68 = ctx.binary(b"F123456789ABCDEF0");
+            let v_68 = bif_binary_to_integer_base(ctx, bin_68, BifVal::small(16))
+                .into_result()
+                .unwrap()
+                .raw();
+            let bin_neg80 = ctx.binary(b"-1208925819614629174706176");
+            let v_neg80 = bif_binary_to_integer(ctx, bin_neg80)
+                .into_result()
+                .unwrap()
+                .raw();
+            let bin_pos70 = ctx.binary(b"1180591620717411303424");
+            let v_pos70 = bif_binary_to_integer(ctx, bin_pos70)
+                .into_result()
+                .unwrap()
+                .raw();
+            let mut big_1024_hex = Vec::with_capacity(260);
+            big_1024_hex.push(b'1');
+            big_1024_hex.resize(257, b'0');
+            let bin_pos1024 = ctx.binary(&big_1024_hex);
+            let v_pos1024 = bif_binary_to_integer_base(ctx, bin_pos1024, BifVal::small(16))
+                .into_result()
+                .unwrap()
+                .raw();
+
+            let b1 = bs_create_bin_raw(
+                &mut ctx.heap,
+                &[BsCreateSeg::Integer {
+                    seg: 1,
+                    flags: 0,
+                    unit: 1,
+                    size: RawWord::small(64),
+                    value: u64_max_w,
+                }],
+            )
+            .unwrap();
+            let b2 = bs_create_bin_raw(
+                &mut ctx.heap,
+                &[BsCreateSeg::Integer {
+                    seg: 1,
+                    flags: BSF_LITTLE,
+                    unit: 1,
+                    size: RawWord::small(68),
+                    value: v_68,
+                }],
+            )
+            .unwrap();
+            let b3 = bs_create_bin_raw(
+                &mut ctx.heap,
+                &[BsCreateSeg::Integer {
+                    seg: 1,
+                    flags: 0,
+                    unit: 1,
+                    size: RawWord::small(96),
+                    value: v_neg80,
+                }],
+            )
+            .unwrap();
+            let b4 = bs_create_bin_raw(
+                &mut ctx.heap,
+                &[BsCreateSeg::Integer {
+                    seg: 1,
+                    flags: BSF_LITTLE,
+                    unit: 1,
+                    size: RawWord::small(96),
+                    value: v_neg80,
+                }],
+            )
+            .unwrap();
+            let b5 = bs_create_bin_raw(
+                &mut ctx.heap,
+                &[BsCreateSeg::Float {
+                    seg: 1,
+                    flags: 0,
+                    unit: 1,
+                    size: RawWord::small(64),
+                    value: plus_2p60_w,
+                }],
+            )
+            .unwrap();
+
+            let e_pos = bs_create_bin_raw(
+                &mut ctx.heap,
+                &[BsCreateSeg::Integer {
+                    seg: 2,
+                    flags: 0,
+                    unit: 8,
+                    size: v_pos70,
+                    value: RawWord::small(0),
+                }],
+            );
+            let e_neg = bs_create_bin_raw(
+                &mut ctx.heap,
+                &[BsCreateSeg::Integer {
+                    seg: 3,
+                    flags: 0,
+                    unit: 8,
+                    size: v_neg80,
+                    value: RawWord::small(0),
+                }],
+            );
+            let e_fovf = bs_create_bin_raw(
+                &mut ctx.heap,
+                &[BsCreateSeg::Float {
+                    seg: 4,
+                    flags: 0,
+                    unit: 1,
+                    size: RawWord::small(64),
+                    value: v_pos1024,
+                }],
+            );
+            (b1, b2, b3, b4, b5, e_pos, e_neg, e_fovf)
+        })
+        .unwrap()
+        .0;
+
+    for (w, expected_csv) in [
+        (b1_w, parts[0]),
+        (b3_w, parts[2]),
+        (b4_w, parts[3]),
+        (b5_w, parts[4]),
+    ] {
+        owner
+            .with_turn_read(w, |read, bw| {
+                assert_eq!(
+                    read_binary(read, bw).unwrap().as_slice(),
+                    parse_csv_u8(expected_csv).as_slice()
+                );
+            })
+            .unwrap();
+    }
+
+    owner
+        .with_turn_read(b2_w, |read, bw| {
+            let mut nibs = Vec::new();
+            for off in (0..68).step_by(4) {
+                nibs.push(read_bits_be_u64(read, bw, off, 4).unwrap() as u8);
+            }
+            assert_eq!(nibs, parse_csv_u8(parts[1]));
+        })
+        .unwrap();
+
+    assert_eq!(
+        err_pos_sz,
+        Err(BsCreateErr {
+            segment_1based: 2,
+            kind: BsCreateErrKind::SystemLimit,
+        })
+    );
+    assert_eq!(
+        err_neg_sz,
+        Err(BsCreateErr {
+            segment_1based: 3,
+            kind: BsCreateErrKind::BadArg,
+        })
+    );
+    assert_eq!(
+        err_float_ovf,
+        Err(BsCreateErr {
+            segment_1based: 4,
+            kind: BsCreateErrKind::BadArg,
+        })
+    );
+}
+
+#[test]
+fn remediation_h2_d2_huge_size_system_limit_without_oom() {
+    let mut owner = RegionOwner::with_capacity(256, 64);
+
+    let (bs_err, seq_up_err, seq_down_err) = owner
+        .with_bif_ctx(|ctx| {
+            let bs = bs_create_bin_raw(
+                &mut ctx.heap,
+                &[BsCreateSeg::Integer {
+                    seg: 1,
+                    flags: 0,
+                    unit: 8,
+                    size: RawWord::small(1i64 << 50),
+                    value: RawWord::small(0),
+                }],
+            );
+            let s1 = bif_lists_seq2(ctx, BifVal::small(1), BifVal::small(1i64 << 50))
+                .into_result()
+                .map(BifVal::raw);
+            let s2 = bif_lists_seq3(
+                ctx,
+                BifVal::small(1i64 << 50),
+                BifVal::small(1),
+                BifVal::small(-1),
+            )
+            .into_result()
+            .map(BifVal::raw);
+            (bs, s1, s2)
+        })
+        .unwrap()
+        .0;
+
+    assert_eq!(
+        bs_err,
+        Err(BsCreateErr {
+            segment_1based: 1,
+            kind: BsCreateErrKind::SystemLimit,
+        })
+    );
+    assert_eq!(seq_up_err, Err(BifErr::SystemLimit));
+    assert_eq!(seq_down_err, Err(BifErr::SystemLimit));
+}
+
+#[test]
+fn remediation_h2_d3_maps_from_list_overflow_floats_bitstrings_and_atom_order_otp29() {
+    let atoms = AtomTable::with_bootstrap();
+    // Intern `"zzz_slot_first"` BEFORE `"aaa_slot_second"` so `atom_idx(zzz) < atom_idx(aaa)`.
+    let zzz = atoms.intern("zzz_slot_first");
+    let aaa = atoms.intern("aaa_slot_second");
+    assert!(zzz < aaa);
+
+    // 1. Mixed FlatMap (`<= 32` keys) with `[1.0, zzz, aaa]` vs compound `[{aaa, 1}, {zzz, 1}]`
+    // verified against OTP 29.0.5 `erl` AND `bif_map_get` lookup!
+    let mut owner = RegionOwner::with_capacity(1024, 64);
+    let (top_keys_raw, get_z, get_a, compound_keys_raw) = owner
+        .with_bif_ctx(|ctx| {
+            let f1_raw = ctx.heap.alloc_float(1.0);
+            let f1 = ctx.brand_raw(f1_raw);
+            let p_a = ctx.tuple2(BifVal::atom(aaa), BifVal::small(11));
+            let p_z = ctx.tuple2(BifVal::atom(zzz), BifVal::small(22));
+            let p_f = ctx.tuple2(f1, BifVal::small(33));
+            let l_zf = ctx.cons(p_z, BifVal::nil());
+            let l_azf = ctx.cons(p_a, l_zf);
+            let l = ctx.cons(p_f, l_azf);
+            let m = bif_maps_from_list(ctx, Some(&atoms), l)
+                .into_result()
+                .unwrap();
+            let ks = bif_maps_keys(ctx, m).into_result().unwrap().raw();
+            let vz = dreamvm_core_bif::bif_map_get(ctx, BifVal::atom(zzz), m)
+                .into_result()
+                .unwrap()
+                .as_small()
+                .unwrap();
+            let va = dreamvm_core_bif::bif_map_get(ctx, BifVal::atom(aaa), m)
+                .into_result()
+                .unwrap()
+                .as_small()
+                .unwrap();
+
+            let kt_a = ctx.tuple2(BifVal::atom(aaa), BifVal::small(1));
+            let kt_z = ctx.tuple2(BifVal::atom(zzz), BifVal::small(1));
+            let cp_z = ctx.tuple2(kt_z, BifVal::small(100));
+            let cp_a = ctx.tuple2(kt_a, BifVal::small(200));
+            let cl_a = ctx.cons(cp_a, BifVal::nil());
+            let cl = ctx.cons(cp_z, cl_a);
+            let cm = bif_maps_from_list(ctx, Some(&atoms), cl)
+                .into_result()
+                .unwrap();
+            let cks = bif_maps_keys(ctx, cm).into_result().unwrap().raw();
+            (ks, vz, va, cks)
+        })
+        .unwrap()
+        .0;
+
+    assert_eq!(get_z, 22);
+    assert_eq!(get_a, 11);
+    let top_keys = read_proper_list(&owner, top_keys_raw);
+    assert_eq!(top_keys.len(), 3);
+    assert_eq!(top_keys[1].as_atom(), Some(zzz));
+    assert_eq!(top_keys[2].as_atom(), Some(aaa));
+
+    let comp_keys = read_proper_list(&owner, compound_keys_raw);
+    assert_eq!(comp_keys.len(), 2);
+    owner
+        .with_turn_read(comp_keys[0], |read, bw| {
+            assert_eq!(
+                read.tuple_element_1based(bw, 1).unwrap().as_atom(),
+                Some(aaa)
+            );
+        })
+        .unwrap();
+    owner
+        .with_turn_read(comp_keys[1], |read, bw| {
+            assert_eq!(
+                read.tuple_element_1based(bw, 1).unwrap().as_atom(),
+                Some(zzz)
+            );
+        })
+        .unwrap();
+
+    // 2. OverflowScratch (`capacity = 2`) with duplicate `Float(1.0)`, `+0.0` vs `-0.0` vs `0`,
+    // and unaligned `SubBin` bitstrings `<<1:3>>` vs `<<1:4>>`!
+    let mut ov_owner = RegionOwner::with_capacity(2, 64);
+    let ((mut ov_ks, mut ov_vs), ov) = ov_owner
+        .with_bif_ctx(|ctx| {
+            let r_pos0 = ctx.heap.alloc_float(0.0);
+            let r_neg0 = ctx.heap.alloc_float(-0.0);
+            let r_one_a = ctx.heap.alloc_float(1.0);
+            let r_one_b = ctx.heap.alloc_float(1.0);
+            let r_bs_1_4 = bs_create_bin_raw(
+                &mut ctx.heap,
+                &[BsCreateSeg::Integer {
+                    seg: 1,
+                    flags: 0,
+                    unit: 1,
+                    size: RawWord::small(4),
+                    value: RawWord::small(1),
+                }],
+            )
+            .unwrap();
+            let r_bs_1_3_a = bs_create_bin_raw(
+                &mut ctx.heap,
+                &[BsCreateSeg::Integer {
+                    seg: 1,
+                    flags: 0,
+                    unit: 1,
+                    size: RawWord::small(3),
+                    value: RawWord::small(1),
+                }],
+            )
+            .unwrap();
+            let r_bs_1_3_b = bs_create_bin_raw(
+                &mut ctx.heap,
+                &[BsCreateSeg::Integer {
+                    seg: 1,
+                    flags: 0,
+                    unit: 1,
+                    size: RawWord::small(3),
+                    value: RawWord::small(1),
+                }],
+            )
+            .unwrap();
+            let f_pos0 = ctx.brand_raw(r_pos0);
+            let f_neg0 = ctx.brand_raw(r_neg0);
+            let f_one_a = ctx.brand_raw(r_one_a);
+            let f_one_b = ctx.brand_raw(r_one_b);
+            let bs_1_4 = ctx.brand_raw(r_bs_1_4);
+            let bs_1_3_a = ctx.brand_raw(r_bs_1_3_a);
+            let bs_1_3_b = ctx.brand_raw(r_bs_1_3_b);
+
+            let items = [
+                (bs_1_4, 50),
+                (bs_1_3_a, 40),
+                (f_one_a, 30),
+                (f_pos0, 20),
+                (f_neg0, 10),
+                (BifVal::small(0), 1),
+                (f_one_b, 31),
+                (bs_1_3_b, 41),
+            ];
+            let mut list = BifVal::nil();
+            for &(k, v) in items.iter().rev() {
+                let p = ctx.tuple2(k, BifVal::small(v));
+                list = ctx.cons(p, list);
+            }
+            let m = bif_maps_from_list(ctx, Some(&atoms), list)
+                .into_result()
+                .unwrap();
+            let ks = bif_maps_keys(ctx, m).into_result().unwrap().raw();
+            let vs = bif_maps_values(ctx, m).into_result().unwrap().raw();
+            (ks, vs)
+        })
+        .unwrap();
+    assert!(ov.is_some());
+    let mut roots = [ov_ks, ov_vs];
+    ov_owner.collect_minor(&mut roots, ov.as_ref());
+    ov_ks = roots[0];
+    ov_vs = roots[1];
+    let sorted_vals: Vec<i64> = read_proper_list(&ov_owner, ov_vs)
+        .into_iter()
+        .map(|w| w.as_small().unwrap())
+        .collect();
+    // Order: 0 (1), -0.0 (10), +0.0 (20), 1.0 (31 last-wins), <<1:4>> = 0b0001 < <<1:3>> = 0b001 -> (50, 41)!
+    assert_eq!(sorted_vals, vec![1, 10, 20, 31, 50, 41]);
+    assert_eq!(read_proper_list(&ov_owner, ov_ks).len(), 6);
+}
+
+#[test]
+fn remediation_h2_d4_erts_internal_map_next_list_accumulator_and_badarg_otp29() {
+    let atoms = AtomTable::with_bootstrap();
+    let iterator_atom = atoms.intern("iterator");
+    let none_atom = atoms.intern("none");
+    let sentinel_atom = atoms.intern("sentinel");
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(8192, 256);
+
+    // 1. Non-map in `erts_internal:map_next/3` MUST raise `BadArg` (not `BadMap`) in both modes!
+    let slot_mn = ExtStdlibBifRegistry::resolve_by_names("erts_internal", "map_next", 3).unwrap();
+    let (err_iter, err_list, culprit_unchanged, m0_list_res) = owner
+        .with_bif_ctx(|ctx| {
+            let e1 = bif_erts_internal_map_next(
+                ctx,
+                BifVal::small(0),
+                BifVal::atom(sentinel_atom),
+                BifVal::atom(iterator_atom),
+                iterator_atom,
+                none_atom,
+            )
+            .into_result()
+            .map(BifVal::raw);
+            let mut env = CoreBifEnv {
+                ctx,
+                self_pid: RawWord::pid(1, 0),
+                atoms: &atoms,
+                ets: &ets,
+                bad_culprit: RawWord::nil(),
+            };
+            let e2 = ExtStdlibBifRegistry::call(
+                slot_mn,
+                &mut env,
+                &[BifVal::small(0), BifVal::atom(sentinel_atom), BifVal::nil()],
+            )
+            .into_result()
+            .map(BifVal::raw);
+            let culprit = env.bad_culprit;
+            let empty_map = bif_maps_from_list(env.ctx, Some(&atoms), BifVal::nil())
+                .into_result()
+                .unwrap();
+            let sentinel_list = env.ctx.cons(BifVal::atom(sentinel_atom), BifVal::nil());
+            let m0_res = bif_erts_internal_map_next(
+                env.ctx,
+                BifVal::small(0),
+                empty_map,
+                sentinel_list,
+                iterator_atom,
+                none_atom,
+            )
+            .into_result()
+            .unwrap()
+            .raw();
+            (e1, e2, culprit, m0_res)
+        })
+        .unwrap()
+        .0;
+
+    assert_eq!(err_iter, Err(BifErr::BadArg));
+    assert_eq!(err_list, Err(BifErr::BadArg));
+    assert_eq!(culprit_unchanged, RawWord::nil());
+    let m0_elems = read_proper_list(&owner, m0_list_res);
+    assert_eq!(m0_elems, vec![RawWord::atom(sentinel_atom)]);
+
+    // 2. Multi-chunk list-accumulator drain on a 45-entry HAMT (`> 32` chunk size)!
+    let (map45, mut next_acc) = owner
+        .with_bif_ctx(|ctx| {
+            let mut l = BifVal::nil();
+            for i in (1..=45i64).rev() {
+                let p = ctx.tuple2(BifVal::small(i), BifVal::small(i * 10));
+                l = ctx.cons(p, l);
+            }
+            let m = bif_maps_from_list(ctx, Some(&atoms), l)
+                .into_result()
+                .unwrap();
+            let init_acc = ctx.cons(BifVal::atom(sentinel_atom), BifVal::nil());
+            let first = bif_erts_internal_map_next(
+                ctx,
+                BifVal::small(0),
+                m,
+                init_acc,
+                iterator_atom,
+                none_atom,
+            )
+            .into_result()
+            .unwrap()
+            .raw();
+            (m.raw(), first)
+        })
+        .unwrap()
+        .0;
+
+    loop {
+        let maybe_step = owner
+            .with_turn_read(next_acc, |read, bw| {
+                let (h1, t1) = read.as_cons(bw)?;
+                let pos = h1.as_small()?;
+                let (h2, rest) = read.as_cons(t1)?;
+                if h2.raw() == map45 {
+                    Some((pos, rest.raw()))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let Some((pos, rest_acc)) = maybe_step else {
+            break;
+        };
+        next_acc = owner
+            .with_bif_ctx(|ctx| {
+                let m_bv = ctx.brand_raw(map45);
+                let r_bv = ctx.brand_raw(rest_acc);
+                bif_erts_internal_map_next(
+                    ctx,
+                    BifVal::small(pos),
+                    m_bv,
+                    r_bv,
+                    iterator_atom,
+                    none_atom,
+                )
+                .into_result()
+                .unwrap()
+                .raw()
+            })
+            .unwrap()
+            .0;
+    }
+
+    let final_elems = read_proper_list(&owner, next_acc);
+    assert_eq!(final_elems.len(), 46);
+    assert_eq!(final_elems[45], RawWord::atom(sentinel_atom));
+    let mut seen = BTreeMap::new();
+    for &item in &final_elems[..45] {
+        owner
+            .with_turn_read(item, |read, bw| {
+                let k = read
+                    .tuple_element_1based(bw, 1)
+                    .unwrap()
+                    .as_small()
+                    .unwrap();
+                let v = read
+                    .tuple_element_1based(bw, 2)
+                    .unwrap()
+                    .as_small()
+                    .unwrap();
+                seen.insert(k, v);
+            })
+            .unwrap();
+    }
+    assert_eq!(seen.len(), 45);
+    for i in 1..=45i64 {
+        assert_eq!(seen[&i], i * 10);
+    }
+}
+
+#[test]
+fn remediation_h2_d5_d6_malformed_subbin_empty_args_and_deep_10k_traversal() {
+    let atoms = AtomTable::with_bootstrap();
+    let ets = EtsRegistry::new();
+    let mut owner = RegionOwner::with_capacity(65_536, 256);
+
+    // 1. All 22 `EXT_STDLIB_BIF_TABLE` entries return `BadArity` (`0` panics!) on empty `&[]` args.
+    owner
+        .with_bif_ctx(|ctx| {
+            let mut env = CoreBifEnv {
+                ctx,
+                self_pid: RawWord::pid(1, 0),
+                atoms: &atoms,
+                ets: &ets,
+                bad_culprit: RawWord::nil(),
+            };
+            for slot in 0..EXT_STDLIB_BIF_TABLE.len() {
+                assert_eq!(
+                    ExtStdlibBifRegistry::call(slot, &mut env, &[]).into_result(),
+                    Err(BifErr::BadArity)
+                );
+            }
+        })
+        .unwrap();
+
+    // 2. Malformed `HDR_SUB_BIN` (out-of-bounds window over a 3-byte `HeapBin`) degrades cleanly
+    // to `BadArg` without panicking across `bs_create_bin_raw`, `bif_iolist_size`, and `bif_binary_to_list`.
+    let (bs_res, io_res, bl_res) = owner
+        .with_bif_ctx(|ctx| {
+            let root = alloc_binary_raw(&mut ctx.heap, b"abc");
+            let top = ctx.heap.young_top;
+            ctx.heap.young[top] = RawWord::sub_bin_header(0, 0);
+            ctx.heap.young[top + 1] = root;
+            ctx.heap.young[top + 2] = RawWord(10); // byte_off = 10 > 3!
+            ctx.heap.young[top + 3] = RawWord(4);
+            ctx.heap.young_top = top + 4;
+            let bad_sub = RawWord::direct(
+                dreamvm_core_word::TAG_BOXED,
+                dreamvm_core_word::SPACE_YOUNG,
+                top,
+            );
+
+            let r1 = bs_create_bin_raw(
+                &mut ctx.heap,
+                &[BsCreateSeg::Binary {
+                    seg: 1,
+                    unit: 8,
+                    size: None,
+                    value: bad_sub,
+                }],
+            );
+            let bad_sub_bv = ctx.brand_raw(bad_sub);
+            let r2 = bif_iolist_size(ctx, bad_sub_bv)
+                .into_result()
+                .map(BifVal::raw);
+            let r3 = bif_binary_to_list(ctx, bad_sub_bv)
+                .into_result()
+                .map(BifVal::raw);
+            (r1, r2, r3)
+        })
+        .unwrap()
+        .0;
+
+    assert_eq!(
+        bs_res,
+        Err(BsCreateErr {
+            segment_1based: 1,
+            kind: BsCreateErrKind::BadArg,
+        })
+    );
+    assert_eq!(io_res, Err(BifErr::BadArg));
+    assert_eq!(bl_res, Err(BifErr::BadArg));
+
+    // 3. 10,000-deep left-nested list `[[[[...], 65], 65], ...]` in `lists:flatten/1` & `iolist_size/1`
+    // executes iteratively with zero Rust call-stack overflow!
+    let (flat_len, io_sz) = owner
+        .with_bif_ctx(|ctx| {
+            let mut deep = BifVal::nil();
+            for _ in 0..10_000 {
+                let tail = ctx.cons(BifVal::small(65), BifVal::nil());
+                deep = ctx.cons(deep, tail);
+            }
+            let io_sz = bif_iolist_size(ctx, deep)
+                .into_result()
+                .unwrap()
+                .as_small()
+                .unwrap();
+            let flat = bif_lists_flatten(ctx, deep).into_result().unwrap().raw();
+            (flat, io_sz)
+        })
+        .unwrap()
+        .0;
+    assert_eq!(io_sz, 10_000);
+    assert_eq!(read_proper_list(&owner, flat_len).len(), 10_000);
 }

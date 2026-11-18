@@ -1,7 +1,10 @@
 //! Extended Core OTP 29 `erlang`, `lists`, `maps`, and `erts_internal` BIFs (`#![forbid(unsafe_code)]`),
-//! returning single-register `BifRet<'call>` (`8 B` in `rax`, `0` `sret` spills) with stack-buffered
-//! integer formatting (`[u8; 66]`) and zero-copy `BifCtx::split_young_for_write` list construction.
+//! returning single-register `BifRet<'call>` (`8 B` in `rax`, `0` `sret` spills) with panic-free
+//! stack-buffered integer formatting (`[u8; 24]` / `[u8; 66]`), arbitrary-precision `HDR_BIG_INT`
+//! parsing/formatting, zero-`Vec` `iolist_size/1` traversal, and zero-copy
+//! `BifCtx::split_young_for_write` list construction.
 
+use core::cmp::Ordering;
 use core::hint::cold_path;
 
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
@@ -9,20 +12,31 @@ use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_with_descriptor_raw,
 };
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
-use dreamvm_core_heap::region::{
-    HeapMut, TurnRead, compute_key_tuple_flags, pack_bytes_le_into_slice,
-};
-use dreamvm_core_heap::term_cmp::{map_key_cmp, term_eq_exact};
+use dreamvm_core_heap::region::{HeapMut, compute_key_tuple_flags, pack_bytes_le_into_slice};
 use dreamvm_core_word::{
-    AtomTable, EMPTY_TUPLE_RAW, HDR_FLATMAP, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE,
-    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED,
-    TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    AtomTable, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
+    HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
+    HDR_TUPLE, HeaderSubtag, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG,
+    NIL_RAW, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::registry::{CoreBifEntry, CoreBifEnv};
 use crate::{BifCtx, BifErr, BifRet, BifVal};
 
 const MAP_NEXT_CHUNK_SIZE: usize = 32;
+const INLINE_TRAVERSAL_STACK: usize = 16;
+
+/// Hard upper bound on `lists:seq/2,3` length (`16,777,216` elements) returning `SystemLimit`
+/// cleanly rather than hanging/OOM-aborting on `lists:seq(1, 1 bsl 50)`.
+pub const MAX_SEQ_LEN: usize = 1 << 24;
+
+/// Hard upper bound on parsed `HDR_BIG_INT` magnitude limbs (`4096` limbs = `262,144` bits).
+const MAX_PARSED_BIGINT_LIMBS: usize = 4096;
+
+#[inline(always)]
+const fn is_immediate_word(w: RawWord) -> bool {
+    (w.0 & 0b110) == 0
+}
 
 #[inline(always)]
 const fn is_cons_word(w: RawWord) -> bool {
@@ -34,6 +48,12 @@ const fn is_cons_word(w: RawWord) -> bool {
 const fn is_tuple_word(w: RawWord) -> bool {
     (w.0 & TAG_MASK) == TAG_TUPLE
         || ((w.0 & TAG_MASK) == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_TUPLE)
+}
+
+#[inline(always)]
+const fn is_boxed_word(w: RawWord) -> bool {
+    (w.0 & TAG_MASK) == TAG_BOXED
+        || ((w.0 & TAG_MASK) == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_BOXED)
 }
 
 /// Static zero-`dyn` table of extended OTP 29 stdlib BIFs (`erlang`, `lists`, `maps`, `erts_internal`).
@@ -210,7 +230,7 @@ impl ExtStdlibBifRegistry {
 }
 
 // ============================================================================
-// Integer <-> Binary / List Conversions (Stack `[u8; 66]`, 0 `Vec` Allocs)
+// Integer <-> Binary / List Conversions (Panic-Free Stack Buffers + `HDR_BIG_INT`)
 // ============================================================================
 
 #[inline(always)]
@@ -222,7 +242,9 @@ fn alloc_small_heap_bin_raw(heap: &mut HeapMut<'_>, bytes: &[u8]) -> RawWord {
         && let Some(dst) = heap.young.get_mut(top..end)
     {
         dst[0] = RawWord::heap_bin_header(bytes.len());
-        pack_bytes_le_into_slice(&mut dst[1..], bytes);
+        if let Some(payload) = dst.get_mut(1..) {
+            pack_bytes_le_into_slice(payload, bytes);
+        }
         heap.young_top = end;
         return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
     }
@@ -230,79 +252,209 @@ fn alloc_small_heap_bin_raw(heap: &mut HeapMut<'_>, bytes: &[u8]) -> RawWord {
 }
 
 #[inline(always)]
-fn format_i64_base10(val: i64, buf: &mut [u8; 66]) -> &[u8] {
+fn format_i64_base10(val: i64, buf: &mut [u8; 24]) -> &[u8] {
+    if val == 0 {
+        buf[23] = b'0';
+        return &buf[23..];
+    }
     let neg = val < 0;
     let mut mag: u64 = val.unsigned_abs();
-    let mut pos = buf.len();
-    if mag == 0 {
-        pos -= 1;
-        buf[pos] = b'0';
-    } else {
-        while mag > 0 {
-            pos -= 1;
-            buf[pos] = b'0' + ((mag % 10) as u8);
-            mag /= 10;
+    let mut written = 0usize;
+    for slot in buf.iter_mut().rev() {
+        if mag == 0 {
+            if neg {
+                *slot = b'-';
+                written += 1;
+            }
+            break;
         }
-        if neg {
-            pos -= 1;
-            buf[pos] = b'-';
-        }
+        *slot = b'0' + ((mag % 10) as u8);
+        mag /= 10;
+        written += 1;
     }
-    &buf[pos..]
+    buf.get(buf.len() - written..).unwrap_or(&[])
 }
 
 #[inline(always)]
 fn format_i64_base(val: i64, base: u32, buf: &mut [u8; 66]) -> &[u8] {
-    const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if val == 0 {
+        buf[65] = b'0';
+        return &buf[65..];
+    }
     let neg = val < 0;
     let mut mag: u64 = val.unsigned_abs();
-    let mut pos = buf.len();
-    if mag == 0 {
-        pos -= 1;
-        buf[pos] = b'0';
-    } else {
-        let b = base as u64;
-        while mag > 0 {
-            pos -= 1;
-            buf[pos] = DIGITS[(mag % b) as usize];
-            mag /= b;
+    let b = u64::from(base);
+    let mut written = 0usize;
+    for slot in buf.iter_mut().rev() {
+        if mag == 0 {
+            if neg {
+                *slot = b'-';
+                written += 1;
+            }
+            break;
         }
-        if neg {
-            pos -= 1;
-            buf[pos] = b'-';
-        }
+        let d = (mag % b) as u8;
+        *slot = if d < 10 { b'0' + d } else { b'A' + (d - 10) };
+        mag /= b;
+        written += 1;
     }
-    &buf[pos..]
+    buf.get(buf.len() - written..).unwrap_or(&[])
 }
 
-/// `erlang:integer_to_binary/1` — base-10 stack `[u8; 66]` formatter returning `BifRet<'call>`
-/// in `rax` (`0` `sret` spills, `0` `Vec` heap allocations).
+fn read_bigint_in_heap<'a>(heap: &'a HeapMut<'_>, raw: RawWord) -> Option<(bool, &'a [RawWord])> {
+    let tail = heap.object_tail(raw, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
+        return None;
+    }
+    let limb_count = RawWord::header_payload(hdr);
+    if limb_count == 0 {
+        return None;
+    }
+    let is_neg = ((hdr >> 7) & 1) != 0;
+    let limbs = tail.get(1..1 + limb_count)?;
+    Some((is_neg, limbs))
+}
+
+fn alloc_bigint_in_heap(heap: &mut HeapMut<'_>, is_neg: bool, limbs: &[RawWord]) -> RawWord {
+    let hdr =
+        RawWord(HeaderWord::new(HeaderSubtag::BigInt, u8::from(is_neg), limbs.len() as u64).0);
+    let total = 1 + limbs.len();
+    let top = heap.young_top;
+    if let Some(end) = top.checked_add(total)
+        && let Some(dst) = heap.young.get_mut(top..end)
+    {
+        dst[0] = hdr;
+        if let Some(payload) = dst.get_mut(1..) {
+            payload.copy_from_slice(limbs);
+        }
+        heap.young_top = end;
+        return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+    }
+    let scratch = heap.overflow_mut();
+    let idx = scratch.words.len();
+    scratch.words.reserve(total);
+    scratch.words.push(hdr);
+    scratch.words.extend_from_slice(limbs);
+    RawWord::overflow_ref(TAG_BOXED, idx)
+}
+
+fn format_bigint_bytes(is_neg: bool, raw_limbs: &[RawWord], base: u32) -> Vec<u8> {
+    let mut work: Vec<u64> = raw_limbs.iter().map(|w| w.0).collect();
+    while work.last() == Some(&0) {
+        work.pop();
+    }
+    if work.is_empty() {
+        return vec![b'0'];
+    }
+    let b = u64::from(base);
+    let mut chunk_base: u64 = b;
+    let mut chunk_digits: usize = 1;
+    while let Some(next) = chunk_base.checked_mul(b) {
+        if next > (1u64 << 32) {
+            break;
+        }
+        chunk_base = next;
+        chunk_digits += 1;
+    }
+    let cb128 = u128::from(chunk_base);
+    let mut rev_digits: Vec<u8> = Vec::with_capacity(work.len() * 20 + 2);
+    while !work.is_empty() {
+        let mut rem: u128 = 0;
+        for limb in work.iter_mut().rev() {
+            let cur = (rem << 64) | u128::from(*limb);
+            *limb = (cur / cb128) as u64;
+            rem = cur % cb128;
+        }
+        while work.last() == Some(&0) {
+            work.pop();
+        }
+        let mut r = rem as u64;
+        if work.is_empty() {
+            while r > 0 {
+                let d = (r % b) as u8;
+                rev_digits.push(if d < 10 { b'0' + d } else { b'A' + (d - 10) });
+                r /= b;
+            }
+        } else {
+            for _ in 0..chunk_digits {
+                let d = (r % b) as u8;
+                rev_digits.push(if d < 10 { b'0' + d } else { b'A' + (d - 10) });
+                r /= b;
+            }
+        }
+    }
+    if is_neg {
+        rev_digits.push(b'-');
+    }
+    rev_digits.reverse();
+    rev_digits
+}
+
+#[inline(never)]
+#[cold]
+fn format_bigint_to_binary_slow<'call>(
+    ctx: &mut BifCtx<'call>,
+    int_raw: RawWord,
+    base: u32,
+) -> BifRet<'call> {
+    cold_path();
+    let Some((is_neg, limbs)) = read_bigint_in_heap(&ctx.heap, int_raw) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let bytes = format_bigint_bytes(is_neg, limbs, base);
+    BifRet::ok(ctx.binary(&bytes))
+}
+
+#[inline(never)]
+#[cold]
+fn format_bigint_to_list_slow<'call>(
+    ctx: &mut BifCtx<'call>,
+    int_raw: RawWord,
+    base: u32,
+) -> BifRet<'call> {
+    cold_path();
+    let Some((is_neg, limbs)) = read_bigint_in_heap(&ctx.heap, int_raw) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let bytes = format_bigint_bytes(is_neg, limbs, base);
+    BifRet::ok(BifVal::from_raw_unchecked_call(build_byte_list_raw(
+        &mut ctx.heap,
+        &bytes,
+    )))
+}
+
+/// `erlang:integer_to_binary/1` — base-10 stack `[u8; 24]` formatter returning `BifRet<'call>`
+/// in `rax` (`0` `sret` spills, `0` `Vec` heap allocations, `0` `panic_bounds_check` calls).
 #[inline(never)]
 pub fn bif_integer_to_binary_10<'call>(
     ctx: &mut BifCtx<'call>,
     int_val: BifVal<'call>,
 ) -> BifRet<'call> {
     let Some(val) = int_val.as_small() else {
-        return BifRet::err(BifErr::BadArg);
+        return format_bigint_to_binary_slow(ctx, int_val.raw(), 10);
     };
-    let mut buf = [0u8; 66];
+    let mut buf = [0u8; 24];
     let formatted = format_i64_base10(val, &mut buf);
     let bin = alloc_small_heap_bin_raw(&mut ctx.heap, formatted);
     BifRet::ok(BifVal::from_raw_unchecked_call(bin))
 }
 
-/// `erlang:integer_to_binary/2` — bases `2..=36`, zero-`Vec` stack `[u8; 66]` buffer.
+/// `erlang:integer_to_binary/2` — bases `2..=36`, zero-`Vec` stack `[u8; 66]` buffer on `Small`.
 pub fn bif_integer_to_binary<'call>(
     ctx: &mut BifCtx<'call>,
     int_val: BifVal<'call>,
     base_val: BifVal<'call>,
 ) -> BifRet<'call> {
-    let (Some(val), Some(base)) = (int_val.as_small(), base_val.as_small()) else {
+    let Some(base) = base_val.as_small() else {
         return BifRet::err(BifErr::BadArg);
     };
     if !(2..=36).contains(&base) {
         return BifRet::err(BifErr::BadArg);
     }
+    let Some(val) = int_val.as_small() else {
+        return format_bigint_to_binary_slow(ctx, int_val.raw(), base as u32);
+    };
     let mut buf = [0u8; 66];
     let formatted = format_i64_base(val, base as u32, &mut buf);
     let bin = alloc_small_heap_bin_raw(&mut ctx.heap, formatted);
@@ -315,9 +467,9 @@ pub fn bif_integer_to_list_10<'call>(
     int_val: BifVal<'call>,
 ) -> BifRet<'call> {
     let Some(val) = int_val.as_small() else {
-        return BifRet::err(BifErr::BadArg);
+        return format_bigint_to_list_slow(ctx, int_val.raw(), 10);
     };
-    let mut buf = [0u8; 66];
+    let mut buf = [0u8; 24];
     let formatted = format_i64_base10(val, &mut buf);
     BifRet::ok(BifVal::from_raw_unchecked_call(build_byte_list_raw(
         &mut ctx.heap,
@@ -331,12 +483,15 @@ pub fn bif_integer_to_list<'call>(
     int_val: BifVal<'call>,
     base_val: BifVal<'call>,
 ) -> BifRet<'call> {
-    let (Some(val), Some(base)) = (int_val.as_small(), base_val.as_small()) else {
+    let Some(base) = base_val.as_small() else {
         return BifRet::err(BifErr::BadArg);
     };
     if !(2..=36).contains(&base) {
         return BifRet::err(BifErr::BadArg);
     }
+    let Some(val) = int_val.as_small() else {
+        return format_bigint_to_list_slow(ctx, int_val.raw(), base as u32);
+    };
     let mut buf = [0u8; 66];
     let formatted = format_i64_base(val, base as u32, &mut buf);
     BifRet::ok(BifVal::from_raw_unchecked_call(build_byte_list_raw(
@@ -345,13 +500,103 @@ pub fn bif_integer_to_list<'call>(
     )))
 }
 
-fn parse_integer_bytes(bytes: &[u8], base: i64) -> Result<RawWord, BifErr> {
-    if !(2..=36).contains(&base) || bytes.is_empty() {
+#[inline(always)]
+fn decode_digit(b: u8, base_u: u64) -> Option<u64> {
+    let d = match b {
+        b'0'..=b'9' => u64::from(b - b'0'),
+        b'a'..=b'z' => u64::from(b - b'a' + 10),
+        b'A'..=b'Z' => u64::from(b - b'A' + 10),
+        _ => return None,
+    };
+    (d < base_u).then_some(d)
+}
+
+#[inline(always)]
+fn finalize_u64_integer(heap: &mut HeapMut<'_>, neg: bool, mag: u64) -> RawWord {
+    if mag == 0 {
+        return RawWord::small(0);
+    }
+    if neg {
+        if mag == (1u64 << 60) {
+            return RawWord::small(-(1i64 << 60));
+        }
+        if mag < (1u64 << 60) {
+            return RawWord::small(-(mag as i64));
+        }
+    } else if mag <= ((1u64 << 60) - 1) {
+        return RawWord::small(mag as i64);
+    }
+    alloc_bigint_in_heap(heap, neg, &[RawWord(mag)])
+}
+
+#[inline(never)]
+#[cold]
+fn parse_bigint_digits_slow(
+    heap: &mut HeapMut<'_>,
+    neg: bool,
+    digits: &[u8],
+    base_u: u64,
+) -> Result<RawWord, BifErr> {
+    cold_path();
+    let mut limbs: Vec<u64> = Vec::with_capacity(4);
+    let mut over_limit = false;
+    let b128 = u128::from(base_u);
+
+    for &byte in digits {
+        let Some(d) = decode_digit(byte, base_u) else {
+            return Err(BifErr::BadArg);
+        };
+        if over_limit {
+            continue;
+        }
+        if limbs.is_empty() {
+            if d != 0 {
+                limbs.push(d);
+            }
+            continue;
+        }
+        let mut carry = u128::from(d);
+        for limb in &mut limbs {
+            let prod = u128::from(*limb) * b128 + carry;
+            *limb = prod as u64;
+            carry = prod >> 64;
+        }
+        if carry != 0 {
+            if limbs.len() >= MAX_PARSED_BIGINT_LIMBS {
+                over_limit = true;
+            } else {
+                limbs.push(carry as u64);
+            }
+        }
+    }
+
+    if over_limit {
+        return Err(BifErr::SystemLimit);
+    }
+    if limbs.is_empty() {
+        return Ok(RawWord::small(0));
+    }
+    if limbs.len() == 1 {
+        return Ok(finalize_u64_integer(heap, neg, limbs[0]));
+    }
+    let raw_limbs: Vec<RawWord> = limbs.into_iter().map(RawWord).collect();
+    Ok(alloc_bigint_in_heap(heap, neg, &raw_limbs))
+}
+
+fn parse_integer_bytes_in_heap(
+    heap: &mut HeapMut<'_>,
+    bytes: &[u8],
+    base: i64,
+) -> Result<RawWord, BifErr> {
+    if !(2..=36).contains(&base) {
         return Err(BifErr::BadArg);
     }
-    let (neg, digits) = match bytes[0] {
-        b'+' => (false, &bytes[1..]),
-        b'-' => (true, &bytes[1..]),
+    let Some((&first, rest)) = bytes.split_first() else {
+        return Err(BifErr::BadArg);
+    };
+    let (neg, digits) = match first {
+        b'+' => (false, rest),
+        b'-' => (true, rest),
         _ => (false, bytes),
     };
     if digits.is_empty() {
@@ -359,49 +604,33 @@ fn parse_integer_bytes(bytes: &[u8], base: i64) -> Result<RawWord, BifErr> {
     }
 
     let base_u = base as u64;
-    let limit: u64 = if neg { 1u64 << 60 } else { (1u64 << 60) - 1 };
     let mut mag: u64 = 0;
-    let mut overflowed = false;
 
     for &b in digits {
-        let d = match b {
-            b'0'..=b'9' => (b - b'0') as u64,
-            b'a'..=b'z' => (b - b'a' + 10) as u64,
-            b'A'..=b'Z' => (b - b'A' + 10) as u64,
-            _ => return Err(BifErr::BadArg),
-        };
-        if d >= base_u {
+        let Some(d) = decode_digit(b, base_u) else {
             return Err(BifErr::BadArg);
-        }
-        if !overflowed {
-            match mag.checked_mul(base_u).and_then(|m| m.checked_add(d)) {
-                Some(next) if next <= limit => mag = next,
-                _ => overflowed = true,
-            }
+        };
+        match mag.checked_mul(base_u).and_then(|m| m.checked_add(d)) {
+            Some(next) => mag = next,
+            None => return parse_bigint_digits_slow(heap, neg, digits, base_u),
         }
     }
 
-    if overflowed {
-        return Err(BifErr::SystemLimit);
-    }
-
-    let signed = if neg {
-        (-(mag as i128)) as i64
-    } else {
-        mag as i64
-    };
-    Ok(RawWord::small(signed))
+    Ok(finalize_u64_integer(heap, neg, mag))
 }
 
 /// `erlang:binary_to_integer/1`
 #[inline]
-pub fn bif_binary_to_integer<'call>(ctx: &BifCtx<'call>, bin_val: BifVal<'call>) -> BifRet<'call> {
+pub fn bif_binary_to_integer<'call>(
+    ctx: &mut BifCtx<'call>,
+    bin_val: BifVal<'call>,
+) -> BifRet<'call> {
     bif_binary_to_integer_base(ctx, bin_val, BifVal::small(10))
 }
 
 /// `erlang:binary_to_integer/2`
 pub fn bif_binary_to_integer_base<'call>(
-    ctx: &BifCtx<'call>,
+    ctx: &mut BifCtx<'call>,
     bin_val: BifVal<'call>,
     base_val: BifVal<'call>,
 ) -> BifRet<'call> {
@@ -411,24 +640,76 @@ pub fn bif_binary_to_integer_base<'call>(
     if !(2..=36).contains(&base) {
         return BifRet::err(BifErr::BadArg);
     }
-    let Some(bytes) = read_aligned_bin_in_heap(&ctx.heap, bin_val.raw()) else {
-        return BifRet::err(BifErr::BadArg);
+    let parsed_fast = {
+        let Some(bytes) = read_aligned_bin_in_heap(&ctx.heap, bin_val.raw()) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        parse_integer_preview(bytes.as_slice(), base as u64)
     };
-    match parse_integer_bytes(bytes.as_slice(), base) {
-        Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
-        Err(e) => BifRet::err(e),
+    match parsed_fast {
+        PreviewInt::SmallOrU64 { neg, mag } => {
+            let w = finalize_u64_integer(&mut ctx.heap, neg, mag);
+            BifRet::ok(BifVal::from_raw_unchecked_call(w))
+        }
+        PreviewInt::BigDigits { neg, owned } => {
+            match parse_bigint_digits_slow(&mut ctx.heap, neg, &owned, base as u64) {
+                Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+                Err(e) => BifRet::err(e),
+            }
+        }
+        PreviewInt::BadArg => BifRet::err(BifErr::BadArg),
     }
+}
+
+enum PreviewInt {
+    SmallOrU64 { neg: bool, mag: u64 },
+    BigDigits { neg: bool, owned: Vec<u8> },
+    BadArg,
+}
+
+#[inline]
+fn parse_integer_preview(bytes: &[u8], base_u: u64) -> PreviewInt {
+    let Some((&first, rest)) = bytes.split_first() else {
+        return PreviewInt::BadArg;
+    };
+    let (neg, digits) = match first {
+        b'+' => (false, rest),
+        b'-' => (true, rest),
+        _ => (false, bytes),
+    };
+    if digits.is_empty() {
+        return PreviewInt::BadArg;
+    }
+    let mut mag: u64 = 0;
+    for &b in digits {
+        let Some(d) = decode_digit(b, base_u) else {
+            return PreviewInt::BadArg;
+        };
+        match mag.checked_mul(base_u).and_then(|m| m.checked_add(d)) {
+            Some(next) => mag = next,
+            None => {
+                return PreviewInt::BigDigits {
+                    neg,
+                    owned: digits.to_vec(),
+                };
+            }
+        }
+    }
+    PreviewInt::SmallOrU64 { neg, mag }
 }
 
 /// `erlang:list_to_integer/1`
 #[inline]
-pub fn bif_list_to_integer<'call>(ctx: &BifCtx<'call>, list_val: BifVal<'call>) -> BifRet<'call> {
+pub fn bif_list_to_integer<'call>(
+    ctx: &mut BifCtx<'call>,
+    list_val: BifVal<'call>,
+) -> BifRet<'call> {
     bif_list_to_integer_base(ctx, list_val, BifVal::small(10))
 }
 
 /// `erlang:list_to_integer/2`
 pub fn bif_list_to_integer_base<'call>(
-    ctx: &BifCtx<'call>,
+    ctx: &mut BifCtx<'call>,
     list_val: BifVal<'call>,
     base_val: BifVal<'call>,
 ) -> BifRet<'call> {
@@ -456,8 +737,8 @@ pub fn bif_list_to_integer_base<'call>(
         let b = byte as u8;
         if let Some(vec) = spill.as_mut() {
             vec.push(b);
-        } else if stack_len < stack_buf.len() {
-            stack_buf[stack_len] = b;
+        } else if let Some(slot) = stack_buf.get_mut(stack_len) {
+            *slot = b;
             stack_len += 1;
         } else {
             let mut vec = Vec::with_capacity(128);
@@ -473,9 +754,9 @@ pub fn bif_list_to_integer_base<'call>(
 
     let slice = match spill.as_ref() {
         Some(v) => v.as_slice(),
-        None => &stack_buf[..stack_len],
+        None => stack_buf.get(..stack_len).unwrap_or(&[]),
     };
-    match parse_integer_bytes(slice, base) {
+    match parse_integer_bytes_in_heap(&mut ctx.heap, slice, base) {
         Ok(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
         Err(e) => BifRet::err(e),
     }
@@ -505,9 +786,15 @@ pub fn bif_tuple_to_list<'call>(ctx: &mut BifCtx<'call>, tup_val: BifVal<'call>)
             && let Some(need) = arity.checked_mul(2)
             && let Some(dst) = young_free.get_mut(..need)
         {
-            for (i, &elem) in elems.iter().enumerate() {
-                dst[i * 2] = elem;
-                dst[i * 2 + 1] = if i + 1 < arity {
+            for (i, (cell, &elem)) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(elems.iter())
+                .enumerate()
+            {
+                cell[0] = elem;
+                cell[1] = if i + 1 < arity {
                     RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
                 } else {
                     RawWord::nil()
@@ -561,8 +848,8 @@ pub fn bif_list_to_tuple<'call>(ctx: &mut BifCtx<'call>, list_val: BifVal<'call>
         let elem = pair[0];
         if let Some(vec) = spill.as_mut() {
             vec.push(elem);
-        } else if stack_len < stack_elems.len() {
-            stack_elems[stack_len] = elem;
+        } else if let Some(slot) = stack_elems.get_mut(stack_len) {
+            *slot = elem;
             stack_len += 1;
         } else {
             let mut vec = Vec::with_capacity(32);
@@ -578,7 +865,7 @@ pub fn bif_list_to_tuple<'call>(ctx: &mut BifCtx<'call>, list_val: BifVal<'call>
 
     let slice = match spill.as_ref() {
         Some(v) => v.as_slice(),
-        None => &stack_elems[..stack_len],
+        None => stack_elems.get(..stack_len).unwrap_or(&[]),
     };
     let tup = ctx.heap.alloc_tuple(slice);
     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
@@ -586,12 +873,65 @@ pub fn bif_list_to_tuple<'call>(ctx: &mut BifCtx<'call>, list_val: BifVal<'call>
 
 /// `erlang:binary_to_list/1`
 pub fn bif_binary_to_list<'call>(ctx: &mut BifCtx<'call>, bin_val: BifVal<'call>) -> BifRet<'call> {
-    let Some(bytes) = read_aligned_bin_in_heap(&ctx.heap, bin_val.raw()) else {
-        return BifRet::err(BifErr::BadArg);
+    let raw = bin_val.raw();
+    if let Some((read, young_free, top)) = ctx.split_young_for_write()
+        && let Some(tail) = read.object_tail(raw, TAG_BOXED)
+        && let Some(&hdr) = tail.first()
+        && (hdr.0 & HDR_SUBTAG_MASK) == HDR_REFC_BIN
+        && let Some(&id_w) = tail.get(1)
+    {
+        let total = RawWord::header_payload(hdr.0);
+        if let Some(src) = read.bins.get_slice(id_w.0 as u32, total) {
+            if src.is_empty() {
+                return BifRet::ok(BifVal::nil());
+            }
+            if let Some(need) = src.len().checked_mul(2)
+                && let Some(dst) = young_free.get_mut(..need)
+            {
+                let n = src.len();
+                for (i, (cell, &b)) in dst
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(src.iter())
+                    .enumerate()
+                {
+                    cell[0] = RawWord::small(i64::from(b));
+                    cell[1] = if i + 1 < n {
+                        RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
+                    } else {
+                        RawWord::nil()
+                    };
+                }
+                ctx.advance_young_top(top + need);
+                return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
+                    TAG_CONS,
+                    SPACE_YOUNG,
+                    top,
+                )));
+            }
+        }
+    }
+
+    enum Materialized {
+        Inline([u8; ON_HEAP_BIN_LIMIT], u8),
+        Owned(Vec<u8>),
+    }
+    let mat = {
+        let Some(bytes) = read_aligned_bin_in_heap(&ctx.heap, raw) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        match bytes {
+            BinBytes::Inline { buf, len } => Materialized::Inline(buf, len),
+            BinBytes::Borrowed(s) => Materialized::Owned(s.to_vec()),
+            BinBytes::Owned(v) => Materialized::Owned(v),
+        }
     };
-    let list = match bytes {
-        BinBytes::Inline { buf, len } => build_byte_list_raw(&mut ctx.heap, &buf[..len as usize]),
-        BinBytes::Owned(v) => build_byte_list_raw(&mut ctx.heap, &v),
+    let list = match &mat {
+        Materialized::Inline(buf, len) => {
+            build_byte_list_raw(&mut ctx.heap, buf.get(..(*len as usize)).unwrap_or(&[]))
+        }
+        Materialized::Owned(v) => build_byte_list_raw(&mut ctx.heap, v),
     };
     BifRet::ok(BifVal::from_raw_unchecked_call(list))
 }
@@ -606,19 +946,116 @@ pub fn bif_binary_to_list_range<'call>(
     let (Some(start), Some(stop)) = (start_val.as_small(), stop_val.as_small()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let Some(bytes) = read_aligned_bin_in_heap(&ctx.heap, bin_val.raw()) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    let slice = bytes.as_slice();
-    if start < 1 || stop < start || (stop as usize) > slice.len() {
+    if start < 1 || stop < start {
         return BifRet::err(BifErr::BadArg);
     }
-    let sub = &slice[(start as usize) - 1..(stop as usize)];
-    let list = build_byte_list_raw(&mut ctx.heap, sub);
+    let start_idx = (start as usize) - 1;
+    let stop_idx = stop as usize;
+
+    let raw = bin_val.raw();
+    if let Some((read, young_free, top)) = ctx.split_young_for_write()
+        && let Some(tail) = read.object_tail(raw, TAG_BOXED)
+        && let Some(&hdr) = tail.first()
+        && (hdr.0 & HDR_SUBTAG_MASK) == HDR_REFC_BIN
+        && let Some(&id_w) = tail.get(1)
+    {
+        let total = RawWord::header_payload(hdr.0);
+        if let Some(full) = read.bins.get_slice(id_w.0 as u32, total) {
+            let Some(sub) = full.get(start_idx..stop_idx) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            if let Some(need) = sub.len().checked_mul(2)
+                && let Some(dst) = young_free.get_mut(..need)
+            {
+                let n = sub.len();
+                for (i, (cell, &b)) in dst
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(sub.iter())
+                    .enumerate()
+                {
+                    cell[0] = RawWord::small(i64::from(b));
+                    cell[1] = if i + 1 < n {
+                        RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
+                    } else {
+                        RawWord::nil()
+                    };
+                }
+                ctx.advance_young_top(top + need);
+                return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
+                    TAG_CONS,
+                    SPACE_YOUNG,
+                    top,
+                )));
+            }
+        }
+    }
+
+    enum SubMat {
+        Inline([u8; ON_HEAP_BIN_LIMIT], u8),
+        Owned(Vec<u8>),
+    }
+    let mat = {
+        let Some(bytes) = read_aligned_bin_in_heap(&ctx.heap, raw) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let Some(sub) = bytes.as_slice().get(start_idx..stop_idx) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        if sub.len() <= ON_HEAP_BIN_LIMIT {
+            let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+            if let Some(dst) = buf.get_mut(..sub.len()) {
+                dst.copy_from_slice(sub);
+            }
+            SubMat::Inline(buf, sub.len() as u8)
+        } else {
+            SubMat::Owned(sub.to_vec())
+        }
+    };
+    let list = match &mat {
+        SubMat::Inline(buf, len) => {
+            build_byte_list_raw(&mut ctx.heap, buf.get(..(*len as usize)).unwrap_or(&[]))
+        }
+        SubMat::Owned(v) => build_byte_list_raw(&mut ctx.heap, v),
+    };
     BifRet::ok(BifVal::from_raw_unchecked_call(list))
 }
 
-/// `erlang:iolist_size/1`
+#[inline(never)]
+#[cold]
+fn push_spill_stack(
+    inline_stack: &[RawWord; INLINE_TRAVERSAL_STACK],
+    spill: &mut Option<Vec<RawWord>>,
+    word: RawWord,
+) {
+    cold_path();
+    let vec = spill.get_or_insert_with(|| {
+        let mut v = Vec::with_capacity(64);
+        v.extend_from_slice(inline_stack);
+        v
+    });
+    vec.push(word);
+}
+
+#[inline(always)]
+fn pop_traversal_stack(
+    inline_stack: &[RawWord; INLINE_TRAVERSAL_STACK],
+    inline_len: &mut usize,
+    spill: &mut Option<Vec<RawWord>>,
+) -> Option<RawWord> {
+    if let Some(vec) = spill.as_mut() {
+        return vec.pop();
+    }
+    if *inline_len == 0 {
+        return None;
+    }
+    *inline_len -= 1;
+    inline_stack.get(*inline_len).copied()
+}
+
+/// `erlang:iolist_size/1` — tail-steps flat lists with an inline `[RawWord; 16]` stack
+/// (`0` `Vec` heap allocations on flat and `<= 16`-deep iolists; spill `Vec` for `10,000`-deep lists).
 pub fn bif_iolist_size<'call>(ctx: &BifCtx<'call>, iolist_val: BifVal<'call>) -> BifRet<'call> {
     let root = iolist_val.raw();
     if root.is_nil() {
@@ -635,40 +1072,65 @@ pub fn bif_iolist_size<'call>(ctx: &BifCtx<'call>, iolist_val: BifVal<'call>) ->
     }
 
     let mut total: u128 = 0;
-    let mut stack = vec![root];
-    while let Some(mut cur) = stack.pop() {
+    let mut inline_stack = [RawWord::nil(); INLINE_TRAVERSAL_STACK];
+    let mut inline_len = 0usize;
+    let mut spill: Option<Vec<RawWord>> = None;
+    let mut next_cur = Some(root);
+
+    while let Some(mut cur) = next_cur {
         while is_cons_word(cur) {
             let Some(pair) = ctx.heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
                 return BifRet::err(BifErr::BadArg);
             };
             let head = pair[0];
             let tail = pair[1];
-            if !tail.is_nil() {
-                if is_cons_word(tail) {
-                    stack.push(tail);
-                } else if let Some(len) = aligned_binary_byte_len(&ctx.heap, tail) {
-                    total += len as u128;
-                } else {
-                    return BifRet::err(BifErr::BadArg);
+
+            if is_cons_word(head) {
+                if !tail.is_nil() {
+                    if is_cons_word(tail) {
+                        if spill.is_none()
+                            && let Some(slot) = inline_stack.get_mut(inline_len)
+                        {
+                            *slot = tail;
+                            inline_len += 1;
+                        } else {
+                            push_spill_stack(&inline_stack, &mut spill, tail);
+                        }
+                    } else if let Some(len) = aligned_binary_byte_len(&ctx.heap, tail) {
+                        total += len as u128;
+                    } else {
+                        return BifRet::err(BifErr::BadArg);
+                    }
                 }
+                cur = head;
+                continue;
             }
+
             if let Some(b) = head.as_small() {
                 if !(0..=255).contains(&b) {
                     return BifRet::err(BifErr::BadArg);
                 }
                 total += 1;
-                cur = RawWord::nil();
-            } else if head.is_nil() {
-                cur = RawWord::nil();
-            } else if is_cons_word(head) {
-                cur = head;
-            } else if let Some(len) = aligned_binary_byte_len(&ctx.heap, head) {
+            } else if !head.is_nil() {
+                if let Some(len) = aligned_binary_byte_len(&ctx.heap, head) {
+                    total += len as u128;
+                } else {
+                    return BifRet::err(BifErr::BadArg);
+                }
+            }
+
+            if tail.is_nil() {
+                break;
+            } else if is_cons_word(tail) {
+                cur = tail;
+            } else if let Some(len) = aligned_binary_byte_len(&ctx.heap, tail) {
                 total += len as u128;
-                cur = RawWord::nil();
+                break;
             } else {
                 return BifRet::err(BifErr::BadArg);
             }
         }
+        next_cur = pop_traversal_stack(&inline_stack, &mut inline_len, &mut spill);
     }
 
     match i64::try_from(total).ok().and_then(RawWord::try_from_i64) {
@@ -748,7 +1210,7 @@ pub fn bif_lists_append<'call>(
     BifRet::ok(BifVal::from_raw_unchecked_call(out))
 }
 
-/// `lists:flatten/1`
+/// `lists:flatten/1` — iterative tail-stepping traversal (`0` Rust call-stack recursion).
 pub fn bif_lists_flatten<'call>(ctx: &mut BifCtx<'call>, list_val: BifVal<'call>) -> BifRet<'call> {
     let root = list_val.raw();
     if root.is_nil() {
@@ -759,32 +1221,51 @@ pub fn bif_lists_flatten<'call>(ctx: &mut BifCtx<'call>, list_val: BifVal<'call>
     }
 
     let mut flat = Vec::new();
-    let mut stack = vec![root];
-    while let Some(mut cur) = stack.pop() {
+    let mut inline_stack = [RawWord::nil(); INLINE_TRAVERSAL_STACK];
+    let mut inline_len = 0usize;
+    let mut spill: Option<Vec<RawWord>> = None;
+    let mut next_cur = Some(root);
+
+    while let Some(mut cur) = next_cur {
         while is_cons_word(cur) {
             let Some(pair) = ctx.heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
                 return BifRet::err(BifErr::BadArg);
             };
             let head = pair[0];
             let tail = pair[1];
-            if !tail.is_nil() {
-                if !is_cons_word(tail) {
-                    return BifRet::err(BifErr::BadArg);
+            if is_cons_word(head) {
+                if !tail.is_nil() {
+                    if !is_cons_word(tail) {
+                        return BifRet::err(BifErr::BadArg);
+                    }
+                    if spill.is_none()
+                        && let Some(slot) = inline_stack.get_mut(inline_len)
+                    {
+                        *slot = tail;
+                        inline_len += 1;
+                    } else {
+                        push_spill_stack(&inline_stack, &mut spill, tail);
+                    }
                 }
-                stack.push(tail);
-            }
-            if head.is_nil() {
-                cur = RawWord::nil();
-            } else if is_cons_word(head) {
                 cur = head;
-            } else {
-                flat.push(head);
-                cur = RawWord::nil();
+                continue;
             }
+            if !head.is_nil() {
+                flat.push(head);
+            }
+            if tail.is_nil() {
+                cur = RawWord::nil();
+                break;
+            }
+            if !is_cons_word(tail) {
+                return BifRet::err(BifErr::BadArg);
+            }
+            cur = tail;
         }
         if !cur.is_nil() {
             return BifRet::err(BifErr::BadArg);
         }
+        next_cur = pop_traversal_stack(&inline_stack, &mut inline_len, &mut spill);
     }
 
     let out = build_word_list_raw(&mut ctx.heap, &flat, RawWord::nil());
@@ -801,7 +1282,7 @@ pub fn bif_lists_seq2<'call>(
     bif_lists_seq3(ctx, from_val, to_val, BifVal::small(1))
 }
 
-/// `lists:seq/3` (`From..To` by `Incr`, exact OTP empty-range rules).
+/// `lists:seq/3` (`From..To` by `Incr`, exact OTP empty-range rules + `MAX_SEQ_LEN` guard).
 pub fn bif_lists_seq3<'call>(
     ctx: &mut BifCtx<'call>,
     from_val: BifVal<'call>,
@@ -831,9 +1312,13 @@ pub fn bif_lists_seq3<'call>(
         if to < from {
             return BifRet::ok(BifVal::nil());
         }
-        usize::try_from(((to - from) / incr) + 1)
-            .map_err(|_| BifErr::SystemLimit)
-            .unwrap_or(0)
+        match usize::try_from(((to - from) / incr) + 1)
+            .ok()
+            .filter(|&n| n > 0 && n <= MAX_SEQ_LEN)
+        {
+            Some(n) => n,
+            None => return BifRet::err(BifErr::SystemLimit),
+        }
     } else {
         if to > from - incr {
             return BifRet::err(BifErr::BadArg);
@@ -841,23 +1326,23 @@ pub fn bif_lists_seq3<'call>(
         if to > from {
             return BifRet::ok(BifVal::nil());
         }
-        usize::try_from(((from - to) / (-incr)) + 1)
-            .map_err(|_| BifErr::SystemLimit)
-            .unwrap_or(0)
+        match usize::try_from(((from - to) / (-incr)) + 1)
+            .ok()
+            .filter(|&n| n > 0 && n <= MAX_SEQ_LEN)
+        {
+            Some(n) => n,
+            None => return BifRet::err(BifErr::SystemLimit),
+        }
     };
-
-    if count == 0 {
-        return BifRet::err(BifErr::SystemLimit);
-    }
 
     if let Some((_, young_free, top)) = ctx.split_young_for_write()
         && let Some(need) = count.checked_mul(2)
         && let Some(dst) = young_free.get_mut(..need)
     {
         let mut cur = from;
-        for i in 0..count {
-            dst[i * 2] = RawWord::small(cur as i64);
-            dst[i * 2 + 1] = if i + 1 < count {
+        for (i, cell) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            cell[0] = RawWord::small(cur as i64);
+            cell[1] = if i + 1 < count {
                 RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
             } else {
                 RawWord::nil()
@@ -909,9 +1394,15 @@ pub fn bif_maps_keys<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -> 
             && let Some(need) = arity.checked_mul(2)
             && let Some(dst) = young_free.get_mut(..need)
         {
-            for (i, &k) in keys.iter().enumerate() {
-                dst[i * 2] = k;
-                dst[i * 2 + 1] = if i + 1 < arity {
+            for (i, (cell, &k)) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(keys.iter())
+                .enumerate()
+            {
+                cell[0] = k;
+                cell[1] = if i + 1 < arity {
                     RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
                 } else {
                     RawWord::nil()
@@ -952,9 +1443,15 @@ pub fn bif_maps_values<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) -
             && let Some(need) = arity.checked_mul(2)
             && let Some(dst) = young_free.get_mut(..need)
         {
-            for (i, &v) in vals.iter().enumerate() {
-                dst[i * 2] = v;
-                dst[i * 2 + 1] = if i + 1 < arity {
+            for (i, (cell, &v)) in dst
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(vals.iter())
+                .enumerate()
+            {
+                cell[0] = v;
+                cell[1] = if i + 1 < arity {
                     RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
                 } else {
                     RawWord::nil()
@@ -991,7 +1488,9 @@ pub fn bif_maps_to_list<'call>(ctx: &mut BifCtx<'call>, map_val: BifVal<'call>) 
     BifRet::ok(BifVal::from_raw_unchecked_call(acc))
 }
 
-/// `maps:from_list/1` — deduplicates (`last wins`) and creates `FlatMap` (`<= 32`) or `HAMT` (`> 32`).
+/// `maps:from_list/1` — deduplicates (`last wins`) via exact `=:=` key equality (`+0.0 =/= -0.0`,
+/// `1 =/= 1.0`, full `TAG_OVERFLOW` & `SubBin` bitstring support) and creates `FlatMap` (`<= 32`,
+/// sorted in OTP `map_key_compare` order) or `HAMT` (`> 32`).
 pub fn bif_maps_from_list<'call>(
     ctx: &mut BifCtx<'call>,
     atoms: Option<&AtomTable>,
@@ -1027,39 +1526,30 @@ pub fn bif_maps_from_list<'call>(
         return BifRet::from_heap_result(alloc_flatmap_pairs_raw(&mut ctx.heap, &[]));
     }
 
-    // Deduplicate preserving last entry for duplicate keys.
     let mut unique: Vec<(RawWord, RawWord)> = Vec::with_capacity(raw_pairs.len());
-    {
-        let read = heap_turn_read(&ctx.heap);
-        for (k, v) in raw_pairs {
-            let existing = if !ctx.heap.has_overflow() && !k.is_direct_ptr() {
-                unique.iter().position(|(uk, _)| *uk == k)
-            } else if !ctx.heap.has_overflow() {
-                unique
-                    .iter()
-                    .position(|(uk, _)| term_eq_exact(&read, *uk, k))
-            } else {
-                unique
-                    .iter()
-                    .position(|(uk, _)| term_eq_exact_in_heap(&ctx.heap, *uk, k))
-            };
-            if let Some(pos) = existing {
-                unique[pos].1 = v;
-            } else {
-                unique.push((k, v));
+    for (k, v) in raw_pairs {
+        let existing = if is_immediate_word(k) {
+            unique.iter().position(|(uk, _)| *uk == k)
+        } else {
+            unique
+                .iter()
+                .position(|(uk, _)| heap_term_eq_exact(&ctx.heap, *uk, k))
+        };
+        if let Some(pos) = existing {
+            if let Some(slot) = unique.get_mut(pos) {
+                slot.1 = v;
             }
+        } else {
+            unique.push((k, v));
         }
     }
 
     if unique.len() <= MAX_FLATMAP_ARITY {
-        let all_imm = unique.iter().all(|(k, _)| !k.is_direct_ptr());
+        let all_imm = unique.iter().all(|(k, _)| is_immediate_word(*k));
         if all_imm {
             return BifRet::from_heap_result(alloc_flatmap_pairs_raw(&mut ctx.heap, &unique));
         }
-        {
-            let read = heap_turn_read(&ctx.heap);
-            unique.sort_by(|(ka, _), (kb, _)| map_key_cmp(&read, atoms, *ka, *kb));
-        }
+        unique.sort_by(|(ka, _), (kb, _)| heap_flatmap_key_cmp(&ctx.heap, atoms, *ka, *kb));
         let keys: Vec<RawWord> = unique.iter().map(|(k, _)| *k).collect();
         let vals: Vec<RawWord> = unique.iter().map(|(_, v)| *v).collect();
         let flags = compute_key_tuple_flags(&keys);
@@ -1071,7 +1561,9 @@ pub fn bif_maps_from_list<'call>(
             && let Some(dst) = ctx.heap.young.get_mut(top..end)
         {
             dst[0] = RawWord::key_tuple_header(keys.len(), flags);
-            dst[1..].copy_from_slice(&keys);
+            if let Some(payload) = dst.get_mut(1..) {
+                payload.copy_from_slice(&keys);
+            }
             ctx.heap.young_top = end;
             RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
         } else {
@@ -1095,7 +1587,9 @@ pub fn bif_maps_from_list<'call>(
     BifRet::ok(BifVal::from_raw_unchecked_call(hamt))
 }
 
-/// `erts_internal:map_next/3` — cursor iteration (`{K, V, Rest}` / `none` / `[NextPos | Map]`).
+/// `erts_internal:map_next/3` — supports BOTH `iterator` cursor mode (`{K, V, Rest}` / `none` /
+/// `[NextPos | Map]`) AND list-accumulator `Acc` mode (`[]` / `[...]` -> `[{K, V}, ... | Acc]` /
+/// `[NextPos, Map, {K, V}, ... | Acc]`, raising `badarg` on invalid map/pos/action per OTP 29).
 pub fn bif_erts_internal_map_next<'call>(
     ctx: &mut BifCtx<'call>,
     pos_val: BifVal<'call>,
@@ -1104,9 +1598,13 @@ pub fn bif_erts_internal_map_next<'call>(
     iterator_atom_id: u32,
     none_atom_id: u32,
 ) -> BifRet<'call> {
-    if action_val.as_atom() != Some(iterator_atom_id) {
+    let action_raw = action_val.raw();
+    let is_iter_mode = action_val.as_atom() == Some(iterator_atom_id);
+    let is_list_mode = !is_iter_mode && (action_raw.is_nil() || is_cons_word(action_raw));
+    if !is_iter_mode && !is_list_mode {
         return BifRet::err(BifErr::BadArg);
     }
+
     let Some(pos_i64) = pos_val.as_small() else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -1117,12 +1615,32 @@ pub fn bif_erts_internal_map_next<'call>(
     let map = map_val.raw();
 
     let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map) else {
-        return BifRet::err(BifErr::BadMap);
+        return BifRet::err(BifErr::BadArg);
     };
     let len = pairs.len();
     if pos > len {
         return BifRet::err(BifErr::BadArg);
     }
+
+    if is_list_mode {
+        if pos == len {
+            return BifRet::ok(action_val);
+        }
+        let end = (pos + MAP_NEXT_CHUNK_SIZE).min(len);
+        let mut acc = action_raw;
+        if let Some(chunk) = pairs.get(pos..end) {
+            for &(k, v) in chunk {
+                let tup = ctx.heap.alloc_tuple2(k, v);
+                acc = ctx.heap.alloc_cons(tup, acc);
+            }
+        }
+        if end < len {
+            acc = ctx.heap.alloc_cons(map, acc);
+            acc = ctx.heap.alloc_cons(RawWord::small(end as i64), acc);
+        }
+        return BifRet::ok(BifVal::from_raw_unchecked_call(acc));
+    }
+
     if pos == len {
         return BifRet::ok(BifVal::atom(none_atom_id));
     }
@@ -1133,142 +1651,198 @@ pub fn bif_erts_internal_map_next<'call>(
     } else {
         ctx.heap.alloc_cons(RawWord::small(end as i64), map)
     };
-    for &(k, v) in pairs[pos..end].iter().rev() {
-        acc = ctx.heap.alloc_tuple(&[k, v, acc]);
+    if let Some(chunk) = pairs.get(pos..end) {
+        for &(k, v) in chunk.iter().rev() {
+            acc = ctx.heap.alloc_tuple(&[k, v, acc]);
+        }
     }
     BifRet::ok(BifVal::from_raw_unchecked_call(acc))
 }
 
 // ============================================================================
-// `CoreBifEnv` Registry Adapters
+// `CoreBifEnv` Registry Adapters (Panic-Free Slice Destructuring)
 // ============================================================================
 
 fn cbif_erlang_integer_to_binary_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_integer_to_binary_10(env.ctx, args[0])
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_integer_to_binary_10(env.ctx, a0)
 }
 
 fn cbif_erlang_integer_to_binary_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_integer_to_binary(env.ctx, args[0], args[1])
+    let &[a0, a1, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_integer_to_binary(env.ctx, a0, a1)
 }
 
 fn cbif_erlang_binary_to_integer_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_binary_to_integer(env.ctx, args[0])
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_binary_to_integer(env.ctx, a0)
 }
 
 fn cbif_erlang_binary_to_integer_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_binary_to_integer_base(env.ctx, args[0], args[1])
+    let &[a0, a1, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_binary_to_integer_base(env.ctx, a0, a1)
 }
 
 fn cbif_erlang_integer_to_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_integer_to_list_10(env.ctx, args[0])
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_integer_to_list_10(env.ctx, a0)
 }
 
 fn cbif_erlang_integer_to_list_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_integer_to_list(env.ctx, args[0], args[1])
+    let &[a0, a1, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_integer_to_list(env.ctx, a0, a1)
 }
 
 fn cbif_erlang_list_to_integer_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_list_to_integer(env.ctx, args[0])
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_list_to_integer(env.ctx, a0)
 }
 
 fn cbif_erlang_list_to_integer_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_list_to_integer_base(env.ctx, args[0], args[1])
+    let &[a0, a1, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_list_to_integer_base(env.ctx, a0, a1)
 }
 
 fn cbif_erlang_tuple_to_list<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_tuple_to_list(env.ctx, args[0])
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_tuple_to_list(env.ctx, a0)
 }
 
 fn cbif_erlang_list_to_tuple<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_list_to_tuple(env.ctx, args[0])
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_list_to_tuple(env.ctx, a0)
 }
 
 fn cbif_erlang_binary_to_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_binary_to_list(env.ctx, args[0])
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_binary_to_list(env.ctx, a0)
 }
 
 fn cbif_erlang_binary_to_list_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_binary_to_list_range(env.ctx, args[0], args[1], args[2])
+    let &[a0, a1, a2, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_binary_to_list_range(env.ctx, a0, a1, a2)
 }
 
 fn cbif_erlang_iolist_size<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_iolist_size(env.ctx, args[0])
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_iolist_size(env.ctx, a0)
 }
 
 fn cbif_lists_append_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_lists_append(env.ctx, args[0], args[1])
+    let &[a0, a1, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_lists_append(env.ctx, a0, a1)
 }
 
 fn cbif_lists_flatten_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_lists_flatten(env.ctx, args[0])
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_lists_flatten(env.ctx, a0)
 }
 
 fn cbif_lists_seq_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_lists_seq2(env.ctx, args[0], args[1])
+    let &[a0, a1, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_lists_seq2(env.ctx, a0, a1)
 }
 
 fn cbif_lists_seq_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_lists_seq3(env.ctx, args[0], args[1], args[2])
+    let &[a0, a1, a2, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_lists_seq3(env.ctx, a0, a1, a2)
 }
 
 fn cbif_maps_keys_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let ret = bif_maps_keys(env.ctx, args[0]);
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let ret = bif_maps_keys(env.ctx, a0);
     if ret.into_result() == Err(BifErr::BadMap) {
-        env.bad_culprit = args[0].raw();
+        env.bad_culprit = a0.raw();
     }
     ret
 }
@@ -1277,9 +1851,12 @@ fn cbif_maps_values_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let ret = bif_maps_values(env.ctx, args[0]);
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let ret = bif_maps_values(env.ctx, a0);
     if ret.into_result() == Err(BifErr::BadMap) {
-        env.bad_culprit = args[0].raw();
+        env.bad_culprit = a0.raw();
     }
     ret
 }
@@ -1288,9 +1865,12 @@ fn cbif_maps_to_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let ret = bif_maps_to_list(env.ctx, args[0]);
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    let ret = bif_maps_to_list(env.ctx, a0);
     if ret.into_result() == Err(BifErr::BadMap) {
-        env.bad_culprit = args[0].raw();
+        env.bad_culprit = a0.raw();
     }
     ret
 }
@@ -1299,36 +1879,30 @@ fn cbif_maps_from_list_1<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    bif_maps_from_list(env.ctx, Some(env.atoms), args[0])
+    let &[a0, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
+    bif_maps_from_list(env.ctx, Some(env.atoms), a0)
 }
 
 fn cbif_erts_internal_map_next_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
+    let &[a0, a1, a2, ..] = args else {
+        return BifRet::err(BifErr::BadArity);
+    };
     let iterator_atom = env.atoms.intern("iterator");
     let none_atom = env.atoms.intern("none");
-    let ret =
-        bif_erts_internal_map_next(env.ctx, args[0], args[1], args[2], iterator_atom, none_atom);
-    if ret.into_result() == Err(BifErr::BadMap) {
-        env.bad_culprit = args[1].raw();
-    }
-    ret
+    bif_erts_internal_map_next(env.ctx, a0, a1, a2, iterator_atom, none_atom)
 }
 
 // ============================================================================
-// Internal Heap Inspection & List Construction Helpers
+// Internal Heap Inspection, Zero-Copy Binary Views, & Iterative Key Comparison
 // ============================================================================
 
-#[inline(always)]
-fn heap_turn_read<'a, 'call>(heap: &'a HeapMut<'call>) -> TurnRead<'a, 'call> {
-    let young_ro = &heap.young[..heap.young_top];
-    let old_ro = &*heap.old;
-    let lit_ro = heap.lit;
-    TurnRead::new([young_ro, old_ro, lit_ro, &[]], heap.bins)
-}
-
-enum BinBytes {
+enum BinBytes<'a> {
+    Borrowed(&'a [u8]),
     Inline {
         buf: [u8; ON_HEAP_BIN_LIMIT],
         len: u8,
@@ -1336,17 +1910,18 @@ enum BinBytes {
     Owned(Vec<u8>),
 }
 
-impl BinBytes {
+impl<'a> BinBytes<'a> {
     #[inline(always)]
     fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Inline { buf, len } => &buf[..(*len as usize)],
+            Self::Borrowed(s) => s,
+            Self::Inline { buf, len } => buf.get(..(*len as usize)).unwrap_or(&[]),
             Self::Owned(v) => v.as_slice(),
         }
     }
 }
 
-fn read_aligned_bin_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<BinBytes> {
+fn read_aligned_bin_in_heap<'a>(heap: &'a HeapMut<'_>, raw: RawWord) -> Option<BinBytes<'a>> {
     let tail = heap.object_tail(raw, TAG_BOXED)?;
     let hdr = tail.first()?.0;
     let (orig_tail, byte_off, byte_len) = match hdr & HDR_SUBTAG_MASK {
@@ -1362,13 +1937,8 @@ fn read_aligned_bin_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<BinBytes
             let byte_len = sub[3].0 as usize;
             let orig_tail = heap.object_tail(orig, TAG_BOXED)?;
             if bit_off_rem != 0 {
-                // Unaligned byte-sized sub-binary: extract bit-shifted bytes cleanly.
-                return extract_unaligned_byte_subbin(
-                    orig_tail,
-                    heap,
-                    byte_off * 8 + (bit_off_rem as usize),
-                    byte_len,
-                );
+                let bit_off = byte_off.checked_mul(8)?.checked_add(bit_off_rem as usize)?;
+                return extract_unaligned_byte_subbin(orig_tail, heap, bit_off, byte_len);
             }
             (orig_tail, byte_off, byte_len)
         }
@@ -1377,12 +1947,12 @@ fn read_aligned_bin_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<BinBytes
     extract_aligned_from_root(orig_tail, heap, byte_off, byte_len)
 }
 
-fn extract_aligned_from_root(
-    orig_tail: &[RawWord],
-    heap: &HeapMut<'_>,
+fn extract_aligned_from_root<'a>(
+    orig_tail: &'a [RawWord],
+    heap: &'a HeapMut<'_>,
     byte_off: usize,
     byte_len: usize,
-) -> Option<BinBytes> {
+) -> Option<BinBytes<'a>> {
     let hdr = orig_tail.first()?.0;
     let end = byte_off.checked_add(byte_len)?;
     match hdr & HDR_SUBTAG_MASK {
@@ -1394,16 +1964,7 @@ fn extract_aligned_from_root(
             let bin_id = orig_tail.get(1)?.0 as u32;
             let slice = heap.bins.get_slice(bin_id, total)?;
             let sub = slice.get(byte_off..end)?;
-            if sub.len() <= ON_HEAP_BIN_LIMIT {
-                let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
-                buf[..sub.len()].copy_from_slice(sub);
-                Some(BinBytes::Inline {
-                    buf,
-                    len: sub.len() as u8,
-                })
-            } else {
-                Some(BinBytes::Owned(sub.to_vec()))
-            }
+            Some(BinBytes::Borrowed(sub))
         }
         HDR_HEAP_BIN => {
             let total = RawWord::header_payload(hdr);
@@ -1414,10 +1975,12 @@ fn extract_aligned_from_root(
             let words = orig_tail.get(1..1 + data_words)?;
             if byte_len <= ON_HEAP_BIN_LIMIT {
                 let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
-                for (i, dst) in buf[..byte_len].iter_mut().enumerate() {
-                    let abs = byte_off + i;
-                    let w = words[abs >> 3].0;
-                    *dst = ((w >> ((abs & 7) * 8)) & 0xFF) as u8;
+                if let Some(dst_sub) = buf.get_mut(..byte_len) {
+                    for (i, dst) in dst_sub.iter_mut().enumerate() {
+                        let abs = byte_off + i;
+                        let w = words.get(abs >> 3).map_or(0, |rw| rw.0);
+                        *dst = ((w >> ((abs & 7) * 8)) & 0xFF) as u8;
+                    }
                 }
                 Some(BinBytes::Inline {
                     buf,
@@ -1426,7 +1989,7 @@ fn extract_aligned_from_root(
             } else {
                 let mut out = Vec::with_capacity(byte_len);
                 for abs in byte_off..end {
-                    let w = words[abs >> 3].0;
+                    let w = words.get(abs >> 3).map_or(0, |rw| rw.0);
                     out.push(((w >> ((abs & 7) * 8)) & 0xFF) as u8);
                 }
                 Some(BinBytes::Owned(out))
@@ -1436,12 +1999,12 @@ fn extract_aligned_from_root(
     }
 }
 
-fn extract_unaligned_byte_subbin(
-    orig_tail: &[RawWord],
-    heap: &HeapMut<'_>,
+fn extract_unaligned_byte_subbin<'a>(
+    orig_tail: &'a [RawWord],
+    heap: &'a HeapMut<'_>,
     bit_off: usize,
     byte_len: usize,
-) -> Option<BinBytes> {
+) -> Option<BinBytes<'a>> {
     let hdr = orig_tail.first()?.0;
     let total_bits = RawWord::header_payload(hdr).checked_mul(8)?;
     let need_bits = byte_len.checked_mul(8)?;
@@ -1450,47 +2013,102 @@ fn extract_unaligned_byte_subbin(
     }
     let shift = bit_off & 7;
     let start_byte = bit_off >> 3;
-    let mut out = Vec::with_capacity(byte_len);
     match hdr & HDR_SUBTAG_MASK {
         HDR_REFC_BIN => {
             let total = RawWord::header_payload(hdr);
             let bin_id = orig_tail.get(1)?.0 as u32;
             let slice = heap.bins.get_slice(bin_id, total)?;
-            for i in 0..byte_len {
-                let b0 = slice[start_byte + i];
-                let b1 = slice[start_byte + i + 1];
-                out.push((b0 << shift) | (b1 >> (8 - shift)));
+            let win = slice.get(start_byte..start_byte.checked_add(byte_len + 1)?)?;
+            if byte_len <= ON_HEAP_BIN_LIMIT {
+                let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+                for (dst, pair) in buf.iter_mut().zip(win.array_windows::<2>()) {
+                    *dst = (pair[0] << shift) | (pair[1] >> (8 - shift));
+                }
+                Some(BinBytes::Inline {
+                    buf,
+                    len: byte_len as u8,
+                })
+            } else {
+                let mut out = Vec::with_capacity(byte_len);
+                for pair in win.array_windows::<2>() {
+                    out.push((pair[0] << shift) | (pair[1] >> (8 - shift)));
+                }
+                Some(BinBytes::Owned(out))
             }
         }
         HDR_HEAP_BIN => {
             let data_words = RawWord::header_payload(hdr).div_ceil(8);
             let words = orig_tail.get(1..1 + data_words)?;
             let read_byte = |idx: usize| -> u8 {
-                let w = words[idx >> 3].0;
+                let w = words.get(idx >> 3).map_or(0, |rw| rw.0);
                 ((w >> ((idx & 7) * 8)) & 0xFF) as u8
             };
-            for i in 0..byte_len {
-                let b0 = read_byte(start_byte + i);
-                let b1 = read_byte(start_byte + i + 1);
-                out.push((b0 << shift) | (b1 >> (8 - shift)));
+            if byte_len <= ON_HEAP_BIN_LIMIT {
+                let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+                if let Some(dst_sub) = buf.get_mut(..byte_len) {
+                    for (i, dst) in dst_sub.iter_mut().enumerate() {
+                        let b0 = read_byte(start_byte + i);
+                        let b1 = read_byte(start_byte + i + 1);
+                        *dst = (b0 << shift) | (b1 >> (8 - shift));
+                    }
+                }
+                Some(BinBytes::Inline {
+                    buf,
+                    len: byte_len as u8,
+                })
+            } else {
+                let mut out = Vec::with_capacity(byte_len);
+                for i in 0..byte_len {
+                    let b0 = read_byte(start_byte + i);
+                    let b1 = read_byte(start_byte + i + 1);
+                    out.push((b0 << shift) | (b1 >> (8 - shift)));
+                }
+                Some(BinBytes::Owned(out))
             }
         }
-        _ => return None,
+        _ => None,
     }
-    Some(BinBytes::Owned(out))
+}
+
+fn validate_root_bin_len(heap: &HeapMut<'_>, raw: RawWord) -> Option<usize> {
+    let tail = heap.object_tail(raw, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    let byte_len = RawWord::header_payload(hdr);
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN => {
+            let _ = tail.get(1..1 + byte_len.div_ceil(8))?;
+            Some(byte_len)
+        }
+        HDR_REFC_BIN => {
+            let bin_id = tail.get(1)?.0 as u32;
+            let _ = heap.bins.get_slice(bin_id, byte_len)?;
+            Some(byte_len)
+        }
+        _ => None,
+    }
 }
 
 fn aligned_binary_byte_len(heap: &HeapMut<'_>, raw: RawWord) -> Option<usize> {
     let tail = heap.object_tail(raw, TAG_BOXED)?;
     let hdr = tail.first()?.0;
     match hdr & HDR_SUBTAG_MASK {
-        HDR_HEAP_BIN | HDR_REFC_BIN => Some(RawWord::header_payload(hdr)),
+        HDR_HEAP_BIN | HDR_REFC_BIN => validate_root_bin_len(heap, raw),
         HDR_SUB_BIN => {
-            let (bit_len_rem, _) = RawWord::sub_bin_rem_bits(hdr);
+            let sub = tail.first_chunk::<4>()?;
+            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
             if bit_len_rem != 0 {
                 return None;
             }
-            Some(tail.get(3)?.0 as usize)
+            let orig_bytes = validate_root_bin_len(heap, sub[1])?;
+            let orig_bits = orig_bytes.checked_mul(8)?;
+            let byte_off = sub[2].0 as usize;
+            let byte_len = sub[3].0 as usize;
+            let base_bit = byte_off.checked_mul(8)?.checked_add(bit_off_rem as usize)?;
+            let sub_bits = byte_len.checked_mul(8)?;
+            if base_bit.checked_add(sub_bits)? > orig_bits {
+                return None;
+            }
+            Some(byte_len)
         }
         _ => None,
     }
@@ -1507,9 +2125,15 @@ fn build_byte_list_raw(heap: &mut HeapMut<'_>, bytes: &[u8]) -> RawWord {
     {
         let top = *top_ref;
         let n = bytes.len();
-        for (i, &b) in bytes.iter().enumerate() {
-            dst[i * 2] = RawWord::small(b as i64);
-            dst[i * 2 + 1] = if i + 1 < n {
+        for (i, (cell, &b)) in dst
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(bytes.iter())
+            .enumerate()
+        {
+            cell[0] = RawWord::small(i64::from(b));
+            cell[1] = if i + 1 < n {
                 RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
             } else {
                 RawWord::nil()
@@ -1522,7 +2146,7 @@ fn build_byte_list_raw(heap: &mut HeapMut<'_>, bytes: &[u8]) -> RawWord {
     cold_path();
     let mut acc = RawWord::nil();
     for &b in bytes.iter().rev() {
-        acc = heap.alloc_cons(RawWord::small(b as i64), acc);
+        acc = heap.alloc_cons(RawWord::small(i64::from(b)), acc);
     }
     acc
 }
@@ -1540,9 +2164,15 @@ fn build_word_list_raw(heap: &mut HeapMut<'_>, elems: &[RawWord], tail: RawWord)
     {
         let top = *top_ref;
         let n = elems.len();
-        for (i, &e) in elems.iter().enumerate() {
-            dst[i * 2] = e;
-            dst[i * 2 + 1] = if i + 1 < n {
+        for (i, (cell, &e)) in dst
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(elems.iter())
+            .enumerate()
+        {
+            cell[0] = e;
+            cell[1] = if i + 1 < n {
                 RawWord::direct(TAG_CONS, SPACE_YOUNG, top + (i + 1) * 2)
             } else {
                 tail
@@ -1599,85 +2229,573 @@ fn collect_map_pairs_in_heap(
         }
         HDR_HAMT_NODE => {
             let mut out = Vec::new();
-            collect_hamt_in_heap(heap, map, &mut out)?;
+            let mut stack = vec![map];
+            while let Some(node) = stack.pop() {
+                let Some(ntail) = heap.object_tail(node, TAG_BOXED) else {
+                    return Err(BifErr::BadMap);
+                };
+                let Some(&nhdr) = ntail.first() else {
+                    return Err(BifErr::BadMap);
+                };
+                if (nhdr.0 & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
+                    return Err(BifErr::BadMap);
+                }
+                let len = RawWord::hamt_child_len(nhdr.0);
+                let Some(children) = ntail.get(1..1 + len) else {
+                    return Err(BifErr::BadMap);
+                };
+                for &c in children.iter().rev() {
+                    if is_cons_word(c) {
+                        let Some(kv) = heap.object_tail(c, TAG_CONS).and_then(|s| s.get(..2))
+                        else {
+                            return Err(BifErr::BadMap);
+                        };
+                        out.push((kv[0], kv[1]));
+                    } else {
+                        stack.push(c);
+                    }
+                }
+            }
             Ok(out)
         }
         _ => Err(BifErr::BadMap),
     }
 }
 
-fn collect_hamt_in_heap(
-    heap: &HeapMut<'_>,
-    node: RawWord,
-    out: &mut Vec<(RawWord, RawWord)>,
-) -> Result<(), BifErr> {
-    let Some(tail) = heap.object_tail(node, TAG_BOXED) else {
-        return Err(BifErr::BadMap);
-    };
-    let Some(&hdr_w) = tail.first() else {
-        return Err(BifErr::BadMap);
-    };
-    if (hdr_w.0 & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
-        return Err(BifErr::BadMap);
-    }
-    let len = RawWord::hamt_child_len(hdr_w.0);
-    let Some(children) = tail.get(1..1 + len) else {
-        return Err(BifErr::BadMap);
-    };
-    for &c in children {
-        if is_cons_word(c) {
-            let Some(kv) = heap.object_tail(c, TAG_CONS).and_then(|s| s.get(..2)) else {
-                return Err(BifErr::BadMap);
-            };
-            out.push((kv[0], kv[1]));
-        } else {
-            collect_hamt_in_heap(heap, c, out)?;
-        }
-    }
-    Ok(())
+#[derive(Clone, Copy)]
+struct BitstringCursor {
+    root_bin: RawWord,
+    base_bit_off: usize,
+    total_bits: usize,
 }
 
-fn term_eq_exact_in_heap(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool {
-    if a == b {
-        return true;
+fn inspect_bitstring_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<BitstringCursor> {
+    let tail = heap.object_tail(raw, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN | HDR_REFC_BIN => {
+            let bytes = validate_root_bin_len(heap, raw)?;
+            Some(BitstringCursor {
+                root_bin: raw,
+                base_bit_off: 0,
+                total_bits: bytes.checked_mul(8)?,
+            })
+        }
+        HDR_SUB_BIN => {
+            let sub = tail.first_chunk::<4>()?;
+            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+            let orig_bytes = validate_root_bin_len(heap, sub[1])?;
+            let orig_bits = orig_bytes.checked_mul(8)?;
+            let base_bit_off = (sub[2].0 as usize)
+                .checked_mul(8)?
+                .checked_add(bit_off_rem as usize)?;
+            let total_bits = (sub[3].0 as usize)
+                .checked_mul(8)?
+                .checked_add(bit_len_rem as usize)?;
+            if base_bit_off.checked_add(total_bits)? > orig_bits {
+                return None;
+            }
+            Some(BitstringCursor {
+                root_bin: sub[1],
+                base_bit_off,
+                total_bits,
+            })
+        }
+        _ => None,
     }
-    if !heap.has_overflow() {
-        let read = heap_turn_read(heap);
-        return term_eq_exact(&read, a, b);
+}
+
+fn read_root_bit_chunk(
+    heap: &HeapMut<'_>,
+    root_bin: RawWord,
+    bit_off: usize,
+    n_bits: usize,
+) -> u64 {
+    let Some(tail) = heap.object_tail(root_bin, TAG_BOXED) else {
+        return 0;
+    };
+    let Some(&hdr_w) = tail.first() else {
+        return 0;
+    };
+    let hdr = hdr_w.0;
+    let total = RawWord::header_payload(hdr);
+    let read_byte = |b_idx: usize| -> u8 {
+        match hdr & HDR_SUBTAG_MASK {
+            HDR_REFC_BIN => tail
+                .get(1)
+                .and_then(|id| heap.bins.get_slice(id.0 as u32, total))
+                .and_then(|s| s.get(b_idx))
+                .copied()
+                .unwrap_or(0),
+            HDR_HEAP_BIN => {
+                let w = tail.get(1 + (b_idx >> 3)).map_or(0, |rw| rw.0);
+                ((w >> ((b_idx & 7) * 8)) & 0xFF) as u8
+            }
+            _ => 0,
+        }
+    };
+    let mut acc = 0u64;
+    let mut cur = bit_off;
+    let mut rem = n_bits;
+    while rem > 0 {
+        let b_idx = cur >> 3;
+        let b_off = cur & 7;
+        let avail = 8 - b_off;
+        let take = rem.min(avail);
+        let byte = read_byte(b_idx);
+        let shifted = (byte >> (avail - take)) & ((1u16 << take) - 1) as u8;
+        acc = (acc.unbounded_shl(take as u32)) | u64::from(shifted);
+        cur += take;
+        rem -= take;
     }
-    if is_cons_word(a)
-        && is_cons_word(b)
-        && let (Some(pa), Some(pb)) = (
-            heap.object_tail(a, TAG_CONS).and_then(|s| s.get(..2)),
-            heap.object_tail(b, TAG_CONS).and_then(|s| s.get(..2)),
-        )
-    {
-        return term_eq_exact_in_heap(heap, pa[0], pb[0])
-            && term_eq_exact_in_heap(heap, pa[1], pb[1]);
+    acc
+}
+
+fn cmp_bitstrings_in_heap(heap: &HeapMut<'_>, a: BitstringCursor, b: BitstringCursor) -> Ordering {
+    let common = a.total_bits.min(b.total_bits);
+    let mut pos = 0usize;
+    while pos < common {
+        let take = (common - pos).min(64);
+        let wa = read_root_bit_chunk(heap, a.root_bin, a.base_bit_off + pos, take);
+        let wb = read_root_bit_chunk(heap, b.root_bin, b.base_bit_off + pos, take);
+        if wa != wb {
+            return wa.cmp(&wb);
+        }
+        pos += take;
     }
-    if is_tuple_word(a)
-        && is_tuple_word(b)
-        && let (Some(ta), Some(tb)) = (
-            heap.object_tail(a, TAG_TUPLE),
-            heap.object_tail(b, TAG_TUPLE),
-        )
-        && let (Some(&ha), Some(&hb)) = (ta.first(), tb.first())
-        && (ha.0 & HDR_SUBTAG_MASK) == HDR_TUPLE
-        && ha == hb
-    {
-        let arity = RawWord::header_payload(ha.0);
-        if let (Some(ea), Some(eb)) = (ta.get(1..1 + arity), tb.get(1..1 + arity)) {
-            return ea
-                .iter()
-                .zip(eb.iter())
-                .all(|(&x, &y)| term_eq_exact_in_heap(heap, x, y));
+    a.total_bits.cmp(&b.total_bits)
+}
+
+fn read_float_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<f64> {
+    let tail = heap.object_tail(raw, TAG_BOXED)?;
+    let pair = tail.first_chunk::<2>()?;
+    if (pair[0].0 & HDR_SUBTAG_MASK) != HDR_FLOAT {
+        return None;
+    }
+    Some(f64::from_bits(pair[1].0))
+}
+
+#[derive(Clone, Copy)]
+enum IntKeyView<'a> {
+    Small(i64),
+    Big { neg: bool, limbs: &'a [RawWord] },
+}
+
+fn as_int_key<'a>(heap: &'a HeapMut<'_>, raw: RawWord) -> Option<IntKeyView<'a>> {
+    if let Some(i) = raw.as_small() {
+        return Some(IntKeyView::Small(i));
+    }
+    let (neg, limbs) = read_bigint_in_heap(heap, raw)?;
+    Some(IntKeyView::Big { neg, limbs })
+}
+
+fn cmp_mag_slices(a: &[RawWord], b: &[RawWord]) -> Ordering {
+    let mut na = a.len();
+    while na > 0 && a.get(na - 1).is_some_and(|w| w.0 == 0) {
+        na -= 1;
+    }
+    let mut nb = b.len();
+    while nb > 0 && b.get(nb - 1).is_some_and(|w| w.0 == 0) {
+        nb -= 1;
+    }
+    if na != nb {
+        return na.cmp(&nb);
+    }
+    for i in (0..na).rev() {
+        let wa = a.get(i).map_or(0, |w| w.0);
+        let wb = b.get(i).map_or(0, |w| w.0);
+        if wa != wb {
+            return wa.cmp(&wb);
         }
     }
-    if let (Some(ba), Some(bb)) = (
-        read_aligned_bin_in_heap(heap, a),
-        read_aligned_bin_in_heap(heap, b),
-    ) {
-        return ba.as_slice() == bb.as_slice();
+    Ordering::Equal
+}
+
+fn cmp_int_keys(a: IntKeyView<'_>, b: IntKeyView<'_>) -> Ordering {
+    match (a, b) {
+        (IntKeyView::Small(ia), IntKeyView::Small(ib)) => ia.cmp(&ib),
+        (IntKeyView::Small(ia), IntKeyView::Big { neg, limbs }) => {
+            let sa = [RawWord(ia.unsigned_abs())];
+            let a_neg = ia < 0;
+            if a_neg != neg {
+                return if a_neg {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+            }
+            let mc = cmp_mag_slices(if ia == 0 { &[] } else { &sa }, limbs);
+            if a_neg { mc.reverse() } else { mc }
+        }
+        (IntKeyView::Big { neg, limbs }, IntKeyView::Small(ib)) => {
+            cmp_int_keys(IntKeyView::Small(ib), IntKeyView::Big { neg, limbs }).reverse()
+        }
+        (IntKeyView::Big { neg: na, limbs: la }, IntKeyView::Big { neg: nb, limbs: lb }) => {
+            if na != nb {
+                return if na {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+            }
+            let mc = cmp_mag_slices(la, lb);
+            if na { mc.reverse() } else { mc }
+        }
     }
-    false
+}
+
+/// Exact structural equality (`=:=`) over `&HeapMut<'_>` supporting `TAG_OVERFLOW`, `+0.0 =/= -0.0`,
+/// `HDR_BIG_INT`, `SubBin` bitstrings, `Tuple`, `Cons`, `FlatMap`/`HAMT`, `Closure`, and `LocalRef`
+/// with an explicit work-stack (`0` Rust call-stack recursion).
+fn heap_term_eq_exact(heap: &HeapMut<'_>, a_root: RawWord, b_root: RawWord) -> bool {
+    if a_root == b_root {
+        return true;
+    }
+    let mut stack: Vec<(RawWord, RawWord)> = vec![(a_root, b_root)];
+    while let Some((mut a, mut b)) = stack.pop() {
+        while is_cons_word(a) && is_cons_word(b) {
+            if a == b {
+                break;
+            }
+            let (Some(pa), Some(pb)) = (
+                heap.object_tail(a, TAG_CONS).and_then(|s| s.get(..2)),
+                heap.object_tail(b, TAG_CONS).and_then(|s| s.get(..2)),
+            ) else {
+                return false;
+            };
+            if pa[0] != pb[0] {
+                stack.push((pa[0], pb[0]));
+            }
+            a = pa[1];
+            b = pb[1];
+        }
+        if a == b {
+            continue;
+        }
+        if is_tuple_word(a) && is_tuple_word(b) {
+            let (Some(ta), Some(tb)) = (
+                heap.object_tail(a, TAG_TUPLE),
+                heap.object_tail(b, TAG_TUPLE),
+            ) else {
+                return false;
+            };
+            let (Some(&ha), Some(&hb)) = (ta.first(), tb.first()) else {
+                return false;
+            };
+            if (ha.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || ha != hb {
+                return false;
+            }
+            let arity = RawWord::header_payload(ha.0);
+            let (Some(ea), Some(eb)) = (ta.get(1..1 + arity), tb.get(1..1 + arity)) else {
+                return false;
+            };
+            for (&x, &y) in ea.iter().zip(eb.iter()).rev() {
+                if x != y {
+                    stack.push((x, y));
+                }
+            }
+            continue;
+        }
+        if let (Some(fa), Some(fb)) = (read_float_in_heap(heap, a), read_float_in_heap(heap, b)) {
+            if fa.to_bits() != fb.to_bits() {
+                return false;
+            }
+            continue;
+        }
+        if let (Some(ia), Some(ib)) = (as_int_key(heap, a), as_int_key(heap, b)) {
+            if cmp_int_keys(ia, ib) != Ordering::Equal {
+                return false;
+            }
+            continue;
+        }
+        if let (Some(ba), Some(bb)) = (
+            inspect_bitstring_in_heap(heap, a),
+            inspect_bitstring_in_heap(heap, b),
+        ) {
+            if a.total_bits_eq_check(&ba, &bb)
+                && cmp_bitstrings_in_heap(heap, ba, bb) == Ordering::Equal
+            {
+                continue;
+            }
+            return false;
+        }
+        if is_boxed_word(a)
+            && is_boxed_word(b)
+            && let (Some(ta), Some(tb)) = (
+                heap.object_tail(a, TAG_BOXED),
+                heap.object_tail(b, TAG_BOXED),
+            )
+            && let (Some(&ha), Some(&hb)) = (ta.first(), tb.first())
+        {
+            let sa = ha.0 & HDR_SUBTAG_MASK;
+            let sb = hb.0 & HDR_SUBTAG_MASK;
+            if matches!(sa, HDR_FLATMAP | HDR_HAMT_NODE)
+                && matches!(sb, HDR_FLATMAP | HDR_HAMT_NODE)
+            {
+                let (Ok(mut pa), Ok(mut pb)) = (
+                    collect_map_pairs_in_heap(heap, a),
+                    collect_map_pairs_in_heap(heap, b),
+                ) else {
+                    return false;
+                };
+                if pa.len() != pb.len() {
+                    return false;
+                }
+                pa.sort_by(|(ka, _), (kb, _)| heap_map_key_cmp_inner(heap, None, *ka, *kb, false));
+                pb.sort_by(|(ka, _), (kb, _)| heap_map_key_cmp_inner(heap, None, *ka, *kb, false));
+                for ((ka_i, va_i), (kb_i, vb_i)) in pa.into_iter().zip(pb).rev() {
+                    stack.push((va_i, vb_i));
+                    stack.push((ka_i, kb_i));
+                }
+                continue;
+            }
+            if sa == sb && sa == HDR_LOCAL_REF {
+                if ta.get(1) == tb.get(1) {
+                    continue;
+                }
+                return false;
+            }
+            if sa == sb && sa == HDR_CLOSURE && ha == hb {
+                let env_len = RawWord::header_payload(ha.0);
+                if ta.get(1) == tb.get(1)
+                    && let (Some(ea), Some(eb)) = (ta.get(2..2 + env_len), tb.get(2..2 + env_len))
+                {
+                    for (&x, &y) in ea.iter().zip(eb.iter()).rev() {
+                        stack.push((x, y));
+                    }
+                    continue;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+trait BitLenEqExt {
+    fn total_bits_eq_check(self, a: &BitstringCursor, b: &BitstringCursor) -> bool;
+}
+
+impl BitLenEqExt for RawWord {
+    #[inline(always)]
+    fn total_bits_eq_check(self, a: &BitstringCursor, b: &BitstringCursor) -> bool {
+        a.total_bits == b.total_bits
+    }
+}
+
+fn heap_key_rank(heap: &HeapMut<'_>, w: RawWord) -> u8 {
+    if w.as_small().is_some() {
+        return 0;
+    }
+    if w.0 == NIL_RAW {
+        return 9;
+    }
+    if w.0 == EMPTY_TUPLE_RAW || is_tuple_word(w) {
+        return 7;
+    }
+    if is_cons_word(w) {
+        return 10;
+    }
+    match w.0 & IMM_BYTE_MASK {
+        IMM_ATOM_TAG => return 2,
+        IMM_PORT_TAG => return 5,
+        IMM_PID_TAG => return 6,
+        _ => {}
+    }
+    if let Some(tail) = heap.object_tail(w, TAG_BOXED)
+        && let Some(&hdr) = tail.first()
+    {
+        return match hdr.0 & HDR_SUBTAG_MASK {
+            HDR_BIG_INT => 0,
+            HDR_FLOAT => 1,
+            HDR_LOCAL_REF => 3,
+            HDR_CLOSURE => 4,
+            HDR_FLATMAP | HDR_HAMT_NODE => 8,
+            HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => 11,
+            _ => 12,
+        };
+    }
+    12
+}
+
+/// OTP 29 `FlatMap` key ordering (`erl_map.c:map_key_compare` -> `erts_cmp_compound`):
+/// - At `top_level = true`, atoms sort by `atom_idx` (`immediate_key_cmp`), matching both OTP 29
+///   `maps:keys/1` and `flatmap.rs` `immediate_key_cmp` lookup!
+/// - At `top_level = false` (nested inside compound keys `{a, 1}` vs `{z, 1}`), atoms sort by
+///   UTF-8 codepoint string via `atoms` when provided, and numbers maintain `Integer < Float`
+///   (`-0.0 < +0.0`), matching OTP 29 `erts_cmp_atoms` compound comparison!
+fn heap_flatmap_key_cmp(
+    heap: &HeapMut<'_>,
+    atoms: Option<&AtomTable>,
+    a: RawWord,
+    b: RawWord,
+) -> Ordering {
+    heap_map_key_cmp_inner(heap, atoms, a, b, true)
+}
+
+#[derive(Clone, Copy)]
+enum CmpFrame {
+    Pair(RawWord, RawWord, bool),
+}
+
+fn heap_map_key_cmp_inner(
+    heap: &HeapMut<'_>,
+    atoms: Option<&AtomTable>,
+    a_root: RawWord,
+    b_root: RawWord,
+    top_level_root: bool,
+) -> Ordering {
+    if a_root == b_root {
+        return Ordering::Equal;
+    }
+    let mut stack: Vec<CmpFrame> = vec![CmpFrame::Pair(a_root, b_root, top_level_root)];
+    while let Some(CmpFrame::Pair(mut a, mut b, mut top_level)) = stack.pop() {
+        while is_cons_word(a) && is_cons_word(b) {
+            if a == b {
+                break;
+            }
+            let (Some(pa), Some(pb)) = (
+                heap.object_tail(a, TAG_CONS).and_then(|s| s.get(..2)),
+                heap.object_tail(b, TAG_CONS).and_then(|s| s.get(..2)),
+            ) else {
+                return a.0.cmp(&b.0);
+            };
+            stack.push(CmpFrame::Pair(pa[1], pb[1], false));
+            a = pa[0];
+            b = pb[0];
+            top_level = false;
+        }
+        if a == b {
+            continue;
+        }
+        let ra = heap_key_rank(heap, a);
+        let rb = heap_key_rank(heap, b);
+        if ra != rb {
+            return ra.cmp(&rb);
+        }
+        match ra {
+            0 => {
+                if let (Some(ia), Some(ib)) = (as_int_key(heap, a), as_int_key(heap, b)) {
+                    let c = cmp_int_keys(ia, ib);
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                }
+            }
+            1 => {
+                let fa = read_float_in_heap(heap, a).unwrap_or(0.0);
+                let fb = read_float_in_heap(heap, b).unwrap_or(0.0);
+                let c = fa.total_cmp(&fb);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            2 => {
+                let ia = a.as_atom().unwrap_or(0);
+                let ib = b.as_atom().unwrap_or(0);
+                let c = if !top_level
+                    && let Some(tbl) = atoms
+                    && let (Some(sa), Some(sb)) = (tbl.resolve(ia), tbl.resolve(ib))
+                {
+                    sa.cmp(&sb)
+                } else {
+                    ia.cmp(&ib)
+                };
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            3 => {
+                let va = heap
+                    .object_tail(a, TAG_BOXED)
+                    .and_then(|t| t.get(1))
+                    .map_or(0, |w| w.0);
+                let vb = heap
+                    .object_tail(b, TAG_BOXED)
+                    .and_then(|t| t.get(1))
+                    .map_or(0, |w| w.0);
+                let c = va.cmp(&vb);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            4..=6 => {
+                let c = a.0.cmp(&b.0);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+            7 => {
+                if a.0 == EMPTY_TUPLE_RAW {
+                    return Ordering::Less;
+                }
+                if b.0 == EMPTY_TUPLE_RAW {
+                    return Ordering::Greater;
+                }
+                let (Some(ta), Some(tb)) = (
+                    heap.object_tail(a, TAG_TUPLE),
+                    heap.object_tail(b, TAG_TUPLE),
+                ) else {
+                    return a.0.cmp(&b.0);
+                };
+                let aa = ta.first().map_or(0, |h| RawWord::header_payload(h.0));
+                let ab = tb.first().map_or(0, |h| RawWord::header_payload(h.0));
+                if aa != ab {
+                    return aa.cmp(&ab);
+                }
+                if let (Some(ea), Some(eb)) = (ta.get(1..1 + aa), tb.get(1..1 + ab)) {
+                    for (&x, &y) in ea.iter().zip(eb.iter()).rev() {
+                        if x != y {
+                            stack.push(CmpFrame::Pair(x, y, false));
+                        }
+                    }
+                }
+            }
+            8 => {
+                let (Ok(mut pa), Ok(mut pb)) = (
+                    collect_map_pairs_in_heap(heap, a),
+                    collect_map_pairs_in_heap(heap, b),
+                ) else {
+                    return a.0.cmp(&b.0);
+                };
+                if pa.len() != pb.len() {
+                    return pa.len().cmp(&pb.len());
+                }
+                pa.sort_by(|(ka, _), (kb, _)| heap_map_key_cmp_inner(heap, atoms, *ka, *kb, false));
+                pb.sort_by(|(ka, _), (kb, _)| heap_map_key_cmp_inner(heap, atoms, *ka, *kb, false));
+                for ((_, va_i), (_, vb_i)) in pa.iter().zip(pb.iter()).rev() {
+                    if va_i != vb_i {
+                        stack.push(CmpFrame::Pair(*va_i, *vb_i, false));
+                    }
+                }
+                for ((ka_i, _), (kb_i, _)) in pa.iter().zip(pb.iter()).rev() {
+                    if ka_i != kb_i {
+                        stack.push(CmpFrame::Pair(*ka_i, *kb_i, false));
+                    }
+                }
+            }
+            9 => {}
+            11 => {
+                if let (Some(ba), Some(bb)) = (
+                    inspect_bitstring_in_heap(heap, a),
+                    inspect_bitstring_in_heap(heap, b),
+                ) {
+                    let c = cmp_bitstrings_in_heap(heap, ba, bb);
+                    if c != Ordering::Equal {
+                        return c;
+                    }
+                } else {
+                    return a.0.cmp(&b.0);
+                }
+            }
+            _ => {
+                let c = a.0.cmp(&b.0);
+                if c != Ordering::Equal {
+                    return c;
+                }
+            }
+        }
+    }
+    Ordering::Equal
 }
