@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "dreamvm-core-bif"
+version = "0.1.0"
+dependencies = [
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+]
+
+[[package]]
 name = "dreamvm-core-heap"
 version = "0.1.0"
 dependencies = [
