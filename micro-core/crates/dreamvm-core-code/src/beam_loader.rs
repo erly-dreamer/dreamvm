@@ -32,9 +32,9 @@ use crate::{
     BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsBinaryDesc, BsCreateBinDesc,
     BsCreateSegOp, BsGeneralDesc, BsGeneralOp, BsTailDesc, CodeModule, ExportIC, ExtCallDesc,
     FuncJitSlot, FunctionDesc, Insn, JumpTableDesc, LambdaDesc, MakeFunDesc, MapKeyIC, MapOpDesc,
-    NO_FAIL_PC, NO_FAIL_PC24, NUM_F_REGS, NUM_X_REGS, Op16, Opcode, RecvMarkerTable, Reg16,
-    TaggedTupleDesc, TupleBuildDesc, TypeTestKind, UpdateRecordDesc, alloc_code_slice,
-    alloc_code_vec_with,
+    NO_FAIL_PC, NO_FAIL_PC24, NUM_F_REGS, NUM_X_REGS, NativeRecordOp, Op16, Opcode, RecordDefDesc,
+    RecvMarkerTable, Reg16, TaggedTupleDesc, TupleBuildDesc, TypeTestKind, UpdateRecordDesc,
+    alloc_code_slice, alloc_code_vec_with,
 };
 
 const FLATMAP_LITERAL_LIMIT: usize = 32;
@@ -58,6 +58,8 @@ pub enum BeamLoadError {
         detail: &'static str,
     },
     UnsupportedBigIntLiteral,
+    RecordChunk(&'static str),
+    MissingLocalRecordDefinition(String),
 }
 
 impl From<BeamError> for BeamLoadError {
@@ -180,6 +182,10 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
 
     // Pass 2: Materialize `SPACE_LITERAL` values and lower instructions + side-tables.
     let mut ctx = LowerCtx::new(mod_atom, atoms, &label_to_pc);
+    if let Some(recs_chunk) = parsed.chunk(b"Recs") {
+        let lit_terms = parsed.literals().transpose()?.unwrap_or_default();
+        ctx.decode_and_intern_recs_chunk(recs_chunk.data, parsed.atoms(), &lit_terms)?;
+    }
     let mut functions: Vec<FunctionDesc> = Vec::with_capacity(disasm.functions.len());
     let mut on_load_entry_pc: Option<u32> = None;
 
@@ -278,6 +284,8 @@ struct LowerCtx<'a> {
     bs_tails: Vec<BsTailDesc>,
     bs_generals: Vec<BsGeneralDesc>,
     bs_creates: Vec<BsCreateBinDesc>,
+    record_defs: Vec<RecordDefDesc>,
+    native_record_ops: Vec<NativeRecordOp>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -307,6 +315,8 @@ impl<'a> LowerCtx<'a> {
             bs_tails: Vec::new(),
             bs_generals: Vec::new(),
             bs_creates: Vec::new(),
+            record_defs: Vec::new(),
+            native_record_ops: Vec::new(),
         }
     }
 
@@ -337,6 +347,12 @@ impl<'a> LowerCtx<'a> {
 
         let mut bcr = Vec::with_capacity_in(self.bs_creates.len(), OriginAlloc::new());
         bcr.extend(self.bs_creates);
+
+        let mut rdefs = Vec::with_capacity_in(self.record_defs.len(), OriginAlloc::new());
+        rdefs.extend(self.record_defs);
+
+        let mut nops = Vec::with_capacity_in(self.native_record_ops.len(), OriginAlloc::new());
+        nops.extend(self.native_record_ops);
 
         let export_ics = alloc_code_vec_with(self.export_ic_mfas.len(), |i| {
             ExportIC::new(self.export_ic_mfas[i])
@@ -376,6 +392,8 @@ impl<'a> LowerCtx<'a> {
             bs_tails: alloc_code_slice(&self.bs_tails),
             bs_generals: bgen.into_boxed_slice(),
             bs_creates: bcr.into_boxed_slice(),
+            record_defs: rdefs.into_boxed_slice(),
+            native_record_ops: nops.into_boxed_slice(),
             func_jit_slots,
             module_rx_entry_ptr: core::sync::atomic::AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
@@ -1378,17 +1396,38 @@ impl<'a> LowerCtx<'a> {
                     .push(Insn::pack_rrr(Opcode::BTimeout, 0, 0, 0, 0));
             }
 
-            "on_load" | "nif_start" | "recv_marker_bind" | "recv_marker_clear"
-            | "recv_marker_use" | "fclearerror" | "fcheckerror" => {
+            "on_load" | "nif_start" | "fclearerror" | "fcheckerror" => {
                 self.insns.push(Insn::pack_rrr(Opcode::BNop, 0, 0, 0, 0));
             }
 
             "recv_marker_reserve" => {
                 let dst = self.lower_dst_reg(args.first(), op)?;
-                let undef =
-                    self.intern_root_word(RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED))?;
                 self.insns
-                    .push(Insn::pack_rrr(Opcode::BMove, 0, dst.0, undef.0, 0));
+                    .push(Insn::pack_rrr(Opcode::BRecvMarker, 0, dst.0, 0, 0));
+            }
+
+            "recv_marker_bind" => {
+                let marker = self.lower_src_op(args.first(), op)?;
+                let ref_op = self.lower_src_op(args.get(1), op)?;
+                self.insns.push(Insn::pack_rrr(
+                    Opcode::BRecvMarker,
+                    1,
+                    marker.0,
+                    ref_op.0,
+                    0,
+                ));
+            }
+
+            "recv_marker_use" => {
+                let ref_op = self.lower_src_op(args.first(), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BRecvMarker, 2, ref_op.0, 0, 0));
+            }
+
+            "recv_marker_clear" => {
+                let ref_op = self.lower_src_op(args.first(), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BRecvMarker, 3, ref_op.0, 0, 0));
             }
 
             // --- Closures & Dynamic Apply (`make_fun3`, `call_fun`, `call_fun2`, `apply*`) ---
@@ -1940,6 +1979,187 @@ impl<'a> LowerCtx<'a> {
             "bs_init_writable" => {
                 self.insns
                     .push(Insn::pack_rrr(Opcode::BBsInitWritable, 0, 0, 0, 0));
+            }
+
+            "bs_get_float2" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let ctx = self.lower_src_op(args.get(1), op)?;
+                let unit = extract_u32(args.get(4), op, "unit")?.min(255) as u8;
+                let (_, little) = parse_bs_flags(args.get(5), op)?;
+                let dst = self.lower_dst_reg(args.get(6), op)?;
+                if matches!(args.get(3), Some(Operand::UOverflow(_))) {
+                    self.emit_bs_never_matches(fail_pc);
+                } else {
+                    let size_units = self.lower_src_op(args.get(3), op)?;
+                    let desc_idx = self.bs_generals.len() as u32;
+                    self.bs_generals.push(BsGeneralDesc {
+                        fail_pc,
+                        op: BsGeneralOp::Float {
+                            ctx,
+                            size_units,
+                            unit,
+                            little,
+                            dst,
+                        },
+                    });
+                    self.insns
+                        .push(Insn::pack_ri32(Opcode::BBsGeneral, 0, 0, desc_idx));
+                }
+            }
+
+            "bs_get_utf8" | "bs_get_utf16" | "bs_get_utf32" | "bs_skip_utf8" | "bs_skip_utf16"
+            | "bs_skip_utf32" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let ctx = self.lower_src_op(args.get(1), op)?;
+                let (_, little) = parse_bs_flags(args.get(3), op)?;
+                let dst = if op.starts_with("bs_get_") {
+                    Some(self.lower_dst_reg(args.get(4), op)?)
+                } else {
+                    None
+                };
+                let gop = match op {
+                    "bs_get_utf8" | "bs_skip_utf8" => BsGeneralOp::Utf8 { ctx, dst },
+                    "bs_get_utf16" | "bs_skip_utf16" => BsGeneralOp::Utf16 { ctx, little, dst },
+                    _ => BsGeneralOp::Utf32 { ctx, little, dst },
+                };
+                let desc_idx = self.bs_generals.len() as u32;
+                self.bs_generals.push(BsGeneralDesc { fail_pc, op: gop });
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BBsGeneral, 0, 0, desc_idx));
+            }
+
+            "put_record" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let is_create = matches!(args.get(2), Some(Operand::Atom(None)));
+                if is_create && let Some(Operand::Atom(Some(rec_name))) = args.get(1) {
+                    let rec_atom = self.atoms.intern(rec_name.as_str());
+                    if !self.record_defs.iter().any(|r| r.name_atom == rec_atom) {
+                        return Err(BeamLoadError::MissingLocalRecordDefinition(
+                            rec_name.as_str().to_string(),
+                        ));
+                    }
+                }
+                let id = self.lower_src_op(args.get(1), op)?;
+                let src = self.lower_src_op(args.get(2), op)?;
+                let dst = self.lower_dst_reg(args.get(3), op)?;
+                let Some(Operand::List(items)) = args.get(5) else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected update pair list",
+                    });
+                };
+                let mut updates = Vec::with_capacity(items.len() / 2);
+                for [f_op, v_op] in items.as_chunks::<2>().0 {
+                    let f_atom = self.extract_atom_id(Some(f_op), op)?;
+                    let v = self.lower_operand_ref(v_op, op)?;
+                    updates.push((f_atom, v));
+                }
+                let desc_idx = self.native_record_ops.len() as u32;
+                self.native_record_ops.push(NativeRecordOp::Put {
+                    fail_pc,
+                    id,
+                    src,
+                    dst,
+                    updates: alloc_code_slice(&updates),
+                });
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BNativeRecord, 0, dst.0, desc_idx));
+            }
+
+            "get_record_elements" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let src = self.lower_src_op(args.get(1), op)?;
+                let Some(Operand::List(items)) = args.get(2) else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected field-dst list",
+                    });
+                };
+                let mut elems = Vec::with_capacity(items.len() / 2);
+                for [f_op, d_op] in items.as_chunks::<2>().0 {
+                    let f_atom = self.extract_atom_id(Some(f_op), op)?;
+                    let dst = Self::unwrap_reg(d_op, op)?;
+                    elems.push((f_atom, dst));
+                }
+                let desc_idx = self.native_record_ops.len() as u32;
+                self.native_record_ops.push(NativeRecordOp::GetElements {
+                    fail_pc,
+                    src,
+                    elems: alloc_code_slice(&elems),
+                });
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BNativeRecord, 0, 0, desc_idx));
+            }
+
+            "get_record_field" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let src = self.lower_src_op(args.get(1), op)?;
+                let id = self.lower_src_op(args.get(2), op)?;
+                let field_atom = self.extract_atom_id(args.get(3), op)?;
+                let dst = self.lower_dst_reg(args.get(4), op)?;
+                let desc_idx = self.native_record_ops.len() as u32;
+                self.native_record_ops.push(NativeRecordOp::GetField {
+                    fail_pc,
+                    src,
+                    id,
+                    field_atom,
+                    dst,
+                });
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BNativeRecord, 0, dst.0, desc_idx));
+            }
+
+            "is_any_native_record" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let src = self.lower_src_op(args.get(1), op)?;
+                let desc_idx = self.native_record_ops.len() as u32;
+                self.native_record_ops.push(NativeRecordOp::IsNativeRecord {
+                    fail_pc,
+                    src,
+                    target: None,
+                });
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BNativeRecord, 0, 0, desc_idx));
+            }
+
+            "is_native_record" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let src = self.lower_src_op(args.get(1), op)?;
+                let mod_atom = self.extract_atom_id(args.get(2), op)?;
+                let name_atom = self.extract_atom_id(args.get(3), op)?;
+                let desc_idx = self.native_record_ops.len() as u32;
+                self.native_record_ops.push(NativeRecordOp::IsNativeRecord {
+                    fail_pc,
+                    src,
+                    target: Some((mod_atom, name_atom)),
+                });
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BNativeRecord, 0, 0, desc_idx));
+            }
+
+            "is_record_accessible" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let src = self.lower_src_op(args.get(1), op)?;
+                let external_only = matches!(
+                    args.get(2),
+                    Some(Operand::Atom(Some(a))) if a.as_str() == "external"
+                );
+                let desc_idx = self.native_record_ops.len() as u32;
+                self.native_record_ops.push(NativeRecordOp::IsAccessible {
+                    fail_pc,
+                    src,
+                    external_only,
+                });
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BNativeRecord, 0, 0, desc_idx));
             }
 
             _ => {
@@ -2570,6 +2790,110 @@ impl<'a> LowerCtx<'a> {
         }
         Ok(reg.index() as u16)
     }
+
+    fn decode_and_intern_recs_chunk(
+        &mut self,
+        data: &[u8],
+        beam_atoms: &[erly_symbols::Atom],
+        literals: &[Term],
+    ) -> Result<(), BeamLoadError> {
+        if data.len() < 12 {
+            return Err(BeamLoadError::RecordChunk("truncated Recs header"));
+        }
+        let version = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+        if version != 0 {
+            return Err(BeamLoadError::RecordChunk("unsupported Recs version"));
+        }
+        let record_count = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+        let declared_fields = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+
+        let mut cur = RecsCursor {
+            bytes: data,
+            pos: 12,
+            beam_atoms,
+            literals,
+        };
+        let mut total_fields = 0usize;
+        for _ in 0..record_count {
+            let op_byte = cur.next_byte()?;
+            if op_byte != 5 {
+                return Err(BeamLoadError::RecordChunk("expected opcode 5 in Recs"));
+            }
+            let Some(rec_name_str) = cur.read_atom_str()? else {
+                return Err(BeamLoadError::RecordChunk("record name cannot be nil"));
+            };
+            let is_exported = match cur.read_atom_str()? {
+                Some("true") => true,
+                Some("false") => false,
+                _ => return Err(BeamLoadError::RecordChunk("expected boolean export atom")),
+            };
+            let list_b = cur.next_byte()?;
+            if list_b != 0x17 {
+                return Err(BeamLoadError::RecordChunk("expected z=1 list in Recs"));
+            }
+            let list_len = cur.decode_nested_u()? as usize;
+            if !list_len.is_multiple_of(2) || list_len > cur.remaining() {
+                return Err(BeamLoadError::RecordChunk("invalid field list in Recs"));
+            }
+            let field_count = list_len / 2;
+            total_fields = total_fields.saturating_add(field_count);
+
+            let mut field_atoms_raw: Vec<RawWord> = Vec::with_capacity(field_count);
+            let mut fields_out: Vec<(u32, Option<Op16>)> = Vec::with_capacity(field_count);
+            for _ in 0..field_count {
+                let Some(f_str) = cur.read_atom_str()? else {
+                    return Err(BeamLoadError::RecordChunk("field name cannot be nil"));
+                };
+                let f_atom = self.atoms.intern(f_str);
+                field_atoms_raw.push(RawWord::atom(f_atom));
+                let def_op = match cur.decode_default_val()? {
+                    None => None,
+                    Some(RecDefault::LitIndex(ord, term)) => {
+                        let op16 = if let Some(&cached) = self.lit_chunk_cache.get(&ord) {
+                            cached
+                        } else {
+                            let w = self.materialize_etf_term(&term)?;
+                            let idx = u16::try_from(self.root_literals.len())
+                                .ok()
+                                .filter(|&i| i < 0x4000)
+                                .ok_or(BeamLoadError::LiteralPoolOverflow)?;
+                            self.root_literals.push(w);
+                            let op = Op16::literal_idx14(idx);
+                            self.lit_chunk_cache.insert(ord, op);
+                            op
+                        };
+                        Some(op16)
+                    }
+                    Some(RecDefault::Inline(term)) => {
+                        let w = self.materialize_etf_term(&term)?;
+                        Some(self.intern_root_word(w)?)
+                    }
+                };
+                fields_out.push((f_atom, def_op));
+            }
+
+            let kt_flags = compute_key_tuple_flags(&field_atoms_raw);
+            let kt_idx = self.lit_words.len();
+            self.lit_words
+                .push(RawWord::key_tuple_header(field_atoms_raw.len(), kt_flags));
+            self.lit_words.extend_from_slice(&field_atoms_raw);
+            let keys_lit_word = RawWord::direct(TAG_BOXED, SPACE_LITERAL, kt_idx);
+
+            let rec_name_atom = self.atoms.intern(rec_name_str);
+            self.record_defs.push(RecordDefDesc {
+                name_atom: rec_name_atom,
+                is_exported,
+                keys_lit_word,
+                fields: alloc_code_slice(&fields_out),
+            });
+        }
+        if total_fields != declared_fields || cur.pos != data.len() {
+            return Err(BeamLoadError::RecordChunk(
+                "Recs field count or trailing bytes mismatch",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn try_extract_freg(arg: Option<&Operand>) -> Option<usize> {
@@ -2758,3 +3082,395 @@ fn try_extract_u64(arg: Option<&Operand>) -> Option<u64> {
 
 // Keep unused-import lint clean when `ON_HEAP_BIN_LIMIT` is only referenced in doc/invariants.
 const _: usize = ON_HEAP_BIN_LIMIT;
+
+enum RecDefault {
+    Inline(Term),
+    LitIndex(u32, Term),
+}
+
+struct RecsCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    beam_atoms: &'a [erly_symbols::Atom],
+    literals: &'a [Term],
+}
+
+impl<'a> RecsCursor<'a> {
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn next_byte(&mut self) -> Result<u8, BeamLoadError> {
+        let b = *self
+            .bytes
+            .get(self.pos)
+            .ok_or(BeamLoadError::RecordChunk("truncated Recs"))?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], BeamLoadError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or(BeamLoadError::RecordChunk("truncated Recs"))?;
+        let slice = self
+            .bytes
+            .get(self.pos..end)
+            .ok_or(BeamLoadError::RecordChunk("truncated Recs"))?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u_or_bytes(&mut self, b: u8) -> Result<(Option<u64>, &'a [u8]), BeamLoadError> {
+        if (b & 0x08) == 0 {
+            return Ok((Some((b >> 4) as u64), &[]));
+        }
+        if (b & 0x10) == 0 {
+            let next = self.next_byte()?;
+            return Ok((Some((((b & 0xE0) as u64) << 3) | (next as u64)), &[]));
+        }
+        let n = (b >> 5) as usize;
+        let len = if n < 7 {
+            n + 2
+        } else {
+            let ext = self.decode_nested_u()?;
+            usize::try_from(ext.saturating_add(9))
+                .map_err(|_| BeamLoadError::RecordChunk("extended length overflow"))?
+        };
+        Ok((None, self.take(len)?))
+    }
+
+    fn decode_u(&mut self, b: u8) -> Result<u64, BeamLoadError> {
+        let (short, bytes) = self.read_u_or_bytes(b)?;
+        if let Some(v) = short {
+            return Ok(v);
+        }
+        if bytes.len() > 8 {
+            return Err(BeamLoadError::RecordChunk("Recs u integer out of range"));
+        }
+        let val = bytes.iter().fold(0u64, |acc, &x| (acc << 8) | (x as u64));
+        if val > i64::MAX as u64 {
+            return Err(BeamLoadError::RecordChunk("Recs u integer > SWord::MAX"));
+        }
+        Ok(val)
+    }
+
+    fn decode_nested_u(&mut self) -> Result<u64, BeamLoadError> {
+        let b = self.next_byte()?;
+        if (b & 0b111) != 0 {
+            return Err(BeamLoadError::RecordChunk("expected nested TAG_u"));
+        }
+        self.decode_u(b)
+    }
+
+    fn read_atom_str(&mut self) -> Result<Option<&'a str>, BeamLoadError> {
+        let b = self.next_byte()?;
+        if (b & 0b111) != 2 {
+            return Err(BeamLoadError::RecordChunk("expected TAG_a in Recs"));
+        }
+        let idx = self.decode_u(b)?;
+        if idx == 0 {
+            return Ok(None);
+        }
+        let atom = self
+            .beam_atoms
+            .get((idx - 1) as usize)
+            .ok_or(BeamLoadError::RecordChunk("Recs atom index out of range"))?;
+        Ok(Some(atom.as_str()))
+    }
+
+    fn decode_default_val(&mut self) -> Result<Option<RecDefault>, BeamLoadError> {
+        let b = self.next_byte()?;
+        match b & 0b111 {
+            0 => {
+                if self.decode_u(b)? != 0 {
+                    return Err(BeamLoadError::RecordChunk("non-zero TAG_u default in Recs"));
+                }
+                Ok(None)
+            }
+            2 => {
+                let idx = self.decode_u(b)?;
+                if idx == 0 {
+                    return Ok(Some(RecDefault::Inline(Term::Nil)));
+                }
+                let atom = self
+                    .beam_atoms
+                    .get((idx - 1) as usize)
+                    .cloned()
+                    .ok_or(BeamLoadError::RecordChunk("Recs default atom out of range"))?;
+                Ok(Some(RecDefault::Inline(Term::Atom(atom))))
+            }
+            1 => {
+                let (short, bytes) = self.read_u_or_bytes(b)?;
+                if let Some(v) = short {
+                    return Ok(Some(RecDefault::Inline(recs_i64_to_etf(v as i64))));
+                }
+                let neg = (bytes[0] & 0x80) != 0;
+                let mag_be = if neg {
+                    twos_comp_be(bytes)
+                } else {
+                    bytes.to_vec()
+                };
+                let mut le: Vec<u8> = mag_be.iter().rev().copied().collect();
+                while le.last() == Some(&0) {
+                    let _ = le.pop();
+                }
+                Ok(Some(RecDefault::Inline(Term::BigInt(erly_etf::BigInt {
+                    sign: if neg { Sign::Negative } else { Sign::Positive },
+                    digits: le,
+                }))))
+            }
+            7 => {
+                if (b & 0x08) != 0 || (b >> 4) != 4 {
+                    return Err(BeamLoadError::RecordChunk(
+                        "unexpected extended tag in Recs",
+                    ));
+                }
+                let idx = self.decode_nested_u()?;
+                let ord = u32::try_from(idx)
+                    .map_err(|_| BeamLoadError::RecordChunk("Recs literal index overflow"))?;
+                let term = self
+                    .literals
+                    .get(ord as usize)
+                    .cloned()
+                    .ok_or(BeamLoadError::RecordChunk("Recs literal out of range"))?;
+                Ok(Some(RecDefault::LitIndex(ord, term)))
+            }
+            _ => Err(BeamLoadError::RecordChunk("unexpected tag in Recs default")),
+        }
+    }
+}
+
+fn recs_i64_to_etf(n: i64) -> Term {
+    if (0..=255).contains(&n) {
+        Term::SmallInteger(n as u8)
+    } else if let Ok(v) = i32::try_from(n) {
+        Term::Integer(v)
+    } else {
+        let mut mag = n.unsigned_abs();
+        let mut digits = Vec::new();
+        while mag > 0 {
+            digits.push((mag & 0xFF) as u8);
+            mag >>= 8;
+        }
+        Term::BigInt(erly_etf::BigInt {
+            sign: if n < 0 {
+                Sign::Negative
+            } else {
+                Sign::Positive
+            },
+            digits,
+        })
+    }
+}
+
+fn twos_comp_be(bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; bytes.len()];
+    let mut carry = 1u16;
+    for (dst, &src) in out.iter_mut().rev().zip(bytes.iter().rev()) {
+        let sum = (!src as u16) + carry;
+        *dst = sum as u8;
+        carry = sum >> 8;
+    }
+    out
+}
+
+// ============================================================================
+// OTP `beam_disasm:file/1` + `beam_lib:chunks/3` Structural Oracle Projection
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BeamFuncProjection {
+    pub name: String,
+    pub arity: u32,
+    pub entry: u32,
+    pub instruction_count: usize,
+    pub op_names: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BeamModuleProjection {
+    pub module: String,
+    pub exports: Vec<(String, u32, u32)>,
+    pub imports: Vec<(String, String, u32)>,
+    pub locals: Vec<(String, u32, u32)>,
+    pub functions: Vec<BeamFuncProjection>,
+    pub attributes_canonical: String,
+    pub compile_info_canonical: String,
+    pub literals_canonical: Vec<String>,
+}
+
+/// Validates and projects `.beam` structural chunks (`AtU8`, `ExpT`, `ImpT`, `LocT`, `Code`,
+/// `LitT`, `Attr`, `CInf`, `Line`, `Recs`) in canonical `loader_oracle.toml` format, and also
+/// verifies full `load_beam_module` lowering into `CodeModule`.
+pub fn inspect_beam_projection(bytes: &[u8]) -> Result<BeamModuleProjection, BeamLoadError> {
+    let decoded;
+    let container = if bytes.starts_with(b"\x1f\x8b") {
+        decoded = decode_gzip_form(bytes)?;
+        decoded.as_slice()
+    } else {
+        bytes
+    };
+    let parsed = ParsedBeam::parse_executable(container)?;
+    if parsed.atom_encoding() == AtomEncoding::Latin1Obsolete {
+        return Err(BeamLoadError::ObsoleteAtomTable);
+    }
+    let _ = parsed.lines().transpose()?;
+    let disasm = disassemble(&parsed)?;
+    let exports_raw = parsed.exports()?;
+    let imports_raw = parsed.imports()?;
+    let locals_raw = parsed.locals()?;
+    let literals_raw = parsed.literals().transpose()?.unwrap_or_default();
+    let attrs_term = parsed.attributes().transpose()?.unwrap_or(Term::Nil);
+    let cinf_term = parsed.compile_info().transpose()?.unwrap_or(Term::Nil);
+
+    // Also verify full executable `CodeModule` lowering (including `"Recs"` & `SPACE_LITERAL`)!
+    let scratch_atoms = AtomTable::with_bootstrap();
+    let _ = load_beam_module(bytes, &scratch_atoms)?;
+
+    let mut exports: Vec<(String, u32, u32)> = exports_raw
+        .iter()
+        .map(|e| (e.name.as_str().to_string(), e.arity, e.label))
+        .collect();
+    exports.sort_by(|a, b| (a.0.as_str(), a.1).cmp(&(b.0.as_str(), b.1)));
+
+    let imports: Vec<(String, String, u32)> = imports_raw
+        .iter()
+        .map(|i| {
+            (
+                i.module.as_str().to_string(),
+                i.name.as_str().to_string(),
+                i.arity,
+            )
+        })
+        .collect();
+
+    let mut locals: Vec<(String, u32, u32)> = locals_raw
+        .iter()
+        .map(|l| (l.name.as_str().to_string(), l.arity, l.label))
+        .collect();
+    locals.sort_by(|a, b| (a.0.as_str(), a.1).cmp(&(b.0.as_str(), b.1)));
+
+    let functions = disasm
+        .functions
+        .iter()
+        .map(|f| BeamFuncProjection {
+            name: f.name.as_str().to_string(),
+            arity: f.arity,
+            entry: f.entry,
+            instruction_count: f.instructions.len(),
+            op_names: f.instructions.iter().map(|i| i.op.name).collect(),
+        })
+        .collect();
+
+    let literals_canonical = literals_raw.iter().map(canonical_etf_term).collect();
+
+    Ok(BeamModuleProjection {
+        module: disasm.module.as_str().to_string(),
+        exports,
+        imports,
+        locals,
+        functions,
+        attributes_canonical: canonical_etf_term(&attrs_term),
+        compile_info_canonical: canonical_etf_term(&cinf_term),
+        literals_canonical,
+    })
+}
+
+fn canonical_etf_term(term: &Term) -> String {
+    let mut out = String::new();
+    write_canonical_etf(&mut out, term);
+    out
+}
+
+fn write_canonical_etf(out: &mut String, term: &Term) {
+    use core::fmt::Write as _;
+    match term {
+        Term::SmallInteger(v) => {
+            let _ = write!(out, "i({v:X})");
+        }
+        Term::Integer(v) => {
+            if *v < 0 {
+                let _ = write!(out, "i(-{:X})", v.unsigned_abs());
+            } else {
+                let _ = write!(out, "i({v:X})");
+            }
+        }
+        Term::BigInt(v) => {
+            out.push_str("i(");
+            if v.sign == Sign::Negative {
+                out.push('-');
+            }
+            let mut digits = v.digits.iter().rev().skip_while(|&&b| b == 0);
+            match digits.next() {
+                None => out.push('0'),
+                Some(first) => {
+                    let _ = write!(out, "{first:X}");
+                    for b in digits {
+                        let _ = write!(out, "{b:02X}");
+                    }
+                }
+            }
+            out.push(')');
+        }
+        Term::Float(v) => {
+            let _ = write!(out, "f({:X})", v.value().to_bits());
+        }
+        Term::Atom(a) => {
+            let _ = write!(out, "a({})", a.as_str());
+        }
+        Term::Tuple(elems) => {
+            out.push_str("t(");
+            for (idx, e) in elems.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_etf(out, e);
+            }
+            out.push(')');
+        }
+        Term::Nil => out.push_str("l()"),
+        Term::List { elements, tail } => {
+            out.push_str("l(");
+            for (idx, e) in elements.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_canonical_etf(out, e);
+            }
+            if !matches!(**tail, Term::Nil) {
+                out.push('|');
+                write_canonical_etf(out, tail);
+            }
+            out.push(')');
+        }
+        Term::Binary(bytes) => {
+            out.push_str("b(");
+            for b in bytes {
+                let _ = write!(out, "{b:02x}");
+            }
+            out.push(')');
+        }
+        Term::BitBinary(v) => {
+            let bits = match v.bytes().len() {
+                0 => 0,
+                n => (n - 1) * 8 + usize::from(v.bits_in_last_byte()),
+            };
+            out.push_str("s(");
+            for b in v.bytes() {
+                let _ = write!(out, "{b:02x}");
+            }
+            let _ = write!(out, ",{bits})");
+        }
+        Term::Map(pairs) => {
+            let mut rendered: Vec<String> = pairs
+                .iter()
+                .map(|(k, v)| format!("{}=>{}", canonical_etf_term(k), canonical_etf_term(v)))
+                .collect();
+            rendered.sort();
+            let _ = write!(out, "m({})", rendered.join(","));
+        }
+        _ => out.push_str("unsupported()"),
+    }
+}

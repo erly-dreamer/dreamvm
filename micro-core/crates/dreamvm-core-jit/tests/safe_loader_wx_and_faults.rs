@@ -118,6 +118,7 @@ fn safe_loader_enforces_fail_closed_size_reloc_trap_stackmap_and_entry_bounds() 
         timer_wheel: &mut wheel,
         outbox: &mut outbox,
         fregs: &mut fregs,
+        kernel: None,
         callout_count: 0,
     });
 
@@ -216,6 +217,7 @@ fn run_proc_maps_wx_and_drop_child() {
         timer_wheel: &mut wheel,
         outbox: &mut outbox,
         fregs: &mut fregs,
+        kernel: None,
         callout_count: 0,
     });
     let outcome = compiled

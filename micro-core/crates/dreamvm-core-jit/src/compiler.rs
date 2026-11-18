@@ -37,6 +37,7 @@ use dreamvm_core_code::{
     Opcode, Reg16, TypeTestKind,
 };
 use dreamvm_core_exec::beam_ops::BeamExecResult;
+use dreamvm_core_exec::cluster::SimCluster;
 use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn};
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, AtomTable, CATCH_VAL_RAW, EMPTY_TUPLE_RAW, ERR_SENTINEL_TAG,
@@ -47,8 +48,8 @@ use dreamvm_core_word::{
 };
 
 use crate::helpers::{
-    JitHelperTable, JitModView, JitRustEnv, JitTurnCtx, RAW_KIND_FAULT, RAW_KIND_MODULE_SWITCH,
-    RAW_KIND_YIELD, SENTINEL_GUARD_FAIL, SENTINEL_JUMP_LOCAL_TAG,
+    JitHelperTable, JitKernelHooks, JitModView, JitRustEnv, JitTurnCtx, RAW_KIND_FAULT,
+    RAW_KIND_MODULE_SWITCH, RAW_KIND_YIELD, SENTINEL_GUARD_FAIL, SENTINEL_JUMP_LOCAL_TAG,
 };
 use crate::safe_loader::{SafeLoaderError, SealedNativeArtifact};
 
@@ -445,7 +446,15 @@ fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
                 }
                 mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
             }
-            x if x == Opcode::BBsInitWritable as u8 => {
+            x if x == Opcode::BBsInitWritable as u8 || x == Opcode::BRecvMarker as u8 => {
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+            }
+            x if x == Opcode::BNativeRecord as u8 => {
+                if let Some(d) = module.native_record_ops.get(insn.imm_u32() as usize)
+                    && d.fail_pc() != NO_FAIL_PC
+                {
+                    mark_disp(d.fail_pc() as usize, &mut is_leader, &mut is_dispatch);
+                }
                 mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
             }
             x if x == Opcode::BFadd as u8
@@ -943,7 +952,8 @@ impl<'m> LowerState<'m> {
         bx.switch_to_block(gc_blk);
         let need_v = bx.ins().iconst(types::I64, need_words as i64);
         let z = bx.ins().iconst(types::I64, 0);
-        let _ = self.emit_callout(bx, OFF_H_GC_ALLOC, need_v, z);
+        let r = self.emit_callout(bx, OFF_H_GC_ALLOC, need_v, z);
+        self.emit_check_sentinel(bx, r, None);
         bx.ins().jump(alloc_blk, &[]);
 
         bx.switch_to_block(alloc_blk);
@@ -2299,17 +2309,21 @@ impl<'m> LowerState<'m> {
                     bx.ins().jump(cont_blk, &[]);
 
                     bx.switch_to_block(slow_blk);
+                    let packed = (((insn.flags_u8() as u64) + 1) << 32) | (heap_need as u64);
                     let sn_v = bx.ins().iconst(types::I64, stack_need as i64);
-                    let hn_v = bx.ins().iconst(types::I64, heap_need as i64);
-                    let _ = self.emit_callout(bx, OFF_H_ALLOC_STACK_HEAP, sn_v, hn_v);
+                    let hn_v = bx.ins().iconst(types::I64, packed as i64);
+                    let r = self.emit_callout(bx, OFF_H_ALLOC_STACK_HEAP, sn_v, hn_v);
+                    self.emit_check_sentinel(bx, r, None);
                     bx.ins().jump(cont_blk, &[]);
 
                     bx.switch_to_block(cont_blk);
                     false
                 } else {
+                    let packed = (((insn.flags_u8() as u64) + 1) << 32) | (heap_need as u64);
                     let sn_v = bx.ins().iconst(types::I64, stack_need as i64);
-                    let hn_v = bx.ins().iconst(types::I64, heap_need as i64);
-                    let _ = self.emit_callout(bx, OFF_H_ALLOC_STACK_HEAP, sn_v, hn_v);
+                    let hn_v = bx.ins().iconst(types::I64, packed as i64);
+                    let r = self.emit_callout(bx, OFF_H_ALLOC_STACK_HEAP, sn_v, hn_v);
+                    self.emit_check_sentinel(bx, r, None);
                     false
                 }
             }
@@ -2334,28 +2348,34 @@ impl<'m> LowerState<'m> {
             x if x == Opcode::BTestHeap as u8 => {
                 self.inline_fast_ops += 1;
                 let heap_need = insn.a16() as u32;
-                if heap_need > 0 {
-                    let cur_ytop = bx.use_var(self.var_young_top);
-                    let next_ytop = bx.ins().iadd_imm(cur_ytop, heap_need as i64);
-                    let limit = bx.ins().load(
-                        types::I32,
-                        MemFlags::trusted(),
-                        self.val_actor,
-                        OFF_ACTOR_YOUNG_LIMIT,
-                    );
-                    let oom = bx.ins().icmp(IntCC::UnsignedGreaterThan, next_ytop, limit);
-                    let gc_blk = bx.create_block();
-                    let cont_blk = bx.create_block();
-                    bx.ins().brif(oom, gc_blk, &[], cont_blk, &[]);
+                let live_plus_one = (insn.b16() as u64) + 1;
+                let cur_ytop = bx.use_var(self.var_young_top);
+                let next_ytop = bx.ins().iadd_imm(cur_ytop, heap_need as i64);
+                let limit = bx.ins().load(
+                    types::I32,
+                    MemFlags::trusted(),
+                    self.val_actor,
+                    OFF_ACTOR_YOUNG_LIMIT,
+                );
+                let oom_sz = bx.ins().icmp(IntCC::UnsignedGreaterThan, next_ytop, limit);
+                let oom = if heap_need == 0 {
+                    let lim_zero = bx.ins().icmp_imm(IntCC::Equal, limit, 0);
+                    bx.ins().bor(oom_sz, lim_zero)
+                } else {
+                    oom_sz
+                };
+                let gc_blk = bx.create_block();
+                let cont_blk = bx.create_block();
+                bx.ins().brif(oom, gc_blk, &[], cont_blk, &[]);
 
-                    bx.switch_to_block(gc_blk);
-                    let hn_v = bx.ins().iconst(types::I64, heap_need as i64);
-                    let z = bx.ins().iconst(types::I64, 0);
-                    let _ = self.emit_callout(bx, OFF_H_GC_ALLOC, hn_v, z);
-                    bx.ins().jump(cont_blk, &[]);
+                bx.switch_to_block(gc_blk);
+                let hn_v = bx.ins().iconst(types::I64, heap_need as i64);
+                let live_v = bx.ins().iconst(types::I64, live_plus_one as i64);
+                let r = self.emit_callout(bx, OFF_H_GC_ALLOC, hn_v, live_v);
+                self.emit_check_sentinel(bx, r, None);
+                bx.ins().jump(cont_blk, &[]);
 
-                    bx.switch_to_block(cont_blk);
-                }
+                bx.switch_to_block(cont_blk);
                 false
             }
             x if x == Opcode::BInitYreg as u8 => {
@@ -4267,8 +4287,10 @@ impl JitEngine {
                             reductions_left: &mut actor.hot.reds,
                             msg_head: &mut actor.hot.msg_head,
                             save_cursor: &mut actor.hot.save_cursor,
+                            prio_save_cursor: &mut actor.hot.prio_save_cursor,
                             heap: &mut actor.exec.heap,
                             mailbox: &mut actor.exec.mailbox,
+                            cold_suspended: &mut actor.exec.cold_suspended,
                             call_frames: &mut beam.call_frames,
                             catch_frames: &mut beam.catch_frames,
                             saved_words: &mut beam.saved_words,
@@ -4285,7 +4307,17 @@ impl JitEngine {
                         actor.hot.x.copy_from_slice(&regs[..6]);
                         actor.exec.x_ext.copy_from_slice(&regs[6..]);
                         actor.hot.young_top = actor.exec.heap.young_top as u32;
-                        actor.hot.young_limit = actor.exec.heap.young.len() as u32;
+                        actor.hot.young_limit = if actor.exec.heap.needs_gc
+                            || actor
+                                .exec
+                                .cold_suspended
+                                .as_ref()
+                                .is_some_and(|c| c.max_heap_size > 0)
+                        {
+                            0
+                        } else {
+                            actor.exec.heap.young.len() as u32
+                        };
                         actor.hot.y_top = beam.saved_words.len() as u32;
                         o
                     };
@@ -4310,6 +4342,18 @@ impl JitEngine {
 
                 let compiled = self.get_or_compile(code_server, active_mod_id)?;
                 stats.native_turns += 1;
+                actor.hot.young_top = actor.exec.heap.young_top as u32;
+                actor.hot.young_limit = if actor.exec.heap.needs_gc
+                    || actor
+                        .exec
+                        .cold_suspended
+                        .as_ref()
+                        .is_some_and(|c| c.max_heap_size > 0)
+                {
+                    0
+                } else {
+                    actor.exec.heap.young.len() as u32
+                };
 
                 let raw_pair = {
                     let mut ctx = JitTurnCtx::new(JitRustEnv {
@@ -4321,6 +4365,7 @@ impl JitEngine {
                         timer_wheel: &mut wheel,
                         outbox: &mut outbox,
                         fregs: &mut fregs,
+                        kernel: None,
                         callout_count: 0,
                     });
                     let pair = compiled
@@ -4370,5 +4415,122 @@ impl JitEngine {
             }
         }
         Ok((None, stats))
+    }
+
+    /// Runs a multi-actor `SimCluster` until quiescence executing every `BeamHome` turn
+    /// through Cranelift-compiled native RX machine code (`SealedNativeArtifact`).
+    pub fn run_sim_cluster_until_quiescent(
+        &mut self,
+        cluster: &mut SimCluster,
+        reduction_budget: u32,
+        max_turns: usize,
+    ) -> Result<usize, JitCompileError> {
+        let mut compile_err: Option<JitCompileError> = None;
+        let turns = {
+            let mut runner = |actor: &mut Actor,
+                              cs: &CodeServer,
+                              atoms: &AtomTable,
+                              dir: &dreamvm_core_actor::PidSlotDirectory,
+                              fregs: &mut [f64; NUM_F_REGS],
+                              timer_wheel: &mut LocalTimerWheel,
+                              outbox: &mut Vec<dreamvm_core_actor::OutboundMsg>,
+                              events: &mut Vec<dreamvm_core_exec::cluster::KernelTurnEvent>,
+                              terminate_self: &mut Option<dreamvm_core_actor::DetachedTerm>,
+                              default_young_cap: usize,
+                              default_old_cap: usize|
+             -> TurnOutcome {
+                if compile_err.is_some() {
+                    return TurnOutcome::fault(FAULT_BAD_PC);
+                }
+                loop {
+                    let active_mod_id = match &actor.exec.home {
+                        ExecutionHome::Beam(b) => b.active_mod_id,
+                        _ => return TurnOutcome::fault(FAULT_BAD_PC),
+                    };
+                    let Some(active_mod) = cs.get_by_id(active_mod_id) else {
+                        return TurnOutcome::fault(FAULT_BAD_PC);
+                    };
+                    let compiled = match self.get_or_compile(cs, active_mod_id) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            compile_err = Some(e);
+                            return TurnOutcome::fault(FAULT_BAD_PC);
+                        }
+                    };
+                    actor.hot.young_top = actor.exec.heap.young_top as u32;
+                    actor.hot.young_limit = if actor.exec.heap.needs_gc
+                        || actor
+                            .exec
+                            .cold_suspended
+                            .as_ref()
+                            .is_some_and(|c| c.max_heap_size > 0)
+                    {
+                        0
+                    } else {
+                        actor.exec.heap.young.len() as u32
+                    };
+                    actor.hot.y_top = match &actor.exec.home {
+                        ExecutionHome::Beam(b) => b.saved_words.len() as u32,
+                        _ => 0,
+                    };
+
+                    let raw_pair = {
+                        let mut ctx = JitTurnCtx::new(JitRustEnv {
+                            exec: &mut actor.exec,
+                            module: active_mod,
+                            active_mod_id,
+                            code_server: Some(cs),
+                            atoms: Some(atoms),
+                            timer_wheel,
+                            outbox,
+                            fregs,
+                            kernel: Some(JitKernelHooks {
+                                dir,
+                                events,
+                                terminate_self,
+                                default_young_cap,
+                                default_old_cap,
+                            }),
+                            callout_count: 0,
+                        });
+                        let pair =
+                            match compiled
+                                .artifact
+                                .enter_jit_module(0, &mut actor.hot, &mut ctx)
+                            {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    compile_err = Some(JitCompileError::LoaderError(e));
+                                    return TurnOutcome::fault(FAULT_BAD_PC);
+                                }
+                            };
+                        ctx.sync_native_depths_into_exec(&actor.hot);
+                        pair
+                    };
+
+                    if let ExecutionHome::Beam(beam) = &mut actor.exec.home
+                        && let Some(cur_arc) = cs.get_arc_by_id(beam.active_mod_id)
+                        && !Arc::ptr_eq(&beam.module, cur_arc)
+                    {
+                        beam.module = Arc::clone(cur_arc);
+                    }
+
+                    if raw_pair.kind == RAW_KIND_MODULE_SWITCH {
+                        if terminate_self.is_some() || actor.hot.reds == 0 {
+                            return TurnOutcome::YIELD;
+                        }
+                        continue;
+                    }
+                    return raw_pair
+                        .into_turn_outcome()
+                        .unwrap_or(TurnOutcome::fault(FAULT_BAD_PC));
+                }
+            };
+            cluster.run_until_quiescent_with(reduction_budget, max_turns, Some(&mut runner))
+        };
+        if let Some(e) = compile_err {
+            return Err(e);
+        }
+        Ok(turns)
     }
 }

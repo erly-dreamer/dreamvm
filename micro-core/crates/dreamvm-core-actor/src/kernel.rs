@@ -32,6 +32,8 @@ use crate::{Actor, ActorStatus, AsyncActorBody, LocalTimerWheel, MonitorEntry};
 pub const ALIAS_REF_FLAG: u64 = 1_u64 << 61;
 /// Marks an alias created with `alias([reply])` (automatically deactivated upon first reply).
 pub const ALIAS_ONESHOT_REPLY_FLAG: u64 = 1_u64 << 60;
+/// Marks an alias created with `alias([priority])` (permits `[priority]` insertion on `erlang:send/3`).
+pub const ALIAS_PRIORITY_FLAG: u64 = 1_u64 << 59;
 
 static NEXT_KERNEL_REF_SEQ: AtomicU64 = AtomicU64::new(1 << 20);
 
@@ -42,14 +44,26 @@ pub fn alloc_kernel_ref_id() -> u64 {
 
 #[inline]
 pub fn pack_alias_ref_id(sched_id: u16, slot_idx: u32, reply_only: bool) -> u64 {
+    pack_alias_ref_id_ext(sched_id, slot_idx, reply_only, false)
+}
+
+#[inline]
+pub fn pack_alias_ref_id_ext(
+    sched_id: u16,
+    slot_idx: u32,
+    reply_only: bool,
+    priority: bool,
+) -> u64 {
     let seq = (NEXT_KERNEL_REF_SEQ.fetch_add(1, Ordering::Relaxed)) & 0xFFFF_FFFF;
     let oneshot = if reply_only {
         ALIAS_ONESHOT_REPLY_FLAG
     } else {
         0
     };
+    let prio = if priority { ALIAS_PRIORITY_FLAG } else { 0 };
     ALIAS_REF_FLAG
         | oneshot
+        | prio
         | (((sched_id as u64) & 0x3FF) << 48)
         | (((slot_idx as u64) & 0xFFFF) << 32)
         | seq
@@ -408,6 +422,7 @@ pub enum SignalEnvelope {
         from: RawWord,
         alias_ref: u64,
         payload: DetachedTerm,
+        priority_send: bool,
     },
     Link {
         from: RawWord,
@@ -457,6 +472,13 @@ pub enum SpawnTarget {
     RustScoped(Arc<crate::homes::ScopedBridge>),
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpawnMemOpts {
+    pub max_heap_size: u64,
+    pub max_heap_kill: bool,
+    pub min_bin_vheap_size: u64,
+}
+
 pub struct PendingSpawn {
     pub pid: RawWord,
     pub slot_idx: u32,
@@ -465,6 +487,7 @@ pub struct PendingSpawn {
     pub initial_monitor: Option<MonitorEntry>,
     pub young_cap: usize,
     pub old_cap: usize,
+    pub mem_opts: SpawnMemOpts,
 }
 
 const SLOT_GEN_MASK: u32 = 0x3FFF;
@@ -472,11 +495,17 @@ const SLOT_ALIVE_BIT: u32 = 1 << 16;
 const SLOT_KILLED_BIT: u32 = 1 << 17;
 
 /// Generational process directory entry (`(home_sched, slot_idx, generation)`) owning the
-/// per-process inbound MPSC signal queue with an `AtomicBool` zero-lock empty fast path.
+/// per-process inbound MPSC signal queue with an `AtomicBool` zero-lock empty fast path, plus
+/// lock-free atomic telemetry for cross-scheduler `erlang:process_info/2`.
 pub struct PidSlot {
     state: AtomicU32,
     has_signals: AtomicBool,
     inbox: Mutex<Vec<SignalEnvelope, OriginAlloc<Processes>>>,
+    pub cur_mfa_packed: AtomicU64,
+    pub total_heap_words: AtomicU64,
+    pub minor_gc_count: AtomicU64,
+    pub msg_queue_len: AtomicU32,
+    pub proc_flags_bits: AtomicU32,
 }
 
 impl PidSlot {
@@ -485,6 +514,11 @@ impl PidSlot {
             state: AtomicU32::new(0),
             has_signals: AtomicBool::new(false),
             inbox: Mutex::new(Vec::new_in(OriginAlloc::new())),
+            cur_mfa_packed: AtomicU64::new(0),
+            total_heap_words: AtomicU64::new(0),
+            minor_gc_count: AtomicU64::new(0),
+            msg_queue_len: AtomicU32::new(0),
+            proc_flags_bits: AtomicU32::new(0),
         }
     }
 
@@ -494,6 +528,11 @@ impl PidSlot {
             let mut q = self.inbox.lock().unwrap();
             q.clear();
         }
+        self.cur_mfa_packed.store(0, Ordering::Relaxed);
+        self.total_heap_words.store(0, Ordering::Relaxed);
+        self.minor_gc_count.store(0, Ordering::Relaxed);
+        self.msg_queue_len.store(0, Ordering::Relaxed);
+        self.proc_flags_bits.store(0, Ordering::Relaxed);
         self.has_signals.store(false, Ordering::Release);
         self.state.store(
             ((generation as u32) & SLOT_GEN_MASK) | SLOT_ALIVE_BIT,
@@ -820,6 +859,16 @@ impl PidSlotDirectory {
     /// Routes a reply addressed to an alias `HDR_LOCAL_REF` (`ALIAS_REF_FLAG`) directly to
     /// `(home_sched, slot_idx)` in `O(1)`.
     pub fn send_alias_reply(&self, from: RawWord, alias_ref: u64, payload: DetachedTerm) -> bool {
+        self.send_alias_reply_ext(from, alias_ref, payload, false)
+    }
+
+    pub fn send_alias_reply_ext(
+        &self,
+        from: RawWord,
+        alias_ref: u64,
+        payload: DetachedTerm,
+        priority_send: bool,
+    ) -> bool {
         let Some((sched, slot_idx, _)) = unpack_alias_ref_id(alias_ref) else {
             return false;
         };
@@ -833,12 +882,20 @@ impl PidSlotDirectory {
             from,
             alias_ref,
             payload,
+            priority_send,
         }) {
             shard.doorbell.notify();
             true
         } else {
             false
         }
+    }
+
+    #[inline]
+    pub fn slot_for_pid(&self, pid: RawWord) -> Option<Arc<PidSlot>> {
+        let (sched, generation, slot_idx) = pid.as_pid()?;
+        let slot = self.shards.get(sched as usize)?.slot_arc(slot_idx)?;
+        slot.matches_live(generation).then_some(slot)
     }
 }
 
@@ -978,15 +1035,37 @@ pub fn fold_signal_into_actor(
             SignalFoldResult::KeepRunning { woke }
         }
         SignalEnvelope::AliasReply {
-            alias_ref, payload, ..
+            alias_ref,
+            payload,
+            priority_send,
+            ..
         } => {
-            if !actor.consume_or_check_alias(alias_ref) {
+            let (accepted, auto_demon_target) = actor.consume_or_check_alias(alias_ref);
+            if !accepted {
                 return SignalFoldResult::KeepRunning { woke: false };
+            }
+            if let Some(target_pid) = auto_demon_target {
+                let _ = dir.send_signal(
+                    target_pid,
+                    SignalEnvelope::Demonitor {
+                        observer: actor.hot.pid,
+                        monitor_ref: alias_ref,
+                    },
+                );
             }
             let msg_word = payload.materialize_into(&mut actor.exec.heap);
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
-            actor.exec.mailbox.push_back(msg_word);
+            if priority_send && (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {
+                actor.exec.mailbox.push_priority(
+                    actor.hot.msg_head,
+                    &mut actor.hot.prio_save_cursor,
+                    &mut actor.hot.save_cursor,
+                    msg_word,
+                );
+            } else {
+                actor.exec.mailbox.push_back(msg_word);
+            }
             let woke = actor.wake_on_message(wheel);
             SignalFoldResult::KeepRunning { woke }
         }
@@ -1025,6 +1104,7 @@ pub fn fold_signal_into_actor(
             dead_pid,
             reason,
         } => {
+            actor.deactivate_alias(monitor_ref);
             if actor.take_flushed_monitor(monitor_ref) {
                 return SignalFoldResult::KeepRunning { woke: false };
             }

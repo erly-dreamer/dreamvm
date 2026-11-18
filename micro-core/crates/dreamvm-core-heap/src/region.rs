@@ -10,10 +10,11 @@ use std::mem::DropGuard;
 use std::sync::Arc;
 
 use dreamvm_core_word::{
-    BrandWord, HDR_BIG_INT, HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
-    HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON, RawWord,
-    SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_HEADER, TAG_MASK, TAG_TUPLE,
+    BrandWord, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT,
+    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_NATIVE_REC,
+    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, KEY_TUPLE_FLAG_ALL_ATOMS,
+    KEY_TUPLE_FLAG_SORTED_CANON, RawWord, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED,
+    TAG_CONS, TAG_HEADER, TAG_MASK, TAG_TUPLE,
 };
 
 use crate::origin_alloc::{Binary, OriginAlloc, Processes};
@@ -152,6 +153,34 @@ impl OffHeapBinTable {
 
     pub fn active_count(&self) -> usize {
         self.slots.iter().filter(|s| s.backing.is_some()).count()
+    }
+
+    /// Returns `(bin_ident, byte_size, refc_count)` for every live off-heap binary slot,
+    /// matching `erlang:process_info(Pid, binary)`'s `{binary, [{Id, Size, Refc}, ...]}`.
+    pub fn live_binary_infos(&self) -> Vec<(u64, usize, usize)> {
+        let mut out = Vec::new();
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(backing) = &slot.backing {
+                match backing {
+                    BinBacking::Shared(arc) => {
+                        let ptr_id = arc.as_ptr() as usize as u64;
+                        out.push((ptr_id, arc.len(), Arc::strong_count(arc)));
+                    }
+                    BinBacking::Writable(vec) => {
+                        let ptr_id = (vec.as_ptr() as usize as u64) ^ ((idx as u64) << 48);
+                        out.push((ptr_id, vec.len(), 1));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn reset_all_marks_for_full_gc(&mut self) {
+        for slot in &mut self.slots {
+            slot.in_old = false;
+            slot.marked_young = false;
+        }
     }
 
     pub(crate) fn begin_minor_gc(&mut self) {
@@ -489,7 +518,13 @@ pub fn decode_header_layout(hdr: u64) -> Option<HeaderLayout> {
             traced_end: 2 + payload,
             marks_refc_bin: false,
         }),
-        HDR_FLOAT | HDR_LOCAL_REF | HDR_EXTERNAL_ID => Some(HeaderLayout {
+        HDR_NATIVE_REC => Some(HeaderLayout {
+            total_words: 3 + payload,
+            traced_start: 2,
+            traced_end: 3 + payload,
+            marks_refc_bin: false,
+        }),
+        HDR_FLOAT | HDR_LOCAL_REF | HDR_EXTERNAL_ID | HDR_COLD_HANDLE => Some(HeaderLayout {
             total_words: 2,
             traced_start: 0,
             traced_end: 0,
@@ -1314,6 +1349,133 @@ impl RegionOwner {
         stats
     }
 
+    /// Full / Major Cheney collection (`erlang:garbage_collect/0`, `erlang:hibernate/3`):
+    /// evacuates all reachable `Young`, `Old`, and `OverflowScratch` objects into a single
+    /// compacted `SPACE_YOUNG` buffer, sweeps ALL unmarked off-heap binaries (including ones
+    /// previously promoted to `Old`), and optionally shrinks slab capacities to live size.
+    pub fn collect_full(
+        &mut self,
+        roots: &mut [RawWord],
+        overflow: Option<&OverflowScratch>,
+        shrink_to_live: bool,
+    ) -> MinorGcStats {
+        self.bins.reset_all_marks_for_full_gc();
+
+        let ov_words = overflow.map_or(0, |ov| ov.words.len());
+        let init_cap = if shrink_to_live {
+            (roots.len() * 4 + 16).max(16)
+        } else {
+            self.young
+                .len()
+                .max(self.young_top + self.old_top + ov_words)
+                .max(16)
+        };
+        let mut to_space: ProcWordVec = Vec::with_capacity_in(init_cap, OriginAlloc::new());
+        to_space.resize(init_cap, RawWord(0));
+        let mut to_top: usize = 0;
+
+        let mut ov_forward: ProcWordVec = match overflow {
+            Some(ov) => alloc_zeroed_proc_vec(ov.words.len()),
+            None => Vec::new_in(OriginAlloc::new()),
+        };
+
+        let mut stats = MinorGcStats::default();
+        let mut surviving_vheap_young: usize = 0;
+
+        for root in roots.iter_mut() {
+            *root = relocate_full_one(
+                *root,
+                &mut self.young[..self.young_top],
+                &mut self.old[..self.old_top],
+                &mut to_space,
+                &mut to_top,
+                overflow,
+                &mut ov_forward,
+                &mut stats,
+            );
+        }
+
+        let mut scan: usize = 0;
+        while scan < to_top {
+            let w0 = to_space[scan];
+            if (w0.0 & TAG_MASK) != TAG_HEADER {
+                let h = to_space[scan];
+                to_space[scan] = relocate_full_one(
+                    h,
+                    &mut self.young[..self.young_top],
+                    &mut self.old[..self.old_top],
+                    &mut to_space,
+                    &mut to_top,
+                    overflow,
+                    &mut ov_forward,
+                    &mut stats,
+                );
+                let t = to_space[scan + 1];
+                to_space[scan + 1] = relocate_full_one(
+                    t,
+                    &mut self.young[..self.young_top],
+                    &mut self.old[..self.old_top],
+                    &mut to_space,
+                    &mut to_top,
+                    overflow,
+                    &mut ov_forward,
+                    &mut stats,
+                );
+                scan += 2;
+            } else {
+                let layout = decode_header_layout(w0.0)
+                    .expect("valid heap header at object boundary in full GC to_space");
+                if layout.marks_refc_bin {
+                    let byte_len = RawWord::header_payload(w0.0);
+                    let bin_id = to_space[scan + 1].0 as u32;
+                    self.bins.mark_young(bin_id);
+                    surviving_vheap_young = surviving_vheap_young.saturating_add(byte_len);
+                }
+                for off in layout.traced_start..layout.traced_end {
+                    let child = to_space[scan + off];
+                    to_space[scan + off] = relocate_full_one(
+                        child,
+                        &mut self.young[..self.young_top],
+                        &mut self.old[..self.old_top],
+                        &mut to_space,
+                        &mut to_top,
+                        overflow,
+                        &mut ov_forward,
+                        &mut stats,
+                    );
+                }
+                scan += layout.total_words;
+            }
+        }
+
+        stats.swept_offheap_bins = self.bins.sweep_unmarked_young();
+        stats.surviving_bin_vheap_young = surviving_vheap_young;
+
+        if shrink_to_live {
+            let target_len = to_top.max(16);
+            to_space.truncate(target_len);
+            if to_space.len() < target_len {
+                to_space.resize(target_len, RawWord(0));
+            }
+            to_space.shrink_to_fit();
+            self.spare_young.clear();
+            self.spare_young.resize(16, RawWord(0));
+            self.spare_young.shrink_to_fit();
+            self.old.clear();
+            self.old.shrink_to_fit();
+        }
+
+        self.young = to_space;
+        self.young_top = to_top;
+        self.young_mature_limit = 0;
+        self.old_top = 0;
+        self.bin_vheap_young = surviving_vheap_young;
+        self.bin_vheap_old = 0;
+        self.needs_gc = false;
+        self.minor_gc_count = self.minor_gc_count.saturating_add(1);
+        stats
+    }
+
     /// Copies an arbitrary term DAG from `sender` into `self` (`receiver`), preserving
     /// DAG sharing, keeping shared `Literal` pointers zero-copy when literal pools match,
     /// and sharing off-heap binaries zero-copy via `Arc<TrackedBinBox>`.
@@ -1377,6 +1539,71 @@ fn relocate_one(
             stats.copied_young_words += obj_len;
             RawWord::direct(ptr_tag, SPACE_YOUNG, dst_idx)
         }
+    } else if let Some((orig_ptr_tag, ov_idx)) = word.as_overflow_ref() {
+        cold_path();
+        if ov_forward[ov_idx].0 != 0 {
+            return ov_forward[ov_idx];
+        }
+        let ov = overflow.expect("TAG_OVERFLOW word requires OverflowScratch");
+        let w0 = ov.words[ov_idx];
+        let obj_len = if orig_ptr_tag == TAG_CONS {
+            2
+        } else {
+            decode_header_layout(w0.0)
+                .expect("valid header in OverflowScratch")
+                .total_words
+        };
+        ensure_proc_vec_space(to_space, *to_top, obj_len);
+        let dst_idx = *to_top;
+        to_space[dst_idx..dst_idx + obj_len].copy_from_slice(&ov.words[ov_idx..ov_idx + obj_len]);
+        *to_top = dst_idx + obj_len;
+        let materialized = RawWord::direct(orig_ptr_tag, SPACE_YOUNG, dst_idx);
+        ov_forward[ov_idx] = materialized;
+        stats.materialized_overflow_words += obj_len;
+        materialized
+    } else {
+        word
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relocate_full_one(
+    word: RawWord,
+    from_young: &mut [RawWord],
+    from_old: &mut [RawWord],
+    to_space: &mut ProcWordVec,
+    to_top: &mut usize,
+    overflow: Option<&OverflowScratch>,
+    ov_forward: &mut [RawWord],
+    stats: &mut MinorGcStats,
+) -> RawWord {
+    if word.is_direct_ptr() {
+        let ptr_tag = word.tag();
+        let src_slice: &mut [RawWord] = match word.ptr_space() {
+            SPACE_YOUNG => from_young,
+            SPACE_OLD => from_old,
+            _ => return word,
+        };
+        let from_idx = word.ptr_index();
+        let w0 = src_slice[from_idx];
+        if let Some((dst_space, dst_idx)) = w0.as_forward() {
+            return RawWord::direct(ptr_tag, dst_space, dst_idx);
+        }
+        let obj_len = if ptr_tag == TAG_CONS {
+            2
+        } else {
+            decode_header_layout(w0.0)
+                .expect("valid header in full GC source")
+                .total_words
+        };
+        ensure_proc_vec_space(to_space, *to_top, obj_len);
+        let dst_idx = *to_top;
+        to_space[dst_idx..dst_idx + obj_len]
+            .copy_from_slice(&src_slice[from_idx..from_idx + obj_len]);
+        *to_top = dst_idx + obj_len;
+        src_slice[from_idx] = RawWord::forward(SPACE_YOUNG, dst_idx);
+        stats.copied_young_words += obj_len;
+        RawWord::direct(ptr_tag, SPACE_YOUNG, dst_idx)
     } else if let Some((orig_ptr_tag, ov_idx)) = word.as_overflow_ref() {
         cold_path();
         if ov_forward[ov_idx].0 != 0 {

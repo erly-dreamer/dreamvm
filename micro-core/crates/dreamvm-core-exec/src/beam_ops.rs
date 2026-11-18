@@ -6,15 +6,17 @@ use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 static NEXT_LOCAL_REF_ID: AtomicU64 = AtomicU64::new(1);
 
-use dreamvm_core_actor::{Actor, LocalTimerWheel, TurnOutcome, TurnOutcomeView};
+use dreamvm_core_actor::{
+    Actor, ColdSuspendedState, LocalTimerWheel, TurnOutcome, TurnOutcomeView,
+};
 use dreamvm_core_bif::{BifErr, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt};
 use dreamvm_core_code::{
     BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsCreateSegOp, BsGeneralOp,
     CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CodeModule, CodeServer,
-    ExportLookup, FAULT_BAD_BS_MATCH, FAULT_BAD_INSN, FAULT_UNCAUGHT_EXCEPTION, MapOpDesc,
-    NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS, Op16, Opcode, Reg16, TypeTestKind,
+    ExportLookup, FAULT_BAD_BS_MATCH, FAULT_BAD_INSN, FAULT_MAX_HEAP_KILLED,
+    FAULT_UNCAUGHT_EXCEPTION, Insn, MapOpDesc, NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS, NativeRecordOp,
+    Op16, Opcode, RecordDefDesc, Reg16, TypeTestKind,
 };
-use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::bigint::{
     bigint_abs, bigint_add, bigint_band, bigint_bnot, bigint_bor, bigint_bsl, bigint_bsr,
     bigint_bxor, bigint_div, bigint_mul, bigint_neg, bigint_rem, bigint_sub, bigint_to_f64,
@@ -35,17 +37,45 @@ use dreamvm_core_heap::hamt::{
 };
 use dreamvm_core_heap::region::{HeapErr, compute_key_tuple_flags};
 use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general, map_key_cmp, term_eq_exact};
+use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_BADARITH, ATOM_BADARITY, ATOM_BADFUN, ATOM_BADKEY, ATOM_BADMAP, ATOM_ERROR,
-    ATOM_EXIT, ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_THROW, ATOM_TRUE, ATOM_UNDEF, AtomTable,
-    BrandWord, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP,
-    HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_REFC_BIN,
-    HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED,
-    TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
+    ATOM_BADARG, ATOM_BADARITH, ATOM_BADARITY, ATOM_BADFUN, ATOM_BADKEY, ATOM_BADMAP,
+    ATOM_BADRECORD, ATOM_ERROR, ATOM_EXIT, ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_THROW, ATOM_TRUE,
+    ATOM_UNDEF, ATOM_UNDEFINED, AtomTable, BrandWord, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW,
+    HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE,
+    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
+    SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
 };
 
 use crate::cluster::{KernelTurnCtx, try_eval_kernel_bif};
-use crate::interp::{InterpTurnEnv, gc_turn_roots, run_turn};
+use crate::interp::{
+    InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full, run_turn,
+};
+
+#[inline]
+pub fn is_ext_call_native_bif(
+    module: &CodeModule,
+    ext: &dreamvm_core_code::ExtCallDesc,
+    atoms: Option<&AtomTable>,
+) -> bool {
+    let in_table = match module.bif_ics.get(ext.bif_ic_idx as usize) {
+        Some(bic) => match bic.probe_slot() {
+            Some(opt) => opt.is_some(),
+            None => {
+                if let Some(a) = atoms {
+                    let r =
+                        CoreBifRegistry::resolve_atoms(a, ext.mod_atom, ext.fun_atom, ext.arity);
+                    bic.populate_slot(r);
+                    r.is_some()
+                } else {
+                    false
+                }
+            }
+        },
+        None => false,
+    };
+    in_table || atoms.and_then(|a| a.resolve(ext.mod_atom)).as_deref() == Some("erlang")
+}
 
 #[inline(always)]
 pub fn read_op16(
@@ -739,7 +769,88 @@ pub fn eval_bif_site_with_kernel(
         };
     }
 
-    eval_erlang_op_bif(env, f_name, site.arity, args_buf[0], args_buf[1]).map_err(RawWord::atom)
+    match (f_name, site.arity) {
+        ("is_integer", 3) => {
+            eval_is_integer3(env, args_buf[0], args_buf[1], args_buf[2]).map_err(RawWord::atom)
+        }
+        ("is_record", 2) => eval_is_record2(env, args_buf[0], args_buf[1]).map_err(RawWord::atom),
+        ("is_record", 3) => {
+            eval_is_record3(env, args_buf[0], args_buf[1], args_buf[2]).map_err(RawWord::atom)
+        }
+        _ => eval_erlang_op_bif(env, f_name, site.arity, args_buf[0], args_buf[1])
+            .map_err(RawWord::atom),
+    }
+}
+
+fn eval_is_integer3(
+    env: &InterpTurnEnv<'_, '_>,
+    term: RawWord,
+    min_w: RawWord,
+    max_w: RawWord,
+) -> Result<RawWord, u32> {
+    if !is_int_word(env.heap, min_w) || !is_int_word(env.heap, max_w) {
+        return Err(ATOM_BADARG);
+    }
+    if !is_int_word(env.heap, term) {
+        return Ok(bool_word(false));
+    }
+    let ge_min = cmp_terms(env.heap, env.atoms, term, min_w) != Ordering::Less;
+    let le_max = ge_min && cmp_terms(env.heap, env.atoms, term, max_w) != Ordering::Greater;
+    Ok(bool_word(le_max))
+}
+
+fn eval_is_record2(
+    env: &InterpTurnEnv<'_, '_>,
+    term: RawWord,
+    tag_w: RawWord,
+) -> Result<RawWord, u32> {
+    let Some(tag_atom) = tag_w.as_atom() else {
+        return Err(ATOM_BADARG);
+    };
+    if term.tag() == TAG_TUPLE {
+        let matched = env
+            .heap
+            .with_turn_read(term, |read, bw| {
+                read.tuple_element_1based(bw, 1)
+                    .is_some_and(|e| e.raw() == RawWord::atom(tag_atom))
+            })
+            .unwrap_or(false);
+        return Ok(bool_word(matched));
+    }
+    if let Some((_, rec_name, _, _)) = read_native_rec_meta(env.heap, term) {
+        return Ok(bool_word(rec_name == tag_atom));
+    }
+    Ok(bool_word(false))
+}
+
+fn eval_is_record3(
+    env: &InterpTurnEnv<'_, '_>,
+    term: RawWord,
+    arg2: RawWord,
+    arg3: RawWord,
+) -> Result<RawWord, u32> {
+    let Some(atom2) = arg2.as_atom() else {
+        return Err(ATOM_BADARG);
+    };
+    if let Some(atom3) = arg3.as_atom() {
+        let matched = read_native_rec_meta(env.heap, term)
+            .is_some_and(|(m, n, _, _)| m == atom2 && n == atom3);
+        return Ok(bool_word(matched));
+    }
+    // OTP 29 60-bit signed fixnum range for `Size` in `is_record(Term, Tag, Size)`!
+    const OTP_MIN_SMALL: i64 = -(1i64 << 59);
+    const OTP_MAX_SMALL: i64 = (1i64 << 59) - 1;
+    let Some(sz) = arg3
+        .as_small()
+        .filter(|&n| (OTP_MIN_SMALL..=OTP_MAX_SMALL).contains(&n))
+    else {
+        return Err(ATOM_BADARG);
+    };
+    if sz < 1 || term.tag() != TAG_TUPLE {
+        return Ok(bool_word(false));
+    }
+    let matched = check_tagged_tuple(env.heap, term, sz as u32, atom2);
+    Ok(bool_word(matched))
 }
 
 fn eval_erlang_op_bif(
@@ -897,6 +1008,16 @@ fn eval_erlang_op_bif(
             res.map_err(|_| ATOM_BADARG)
         }
         ("bit_size", 1) => eval_bit_size(env.heap, a0).ok_or(ATOM_BADARG),
+        ("size", 1) => {
+            if let Some(n) = tuple_arity_of(env.heap, a0) {
+                Ok(RawWord::small(n as i64))
+            } else if let Some(bits_w) = eval_bit_size(env.heap, a0) {
+                Ok(RawWord::small(bits_w.as_small().unwrap_or(0) >> 3))
+            } else {
+                Err(ATOM_BADARG)
+            }
+        }
+        ("get", 1) => Ok(pdict_get_one(env, a0)),
         ("length", 1) => eval_list_length(env.heap, a0).ok_or(ATOM_BADARG),
         ("not", 1) => {
             if a0 == RawWord::atom(ATOM_TRUE) {
@@ -1157,6 +1278,258 @@ pub fn raise_beam_error(
     reason: RawWord,
 ) -> Result<usize, TurnOutcome> {
     raise_or_unwind(env, pc, reds, class_atom, reason, None)
+}
+
+#[inline]
+pub fn error_info_module_for(
+    atoms: Option<&AtomTable>,
+    mod_atom: u32,
+    reason: RawWord,
+) -> Option<&'static str> {
+    if reason == RawWord::atom(ATOM_UNDEF) {
+        return None;
+    }
+    match atoms.and_then(|a| a.resolve(mod_atom)).as_deref()? {
+        "erlang" | "erts_internal" => Some("erl_erts_errors"),
+        "binary" | "ets" | "lists" | "maps" | "math" | "unicode" => Some("erl_stdlib_errors"),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn raise_bif_error_with_frame(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    reason: RawWord,
+    mod_atom: u32,
+    fun_atom: u32,
+    args_slice: &[RawWord],
+    err_mod_name: Option<&str>,
+) -> Result<usize, TurnOutcome> {
+    let base = env.saved_words.len();
+    env.saved_words.push(reason);
+    env.saved_words.extend_from_slice(args_slice);
+    let caller_raw = build_raw_trace_tuple(env, pc, ATOM_ERROR);
+    let caller_frames = extract_symbolic_trace(env.heap, caller_raw);
+    env.saved_words.push(caller_frames);
+
+    let mut args_list = RawWord::nil();
+    for k in (0..args_slice.len()).rev() {
+        let a_val = env.saved_words[base + 1 + k];
+        args_list = alloc_cons_gc(env, a_val, args_list);
+    }
+    env.saved_words.push(args_list);
+
+    let info_list = if let (Some(em_name), Some(atoms)) = (err_mod_name, env.atoms) {
+        let module_atom = RawWord::atom(atoms.intern("module"));
+        let em_atom = RawWord::atom(atoms.intern(em_name));
+        let error_info_atom = RawWord::atom(atoms.intern("error_info"));
+        let map_opt = env.heap.with_heap_mut(|h| {
+            dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(h, &[(module_atom, em_atom)])
+        });
+        let info_map = match map_opt {
+            Some((Ok(mut m_w), ov)) => {
+                if let Some(ov_ref) = ov {
+                    env.saved_words.push(m_w);
+                    gc_turn_roots(env, Some(&ov_ref), 0);
+                    m_w = env.saved_words.pop().unwrap_or(m_w);
+                }
+                m_w
+            }
+            _ => RawWord::nil(),
+        };
+        let info_tup = alloc_tuple_gc(env, &[error_info_atom, info_map]);
+        alloc_cons_gc(env, info_tup, RawWord::nil())
+    } else {
+        RawWord::nil()
+    };
+
+    let args_reloc = env.saved_words.pop().unwrap_or(RawWord::nil());
+    let rest_frames = env.saved_words.pop().unwrap_or(RawWord::nil());
+    env.saved_words.truncate(base + 1);
+    env.saved_words.push(rest_frames);
+    let top_frame = alloc_tuple_gc(
+        env,
+        &[
+            RawWord::atom(mod_atom),
+            RawWord::atom(fun_atom),
+            args_reloc,
+            info_list,
+        ],
+    );
+    let rest = env.saved_words.pop().unwrap_or(RawWord::nil());
+    let full_frames = alloc_cons_gc(env, top_frame, rest);
+    let reason_reloc = env.saved_words.pop().unwrap_or(reason);
+    debug_assert_eq!(env.saved_words.len(), base);
+    raise_or_unwind(env, pc, reds, ATOM_ERROR, reason_reloc, Some(full_frames))
+}
+
+pub fn raise_bif_site_error(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    site: &BifSiteDesc,
+    reason_word: RawWord,
+) -> Result<usize, TurnOutcome> {
+    let mut args_buf = [RawWord::nil(); 3];
+    let n = (site.arity as usize).min(3);
+    for (i, slot) in args_buf.iter_mut().enumerate().take(n) {
+        *slot = read_op16(env.regs, env.saved_words, env.module, site.args[i]);
+    }
+    let err_mod = error_info_module_for(env.atoms, site.mod_atom, reason_word);
+    raise_bif_error_with_frame(
+        env,
+        pc,
+        reds,
+        reason_word,
+        site.mod_atom,
+        site.fun_atom,
+        &args_buf[..n],
+        err_mod,
+    )
+}
+
+fn raise_caller_error_with_args(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    reason: RawWord,
+    args_list: RawWord,
+    extra_opts: Option<RawWord>,
+) -> Result<usize, TurnOutcome> {
+    if !eval_type_test(env.heap, TypeTestKind::List, args_list) {
+        return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
+    }
+    if let Some(opts) = extra_opts
+        && !eval_type_test(env.heap, TypeTestKind::List, opts)
+    {
+        return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
+    }
+    let base = env.saved_words.len();
+    env.saved_words.push(reason);
+    env.saved_words.push(args_list);
+    env.saved_words.push(extra_opts.unwrap_or(RawWord::nil()));
+    let caller_raw = build_raw_trace_tuple(env, pc, ATOM_ERROR);
+    let caller_frames = extract_symbolic_trace(env.heap, caller_raw);
+    let opts_reloc = env.saved_words.pop().unwrap_or(RawWord::nil());
+    let args_reloc = env.saved_words.pop().unwrap_or(RawWord::nil());
+
+    let split = env
+        .heap
+        .with_turn_read(caller_frames, |read, bw| {
+            let (h, t) = read.as_cons(bw)?;
+            let m = read.tuple_element_1based(h, 1)?.raw();
+            let f = read.tuple_element_1based(h, 2)?.raw();
+            Some((m, f, t.raw()))
+        })
+        .flatten();
+    let final_frames = if let Some((m, f, rest)) = split {
+        env.saved_words.push(rest);
+        let top = alloc_tuple_gc(env, &[m, f, args_reloc, opts_reloc]);
+        let r = env.saved_words.pop().unwrap_or(RawWord::nil());
+        alloc_cons_gc(env, top, r)
+    } else {
+        caller_frames
+    };
+    let reason_reloc = env.saved_words.pop().unwrap_or(reason);
+    debug_assert_eq!(env.saved_words.len(), base);
+    raise_or_unwind(env, pc, reds, ATOM_ERROR, reason_reloc, Some(final_frames))
+}
+
+#[inline]
+pub fn ensure_cold_state(
+    cold_opt: &mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
+) -> &mut ColdSuspendedState {
+    cold_opt.get_or_insert_with(ColdSuspendedState::new_empty)
+}
+
+fn pdict_get_one(env: &InterpTurnEnv<'_, '_>, key: RawWord) -> RawWord {
+    let Some(cold) = env.cold_suspended.as_ref() else {
+        return RawWord::atom(ATOM_UNDEFINED);
+    };
+    for &(k, v) in &cold.process_dict {
+        if eq_exact(env.heap, k, key) {
+            return v;
+        }
+    }
+    RawWord::atom(ATOM_UNDEFINED)
+}
+
+fn pdict_get_all(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
+    let pairs: Vec<(RawWord, RawWord)> = env
+        .cold_suspended
+        .as_ref()
+        .map_or_else(Vec::new, |c| c.process_dict.to_vec());
+    build_kv_tuple_list(env, &pairs)
+}
+
+fn pdict_put(env: &mut InterpTurnEnv<'_, '_>, key: RawWord, val: RawWord) -> RawWord {
+    if let Some(cold) = env.cold_suspended.as_ref() {
+        for (idx, &(k, old_v)) in cold.process_dict.iter().enumerate() {
+            if eq_exact(env.heap, k, key) {
+                env.cold_suspended.as_mut().unwrap().process_dict[idx] = (key, val);
+                return old_v;
+            }
+        }
+    }
+    ensure_cold_state(env.cold_suspended)
+        .process_dict
+        .push((key, val));
+    RawWord::atom(ATOM_UNDEFINED)
+}
+
+fn pdict_erase_one(env: &mut InterpTurnEnv<'_, '_>, key: RawWord) -> RawWord {
+    let found = env.cold_suspended.as_ref().and_then(|cold| {
+        cold.process_dict
+            .iter()
+            .position(|&(k, _)| eq_exact(env.heap, k, key))
+    });
+    if let Some(idx) = found {
+        let (_, old_v) = env
+            .cold_suspended
+            .as_mut()
+            .unwrap()
+            .process_dict
+            .swap_remove(idx);
+        old_v
+    } else {
+        RawWord::atom(ATOM_UNDEFINED)
+    }
+}
+
+fn pdict_erase_all(env: &mut InterpTurnEnv<'_, '_>) -> RawWord {
+    let pairs: Vec<(RawWord, RawWord)> = match env.cold_suspended.as_mut() {
+        Some(c) => {
+            let v = c.process_dict.to_vec();
+            c.process_dict.clear();
+            v
+        }
+        None => Vec::new(),
+    };
+    build_kv_tuple_list(env, &pairs)
+}
+
+fn build_kv_tuple_list(env: &mut InterpTurnEnv<'_, '_>, pairs: &[(RawWord, RawWord)]) -> RawWord {
+    if pairs.is_empty() {
+        return RawWord::nil();
+    }
+    let base = env.saved_words.len();
+    for &(k, v) in pairs {
+        env.saved_words.push(k);
+        env.saved_words.push(v);
+    }
+    let mut list = RawWord::nil();
+    for i in (0..pairs.len()).rev() {
+        env.saved_words.push(list);
+        let k = env.saved_words[base + 2 * i];
+        let v = env.saved_words[base + 2 * i + 1];
+        let tup = alloc_tuple_gc(env, &[k, v]);
+        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, tup, prev);
+    }
+    env.saved_words.truncate(base);
+    list
 }
 
 fn build_raw_trace_tuple(env: &mut InterpTurnEnv<'_, '_>, pc: usize, class_atom: u32) -> RawWord {
@@ -1606,15 +1979,30 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             return match core_res {
                 Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail),
                 Err((err, culprit)) => {
+                    let base = env.saved_words.len();
+                    env.saved_words.extend_from_slice(&args_copy[..arity_u]);
                     let reason = bif_err_to_reason_word(env, err, culprit);
-                    raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some)
+                    args_copy[..arity_u].copy_from_slice(&env.saved_words[base..]);
+                    env.saved_words.truncate(base);
+                    let em = error_info_module_for(env.atoms, mod_atom, reason);
+                    raise_bif_error_with_frame(
+                        env,
+                        pc,
+                        *reds,
+                        reason,
+                        mod_atom,
+                        fun_atom,
+                        &args_copy[..arity_u],
+                        em,
+                    )
+                    .map(Some)
                 }
             };
         }
     }
 
-    // Intercept special control & process-kernel BIFs (`erlang:apply/2,3`, `error/1,2`, `throw/1`,
-    // `exit/1,2`, `spawn*`, `monitor/2`, `demonitor/1,2`, `link/1`, `unlink/1`, `process_flag/2`).
+    // Intercept special control & process-kernel BIFs (`erlang:apply/2,3`, `error/1,2,3`, `throw/1`,
+    // `exit/1,2`, `spawn*`, `monitor/2,3`, `demonitor/1,2`, `link/1`, `unlink/1`, `process_flag/2`).
     let is_erlang = env.atoms.and_then(|t| t.resolve(mod_atom)).as_deref() == Some("erlang");
     if is_erlang && let Some(fname) = env.atoms.and_then(|t| t.resolve(fun_atom)) {
         match (fname.as_str(), arity) {
@@ -1622,12 +2010,15 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 let fun_w = env.regs[0];
                 let list_w = env.regs[1];
                 let Some(args) = unpack_proper_list(env.heap, list_w) else {
-                    return raise_beam_error(
+                    return raise_bif_error_with_frame(
                         env,
                         pc,
                         *reds,
-                        ATOM_ERROR,
                         RawWord::atom(ATOM_BADARG),
+                        mod_atom,
+                        fun_atom,
+                        &[fun_w, list_w],
+                        Some("erl_erts_errors"),
                     )
                     .map(Some);
                 };
@@ -1655,33 +2046,45 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 );
             }
             ("apply", 3) => {
-                let Some(m_atom) = env.regs[0].as_atom() else {
-                    return raise_beam_error(
+                let r0 = env.regs[0];
+                let r1 = env.regs[1];
+                let r2 = env.regs[2];
+                let Some(m_atom) = r0.as_atom() else {
+                    return raise_bif_error_with_frame(
                         env,
                         pc,
                         *reds,
-                        ATOM_ERROR,
                         RawWord::atom(ATOM_BADARG),
+                        mod_atom,
+                        fun_atom,
+                        &[r0, r1, r2],
+                        Some("erl_erts_errors"),
                     )
                     .map(Some);
                 };
-                let Some(f_atom) = env.regs[1].as_atom() else {
-                    return raise_beam_error(
+                let Some(f_atom) = r1.as_atom() else {
+                    return raise_bif_error_with_frame(
                         env,
                         pc,
                         *reds,
-                        ATOM_ERROR,
                         RawWord::atom(ATOM_BADARG),
+                        mod_atom,
+                        fun_atom,
+                        &[r0, r1, r2],
+                        Some("erl_erts_errors"),
                     )
                     .map(Some);
                 };
-                let Some(args) = unpack_proper_list(env.heap, env.regs[2]) else {
-                    return raise_beam_error(
+                let Some(args) = unpack_proper_list(env.heap, r2) else {
+                    return raise_bif_error_with_frame(
                         env,
                         pc,
                         *reds,
-                        ATOM_ERROR,
                         RawWord::atom(ATOM_BADARG),
+                        mod_atom,
+                        fun_atom,
+                        &[r0, r1, r2],
+                        Some("erl_erts_errors"),
                     )
                     .map(Some);
                 };
@@ -1727,9 +2130,38 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     kctx,
                 );
             }
-            ("error", 1) | ("error", 2) => {
+            ("error", 1) | ("nif_error", 1) => {
                 let reason = env.regs[0];
                 return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+            }
+            ("error", 2) | ("nif_error", 2) => {
+                let reason = env.regs[0];
+                let args_l = env.regs[1];
+                return raise_caller_error_with_args(env, pc, *reds, reason, args_l, None)
+                    .map(Some);
+            }
+            ("error", 3) => {
+                let reason = env.regs[0];
+                let args_l = env.regs[1];
+                let opts_l = env.regs[2];
+                return raise_caller_error_with_args(env, pc, *reds, reason, args_l, Some(opts_l))
+                    .map(Some);
+            }
+            ("raise", 3) => {
+                let class_w = env.regs[0];
+                let reason = env.regs[1];
+                let stack = env.regs[2];
+                let valid_class = class_w
+                    .as_atom()
+                    .filter(|&a| matches!(a, ATOM_ERROR | ATOM_THROW | ATOM_EXIT));
+                *reds = reds.saturating_sub(1);
+                return if let Some(class_atom) = valid_class
+                    && eval_type_test(env.heap, TypeTestKind::List, stack)
+                {
+                    raise_or_unwind(env, pc, *reds, class_atom, reason, Some(stack)).map(Some)
+                } else {
+                    finish_bif_call_return(env, pc, *reds, RawWord::atom(ATOM_BADARG), is_tail)
+                };
             }
             ("throw", 1) => {
                 let val = env.regs[0];
@@ -1738,6 +2170,42 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             ("exit", 1) => {
                 let reason = env.regs[0];
                 return raise_beam_error(env, pc, *reds, ATOM_EXIT, reason).map(Some);
+            }
+            ("put", 2) => {
+                *reds = reds.saturating_sub(1);
+                let old = pdict_put(env, env.regs[0], env.regs[1]);
+                return finish_bif_call_return(env, pc, *reds, old, is_tail);
+            }
+            ("get", 0) => {
+                *reds = reds.saturating_sub(1);
+                let all = pdict_get_all(env);
+                return finish_bif_call_return(env, pc, *reds, all, is_tail);
+            }
+            ("get", 1) => {
+                *reds = reds.saturating_sub(1);
+                let v = pdict_get_one(env, env.regs[0]);
+                return finish_bif_call_return(env, pc, *reds, v, is_tail);
+            }
+            ("erase", 0) => {
+                *reds = reds.saturating_sub(1);
+                let all = pdict_erase_all(env);
+                return finish_bif_call_return(env, pc, *reds, all, is_tail);
+            }
+            ("erase", 1) => {
+                *reds = reds.saturating_sub(1);
+                let v = pdict_erase_one(env, env.regs[0]);
+                return finish_bif_call_return(env, pc, *reds, v, is_tail);
+            }
+            ("garbage_collect", 0) | ("garbage_collect", 1) => {
+                *reds = reds.saturating_sub(1);
+                env.regs.fill(RawWord::nil());
+                gc_turn_roots_full(env, 0, true);
+                if exceeds_max_heap_kill(env) {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = *reds;
+                    return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+                }
+                return finish_bif_call_return(env, pc, *reds, RawWord::atom(ATOM_TRUE), is_tail);
             }
             _ => {
                 if let Some(kc) = kctx.as_deref_mut()
@@ -1771,8 +2239,23 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             return match core_res {
                 Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail),
                 Err((err, culprit)) => {
+                    let base = env.saved_words.len();
+                    env.saved_words.extend_from_slice(&args_copy[..arity_u]);
                     let reason = bif_err_to_reason_word(env, err, culprit);
-                    raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some)
+                    args_copy[..arity_u].copy_from_slice(&env.saved_words[base..]);
+                    env.saved_words.truncate(base);
+                    let em = error_info_module_for(env.atoms, mod_atom, reason);
+                    raise_bif_error_with_frame(
+                        env,
+                        pc,
+                        *reds,
+                        reason,
+                        mod_atom,
+                        fun_atom,
+                        &args_copy[..arity_u],
+                        em,
+                    )
+                    .map(Some)
                 }
             };
         }
@@ -1819,9 +2302,21 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         return Ok(Some(entry_pc as usize));
     }
 
+    let mut args_copy = [RawWord::nil(); NUM_X_REGS];
+    args_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
     if !is_erlang {
         *reds = reds.saturating_sub(1);
-        return raise_beam_error(env, pc, *reds, ATOM_ERROR, RawWord::atom(ATOM_UNDEF)).map(Some);
+        return raise_bif_error_with_frame(
+            env,
+            pc,
+            *reds,
+            RawWord::atom(ATOM_UNDEF),
+            mod_atom,
+            fun_atom,
+            &args_copy[..arity_u],
+            None,
+        )
+        .map(Some);
     }
 
     let synth_site = BifSiteDesc {
@@ -1837,7 +2332,20 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     *reds = reds.saturating_sub(1);
     match eval_bif_site_with_kernel(env, &synth_site, kctx) {
         Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail),
-        Err(reason_word) => raise_beam_error(env, pc, *reds, ATOM_ERROR, reason_word).map(Some),
+        Err(reason_word) => {
+            let em = error_info_module_for(env.atoms, mod_atom, reason_word);
+            raise_bif_error_with_frame(
+                env,
+                pc,
+                *reds,
+                reason_word,
+                mod_atom,
+                fun_atom,
+                &args_copy[..arity_u],
+                em,
+            )
+            .map(Some)
+        }
     }
 }
 
@@ -2305,20 +2813,16 @@ pub fn exec_beam_bs_get_binary(
         rem
     } else {
         let sz_w = read_op16(env.regs, env.saved_words, env.module, desc.size);
-        let Some(sz) = sz_w.as_small() else {
+        let Some(sz) = sz_w
+            .as_small()
+            .filter(|&n| (0..=(1i64 << 59) - 1).contains(&n))
+        else {
             return if desc.fail_pc != NO_FAIL_PC {
                 Ok(desc.fail_pc as usize)
             } else {
                 raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG))
             };
         };
-        if sz < 0 {
-            return if desc.fail_pc != NO_FAIL_PC {
-                Ok(desc.fail_pc as usize)
-            } else {
-                raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG))
-            };
-        }
         let Some(bits) = (sz as u64).checked_mul(desc.unit as u64) else {
             return Ok(desc.fail_pc as usize);
         };
@@ -2388,16 +2892,16 @@ pub fn exec_beam_bs_general(
             let Some((_, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
                 return Ok(fail_pc as usize);
             };
-            let Some(sz) = sz_w.as_small() else {
+            let Some(sz) = sz_w
+                .as_small()
+                .filter(|&n| (0..=(1i64 << 59) - 1).contains(&n))
+            else {
                 return if fail_pc != NO_FAIL_PC {
                     Ok(fail_pc as usize)
                 } else {
                     raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG))
                 };
             };
-            if sz < 0 {
-                return Ok(fail_pc as usize);
-            }
             let Some(skip_bits) = (sz as u64).checked_mul(*unit as u64) else {
                 return Ok(fail_pc as usize);
             };
@@ -2420,16 +2924,16 @@ pub fn exec_beam_bs_general(
             let Some((orig, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
                 return Ok(fail_pc as usize);
             };
-            let Some(sz) = sz_w.as_small() else {
+            let Some(sz) = sz_w
+                .as_small()
+                .filter(|&n| (0..=(1i64 << 59) - 1).contains(&n))
+            else {
                 return if fail_pc != NO_FAIL_PC {
                     Ok(fail_pc as usize)
                 } else {
                     raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG))
                 };
             };
-            if sz < 0 {
-                return Ok(fail_pc as usize);
-            }
             let Some(nbits) = (sz as u64).checked_mul(*unit as u64) else {
                 return Ok(fail_pc as usize);
             };
@@ -2536,6 +3040,232 @@ pub fn exec_beam_bs_general(
                 }
             }
             let _ = write_mctx_bit_offset(env.heap, mctx, bit_off + nbits);
+            Ok(pc + 1)
+        }
+        BsGeneralOp::Float {
+            ctx,
+            size_units,
+            unit,
+            little,
+            dst,
+        } => {
+            let mctx = read_op16(env.regs, env.saved_words, env.module, *ctx);
+            let sz_w = read_op16(env.regs, env.saved_words, env.module, *size_units);
+            let Some((orig, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
+                return Ok(fail_pc as usize);
+            };
+            let Some(sz) = sz_w
+                .as_small()
+                .filter(|&n| (0..=(1i64 << 59) - 1).contains(&n))
+            else {
+                return Ok(fail_pc as usize);
+            };
+            let Some(nbits) = (sz as u64).checked_mul(*unit as u64) else {
+                return Ok(fail_pc as usize);
+            };
+            if !matches!(nbits, 16 | 32 | 64) || bit_lim.saturating_sub(bit_off) < nbits {
+                return Ok(fail_pc as usize);
+            }
+            let Some(raw_bits) = read_n_bits(env.heap, orig, bit_off as usize, nbits as usize)
+            else {
+                return Ok(fail_pc as usize);
+            };
+            let is_little = *little;
+            let dst_reg = *dst;
+            let f_val = match nbits {
+                16 => {
+                    let u = if is_little {
+                        (raw_bits as u16).swap_bytes()
+                    } else {
+                        raw_bits as u16
+                    };
+                    let sign = (u >> 15) & 1;
+                    let exp = (u >> 10) & 0x1F;
+                    let mant = u & 0x3FF;
+                    if exp == 0x1F {
+                        f64::NAN
+                    } else if exp == 0 {
+                        if mant == 0 {
+                            if sign == 1 { -0.0 } else { 0.0 }
+                        } else {
+                            let mag = (mant as f64) * f64::from_bits(0x3E70_0000_0000_0000);
+                            if sign == 1 { -mag } else { mag }
+                        }
+                    } else {
+                        let bits64 = ((sign as u64) << 63)
+                            | (((exp as u64 + 1023 - 15) & 0x7FF) << 52)
+                            | ((mant as u64) << 42);
+                        f64::from_bits(bits64)
+                    }
+                }
+                32 => {
+                    let u = if is_little {
+                        (raw_bits as u32).swap_bytes()
+                    } else {
+                        raw_bits as u32
+                    };
+                    f32::from_bits(u) as f64
+                }
+                _ => {
+                    let u = if is_little {
+                        raw_bits.swap_bytes()
+                    } else {
+                        raw_bits
+                    };
+                    f64::from_bits(u)
+                }
+            };
+            if !f_val.is_finite() {
+                return Ok(fail_pc as usize);
+            }
+            let _ = write_mctx_bit_offset(env.heap, mctx, bit_off + nbits);
+            let boxed = alloc_float_gc(env, f_val);
+            write_reg16(env.regs, env.saved_words, dst_reg, boxed);
+            Ok(pc + 1)
+        }
+        BsGeneralOp::Utf8 { ctx, dst } => {
+            let mctx = read_op16(env.regs, env.saved_words, env.module, *ctx);
+            let dst_opt = *dst;
+            let Some((orig, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
+                return Ok(fail_pc as usize);
+            };
+            let rem = bit_lim.saturating_sub(bit_off);
+            if rem < 8 {
+                return Ok(fail_pc as usize);
+            }
+            let Some(b0) = read_n_bits(env.heap, orig, bit_off as usize, 8).map(|v| v as u8) else {
+                return Ok(fail_pc as usize);
+            };
+            let (cp, nbits): (u32, u64) = if b0 < 0x80 {
+                (b0 as u32, 8)
+            } else if (0xC2..=0xDF).contains(&b0) {
+                if rem < 16 {
+                    return Ok(fail_pc as usize);
+                }
+                let b1 = read_n_bits(env.heap, orig, (bit_off + 8) as usize, 8).unwrap_or(0) as u8;
+                if (b1 & 0xC0) != 0x80 {
+                    return Ok(fail_pc as usize);
+                }
+                ((((b0 & 0x1F) as u32) << 6) | ((b1 & 0x3F) as u32), 16)
+            } else if (0xE0..=0xEF).contains(&b0) {
+                if rem < 24 {
+                    return Ok(fail_pc as usize);
+                }
+                let b12 =
+                    read_n_bits(env.heap, orig, (bit_off + 8) as usize, 16).unwrap_or(0) as u16;
+                let b1 = (b12 >> 8) as u8;
+                let b2 = b12 as u8;
+                if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+                    return Ok(fail_pc as usize);
+                }
+                let c = (((b0 & 0x0F) as u32) << 12)
+                    | (((b1 & 0x3F) as u32) << 6)
+                    | ((b2 & 0x3F) as u32);
+                if c < 0x800 || (0xD800..=0xDFFF).contains(&c) {
+                    return Ok(fail_pc as usize);
+                }
+                (c, 24)
+            } else if (0xF0..=0xF4).contains(&b0) {
+                if rem < 32 {
+                    return Ok(fail_pc as usize);
+                }
+                let b123 =
+                    read_n_bits(env.heap, orig, (bit_off + 8) as usize, 24).unwrap_or(0) as u32;
+                let b1 = ((b123 >> 16) & 0xFF) as u8;
+                let b2 = ((b123 >> 8) & 0xFF) as u8;
+                let b3 = (b123 & 0xFF) as u8;
+                if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+                    return Ok(fail_pc as usize);
+                }
+                let c = (((b0 & 0x07) as u32) << 18)
+                    | (((b1 & 0x3F) as u32) << 12)
+                    | (((b2 & 0x3F) as u32) << 6)
+                    | ((b3 & 0x3F) as u32);
+                if !(0x10000..=0x10FFFF).contains(&c) {
+                    return Ok(fail_pc as usize);
+                }
+                (c, 32)
+            } else {
+                return Ok(fail_pc as usize);
+            };
+            let _ = write_mctx_bit_offset(env.heap, mctx, bit_off + nbits);
+            if let Some(d) = dst_opt {
+                write_reg16(env.regs, env.saved_words, d, RawWord::small(cp as i64));
+            }
+            Ok(pc + 1)
+        }
+        BsGeneralOp::Utf16 { ctx, little, dst } => {
+            let mctx = read_op16(env.regs, env.saved_words, env.module, *ctx);
+            let is_little = *little;
+            let dst_opt = *dst;
+            let Some((orig, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
+                return Ok(fail_pc as usize);
+            };
+            let rem = bit_lim.saturating_sub(bit_off);
+            if rem < 16 {
+                return Ok(fail_pc as usize);
+            }
+            let Some(raw1) = read_n_bits(env.heap, orig, bit_off as usize, 16) else {
+                return Ok(fail_pc as usize);
+            };
+            let w1 = if is_little {
+                (raw1 as u16).swap_bytes()
+            } else {
+                raw1 as u16
+            };
+            let (cp, nbits): (u32, u64) = if (0xD800..=0xDBFF).contains(&w1) {
+                if rem < 32 {
+                    return Ok(fail_pc as usize);
+                }
+                let Some(raw2) = read_n_bits(env.heap, orig, (bit_off + 16) as usize, 16) else {
+                    return Ok(fail_pc as usize);
+                };
+                let w2 = if is_little {
+                    (raw2 as u16).swap_bytes()
+                } else {
+                    raw2 as u16
+                };
+                if !(0xDC00..=0xDFFF).contains(&w2) {
+                    return Ok(fail_pc as usize);
+                }
+                let c = 0x10000 + (((w1 - 0xD800) as u32) << 10) + ((w2 - 0xDC00) as u32);
+                (c, 32)
+            } else if (0xDC00..=0xDFFF).contains(&w1) {
+                return Ok(fail_pc as usize);
+            } else {
+                (w1 as u32, 16)
+            };
+            let _ = write_mctx_bit_offset(env.heap, mctx, bit_off + nbits);
+            if let Some(d) = dst_opt {
+                write_reg16(env.regs, env.saved_words, d, RawWord::small(cp as i64));
+            }
+            Ok(pc + 1)
+        }
+        BsGeneralOp::Utf32 { ctx, little, dst } => {
+            let mctx = read_op16(env.regs, env.saved_words, env.module, *ctx);
+            let is_little = *little;
+            let dst_opt = *dst;
+            let Some((orig, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
+                return Ok(fail_pc as usize);
+            };
+            if bit_lim.saturating_sub(bit_off) < 32 {
+                return Ok(fail_pc as usize);
+            }
+            let Some(raw) = read_n_bits(env.heap, orig, bit_off as usize, 32) else {
+                return Ok(fail_pc as usize);
+            };
+            let cp = if is_little {
+                (raw as u32).swap_bytes()
+            } else {
+                raw as u32
+            };
+            if cp > 0x10FFFF || (0xD800..=0xDFFF).contains(&cp) {
+                return Ok(fail_pc as usize);
+            }
+            let _ = write_mctx_bit_offset(env.heap, mctx, bit_off + 32);
+            if let Some(d) = dst_opt {
+                write_reg16(env.regs, env.saved_words, d, RawWord::small(cp as i64));
+            }
             Ok(pc + 1)
         }
     }
@@ -2979,8 +3709,10 @@ pub fn execute_beam_mfa(
                 reductions_left: &mut actor.hot.reds,
                 msg_head: &mut actor.hot.msg_head,
                 save_cursor: &mut actor.hot.save_cursor,
+                prio_save_cursor: &mut actor.hot.prio_save_cursor,
                 heap: &mut actor.exec.heap,
                 mailbox: &mut actor.exec.mailbox,
+                cold_suspended: &mut actor.exec.cold_suspended,
                 call_frames: &mut beam.call_frames,
                 catch_frames: &mut beam.catch_frames,
                 saved_words: &mut beam.saved_words,
@@ -3023,4 +3755,468 @@ pub fn execute_beam_mfa(
         }
     }
     None
+}
+
+// ============================================================================
+// OTP 29 Selective Receive Markers (`BRecvMarker`) & Native Records (`BNativeRecord`)
+// ============================================================================
+
+#[inline]
+pub fn read_local_ref_id(heap: &RegionOwner, w: RawWord) -> Option<u64> {
+    if w.tag() != TAG_BOXED {
+        return None;
+    }
+    heap.with_turn_read(w, |read, _| {
+        let s = read.space_slice(w.0);
+        let idx = w.ptr_index();
+        let hdr = s.get(idx)?.0;
+        if (hdr & HDR_SUBTAG_MASK) == HDR_LOCAL_REF {
+            s.get(idx + 1).map(|v| v.0)
+        } else {
+            None
+        }
+    })
+    .flatten()
+}
+
+pub fn exec_recv_marker(env: &mut InterpTurnEnv<'_, '_>, insn: Insn) {
+    match insn.flags_u8() {
+        0 => {
+            let slot = env.mailbox.reserve_marker();
+            write_reg16(
+                env.regs,
+                env.saved_words,
+                insn.reg_a16(),
+                RawWord::small(slot as i64),
+            );
+        }
+        1 => {
+            let m_w = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
+            let r_w = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
+            if let (Some(slot), Some(ref_id)) = (m_w.as_small(), read_local_ref_id(env.heap, r_w))
+                && slot >= 0
+            {
+                env.mailbox.bind_marker(slot as usize, ref_id);
+            }
+        }
+        2 => {
+            let r_w = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
+            if let Some(ref_id) = read_local_ref_id(env.heap, r_w) {
+                env.mailbox.use_marker_by_ref(
+                    ref_id,
+                    *env.msg_head,
+                    *env.prio_save_cursor,
+                    env.save_cursor,
+                );
+            }
+        }
+        _ => {
+            let r_w = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
+            if let Some(ref_id) = read_local_ref_id(env.heap, r_w) {
+                env.mailbox.clear_marker_by_ref(ref_id, env.msg_head);
+            }
+        }
+    }
+}
+
+/// Returns `(def_mod_atom, rec_name_atom, is_exported, field_count)` for an `HDR_NATIVE_REC` boxed term.
+pub fn read_native_rec_meta(heap: &RegionOwner, w: RawWord) -> Option<(u32, u32, bool, usize)> {
+    if w.tag() != TAG_BOXED {
+        return None;
+    }
+    heap.with_turn_read(w, |read, _| {
+        let s = read.space_slice(w.0);
+        let idx = w.ptr_index();
+        let hdr = s.get(idx)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_NATIVE_REC {
+            return None;
+        }
+        let packed = s.get(idx + 1)?.0;
+        let mod_atom = (packed >> 32) as u32;
+        let rec_atom = packed as u32;
+        let is_exp = RawWord::native_rec_is_exported(hdr);
+        let len = RawWord::header_payload(hdr);
+        Some((mod_atom, rec_atom, is_exp, len))
+    })
+    .flatten()
+}
+
+type DecodedNativeRec = (u32, u32, bool, RawWord, Vec<u32>, Vec<RawWord>);
+
+fn read_native_rec_full(heap: &RegionOwner, w: RawWord) -> Option<DecodedNativeRec> {
+    if w.tag() != TAG_BOXED {
+        return None;
+    }
+    heap.with_turn_read(w, |read, _| {
+        let s = read.space_slice(w.0);
+        let idx = w.ptr_index();
+        let hdr = s.get(idx)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_NATIVE_REC {
+            return None;
+        }
+        let len = RawWord::header_payload(hdr);
+        let is_exp = RawWord::native_rec_is_exported(hdr);
+        let packed = s.get(idx + 1)?.0;
+        let kt_w = *s.get(idx + 2)?;
+        let vals = s.get(idx + 3..idx + 3 + len)?.to_vec();
+        let ks_s = read.space_slice(kt_w.0);
+        let kt_idx = kt_w.ptr_index();
+        let mut field_atoms = Vec::with_capacity(len);
+        for kw in ks_s.get(kt_idx + 1..kt_idx + 1 + len)? {
+            field_atoms.push(kw.as_atom()?);
+        }
+        Some((
+            (packed >> 32) as u32,
+            packed as u32,
+            is_exp,
+            kt_w,
+            field_atoms,
+            vals,
+        ))
+    })
+    .flatten()
+}
+
+fn parse_record_id(env: &InterpTurnEnv<'_, '_>, id_w: RawWord) -> Option<(u32, u32)> {
+    if let Some(rec_atom) = id_w.as_atom() {
+        return Some((env.module.name_atom, rec_atom));
+    }
+    if id_w.tag() == TAG_TUPLE {
+        return env
+            .heap
+            .with_turn_read(id_w, |read, bw| {
+                if read.tuple_arity(bw)? != 2 {
+                    return None;
+                }
+                let m = read.tuple_element_1based(bw, 1)?.as_atom()?;
+                let n = read.tuple_element_1based(bw, 2)?.as_atom()?;
+                Some((m, n))
+            })
+            .flatten();
+    }
+    None
+}
+
+fn lookup_record_def<'code>(
+    env: &InterpTurnEnv<'_, 'code>,
+    def_mod_atom: u32,
+    rec_name_atom: u32,
+) -> Option<&'code RecordDefDesc> {
+    if def_mod_atom == env.module.name_atom {
+        return env.module.find_record_def(rec_name_atom);
+    }
+    let ext_mod = env.code_server.and_then(|cs| cs.get_active(def_mod_atom))?;
+    let def = if def_mod_atom == env.module.name_atom {
+        env.module.find_record_def(rec_name_atom)
+    } else {
+        ext_mod
+            .record_defs
+            .iter()
+            .find(|r| r.name_atom == rec_name_atom)
+    }?;
+    // Note: unsafe lifetime extension is forbidden (`#![forbid(unsafe_code)]`)!
+    // Use `cs.active_id_of(def_mod_atom).and_then(|id| cs.get_by_id(id))` which borrows `&'code CodeServer`!
+    let _ = def;
+    env.code_server
+        .and_then(|cs| cs.active_id_of(def_mod_atom))
+        .and_then(|id| env.code_server?.get_by_id(id))
+        .and_then(|m| m.find_record_def(rec_name_atom))
+}
+
+fn alloc_native_rec_gc(
+    env: &mut InterpTurnEnv<'_, '_>,
+    mod_atom: u32,
+    rec_atom: u32,
+    is_exported: bool,
+    keys_word: RawWord,
+    vals: &[RawWord],
+) -> RawWord {
+    let need = 3 + vals.len();
+    let packed = ((mod_atom as u64) << 32) | (rec_atom as u64);
+    if env.heap.young_top + need <= env.heap.young.len() {
+        let top = env.heap.young_top;
+        env.heap.young[top] = RawWord::native_rec_header(vals.len(), is_exported);
+        env.heap.young[top + 1] = RawWord(packed);
+        env.heap.young[top + 2] = keys_word;
+        env.heap.young[top + 3..top + need].copy_from_slice(vals);
+        env.heap.young_top = top + need;
+        return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+    }
+    let base = env.saved_words.len();
+    env.saved_words.push(keys_word);
+    env.saved_words.extend_from_slice(vals);
+    gc_turn_roots(env, None, need);
+    let top = env.heap.young_top;
+    env.heap.young[top] = RawWord::native_rec_header(vals.len(), is_exported);
+    env.heap.young[top + 1] = RawWord(packed);
+    env.heap.young[top + 2] = env.saved_words[base];
+    env.heap.young[top + 3..top + need].copy_from_slice(&env.saved_words[base + 1..]);
+    env.saved_words.truncate(base);
+    env.heap.young_top = top + need;
+    RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+}
+
+pub fn exec_native_record(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    desc_idx: usize,
+) -> Result<usize, TurnOutcome> {
+    let Some(op) = env.module.native_record_ops.get(desc_idx) else {
+        return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+    };
+    let caller_mod = env.module.name_atom;
+    match op {
+        NativeRecordOp::IsNativeRecord {
+            fail_pc,
+            src,
+            target,
+        } => {
+            let val = read_op16(env.regs, env.saved_words, env.module, *src);
+            let ok = match (read_native_rec_meta(env.heap, val), *target) {
+                (Some(_), None) => true,
+                (Some((m, n, _, _)), Some((tm, tn))) => m == tm && n == tn,
+                _ => false,
+            };
+            Ok(if ok { pc + 1 } else { *fail_pc as usize })
+        }
+        NativeRecordOp::IsAccessible {
+            fail_pc,
+            src,
+            external_only,
+        } => {
+            let val = read_op16(env.regs, env.saved_words, env.module, *src);
+            let ok = match read_native_rec_meta(env.heap, val) {
+                Some((m, _, is_exp, _)) => {
+                    if *external_only {
+                        is_exp
+                    } else {
+                        is_exp || m == caller_mod
+                    }
+                }
+                None => false,
+            };
+            Ok(if ok { pc + 1 } else { *fail_pc as usize })
+        }
+        NativeRecordOp::GetElements {
+            fail_pc,
+            src,
+            elems,
+        } => {
+            let val = read_op16(env.regs, env.saved_words, env.module, *src);
+            let Some((_, _, _, _, field_atoms, field_vals)) = read_native_rec_full(env.heap, val)
+            else {
+                return Ok(*fail_pc as usize);
+            };
+            let mut pairs = Vec::with_capacity(elems.len());
+            for &(f_atom, dst_reg) in &**elems {
+                let Some(pos) = field_atoms.iter().position(|&fa| fa == f_atom) else {
+                    return Ok(*fail_pc as usize);
+                };
+                pairs.push((dst_reg, field_vals[pos]));
+            }
+            for (dst_reg, fv) in pairs {
+                write_reg16(env.regs, env.saved_words, dst_reg, fv);
+            }
+            Ok(pc + 1)
+        }
+        NativeRecordOp::GetField {
+            fail_pc,
+            src,
+            id,
+            field_atom,
+            dst,
+        } => {
+            let fail = *fail_pc;
+            let f_atom = *field_atom;
+            let dst_reg = *dst;
+            let src_val = read_op16(env.regs, env.saved_words, env.module, *src);
+            let id_val = read_op16(env.regs, env.saved_words, env.module, *id);
+            let Some((rec_m, rec_n, is_exp, _, field_atoms, field_vals)) =
+                read_native_rec_full(env.heap, src_val)
+            else {
+                if fail != NO_FAIL_PC {
+                    return Ok(fail as usize);
+                }
+                let r = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADRECORD), src_val]);
+                return raise_beam_error(env, pc, reds, ATOM_ERROR, r);
+            };
+            if !id_val.is_nil() {
+                let Some((exp_m, exp_n)) = parse_record_id(env, id_val) else {
+                    if fail != NO_FAIL_PC {
+                        return Ok(fail as usize);
+                    }
+                    return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
+                };
+                if rec_m != exp_m || rec_n != exp_n {
+                    if fail != NO_FAIL_PC {
+                        return Ok(fail as usize);
+                    }
+                    let r = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADRECORD), src_val]);
+                    return raise_beam_error(env, pc, reds, ATOM_ERROR, r);
+                }
+            }
+            if !is_exp && rec_m != caller_mod {
+                if fail != NO_FAIL_PC {
+                    return Ok(fail as usize);
+                }
+                let r = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADRECORD), src_val]);
+                return raise_beam_error(env, pc, reds, ATOM_ERROR, r);
+            }
+            let Some(pos) = field_atoms.iter().position(|&fa| fa == f_atom) else {
+                if fail != NO_FAIL_PC {
+                    return Ok(fail as usize);
+                }
+                let badfield = env.atoms.map_or(ATOM_BADARG, |a| a.intern("badfield"));
+                let mn = alloc_tuple_gc(env, &[RawWord::atom(rec_m), RawWord::atom(rec_n)]);
+                let inner = alloc_tuple_gc(env, &[mn, RawWord::atom(f_atom)]);
+                let r = alloc_tuple_gc(env, &[RawWord::atom(badfield), inner]);
+                return raise_beam_error(env, pc, reds, ATOM_ERROR, r);
+            };
+            write_reg16(env.regs, env.saved_words, dst_reg, field_vals[pos]);
+            Ok(pc + 1)
+        }
+        NativeRecordOp::Put {
+            fail_pc,
+            id,
+            src,
+            dst,
+            updates,
+        } => {
+            let fail = *fail_pc;
+            let dst_reg = *dst;
+            let id_val = read_op16(env.regs, env.saved_words, env.module, *id);
+            let src_val = read_op16(env.regs, env.saved_words, env.module, *src);
+            let mut eval_updates = Vec::with_capacity(updates.len());
+            for &(fa, v_op) in &**updates {
+                eval_updates.push((fa, read_op16(env.regs, env.saved_words, env.module, v_op)));
+            }
+
+            if src_val.is_nil() {
+                // Record creation (`#m:r{...}` or `#r{...}`):
+                let Some((def_m, def_n)) = parse_record_id(env, id_val) else {
+                    if fail != NO_FAIL_PC {
+                        return Ok(fail as usize);
+                    }
+                    return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
+                };
+                let Some(rdef) = lookup_record_def(env, def_m, def_n) else {
+                    if fail != NO_FAIL_PC {
+                        return Ok(fail as usize);
+                    }
+                    return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_UNDEF));
+                };
+                if !rdef.is_exported && def_m != caller_mod {
+                    if fail != NO_FAIL_PC {
+                        return Ok(fail as usize);
+                    }
+                    let badrec = alloc_tuple_gc(env, &[RawWord::atom(def_m), RawWord::atom(def_n)]);
+                    let r = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADRECORD), badrec]);
+                    return raise_beam_error(env, pc, reds, ATOM_ERROR, r);
+                }
+                let is_exp = rdef.is_exported;
+                let keys_w = rdef.keys_lit_word;
+                let def_mod_for_defaults = if def_m == caller_mod {
+                    env.module
+                } else {
+                    env.code_server
+                        .and_then(|cs| cs.active_id_of(def_m))
+                        .and_then(|mid| env.code_server?.get_by_id(mid))
+                        .unwrap_or(env.module)
+                };
+                for &(ufa, _) in &eval_updates {
+                    if !rdef.fields.iter().any(|&(dfa, _)| dfa == ufa) {
+                        if fail != NO_FAIL_PC {
+                            return Ok(fail as usize);
+                        }
+                        let badfield = env.atoms.map_or(ATOM_BADARG, |a| a.intern("badfield"));
+                        let mn = alloc_tuple_gc(env, &[RawWord::atom(def_m), RawWord::atom(def_n)]);
+                        let inner = alloc_tuple_gc(env, &[mn, RawWord::atom(ufa)]);
+                        let r = alloc_tuple_gc(env, &[RawWord::atom(badfield), inner]);
+                        return raise_beam_error(env, pc, reds, ATOM_ERROR, r);
+                    }
+                }
+                let mut vals = Vec::with_capacity(rdef.fields.len());
+                for &(dfa, def_opt) in &*rdef.fields {
+                    if let Some(&(_, uv)) = eval_updates.iter().find(|&&(ufa, _)| ufa == dfa) {
+                        vals.push(uv);
+                    } else if let Some(def_op) = def_opt {
+                        vals.push(read_op16(
+                            env.regs,
+                            env.saved_words,
+                            def_mod_for_defaults,
+                            def_op,
+                        ));
+                    } else {
+                        if fail != NO_FAIL_PC {
+                            return Ok(fail as usize);
+                        }
+                        let novalue = env.atoms.map_or(ATOM_BADARG, |a| a.intern("novalue"));
+                        let mn = alloc_tuple_gc(env, &[RawWord::atom(def_m), RawWord::atom(def_n)]);
+                        let inner = alloc_tuple_gc(env, &[mn, RawWord::atom(dfa)]);
+                        let r = alloc_tuple_gc(env, &[RawWord::atom(novalue), inner]);
+                        return raise_beam_error(env, pc, reds, ATOM_ERROR, r);
+                    }
+                }
+                let rec_w = alloc_native_rec_gc(env, def_m, def_n, is_exp, keys_w, &vals);
+                write_reg16(env.regs, env.saved_words, dst_reg, rec_w);
+                Ok(pc + 1)
+            } else {
+                // Record update (`Src#m:r{...}` or `Src#_ { ... }`):
+                let Some((rec_m, rec_n, is_exp, keys_w, field_atoms, mut vals)) =
+                    read_native_rec_full(env.heap, src_val)
+                else {
+                    if fail != NO_FAIL_PC {
+                        return Ok(fail as usize);
+                    }
+                    let r = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADRECORD), src_val]);
+                    return raise_beam_error(env, pc, reds, ATOM_ERROR, r);
+                };
+                if !id_val.is_nil() {
+                    let Some((exp_m, exp_n)) = parse_record_id(env, id_val) else {
+                        if fail != NO_FAIL_PC {
+                            return Ok(fail as usize);
+                        }
+                        return raise_beam_error(
+                            env,
+                            pc,
+                            reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARG),
+                        );
+                    };
+                    if rec_m != exp_m || rec_n != exp_n {
+                        if fail != NO_FAIL_PC {
+                            return Ok(fail as usize);
+                        }
+                        let r = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADRECORD), src_val]);
+                        return raise_beam_error(env, pc, reds, ATOM_ERROR, r);
+                    }
+                }
+                if !is_exp && rec_m != caller_mod {
+                    if fail != NO_FAIL_PC {
+                        return Ok(fail as usize);
+                    }
+                    let r = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADRECORD), src_val]);
+                    return raise_beam_error(env, pc, reds, ATOM_ERROR, r);
+                }
+                for &(ufa, uv) in &eval_updates {
+                    let Some(pos) = field_atoms.iter().position(|&fa| fa == ufa) else {
+                        if fail != NO_FAIL_PC {
+                            return Ok(fail as usize);
+                        }
+                        let badfield = env.atoms.map_or(ATOM_BADARG, |a| a.intern("badfield"));
+                        let mn = alloc_tuple_gc(env, &[RawWord::atom(rec_m), RawWord::atom(rec_n)]);
+                        let inner = alloc_tuple_gc(env, &[mn, RawWord::atom(ufa)]);
+                        let r = alloc_tuple_gc(env, &[RawWord::atom(badfield), inner]);
+                        return raise_beam_error(env, pc, reds, ATOM_ERROR, r);
+                    };
+                    vals[pos] = uv;
+                }
+                let rec_w = alloc_native_rec_gc(env, rec_m, rec_n, is_exp, keys_w, &vals);
+                write_reg16(env.regs, env.saved_words, dst_reg, rec_w);
+                Ok(pc + 1)
+            }
+        }
+    }
 }

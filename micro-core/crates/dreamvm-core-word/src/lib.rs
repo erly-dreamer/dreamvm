@@ -119,6 +119,7 @@ pub const ATOM_UNDEFINED: u32 = 27;
 
 pub const CLOSURE_FLAG_EXT_FUN: u8 = 1 << 0;
 pub const BIG_INT_FLAG_NEGATIVE: u8 = 1 << 0;
+pub const NATIVE_REC_FLAG_EXPORTED: u8 = 1 << 0;
 
 // ============================================================================
 // Canonical `HeaderWord` Subtags (`bits 0..7`, `ERR_SENTINEL_TAG = 0x7D`)
@@ -444,6 +445,21 @@ impl RawWord {
     #[inline(always)]
     pub const fn local_ref_header() -> Self {
         Self(HeaderWord::new(HeaderSubtag::LocalRef, 0, 0).0)
+    }
+
+    #[inline(always)]
+    pub const fn native_rec_header(field_count: usize, is_exported: bool) -> Self {
+        let flags = if is_exported {
+            NATIVE_REC_FLAG_EXPORTED
+        } else {
+            0
+        };
+        Self(HeaderWord::new(HeaderSubtag::NativeRecord, flags, field_count as u64).0)
+    }
+
+    #[inline(always)]
+    pub const fn native_rec_is_exported(hdr: u64) -> bool {
+        ((hdr >> 7) & (NATIVE_REC_FLAG_EXPORTED as u64)) != 0
     }
 
     #[inline(always)]

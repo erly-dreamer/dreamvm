@@ -6,7 +6,9 @@
 use core::cmp::Ordering;
 use core::hint::cold_path;
 
-use dreamvm_core_actor::{LocalTimerWheel, MailboxQueue, OutboundMsg, TurnOutcome};
+use dreamvm_core_actor::{
+    ColdSuspendedState, ExecutionHome, LocalTimerWheel, MailboxQueue, OutboundMsg, TurnOutcome,
+};
 use dreamvm_core_bif::{
     Bif1Id, Bif2Id, Bif3Id, BifErr, RegionOwnerBifExt, bif_binary_part, bif_bs_get_binary_bytes,
     bif_bs_get_u8, bif_bs_get_u16_be, bif_bs_get_u32_be, bif_bs_start_match, bif_bs_test_tail,
@@ -16,8 +18,8 @@ use dreamvm_core_code::{
     CALL_FRAME_BEAM_MARKER, CallFrame, CatchFrame, CatchKind, CodeModule, CodeServer, ExportLookup,
     FAULT_BAD_ARITH, FAULT_BAD_BS_MATCH, FAULT_BAD_CALL_FRAME, FAULT_BAD_INSN,
     FAULT_BAD_JUMP_TABLE, FAULT_BAD_LITERAL, FAULT_BAD_MAP_GET, FAULT_BAD_PC, FAULT_BAD_TUPLE_ELEM,
-    FAULT_UNIMPLEMENTED_BEAM_OP, Insn, NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS, Opcode, Reg16,
-    TypeTestKind, WAIT_FOREVER_MS,
+    FAULT_MAX_HEAP_KILLED, FAULT_UNIMPLEMENTED_BEAM_OP, Insn, NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS,
+    Opcode, Reg16, TypeTestKind, WAIT_FOREVER_MS,
 };
 use dreamvm_core_heap::flatmap::map_get_atom;
 use dreamvm_core_heap::{OriginAlloc, OverflowScratch, Processes, RegionOwner};
@@ -36,9 +38,9 @@ use crate::beam_ops::{
     exec_beam_bs_get_fast_int, exec_beam_bs_get_pos, exec_beam_bs_init_writable,
     exec_beam_bs_set_pos, exec_beam_bs_start_match, exec_beam_bs_test_tail,
     exec_call_fun_with_kernel, exec_catch_end, exec_get_map_elements, exec_has_map_fields,
-    exec_make_fun3, exec_put_map, extract_symbolic_trace, extract_trace_class, raise_beam_error,
-    raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16, read_reg16, tuple_arity_of,
-    write_reg16,
+    exec_make_fun3, exec_native_record, exec_put_map, exec_recv_marker, extract_symbolic_trace,
+    extract_trace_class, raise_beam_error, raise_bif_site_error, raise_or_unwind, read_exact_f64,
+    read_num_as_f64, read_op16, read_reg16, tuple_arity_of, write_reg16,
 };
 use crate::cluster::{KernelTurnCtx, emit_beam_send};
 
@@ -51,8 +53,10 @@ pub struct InterpTurnEnv<'a, 'code> {
     pub reductions_left: &'a mut u32,
     pub msg_head: &'a mut u32,
     pub save_cursor: &'a mut u32,
+    pub prio_save_cursor: &'a mut u16,
     pub heap: &'a mut RegionOwner,
     pub mailbox: &'a mut MailboxQueue,
+    pub cold_suspended: &'a mut Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
     pub call_frames: &'a mut Vec<CallFrame, OriginAlloc<Processes>>,
     pub catch_frames: &'a mut Vec<CatchFrame, OriginAlloc<Processes>>,
     pub saved_words: &'a mut Vec<RawWord, OriginAlloc<Processes>>,
@@ -672,12 +676,21 @@ pub fn run_turn_with_kernel(
             x if x == Opcode::BAllocate as u8 => {
                 let stack_need = insn.a16() as usize;
                 let heap_need = insn.b16() as usize;
+                let live = (insn.c16() as usize).min(NUM_X_REGS);
                 if stack_need > 0 {
                     let new_len = env.saved_words.len() + stack_need;
                     env.saved_words.resize(new_len, RawWord::nil());
                 }
-                if heap_need > 0 && env.heap.young_top + heap_need > env.heap.young.len() {
+                if (heap_need > 0 && env.heap.young_top + heap_need > env.heap.young.len())
+                    || env.heap.needs_gc
+                {
+                    env.regs[live..].fill(RawWord::nil());
                     gc_turn_roots(env, None, heap_need);
+                }
+                if exceeds_max_heap_kill(env) {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = reds;
+                    return TurnOutcome::fault(FAULT_MAX_HEAP_KILLED);
                 }
                 pc += 1;
             }
@@ -689,8 +702,17 @@ pub fn run_turn_with_kernel(
             }
             x if x == Opcode::BTestHeap as u8 => {
                 let heap_need = insn.a16() as usize;
-                if heap_need > 0 && env.heap.young_top + heap_need > env.heap.young.len() {
+                let live = (insn.b16() as usize).min(NUM_X_REGS);
+                if (heap_need > 0 && env.heap.young_top + heap_need > env.heap.young.len())
+                    || env.heap.needs_gc
+                {
+                    env.regs[live..].fill(RawWord::nil());
                     gc_turn_roots(env, None, heap_need);
+                }
+                if exceeds_max_heap_kill(env) {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = reds;
+                    return TurnOutcome::fault(FAULT_MAX_HEAP_KILLED);
                 }
                 pc += 1;
             }
@@ -743,7 +765,12 @@ pub fn run_turn_with_kernel(
                 let Some(&ext) = env.module.ext_calls.get(ext_idx) else {
                     return TurnOutcome::fault(FAULT_BAD_INSN);
                 };
-                let resolved_target = if let Some(cs) = env.code_server {
+                // Native BIFs (`CoreBifRegistry` + `erlang:*`) always take precedence over `.beam` NIF stubs!
+                let is_native_bif =
+                    crate::beam_ops::is_ext_call_native_bif(env.module, &ext, env.atoms);
+                let resolved_target = if is_native_bif {
+                    None
+                } else if let Some(cs) = env.code_server {
                     let mod_ep = cs.module_epoch_of(ext.mod_atom);
                     let ic = &env.module.export_ics[ext.export_ic_idx as usize];
                     if let Some(hit) = ic.probe(mod_ep) {
@@ -1178,7 +1205,7 @@ pub fn run_turn_with_kernel(
                         if site.fail_pc != NO_FAIL_PC {
                             pc = site.fail_pc as usize;
                         } else {
-                            match raise_beam_error(env, pc, reds, ATOM_ERROR, reason_word) {
+                            match raise_bif_site_error(env, pc, reds, &site, reason_word) {
                                 Ok(next_pc) => pc = next_pc,
                                 Err(out) => return out,
                             }
@@ -1518,7 +1545,11 @@ pub fn run_turn_with_kernel(
                 pc = insn.imm_u32() as usize;
             }
             x if x == Opcode::BRemoveMessage as u8 => {
-                env.mailbox.remove_at_cursor(env.msg_head, env.save_cursor);
+                env.mailbox.remove_at_cursor_with_prio(
+                    env.msg_head,
+                    env.save_cursor,
+                    env.prio_save_cursor,
+                );
                 pc += 1;
             }
             x if x == Opcode::BWait as u8 => {
@@ -1541,32 +1572,17 @@ pub fn run_turn_with_kernel(
                     *env.reductions_left = reds;
                     return TurnOutcome::WAITING_RECV;
                 }
-                let Some(ms) = t_val.as_small() else {
-                    match raise_beam_error(
-                        env,
-                        pc,
-                        reds,
-                        ATOM_ERROR,
-                        RawWord::atom(dreamvm_core_word::ATOM_BADARG),
-                    ) {
+                let tv_err = env.atoms.map_or(ATOM_BADARG, |a| a.intern("timeout_value"));
+                let Some(ms) = t_val
+                    .as_small()
+                    .filter(|&n| (0..=u32::MAX as i64).contains(&n))
+                else {
+                    match raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(tv_err)) {
                         Ok(next_pc) => pc = next_pc,
                         Err(out) => return out,
                     }
                     continue;
                 };
-                if ms < 0 {
-                    match raise_beam_error(
-                        env,
-                        pc,
-                        reds,
-                        ATOM_ERROR,
-                        RawWord::atom(dreamvm_core_word::ATOM_BADARG),
-                    ) {
-                        Ok(next_pc) => pc = next_pc,
-                        Err(out) => return out,
-                    }
-                    continue;
-                }
                 if ms == 0 {
                     pc += 1;
                 } else {
@@ -1657,6 +1673,16 @@ pub fn run_turn_with_kernel(
                 Ok(next_pc) => pc = next_pc,
                 Err(out) => return out,
             },
+            x if x == Opcode::BRecvMarker as u8 => {
+                exec_recv_marker(env, insn);
+                pc += 1;
+            }
+            x if x == Opcode::BNativeRecord as u8 => {
+                match exec_native_record(env, pc, reds, insn.imm_u32() as usize) {
+                    Ok(next_pc) => pc = next_pc,
+                    Err(out) => return out,
+                }
+            }
             x if x == Opcode::BUnimplemented as u8 => {
                 *env.pc = pc as u32;
                 *env.reductions_left = reds;
@@ -1670,6 +1696,40 @@ pub fn run_turn_with_kernel(
     }
 }
 
+/// OTP 29 Fibonacci heap size table (`erts_next_heap_size`: `233, 376, 610, 987, 1598, 2586, ...`).
+#[inline]
+pub fn next_otp_heap_size(needed: usize) -> usize {
+    if needed <= 233 {
+        return 233;
+    }
+    let mut prev = 142usize;
+    let mut cur = 233usize;
+    while cur < needed {
+        let Some(next) = prev.checked_add(cur).and_then(|s| s.checked_add(1)) else {
+            return needed;
+        };
+        prev = cur;
+        cur = next;
+    }
+    cur
+}
+
+#[inline]
+pub fn exceeds_max_heap_kill(env: &InterpTurnEnv<'_, '_>) -> bool {
+    let Some(cold) = env.cold_suspended.as_ref() else {
+        return false;
+    };
+    if cold.max_heap_size == 0 || !cold.max_heap_kill {
+        return false;
+    }
+    let stack_words = env.saved_words.len().saturating_add(env.call_frames.len());
+    let combined_young = env.heap.young.len().max(next_otp_heap_size(
+        env.heap.young_top.saturating_add(stack_words),
+    ));
+    let total = combined_young.saturating_add(env.heap.old_top) as u64;
+    total > cold.max_heap_size
+}
+
 #[inline(never)]
 #[cold]
 pub fn gc_turn_roots(
@@ -1677,24 +1737,85 @@ pub fn gc_turn_roots(
     overflow: Option<&OverflowScratch>,
     min_free_after: usize,
 ) {
+    gc_turn_roots_impl(env, overflow, min_free_after, false, false);
+}
+
+#[inline(never)]
+#[cold]
+pub fn gc_turn_roots_full(
+    env: &mut InterpTurnEnv<'_, '_>,
+    min_free_after: usize,
+    shrink_to_live: bool,
+) {
+    gc_turn_roots_impl(env, None, min_free_after, true, shrink_to_live);
+}
+
+fn gc_turn_roots_impl(
+    env: &mut InterpTurnEnv<'_, '_>,
+    overflow: Option<&OverflowScratch>,
+    min_free_after: usize,
+    full_gc: bool,
+    shrink_to_live: bool,
+) {
     cold_path();
+    if !full_gc && overflow.is_none() && env.heap.young_top == 0 && !env.heap.needs_gc {
+        let target = next_otp_heap_size(min_free_after);
+        if target > env.heap.young.len() {
+            env.heap.young.resize(target, RawWord(0));
+        }
+        return;
+    }
+
     let mut roots = Vec::with_capacity(NUM_X_REGS + env.saved_words.len() + 16);
     roots.extend_from_slice(env.regs);
     roots.extend_from_slice(env.saved_words);
     let mb_start = roots.len();
     env.mailbox.push_live_roots(*env.msg_head, &mut roots);
+    let mb_end = roots.len();
 
-    env.heap.collect_minor(&mut roots, overflow);
+    let dict_start = roots.len();
+    if let Some(cold) = env.cold_suspended.as_ref() {
+        for &(k, v) in &cold.process_dict {
+            roots.push(k);
+            roots.push(v);
+        }
+        for sc in &cold.suspended_continuations {
+            if let ExecutionHome::Beam(beam) = &sc.parked_home {
+                roots.extend_from_slice(&beam.saved_words);
+            }
+        }
+    }
+
+    if full_gc {
+        env.heap.collect_full(&mut roots, overflow, shrink_to_live);
+    } else {
+        env.heap.collect_minor(&mut roots, overflow);
+    }
 
     env.regs.copy_from_slice(&roots[..NUM_X_REGS]);
     env.saved_words
         .copy_from_slice(&roots[NUM_X_REGS..mb_start]);
     env.mailbox
-        .write_back_live_roots(*env.msg_head, &roots[mb_start..]);
+        .write_back_live_roots(*env.msg_head, &roots[mb_start..mb_end]);
+    if let Some(cold) = env.cold_suspended.as_mut() {
+        let mut cur = dict_start;
+        for pair in &mut cold.process_dict {
+            pair.0 = roots[cur];
+            pair.1 = roots[cur + 1];
+            cur += 2;
+        }
+        for sc in &mut cold.suspended_continuations {
+            if let ExecutionHome::Beam(beam) = &mut sc.parked_home {
+                let n = beam.saved_words.len();
+                beam.saved_words.copy_from_slice(&roots[cur..cur + n]);
+                cur += n;
+            }
+        }
+    }
 
     let needed = env.heap.young_top + min_free_after;
     if needed > env.heap.young.len() {
-        let next_cap = (env.heap.young.len().saturating_mul(2)).max(needed).max(32);
+        let next_cap = next_otp_heap_size(needed);
         env.heap.young.resize(next_cap, RawWord(0));
     }
 }

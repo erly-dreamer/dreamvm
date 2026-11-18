@@ -20,8 +20,8 @@ use dreamvm_core_bif::{Bif1Id, Bif2Id, Bif3Id};
 use dreamvm_core_heap::{Code, OriginAlloc};
 use dreamvm_core_word::{
     HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE,
-    HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_LITERAL,
-    TAG_HEADER, TAG_MASK,
+    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
+    SPACE_LITERAL, TAG_HEADER, TAG_MASK,
 };
 
 pub const NUM_X_REGS: usize = 16;
@@ -43,6 +43,7 @@ pub const FAULT_BAD_BS_MATCH: u32 = 107;
 pub const FAULT_BAD_JUMP_TABLE: u32 = 108;
 pub const FAULT_UNCAUGHT_EXCEPTION: u32 = 109;
 pub const FAULT_UNIMPLEMENTED_BEAM_OP: u32 = 110;
+pub const FAULT_MAX_HEAP_KILLED: u32 = 111;
 
 /// 16-bit register descriptor (`bit 0 == 0` -> `X(idx)`, `bit 0 == 1` -> `Y(idx)`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
@@ -310,6 +311,8 @@ pub enum Opcode {
     BBsGeneral = 0x9A,
     BBsCreateBin = 0x9B,
     BBsInitWritable = 0x9C,
+    BRecvMarker = 0x9D,
+    BNativeRecord = 0x9E,
 
     BUnimplemented = 0x9F,
 }
@@ -1010,6 +1013,27 @@ pub enum BsGeneralOp {
         little: bool,
         dst: Reg16,
     },
+    Float {
+        ctx: Op16,
+        size_units: Op16,
+        unit: u8,
+        little: bool,
+        dst: Reg16,
+    },
+    Utf8 {
+        ctx: Op16,
+        dst: Option<Reg16>,
+    },
+    Utf16 {
+        ctx: Op16,
+        little: bool,
+        dst: Option<Reg16>,
+    },
+    Utf32 {
+        ctx: Op16,
+        little: bool,
+        dst: Option<Reg16>,
+    },
     Skip {
         ctx: Op16,
         size_units: Op16,
@@ -1086,6 +1110,62 @@ pub struct BsCreateBinDesc {
     pub dst: Reg16,
     pub alloc_words: u32,
     pub segs: Box<[BsCreateSegOp], OriginAlloc<Code>>,
+}
+
+/// OTP 29 native-record definition decoded from the `"Recs"` chunk.
+pub struct RecordDefDesc {
+    pub name_atom: u32,
+    pub is_exported: bool,
+    /// Pre-interned `SPACE_LITERAL` `KeyTuple` of `field_atom`s in definition order.
+    pub keys_lit_word: RawWord,
+    /// `(field_atom, default_val: Option<Op16>)` in definition order (`None` = mandatory).
+    pub fields: Box<[(u32, Option<Op16>)], OriginAlloc<Code>>,
+}
+
+/// Lowered OTP 29 native-record instruction descriptor (`Opcode::BNativeRecord`).
+pub enum NativeRecordOp {
+    Put {
+        fail_pc: u32,
+        id: Op16,
+        src: Op16,
+        dst: Reg16,
+        updates: Box<[(u32, Op16)], OriginAlloc<Code>>,
+    },
+    GetElements {
+        fail_pc: u32,
+        src: Op16,
+        elems: Box<[(u32, Reg16)], OriginAlloc<Code>>,
+    },
+    GetField {
+        fail_pc: u32,
+        src: Op16,
+        id: Op16,
+        field_atom: u32,
+        dst: Reg16,
+    },
+    IsNativeRecord {
+        fail_pc: u32,
+        src: Op16,
+        target: Option<(u32, u32)>,
+    },
+    IsAccessible {
+        fail_pc: u32,
+        src: Op16,
+        external_only: bool,
+    },
+}
+
+impl NativeRecordOp {
+    #[inline]
+    pub const fn fail_pc(&self) -> u32 {
+        match self {
+            Self::Put { fail_pc, .. }
+            | Self::GetElements { fail_pc, .. }
+            | Self::GetField { fail_pc, .. }
+            | Self::IsNativeRecord { fail_pc, .. }
+            | Self::IsAccessible { fail_pc, .. } => *fail_pc,
+        }
+    }
 }
 
 pub const JIT_WARMUP_THRESHOLD: u8 = 8;
@@ -1266,6 +1346,8 @@ pub struct CodeModule {
     pub bs_tails: Box<[BsTailDesc], OriginAlloc<Code>>,
     pub bs_generals: Box<[BsGeneralDesc], OriginAlloc<Code>>,
     pub bs_creates: Box<[BsCreateBinDesc], OriginAlloc<Code>>,
+    pub record_defs: Box<[RecordDefDesc], OriginAlloc<Code>>,
+    pub native_record_ops: Box<[NativeRecordOp], OriginAlloc<Code>>,
     pub func_jit_slots: Box<[FuncJitSlot], OriginAlloc<Code>>,
     pub module_rx_entry_ptr: AtomicU64,
     pub jit_keepalive: std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
@@ -1335,6 +1417,8 @@ impl CodeModule {
             bs_tails: alloc_code_slice(&[]),
             bs_generals: alloc_code_vec_with(0, |_| unreachable!()),
             bs_creates: alloc_code_vec_with(0, |_| unreachable!()),
+            record_defs: alloc_code_vec_with(0, |_| unreachable!()),
+            native_record_ops: alloc_code_vec_with(0, |_| unreachable!()),
             func_jit_slots: alloc_code_vec_with(1, |_| FuncJitSlot::new()),
             module_rx_entry_ptr: AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
@@ -1434,6 +1518,13 @@ impl CodeModule {
         self.functions
             .iter()
             .find(|f| f.fun_atom == fun_atom && f.arity == arity)
+    }
+
+    #[inline]
+    pub fn find_record_def(&self, rec_name_atom: u32) -> Option<&RecordDefDesc> {
+        self.record_defs
+            .iter()
+            .find(|r| r.name_atom == rec_name_atom)
     }
 
     pub fn function_containing_pc(&self, pc: u32) -> Option<&FunctionDesc> {
@@ -1982,6 +2073,7 @@ impl CodeServer {
                         (1 + c, 1, 1 + c)
                     }
                     HDR_CLOSURE => (2 + payload, 2, 2 + payload),
+                    HDR_NATIVE_REC => (3 + payload, 2, 3 + payload),
                     _ => (1, 0, 0),
                 };
                 for off in 0..total {
@@ -2002,6 +2094,9 @@ impl CodeServer {
             if let Some(kt) = map_op.literal_key_tuple.as_mut() {
                 *kt = shift_lit_ptr(*kt, delta);
             }
+        }
+        for rec in module.record_defs.iter_mut() {
+            rec.keys_lit_word = shift_lit_ptr(rec.keys_lit_word, delta);
         }
         self.global_lit_arc = Arc::from(self.global_lit_words.as_slice());
         module.literal_pool = Arc::clone(&self.global_lit_arc);

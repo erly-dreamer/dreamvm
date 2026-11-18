@@ -37,11 +37,12 @@ pub use homes::{
     decode_from_owner,
 };
 pub use kernel::{
-    ALIAS_ONESHOT_REPLY_FLAG, ALIAS_REF_FLAG, DetachedTerm, PendingSpawn, PidSlot,
-    PidSlotDirectory, ProcessSlab, SchedulerDoorbell, SchedulerShardDir, SignalEnvelope,
-    SignalFoldResult, SpawnTarget, alloc_kernel_ref_id, alloc_local_ref_on_owner,
+    ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, DetachedTerm, PendingSpawn,
+    PidSlot, PidSlotDirectory, ProcessSlab, SchedulerDoorbell, SchedulerShardDir, SignalEnvelope,
+    SignalFoldResult, SpawnMemOpts, SpawnTarget, alloc_kernel_ref_id, alloc_local_ref_on_owner,
     enqueue_down_ref_tuple, enqueue_exit_tuple, flush_monitor_down_from_mailbox,
-    fold_signal_into_actor, pack_alias_ref_id, read_local_ref_id, unpack_alias_ref_id,
+    fold_signal_into_actor, pack_alias_ref_id, pack_alias_ref_id_ext, read_local_ref_id,
+    unpack_alias_ref_id,
 };
 pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
 
@@ -320,8 +321,11 @@ pub const RECV_MARKER_SLOTS: usize = 4;
 #[derive(Clone, Copy, Default, Debug)]
 pub struct RecvMarkerSlot {
     pub abs_idx: u32,
+    pub ref_tag16: u16,
     pub active: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<RecvMarkerSlot>() == 8);
 
 pub struct MailboxQueue {
     pub entries: Vec<RawWord, OriginAlloc<Processes>>,
@@ -347,6 +351,43 @@ impl MailboxQueue {
         self.entries.push(msg);
     }
 
+    /// Inserts a priority message ahead of normal unread messages (`[msg_head .. msg_head + prio_count)`).
+    pub fn push_priority(
+        &mut self,
+        msg_head: u32,
+        prio_count: &mut u16,
+        save_cursor: &mut u32,
+        msg: RawWord,
+    ) {
+        let mut ins_abs = msg_head as usize;
+        let mut seen_prio = 0usize;
+        let target_prio = *prio_count as usize;
+        while ins_abs < self.entries.len() && seen_prio < target_prio {
+            if self.entries[ins_abs] != MAILBOX_TOMBSTONE {
+                seen_prio += 1;
+            }
+            ins_abs += 1;
+        }
+        self.entries.insert(ins_abs, msg);
+        *prio_count = prio_count.saturating_add(1);
+        for m in &mut self.markers {
+            if m.active && (m.abs_idx as usize) >= ins_abs {
+                m.abs_idx = m.abs_idx.saturating_add(1);
+            }
+        }
+        let inserted_rel = (ins_abs - (msg_head as usize)) as u32;
+        if *save_cursor > inserted_rel {
+            *save_cursor = inserted_rel;
+        }
+    }
+
+    #[inline]
+    pub fn unread_len(&self, msg_head: u32) -> usize {
+        self.entries
+            .get(msg_head as usize..)
+            .map_or(0, |s| s.iter().filter(|&&w| w != MAILBOX_TOMBSTONE).count())
+    }
+
     #[inline(always)]
     pub fn has_unread(&self, msg_head: u32) -> bool {
         let mut idx = msg_head as usize;
@@ -361,16 +402,29 @@ impl MailboxQueue {
 
     #[inline(always)]
     pub fn pop_front(&mut self, msg_head: &mut u32, save_cursor: &mut u32) -> Option<RawWord> {
+        let mut dummy_prio = 0u16;
+        self.pop_front_with_prio(msg_head, save_cursor, &mut dummy_prio)
+    }
+
+    #[inline(always)]
+    pub fn pop_front_with_prio(
+        &mut self,
+        msg_head: &mut u32,
+        save_cursor: &mut u32,
+        prio_count: &mut u16,
+    ) -> Option<RawWord> {
         let mut idx = *msg_head as usize;
         while let Some(&w) = self.entries.get(idx) {
             idx += 1;
             if w != MAILBOX_TOMBSTONE {
+                *prio_count = prio_count.saturating_sub(1);
                 *msg_head = idx as u32;
                 *save_cursor = 0;
                 self.reclaim_if_drained(msg_head);
                 return Some(w);
             }
         }
+        *prio_count = 0;
         *msg_head = self.entries.len() as u32;
         self.reclaim_if_drained(msg_head);
         None
@@ -380,6 +434,7 @@ impl MailboxQueue {
     pub fn recv_mark(&mut self, slot: usize) {
         self.markers[slot & 3] = RecvMarkerSlot {
             abs_idx: self.entries.len() as u32,
+            ref_tag16: 0,
             active: true,
         };
     }
@@ -390,6 +445,63 @@ impl MailboxQueue {
         if m.active {
             *save_cursor = m.abs_idx.saturating_sub(msg_head);
         }
+    }
+
+    /// OTP 29 `recv_marker_reserve`: allocates one of the 4 marker slots at current tail.
+    #[inline]
+    pub fn reserve_marker(&mut self) -> usize {
+        let slot = self.markers.iter().position(|m| !m.active).unwrap_or(0);
+        self.markers[slot] = RecvMarkerSlot {
+            abs_idx: self.entries.len() as u32,
+            ref_tag16: 0,
+            active: true,
+        };
+        slot
+    }
+
+    /// OTP 29 `recv_marker_bind`: associates `ref_id` with a reserved marker slot.
+    #[inline]
+    pub fn bind_marker(&mut self, slot: usize, ref_id: u64) {
+        if let Some(m) = self.markers.get_mut(slot & 3)
+            && m.active
+        {
+            m.ref_tag16 = (ref_id & 0xFFFF) as u16;
+        }
+    }
+
+    /// OTP 29 `recv_marker_use`: jumps `save_cursor` directly to `ref_id`'s reserved position
+    /// (unless priority messages are queued ahead of it!).
+    #[inline]
+    pub fn use_marker_by_ref(
+        &self,
+        ref_id: u64,
+        msg_head: u32,
+        prio_count: u16,
+        save_cursor: &mut u32,
+    ) {
+        if prio_count > 0 {
+            *save_cursor = 0;
+            return;
+        }
+        let tag = (ref_id & 0xFFFF) as u16;
+        for m in &self.markers {
+            if m.active && m.ref_tag16 == tag {
+                *save_cursor = m.abs_idx.saturating_sub(msg_head);
+                return;
+            }
+        }
+    }
+
+    /// OTP 29 `recv_marker_clear`: releases `ref_id`'s marker slot.
+    #[inline]
+    pub fn clear_marker_by_ref(&mut self, ref_id: u64, msg_head: &mut u32) {
+        let tag = (ref_id & 0xFFFF) as u16;
+        for m in &mut self.markers {
+            if m.active && m.ref_tag16 == tag {
+                m.active = false;
+            }
+        }
+        self.reclaim_if_drained(msg_head);
     }
 
     #[inline(always)]
@@ -409,7 +521,27 @@ impl MailboxQueue {
 
     #[inline(always)]
     pub fn remove_at_cursor(&mut self, msg_head: &mut u32, save_cursor: &mut u32) {
+        let mut dummy_prio = 0u16;
+        self.remove_at_cursor_with_prio(msg_head, save_cursor, &mut dummy_prio);
+    }
+
+    #[inline(always)]
+    pub fn remove_at_cursor_with_prio(
+        &mut self,
+        msg_head: &mut u32,
+        save_cursor: &mut u32,
+        prio_count: &mut u16,
+    ) {
         let abs = (*msg_head as usize) + (*save_cursor as usize);
+        if *prio_count > 0 {
+            let non_tomb_before = self
+                .entries
+                .get(*msg_head as usize..abs)
+                .map_or(0, |s| s.iter().filter(|&&w| w != MAILBOX_TOMBSTONE).count());
+            if non_tomb_before < (*prio_count as usize) {
+                *prio_count = prio_count.saturating_sub(1);
+            }
+        }
         if let Some(slot) = self.entries.get_mut(abs) {
             *slot = MAILBOX_TOMBSTONE;
         }
@@ -500,6 +632,14 @@ pub struct ColdSuspendedState {
     pub outbound_monitors: Vec<(u64, RawWord), OriginAlloc<Processes>>,
     pub flushed_monitors: Vec<u64, OriginAlloc<Processes>>,
     pub active_aliases: Vec<u64, OriginAlloc<Processes>>,
+    pub monitor_reply_demonitor: Vec<(u64, RawWord), OriginAlloc<Processes>>,
+    pub process_dict: Vec<(RawWord, RawWord), OriginAlloc<Processes>>,
+    pub max_heap_size: u64,
+    pub max_heap_kill: bool,
+    pub max_heap_error_logger: bool,
+    pub min_heap_size: u64,
+    pub min_bin_vheap_size: u64,
+    pub hibernated: bool,
     pub suspended_continuations: Vec<SuspendedContinuation, OriginAlloc<Processes>>,
     pub exit_term: Option<DetachedTerm>,
 }
@@ -514,6 +654,14 @@ impl ColdSuspendedState {
                 outbound_monitors: Vec::new_in(OriginAlloc::new()),
                 flushed_monitors: Vec::new_in(OriginAlloc::new()),
                 active_aliases: Vec::new_in(OriginAlloc::new()),
+                monitor_reply_demonitor: Vec::new_in(OriginAlloc::new()),
+                process_dict: Vec::new_in(OriginAlloc::new()),
+                max_heap_size: 0,
+                max_heap_kill: true,
+                max_heap_error_logger: true,
+                min_heap_size: 233,
+                min_bin_vheap_size: 46_422,
+                hibernated: false,
                 suspended_continuations: Vec::new_in(OriginAlloc::new()),
                 exit_term: None,
             },
@@ -807,9 +955,28 @@ impl Actor {
         self.exec.x_ext.copy_from_slice(&regs[6..]);
     }
 
-    /// Collects all live roots across `hot.x`, `exec.x_ext`, `mailbox`, and `BeamHome` /
+    /// Collects all live roots across `hot.x`, `exec.x_ext`, `mailbox`, `process_dict`, and `BeamHome` /
     /// `AsyncActorBody` and runs `RegionOwner::collect_minor`.
     pub fn collect_minor_all(&mut self, overflow: Option<&OverflowScratch>) -> MinorGcStats {
+        self.collect_roots_impl(overflow, false, false)
+    }
+
+    /// Runs a full / major collection across `Young` + `Old`, optionally shrinking slab capacities
+    /// (`erlang:garbage_collect/0` and `erlang:hibernate/3`).
+    pub fn collect_full_all(
+        &mut self,
+        overflow: Option<&OverflowScratch>,
+        shrink_to_live: bool,
+    ) -> MinorGcStats {
+        self.collect_roots_impl(overflow, true, shrink_to_live)
+    }
+
+    fn collect_roots_impl(
+        &mut self,
+        overflow: Option<&OverflowScratch>,
+        full_gc: bool,
+        shrink_to_live: bool,
+    ) -> MinorGcStats {
         let mut roots: Vec<RawWord> = Vec::with_capacity(NUM_X_REGS + 16);
         roots.extend_from_slice(&self.hot.x);
         roots.extend_from_slice(&self.exec.x_ext);
@@ -832,7 +999,21 @@ impl Actor {
         }
         let cont_end = roots.len();
 
-        let stats = self.exec.heap.collect_minor(&mut roots, overflow);
+        let dict_start = roots.len();
+        if let Some(cold) = self.exec.cold_suspended.as_ref() {
+            for &(k, v) in &cold.process_dict {
+                roots.push(k);
+                roots.push(v);
+            }
+        }
+
+        let stats = if full_gc {
+            self.exec
+                .heap
+                .collect_full(&mut roots, overflow, shrink_to_live)
+        } else {
+            self.exec.heap.collect_minor(&mut roots, overflow)
+        };
 
         self.hot.x.copy_from_slice(&roots[..6]);
         self.exec.x_ext.copy_from_slice(&roots[6..NUM_X_REGS]);
@@ -845,6 +1026,12 @@ impl Actor {
             let mut ccur = cont_start;
             for sc in &mut cold.suspended_continuations {
                 write_back_home_roots(&mut sc.parked_home, &roots[..cont_end], &mut ccur);
+            }
+            let mut dcur = dict_start;
+            for pair in &mut cold.process_dict {
+                pair.0 = roots[dcur];
+                pair.1 = roots[dcur + 1];
+                dcur += 2;
             }
         }
         self.hot.young_top = self.exec.heap.young_used() as u32;
@@ -908,20 +1095,35 @@ impl Actor {
             return false;
         };
         cold.active_aliases.swap_remove(pos);
+        cold.monitor_reply_demonitor
+            .retain(|&(r, _)| r != alias_ref);
         true
     }
 
-    pub fn consume_or_check_alias(&mut self, alias_ref: u64) -> bool {
+    pub fn consume_or_check_alias(&mut self, alias_ref: u64) -> (bool, Option<RawWord>) {
         let Some(cold) = self.exec.cold_suspended.as_mut() else {
-            return false;
+            return (false, None);
         };
         let Some(pos) = cold.active_aliases.iter().position(|&r| r == alias_ref) else {
-            return false;
+            return (false, None);
         };
+        let mut auto_demon_target = None;
         if (alias_ref & ALIAS_ONESHOT_REPLY_FLAG) != 0 {
             cold.active_aliases.swap_remove(pos);
+            if let Some(mpos) = cold
+                .monitor_reply_demonitor
+                .iter()
+                .position(|&(r, _)| r == alias_ref)
+            {
+                let (_, target) = cold.monitor_reply_demonitor.swap_remove(mpos);
+                cold.outbound_monitors.retain(|&(r, _)| r != alias_ref);
+                if !cold.flushed_monitors.contains(&alias_ref) {
+                    cold.flushed_monitors.push(alias_ref);
+                }
+                auto_demon_target = Some(target);
+            }
         }
-        true
+        (true, auto_demon_target)
     }
 
     pub fn set_exit_term(&mut self, term: DetachedTerm) {
@@ -934,6 +1136,9 @@ impl Actor {
 
     #[inline(always)]
     pub fn wake_on_message(&mut self, wheel: &mut LocalTimerWheel) -> bool {
+        if let Some(cold) = self.exec.cold_suspended.as_mut() {
+            cold.hibernated = false;
+        }
         match self.hot.status {
             ActorStatus::WaitingRecv => {
                 self.hot.status = ActorStatus::Runnable;

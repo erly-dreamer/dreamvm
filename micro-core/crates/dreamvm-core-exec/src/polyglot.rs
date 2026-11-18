@@ -205,7 +205,11 @@ pub fn poll_polyglot_home_turn(
                 events.push(KernelTurnEvent::Send { target, payload });
             }
             for (alias_ref, payload) in alias_outbound {
-                events.push(KernelTurnEvent::AliasSend { alias_ref, payload });
+                events.push(KernelTurnEvent::AliasSend {
+                    alias_ref,
+                    payload,
+                    priority: false,
+                });
             }
             match step {
                 ServiceTurnStep::WaitForMessage => TurnOutcome::WAITING_RECV,
@@ -339,7 +343,11 @@ pub fn poll_polyglot_home_turn(
                         events.push(KernelTurnEvent::Send { target, payload });
                     }
                     ScopedOutbound::AliasSend { alias_ref, payload } => {
-                        events.push(KernelTurnEvent::AliasSend { alias_ref, payload });
+                        events.push(KernelTurnEvent::AliasSend {
+                            alias_ref,
+                            payload,
+                            priority: false,
+                        });
                     }
                     ScopedOutbound::Link { target } => {
                         if !actor.exec.links.contains(&target) {
@@ -588,7 +596,11 @@ fn deliver_boundary_to_current_home(
                 events.push(KernelTurnEvent::Send { target, payload });
             }
             for (alias_ref, payload) in alias_outbound {
-                events.push(KernelTurnEvent::AliasSend { alias_ref, payload });
+                events.push(KernelTurnEvent::AliasSend {
+                    alias_ref,
+                    payload,
+                    priority: false,
+                });
             }
         }
         ExecutionHome::RustFiber(fib) => {

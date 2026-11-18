@@ -5,33 +5,37 @@
 //! Pre-Callout Sync (`08-cranelift-full-coverage-jit-spec.md` §2.5).
 
 use dreamvm_core_actor::{
-    ActorColdExec, ActorHot, ExecutionHome, LocalTimerWheel, OutboundMsg, TurnKind, TurnOutcome,
+    ActorColdExec, ActorHot, DetachedTerm, ExecutionHome, LocalTimerWheel, OutboundMsg,
+    PidSlotDirectory, TurnKind, TurnOutcome,
 };
 use dreamvm_core_code::{
     CALL_FRAME_BEAM_MARKER, CallFrame, CatchFrame, CatchKind, CodeModule, CodeServer, ExportIC,
     ExportLookup, FAULT_BAD_ARITH, FAULT_BAD_BS_MATCH, FAULT_BAD_CALL_FRAME, FAULT_BAD_INSN,
-    FAULT_BAD_JUMP_TABLE, FAULT_BAD_MAP_GET, FAULT_UNIMPLEMENTED_BEAM_OP, Insn, NO_FAIL_PC,
-    NUM_F_REGS, NUM_X_REGS, Opcode, Reg16, TypeTestKind, pack_on_load_trap_payload,
+    FAULT_BAD_JUMP_TABLE, FAULT_BAD_MAP_GET, FAULT_MAX_HEAP_KILLED, FAULT_UNIMPLEMENTED_BEAM_OP,
+    Insn, NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS, Opcode, Reg16, TypeTestKind,
+    pack_on_load_trap_payload,
 };
 use dreamvm_core_exec::beam_ops::{
-    alloc_float_gc, alloc_tuple_gc, cmp_terms, dispatch_mfa_dynamic, dispatch_mfa_with_ic,
-    eq_arith, eq_exact, eval_bif_site, eval_body_binop, eval_body_unop, eval_is_function2,
-    eval_type_test, exec_beam_bs_create_bin, exec_beam_bs_general, exec_beam_bs_get_binary,
-    exec_beam_bs_get_fast_int, exec_beam_bs_get_pos, exec_beam_bs_init_writable,
-    exec_beam_bs_set_pos, exec_beam_bs_start_match, exec_beam_bs_test_tail, exec_call_fun,
-    exec_catch_end, exec_get_map_elements, exec_has_map_fields, exec_make_fun3, exec_put_map,
-    extract_symbolic_trace, extract_trace_class, raise_beam_error, raise_or_unwind, read_exact_f64,
-    read_num_as_f64, read_op16, tuple_arity_of, unpack_proper_list, write_reg16,
+    alloc_float_gc, alloc_tuple_gc, cmp_terms, dispatch_mfa_dynamic_with_kernel,
+    dispatch_mfa_with_ic_kernel, eq_arith, eq_exact, eval_bif_site_with_kernel, eval_body_binop,
+    eval_body_unop, eval_is_function2, eval_type_test, exec_beam_bs_create_bin,
+    exec_beam_bs_general, exec_beam_bs_get_binary, exec_beam_bs_get_fast_int, exec_beam_bs_get_pos,
+    exec_beam_bs_init_writable, exec_beam_bs_set_pos, exec_beam_bs_start_match,
+    exec_beam_bs_test_tail, exec_call_fun_with_kernel, exec_catch_end, exec_get_map_elements,
+    exec_has_map_fields, exec_make_fun3, exec_native_record, exec_put_map, exec_recv_marker,
+    extract_symbolic_trace, extract_trace_class, raise_beam_error, raise_bif_site_error,
+    raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16, tuple_arity_of, write_reg16,
 };
-use dreamvm_core_exec::interp::{InterpTurnEnv, gc_turn_roots};
+use dreamvm_core_exec::cluster::{KernelTurnCtx, KernelTurnEvent, emit_beam_send};
+use dreamvm_core_exec::interp::{InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots};
 use dreamvm_core_heap::bs_match::{
     bs_get_binary_bytes_raw, bs_get_u8_raw, bs_get_u16_be_raw, bs_get_u32_be_raw,
     bs_start_match_raw, bs_test_tail_raw,
 };
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADMATCH, ATOM_BADRECORD, ATOM_CASE_CLAUSE, ATOM_ERROR,
-    ATOM_FUNCTION_CLAUSE, ATOM_IF_CLAUSE, ATOM_INFINITY, ATOM_TRY_CLAUSE, AtomTable,
-    ERR_SENTINEL_TAG, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
+    ATOM_EXIT, ATOM_FUNCTION_CLAUSE, ATOM_IF_CLAUSE, ATOM_INFINITY, ATOM_THROW, ATOM_TRY_CLAUSE,
+    AtomTable, ERR_SENTINEL_TAG, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
 };
 
 /// 16-byte register-returned turn outcome pair (`(rax, rdx)` on x86-64 System V).
@@ -159,6 +163,14 @@ const DUMMY_CATCH_FRAME: CatchFrame = CatchFrame {
     y_stack_depth: 0,
 };
 
+pub struct JitKernelHooks<'turn> {
+    pub dir: &'turn PidSlotDirectory,
+    pub events: &'turn mut Vec<KernelTurnEvent>,
+    pub terminate_self: &'turn mut Option<DetachedTerm>,
+    pub default_young_cap: usize,
+    pub default_old_cap: usize,
+}
+
 pub struct JitRustEnv<'turn, 'code> {
     pub exec: &'turn mut ActorColdExec,
     pub module: &'code CodeModule,
@@ -168,6 +180,7 @@ pub struct JitRustEnv<'turn, 'code> {
     pub timer_wheel: &'turn mut LocalTimerWheel,
     pub outbox: &'turn mut Vec<OutboundMsg>,
     pub fregs: &'turn mut [f64; NUM_F_REGS],
+    pub kernel: Option<JitKernelHooks<'turn>>,
     pub callout_count: u64,
 }
 
@@ -352,7 +365,18 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             self.catch_frames_cap = (khd + CATCH_FRAME_SLACK) as u32;
             self.catch_frames_ptr = beam.catch_frames.as_mut_ptr();
 
-            self.y_stack_len = beam.saved_words.len();
+            let force_slow = self.rust_env.exec.heap.needs_gc
+                || self
+                    .rust_env
+                    .exec
+                    .cold_suspended
+                    .as_ref()
+                    .is_some_and(|c| c.max_heap_size > 0);
+            self.y_stack_len = if force_slow {
+                0
+            } else {
+                beam.saved_words.len()
+            };
             self.y_stack_ptr = beam.saved_words.as_mut_ptr();
             self.ic_table_ptr = beam.ic_table.as_mut_ptr();
         }
@@ -378,7 +402,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
 fn with_synced_env<R>(
     actor: &mut ActorHot,
     ctx: &mut JitTurnCtx<'_, '_>,
-    f: impl FnOnce(&mut InterpTurnEnv<'_, '_>) -> R,
+    f: impl FnOnce(&mut InterpTurnEnv<'_, '_>, Option<&mut KernelTurnCtx<'_>>) -> R,
 ) -> R {
     ctx.rust_env.callout_count = ctx.rust_env.callout_count.wrapping_add(1);
     ctx.sync_native_depths_into_exec(actor);
@@ -400,8 +424,10 @@ fn with_synced_env<R>(
             reductions_left: &mut actor.reds,
             msg_head: &mut actor.msg_head,
             save_cursor: &mut actor.save_cursor,
+            prio_save_cursor: &mut actor.prio_save_cursor,
             heap: &mut ctx.rust_env.exec.heap,
             mailbox: &mut ctx.rust_env.exec.mailbox,
+            cold_suspended: &mut ctx.rust_env.exec.cold_suspended,
             call_frames: &mut beam.call_frames,
             catch_frames: &mut beam.catch_frames,
             saved_words: &mut beam.saved_words,
@@ -413,7 +439,24 @@ fn with_synced_env<R>(
             timer_wheel: ctx.rust_env.timer_wheel,
             outbox: ctx.rust_env.outbox,
         };
-        let res = f(&mut env);
+        let res = if let Some(kh) = ctx.rust_env.kernel.as_mut() {
+            let mut kctx = KernelTurnCtx {
+                dir: kh.dir,
+                trap_exit: &mut actor.trap_exit,
+                links: &mut ctx.rust_env.exec.links,
+                events: kh.events,
+                terminate_self: None,
+                default_young_cap: kh.default_young_cap,
+                default_old_cap: kh.default_old_cap,
+            };
+            let r = f(&mut env, Some(&mut kctx));
+            if let Some(ts) = kctx.terminate_self {
+                *kh.terminate_self = Some(ts);
+            }
+            r
+        } else {
+            f(&mut env, None)
+        };
         ctx.rust_env.module = env.module;
         ctx.rust_env.active_mod_id = active_id;
         ctx.active_mod_id = active_id;
@@ -422,7 +465,18 @@ fn with_synced_env<R>(
         actor.x.copy_from_slice(&regs[..6]);
         ctx.rust_env.exec.x_ext.copy_from_slice(&regs[6..]);
         actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
-        actor.young_limit = ctx.rust_env.exec.heap.young.len() as u32;
+        let force_slow = ctx.rust_env.exec.heap.needs_gc
+            || ctx
+                .rust_env
+                .exec
+                .cold_suspended
+                .as_ref()
+                .is_some_and(|c| c.max_heap_size > 0);
+        actor.young_limit = if force_slow {
+            0
+        } else {
+            ctx.rust_env.exec.heap.young.len() as u32
+        };
         actor.y_top = beam.saved_words.len() as u32;
         beam.active_mod_id = active_id;
         res
@@ -455,12 +509,24 @@ pub extern "C" fn rt_gc_alloc(
     actor: &mut ActorHot,
     ctx: &mut JitTurnCtx<'_, '_>,
     need_words: u64,
-    _unused: u64,
+    live_plus_one: u64,
 ) -> u64 {
-    with_synced_env(actor, ctx, |env| {
-        gc_turn_roots(env, None, need_words as usize);
+    let killed = with_synced_env(actor, ctx, |env, _| {
+        if live_plus_one > 0 {
+            let live = ((live_plus_one - 1) as usize).min(NUM_X_REGS);
+            env.regs[live..].fill(RawWord::nil());
+        }
+        let hn = need_words as usize;
+        if (hn > 0 && env.heap.young_top + hn > env.heap.young.len()) || env.heap.needs_gc {
+            gc_turn_roots(env, None, hn);
+        }
+        exceeds_max_heap_kill(env)
     });
-    0
+    if killed {
+        ctx.set_exit_outcome(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED))
+    } else {
+        0
+    }
 }
 
 #[allow(improper_ctypes_definitions)]
@@ -468,20 +534,30 @@ pub extern "C" fn rt_allocate_stack_heap(
     actor: &mut ActorHot,
     ctx: &mut JitTurnCtx<'_, '_>,
     stack_need: u64,
-    heap_need: u64,
+    packed_live_and_heap: u64,
 ) -> u64 {
-    with_synced_env(actor, ctx, |env| {
+    let killed = with_synced_env(actor, ctx, |env, _| {
         let sn = stack_need as usize;
-        let hn = heap_need as usize;
+        let hn = (packed_live_and_heap & 0xFFFF_FFFF) as usize;
+        let live_plus_one = packed_live_and_heap >> 32;
         if sn > 0 {
             env.saved_words
                 .resize(env.saved_words.len() + sn, RawWord::nil());
         }
-        if hn > 0 && env.heap.young_top + hn > env.heap.young.len() {
+        if (hn > 0 && env.heap.young_top + hn > env.heap.young.len()) || env.heap.needs_gc {
+            if live_plus_one > 0 {
+                let live = ((live_plus_one - 1) as usize).min(NUM_X_REGS);
+                env.regs[live..].fill(RawWord::nil());
+            }
             gc_turn_roots(env, None, hn);
         }
+        exceeds_max_heap_kill(env)
     });
-    0
+    if killed {
+        ctx.set_exit_outcome(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED))
+    } else {
+        0
+    }
 }
 
 #[allow(improper_ctypes_definitions)]
@@ -533,7 +609,7 @@ pub extern "C" fn rt_pop_beam_frame(
 
     if frame.ret_dst != CALL_FRAME_BEAM_MARKER {
         // Synthetic `CallLocal` frame: restore `saved_count` X registers from `saved_words`.
-        let ok = with_synced_env(actor, ctx, |env| {
+        let ok = with_synced_env(actor, ctx, |env, _| {
             let base = frame.saved_base as usize;
             let count = (frame.saved_count as usize).min(NUM_X_REGS);
             let Some(saved) = env.saved_words.get(base..base + count) else {
@@ -582,101 +658,112 @@ pub extern "C" fn rt_call_ext(
     let pc = current_pc as usize;
     let entry_mod_id = ctx.active_mod_id;
 
-    let res = with_synced_env(actor, ctx, |env| -> Result<Option<usize>, TurnOutcome> {
-        let Some(&ext) = env.module.ext_calls.get(ext_idx) else {
-            return Err(TurnOutcome::fault(FAULT_BAD_INSN));
-        };
-        let resolved_target = if let Some(cs) = env.code_server {
-            let mod_ep = cs.module_epoch_of(ext.mod_atom);
-            let ic = &env.module.export_ics[ext.export_ic_idx as usize];
-            if let Some(hit) = ic.probe(mod_ep) {
-                if let Some(m) = cs.get_by_id(hit.0) {
-                    let rx = m
-                        .module_rx_entry_ptr
-                        .load(core::sync::atomic::Ordering::Acquire);
-                    if rx != 0 && ic.target_rx_ptr.load(core::sync::atomic::Ordering::Relaxed) == 0
-                    {
-                        ic.populate_with_rx(mod_ep, hit.0, hit.1, rx);
+    let res = with_synced_env(
+        actor,
+        ctx,
+        |env, kctx| -> Result<Option<usize>, TurnOutcome> {
+            let Some(&ext) = env.module.ext_calls.get(ext_idx) else {
+                return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+            };
+            let is_native_bif =
+                dreamvm_core_exec::beam_ops::is_ext_call_native_bif(env.module, &ext, env.atoms);
+
+            let resolved_target = if is_native_bif {
+                None
+            } else if let Some(cs) = env.code_server {
+                let mod_ep = cs.module_epoch_of(ext.mod_atom);
+                let ic = &env.module.export_ics[ext.export_ic_idx as usize];
+                if let Some(hit) = ic.probe(mod_ep) {
+                    if let Some(m) = cs.get_by_id(hit.0) {
+                        let rx = m
+                            .module_rx_entry_ptr
+                            .load(core::sync::atomic::Ordering::Acquire);
+                        if rx != 0
+                            && ic.target_rx_ptr.load(core::sync::atomic::Ordering::Relaxed) == 0
+                        {
+                            ic.populate_with_rx(mod_ep, hit.0, hit.1, rx);
+                        }
                     }
+                    Some(hit)
+                } else if cs.has_pending_on_load(ext.mod_atom) {
+                    match cs.resolve_export_for_caller(
+                        env.self_pid,
+                        ext.mod_atom,
+                        ext.fun_atom,
+                        ext.arity,
+                    ) {
+                        ExportLookup::Resolved { mod_id, entry_pc } => Some((mod_id, entry_pc)),
+                        ExportLookup::ParkOnLoadPending => {
+                            *env.pc = pc as u32;
+                            *env.reductions_left = 0;
+                            return Err(TurnOutcome {
+                                kind: TurnKind::Trap,
+                                payload: pack_on_load_trap_payload(ext.mod_atom),
+                            });
+                        }
+                        ExportLookup::Undef => None,
+                    }
+                } else if let Some((target_id, entry_pc)) =
+                    cs.resolve_export(ext.mod_atom, ext.fun_atom, ext.arity)
+                {
+                    let rx_ptr = cs
+                        .get_by_id(target_id)
+                        .map(|m| {
+                            m.module_rx_entry_ptr
+                                .load(core::sync::atomic::Ordering::Acquire)
+                        })
+                        .unwrap_or(0);
+                    ic.populate_with_rx(mod_ep, target_id, entry_pc, rx_ptr);
+                    Some((target_id, entry_pc))
+                } else {
+                    None
                 }
-                Some(hit)
-            } else if cs.has_pending_on_load(ext.mod_atom) {
-                match cs.resolve_export_for_caller(
-                    env.self_pid,
+            } else if ext.mod_atom == env.module.name_atom {
+                env.module
+                    .find_export(ext.fun_atom, ext.arity)
+                    .map(|entry_pc| (*env.active_mod_id, entry_pc))
+            } else {
+                None
+            };
+
+            if let Some((target_mod_id, entry_pc)) = resolved_target {
+                if !is_tail {
+                    env.call_frames.push(CallFrame {
+                        caller_mod_id: *env.active_mod_id,
+                        ret_pc: (pc + 1) as u32,
+                        saved_base: env.saved_words.len() as u32,
+                        ret_dst: CALL_FRAME_BEAM_MARKER,
+                        saved_count: 0,
+                    });
+                }
+                if target_mod_id != *env.active_mod_id
+                    && let Some(cs) = env.code_server
+                    && let Some(next_mod) = cs.get_by_id(target_mod_id)
+                {
+                    env.module = next_mod;
+                    *env.active_mod_id = target_mod_id;
+                }
+                *env.reductions_left = env.reductions_left.saturating_sub(1);
+                Ok(Some(entry_pc as usize))
+            } else {
+                let bif_ic = env.module.bif_ics.get(ext.bif_ic_idx as usize);
+                let mut reds = *env.reductions_left;
+                let r = dispatch_mfa_with_ic_kernel(
+                    env,
+                    pc,
+                    &mut reds,
                     ext.mod_atom,
                     ext.fun_atom,
                     ext.arity,
-                ) {
-                    ExportLookup::Resolved { mod_id, entry_pc } => Some((mod_id, entry_pc)),
-                    ExportLookup::ParkOnLoadPending => {
-                        *env.pc = pc as u32;
-                        *env.reductions_left = 0;
-                        return Err(TurnOutcome {
-                            kind: TurnKind::Trap,
-                            payload: pack_on_load_trap_payload(ext.mod_atom),
-                        });
-                    }
-                    ExportLookup::Undef => None,
-                }
-            } else if let Some((target_id, entry_pc)) =
-                cs.resolve_export(ext.mod_atom, ext.fun_atom, ext.arity)
-            {
-                let rx_ptr = cs
-                    .get_by_id(target_id)
-                    .map(|m| {
-                        m.module_rx_entry_ptr
-                            .load(core::sync::atomic::Ordering::Acquire)
-                    })
-                    .unwrap_or(0);
-                ic.populate_with_rx(mod_ep, target_id, entry_pc, rx_ptr);
-                Some((target_id, entry_pc))
-            } else {
-                None
+                    is_tail,
+                    bif_ic,
+                    kctx,
+                );
+                *env.reductions_left = reds;
+                r
             }
-        } else if ext.mod_atom == env.module.name_atom {
-            env.module
-                .find_export(ext.fun_atom, ext.arity)
-                .map(|entry_pc| (*env.active_mod_id, entry_pc))
-        } else {
-            None
-        };
-
-        if let Some((target_mod_id, entry_pc)) = resolved_target {
-            if !is_tail {
-                env.call_frames.push(CallFrame {
-                    caller_mod_id: *env.active_mod_id,
-                    ret_pc: (pc + 1) as u32,
-                    saved_base: env.saved_words.len() as u32,
-                    ret_dst: CALL_FRAME_BEAM_MARKER,
-                    saved_count: 0,
-                });
-            }
-            if target_mod_id != *env.active_mod_id
-                && let Some(cs) = env.code_server
-                && let Some(next_mod) = cs.get_by_id(target_mod_id)
-            {
-                env.module = next_mod;
-                *env.active_mod_id = target_mod_id;
-            }
-            *env.reductions_left = env.reductions_left.saturating_sub(1);
-            Ok(Some(entry_pc as usize))
-        } else {
-            let bif_ic = env.module.bif_ics.get(ext.bif_ic_idx as usize);
-            let mut reds = *env.reductions_left;
-            let r = dispatch_mfa_with_ic(
-                env,
-                pc,
-                &mut reds,
-                ext.mod_atom,
-                ext.fun_atom,
-                ext.arity,
-                is_tail,
-                bif_ic,
-            );
-            *env.reductions_left = reds;
-            r
-        }
-    });
+        },
+    );
 
     match res {
         Ok(Some(next_pc)) => {
@@ -706,18 +793,18 @@ pub extern "C" fn rt_call_bif_site(
 ) -> u64 {
     let pc = current_pc as usize;
     let entry_mod_id = ctx.active_mod_id;
-    let outcome = with_synced_env(actor, ctx, |env| {
+    let outcome = with_synced_env(actor, ctx, |env, kctx| {
         let Some(&site) = env.module.bif_sites.get(site_idx as usize) else {
             return Err(Err(TurnOutcome::fault(FAULT_BAD_INSN)));
         };
-        match eval_bif_site(env, &site) {
+        match eval_bif_site_with_kernel(env, &site, kctx) {
             Ok(val) => Ok(val),
             Err(reason_word) => {
                 if site.fail_pc != NO_FAIL_PC {
                     Err(Ok(usize::MAX))
                 } else {
                     let reds = *env.reductions_left;
-                    Err(raise_beam_error(env, pc, reds, ATOM_ERROR, reason_word))
+                    Err(raise_bif_site_error(env, pc, reds, &site, reason_word))
                 }
             }
         }
@@ -753,7 +840,7 @@ pub extern "C" fn rt_body_binop(
         _ => Opcode::BBsr,
     };
     let entry_mod_id = ctx.active_mod_id;
-    let res = with_synced_env(actor, ctx, |env| {
+    let res = with_synced_env(actor, ctx, |env, _| {
         let lhs = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
         let rhs = read_op16(env.regs, env.saved_words, env.module, insn.op_c16());
         match eval_body_binop(env, code, lhs, rhs) {
@@ -792,7 +879,7 @@ pub extern "C" fn rt_body_unop(
         Opcode::BBnot
     };
     let entry_mod_id = ctx.active_mod_id;
-    let res = with_synced_env(actor, ctx, |env| {
+    let res = with_synced_env(actor, ctx, |env, _| {
         let arg = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
         match eval_body_unop(env, code, arg) {
             Ok(val) => Ok(val),
@@ -823,7 +910,7 @@ pub extern "C" fn rt_cmp_or_test(
 ) -> u64 {
     let op_byte = op_byte_u64 as u8;
     let insn = Insn(insn_raw);
-    let pass = with_synced_env(actor, ctx, |env| match op_byte {
+    let pass = with_synced_env(actor, ctx, |env, _| match op_byte {
         x if x == Opcode::BIsType as u8 => {
             let Some(kind) = TypeTestKind::from_u8(insn.flags_u8()) else {
                 return false;
@@ -887,7 +974,7 @@ pub extern "C" fn rt_select_jump(
     let is_tuple_arity = (packed_kind_and_idx >> 32) != 0;
     let jt_idx = (packed_kind_and_idx & 0xFFFF_FFFF) as usize;
     let val = RawWord(val_raw);
-    let target_opt = with_synced_env(actor, ctx, |env| {
+    let target_opt = with_synced_env(actor, ctx, |env, _| {
         let jt = env.module.jump_tables.get(jt_idx)?;
         if is_tuple_arity {
             Some(match tuple_arity_of(env.heap, val) {
@@ -915,7 +1002,7 @@ pub extern "C" fn rt_raise_clause(
     let pc = (packed_op_and_pc >> 32) as usize;
     let insn = Insn(insn_raw);
     let entry_mod_id = ctx.active_mod_id;
-    let unwind_res = with_synced_env(actor, ctx, |env| {
+    let unwind_res = with_synced_env(actor, ctx, |env, _| {
         let reds = *env.reductions_left;
         let reason = match op_byte {
             x if x == Opcode::BFuncInfo as u8 => RawWord::atom(ATOM_FUNCTION_CLAUSE),
@@ -964,7 +1051,7 @@ pub extern "C" fn rt_exec_complex(
     let insn = Insn(insn_raw);
     let entry_mod_id = ctx.active_mod_id;
 
-    let step = with_synced_env(actor, ctx, |env| -> Result<usize, TurnOutcome> {
+    let step = with_synced_env(actor, ctx, |env, kctx| -> Result<usize, TurnOutcome> {
         let mut reds = *env.reductions_left;
         match insn.op_byte() {
             x if x == Opcode::BPutTuple as u8 => {
@@ -1022,7 +1109,8 @@ pub extern "C" fn rt_exec_complex(
             x if x == Opcode::BCallFun as u8 => {
                 let call_arity = insn.flags_u8();
                 let fun_w = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
-                let r = exec_call_fun(env, pc, &mut reds, call_arity, fun_w, false)?;
+                let r =
+                    exec_call_fun_with_kernel(env, pc, &mut reds, call_arity, fun_w, false, kctx)?;
                 *env.reductions_left = reds;
                 Ok(r.unwrap_or(pc + 1))
             }
@@ -1034,8 +1122,16 @@ pub extern "C" fn rt_exec_complex(
                 let (Some(m_atom), Some(f_atom)) = (mod_w.as_atom(), fun_w.as_atom()) else {
                     return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
                 };
-                let r =
-                    dispatch_mfa_dynamic(env, pc, &mut reds, m_atom, f_atom, arity as u8, is_tail)?;
+                let r = dispatch_mfa_dynamic_with_kernel(
+                    env,
+                    pc,
+                    &mut reds,
+                    m_atom,
+                    f_atom,
+                    arity as u8,
+                    is_tail,
+                    kctx,
+                )?;
                 *env.reductions_left = reds;
                 Ok(r.unwrap_or(pc + 1))
             }
@@ -1111,24 +1207,30 @@ pub extern "C" fn rt_exec_complex(
             x if x == Opcode::BRaise as u8 => {
                 let trace = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
                 let reason = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
-                let class_atom = extract_trace_class(env.heap, trace).unwrap_or(ATOM_ERROR);
+                let class_atom = extract_trace_class(env.heap, trace)
+                    .or_else(|| {
+                        env.regs[0]
+                            .as_atom()
+                            .filter(|&a| matches!(a, ATOM_ERROR | ATOM_THROW | ATOM_EXIT))
+                    })
+                    .unwrap_or(ATOM_ERROR);
                 raise_or_unwind(env, pc, reds, class_atom, reason, Some(trace))
             }
             x if x == Opcode::BRawRaise as u8 => {
                 let class_w = env.regs[0];
                 let reason = env.regs[1];
-                let trace = env.regs[2];
-                let Some(class_atom) = class_w.as_atom() else {
-                    env.regs[0] = RawWord::atom(ATOM_BADARG);
-                    return Ok(pc + 1);
-                };
-                if unpack_proper_list(env.heap, trace).is_none()
-                    && extract_trace_class(env.heap, trace).is_none()
+                let stack = env.regs[2];
+                let valid_class = class_w
+                    .as_atom()
+                    .filter(|&a| matches!(a, ATOM_ERROR | ATOM_THROW | ATOM_EXIT));
+                if let Some(class_atom) = valid_class
+                    && eval_type_test(env.heap, TypeTestKind::List, stack)
                 {
+                    raise_or_unwind(env, pc, reds, class_atom, reason, Some(stack))
+                } else {
                     env.regs[0] = RawWord::atom(ATOM_BADARG);
-                    return Ok(pc + 1);
+                    Ok(pc + 1)
                 }
-                raise_or_unwind(env, pc, reds, class_atom, reason, Some(trace))
             }
             x if x == Opcode::BBuildStacktrace as u8 => {
                 env.regs[0] = extract_symbolic_trace(env.heap, env.regs[0]);
@@ -1215,14 +1317,16 @@ pub extern "C" fn rt_exec_complex(
             x if x == Opcode::BBeamSend as u8 => {
                 let dst_pid = env.regs[0];
                 let msg = env.regs[1];
-                env.outbox.push(OutboundMsg {
-                    from_pid: env.self_pid,
-                    target_pid: dst_pid,
-                    payload: msg,
-                });
-                env.regs[0] = msg;
-                *env.reductions_left = reds.saturating_sub(1);
-                Ok(pc + 1)
+                match emit_beam_send(env, kctx, dst_pid, msg) {
+                    Ok(()) => {
+                        env.regs[0] = msg;
+                        *env.reductions_left = reds.saturating_sub(1);
+                        Ok(pc + 1)
+                    }
+                    Err(atom_err) => {
+                        raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(atom_err))
+                    }
+                }
             }
             x if x == Opcode::BLoopRec as u8 => {
                 if let Some(msg) = env.mailbox.peek_at_cursor(*env.msg_head, env.save_cursor) {
@@ -1238,7 +1342,11 @@ pub extern "C" fn rt_exec_complex(
                 Ok(insn.imm_u32() as usize)
             }
             x if x == Opcode::BRemoveMessage as u8 => {
-                env.mailbox.remove_at_cursor(env.msg_head, env.save_cursor);
+                env.mailbox.remove_at_cursor_with_prio(
+                    env.msg_head,
+                    env.save_cursor,
+                    env.prio_save_cursor,
+                );
                 Ok(pc + 1)
             }
             x if x == Opcode::BWait as u8 => {
@@ -1246,21 +1354,29 @@ pub extern "C" fn rt_exec_complex(
                 Err(TurnOutcome::WAITING_RECV)
             }
             x if x == Opcode::BWaitTimeout as u8 => {
+                if env
+                    .mailbox
+                    .peek_at_cursor(*env.msg_head, env.save_cursor)
+                    .is_some()
+                {
+                    return Ok(insn.imm_u32() as usize);
+                }
                 let t_val = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
                 if t_val == RawWord::atom(ATOM_INFINITY) {
                     *env.pc = insn.imm_u32();
                     return Err(TurnOutcome::WAITING_RECV);
                 }
-                let Some(ms) = t_val.as_small() else {
-                    return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
+                let tv_err = env.atoms.map_or(ATOM_BADARG, |a| a.intern("timeout_value"));
+                let Some(ms) = t_val
+                    .as_small()
+                    .filter(|&n| (0..=u32::MAX as i64).contains(&n))
+                else {
+                    return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(tv_err));
                 };
-                if ms < 0 {
-                    return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
-                }
                 if ms == 0 {
                     Ok(pc + 1)
                 } else {
-                    *env.pc = insn.imm_u32();
+                    *env.pc = pc as u32;
                     let tok = env.timer_wheel.schedule(ms as u64, env.self_pid.0);
                     Err(TurnOutcome::waiting_timer(tok.0))
                 }
@@ -1390,6 +1506,13 @@ pub extern "C" fn rt_exec_complex(
                 exec_beam_bs_create_bin(env, pc, reds, insn.imm_u32() as usize)
             }
             x if x == Opcode::BBsInitWritable as u8 => exec_beam_bs_init_writable(env, pc),
+            x if x == Opcode::BRecvMarker as u8 => {
+                exec_recv_marker(env, insn);
+                Ok(pc + 1)
+            }
+            x if x == Opcode::BNativeRecord as u8 => {
+                exec_native_record(env, pc, reds, insn.imm_u32() as usize)
+            }
             x if x == Opcode::BUnimplemented as u8 => {
                 Err(TurnOutcome::fault(FAULT_UNIMPLEMENTED_BEAM_OP))
             }
