@@ -257,7 +257,7 @@ pub fn term_cmp_erlang<'a, 'turn>(
 }
 
 /// OTP map-key order (`Integer < Float` instead of numeric coercion!).
-fn map_key_cmp<'a, 'turn>(
+pub fn map_key_cmp<'a, 'turn>(
     read: &'a TurnRead<'a, 'turn>,
     atoms: Option<&AtomTable>,
     a: RawWord,
@@ -492,5 +492,80 @@ fn collect_hamt_rec(read: &TurnRead<'_, '_>, node: RawWord, out: &mut Vec<(RawWo
         } else {
             collect_hamt_rec(read, c, out);
         }
+    }
+}
+
+/// Exact-equality (`=:=`) map lookup supporting `FlatMap`, 32-way `HAMT`, and compound keys.
+pub fn map_get_general<'a, 'turn>(
+    read: &'a TurnRead<'a, 'turn>,
+    map: RawWord,
+    key: RawWord,
+    ic_slot: Option<&mut u32>,
+) -> Result<Option<RawWord>, crate::region::HeapErr> {
+    use crate::flatmap::map_get_atom;
+    use crate::hamt::hamt_get;
+    use crate::region::HeapErr;
+
+    if map.tag() != TAG_BOXED {
+        return Err(HeapErr::BadMap);
+    }
+    let s = read.space_slice(map.0);
+    let idx = map.ptr_index();
+    let Some(&hdr) = s.get(idx) else {
+        return Err(HeapErr::BadMap);
+    };
+    let sub = hdr.0 & HDR_SUBTAG_MASK;
+    match sub {
+        HDR_FLATMAP => {
+            if let (Some(atom_idx), Some(slot)) = (key.as_atom(), ic_slot)
+                && let Some(bw) = map_get_atom(
+                    read,
+                    BrandWord::from_raw_unchecked_brand(map),
+                    atom_idx,
+                    slot,
+                )
+            {
+                return Ok(Some(bw.raw()));
+            }
+            let arity = RawWord::header_payload(hdr.0);
+            if arity == 0 {
+                return Ok(None);
+            }
+            let Some(&kt_word) = s.get(idx + 1) else {
+                return Err(HeapErr::BadMap);
+            };
+            let ks_slice = read.space_slice(kt_word.0);
+            let kt_idx = kt_word.ptr_index();
+            let (Some(keys), Some(vals)) = (
+                ks_slice.get(kt_idx + 1..kt_idx + 1 + arity),
+                s.get(idx + 2..idx + 2 + arity),
+            ) else {
+                return Err(HeapErr::BadMap);
+            };
+            for (&k, &v) in keys.iter().zip(vals.iter()) {
+                if term_eq_exact(read, k, key) {
+                    return Ok(Some(v));
+                }
+            }
+            Ok(None)
+        }
+        HDR_HAMT_NODE => {
+            if !key.is_direct_ptr() {
+                return Ok(hamt_get(
+                    read,
+                    BrandWord::from_raw_unchecked_brand(map),
+                    BrandWord::from_raw_unchecked_brand(key),
+                )
+                .map(|bw| bw.raw()));
+            }
+            let pairs = collect_map_pairs(read, map);
+            for (k, v) in pairs {
+                if term_eq_exact(read, k, key) {
+                    return Ok(Some(v));
+                }
+            }
+            Ok(None)
+        }
+        _ => Err(HeapErr::BadMap),
     }
 }

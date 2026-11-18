@@ -13,30 +13,34 @@ use dreamvm_core_bif::{
     bif_byte_size, bif_element, bif_hd, bif_map_get, bif_map_put, bif_tl, bif_update_map_exact,
 };
 use dreamvm_core_code::{
-    BifSiteDesc, CALL_FRAME_BEAM_MARKER, CallFrame, CatchFrame, CodeModule, CodeServer,
+    CALL_FRAME_BEAM_MARKER, CallFrame, CatchFrame, CatchKind, CodeModule, CodeServer,
     FAULT_BAD_ARITH, FAULT_BAD_BS_MATCH, FAULT_BAD_CALL_FRAME, FAULT_BAD_INSN,
     FAULT_BAD_JUMP_TABLE, FAULT_BAD_LITERAL, FAULT_BAD_MAP_GET, FAULT_BAD_PC, FAULT_BAD_TUPLE_ELEM,
-    FAULT_UNIMPLEMENTED_BEAM_OP, Insn, NO_FAIL_PC, NUM_X_REGS, Op16, Opcode, Reg16, TypeTestKind,
-    WAIT_FOREVER_MS,
+    FAULT_UNIMPLEMENTED_BEAM_OP, Insn, NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS, Opcode, Reg16,
+    TypeTestKind, WAIT_FOREVER_MS,
 };
 use dreamvm_core_heap::flatmap::map_get_atom;
 use dreamvm_core_heap::{OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_BADMATCH, ATOM_BADRECORD, ATOM_CASE_CLAUSE, ATOM_ERROR, ATOM_FUNCTION_CLAUSE,
-    ATOM_IF_CLAUSE, ATOM_INFINITY, ATOM_TRY_CLAUSE, ATOM_UNDEF, AtomTable, HDR_SUBTAG_MASK,
-    HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
+    ATOM_BADARG, ATOM_BADARITH, ATOM_BADMATCH, ATOM_BADRECORD, ATOM_CASE_CLAUSE, ATOM_ERROR,
+    ATOM_EXIT, ATOM_FUNCTION_CLAUSE, ATOM_IF_CLAUSE, ATOM_INFINITY, ATOM_THROW, ATOM_TRY_CLAUSE,
+    AtomTable, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_CONS, TAG_MASK, TAG_SMALL,
+    TAG_TUPLE,
 };
 
 use crate::beam_ops::{
-    alloc_tuple_gc, check_tagged_tuple, cmp_terms, eq_arith, eq_exact, eval_bif_site,
-    eval_body_binop, eval_body_unop, eval_is_function2, eval_type_test, raise_beam_error,
-    read_op16, read_reg16, tuple_arity_of, write_reg16,
+    alloc_float_gc, alloc_tuple_gc, check_tagged_tuple, cmp_terms, dispatch_mfa_dynamic, eq_arith,
+    eq_exact, eval_bif_site, eval_body_binop, eval_body_unop, eval_is_function2, eval_type_test,
+    exec_call_fun, exec_catch_end, exec_get_map_elements, exec_has_map_fields, exec_make_fun3,
+    exec_put_map, extract_symbolic_trace, extract_trace_class, raise_beam_error, raise_or_unwind,
+    read_exact_f64, read_num_as_f64, read_op16, read_reg16, tuple_arity_of, write_reg16,
 };
 
 /// Mutable state view passed into `run_turn`.
 pub struct InterpTurnEnv<'a, 'code> {
     pub self_pid: RawWord,
     pub regs: &'a mut [RawWord; NUM_X_REGS],
+    pub fregs: &'a mut [f64; NUM_F_REGS],
     pub pc: &'a mut u32,
     pub reductions_left: &'a mut u32,
     pub msg_head: &'a mut u32,
@@ -766,56 +770,18 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                     reds = reds.saturating_sub(1);
                     pc = entry_pc as usize;
                 } else {
-                    // Fallback to built-in `erlang:*` BIF call with `X[0..arity]` -> `X[0]`.
-                    let synth_site = BifSiteDesc {
-                        mod_atom: ext.mod_atom,
-                        fun_atom: ext.fun_atom,
-                        arity: ext.arity,
-                        live: ext.arity,
-                        dst: Reg16::x(0),
-                        fail_pc: NO_FAIL_PC,
-                        args: [Op16::x_reg(0), Op16::x_reg(1), Op16::x_reg(2)],
-                        bif_ic_idx: ext.bif_ic_idx,
-                    };
-                    reds = reds.saturating_sub(1);
-                    match eval_bif_site(env, &synth_site) {
-                        Ok(val) => {
-                            env.regs[0] = val;
-                            if is_tail {
-                                if let Some(frame) = env.call_frames.pop() {
-                                    if frame.caller_mod_id != *env.active_mod_id
-                                        && let Some(cs) = env.code_server
-                                        && let Some(caller_mod) = cs.get_by_id(frame.caller_mod_id)
-                                    {
-                                        env.module = caller_mod;
-                                        *env.active_mod_id = frame.caller_mod_id;
-                                    }
-                                    pc = frame.ret_pc as usize;
-                                } else {
-                                    *env.pc = pc as u32;
-                                    *env.reductions_left = reds;
-                                    return TurnOutcome::completed(val);
-                                }
-                            } else {
-                                pc += 1;
-                            }
-                        }
-                        Err(reason_atom) => {
-                            let reason = if reason_atom == ATOM_BADARG {
-                                // Check whether `M:F/A` was actually an undefined external function!
-                                let is_erlang =
-                                    env.atoms.and_then(|t| t.resolve(ext.mod_atom)).as_deref()
-                                        == Some("erlang");
-                                if !is_erlang {
-                                    RawWord::atom(ATOM_UNDEF)
-                                } else {
-                                    RawWord::atom(reason_atom)
-                                }
-                            } else {
-                                RawWord::atom(reason_atom)
-                            };
-                            return raise_beam_error(env, pc, reds, ATOM_ERROR, reason);
-                        }
+                    match dispatch_mfa_dynamic(
+                        env,
+                        pc,
+                        &mut reds,
+                        ext.mod_atom,
+                        ext.fun_atom,
+                        ext.arity,
+                        is_tail,
+                    ) {
+                        Ok(Some(next_pc)) => pc = next_pc,
+                        Ok(None) => pc += 1,
+                        Err(out) => return out,
                     }
                 }
             }
@@ -968,7 +934,11 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                     })
                     .flatten();
                 let Some((h, t)) = pair else {
-                    return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
+                    match raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG)) {
+                        Ok(next_pc) => pc = next_pc,
+                        Err(out) => return out,
+                    }
+                    continue;
                 };
                 write_reg16(env.regs, env.saved_words, insn.reg_b16(), h);
                 write_reg16(env.regs, env.saved_words, insn.reg_c16(), t);
@@ -981,7 +951,11 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                     .with_turn_read(src, |read, bw| read.as_cons(bw).map(|(h, _)| h.raw()))
                     .flatten();
                 let Some(h) = hd else {
-                    return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
+                    match raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG)) {
+                        Ok(next_pc) => pc = next_pc,
+                        Err(out) => return out,
+                    }
+                    continue;
                 };
                 write_reg16(env.regs, env.saved_words, insn.reg_a16(), h);
                 pc += 1;
@@ -993,7 +967,11 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                     .with_turn_read(src, |read, bw| read.as_cons(bw).map(|(_, t)| t.raw()))
                     .flatten();
                 let Some(t) = tl else {
-                    return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
+                    match raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG)) {
+                        Ok(next_pc) => pc = next_pc,
+                        Err(out) => return out,
+                    }
+                    continue;
                 };
                 write_reg16(env.regs, env.saved_words, insn.reg_a16(), t);
                 pc += 1;
@@ -1063,7 +1041,11 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                     })
                     .flatten();
                 let Some(mut elems) = orig_elems else {
-                    return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
+                    match raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG)) {
+                        Ok(next_pc) => pc = next_pc,
+                        Err(out) => return out,
+                    }
+                    continue;
                 };
                 for &(offset_1based, val_op) in &*desc.updates {
                     if let Some(pos0) = (offset_1based as usize).checked_sub(1)
@@ -1098,13 +1080,16 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                         pc += 1;
                     }
                     Err(reason_atom) => {
-                        return raise_beam_error(
+                        match raise_beam_error(
                             env,
                             pc,
                             reds,
                             ATOM_ERROR,
                             RawWord::atom(reason_atom),
-                        );
+                        ) {
+                            Ok(next_pc) => pc = next_pc,
+                            Err(out) => return out,
+                        }
                     }
                 }
             }
@@ -1122,13 +1107,16 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                         pc += 1;
                     }
                     Err(reason_atom) => {
-                        return raise_beam_error(
+                        match raise_beam_error(
                             env,
                             pc,
                             reds,
                             ATOM_ERROR,
                             RawWord::atom(reason_atom),
-                        );
+                        ) {
+                            Ok(next_pc) => pc = next_pc,
+                            Err(out) => return out,
+                        }
                     }
                 }
             }
@@ -1145,28 +1133,37 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                         if site.fail_pc != NO_FAIL_PC {
                             pc = site.fail_pc as usize;
                         } else {
-                            return raise_beam_error(
+                            match raise_beam_error(
                                 env,
                                 pc,
                                 reds,
                                 ATOM_ERROR,
                                 RawWord::atom(reason_atom),
-                            );
+                            ) {
+                                Ok(next_pc) => pc = next_pc,
+                                Err(out) => return out,
+                            }
                         }
                     }
                 }
             }
             x if x == Opcode::BFuncInfo as u8 => {
-                return raise_beam_error(
+                match raise_beam_error(
                     env,
                     pc,
                     reds,
                     ATOM_ERROR,
                     RawWord::atom(ATOM_FUNCTION_CLAUSE),
-                );
+                ) {
+                    Ok(next_pc) => pc = next_pc,
+                    Err(out) => return out,
+                }
             }
             x if x == Opcode::BIfEnd as u8 => {
-                return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_IF_CLAUSE));
+                match raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_IF_CLAUSE)) {
+                    Ok(next_pc) => pc = next_pc,
+                    Err(out) => return out,
+                }
             }
             x if x == Opcode::BBadmatch as u8
                 || x == Opcode::BCaseEnd as u8
@@ -1184,7 +1181,255 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                 };
                 let val = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
                 let reason = alloc_tuple_gc(env, &[RawWord::atom(tag_atom), val]);
-                return raise_beam_error(env, pc, reds, ATOM_ERROR, reason);
+                match raise_beam_error(env, pc, reds, ATOM_ERROR, reason) {
+                    Ok(next_pc) => pc = next_pc,
+                    Err(out) => return out,
+                }
+            }
+            // --- Closures, Maps, Exceptions, and Floats (`0x73..=0x89`) ---
+            x if x == Opcode::BMakeFun3 as u8 => {
+                if !exec_make_fun3(env, insn.reg_a16(), insn.imm_u32() as usize) {
+                    return TurnOutcome::fault(FAULT_BAD_INSN);
+                }
+                pc += 1;
+            }
+            x if x == Opcode::BCallFun as u8 => {
+                let arity = insn.flags_u8();
+                let fun_word = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
+                match exec_call_fun(env, pc, &mut reds, arity, fun_word, false) {
+                    Ok(Some(next_pc)) => pc = next_pc,
+                    Ok(None) => pc += 1,
+                    Err(out) => return out,
+                }
+            }
+            x if x == Opcode::BApply as u8 => {
+                let arity = insn.flags_u8();
+                let is_tail = insn.a16() != 0;
+                let a_idx = arity as usize;
+                let m_opt = env.regs.get(a_idx).and_then(|w| w.as_atom());
+                let f_opt = env.regs.get(a_idx + 1).and_then(|w| w.as_atom());
+                let (Some(m_atom), Some(f_atom)) = (m_opt, f_opt) else {
+                    match raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG)) {
+                        Ok(next_pc) => pc = next_pc,
+                        Err(out) => return out,
+                    }
+                    continue;
+                };
+                match dispatch_mfa_dynamic(env, pc, &mut reds, m_atom, f_atom, arity, is_tail) {
+                    Ok(Some(next_pc)) => pc = next_pc,
+                    Ok(None) => pc += 1,
+                    Err(out) => return out,
+                }
+            }
+            x if x == Opcode::BPutMapAssoc as u8 || x == Opcode::BPutMapExact as u8 => {
+                let is_exact = x == Opcode::BPutMapExact as u8;
+                match exec_put_map(
+                    env,
+                    pc,
+                    reds,
+                    is_exact,
+                    insn.reg_a16(),
+                    insn.imm_u32() as usize,
+                ) {
+                    Ok(next_pc) => pc = next_pc,
+                    Err(out) => return out,
+                }
+            }
+            x if x == Opcode::BGetMapElements as u8 => {
+                let Some(desc) = env.module.map_ops.get(insn.imm_u32() as usize) else {
+                    return TurnOutcome::fault(FAULT_BAD_INSN);
+                };
+                match exec_get_map_elements(env, insn.op_a16(), desc) {
+                    Some(usize::MAX) => pc += 1,
+                    Some(fail_pc) => pc = fail_pc,
+                    None => return TurnOutcome::fault(FAULT_BAD_MAP_GET),
+                }
+            }
+            x if x == Opcode::BHasMapFields as u8 => {
+                let Some(desc) = env.module.map_ops.get(insn.imm_u32() as usize) else {
+                    return TurnOutcome::fault(FAULT_BAD_INSN);
+                };
+                let fail_pc = desc.fail_pc as usize;
+                if exec_has_map_fields(env, insn.op_a16(), desc) {
+                    pc += 1;
+                } else {
+                    pc = fail_pc;
+                }
+            }
+            x if x == Opcode::BCatch as u8 || x == Opcode::BTry as u8 => {
+                let y_idx = insn.a16();
+                let handler_pc = insn.imm_u32();
+                let kind = if x == Opcode::BCatch as u8 {
+                    CatchKind::LegacyCatch
+                } else {
+                    CatchKind::StructuredTry
+                };
+                env.catch_frames.push(CatchFrame {
+                    kind,
+                    mod_id: *env.active_mod_id,
+                    handler_pc,
+                    call_depth: env.call_frames.len() as u32,
+                    y_stack_depth: env.saved_words.len() as u32,
+                });
+                write_reg16(env.regs, env.saved_words, Reg16::y(y_idx), RawWord::nil());
+                pc += 1;
+            }
+            x if x == Opcode::BCatchEnd as u8 => {
+                exec_catch_end(env, insn.a16());
+                pc += 1;
+            }
+            x if x == Opcode::BTryEnd as u8 => {
+                let _ = env.catch_frames.pop();
+                write_reg16(
+                    env.regs,
+                    env.saved_words,
+                    Reg16::y(insn.a16()),
+                    RawWord::nil(),
+                );
+                pc += 1;
+            }
+            x if x == Opcode::BTryCase as u8 => {
+                let _ = env.catch_frames.pop();
+                write_reg16(
+                    env.regs,
+                    env.saved_words,
+                    Reg16::y(insn.a16()),
+                    RawWord::nil(),
+                );
+                env.regs[0] = env.regs[3];
+                pc += 1;
+            }
+            x if x == Opcode::BRaise as u8 => {
+                let trace = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
+                let reason = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
+                let class_atom = extract_trace_class(env.heap, trace)
+                    .or_else(|| {
+                        env.regs[0]
+                            .as_atom()
+                            .filter(|&a| matches!(a, ATOM_ERROR | ATOM_THROW | ATOM_EXIT))
+                    })
+                    .unwrap_or(ATOM_ERROR);
+                match raise_or_unwind(env, pc, reds, class_atom, reason, Some(trace)) {
+                    Ok(next_pc) => pc = next_pc,
+                    Err(out) => return out,
+                }
+            }
+            x if x == Opcode::BRawRaise as u8 => {
+                let class_w = env.regs[0];
+                let reason = env.regs[1];
+                let stack = env.regs[2];
+                let valid_class = class_w
+                    .as_atom()
+                    .filter(|&a| matches!(a, ATOM_ERROR | ATOM_THROW | ATOM_EXIT));
+                if let Some(class_atom) = valid_class
+                    && eval_type_test(env.heap, TypeTestKind::List, stack)
+                {
+                    match raise_or_unwind(env, pc, reds, class_atom, reason, Some(stack)) {
+                        Ok(next_pc) => pc = next_pc,
+                        Err(out) => return out,
+                    }
+                } else {
+                    env.regs[0] = RawWord::atom(ATOM_BADARG);
+                    pc += 1;
+                }
+            }
+            x if x == Opcode::BBuildStacktrace as u8 => {
+                env.regs[0] = extract_symbolic_trace(env.heap, env.regs[0]);
+                pc += 1;
+            }
+            x if x == Opcode::BFconv as u8 => {
+                let dst_fr = (insn.a16() as usize) & (NUM_F_REGS - 1);
+                let src = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
+                match read_num_as_f64(env.heap, src) {
+                    Some(v) => {
+                        env.fregs[dst_fr] = v;
+                        pc += 1;
+                    }
+                    None => match raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARITH),
+                    ) {
+                        Ok(next_pc) => pc = next_pc,
+                        Err(out) => return out,
+                    },
+                }
+            }
+            x if x == Opcode::BFload as u8 => {
+                let dst_fr = (insn.a16() as usize) & (NUM_F_REGS - 1);
+                let src = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
+                match read_exact_f64(env.heap, src) {
+                    Some(v) => {
+                        env.fregs[dst_fr] = v;
+                        pc += 1;
+                    }
+                    None => match raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARITH),
+                    ) {
+                        Ok(next_pc) => pc = next_pc,
+                        Err(out) => return out,
+                    },
+                }
+            }
+            x if x == Opcode::BFstore as u8 => {
+                let dst = insn.reg_a16();
+                let src_fr = (insn.b16() as usize) & (NUM_F_REGS - 1);
+                let boxed = alloc_float_gc(env, env.fregs[src_fr]);
+                write_reg16(env.regs, env.saved_words, dst, boxed);
+                pc += 1;
+            }
+            x if x == Opcode::BFadd as u8
+                || x == Opcode::BFsub as u8
+                || x == Opcode::BFmul as u8
+                || x == Opcode::BFdiv as u8 =>
+            {
+                let dst_fr = (insn.flags_u8() as usize) & (NUM_F_REGS - 1);
+                let packed = insn.a16();
+                let fa = env.fregs[((packed >> 8) as usize) & (NUM_F_REGS - 1)];
+                let fb = env.fregs[(packed as usize) & (NUM_F_REGS - 1)];
+                let res = if x == Opcode::BFadd as u8 {
+                    fa + fb
+                } else if x == Opcode::BFsub as u8 {
+                    fa - fb
+                } else if x == Opcode::BFmul as u8 {
+                    fa * fb
+                } else if fb == 0.0 {
+                    f64::NAN
+                } else {
+                    fa / fb
+                };
+                if res.is_finite() {
+                    env.fregs[dst_fr] = res;
+                    pc += 1;
+                } else {
+                    let fail_pc = insn.imm_u32();
+                    if fail_pc != NO_FAIL_PC {
+                        pc = fail_pc as usize;
+                    } else {
+                        match raise_beam_error(
+                            env,
+                            pc,
+                            reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARITH),
+                        ) {
+                            Ok(next_pc) => pc = next_pc,
+                            Err(out) => return out,
+                        }
+                    }
+                }
+            }
+            x if x == Opcode::BFnegate as u8 => {
+                let dst_fr = (insn.flags_u8() as usize) & (NUM_F_REGS - 1);
+                let src_fr = (insn.a16() as usize) & (NUM_F_REGS - 1);
+                env.fregs[dst_fr] = -env.fregs[src_fr];
+                pc += 1;
             }
             x if x == Opcode::BBeamSend as u8 => {
                 let dst_pid = env.regs[0];
@@ -1228,22 +1473,30 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                     return TurnOutcome::WAITING_RECV;
                 }
                 let Some(ms) = t_val.as_small() else {
-                    return raise_beam_error(
+                    match raise_beam_error(
                         env,
                         pc,
                         reds,
                         ATOM_ERROR,
                         RawWord::atom(dreamvm_core_word::ATOM_BADARG),
-                    );
+                    ) {
+                        Ok(next_pc) => pc = next_pc,
+                        Err(out) => return out,
+                    }
+                    continue;
                 };
                 if ms < 0 {
-                    return raise_beam_error(
+                    match raise_beam_error(
                         env,
                         pc,
                         reds,
                         ATOM_ERROR,
                         RawWord::atom(dreamvm_core_word::ATOM_BADARG),
-                    );
+                    ) {
+                        Ok(next_pc) => pc = next_pc,
+                        Err(out) => return out,
+                    }
+                    continue;
                 }
                 if ms == 0 {
                     pc += 1;

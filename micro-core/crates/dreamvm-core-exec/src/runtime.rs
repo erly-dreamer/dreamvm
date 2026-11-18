@@ -11,7 +11,7 @@ use dreamvm_core_actor::{
     Actor, ActorStatus, ActorTable, AsyncActorBody, AsyncPoll, AsyncTurnCtx, ExecutionHome,
     LocalTimerWheel, OutboundMsg, TimerToken, TurnOutcome, TurnOutcomeView, enqueue_down_tuple,
 };
-use dreamvm_core_code::{CodeModule, CodeServer, NUM_X_REGS};
+use dreamvm_core_code::{CodeModule, CodeServer, NUM_F_REGS, NUM_X_REGS};
 use dreamvm_core_heap::OriginAlloc;
 use dreamvm_core_word::{ATOM_NORMAL, ATOM_TIMEOUT, AtomTable, RawWord};
 
@@ -111,7 +111,16 @@ pub fn poll_actor_turn(
     timer_wheel: &mut LocalTimerWheel,
     outbox: &mut Vec<OutboundMsg>,
 ) -> TurnOutcome {
-    poll_actor_turn_with_code(actor, reduction_budget, None, None, timer_wheel, outbox)
+    let mut local_fregs = [0.0f64; NUM_F_REGS];
+    poll_actor_turn_with_code(
+        actor,
+        reduction_budget,
+        None,
+        None,
+        &mut local_fregs,
+        timer_wheel,
+        outbox,
+    )
 }
 
 pub fn poll_actor_turn_with_code(
@@ -119,6 +128,7 @@ pub fn poll_actor_turn_with_code(
     reduction_budget: u32,
     code_server: Option<&CodeServer>,
     atoms: Option<&AtomTable>,
+    fregs: &mut [f64; NUM_F_REGS],
     timer_wheel: &mut LocalTimerWheel,
     outbox: &mut Vec<OutboundMsg>,
 ) -> TurnOutcome {
@@ -137,6 +147,7 @@ pub fn poll_actor_turn_with_code(
             let mut env = InterpTurnEnv {
                 self_pid: actor.hot.pid,
                 regs: &mut regs,
+                fregs,
                 pc: &mut actor.hot.pc,
                 reductions_left: &mut actor.hot.reds,
                 msg_head: &mut actor.hot.msg_head,
@@ -219,11 +230,21 @@ pub fn poll_actor_turn_with_code(
     outcome
 }
 
-/// Reusable per-worker scratch buffers avoiding per-turn allocations.
-#[derive(Default)]
+/// Reusable per-worker scratch buffers + inline `fregs: [f64; 16]` float register bank.
 pub struct WorkerScratch {
+    pub fregs: [f64; NUM_F_REGS],
     pub outbox: Vec<OutboundMsg>,
     pub expired_pids: Vec<RawWord>,
+}
+
+impl Default for WorkerScratch {
+    fn default() -> Self {
+        Self {
+            fregs: [0.0; NUM_F_REGS],
+            outbox: Vec::new(),
+            expired_pids: Vec::new(),
+        }
+    }
 }
 
 /// Cooperative single-scheduler runtime parameterized over `D: RuntimeDriver`.
@@ -326,6 +347,7 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
                     reduction_budget,
                     Some(&self.code_server),
                     Some(&self.atoms),
+                    &mut self.scratch.fregs,
                     &mut self.timer_wheel,
                     &mut self.scratch.outbox,
                 )

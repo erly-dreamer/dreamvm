@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use dreamvm_core_heap::OriginAlloc;
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
-use dreamvm_core_heap::hamt::hamt_insert_raw;
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::region::{RegionOwner, compute_key_tuple_flags, pack_bytes_le_into_slice};
 use dreamvm_core_heap::term_cmp::term_cmp_erlang;
 use dreamvm_core_word::{
@@ -28,9 +28,9 @@ use erly_etf::{BigInt, Sign, Term};
 
 use crate::{
     BifIC, BifSiteDesc, CodeModule, ExportIC, ExtCallDesc, FunctionDesc, Insn, JumpTableDesc,
-    LambdaDesc, MapKeyIC, NO_FAIL_PC, NO_FAIL_PC24, NUM_X_REGS, Op16, Opcode, RecvMarkerTable,
-    Reg16, TaggedTupleDesc, TupleBuildDesc, TypeTestKind, UpdateRecordDesc, alloc_code_slice,
-    alloc_code_vec_with,
+    LambdaDesc, MakeFunDesc, MapKeyIC, MapOpDesc, NO_FAIL_PC, NO_FAIL_PC24, NUM_F_REGS, NUM_X_REGS,
+    Op16, Opcode, RecvMarkerTable, Reg16, TaggedTupleDesc, TupleBuildDesc, TypeTestKind,
+    UpdateRecordDesc, alloc_code_slice, alloc_code_vec_with,
 };
 
 const FLATMAP_LITERAL_LIMIT: usize = 32;
@@ -112,9 +112,10 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
         let entry_pc = *label_to_pc
             .get(&lam.label)
             .ok_or(BeamLoadError::LabelNotFound(lam.label))?;
+        let callable_arity = lam.arity.saturating_sub(lam.num_free);
         lambdas.push(LambdaDesc {
             fun_atom: atoms.intern(lam.function.as_str()),
-            arity: u8::try_from(lam.arity).unwrap_or(u8::MAX),
+            arity: u8::try_from(callable_arity).unwrap_or(u8::MAX),
             num_free: u16::try_from(lam.num_free).unwrap_or(u16::MAX),
             entry_pc,
             index: lam.index,
@@ -203,6 +204,8 @@ struct LowerCtx<'a> {
     tagged_tuples: Vec<TaggedTupleDesc>,
     tuple_builds: Vec<TupleBuildDesc>,
     update_records: Vec<UpdateRecordDesc>,
+    make_funs: Vec<MakeFunDesc>,
+    map_ops: Vec<MapOpDesc>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -226,6 +229,8 @@ impl<'a> LowerCtx<'a> {
             tagged_tuples: Vec::new(),
             tuple_builds: Vec::new(),
             update_records: Vec::new(),
+            make_funs: Vec::new(),
+            map_ops: Vec::new(),
         }
     }
 
@@ -243,6 +248,12 @@ impl<'a> LowerCtx<'a> {
 
         let mut ur = Vec::with_capacity_in(self.update_records.len(), OriginAlloc::new());
         ur.extend(self.update_records);
+
+        let mut mf = Vec::with_capacity_in(self.make_funs.len(), OriginAlloc::new());
+        mf.extend(self.make_funs);
+
+        let mut mo = Vec::with_capacity_in(self.map_ops.len(), OriginAlloc::new());
+        mo.extend(self.map_ops);
 
         let export_ics = alloc_code_vec_with(self.export_ic_mfas.len(), |i| {
             ExportIC::new(self.export_ic_mfas[i])
@@ -271,8 +282,8 @@ impl<'a> LowerCtx<'a> {
             tuple_builds: tb,
             update_records: ur,
             lambdas: alloc_code_slice(&lambdas),
-            make_funs: Vec::new_in(OriginAlloc::new()),
-            map_ops: Vec::new_in(OriginAlloc::new()),
+            make_funs: mf,
+            map_ops: mo,
             ic_count,
         }
     }
@@ -578,11 +589,9 @@ impl<'a> LowerCtx<'a> {
     fn materialize_large_hamt_literal(&mut self, kv: &[(RawWord, RawWord)]) -> RawWord {
         let lit_arc: Arc<[RawWord]> = Arc::from(self.lit_words.as_slice());
         let mut owner = RegionOwner::with_literals((kv.len() * 8).max(256), 64, lit_arc);
-        let empty_kt = owner.intern_literal_key_tuple(&[]);
-        let empty_map = owner.intern_literal_flatmap(empty_kt, &[]);
         let (mut root, ov) = owner
             .with_heap_mut(|heap| {
-                let mut acc = empty_map;
+                let mut acc = alloc_empty_hamt_raw(heap);
                 for &(k, v) in kv {
                     acc = hamt_insert_raw(heap, acc, k, v).expect("valid HAMT literal insert");
                 }
@@ -1209,7 +1218,7 @@ impl<'a> LowerCtx<'a> {
             }
 
             "on_load" | "nif_start" | "recv_marker_bind" | "recv_marker_clear"
-            | "recv_marker_use" => {
+            | "recv_marker_use" | "fclearerror" | "fcheckerror" => {
                 self.insns.push(Insn::pack_rrr(Opcode::BNop, 0, 0, 0, 0));
             }
 
@@ -1221,8 +1230,304 @@ impl<'a> LowerCtx<'a> {
                     .push(Insn::pack_rrr(Opcode::BMove, 0, dst.0, undef.0, 0));
             }
 
-            // Remaining opcodes (closures, maps, try/catch, floats, bit-syntax) are wired in Commit 8:
-            // emit `BUnimplemented` cleanly so mixed `.beam` fixtures load without error.
+            // --- Closures & Dynamic Apply (`make_fun3`, `call_fun`, `call_fun2`, `apply*`) ---
+            "make_fun3" => {
+                let Some(Operand::Lambda(lam)) = args.first() else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected Lambda",
+                    });
+                };
+                let dst = self.lower_dst_reg(args.get(1), op)?;
+                let Some(Operand::List(env_items)) = args.get(2) else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected env list",
+                    });
+                };
+                if env_items.is_empty() {
+                    let packed = (self.mod_atom as u64) | ((lam.old_index as u64) << 32);
+                    let idx = self.lit_words.len();
+                    self.lit_words.push(RawWord::closure_header(0, 0));
+                    self.lit_words.push(RawWord(packed));
+                    let w = RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx);
+                    let lit_op = self.intern_root_word(w)?;
+                    self.insns
+                        .push(Insn::pack_rrr(Opcode::BMove, 0, dst.0, lit_op.0, 0));
+                } else {
+                    let mut env_ops = Vec::with_capacity(env_items.len());
+                    for item in env_items {
+                        env_ops.push(self.lower_operand_ref(item, op)?);
+                    }
+                    let desc_idx = self.make_funs.len() as u32;
+                    self.make_funs.push(MakeFunDesc {
+                        lambda_idx: lam.old_index,
+                        env: alloc_code_slice(&env_ops),
+                    });
+                    self.insns
+                        .push(Insn::pack_ri32(Opcode::BMakeFun3, 0, dst.0, desc_idx));
+                }
+            }
+
+            "call_fun" => {
+                let arity = extract_u32(args.first(), op, "arity")?;
+                if (arity as usize) >= NUM_X_REGS {
+                    return Err(BeamLoadError::RegOutOfRange {
+                        kind: "X",
+                        index: arity,
+                    });
+                }
+                let fun_op = Op16::x_reg(arity as u16);
+                self.insns.push(Insn::pack_rrr(
+                    Opcode::BCallFun,
+                    arity as u8,
+                    fun_op.0,
+                    0,
+                    0,
+                ));
+            }
+
+            "call_fun2" => {
+                let arity = extract_u32(args.get(1), op, "arity")?;
+                let fun_op = self.lower_src_op(args.get(2), op)?;
+                self.insns.push(Insn::pack_rrr(
+                    Opcode::BCallFun,
+                    arity as u8,
+                    fun_op.0,
+                    0,
+                    0,
+                ));
+            }
+
+            "apply" => {
+                let arity = extract_u32(args.first(), op, "arity")? as u8;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BApply, arity, 0, 0, 0));
+            }
+
+            "apply_last" => {
+                let arity = extract_u32(args.first(), op, "arity")? as u8;
+                let dealloc = extract_u32(args.get(1), op, "dealloc")? as u16;
+                if dealloc > 0 {
+                    self.insns
+                        .push(Insn::pack_rrr(Opcode::BDeallocate, 0, dealloc, 0, 0));
+                }
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BApply, arity, 1, 0, 0));
+            }
+
+            // --- Maps (`put_map_assoc`, `put_map_exact`, `get_map_elements`, `has_map_fields`) ---
+            "put_map_assoc" | "put_map_exact" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let src = self.lower_src_op(args.get(1), op)?;
+                let dst = self.lower_dst_reg(args.get(2), op)?;
+                let live = extract_u32(args.get(3), op, "live")? as u8;
+                let Some(Operand::List(items)) = args.get(4) else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected map K/V list",
+                    });
+                };
+                let mut entries = Vec::with_capacity(items.len() / 2);
+                let mut all_static_keys = Vec::with_capacity(items.len() / 2);
+                let mut static_ok = true;
+                for [k_item, v_item] in items.as_chunks::<2>().0 {
+                    let k_op = self.lower_operand_ref(k_item, op)?;
+                    let v_op = self.lower_operand_ref(v_item, op)?;
+                    let ic_idx = self.maybe_alloc_map_key_ic(k_op);
+                    if let Some(kw) = self.const_word_of_op16(k_op) {
+                        all_static_keys.push(kw);
+                    } else {
+                        static_ok = false;
+                    }
+                    entries.push((k_op, v_op.0, ic_idx));
+                }
+                let literal_key_tuple = if op == "put_map_assoc"
+                    && static_ok
+                    && !all_static_keys.is_empty()
+                    && all_static_keys.len() <= FLATMAP_LITERAL_LIMIT
+                {
+                    let mut kv_tmp: Vec<(RawWord, RawWord)> = all_static_keys
+                        .iter()
+                        .map(|&k| (k, RawWord::nil()))
+                        .collect();
+                    self.sort_lit_map_pairs(&mut kv_tmp);
+                    let sorted_keys: Vec<RawWord> = kv_tmp.iter().map(|(k, _)| *k).collect();
+                    let flags = compute_key_tuple_flags(&sorted_keys);
+                    let kt_idx = self.lit_words.len();
+                    self.lit_words
+                        .push(RawWord::key_tuple_header(sorted_keys.len(), flags));
+                    self.lit_words.extend_from_slice(&sorted_keys);
+                    Some(RawWord::direct(TAG_BOXED, SPACE_LITERAL, kt_idx))
+                } else {
+                    None
+                };
+                let desc_idx = self.map_ops.len() as u32;
+                self.map_ops.push(MapOpDesc {
+                    fail_pc,
+                    src,
+                    live,
+                    literal_key_tuple,
+                    entries: alloc_code_slice(&entries),
+                });
+                let code = if op == "put_map_assoc" {
+                    Opcode::BPutMapAssoc
+                } else {
+                    Opcode::BPutMapExact
+                };
+                self.insns.push(Insn::pack_ri32(code, 0, dst.0, desc_idx));
+            }
+
+            "get_map_elements" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let src = self.lower_src_op(args.get(1), op)?;
+                let Some(Operand::List(items)) = args.get(2) else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected key-dst list",
+                    });
+                };
+                let mut entries = Vec::with_capacity(items.len() / 2);
+                for [k_item, dst_item] in items.as_chunks::<2>().0 {
+                    let k_op = self.lower_operand_ref(k_item, op)?;
+                    let dst_reg = Self::unwrap_reg(dst_item, op)?;
+                    let ic_idx = self.maybe_alloc_map_key_ic(k_op);
+                    entries.push((k_op, dst_reg.0, ic_idx));
+                }
+                let desc_idx = self.map_ops.len() as u32;
+                self.map_ops.push(MapOpDesc {
+                    fail_pc,
+                    src,
+                    live: 0,
+                    literal_key_tuple: None,
+                    entries: alloc_code_slice(&entries),
+                });
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BGetMapElements, 0, src.0, desc_idx));
+            }
+
+            "has_map_fields" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let src = self.lower_src_op(args.get(1), op)?;
+                let Some(Operand::List(items)) = args.get(2) else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected key list",
+                    });
+                };
+                let mut entries = Vec::with_capacity(items.len());
+                for k_item in items {
+                    let k_op = self.lower_operand_ref(k_item, op)?;
+                    let ic_idx = self.maybe_alloc_map_key_ic(k_op);
+                    entries.push((k_op, 0, ic_idx));
+                }
+                let desc_idx = self.map_ops.len() as u32;
+                self.map_ops.push(MapOpDesc {
+                    fail_pc,
+                    src,
+                    live: 0,
+                    literal_key_tuple: None,
+                    entries: alloc_code_slice(&entries),
+                });
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BHasMapFields, 0, src.0, desc_idx));
+            }
+
+            // --- Structured Exceptions (`catch*`, `try*`, `raise`, `raw_raise`, `build_stacktrace`) ---
+            "catch" | "try" => {
+                let y = self.lower_y_slot(args.first(), op)?;
+                let fail_lbl = extract_label(args.get(1), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let code = if op == "catch" {
+                    Opcode::BCatch
+                } else {
+                    Opcode::BTry
+                };
+                self.insns.push(Insn::pack_ri32(code, 0, y, fail_pc));
+            }
+
+            "catch_end" | "try_end" | "try_case" => {
+                let y = self.lower_y_slot(args.first(), op)?;
+                let code = match op {
+                    "catch_end" => Opcode::BCatchEnd,
+                    "try_end" => Opcode::BTryEnd,
+                    _ => Opcode::BTryCase,
+                };
+                self.insns.push(Insn::pack_rrr(code, 0, y, 0, 0));
+            }
+
+            "raise" => {
+                let trace = self.lower_src_op(args.first(), op)?;
+                let reason = self.lower_src_op(args.get(1), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BRaise, 0, trace.0, reason.0, 0));
+            }
+
+            "raw_raise" => {
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BRawRaise, 0, 0, 0, 0));
+            }
+
+            "build_stacktrace" => {
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BBuildStacktrace, 0, 0, 0, 0));
+            }
+
+            // --- Inline `WorkerScratch::fregs: [f64; 16]` Float Instructions ---
+            "fconv" => {
+                let src = self.lower_src_op(args.first(), op)?;
+                let dst_fr = extract_freg(args.get(1), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BFconv, 0, dst_fr as u16, src.0, 0));
+            }
+
+            "fmove" => {
+                if let Some(src_fr) = try_extract_freg(args.first()) {
+                    if src_fr >= NUM_F_REGS {
+                        return Err(BeamLoadError::RegOutOfRange {
+                            kind: "FR",
+                            index: src_fr as u32,
+                        });
+                    }
+                    let dst = self.lower_dst_reg(args.get(1), op)?;
+                    self.insns
+                        .push(Insn::pack_rrr(Opcode::BFstore, 0, dst.0, src_fr as u16, 0));
+                } else {
+                    let src = self.lower_src_op(args.first(), op)?;
+                    let dst_fr = extract_freg(args.get(1), op)?;
+                    self.insns
+                        .push(Insn::pack_rrr(Opcode::BFload, 0, dst_fr as u16, src.0, 0));
+                }
+            }
+
+            "fadd" | "fsub" | "fmul" | "fdiv" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let fa = extract_freg(args.get(1), op)? as u16;
+                let fb = extract_freg(args.get(2), op)? as u16;
+                let dst = extract_freg(args.get(3), op)? as u8;
+                let code = match op {
+                    "fadd" => Opcode::BFadd,
+                    "fsub" => Opcode::BFsub,
+                    "fmul" => Opcode::BFmul,
+                    _ => Opcode::BFdiv,
+                };
+                self.insns
+                    .push(Insn::pack_ri32(code, dst, (fa << 8) | fb, fail_pc));
+            }
+
+            "fnegate" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let src = extract_freg(args.get(1), op)? as u16;
+                let dst = extract_freg(args.get(2), op)? as u8;
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BFnegate, dst, src, fail_pc));
+            }
+
             _ => {
                 self.insns.push(Insn::pack_ri32(
                     Opcode::BUnimplemented,
@@ -1426,6 +1731,61 @@ impl<'a> LowerCtx<'a> {
         };
         Ok(self.atoms.intern(a.as_str()))
     }
+
+    fn const_word_of_op16(&self, op: Op16) -> Option<RawWord> {
+        match op.kind() {
+            Op16::KIND_SMALL14 => Some(RawWord::small(op.as_signed_i14())),
+            Op16::KIND_LIT14 => self.root_literals.get(op.payload_u16() as usize).copied(),
+            _ => None,
+        }
+    }
+
+    fn maybe_alloc_map_key_ic(&mut self, key_op: Op16) -> u32 {
+        if let Some(w) = self.const_word_of_op16(key_op)
+            && let Some(atom_idx) = w.as_atom()
+        {
+            let ic_idx = self.map_key_ic_atoms.len() as u32;
+            self.map_key_ic_atoms.push(atom_idx);
+            ic_idx
+        } else {
+            u32::MAX
+        }
+    }
+
+    fn lower_y_slot(&self, arg: Option<&Operand>, op: &'static str) -> Result<u16, BeamLoadError> {
+        let reg = self.lower_dst_reg(arg, op)?;
+        if !reg.is_y() {
+            return Err(BeamLoadError::MalformedOperand {
+                op,
+                detail: "expected Y register",
+            });
+        }
+        Ok(reg.index() as u16)
+    }
+}
+
+fn try_extract_freg(arg: Option<&Operand>) -> Option<usize> {
+    match arg? {
+        Operand::FloatReg(idx) => Some(*idx as usize),
+        Operand::TypedReg { reg, .. } => try_extract_freg(Some(reg)),
+        _ => None,
+    }
+}
+
+fn extract_freg(arg: Option<&Operand>, op: &'static str) -> Result<usize, BeamLoadError> {
+    let Some(fr) = try_extract_freg(arg) else {
+        return Err(BeamLoadError::MalformedOperand {
+            op,
+            detail: "expected FloatReg",
+        });
+    };
+    if fr >= NUM_F_REGS {
+        return Err(BeamLoadError::RegOutOfRange {
+            kind: "FR",
+            index: fr as u32,
+        });
+    }
+    Ok(fr)
 }
 
 fn lit_map_key_cmp(
