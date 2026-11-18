@@ -356,6 +356,33 @@ impl OverflowScratch {
         self.words.push(RawWord(bit_limit));
         RawWord::overflow_ref(TAG_BOXED, idx)
     }
+
+    #[inline(never)]
+    #[cold]
+    pub fn alloc_closure(
+        &mut self,
+        flags: u8,
+        target_packed: u64,
+        env_words: &[RawWord],
+    ) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words
+            .push(RawWord::closure_header(env_words.len(), flags));
+        self.words.push(RawWord(target_packed));
+        self.words.extend_from_slice(env_words);
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub fn alloc_local_ref(&mut self, ref_id: u64) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words.push(RawWord::local_ref_header());
+        self.words.push(RawWord(ref_id));
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
 }
 
 /// Packs `&[u8]` into `RawWord` slots in little-endian native word order using Rust `1.88`
@@ -761,6 +788,44 @@ impl<'a> HeapMut<'a> {
             return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
         }
         self.overflow_mut().alloc_float(val)
+    }
+
+    pub fn alloc_closure(
+        &mut self,
+        flags: u8,
+        target_packed: u64,
+        env_words: &[RawWord],
+    ) -> RawWord {
+        let any_overflow = env_words
+            .iter()
+            .any(|w| (w.0 & TAG_MASK) == dreamvm_core_word::TAG_OVERFLOW);
+        if !any_overflow {
+            let top = self.young_top;
+            if let Some(end) = top.checked_add(2 + env_words.len())
+                && let Some(dst) = self.young.get_mut(top..end)
+            {
+                dst[0] = RawWord::closure_header(env_words.len(), flags);
+                dst[1] = RawWord(target_packed);
+                dst[2..].copy_from_slice(env_words);
+                self.young_top = end;
+                return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+            }
+        }
+        self.overflow_mut()
+            .alloc_closure(flags, target_packed, env_words)
+    }
+
+    pub fn alloc_local_ref(&mut self, ref_id: u64) -> RawWord {
+        let top = self.young_top;
+        if let Some(end) = top.checked_add(2)
+            && let Some(dst) = self.young.get_mut(top..end)
+        {
+            dst[0] = RawWord::local_ref_header();
+            dst[1] = RawWord(ref_id);
+            self.young_top = end;
+            return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+        }
+        self.overflow_mut().alloc_local_ref(ref_id)
     }
 }
 

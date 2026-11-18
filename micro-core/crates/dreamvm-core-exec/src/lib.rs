@@ -11,6 +11,7 @@
 //!   `recv_mark`/`recv_set`, and OTP monitor `DOWN` semantics, and
 //! - Exported `asm_probe_*` codegen verification seams for `rustc 1.100.0` (`LLVM 23.1.5`).
 
+pub mod beam_ops;
 pub mod interp;
 pub mod programs;
 pub mod runtime;

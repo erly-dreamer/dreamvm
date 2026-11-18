@@ -19,7 +19,7 @@ use core::hint::select_unpredictable;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use dreamvm_core_code::{CallFrame, CodeModule, NUM_X_REGS};
+use dreamvm_core_code::{CallFrame, CatchFrame, CodeModule, NUM_X_REGS};
 use dreamvm_core_heap::{MinorGcStats, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{ATOM_DOWN, ATOM_PROCESS, ERR_SENTINEL_TAG, RawWord};
 
@@ -475,8 +475,10 @@ pub struct ColdSuspendedState {
 
 pub struct BeamHome {
     pub module: Arc<CodeModule>,
+    pub active_mod_id: u32,
     pub ic_table: Vec<u32, OriginAlloc<Processes>>,
     pub call_frames: Vec<CallFrame, OriginAlloc<Processes>>,
+    pub catch_frames: Vec<CatchFrame, OriginAlloc<Processes>>,
     pub saved_words: Vec<RawWord, OriginAlloc<Processes>>,
 }
 
@@ -633,8 +635,10 @@ impl Actor {
                 cold_suspended: None,
                 home: ExecutionHome::Beam(BeamHome {
                     module,
+                    active_mod_id: u32::MAX,
                     ic_table,
                     call_frames: Vec::new_in(OriginAlloc::new()),
+                    catch_frames: Vec::new_in(OriginAlloc::new()),
                     saved_words: Vec::new_in(OriginAlloc::new()),
                 }),
                 exit_reason: 0,

@@ -88,7 +88,7 @@ pub const CATCH_VAL_RAW: u64 = IMM_CATCH_VAL_TAG;
 pub const SMALL_MIN: i64 = -(1_i64 << 60);
 pub const SMALL_MAX: i64 = (1_i64 << 60) - 1;
 
-// Well-known bootstrap atom indices.
+// Well-known bootstrap atom indices (`AtomTable::with_bootstrap()`).
 pub const ATOM_OK: u32 = 1;
 pub const ATOM_ERROR: u32 = 2;
 pub const ATOM_TRUE: u32 = 3;
@@ -97,6 +97,27 @@ pub const ATOM_DOWN: u32 = 5;
 pub const ATOM_PROCESS: u32 = 6;
 pub const ATOM_NORMAL: u32 = 7;
 pub const ATOM_TIMEOUT: u32 = 8;
+pub const ATOM_THROW: u32 = 9;
+pub const ATOM_EXIT: u32 = 10;
+pub const ATOM_EXIT_UPPER: u32 = 11;
+pub const ATOM_BADARG: u32 = 12;
+pub const ATOM_BADARITH: u32 = 13;
+pub const ATOM_BADMATCH: u32 = 14;
+pub const ATOM_FUNCTION_CLAUSE: u32 = 15;
+pub const ATOM_CASE_CLAUSE: u32 = 16;
+pub const ATOM_IF_CLAUSE: u32 = 17;
+pub const ATOM_TRY_CLAUSE: u32 = 18;
+pub const ATOM_UNDEF: u32 = 19;
+pub const ATOM_BADFUN: u32 = 20;
+pub const ATOM_BADARITY: u32 = 21;
+pub const ATOM_INFINITY: u32 = 22;
+pub const ATOM_BADMAP: u32 = 23;
+pub const ATOM_BADKEY: u32 = 24;
+pub const ATOM_ERLANG: u32 = 25;
+pub const ATOM_BADRECORD: u32 = 26;
+pub const ATOM_UNDEFINED: u32 = 27;
+
+pub const CLOSURE_FLAG_EXT_FUN: u8 = 1 << 0;
 
 // ============================================================================
 // Canonical `HeaderWord` Subtags (`bits 0..7`, `ERR_SENTINEL_TAG = 0x7D`)
@@ -414,6 +435,16 @@ impl RawWord {
         Self(HeaderWord::new(HeaderSubtag::MatchCtx, 0, 0).0)
     }
 
+    #[inline(always)]
+    pub const fn closure_header(env_len: usize, flags: u8) -> Self {
+        Self(HeaderWord::new(HeaderSubtag::Closure, flags, env_len as u64).0)
+    }
+
+    #[inline(always)]
+    pub const fn local_ref_header() -> Self {
+        Self(HeaderWord::new(HeaderSubtag::LocalRef, 0, 0).0)
+    }
+
     /// 32-way bitmap-compressed HAMT node (`kind = 0` in `bit 7`, `count_hint` in `bits 9..32`,
     /// `bitmap: u32` in `bits 32..64`).
     #[inline(always)]
@@ -596,6 +627,90 @@ impl NodeIdentityTable {
             .entries
             .get(slot.0 as usize)
             .cloned()
+    }
+}
+
+/// Append-only VM-global atom interner pre-populated with bootstrap atoms `1..=27`.
+pub struct AtomTable {
+    inner: RwLock<AtomTableInner>,
+}
+
+struct AtomTableInner {
+    by_id: Vec<String>,
+    by_str: HashMap<String, u32>,
+}
+
+impl Default for AtomTable {
+    fn default() -> Self {
+        Self::with_bootstrap()
+    }
+}
+
+impl AtomTable {
+    pub fn with_bootstrap() -> Self {
+        let bootstrap = [
+            "", // index 0 reserved for BEAM nil-atom sentinel
+            "ok",
+            "error",
+            "true",
+            "false",
+            "DOWN",
+            "process",
+            "normal",
+            "timeout",
+            "throw",
+            "exit",
+            "EXIT",
+            "badarg",
+            "badarith",
+            "badmatch",
+            "function_clause",
+            "case_clause",
+            "if_clause",
+            "try_clause",
+            "undef",
+            "badfun",
+            "badarity",
+            "infinity",
+            "badmap",
+            "badkey",
+            "erlang",
+            "badrecord",
+            "undefined",
+        ];
+        let mut by_id = Vec::with_capacity(bootstrap.len() + 64);
+        let mut by_str = HashMap::with_capacity(bootstrap.len() + 64);
+        for (idx, &name) in bootstrap.iter().enumerate() {
+            by_id.push(name.to_owned());
+            if idx > 0 {
+                by_str.insert(name.to_owned(), idx as u32);
+            }
+        }
+        Self {
+            inner: RwLock::new(AtomTableInner { by_id, by_str }),
+        }
+    }
+
+    pub fn intern(&self, name: &str) -> u32 {
+        if let Some(&id) = self.inner.read().unwrap().by_str.get(name) {
+            return id;
+        }
+        let mut guard = self.inner.write().unwrap();
+        if let Some(&id) = guard.by_str.get(name) {
+            return id;
+        }
+        let id = guard.by_id.len() as u32;
+        let owned = name.to_owned();
+        guard.by_id.push(owned.clone());
+        guard.by_str.insert(owned, id);
+        id
+    }
+
+    pub fn resolve(&self, id: u32) -> Option<String> {
+        if id == 0 {
+            return None;
+        }
+        self.inner.read().unwrap().by_id.get(id as usize).cloned()
     }
 }
 

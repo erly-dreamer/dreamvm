@@ -11,9 +11,9 @@ use dreamvm_core_actor::{
     Actor, ActorStatus, ActorTable, AsyncActorBody, AsyncPoll, AsyncTurnCtx, ExecutionHome,
     LocalTimerWheel, OutboundMsg, TimerToken, TurnOutcome, TurnOutcomeView, enqueue_down_tuple,
 };
-use dreamvm_core_code::{CodeModule, NUM_X_REGS};
+use dreamvm_core_code::{CodeModule, CodeServer, NUM_X_REGS};
 use dreamvm_core_heap::OriginAlloc;
-use dreamvm_core_word::{ATOM_NORMAL, ATOM_TIMEOUT, RawWord};
+use dreamvm_core_word::{ATOM_NORMAL, ATOM_TIMEOUT, AtomTable, RawWord};
 
 use crate::interp::{InterpTurnEnv, run_turn};
 
@@ -111,12 +111,28 @@ pub fn poll_actor_turn(
     timer_wheel: &mut LocalTimerWheel,
     outbox: &mut Vec<OutboundMsg>,
 ) -> TurnOutcome {
+    poll_actor_turn_with_code(actor, reduction_budget, None, None, timer_wheel, outbox)
+}
+
+pub fn poll_actor_turn_with_code(
+    actor: &mut Actor,
+    reduction_budget: u32,
+    code_server: Option<&CodeServer>,
+    atoms: Option<&AtomTable>,
+    timer_wheel: &mut LocalTimerWheel,
+    outbox: &mut Vec<OutboundMsg>,
+) -> TurnOutcome {
     actor.hot.reds = reduction_budget;
     let outcome = match &mut actor.exec.home {
         ExecutionHome::Beam(beam) => {
             let mut regs = [RawWord::nil(); NUM_X_REGS];
             regs[..6].copy_from_slice(&actor.hot.x);
             regs[6..].copy_from_slice(&actor.exec.x_ext);
+
+            let active_mod: &CodeModule = code_server
+                .and_then(|cs| cs.get_by_id(beam.active_mod_id))
+                .unwrap_or(&beam.module);
+            let mut active_id = beam.active_mod_id;
 
             let mut env = InterpTurnEnv {
                 self_pid: actor.hot.pid,
@@ -128,13 +144,18 @@ pub fn poll_actor_turn(
                 heap: &mut actor.exec.heap,
                 mailbox: &mut actor.exec.mailbox,
                 call_frames: &mut beam.call_frames,
+                catch_frames: &mut beam.catch_frames,
                 saved_words: &mut beam.saved_words,
                 ic_table: &mut beam.ic_table,
-                module: &beam.module,
+                module: active_mod,
+                active_mod_id: &mut active_id,
+                code_server,
+                atoms,
                 timer_wheel,
                 outbox,
             };
             let out = run_turn(&mut env);
+            beam.active_mod_id = active_id;
             actor.hot.x.copy_from_slice(&regs[..6]);
             actor.exec.x_ext.copy_from_slice(&regs[6..]);
             actor.hot.y_top = beam.saved_words.len() as u32;
@@ -208,6 +229,8 @@ pub struct WorkerScratch {
 /// Cooperative single-scheduler runtime parameterized over `D: RuntimeDriver`.
 pub struct SchedulerRuntime<D: RuntimeDriver> {
     pub driver: D,
+    pub code_server: CodeServer,
+    pub atoms: AtomTable,
     pub actors: ActorTable,
     pub run_queue: VecDeque<RawWord>,
     pub timer_wheel: LocalTimerWheel,
@@ -219,6 +242,8 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
         let now_ms = driver.now_ms();
         Self {
             driver,
+            code_server: CodeServer::new(),
+            atoms: AtomTable::with_bootstrap(),
             actors: ActorTable::new(),
             run_queue: VecDeque::new(),
             timer_wheel: LocalTimerWheel::new(now_ms),
@@ -296,9 +321,11 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
                     continue;
                 }
                 self.scratch.outbox.clear();
-                poll_actor_turn(
+                poll_actor_turn_with_code(
                     actor,
                     reduction_budget,
+                    Some(&self.code_server),
+                    Some(&self.atoms),
                     &mut self.timer_wheel,
                     &mut self.scratch.outbox,
                 )

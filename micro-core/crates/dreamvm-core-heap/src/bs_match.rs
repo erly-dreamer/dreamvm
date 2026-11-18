@@ -9,7 +9,7 @@ use dreamvm_core_word::{
     SPACE_YOUNG, TAG_BOXED, TAG_MASK, TAG_OVERFLOW,
 };
 
-use crate::binary::{ON_HEAP_BIN_LIMIT, alloc_binary_raw};
+use crate::binary::alloc_binary_raw;
 use crate::region::{HeapErr, HeapMut};
 
 /// Allocates a 4-word inline `HDR_MATCH_CTX` (`[HDR_MATCH_CTX, backing_bin, bit_offset, bit_limit]`)
@@ -388,7 +388,7 @@ fn read_bits_from_root(
         }
         HDR_HEAP_BIN => {
             let total_len = RawWord::header_payload(hdr);
-            if total_len > ON_HEAP_BIN_LIMIT || (bit_pos + bit_count) > total_len * 8 {
+            if bit_pos.checked_add(bit_count)? > total_len.saturating_mul(8) {
                 return None;
             }
             let data_words = total_len.div_ceil(8);
@@ -429,18 +429,16 @@ pub fn extract_aligned_bytes_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option
         }
         HDR_HEAP_BIN => {
             let total = RawWord::header_payload(hdr);
-            if byte_off.checked_add(byte_len)? > total || total > ON_HEAP_BIN_LIMIT {
+            if byte_off.checked_add(byte_len)? > total {
                 return None;
             }
             let data_words = total.div_ceil(8);
             let words = tail.get(1..1 + data_words)?;
-            let mut full = [0u8; ON_HEAP_BIN_LIMIT];
-            for (i, w) in words.iter().enumerate() {
-                let bs = w.0.to_le_bytes();
-                let start = i * 8;
-                let n = (ON_HEAP_BIN_LIMIT - start).min(8);
-                full[start..start + n].copy_from_slice(&bs[..n]);
+            let mut full = Vec::with_capacity(data_words * 8);
+            for w in words {
+                full.extend_from_slice(&w.0.to_le_bytes());
             }
+            full.truncate(total);
             Some(full[byte_off..byte_off + byte_len].to_vec())
         }
         _ => None,

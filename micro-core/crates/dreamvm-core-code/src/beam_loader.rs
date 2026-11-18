@@ -1,0 +1,1528 @@
+//! Real OTP 29 `.beam` loader (`#![forbid(unsafe_code)]`) over `erly-beam-format` +
+//! `erly-beam-disasm`:
+//! - Materializes `LitT` and inline compound literals (`Tuple`, `List`, `Binary`, `BitBinary`,
+//!   `Float`, `FlatMap` + canonical `KeyTuple`, `HAMT` `> 32` keys, `Export`) directly into
+//!   `CodeModule`'s `SPACE_LITERAL` word buffer (`0` runtime deserialization per turn!).
+//! - Lowers OTP 29 bytecode into a 1-word-per-PC `BytecodeStream` (`Box<[Insn], OriginAlloc<Code>>`)
+//!   and `OriginAlloc<Code>`-accounted side-tables (`JumpTableDesc`, `ExportIC`, `MapKeyIC`,
+//!   `BifIC`, `FunctionDesc`, `BifSiteDesc`, `TupleBuildDesc`, `UpdateRecordDesc`).
+
+use core::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use dreamvm_core_heap::OriginAlloc;
+use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
+use dreamvm_core_heap::hamt::hamt_insert_raw;
+use dreamvm_core_heap::region::{RegionOwner, compute_key_tuple_flags, pack_bytes_le_into_slice};
+use dreamvm_core_heap::term_cmp::term_cmp_erlang;
+use dreamvm_core_word::{
+    AtomTable, CLOSURE_FLAG_EXT_FUN, HDR_FLOAT, HDR_SUBTAG_MASK, RawWord, SMALL_MAX, SMALL_MIN,
+    SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_HEADER, TAG_MASK, TAG_TUPLE,
+};
+use erly_beam_disasm::{
+    Alloc, AllocKind, DisasmError, Instruction as DisasmInsn, Operand, disassemble,
+};
+use erly_beam_format::{BeamError, ParsedBeam};
+use erly_etf::{BigInt, Sign, Term};
+
+use crate::{
+    BifIC, BifSiteDesc, CodeModule, ExportIC, ExtCallDesc, FunctionDesc, Insn, JumpTableDesc,
+    LambdaDesc, MapKeyIC, NO_FAIL_PC, NO_FAIL_PC24, NUM_X_REGS, Op16, Opcode, RecvMarkerTable,
+    Reg16, TaggedTupleDesc, TupleBuildDesc, TypeTestKind, UpdateRecordDesc, alloc_code_slice,
+    alloc_code_vec_with,
+};
+
+const FLATMAP_LITERAL_LIMIT: usize = 32;
+
+#[derive(Debug)]
+pub enum BeamLoadError {
+    Format(BeamError),
+    Disasm(DisasmError),
+    RegOutOfRange {
+        kind: &'static str,
+        index: u32,
+    },
+    LabelNotFound(u32),
+    LiteralPoolOverflow,
+    PcOverflow,
+    MalformedOperand {
+        op: &'static str,
+        detail: &'static str,
+    },
+    UnsupportedBigIntLiteral,
+}
+
+impl From<BeamError> for BeamLoadError {
+    fn from(e: BeamError) -> Self {
+        Self::Format(e)
+    }
+}
+
+impl From<DisasmError> for BeamLoadError {
+    fn from(e: DisasmError) -> Self {
+        Self::Disasm(e)
+    }
+}
+
+/// Parses and lowers a compiled OTP 29 `.beam` binary into an immutable `CodeModule`
+/// accounted under `OriginAlloc<Code>` with `LitT` materialized in `SPACE_LITERAL`.
+pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, BeamLoadError> {
+    let parsed = ParsedBeam::parse(bytes)?;
+    let exports_raw = parsed.exports()?;
+    let disasm = disassemble(&parsed)?;
+
+    let mod_atom = atoms.intern(disasm.module.as_str());
+
+    // Pass 1: Compute exact 1-word-per-PC addresses for every `label` in the module.
+    let mut label_to_pc: HashMap<u32, u32> = HashMap::new();
+    let mut scan_pc: u32 = 0;
+    for func in &disasm.functions {
+        for insn in &func.instructions {
+            if insn.op.name == "label" {
+                let lbl = extract_u32(insn.args.first(), "label", "id")?;
+                label_to_pc.insert(lbl, scan_pc);
+            } else {
+                let count = insn_word_count(insn)?;
+                scan_pc = scan_pc
+                    .checked_add(count as u32)
+                    .ok_or(BeamLoadError::PcOverflow)?;
+            }
+        }
+    }
+    if scan_pc >= NO_FAIL_PC24 {
+        return Err(BeamLoadError::PcOverflow);
+    }
+
+    // Build `exports: HashMap<(fun_atom, arity), entry_pc>`.
+    let mut exports: HashMap<(u32, u8), u32> = HashMap::with_capacity(exports_raw.len());
+    for exp in &exports_raw {
+        if let Ok(arity_u8) = u8::try_from(exp.arity) {
+            let fun_atom = atoms.intern(exp.name.as_str());
+            let entry_pc = *label_to_pc
+                .get(&exp.label)
+                .ok_or(BeamLoadError::LabelNotFound(exp.label))?;
+            exports.insert((fun_atom, arity_u8), entry_pc);
+        }
+    }
+
+    // Build `lambdas` table in `FunT` (`old_index`) order.
+    let mut lambdas: Vec<LambdaDesc> = Vec::with_capacity(disasm.lambdas.len());
+    for lam in &disasm.lambdas {
+        let entry_pc = *label_to_pc
+            .get(&lam.label)
+            .ok_or(BeamLoadError::LabelNotFound(lam.label))?;
+        lambdas.push(LambdaDesc {
+            fun_atom: atoms.intern(lam.function.as_str()),
+            arity: u8::try_from(lam.arity).unwrap_or(u8::MAX),
+            num_free: u16::try_from(lam.num_free).unwrap_or(u16::MAX),
+            entry_pc,
+            index: lam.index,
+            old_uniq: lam.old_uniq,
+        });
+    }
+
+    // Pass 2: Materialize `SPACE_LITERAL` values and lower instructions + side-tables.
+    let mut ctx = LowerCtx::new(mod_atom, atoms, &label_to_pc);
+    let mut functions: Vec<FunctionDesc> = Vec::with_capacity(disasm.functions.len());
+
+    for func in &disasm.functions {
+        let fun_atom = atoms.intern(func.name.as_str());
+        let arity = u8::try_from(func.arity).unwrap_or(u8::MAX);
+        let func_info_pc = ctx.insns.len() as u32;
+        let entry_pc = *label_to_pc
+            .get(&func.entry)
+            .ok_or(BeamLoadError::LabelNotFound(func.entry))?;
+        let is_exported = exports.contains_key(&(fun_atom, arity));
+        let func_idx = functions.len() as u32;
+        functions.push(FunctionDesc {
+            fun_atom,
+            arity,
+            is_exported,
+            func_info_pc,
+            entry_pc,
+        });
+
+        for insn in &func.instructions {
+            let before = ctx.insns.len();
+            ctx.lower_one(insn, func_idx)?;
+            let emitted = ctx.insns.len() - before;
+            debug_assert_eq!(
+                emitted,
+                insn_word_count(insn)?,
+                "Pass 1 / Pass 2 PC mismatch on opcode {}",
+                insn.op.name
+            );
+        }
+    }
+
+    Ok(ctx.finish(functions, exports, lambdas))
+}
+
+/// Exact number of `Insn` words emitted for a single `erly_beam_disasm::Instruction`.
+fn insn_word_count(insn: &DisasmInsn) -> Result<usize, BeamLoadError> {
+    match insn.op.name {
+        "label" | "line" | "executable_line" | "debug_line" | "int_code_end" => Ok(0),
+        "init_yregs" => {
+            let Some(Operand::List(items)) = insn.args.first() else {
+                return Err(BeamLoadError::MalformedOperand {
+                    op: "init_yregs",
+                    detail: "expected register list",
+                });
+            };
+            Ok(items.len())
+        }
+        "call_last" | "call_ext_last" => {
+            let dealloc = extract_u32(insn.args.get(2), insn.op.name, "dealloc")?;
+            Ok(if dealloc > 0 { 2 } else { 1 })
+        }
+        "apply_last" => {
+            let dealloc = extract_u32(insn.args.get(1), "apply_last", "dealloc")?;
+            Ok(if dealloc > 0 { 2 } else { 1 })
+        }
+        _ => Ok(1),
+    }
+}
+
+struct LowerCtx<'a> {
+    mod_atom: u32,
+    atoms: &'a AtomTable,
+    label_to_pc: &'a HashMap<u32, u32>,
+    lit_words: Vec<RawWord>,
+    root_literals: Vec<RawWord>,
+    lit_chunk_cache: HashMap<u32, Op16>,
+    raw_root_cache: HashMap<u64, Op16>,
+    insns: Vec<Insn>,
+    jump_tables: Vec<JumpTableDesc>,
+    ext_calls: Vec<ExtCallDesc>,
+    ext_call_dedup: HashMap<(u32, u32, u8), u32>,
+    export_ic_mfas: Vec<u64>,
+    bif_ic_keys: Vec<u64>,
+    map_key_ic_atoms: Vec<u32>,
+    bif_sites: Vec<BifSiteDesc>,
+    tagged_tuples: Vec<TaggedTupleDesc>,
+    tuple_builds: Vec<TupleBuildDesc>,
+    update_records: Vec<UpdateRecordDesc>,
+}
+
+impl<'a> LowerCtx<'a> {
+    fn new(mod_atom: u32, atoms: &'a AtomTable, label_to_pc: &'a HashMap<u32, u32>) -> Self {
+        Self {
+            mod_atom,
+            atoms,
+            label_to_pc,
+            lit_words: vec![RawWord::nil()],
+            root_literals: Vec::new(),
+            lit_chunk_cache: HashMap::new(),
+            raw_root_cache: HashMap::new(),
+            insns: Vec::new(),
+            jump_tables: Vec::new(),
+            ext_calls: Vec::new(),
+            ext_call_dedup: HashMap::new(),
+            export_ic_mfas: Vec::new(),
+            bif_ic_keys: Vec::new(),
+            map_key_ic_atoms: Vec::new(),
+            bif_sites: Vec::new(),
+            tagged_tuples: Vec::new(),
+            tuple_builds: Vec::new(),
+            update_records: Vec::new(),
+        }
+    }
+
+    fn finish(
+        self,
+        functions: Vec<FunctionDesc>,
+        exports: HashMap<(u32, u8), u32>,
+        lambdas: Vec<LambdaDesc>,
+    ) -> CodeModule {
+        let mut jt = Vec::with_capacity_in(self.jump_tables.len(), OriginAlloc::new());
+        jt.extend(self.jump_tables);
+
+        let mut tb = Vec::with_capacity_in(self.tuple_builds.len(), OriginAlloc::new());
+        tb.extend(self.tuple_builds);
+
+        let mut ur = Vec::with_capacity_in(self.update_records.len(), OriginAlloc::new());
+        ur.extend(self.update_records);
+
+        let export_ics = alloc_code_vec_with(self.export_ic_mfas.len(), |i| {
+            ExportIC::new(self.export_ic_mfas[i])
+        });
+        let bif_ics =
+            alloc_code_vec_with(self.bif_ic_keys.len(), |i| BifIC::new(self.bif_ic_keys[i]));
+        let ic_count = self.map_key_ic_atoms.len();
+        let map_key_ics =
+            alloc_code_vec_with(ic_count, |i| MapKeyIC::new(self.map_key_ic_atoms[i]));
+
+        CodeModule {
+            name_atom: self.mod_atom,
+            insns: alloc_code_slice(&self.insns),
+            literal_pool: Arc::from(self.lit_words),
+            root_literals: alloc_code_slice(&self.root_literals),
+            jump_tables: jt,
+            recv_markers: RecvMarkerTable::new(&[]),
+            export_ics,
+            map_key_ics,
+            bif_ics,
+            functions: alloc_code_slice(&functions),
+            exports,
+            ext_calls: alloc_code_slice(&self.ext_calls),
+            bif_sites: alloc_code_slice(&self.bif_sites),
+            tagged_tuples: alloc_code_slice(&self.tagged_tuples),
+            tuple_builds: tb,
+            update_records: ur,
+            lambdas: alloc_code_slice(&lambdas),
+            make_funs: Vec::new_in(OriginAlloc::new()),
+            map_ops: Vec::new_in(OriginAlloc::new()),
+            ic_count,
+        }
+    }
+
+    fn resolve_label(&self, lbl: u32) -> Result<u32, BeamLoadError> {
+        if lbl == 0 {
+            return Ok(NO_FAIL_PC);
+        }
+        self.label_to_pc
+            .get(&lbl)
+            .copied()
+            .ok_or(BeamLoadError::LabelNotFound(lbl))
+    }
+
+    fn resolve_label_pc24(&self, lbl: u32) -> Result<u32, BeamLoadError> {
+        if lbl == 0 {
+            return Ok(NO_FAIL_PC24);
+        }
+        let pc = *self
+            .label_to_pc
+            .get(&lbl)
+            .ok_or(BeamLoadError::LabelNotFound(lbl))?;
+        if pc >= NO_FAIL_PC24 {
+            return Err(BeamLoadError::PcOverflow);
+        }
+        Ok(pc)
+    }
+
+    fn intern_root_word(&mut self, word: RawWord) -> Result<Op16, BeamLoadError> {
+        if let Some(val) = word.as_small()
+            && (Op16::SMALL14_MIN..=Op16::SMALL14_MAX).contains(&val)
+        {
+            return Ok(Op16::small_imm14(val as i16));
+        }
+        // Only deduplicate immediates by raw bit-pattern so distinct `LitT` heap literals keep identity.
+        if !word.is_direct_ptr()
+            && let Some(&cached) = self.raw_root_cache.get(&word.0)
+        {
+            return Ok(cached);
+        }
+        let idx = u16::try_from(self.root_literals.len())
+            .ok()
+            .filter(|&i| i < 0x4000)
+            .ok_or(BeamLoadError::LiteralPoolOverflow)?;
+        self.root_literals.push(word);
+        let op = Op16::literal_idx14(idx);
+        if !word.is_direct_ptr() {
+            self.raw_root_cache.insert(word.0, op);
+        }
+        Ok(op)
+    }
+
+    fn lower_dst_reg(
+        &self,
+        op_arg: Option<&Operand>,
+        op_name: &'static str,
+    ) -> Result<Reg16, BeamLoadError> {
+        let Some(arg) = op_arg else {
+            return Err(BeamLoadError::MalformedOperand {
+                op: op_name,
+                detail: "missing destination register",
+            });
+        };
+        Self::unwrap_reg(arg, op_name)
+    }
+
+    fn unwrap_reg(arg: &Operand, op_name: &'static str) -> Result<Reg16, BeamLoadError> {
+        match arg {
+            Operand::XReg(idx) => {
+                if (*idx as usize) >= NUM_X_REGS {
+                    return Err(BeamLoadError::RegOutOfRange {
+                        kind: "X",
+                        index: *idx,
+                    });
+                }
+                Ok(Reg16::x(*idx as u16))
+            }
+            Operand::YReg(idx) => {
+                let y = u16::try_from(*idx).map_err(|_| BeamLoadError::RegOutOfRange {
+                    kind: "Y",
+                    index: *idx,
+                })?;
+                Ok(Reg16::y(y))
+            }
+            Operand::TypedReg { reg, .. } => Self::unwrap_reg(reg, op_name),
+            _ => Err(BeamLoadError::MalformedOperand {
+                op: op_name,
+                detail: "expected X or Y register",
+            }),
+        }
+    }
+
+    fn lower_src_op(
+        &mut self,
+        op_arg: Option<&Operand>,
+        op_name: &'static str,
+    ) -> Result<Op16, BeamLoadError> {
+        let Some(arg) = op_arg else {
+            return Err(BeamLoadError::MalformedOperand {
+                op: op_name,
+                detail: "missing source operand",
+            });
+        };
+        self.lower_operand_ref(arg, op_name)
+    }
+
+    fn lower_operand_ref(
+        &mut self,
+        arg: &Operand,
+        op_name: &'static str,
+    ) -> Result<Op16, BeamLoadError> {
+        match arg {
+            Operand::XReg(idx) => {
+                if (*idx as usize) >= NUM_X_REGS {
+                    return Err(BeamLoadError::RegOutOfRange {
+                        kind: "X",
+                        index: *idx,
+                    });
+                }
+                Ok(Op16::x_reg(*idx as u16))
+            }
+            Operand::YReg(idx) => {
+                let y = u16::try_from(*idx).ok().filter(|&v| v < 0x4000).ok_or(
+                    BeamLoadError::RegOutOfRange {
+                        kind: "Y",
+                        index: *idx,
+                    },
+                )?;
+                Ok(Op16::y_reg(y))
+            }
+            Operand::TypedReg { reg, .. } => self.lower_operand_ref(reg, op_name),
+            Operand::Integer(v) => {
+                let raw =
+                    RawWord::try_from_i64(*v).ok_or(BeamLoadError::UnsupportedBigIntLiteral)?;
+                self.intern_root_word(raw)
+            }
+            Operand::BigInteger(big) => {
+                let val = bigint_to_i61(big)?;
+                self.intern_root_word(RawWord::small(val))
+            }
+            Operand::Char(cp) => self.intern_root_word(RawWord::small(*cp as i64)),
+            Operand::Atom(None) => self.intern_root_word(RawWord::nil()),
+            Operand::Atom(Some(atom)) => {
+                let id = self.atoms.intern(atom.as_str());
+                self.intern_root_word(RawWord::atom(id))
+            }
+            Operand::Float(f) => {
+                let w = self.alloc_lit_float(*f);
+                self.intern_root_word(w)
+            }
+            Operand::Literal { index, value } => {
+                let ord = index.get();
+                if let Some(&cached) = self.lit_chunk_cache.get(&ord) {
+                    return Ok(cached);
+                }
+                let word = self.materialize_etf_term(value)?;
+                let idx = u16::try_from(self.root_literals.len())
+                    .ok()
+                    .filter(|&i| i < 0x4000)
+                    .ok_or(BeamLoadError::LiteralPoolOverflow)?;
+                self.root_literals.push(word);
+                let op = Op16::literal_idx14(idx);
+                self.lit_chunk_cache.insert(ord, op);
+                Ok(op)
+            }
+            Operand::Lambda(lam) if lam.num_free == 0 => {
+                let packed = (self.mod_atom as u64) | ((lam.old_index as u64) << 32);
+                let idx = self.lit_words.len();
+                self.lit_words.push(RawWord::closure_header(0, 0));
+                self.lit_words.push(RawWord(packed));
+                let w = RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx);
+                self.intern_root_word(w)
+            }
+            _ => Err(BeamLoadError::MalformedOperand {
+                op: op_name,
+                detail: "unsupported source operand variant",
+            }),
+        }
+    }
+
+    fn alloc_lit_float(&mut self, val: f64) -> RawWord {
+        let idx = self.lit_words.len();
+        self.lit_words.push(RawWord::float_header());
+        self.lit_words.push(RawWord(val.to_bits()));
+        RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx)
+    }
+
+    fn alloc_lit_heap_bin(&mut self, bytes: &[u8]) -> RawWord {
+        let idx = self.lit_words.len();
+        let data_words = bytes.len().div_ceil(8);
+        self.lit_words.push(RawWord::heap_bin_header(bytes.len()));
+        let start = self.lit_words.len();
+        self.lit_words.resize(start + data_words, RawWord(0));
+        pack_bytes_le_into_slice(&mut self.lit_words[start..], bytes);
+        RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx)
+    }
+
+    /// Materializes an arbitrary ETF `LitT` term tree directly into `SPACE_LITERAL`.
+    fn materialize_etf_term(&mut self, term: &Term) -> Result<RawWord, BeamLoadError> {
+        match term {
+            Term::SmallInteger(u) => Ok(RawWord::small(*u as i64)),
+            Term::Integer(i) => Ok(RawWord::small(*i as i64)),
+            Term::BigInt(b) => Ok(RawWord::small(bigint_to_i61(b)?)),
+            Term::Float(ef) => Ok(self.alloc_lit_float(ef.value())),
+            Term::Atom(a) => Ok(RawWord::atom(self.atoms.intern(a.as_str()))),
+            Term::Nil => Ok(RawWord::nil()),
+            Term::Tuple(elems) => {
+                if elems.is_empty() {
+                    return Ok(RawWord::EMPTY_TUPLE);
+                }
+                let mut child_words = Vec::with_capacity(elems.len());
+                for e in elems {
+                    child_words.push(self.materialize_etf_term(e)?);
+                }
+                let idx = self.lit_words.len();
+                self.lit_words
+                    .push(RawWord::tuple_header(child_words.len()));
+                self.lit_words.extend_from_slice(&child_words);
+                Ok(RawWord::direct(TAG_TUPLE, SPACE_LITERAL, idx))
+            }
+            Term::List { elements, tail } => {
+                let mut cur = self.materialize_etf_term(tail)?;
+                for elem in elements.iter().rev() {
+                    let h = self.materialize_etf_term(elem)?;
+                    let idx = self.lit_words.len();
+                    self.lit_words.push(h);
+                    self.lit_words.push(cur);
+                    cur = RawWord::direct(TAG_CONS, SPACE_LITERAL, idx);
+                }
+                Ok(cur)
+            }
+            Term::Binary(bytes) => Ok(self.alloc_lit_heap_bin(bytes)),
+            Term::BitBinary(bb) => {
+                let bytes = bb.bytes();
+                let rem_bits = bb.bits_in_last_byte();
+                let orig = self.alloc_lit_heap_bin(bytes);
+                if bytes.is_empty() || rem_bits == 8 {
+                    Ok(orig)
+                } else {
+                    let idx = self.lit_words.len();
+                    self.lit_words.push(RawWord::sub_bin_header(rem_bits, 0));
+                    self.lit_words.push(orig);
+                    self.lit_words.push(RawWord(0));
+                    self.lit_words.push(RawWord((bytes.len() - 1) as u64));
+                    Ok(RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx))
+                }
+            }
+            Term::Map(pairs) => {
+                let mut kv: Vec<(RawWord, RawWord)> = Vec::with_capacity(pairs.len());
+                for (k, v) in pairs {
+                    let kw = self.materialize_etf_term(k)?;
+                    let vw = self.materialize_etf_term(v)?;
+                    kv.push((kw, vw));
+                }
+                if kv.len() <= FLATMAP_LITERAL_LIMIT {
+                    self.sort_lit_map_pairs(&mut kv);
+                    let keys: Vec<RawWord> = kv.iter().map(|(k, _)| *k).collect();
+                    let vals: Vec<RawWord> = kv.iter().map(|(_, v)| *v).collect();
+                    let flags = compute_key_tuple_flags(&keys);
+                    let kt_idx = self.lit_words.len();
+                    self.lit_words
+                        .push(RawWord::key_tuple_header(keys.len(), flags));
+                    self.lit_words.extend_from_slice(&keys);
+                    let kt_word = RawWord::direct(TAG_BOXED, SPACE_LITERAL, kt_idx);
+
+                    let fm_idx = self.lit_words.len();
+                    self.lit_words
+                        .push(RawWord::flatmap_header(vals.len(), flags));
+                    self.lit_words.push(kt_word);
+                    self.lit_words.extend_from_slice(&vals);
+                    Ok(RawWord::direct(TAG_BOXED, SPACE_LITERAL, fm_idx))
+                } else {
+                    Ok(self.materialize_large_hamt_literal(&kv))
+                }
+            }
+            Term::Export(exp) => {
+                let m = self.atoms.intern(exp.module.as_str());
+                let f = self.atoms.intern(exp.function.as_str());
+                let packed = ((m as u64) << 32) | (f as u64);
+                let idx = self.lit_words.len();
+                self.lit_words
+                    .push(RawWord::closure_header(1, CLOSURE_FLAG_EXT_FUN));
+                self.lit_words.push(RawWord(packed));
+                self.lit_words.push(RawWord::small(exp.arity as i64));
+                Ok(RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx))
+            }
+            _ => Err(BeamLoadError::MalformedOperand {
+                op: "LitT",
+                detail: "unsupported literal ETF variant",
+            }),
+        }
+    }
+
+    fn sort_lit_map_pairs(&self, kv: &mut [(RawWord, RawWord)]) {
+        let lit_arc: Arc<[RawWord]> = Arc::from(self.lit_words.as_slice());
+        let owner = RegionOwner::with_literals(8, 8, lit_arc);
+        let atoms = self.atoms;
+        let _ = owner.with_turn_read(RawWord::nil(), |read, _| {
+            kv.sort_by(|(ka, _), (kb, _)| lit_map_key_cmp(read, atoms, *ka, *kb));
+        });
+    }
+
+    fn materialize_large_hamt_literal(&mut self, kv: &[(RawWord, RawWord)]) -> RawWord {
+        let lit_arc: Arc<[RawWord]> = Arc::from(self.lit_words.as_slice());
+        let mut owner = RegionOwner::with_literals((kv.len() * 8).max(256), 64, lit_arc);
+        let empty_kt = owner.intern_literal_key_tuple(&[]);
+        let empty_map = owner.intern_literal_flatmap(empty_kt, &[]);
+        let (mut root, ov) = owner
+            .with_heap_mut(|heap| {
+                let mut acc = empty_map;
+                for &(k, v) in kv {
+                    acc = hamt_insert_raw(heap, acc, k, v).expect("valid HAMT literal insert");
+                }
+                acc
+            })
+            .expect("valid scratch HAMT owner");
+        if ov.is_some() {
+            owner.collect_minor(core::slice::from_mut(&mut root), ov.as_ref());
+        }
+        let mut memo = HashMap::new();
+        self.copy_owner_word_into_literal(&owner, root, &mut memo)
+    }
+
+    fn copy_owner_word_into_literal(
+        &mut self,
+        owner: &RegionOwner,
+        word: RawWord,
+        memo: &mut HashMap<u64, RawWord>,
+    ) -> RawWord {
+        if !word.is_direct_ptr() || word.ptr_space() == SPACE_LITERAL {
+            return word;
+        }
+        if let Some(&cached) = memo.get(&word.0) {
+            return cached;
+        }
+        let slice = match word.ptr_space() {
+            SPACE_YOUNG => &owner.young[..owner.young_top],
+            SPACE_OLD => &owner.old[..owner.old_top],
+            _ => return word,
+        };
+        let src_idx = word.ptr_index();
+        let tag = word.tag();
+        if tag == TAG_CONS {
+            let h = self.copy_owner_word_into_literal(owner, slice[src_idx], memo);
+            let t = self.copy_owner_word_into_literal(owner, slice[src_idx + 1], memo);
+            let dst_idx = self.lit_words.len();
+            self.lit_words.push(h);
+            self.lit_words.push(t);
+            let out = RawWord::direct(TAG_CONS, SPACE_LITERAL, dst_idx);
+            memo.insert(word.0, out);
+            return out;
+        }
+        let hdr = slice[src_idx];
+        let children_len = RawWord::hamt_child_len(hdr.0);
+        let mut copied = Vec::with_capacity(1 + children_len);
+        copied.push(hdr);
+        for i in 0..children_len {
+            copied.push(self.copy_owner_word_into_literal(owner, slice[src_idx + 1 + i], memo));
+        }
+        let dst_idx = self.lit_words.len();
+        self.lit_words.extend_from_slice(&copied);
+        let out = RawWord::direct(tag, SPACE_LITERAL, dst_idx);
+        memo.insert(word.0, out);
+        out
+    }
+
+    fn intern_ext_call(&mut self, mod_atom: u32, fun_atom: u32, arity: u8) -> u32 {
+        if let Some(&idx) = self.ext_call_dedup.get(&(mod_atom, fun_atom, arity)) {
+            return idx;
+        }
+        let export_ic_idx = self.export_ic_mfas.len() as u32;
+        let mfa_packed = ((mod_atom as u64) << 32) | ((fun_atom as u64) << 8) | (arity as u64);
+        self.export_ic_mfas.push(mfa_packed);
+
+        let bif_ic_idx = self.bif_ic_keys.len() as u32;
+        self.bif_ic_keys.push(mfa_packed);
+
+        let idx = self.ext_calls.len() as u32;
+        self.ext_calls.push(ExtCallDesc {
+            mod_atom,
+            fun_atom,
+            arity,
+            export_ic_idx,
+            bif_ic_idx,
+        });
+        self.ext_call_dedup.insert((mod_atom, fun_atom, arity), idx);
+        idx
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_bif_site(
+        &mut self,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+        live: u8,
+        dst: Reg16,
+        fail_pc: u32,
+        args: [Op16; 3],
+    ) -> u32 {
+        let bif_ic_idx = self.bif_ic_keys.len() as u32;
+        let mfa_packed = ((mod_atom as u64) << 32) | ((fun_atom as u64) << 8) | (arity as u64);
+        self.bif_ic_keys.push(mfa_packed);
+        let site_idx = self.bif_sites.len() as u32;
+        self.bif_sites.push(BifSiteDesc {
+            mod_atom,
+            fun_atom,
+            arity,
+            live,
+            dst,
+            fail_pc,
+            args,
+            bif_ic_idx,
+        });
+        site_idx
+    }
+
+    fn lower_one(&mut self, insn: &DisasmInsn, func_idx: u32) -> Result<(), BeamLoadError> {
+        let op = insn.op.name;
+        let args = &insn.args;
+
+        match op {
+            "label" | "line" | "executable_line" | "debug_line" | "int_code_end" => {}
+
+            "func_info" => {
+                let arity = extract_u32(args.get(2), op, "arity")? as u8;
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BFuncInfo, arity, 0, func_idx));
+            }
+
+            "allocate" | "allocate_zero" => {
+                let need = extract_u32(args.first(), op, "stack_need")? as u16;
+                let live = extract_u32(args.get(1), op, "live")? as u16;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BAllocate, 0, need, 0, live));
+            }
+
+            "allocate_heap" | "allocate_heap_zero" => {
+                let need = extract_u32(args.first(), op, "stack_need")? as u16;
+                let heap_need = extract_alloc_words(args.get(1), op)? as u16;
+                let live = extract_u32(args.get(2), op, "live")? as u16;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BAllocate, 0, need, heap_need, live));
+            }
+
+            "deallocate" => {
+                let n = extract_u32(args.first(), op, "n")? as u16;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BDeallocate, 0, n, 0, 0));
+            }
+
+            "trim" => {
+                let words = extract_u32(args.first(), op, "words")? as u16;
+                let rem = extract_u32(args.get(1), op, "remaining")? as u16;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BTrim, 0, words, rem, 0));
+            }
+
+            "test_heap" => {
+                let heap_need = extract_alloc_words(args.first(), op)? as u16;
+                let live = extract_u32(args.get(1), op, "live")? as u16;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BTestHeap, 0, heap_need, live, 0));
+            }
+
+            "init_yregs" => {
+                let Some(Operand::List(items)) = args.first() else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected YReg list",
+                    });
+                };
+                for item in items {
+                    let reg = Self::unwrap_reg(item, op)?;
+                    self.insns.push(Insn::pack_rrr(
+                        Opcode::BInitYreg,
+                        0,
+                        reg.index() as u16,
+                        0,
+                        0,
+                    ));
+                }
+            }
+
+            "move" => {
+                let src = self.lower_src_op(args.first(), op)?;
+                let dst = self.lower_dst_reg(args.get(1), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BMove, 0, dst.0, src.0, 0));
+            }
+
+            "swap" => {
+                let a = self.lower_dst_reg(args.first(), op)?;
+                let b = self.lower_dst_reg(args.get(1), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BSwap, 0, a.0, b.0, 0));
+            }
+
+            "return" => {
+                self.insns.push(Insn::pack_rrr(Opcode::BReturn, 0, 0, 0, 0));
+            }
+
+            "jump" => {
+                let lbl = extract_label(args.first(), op)?;
+                let target_pc = self.resolve_label(lbl)?;
+                self.insns.push(Insn::jump(target_pc));
+            }
+
+            "call" => {
+                let arity = extract_u32(args.first(), op, "arity")? as u8;
+                let lbl = extract_label(args.get(1), op)?;
+                let target_pc = self.resolve_label(lbl)?;
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BCall, arity, 0, target_pc));
+            }
+
+            "call_only" => {
+                let arity = extract_u32(args.first(), op, "arity")? as u8;
+                let lbl = extract_label(args.get(1), op)?;
+                let target_pc = self.resolve_label(lbl)?;
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BCallOnly, arity, 0, target_pc));
+            }
+
+            "call_last" => {
+                let arity = extract_u32(args.first(), op, "arity")? as u8;
+                let lbl = extract_label(args.get(1), op)?;
+                let dealloc = extract_u32(args.get(2), op, "dealloc")? as u16;
+                let target_pc = self.resolve_label(lbl)?;
+                if dealloc > 0 {
+                    self.insns
+                        .push(Insn::pack_rrr(Opcode::BDeallocate, 0, dealloc, 0, 0));
+                }
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BCallOnly, arity, 0, target_pc));
+            }
+
+            "call_ext" | "call_ext_only" => {
+                let arity = extract_u32(args.first(), op, "arity")? as u8;
+                let (m, f, a) = self.extract_ext_func(args.get(1), op)?;
+                let ext_idx = self.intern_ext_call(m, f, a);
+                let code = if op == "call_ext" {
+                    Opcode::BCallExt
+                } else {
+                    Opcode::BCallExtOnly
+                };
+                self.insns.push(Insn::pack_ri32(code, arity, 0, ext_idx));
+            }
+
+            "call_ext_last" => {
+                let arity = extract_u32(args.first(), op, "arity")? as u8;
+                let (m, f, a) = self.extract_ext_func(args.get(1), op)?;
+                let dealloc = extract_u32(args.get(2), op, "dealloc")? as u16;
+                let ext_idx = self.intern_ext_call(m, f, a);
+                if dealloc > 0 {
+                    self.insns
+                        .push(Insn::pack_rrr(Opcode::BDeallocate, 0, dealloc, 0, 0));
+                }
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BCallExtOnly, arity, 0, ext_idx));
+            }
+
+            // --- Unary Type Tests (`BIsType`) ---
+            "is_integer" | "is_float" | "is_number" | "is_atom" | "is_pid" | "is_reference"
+            | "is_port" | "is_nil" | "is_binary" | "is_bitstr" | "is_list" | "is_nonempty_list"
+            | "is_tuple" | "is_map" | "is_boolean" | "is_function" => {
+                let kind = match op {
+                    "is_integer" => TypeTestKind::Integer,
+                    "is_float" => TypeTestKind::Float,
+                    "is_number" => TypeTestKind::Number,
+                    "is_atom" => TypeTestKind::Atom,
+                    "is_pid" => TypeTestKind::Pid,
+                    "is_reference" => TypeTestKind::Reference,
+                    "is_port" => TypeTestKind::Port,
+                    "is_nil" => TypeTestKind::Nil,
+                    "is_binary" => TypeTestKind::Binary,
+                    "is_bitstr" => TypeTestKind::Bitstr,
+                    "is_list" => TypeTestKind::List,
+                    "is_nonempty_list" => TypeTestKind::NonemptyList,
+                    "is_tuple" => TypeTestKind::Tuple,
+                    "is_map" => TypeTestKind::Map,
+                    "is_boolean" => TypeTestKind::Boolean,
+                    "is_function" => TypeTestKind::Function,
+                    _ => unreachable!(),
+                };
+                let lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(lbl)?;
+                let src = self.lower_src_op(args.get(1), op)?;
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BIsType, kind as u8, src.0, fail_pc));
+            }
+
+            "is_function2" => {
+                let lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label_pc24(lbl)?;
+                let src = self.lower_src_op(args.get(1), op)?;
+                let arity_op = self.lower_src_op(args.get(2), op)?;
+                self.insns.push(Insn::pack_ab_pc24(
+                    Opcode::BIsFunction2,
+                    src.0,
+                    arity_op.0,
+                    fail_pc,
+                ));
+            }
+
+            // --- Binary Relational & Equality Guards (1-word `pack_ab_pc24`) ---
+            "is_lt" | "is_ge" | "is_eq_exact" | "is_ne_exact" | "is_eq" | "is_ne" => {
+                let code = match op {
+                    "is_lt" => Opcode::BIsLt,
+                    "is_ge" => Opcode::BIsGe,
+                    "is_eq_exact" => Opcode::BIsEqExact,
+                    "is_ne_exact" => Opcode::BIsNeExact,
+                    "is_eq" => Opcode::BIsEq,
+                    "is_ne" => Opcode::BIsNe,
+                    _ => unreachable!(),
+                };
+                let lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label_pc24(lbl)?;
+                let lhs = self.lower_src_op(args.get(1), op)?;
+                let rhs = self.lower_src_op(args.get(2), op)?;
+                self.insns
+                    .push(Insn::pack_ab_pc24(code, lhs.0, rhs.0, fail_pc));
+            }
+
+            "test_arity" => {
+                let lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label_pc24(lbl)?;
+                let src = self.lower_src_op(args.get(1), op)?;
+                let arity = extract_u32(args.get(2), op, "arity")? as u16;
+                self.insns.push(Insn::pack_ab_pc24(
+                    Opcode::BTestArity,
+                    src.0,
+                    arity,
+                    fail_pc,
+                ));
+            }
+
+            "is_tagged_tuple" => {
+                let lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(lbl)?;
+                let src = self.lower_src_op(args.get(1), op)?;
+                let arity = extract_u32(args.get(2), op, "arity")?;
+                let tag_atom = self.extract_atom_id(args.get(3), op)?;
+                let desc_idx = self.tagged_tuples.len() as u32;
+                self.tagged_tuples.push(TaggedTupleDesc {
+                    fail_pc,
+                    arity,
+                    tag_atom,
+                });
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BIsTaggedTuple, 0, src.0, desc_idx));
+            }
+
+            "select_val" => {
+                let src = self.lower_src_op(args.first(), op)?;
+                let fail_lbl = extract_label(args.get(1), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let jt = self.lower_select_val_table(args.get(2), fail_pc)?;
+                let jt_idx = self.jump_tables.len() as u32;
+                self.jump_tables.push(jt);
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BSelectVal, 0, src.0, jt_idx));
+            }
+
+            "select_tuple_arity" => {
+                let src = self.lower_src_op(args.first(), op)?;
+                let fail_lbl = extract_label(args.get(1), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let Some(Operand::List(items)) = args.get(2) else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected arity-label list",
+                    });
+                };
+                let mut pairs = Vec::with_capacity(items.len() / 2);
+                for [arity_op, lbl_op] in items.as_chunks::<2>().0 {
+                    let arity = extract_u32(Some(arity_op), op, "arity")?;
+                    let lbl = extract_label(Some(lbl_op), op)?;
+                    pairs.push((arity, self.resolve_label(lbl)?));
+                }
+                let jt_idx = self.jump_tables.len() as u32;
+                self.jump_tables
+                    .push(JumpTableDesc::tuple_arity(pairs, fail_pc));
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BSelectTupleArity, 0, src.0, jt_idx));
+            }
+
+            // --- Lists & Tuples ---
+            "put_list" => {
+                let head = self.lower_src_op(args.first(), op)?;
+                let tail = self.lower_src_op(args.get(1), op)?;
+                let dst = self.lower_dst_reg(args.get(2), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BPutList, 0, dst.0, head.0, tail.0));
+            }
+
+            "get_list" => {
+                let src = self.lower_src_op(args.first(), op)?;
+                let hd = self.lower_dst_reg(args.get(1), op)?;
+                let tl = self.lower_dst_reg(args.get(2), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BGetList, 0, src.0, hd.0, tl.0));
+            }
+
+            "get_hd" => {
+                let src = self.lower_src_op(args.first(), op)?;
+                let dst = self.lower_dst_reg(args.get(1), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BGetHd, 0, dst.0, src.0, 0));
+            }
+
+            "get_tl" => {
+                let src = self.lower_src_op(args.first(), op)?;
+                let dst = self.lower_dst_reg(args.get(1), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BGetTl, 0, dst.0, src.0, 0));
+            }
+
+            "put_tuple2" => {
+                let dst = self.lower_dst_reg(args.first(), op)?;
+                let Some(Operand::List(items)) = args.get(1) else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected element list",
+                    });
+                };
+                if items.len() == 2 {
+                    let e0 = self.lower_operand_ref(&items[0], op)?;
+                    let e1 = self.lower_operand_ref(&items[1], op)?;
+                    self.insns
+                        .push(Insn::pack_rrr(Opcode::BPutTuple2, 0, dst.0, e0.0, e1.0));
+                } else {
+                    let mut elems = Vec::with_capacity(items.len());
+                    for item in items {
+                        elems.push(self.lower_operand_ref(item, op)?);
+                    }
+                    let desc_idx = self.tuple_builds.len() as u32;
+                    self.tuple_builds.push(TupleBuildDesc {
+                        elems: alloc_code_slice(&elems),
+                    });
+                    self.insns
+                        .push(Insn::pack_ri32(Opcode::BPutTuple, 0, dst.0, desc_idx));
+                }
+            }
+
+            "get_tuple_element" => {
+                let src = self.lower_src_op(args.first(), op)?;
+                let idx0 = extract_u32(args.get(1), op, "index")? as u16;
+                let dst = self.lower_dst_reg(args.get(2), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BGetTupleElem, 0, dst.0, src.0, idx0));
+            }
+
+            "update_record" => {
+                // args: [hint_atom, size_u, src, dst, {list, [offset_1based, val, ...]}]
+                let size = extract_u32(args.get(1), op, "size")?;
+                let src = self.lower_src_op(args.get(2), op)?;
+                let dst = self.lower_dst_reg(args.get(3), op)?;
+                let Some(Operand::List(items)) = args.get(4) else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected update list",
+                    });
+                };
+                let mut updates = Vec::with_capacity(items.len() / 2);
+                for [off_op, val_item] in items.as_chunks::<2>().0 {
+                    let offset_1based = extract_u32(Some(off_op), op, "offset")?;
+                    let val_op = self.lower_operand_ref(val_item, op)?;
+                    updates.push((offset_1based, val_op));
+                }
+                let desc_idx = self.update_records.len() as u32;
+                self.update_records.push(UpdateRecordDesc {
+                    size,
+                    src,
+                    updates: alloc_code_slice(&updates),
+                });
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BUpdateRecord, 0, dst.0, desc_idx));
+            }
+
+            // --- `bif0..3` & `gc_bif1..3` ---
+            "bif0" => {
+                let (m, f, _) = self.extract_ext_func(args.first(), op)?;
+                let dst = self.lower_dst_reg(args.get(1), op)?;
+                let site_idx = self.alloc_bif_site(m, f, 0, 0, dst, NO_FAIL_PC, [Op16(0); 3]);
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BBifCall, 0, dst.0, site_idx));
+            }
+
+            "bif1" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let (m, f, _) = self.extract_ext_func(args.get(1), op)?;
+                let a0 = self.lower_src_op(args.get(2), op)?;
+                let dst = self.lower_dst_reg(args.get(3), op)?;
+                self.emit_bif1(m, f, 0, dst, fail_pc, a0);
+            }
+
+            "gc_bif1" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let live = extract_u32(args.get(1), op, "live")? as u8;
+                let (m, f, _) = self.extract_ext_func(args.get(2), op)?;
+                let a0 = self.lower_src_op(args.get(3), op)?;
+                let dst = self.lower_dst_reg(args.get(4), op)?;
+                self.emit_bif1(m, f, live, dst, fail_pc, a0);
+            }
+
+            "bif2" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let (m, f, _) = self.extract_ext_func(args.get(1), op)?;
+                let a0 = self.lower_src_op(args.get(2), op)?;
+                let a1 = self.lower_src_op(args.get(3), op)?;
+                let dst = self.lower_dst_reg(args.get(4), op)?;
+                self.emit_bif2(m, f, 0, dst, fail_pc, a0, a1);
+            }
+
+            "gc_bif2" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let live = extract_u32(args.get(1), op, "live")? as u8;
+                let (m, f, _) = self.extract_ext_func(args.get(2), op)?;
+                let a0 = self.lower_src_op(args.get(3), op)?;
+                let a1 = self.lower_src_op(args.get(4), op)?;
+                let dst = self.lower_dst_reg(args.get(5), op)?;
+                self.emit_bif2(m, f, live, dst, fail_pc, a0, a1);
+            }
+
+            "bif3" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let (m, f, _) = self.extract_ext_func(args.get(1), op)?;
+                let a0 = self.lower_src_op(args.get(2), op)?;
+                let a1 = self.lower_src_op(args.get(3), op)?;
+                let a2 = self.lower_src_op(args.get(4), op)?;
+                let dst = self.lower_dst_reg(args.get(5), op)?;
+                let site_idx = self.alloc_bif_site(m, f, 3, 0, dst, fail_pc, [a0, a1, a2]);
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BBifCall, 3, dst.0, site_idx));
+            }
+
+            "gc_bif3" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let live = extract_u32(args.get(1), op, "live")? as u8;
+                let (m, f, _) = self.extract_ext_func(args.get(2), op)?;
+                let a0 = self.lower_src_op(args.get(3), op)?;
+                let a1 = self.lower_src_op(args.get(4), op)?;
+                let a2 = self.lower_src_op(args.get(5), op)?;
+                let dst = self.lower_dst_reg(args.get(6), op)?;
+                let site_idx = self.alloc_bif_site(m, f, 3, live, dst, fail_pc, [a0, a1, a2]);
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BBifCall, 3, dst.0, site_idx));
+            }
+
+            // --- Clause / Match Fault Terminators ---
+            "badmatch" => {
+                let src = self.lower_src_op(args.first(), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BBadmatch, 0, src.0, 0, 0));
+            }
+
+            "case_end" => {
+                let src = self.lower_src_op(args.first(), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BCaseEnd, 0, src.0, 0, 0));
+            }
+
+            "if_end" => {
+                self.insns.push(Insn::pack_rrr(Opcode::BIfEnd, 0, 0, 0, 0));
+            }
+
+            "badrecord" => {
+                let src = self.lower_src_op(args.first(), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BBadrecord, 0, src.0, 0, 0));
+            }
+
+            "try_case_end" => {
+                let src = self.lower_src_op(args.first(), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BTryCaseEnd, 0, src.0, 0, 0));
+            }
+
+            // --- BEAM Actor Send & Receive ---
+            "send" => {
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BBeamSend, 0, 0, 0, 0));
+            }
+
+            "loop_rec" => {
+                let lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(lbl)?;
+                let dst = self.lower_dst_reg(args.get(1), op)?;
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BLoopRec, 0, dst.0, fail_pc));
+            }
+
+            "loop_rec_end" => {
+                let lbl = extract_label(args.first(), op)?;
+                let start_pc = self.resolve_label(lbl)?;
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BLoopRecEnd, 0, 0, start_pc));
+            }
+
+            "remove_message" => {
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BRemoveMessage, 0, 0, 0, 0));
+            }
+
+            "wait" => {
+                let lbl = extract_label(args.first(), op)?;
+                let start_pc = self.resolve_label(lbl)?;
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BWait, 0, 0, start_pc));
+            }
+
+            "wait_timeout" => {
+                let lbl = extract_label(args.first(), op)?;
+                let start_pc = self.resolve_label(lbl)?;
+                let timeout = self.lower_src_op(args.get(1), op)?;
+                self.insns.push(Insn::pack_ri32(
+                    Opcode::BWaitTimeout,
+                    0,
+                    timeout.0,
+                    start_pc,
+                ));
+            }
+
+            "timeout" => {
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BTimeout, 0, 0, 0, 0));
+            }
+
+            "on_load" | "nif_start" | "recv_marker_bind" | "recv_marker_clear"
+            | "recv_marker_use" => {
+                self.insns.push(Insn::pack_rrr(Opcode::BNop, 0, 0, 0, 0));
+            }
+
+            "recv_marker_reserve" => {
+                let dst = self.lower_dst_reg(args.first(), op)?;
+                let undef =
+                    self.intern_root_word(RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED))?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BMove, 0, dst.0, undef.0, 0));
+            }
+
+            // Remaining opcodes (closures, maps, try/catch, floats, bit-syntax) are wired in Commit 8:
+            // emit `BUnimplemented` cleanly so mixed `.beam` fixtures load without error.
+            _ => {
+                self.insns.push(Insn::pack_ri32(
+                    Opcode::BUnimplemented,
+                    0,
+                    0,
+                    insn.op.num as u32,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_bif1(
+        &mut self,
+        mod_atom: u32,
+        fun_atom: u32,
+        live: u8,
+        dst: Reg16,
+        fail_pc: u32,
+        a0: Op16,
+    ) {
+        if fail_pc == NO_FAIL_PC
+            && self.atoms.resolve(mod_atom).as_deref() == Some("erlang")
+            && let Some(fname) = self.atoms.resolve(fun_atom)
+        {
+            match fname.as_str() {
+                "-" => {
+                    self.insns
+                        .push(Insn::pack_rrr(Opcode::BNeg, live, dst.0, a0.0, 0));
+                    return;
+                }
+                "bnot" => {
+                    self.insns
+                        .push(Insn::pack_rrr(Opcode::BBnot, live, dst.0, a0.0, 0));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let site_idx = self.alloc_bif_site(
+            mod_atom,
+            fun_atom,
+            1,
+            live,
+            dst,
+            fail_pc,
+            [a0, Op16(0), Op16(0)],
+        );
+        self.insns
+            .push(Insn::pack_ri32(Opcode::BBifCall, 1, dst.0, site_idx));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_bif2(
+        &mut self,
+        mod_atom: u32,
+        fun_atom: u32,
+        live: u8,
+        dst: Reg16,
+        fail_pc: u32,
+        a0: Op16,
+        a1: Op16,
+    ) {
+        if fail_pc == NO_FAIL_PC
+            && self.atoms.resolve(mod_atom).as_deref() == Some("erlang")
+            && let Some(fname) = self.atoms.resolve(fun_atom)
+        {
+            let fast_op = match fname.as_str() {
+                "+" => Some(Opcode::BAdd),
+                "-" => Some(Opcode::BSub),
+                "*" => Some(Opcode::BMul),
+                "div" => Some(Opcode::BDiv),
+                "rem" => Some(Opcode::BRem),
+                "band" => Some(Opcode::BBand),
+                "bor" => Some(Opcode::BBor),
+                "bxor" => Some(Opcode::BBxor),
+                "bsl" => Some(Opcode::BBsl),
+                "bsr" => Some(Opcode::BBsr),
+                _ => None,
+            };
+            if let Some(code) = fast_op {
+                self.insns
+                    .push(Insn::pack_rrr(code, live, dst.0, a0.0, a1.0));
+                return;
+            }
+        }
+        let site_idx =
+            self.alloc_bif_site(mod_atom, fun_atom, 2, live, dst, fail_pc, [a0, a1, Op16(0)]);
+        self.insns
+            .push(Insn::pack_ri32(Opcode::BBifCall, 2, dst.0, site_idx));
+    }
+
+    fn lower_select_val_table(
+        &mut self,
+        list_arg: Option<&Operand>,
+        fail_pc: u32,
+    ) -> Result<JumpTableDesc, BeamLoadError> {
+        let Some(Operand::List(items)) = list_arg else {
+            return Err(BeamLoadError::MalformedOperand {
+                op: "select_val",
+                detail: "expected case list",
+            });
+        };
+        let mut pairs: Vec<(RawWord, u32)> = Vec::with_capacity(items.len() / 2);
+        let mut all_small = !items.is_empty();
+        let mut min_small = i64::MAX;
+        let mut max_small = i64::MIN;
+
+        for [key_op, lbl_op] in items.as_chunks::<2>().0 {
+            let key_word = self.operand_to_immediate_key(key_op)?;
+            let lbl = extract_label(Some(lbl_op), "select_val")?;
+            let target_pc = self.resolve_label(lbl)?;
+            if let Some(s) = key_word.as_small() {
+                min_small = min_small.min(s);
+                max_small = max_small.max(s);
+            } else {
+                all_small = false;
+            }
+            pairs.push((key_word, target_pc));
+        }
+
+        if all_small
+            && pairs.len() >= 4
+            && let Some(span) = max_small
+                .checked_sub(min_small)
+                .and_then(|d| d.checked_add(1))
+                .and_then(|s| usize::try_from(s).ok())
+            && span <= pairs.len().saturating_mul(4)
+        {
+            let mut dense = vec![fail_pc; span];
+            for &(k, target) in &pairs {
+                if let Some(s) = k.as_small() {
+                    dense[(s - min_small) as usize] = target;
+                }
+            }
+            return Ok(JumpTableDesc::dense_int(min_small, &dense, fail_pc));
+        }
+        Ok(JumpTableDesc::sorted_word(pairs, fail_pc))
+    }
+
+    fn operand_to_immediate_key(&self, op: &Operand) -> Result<RawWord, BeamLoadError> {
+        match op {
+            Operand::Integer(v) => {
+                RawWord::try_from_i64(*v).ok_or(BeamLoadError::UnsupportedBigIntLiteral)
+            }
+            Operand::BigInteger(b) => Ok(RawWord::small(bigint_to_i61(b)?)),
+            Operand::Char(c) => Ok(RawWord::small(*c as i64)),
+            Operand::Atom(None) => Ok(RawWord::nil()),
+            Operand::Atom(Some(a)) => Ok(RawWord::atom(self.atoms.intern(a.as_str()))),
+            Operand::Literal { value, .. } => match value {
+                Term::SmallInteger(u) => Ok(RawWord::small(*u as i64)),
+                Term::Integer(i) => Ok(RawWord::small(*i as i64)),
+                Term::BigInt(b) => Ok(RawWord::small(bigint_to_i61(b)?)),
+                Term::Atom(a) => Ok(RawWord::atom(self.atoms.intern(a.as_str()))),
+                Term::Nil => Ok(RawWord::nil()),
+                Term::Tuple(e) if e.is_empty() => Ok(RawWord::EMPTY_TUPLE),
+                _ => Err(BeamLoadError::MalformedOperand {
+                    op: "select_val",
+                    detail: "non-immediate select_val literal key",
+                }),
+            },
+            _ => Err(BeamLoadError::MalformedOperand {
+                op: "select_val",
+                detail: "non-immediate select_val key",
+            }),
+        }
+    }
+
+    fn extract_ext_func(
+        &self,
+        arg: Option<&Operand>,
+        op: &'static str,
+    ) -> Result<(u32, u32, u8), BeamLoadError> {
+        let Some(Operand::ExtFunc {
+            module,
+            function,
+            arity,
+        }) = arg
+        else {
+            return Err(BeamLoadError::MalformedOperand {
+                op,
+                detail: "expected ExtFunc",
+            });
+        };
+        let m = self.atoms.intern(module.as_str());
+        let f = self.atoms.intern(function.as_str());
+        let a = u8::try_from(*arity).unwrap_or(u8::MAX);
+        Ok((m, f, a))
+    }
+
+    fn extract_atom_id(
+        &self,
+        arg: Option<&Operand>,
+        op: &'static str,
+    ) -> Result<u32, BeamLoadError> {
+        let Some(Operand::Atom(Some(a))) = arg else {
+            return Err(BeamLoadError::MalformedOperand {
+                op,
+                detail: "expected named Atom",
+            });
+        };
+        Ok(self.atoms.intern(a.as_str()))
+    }
+}
+
+fn lit_map_key_cmp(
+    read: &dreamvm_core_heap::TurnRead<'_, '_>,
+    atoms: &AtomTable,
+    a: RawWord,
+    b: RawWord,
+) -> Ordering {
+    let a_int = a.as_small();
+    let b_int = b.as_small();
+    let a_flt = is_boxed_float(read, a);
+    let b_flt = is_boxed_float(read, b);
+    match ((a_int, a_flt), (b_int, b_flt)) {
+        ((Some(ia), _), (Some(ib), _)) => ia.cmp(&ib),
+        ((Some(_), _), (None, Some(_))) => Ordering::Less,
+        ((None, Some(_)), (Some(_), _)) => Ordering::Greater,
+        ((None, Some(fa)), (None, Some(fb))) => fa.total_cmp(&fb),
+        _ => term_cmp_erlang(read, Some(atoms), a, b),
+    }
+}
+
+fn is_boxed_float(read: &dreamvm_core_heap::TurnRead<'_, '_>, w: RawWord) -> Option<f64> {
+    if (w.0 & TAG_MASK) != TAG_BOXED {
+        return None;
+    }
+    let s = read.space_slice(w.0);
+    let idx = w.ptr_index();
+    let hdr = s.get(idx)?.0;
+    if (hdr & TAG_MASK) == TAG_HEADER && (hdr & HDR_SUBTAG_MASK) == HDR_FLOAT {
+        Some(f64::from_bits(s.get(idx + 1)?.0))
+    } else {
+        None
+    }
+}
+
+fn bigint_to_i61(big: &BigInt) -> Result<i64, BeamLoadError> {
+    if big.digits.len() > 8 {
+        return Err(BeamLoadError::UnsupportedBigIntLiteral);
+    }
+    let mut mag: u128 = 0;
+    for (i, &d) in big.digits.iter().enumerate() {
+        mag |= (d as u128) << (i * 8);
+    }
+    let val: i128 = match big.sign {
+        Sign::Positive => mag as i128,
+        Sign::Negative => -(mag as i128),
+    };
+    if val < (SMALL_MIN as i128) || val > (SMALL_MAX as i128) {
+        return Err(BeamLoadError::UnsupportedBigIntLiteral);
+    }
+    Ok(val as i64)
+}
+
+fn extract_u32(
+    arg: Option<&Operand>,
+    op: &'static str,
+    field: &'static str,
+) -> Result<u32, BeamLoadError> {
+    match arg {
+        Some(Operand::U(v)) => {
+            u32::try_from(*v).map_err(|_| BeamLoadError::MalformedOperand { op, detail: field })
+        }
+        _ => Err(BeamLoadError::MalformedOperand { op, detail: field }),
+    }
+}
+
+fn extract_label(arg: Option<&Operand>, op: &'static str) -> Result<u32, BeamLoadError> {
+    match arg {
+        Some(Operand::Label(lbl)) => Ok(*lbl),
+        _ => Err(BeamLoadError::MalformedOperand {
+            op,
+            detail: "expected Label",
+        }),
+    }
+}
+
+fn extract_alloc_words(arg: Option<&Operand>, op: &'static str) -> Result<u32, BeamLoadError> {
+    match arg {
+        Some(Operand::U(v)) => Ok((*v).min(u16::MAX as u64) as u32),
+        Some(Operand::AllocList(entries)) => {
+            let mut total: u64 = 0;
+            for Alloc { kind, value } in entries {
+                let words = match kind {
+                    AllocKind::Words => *value,
+                    AllocKind::Floats => value.saturating_mul(2),
+                    AllocKind::Funs => value.saturating_mul(4),
+                };
+                total = total.saturating_add(words);
+            }
+            Ok(total.min(u16::MAX as u64) as u32)
+        }
+        _ => Err(BeamLoadError::MalformedOperand {
+            op,
+            detail: "expected U or AllocList",
+        }),
+    }
+}
+
+// Keep unused-import lint clean when `ON_HEAP_BIN_LIMIT` is only referenced in doc/invariants.
+const _: usize = ON_HEAP_BIN_LIMIT;

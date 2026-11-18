@@ -47,6 +47,7 @@ pub enum BinView<'a> {
         buf: [u8; ON_HEAP_BIN_LIMIT],
         len: u8,
     },
+    Owned(Vec<u8>),
 }
 
 impl<'a> BinView<'a> {
@@ -55,6 +56,7 @@ impl<'a> BinView<'a> {
         match self {
             Self::Borrowed(s) => s,
             Self::Inline { buf, len } => &buf[..(*len as usize)],
+            Self::Owned(v) => v.as_slice(),
         }
     }
 }
@@ -562,25 +564,37 @@ fn unpack_heap_bin_tail<'a>(
     byte_off: usize,
     byte_len: usize,
 ) -> Option<BinView<'a>> {
-    if byte_len > ON_HEAP_BIN_LIMIT {
+    let total = RawWord::header_payload(orig_tail.first()?.0);
+    if byte_off.checked_add(byte_len)? > total {
         return None;
     }
-    let total = RawWord::header_payload(orig_tail.first()?.0);
     let data_words = total.div_ceil(8);
     let words = orig_tail.get(1..1 + data_words)?;
-    let mut full = [0u8; ON_HEAP_BIN_LIMIT];
-    for (i, w) in words.iter().enumerate() {
-        let bytes = w.0.to_le_bytes();
-        let dst_start = i * 8;
-        let copy_n = (ON_HEAP_BIN_LIMIT - dst_start).min(8);
-        full[dst_start..dst_start + copy_n].copy_from_slice(&bytes[..copy_n]);
+    if total <= ON_HEAP_BIN_LIMIT {
+        let mut full = [0u8; ON_HEAP_BIN_LIMIT];
+        for (i, w) in words.iter().enumerate() {
+            let bytes = w.0.to_le_bytes();
+            let dst_start = i * 8;
+            let copy_n = (ON_HEAP_BIN_LIMIT - dst_start).min(8);
+            full[dst_start..dst_start + copy_n].copy_from_slice(&bytes[..copy_n]);
+        }
+        let mut out = [0u8; ON_HEAP_BIN_LIMIT];
+        out[..byte_len].copy_from_slice(full.get(byte_off..byte_off + byte_len)?);
+        Some(BinView::Inline {
+            buf: out,
+            len: byte_len as u8,
+        })
+    } else {
+        // Large literal `HDR_HEAP_BIN` stored directly in `SPACE_LITERAL` (`LitT`).
+        let mut full = Vec::with_capacity(data_words * 8);
+        for w in words {
+            full.extend_from_slice(&w.0.to_le_bytes());
+        }
+        full.truncate(total);
+        Some(BinView::Owned(
+            full.get(byte_off..byte_off + byte_len)?.to_vec(),
+        ))
     }
-    let mut out = [0u8; ON_HEAP_BIN_LIMIT];
-    out[..byte_len].copy_from_slice(full.get(byte_off..byte_off + byte_len)?);
-    Some(BinView::Inline {
-        buf: out,
-        len: byte_len as u8,
-    })
 }
 
 #[cfg(test)]

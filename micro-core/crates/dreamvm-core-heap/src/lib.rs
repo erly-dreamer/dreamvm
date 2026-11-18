@@ -32,6 +32,8 @@ pub mod flatmap;
 pub mod hamt;
 #[forbid(unsafe_code)]
 pub mod region;
+#[forbid(unsafe_code)]
+pub mod term_cmp;
 
 pub use origin_alloc::{AllocCategory, Binary, Code, Ets, OriginAlloc, OriginStats, Processes};
 pub use region::{
