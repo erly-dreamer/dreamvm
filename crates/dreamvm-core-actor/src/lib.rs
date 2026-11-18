@@ -51,9 +51,9 @@ pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_PRIORITY_FLAG, ALIAS_REF_FLAG, DetachedTerm, PendingSpawn,
     PidSlot, PidSlotDirectory, ProcessSlab, SchedulerDoorbell, SchedulerShardDir, SignalEnvelope,
     SignalFoldResult, SpawnMemOpts, SpawnTarget, alloc_kernel_ref_id, alloc_local_ref_on_owner,
-    enqueue_down_ref_tuple, enqueue_exit_tuple, flush_monitor_down_from_mailbox,
-    fold_signal_into_actor, pack_alias_ref_id, pack_alias_ref_id_ext, read_local_ref_id,
-    unpack_alias_ref_id,
+    enqueue_down_object_tuple, enqueue_down_ref_tuple, enqueue_exit_tuple,
+    flush_monitor_down_from_mailbox, fold_signal_into_actor, pack_alias_ref_id,
+    pack_alias_ref_id_ext, read_local_ref_id, unpack_alias_ref_id,
 };
 pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
 
@@ -692,6 +692,29 @@ pub struct OutboundMsg {
 pub struct MonitorEntry {
     pub monitor_ref: u64,
     pub observer_pid: RawWord,
+    /// `0` for PID-targeted monitors; non-zero atom index for name-targeted monitors
+    /// (`{'DOWN', Ref, process, {NameAtom, LocalNodeAtom}, Reason}`).
+    pub named_target_atom: u32,
+}
+
+impl MonitorEntry {
+    #[inline(always)]
+    pub const fn pid(monitor_ref: u64, observer_pid: RawWord) -> Self {
+        Self {
+            monitor_ref,
+            observer_pid,
+            named_target_atom: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn named(monitor_ref: u64, observer_pid: RawWord, named_target_atom: u32) -> Self {
+        Self {
+            monitor_ref,
+            observer_pid,
+            named_target_atom,
+        }
+    }
 }
 
 /// Per-process `erlang:trace/3` flag bits stored in `ColdSuspendedState.trace_flags`.
@@ -1617,10 +1640,9 @@ impl ActorTable {
             let woke = enqueue_down_tuple(obs, mon_ref, target_pid, reason, wheel);
             return Some((mon_ref, woke));
         }
-        tgt.exec.monitors.push(MonitorEntry {
-            monitor_ref: mon_ref,
-            observer_pid,
-        });
+        tgt.exec
+            .monitors
+            .push(MonitorEntry::pid(mon_ref, observer_pid));
         Some((mon_ref, false))
     }
 }

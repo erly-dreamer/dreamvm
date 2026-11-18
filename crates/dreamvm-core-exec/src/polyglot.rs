@@ -106,6 +106,7 @@ pub fn poll_polyglot_home_turn(
                         events.push(KernelTurnEvent::Monitor {
                             target,
                             monitor_ref: mon_ref,
+                            named_target_atom: 0,
                         });
                         let req_w = req_payload.materialize_into(&mut actor.exec.heap);
                         let alias_w = alloc_local_ref_on_owner(&mut actor.exec.heap, alias_ref);
@@ -313,6 +314,7 @@ pub fn poll_polyglot_home_turn(
                         events.push(KernelTurnEvent::Monitor {
                             target,
                             monitor_ref,
+                            named_target_atom: 0,
                         });
                     }
                     ThreadOutboundEffect::FinishedOk(ret_det) => {
@@ -368,6 +370,7 @@ pub fn poll_polyglot_home_turn(
                         events.push(KernelTurnEvent::Monitor {
                             target,
                             monitor_ref,
+                            named_target_atom: 0,
                         });
                     }
                     ScopedOutbound::CloseNormal(ret_det) => {

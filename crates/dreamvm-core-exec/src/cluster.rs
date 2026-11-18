@@ -17,7 +17,7 @@ use dreamvm_core_actor::{
     ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnMemOpts, SpawnTarget, ThreadBridge,
     ThreadCtx, ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
     TurnOutcomeView, TypedGenServer, alloc_kernel_ref_id, alloc_local_ref_on_owner,
-    enqueue_down_ref_tuple, enqueue_exit_tuple, fold_signal_into_actor, gate_bits,
+    enqueue_down_object_tuple, enqueue_exit_tuple, fold_signal_into_actor, gate_bits,
     pack_alias_ref_id_ext, read_local_ref_id,
 };
 use dreamvm_core_code::{
@@ -86,6 +86,7 @@ pub enum KernelTurnEvent {
     Monitor {
         target: RawWord,
         monitor_ref: u64,
+        named_target_atom: u32,
     },
     Demonitor {
         target: RawWord,
@@ -472,8 +473,8 @@ pub fn try_eval_kernel_bif<'code>(
         }
         ("monitor", 2) | ("monitor", 3) => {
             let kind = env.regs[0];
-            let target = env.regs[1];
-            if kind != RawWord::atom(ATOM_PROCESS) || target.as_pid().is_none() {
+            let raw_target = env.regs[1];
+            if kind != RawWord::atom(ATOM_PROCESS) {
                 return Some(Err(raise_beam_error(
                     env,
                     pc,
@@ -482,6 +483,57 @@ pub fn try_eval_kernel_bif<'code>(
                     RawWord::atom(ATOM_BADARG),
                 )));
             }
+            let (resolved_pid, named_target_atom): (Option<RawWord>, u32) =
+                if raw_target.as_pid().is_some() {
+                    (Some(raw_target), 0)
+                } else if let Some(name_atom) = raw_target.as_atom() {
+                    if name_atom == ATOM_UNDEFINED {
+                        return Some(Err(raise_beam_error(
+                            env,
+                            pc,
+                            *reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARG),
+                        )));
+                    }
+                    (kctx.dir.whereis_name(name_atom), name_atom)
+                } else if let Some((name_atom, node_atom)) = env
+                    .heap
+                    .with_turn_read(raw_target, |read, bw| {
+                        if read.tuple_arity(bw)? != 2 {
+                            return None;
+                        }
+                        let na = read.tuple_element_1based(bw, 1)?.as_atom()?;
+                        let nd = read.tuple_element_1based(bw, 2)?.as_atom()?;
+                        Some((na, nd))
+                    })
+                    .flatten()
+                {
+                    if name_atom == ATOM_UNDEFINED {
+                        return Some(Err(raise_beam_error(
+                            env,
+                            pc,
+                            *reds,
+                            ATOM_ERROR,
+                            RawWord::atom(ATOM_BADARG),
+                        )));
+                    }
+                    let local_node = kctx.dir.local_node_atom();
+                    let target_pid = if local_node == 0 || node_atom == local_node {
+                        kctx.dir.whereis_name(name_atom)
+                    } else {
+                        None
+                    };
+                    (target_pid, name_atom)
+                } else {
+                    return Some(Err(raise_beam_error(
+                        env,
+                        pc,
+                        *reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    )));
+                };
             let mut alias_mode: u8 = 0; // 0 = none, 1 = explicit_unalias, 2 = demonitor, 3 = reply_demonitor
             let mut alias_prio = false;
             if arity == 3 {
@@ -570,21 +622,59 @@ pub fn try_eval_kernel_bif<'code>(
                 let ref_id = pack_alias_ref_id_ext(sched_id, slot_idx, alias_mode == 3, alias_prio);
                 let cold = ensure_cold_state(env.cold_suspended);
                 cold.active_aliases.push(ref_id);
-                if alias_mode == 3 && target != env.self_pid {
+                if alias_mode == 3
+                    && let Some(target) = resolved_pid
+                    && target != env.self_pid
+                {
                     cold.monitor_reply_demonitor.push((ref_id, target));
                 }
                 ref_id
             } else {
                 alloc_kernel_ref_id()
             };
-            if target != env.self_pid {
-                ensure_cold_state(env.cold_suspended)
-                    .outbound_monitors
-                    .push((mon_ref_id, target));
-                kctx.events.push(KernelTurnEvent::Monitor {
-                    target,
-                    monitor_ref: mon_ref_id,
-                });
+            if let Some(target) = resolved_pid {
+                if target != env.self_pid {
+                    ensure_cold_state(env.cold_suspended)
+                        .outbound_monitors
+                        .push((mon_ref_id, target));
+                    kctx.events.push(KernelTurnEvent::Monitor {
+                        target,
+                        monitor_ref: mon_ref_id,
+                        named_target_atom,
+                    });
+                }
+            } else {
+                // Unregistered name -> immediate `{'DOWN', Ref, process, {Name, Node}, noproc}`
+                if let Some(cold) = env.cold_suspended.as_mut() {
+                    cold.active_aliases.retain(|&r| r != mon_ref_id);
+                }
+                let node_atom = {
+                    let cur = kctx.dir.local_node_atom();
+                    if cur != 0 {
+                        cur
+                    } else {
+                        env.atoms
+                            .map_or(ATOM_UNDEFINED, |a| a.intern("nonode@nohost"))
+                    }
+                };
+                let name_obj = alloc_tuple_gc(
+                    env,
+                    &[RawWord::atom(named_target_atom), RawWord::atom(node_atom)],
+                );
+                env.saved_words.push(name_obj);
+                let ref_for_down = alloc_local_ref_on_owner(env.heap, mon_ref_id);
+                let popped_obj = env.saved_words.pop().unwrap_or(name_obj);
+                let down_t = alloc_tuple_gc(
+                    env,
+                    &[
+                        RawWord::atom(dreamvm_core_word::ATOM_DOWN),
+                        ref_for_down,
+                        RawWord::atom(ATOM_PROCESS),
+                        popped_obj,
+                        RawWord::atom(kctx.dir.atom_noproc),
+                    ],
+                );
+                env.mailbox.push_back(down_t);
             }
             let ref_w = alloc_local_ref_on_owner(env.heap, mon_ref_id);
             Some(Ok(ref_w))
@@ -1014,13 +1104,7 @@ fn spawn_closure_with_opts(
             .push((mon_ref_id, child_pid));
         let ref_w = alloc_local_ref_on_owner(env.heap, mon_ref_id);
         let pair = alloc_tuple_gc(env, &[child_pid, ref_w]);
-        (
-            Some(MonitorEntry {
-                monitor_ref: mon_ref_id,
-                observer_pid: env.self_pid,
-            }),
-            pair,
-        )
+        (Some(MonitorEntry::pid(mon_ref_id, env.self_pid)), pair)
     } else {
         (None, child_pid)
     };
@@ -1129,13 +1213,7 @@ fn spawn_mfa_with_opts(
         let ref_w = alloc_local_ref_on_owner(env.heap, mon_ref_id);
         let pair = alloc_tuple_gc(env, &[child_pid, ref_w]);
         let _ = env.saved_words.pop();
-        (
-            Some(MonitorEntry {
-                monitor_ref: mon_ref_id,
-                observer_pid: env.self_pid,
-            }),
-            pair,
-        )
+        (Some(MonitorEntry::pid(mon_ref_id, env.self_pid)), pair)
     } else {
         (None, child_pid)
     };
@@ -2066,6 +2144,7 @@ impl SchedulerShard {
                         SignalEnvelope::Down {
                             monitor_ref: mon.monitor_ref,
                             dead_pid: req.pid,
+                            named_target_atom: mon.named_target_atom,
                             reason: undef_reason,
                         },
                     );
@@ -2831,23 +2910,41 @@ impl SchedulerShard {
             KernelTurnEvent::Monitor {
                 target,
                 monitor_ref,
+                named_target_atom,
             } => {
                 if !self.route_signal(
                     target,
                     SignalEnvelope::Monitor {
                         observer: from_pid,
                         monitor_ref,
+                        named_target_atom,
                     },
                 ) {
-                    // Target is already dead -> deliver `{'DOWN', Ref, process, Target, noproc}`!
+                    // Target is already dead -> deliver `{'DOWN', Ref, process, Object, noproc}`!
                     if let Some(Some(caller)) = self.slots.get_mut(sender_slot as usize) {
                         caller.deactivate_alias(monitor_ref);
                         caller.remove_outbound_monitor(monitor_ref);
                         let noproc_w = RawWord::atom(self.dir.atom_noproc);
-                        if enqueue_down_ref_tuple(
+                        let dead_obj = if named_target_atom != 0 {
+                            let node_atom = self.dir.local_node_atom();
+                            ensure_proc_vec_space(
+                                &mut caller.exec.heap.young,
+                                caller.exec.heap.young_top,
+                                3,
+                            );
+                            let idx = caller.exec.heap.young_top;
+                            caller.exec.heap.young[idx] = RawWord::tuple_header(2);
+                            caller.exec.heap.young[idx + 1] = RawWord::atom(named_target_atom);
+                            caller.exec.heap.young[idx + 2] = RawWord::atom(node_atom);
+                            caller.exec.heap.young_top = idx + 3;
+                            RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+                        } else {
+                            target
+                        };
+                        if enqueue_down_object_tuple(
                             caller,
                             monitor_ref,
-                            target,
+                            dead_obj,
                             noproc_w,
                             &mut self.timer_wheel,
                         ) {
@@ -3000,6 +3097,7 @@ impl SchedulerShard {
                 SignalEnvelope::Down {
                     monitor_ref: mon.monitor_ref,
                     dead_pid: pid,
+                    named_target_atom: mon.named_target_atom,
                     reason: reason.clone(),
                 },
             );
@@ -3134,7 +3232,9 @@ impl SimCluster {
         let atom_kill = atoms.intern("kill");
         let atom_killed = atoms.intern("killed");
         let atom_noproc = atoms.intern("noproc");
+        let atom_local_node = atoms.intern("nonode@nohost");
         let dir = PidSlotDirectory::new(num_schedulers, atom_kill, atom_killed, atom_noproc);
+        dir.set_local_node_atom(atom_local_node);
         let count = dir.num_schedulers();
         let flight_ring = Arc::new(FlightRing::with_capacity_pow2(512));
         let default_gates = Arc::new(AtomicU32::new(0));
@@ -3770,7 +3870,9 @@ impl MultiSchedulerPool {
         let atom_kill = atoms.intern("kill");
         let atom_killed = atoms.intern("killed");
         let atom_noproc = atoms.intern("noproc");
+        let atom_local_node = atoms.intern("nonode@nohost");
         let dir = PidSlotDirectory::new(num_schedulers, atom_kill, atom_killed, atom_noproc);
+        dir.set_local_node_atom(atom_local_node);
         let count = dir.num_schedulers();
         let flight_ring = Arc::new(FlightRing::with_capacity_pow2(1024));
         let default_gates = Arc::new(AtomicU32::new(0));

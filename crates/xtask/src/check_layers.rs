@@ -129,11 +129,11 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         // acyclic same-layer code-server consumer added by a later slice.
         ("dreamvm-boot-image", 7),
         ("dreamvm-port", 7),
+        ("dreamvm-core-exec", 7),
         // Layer 8: distribution wire-format crate; v0.4 JIT + pg.
         // dreamvm-distribution is pure protocol; no execution loop.
         // Layer-7 crates can depend on it without upward violations.
         ("dreamvm-distribution", 8),
-        ("dreamvm-core-exec", 8),
         ("dreamvm-core-jit", 8),
         ("dreamvm-jit-cranelift", 8),
         ("dreamvm-bif-pg", 8),

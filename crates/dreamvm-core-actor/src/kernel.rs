@@ -454,6 +454,7 @@ pub enum SignalEnvelope {
     Monitor {
         observer: RawWord,
         monitor_ref: u64,
+        named_target_atom: u32,
     },
     Demonitor {
         observer: RawWord,
@@ -462,6 +463,7 @@ pub enum SignalEnvelope {
     Down {
         monitor_ref: u64,
         dead_pid: RawWord,
+        named_target_atom: u32,
         reason: DetachedTerm,
     },
     Exit {
@@ -787,6 +789,7 @@ pub struct PidSlotDirectory {
     pub atom_kill: u32,
     pub atom_killed: u32,
     pub atom_noproc: u32,
+    local_node_atom: AtomicU32,
     reg_names: Mutex<(HashMap<u32, RawWord>, HashMap<u64, u32>)>,
     system_seq_tracer: RwLock<Option<RawWord>>,
     seq_reset_epoch: AtomicU64,
@@ -811,11 +814,22 @@ impl PidSlotDirectory {
             atom_kill,
             atom_killed,
             atom_noproc,
+            local_node_atom: AtomicU32::new(0),
             reg_names: Mutex::new((HashMap::new(), HashMap::new())),
             system_seq_tracer: RwLock::new(None),
             seq_reset_epoch: AtomicU64::new(1),
             trace_ts_counter: AtomicU64::new(1),
         })
+    }
+
+    #[inline(always)]
+    pub fn local_node_atom(&self) -> u32 {
+        self.local_node_atom.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_local_node_atom(&self, node_atom: u32) {
+        self.local_node_atom.store(node_atom, Ordering::Release);
     }
 
     #[inline(always)]
@@ -1057,12 +1071,12 @@ pub fn enqueue_exit_tuple(
     actor.wake_on_message(wheel)
 }
 
-/// Allocates a real `HDR_LOCAL_REF` + `{'DOWN', Ref, :process, dead_pid, reason_word}` 5-tuple
-/// on `observer.exec.heap` and pushes it into `mailbox`.
-pub fn enqueue_down_ref_tuple(
+/// Allocates a real `HDR_LOCAL_REF` + `{'DOWN', Ref, :process, dead_object_word, reason_word}`
+/// 5-tuple on `observer.exec.heap` and pushes it into `mailbox`.
+pub fn enqueue_down_object_tuple(
     observer: &mut Actor,
     mon_ref_id: u64,
-    dead_pid: RawWord,
+    dead_object_word: RawWord,
     reason_word: RawWord,
     wheel: &mut LocalTimerWheel,
 ) -> bool {
@@ -1076,7 +1090,7 @@ pub fn enqueue_down_ref_tuple(
         RawWord::atom(ATOM_DOWN),
         ref_word,
         RawWord::atom(ATOM_PROCESS),
-        dead_pid,
+        dead_object_word,
         reason_word,
     ];
     let idx = observer.exec.heap.young_top;
@@ -1088,6 +1102,19 @@ pub fn enqueue_down_ref_tuple(
     let down_tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
     observer.exec.mailbox.push_back(down_tuple);
     observer.wake_on_message(wheel)
+}
+
+/// Allocates a real `HDR_LOCAL_REF` + `{'DOWN', Ref, :process, dead_pid, reason_word}` 5-tuple
+/// on `observer.exec.heap` and pushes it into `mailbox`.
+#[inline]
+pub fn enqueue_down_ref_tuple(
+    observer: &mut Actor,
+    mon_ref_id: u64,
+    dead_pid: RawWord,
+    reason_word: RawWord,
+    wheel: &mut LocalTimerWheel,
+) -> bool {
+    enqueue_down_object_tuple(observer, mon_ref_id, dead_pid, reason_word, wheel)
 }
 
 /// Scans unread mailbox entries for `{'DOWN', Ref(mon_ref_id), :process, _, _}` and tombstones
@@ -1273,10 +1300,12 @@ pub fn fold_signal_into_actor(
         SignalEnvelope::Monitor {
             observer,
             monitor_ref,
+            named_target_atom,
         } => {
             actor.exec.monitors.push(MonitorEntry {
                 monitor_ref,
                 observer_pid: observer,
+                named_target_atom,
             });
             SignalFoldResult::KeepRunning { woke: false }
         }
@@ -1293,6 +1322,7 @@ pub fn fold_signal_into_actor(
         SignalEnvelope::Down {
             monitor_ref,
             dead_pid,
+            named_target_atom,
             reason,
         } => {
             actor.deactivate_alias(monitor_ref);
@@ -1301,7 +1331,19 @@ pub fn fold_signal_into_actor(
             }
             actor.remove_outbound_monitor(monitor_ref);
             let reason_word = reason.materialize_into(&mut actor.exec.heap);
-            let woke = enqueue_down_ref_tuple(actor, monitor_ref, dead_pid, reason_word, wheel);
+            let dead_obj = if named_target_atom != 0 {
+                let node_atom = dir.local_node_atom();
+                ensure_proc_vec_space(&mut actor.exec.heap.young, actor.exec.heap.young_top, 3);
+                let idx = actor.exec.heap.young_top;
+                actor.exec.heap.young[idx] = RawWord::tuple_header(2);
+                actor.exec.heap.young[idx + 1] = RawWord::atom(named_target_atom);
+                actor.exec.heap.young[idx + 2] = RawWord::atom(node_atom);
+                actor.exec.heap.young_top = idx + 3;
+                RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+            } else {
+                dead_pid
+            };
+            let woke = enqueue_down_object_tuple(actor, monitor_ref, dead_obj, reason_word, wheel);
             SignalFoldResult::KeepRunning { woke }
         }
         SignalEnvelope::Exit {

@@ -111,11 +111,16 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod core_substrate;
 mod eval;
 mod host_op;
 mod native_callback;
 mod process_apply;
 mod process_request;
+pub use core_substrate::{
+    ActorKernel, ActorKernelHandle, CoreIdentityBridge, CoreMailbox, CoreOutboundEffect,
+    CoreSubstrateError, DirectNodeSubstrate, QueuedNodeSubstrate,
+};
 pub use process_apply::ProcessApplyError;
 #[doc(hidden)]
 pub use process_apply::{

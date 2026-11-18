@@ -13,7 +13,7 @@ default = []
 # Owning ordinary-library ingress component; no facade forwarding.
 blocking-ingress-bench = []
 # Classic Port transport is consumed only by the BEAM scheduler.
-beam = ["dep:dreamvm-port", "dep:dreamvm-bif-inet"]
+beam = ["dep:dreamvm-port", "dep:dreamvm-bif-inet", "dreamvm-core-actor/beam"]
 
 [[bin]]
 name = "blocking_ingress_consumer"
@@ -24,6 +24,9 @@ bench = false
 
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }
+dreamvm-core-word = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-actor = { workspace = true, default-features = false, features = ["native-processes"] }
 # Original Port-home operations retain the existing typed call and settlement.
 dreamvm-port = { path = "../dreamvm-port", optional = true }
 # Typed classic socket completion uses the existing resident HostOp lane.
