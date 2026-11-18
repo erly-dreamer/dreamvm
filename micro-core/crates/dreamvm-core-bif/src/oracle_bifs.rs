@@ -2060,8 +2060,8 @@ fn dd_scale_pow2(mut x: Dd, exp: i32) -> Dd {
 /// Computes `exp(u)` in 106-bit double-double for `|u| < 750`.
 fn dd_exp(u: Dd) -> Dd {
     // ln(2) in 106-bit double-double:
-    const LN2: Dd = Dd(0.6931471805599453, 2.3190468138462996e-17);
-    const INV_LN2: f64 = 1.4426950408889634;
+    const LN2: Dd = Dd(core::f64::consts::LN_2, 2.3190468138462996e-17);
+    const INV_LN2: f64 = core::f64::consts::LOG2_E;
     let k = (u.0 * INV_LN2).round();
     let r = dd_sub(u, dd_mul(Dd(k, 0.0), LN2));
     let mut sum = Dd(1.0, 0.0);
@@ -2082,8 +2082,11 @@ fn cr_erfc(x: f64) -> f64 {
         return libm::erfc(x);
     }
     // 2 / sqrt(pi) and 1 / sqrt(pi) in 106-bit double-double:
-    const TWO_OVER_SQRT_PI: Dd = Dd(1.1283791670955126, 1.533545961316588e-17);
-    const INV_SQRT_PI: Dd = Dd(0.5641895835477563, 7.66772980658294e-18);
+    const TWO_OVER_SQRT_PI: Dd = Dd(core::f64::consts::FRAC_2_SQRT_PI, 1.533545961316588e-17);
+    const INV_SQRT_PI: Dd = Dd(
+        core::f64::consts::FRAC_2_SQRT_PI * 0.5,
+        7.66772980658294e-18,
+    );
 
     let dx = Dd(ax, 0.0);
     let x2 = dd_mul(dx, dx);
@@ -2259,9 +2262,8 @@ fn decode_binary_segment(
             Ok(())
         }
         UniEnc::Utf8 => {
-            let rest = bytes;
-            while !rest.is_empty() {
-                match core::str::from_utf8(rest) {
+            if !bytes.is_empty() {
+                match core::str::from_utf8(bytes) {
                     Ok(s) => {
                         out.extend(s.chars());
                         return Ok(());
@@ -2269,11 +2271,11 @@ fn decode_binary_segment(
                     Err(e) => {
                         let valid_up_to = e.valid_up_to();
                         if valid_up_to > 0
-                            && let Ok(prefix) = core::str::from_utf8(&rest[..valid_up_to])
+                            && let Ok(prefix) = core::str::from_utf8(&bytes[..valid_up_to])
                         {
                             out.extend(prefix.chars());
                         }
-                        let tail = &rest[valid_up_to..];
+                        let tail = &bytes[valid_up_to..];
                         return match e.error_len() {
                             None => Err((true, tail.to_vec())),
                             Some(_) => Err((false, tail.to_vec())),
