@@ -373,9 +373,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     |_| {},
                 )
                 .map_err(|failure| match failure.rejection {
-                    dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure => {
-                        OperandMaterializationFailure::RootInventory
-                    }
+                    dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure
+                    | dreamvm_term::RegionSetFragmentInstallRejection::TermDomain(
+                        dreamvm_term::TermDomainClockRejection::Closing,
+                    ) => OperandMaterializationFailure::RootInventory,
                     _ => OperandMaterializationFailure::ActivatedLiteralUnavailable,
                 })?;
             if let Some(built) = reused {
@@ -396,9 +397,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ) {
                 Ok(Ok(built)) => return Ok((prepared_target, built)),
                 Ok(Err(literals)) => literals,
-                Err((literals, _failure)) => {
-                    let _retirement_incident = literals.retire_contained();
-                    return Err(OperandMaterializationFailure::HeapInstall);
+                Err((literals, failure)) => {
+                    let retirement_incident = literals.retire_contained();
+                    return Err(
+                        if !failure.retirement_incident
+                            && !retirement_incident
+                            && matches!(
+                                failure.rejection,
+                                dreamvm_term::RegionSetFragmentInstallRejection::AllocationFailure
+                                    | dreamvm_term::RegionSetFragmentInstallRejection::TermDomain(
+                                        dreamvm_term::TermDomainClockRejection::Closing,
+                                    )
+                            )
+                        {
+                            OperandMaterializationFailure::RootInventory
+                        } else {
+                            OperandMaterializationFailure::HeapInstall
+                        },
+                    );
                 }
             };
 
@@ -439,7 +455,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     OperandMaterializationFailure::ActivatedLiteralUnavailable,
                                 );
                             }
-                            Err(PreparationFailure::RootScratchAllocationFailure) => {
+                            Err(PreparationFailure::RootScratchAllocationFailure)
+                            | Err(PreparationFailure::TermDomain(
+                                dreamvm_term::TermDomainClockRejection::Closing,
+                            )) => {
                                 return Err(OperandMaterializationFailure::RootInventory);
                             }
                             Err(PreparationFailure::TermDomain(_)) => {
@@ -537,7 +556,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let prepared = match prepared {
                             Ok(prepared) => prepared,
                             Err(PreparationFailure::Inventory(_))
-                            | Err(PreparationFailure::RootScratchAllocationFailure) => {
+                            | Err(PreparationFailure::RootScratchAllocationFailure)
+                            | Err(PreparationFailure::TermDomain(
+                                dreamvm_term::TermDomainClockRejection::Closing,
+                            )) => {
                                 return Err(ListDeconstructionFailure::RootInventory);
                             }
                             Err(PreparationFailure::Literal(_)) => {
@@ -663,7 +685,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let prepared = match prepared {
                             Ok(prepared) => prepared,
                             Err(PreparationFailure::Inventory(_))
-                            | Err(PreparationFailure::RootScratchAllocationFailure) => {
+                            | Err(PreparationFailure::RootScratchAllocationFailure)
+                            | Err(PreparationFailure::TermDomain(
+                                dreamvm_term::TermDomainClockRejection::Closing,
+                            )) => {
                                 return Err(TupleElementProjectionFailure::RootInventory);
                             }
                             Err(PreparationFailure::Literal(_)) => {

@@ -301,7 +301,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         | PreparationFailure::Plan(_)
                         | PreparationFailure::Pins(_)
                         | PreparationFailure::RootScratchAllocationFailure
-                        | PreparationFailure::EncodeFenced,
+                        | PreparationFailure::EncodeFenced
+                        | PreparationFailure::TermDomain(
+                            dreamvm_term::TermDomainClockRejection::Closing,
+                        ),
                     ) => return Ok(None),
                     Err(PreparationFailure::TermDomain(_)) => {
                         return Err(dreamvm_interp::SelectedSendFailure::Detach);
@@ -1140,9 +1143,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     failure,
                 ))) => return Err(RunningResidentSendSettlement::Fatal(failure)),
                 Ok(Err(crate::root_inventory::RunningResidentSendPreparationFailure::Source(
-                    dreamvm_process::ResidentSendSourcePreparationFailure::Storage,
-                )))
-                | Err(_) => {
+                    ref error,
+                ))) if error.is_allocation_retry() => {
+                    return Err(RunningResidentSendSettlement::Retry(
+                        PendingResidentSend::BeamPreparing {
+                            request,
+                            destination,
+                            trace_target,
+                            additional_trace_target,
+                            seq_trace_receiver,
+                            operation,
+                            routes,
+                            ordinary,
+                        },
+                    ));
+                }
+                Err(_) => {
                     return Err(RunningResidentSendSettlement::Retry(
                         PendingResidentSend::BeamPreparing {
                             request,

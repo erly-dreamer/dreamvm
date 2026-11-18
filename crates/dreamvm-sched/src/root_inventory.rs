@@ -3733,7 +3733,14 @@ pub(crate) fn cohort_detach_allocation_failure(
                 dreamvm_term::OwnedTermCohortRejection::Storage,
             )
             | dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
-                dreamvm_term::RegionSetFragmentDetachRejection::AllocationFailure,
+                dreamvm_term::RegionSetFragmentDetachRejection::AllocationFailure
+                    | dreamvm_term::RegionSetFragmentDetachRejection::TermDomain(
+                        dreamvm_term::TermDomainClockRejection::Closing,
+                    )
+                    | dreamvm_term::RegionSetFragmentDetachRejection::Fragment(
+                        dreamvm_term::FragmentBuildRejection::ManifestStorage
+                            | dreamvm_term::FragmentBuildRejection::DomainClosed,
+                    ),
             )
     )
 }

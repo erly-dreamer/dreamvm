@@ -452,3 +452,79 @@ fn exercise_same_home_pending_control(pending_control: bool) {
             .unwrap()
     );
 }
+
+#[test]
+fn cross_home_send_yields_cleanly_when_sibling_seals_term_domain() {
+    std::thread::Builder::new()
+        .stack_size(crate::BEAM_INTERP_STACK_SIZE)
+        .spawn(|| {
+            let primary =
+                crate::Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new())
+                    .unwrap();
+            let mut schedulers = crate::SchedulerSet::build(primary, 2).into_schedulers();
+            let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "selected_send_destinations",
+            ))
+            .unwrap();
+            let lowered = dreamvm_ir::lower(
+                &beam,
+                schedulers[0].arc_environment().bifs.bif_table.as_ref(),
+            )
+            .unwrap();
+            let module = schedulers[0]
+                .activate_portable_module(Arc::new(lowered))
+                .unwrap();
+
+            let receive_fn = schedulers[1].atom_table().intern("receive_one").unwrap();
+            let receiver = schedulers[1].spawn_activated_module(
+                Arc::clone(&module),
+                crate::EntryPoint {
+                    function: receive_fn,
+                    args: Vec::new(),
+                },
+                SpawnOpts::default(),
+            );
+            assert!(
+                (0..32).any(|_| matches!(
+                    schedulers[1].run_one(),
+                    crate::RunResult::Waiting(ref pid) if pid == &receiver
+                )),
+                "receiver parks on the sibling scheduler"
+            );
+
+            // Exceed `PortableSmallMessage`'s node bound so cross-home send uses
+            // `Fragment` detachment and hits the closing term-domain gate.
+            let payload = erly_etf::Term::Tuple(
+                (0_u8..32)
+                    .map(erly_etf::Term::SmallInteger)
+                    .collect(),
+            );
+            let send_fn = schedulers[0].atom_table().intern("bang").unwrap();
+            let entry = schedulers[0]
+                .prepare_selected_direct_entry(
+                    send_fn,
+                    &[erly_etf::Term::Pid(receiver.to_erly()), payload],
+                )
+                .unwrap();
+            let sender = schedulers[0].spawn_activated_module(
+                Arc::clone(&module),
+                entry,
+                SpawnOpts::default(),
+            );
+            assert_eq!(schedulers[0].kernel.state.resolve_home(&sender), Some(0));
+            assert_eq!(schedulers[0].kernel.state.resolve_home(&receiver), Some(1));
+
+            // Simulate a sibling scheduler sealing VM term publication via
+            // `erlang:halt` while `schedulers[0]` still runs its active slot.
+            schedulers[1].begin_vm_shutdown();
+
+            let outcome = schedulers[0].run_one();
+            assert!(
+                matches!(outcome, crate::RunResult::Yielded(ref pid) if pid == &sender),
+                "the running send yields its retained request cleanly under domain close: {outcome:?}"
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

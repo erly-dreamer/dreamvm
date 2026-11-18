@@ -215,6 +215,13 @@ pub(super) fn native_mailbox_detach_failure_is_allocation_retry(
         dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Scratch
             | dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
                 dreamvm_term::RegionSetFragmentDetachRejection::AllocationFailure
+                    | dreamvm_term::RegionSetFragmentDetachRejection::TermDomain(
+                        dreamvm_term::TermDomainClockRejection::Closing
+                    )
+                    | dreamvm_term::RegionSetFragmentDetachRejection::Fragment(
+                        dreamvm_term::FragmentBuildRejection::ManifestStorage
+                            | dreamvm_term::FragmentBuildRejection::DomainClosed
+                    )
             )
             | dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Cohort(
                 dreamvm_term::OwnedTermCohortRejection::Storage
@@ -530,21 +537,15 @@ pub enum ResidentSendSourcePreparationFailure {
 }
 
 impl ResidentSendSourcePreparationFailure {
-    /// Whether this refusal is allocation-only and may retry unchanged.
+    /// Whether this refusal is allocation-only or domain-closing and may retry unchanged.
     #[must_use]
     #[doc(hidden)]
     pub fn is_allocation_retry(&self) -> bool {
-        matches!(
-            self,
-            Self::Storage
-                | Self::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Scratch)
-                | Self::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Fragment(
-                    dreamvm_term::RegionSetFragmentDetachRejection::AllocationFailure
-                ))
-                | Self::Detach(dreamvm_gc::ProcessOwnedTermCohortDetachFailure::Cohort(
-                    dreamvm_term::OwnedTermCohortRejection::Storage
-                ))
-        )
+        match self {
+            Self::Storage => true,
+            Self::Detach(failure) => native_mailbox_detach_failure_is_allocation_retry(failure),
+            Self::Cohort(_) | Self::Projection(_) | Self::ShapeChanged => false,
+        }
     }
 }
 
