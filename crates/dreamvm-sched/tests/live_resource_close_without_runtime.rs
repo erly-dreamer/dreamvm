@@ -75,19 +75,40 @@ fn drive_readiness(
                             erly_etf::decode_with_prefix(&packet[4..]).unwrap(),
                         );
                     }
-                    match scheduler.test_take_mailbox_message(owner) {
-                        Ok(Some(message)) => {
-                            parked_marker |= message
-                                .as_portable_atom()
-                                .is_some_and(|atom| atom.as_str() == "resource_close_waiting");
+                    if !parked_marker {
+                        let parked_with_marker = scheduler.test_with_resident(owner, |process| {
+                            process.status == dreamvm_process::ProcessStatus::Waiting
+                                && !process.synchronous_port_call
+                                && process.pending_trap.is_none()
+                                && !process.has_staged_arrival()
+                                && process.inbox.message_len() > 0
+                                && !process.inbox.has_unscanned_message()
+                        }) == Some(true);
+                        if parked_with_marker {
+                            match scheduler.test_take_mailbox_message(owner) {
+                                Ok(Some(message)) => {
+                                    parked_marker |=
+                                        message.as_portable_atom().is_some_and(|atom| {
+                                            atom.as_str() == "resource_close_waiting"
+                                        });
+                                }
+                                Ok(None) => {}
+                                Err(
+                                    dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
+                                        dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
+                                    ),
+                                ) => {}
+                                Err(error) => panic!("observe the actual parked marker: {error:?}"),
+                            }
                         }
-                        Ok(None) => {}
-                        Err(dreamvm_sched::SelectedFileDeviceMailboxTakeFailure::Source(
-                            dreamvm_process::ResidentNativeMailboxTakeFailure::Pending,
-                        )) => {}
-                        Err(error) => panic!("observe the actual parked marker: {error:?}"),
                     }
-                    if !parked_marker || !matches!(&result, RunResult::Waiting(pid) if pid == owner)
+                    if !parked_marker
+                        || !scheduler.test_at_receive_boundary(
+                            owner,
+                            "native_resource_shutdown",
+                            "hold",
+                            2,
+                        )
                     {
                         assert!(
                             Instant::now() < deadline,
