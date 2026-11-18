@@ -489,9 +489,9 @@ pub(super) fn map_direct_hamt_semantic_rejection(
     rejection: B5RelocationRejection,
 ) -> PersistentMapRejection {
     match rejection {
-        B5RelocationRejection::TraversalAllocationFailure => PersistentMapRejection::Storage {
-            stage: "direct HAMT semantic traversal",
-        },
+        B5RelocationRejection::TraversalAllocationFailure => {
+            PersistentMapRejection::storage("direct HAMT semantic traversal")
+        }
         _ => PersistentMapRejection::InvalidFragmentProjection,
     }
 }
@@ -1309,9 +1309,7 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             &mut stack[..count]
         } else {
             heap.try_reserve_exact(count)
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "flat map atom order",
-                })?;
+                .map_err(|_| PersistentMapRejection::storage("flat map atom order"))?;
             heap.resize(count, None);
             &mut heap[..]
         };
@@ -2558,9 +2556,9 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         self.identities
             .get(&object)
             .copied()
-            .ok_or(PersistentMapRejection::SemanticContract {
-                message: "resident semantic object lacks a canonical rooted role",
-            })
+            .ok_or(PersistentMapRejection::semantic_contract(
+                "resident semantic object lacks a canonical rooted role",
+            ))
     }
 
     fn wrap_root_value(

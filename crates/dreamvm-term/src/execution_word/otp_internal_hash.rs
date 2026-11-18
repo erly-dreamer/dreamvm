@@ -49,9 +49,9 @@ impl OtpMapHashPath {
 
     pub(super) fn child(self, index: usize) -> Result<Self, PersistentMapRejection> {
         if index >= 16 || self.depth >= 16 {
-            return Err(PersistentMapRejection::InvalidHamtInvariant {
-                message: "OTP hash child path exceeds a 64-bit HAMT",
-            });
+            return Err(PersistentMapRejection::invalid_hamt_invariant(
+                "OTP hash child path exceeds a 64-bit HAMT",
+            ));
         }
         Ok(Self {
             packed: self.packed | ((index as u64) << (u32::from(self.depth) * 4)),
@@ -373,9 +373,9 @@ where
         _additional: usize,
         _budget: Option<&SemanticWorkspaceBudget>,
     ) -> Result<(), PersistentMapRejection> {
-        Err(PersistentMapRejection::SemanticContract {
-            message: "inline OTP hash task growth",
-        })
+        Err(PersistentMapRejection::semantic_contract(
+            "inline OTP hash task growth",
+        ))
     }
 }
 
@@ -477,9 +477,9 @@ where
         &mut self,
         _budget: Option<&SemanticWorkspaceBudget>,
     ) -> Result<(), PersistentMapRejection> {
-        Err(PersistentMapRejection::SemanticContract {
-            message: "inline OTP hash visit growth",
-        })
+        Err(PersistentMapRejection::semantic_contract(
+            "inline OTP hash visit growth",
+        ))
     }
 }
 
@@ -499,9 +499,9 @@ where
         > tasks.capacity()
     {
         if !allow_growth {
-            return Err(PersistentMapRejection::SemanticContract {
-                message: "prepared OTP hash task capacity",
-            });
+            return Err(PersistentMapRejection::semantic_contract(
+                "prepared OTP hash task capacity",
+            ));
         }
         tasks.reserve(additional, budget)?;
     }
@@ -519,9 +519,9 @@ where
 {
     if visited.needs_growth_for_unvisited(object) {
         if !allow_growth {
-            return Err(PersistentMapRejection::SemanticContract {
-                message: "prepared OTP hash visit capacity",
-            });
+            return Err(PersistentMapRejection::semantic_contract(
+                "prepared OTP hash visit capacity",
+            ));
         }
         visited.reserve_for_unvisited(object, budget)?;
     }
@@ -2271,9 +2271,9 @@ fn otp_internal_hash_erased<'source>(
             OtpHashStep::Pending => {}
             OtpHashStep::Done { hash, report } => return Ok((hash, report)),
             OtpHashStep::NeedCapacity { .. } => {
-                return Err(PersistentMapRejection::SemanticContract {
-                    message: "prepared OTP hash capacity",
-                });
+                return Err(PersistentMapRejection::semantic_contract(
+                    "prepared OTP hash capacity",
+                ));
             }
         }
     }
@@ -2904,9 +2904,7 @@ fn push_hash_task<'source, Object>(
 ) -> Result<(), PersistentMapRejection> {
     stack
         .try_reserve(1)
-        .map_err(|_| PersistentMapRejection::Storage {
-            stage: "OTP internal hash task",
-        })?;
+        .map_err(|_| PersistentMapRejection::storage("OTP internal hash task"))?;
     stack.push(task);
     Ok(())
 }
@@ -2971,9 +2969,7 @@ fn scan_collision_terms<'source, Source: ExactMapKeySemanticSource>(
             }
             scanned
                 .try_reserve(1)
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "OTP collision string scan",
-                })?;
+                .map_err(|_| PersistentMapRejection::storage("OTP collision string scan"))?;
             scanned.push(cons);
             word = (word << 8) | next.value() as u32;
             bytes += 1;

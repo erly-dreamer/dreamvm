@@ -47,7 +47,9 @@ impl ResidentPersistentTermRejection {
 impl From<PersistentMapRejection> for ResidentPersistentTermRejection {
     fn from(rejection: PersistentMapRejection) -> Self {
         match rejection {
-            PersistentMapRejection::Storage { stage } => Self::Allocation { stage },
+            PersistentMapRejection::Storage { stage } => Self::Allocation {
+                stage: stage.as_str(),
+            },
             PersistentMapRejection::CounterOverflow
             | PersistentMapRejection::SemanticWorkspaceLimit { .. } => Self::SystemLimit,
             PersistentMapRejection::PublicationClosed => Self::PublicationClosed,
@@ -1459,15 +1461,11 @@ pub(super) fn prepare_persistent_binding_inputs(
             let mut area_roots = Vec::new();
             area_roots
                 .try_reserve_exact(2)
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "persistent literal source roots",
-                })?;
+                .map_err(|_| PersistentMapRejection::storage("persistent literal source roots"))?;
             let mut root_semantic_words = Vec::new();
-            root_semantic_words.try_reserve_exact(2).map_err(|_| {
-                PersistentMapRejection::Storage {
-                    stage: "persistent literal root sizes",
-                }
-            })?;
+            root_semantic_words
+                .try_reserve_exact(2)
+                .map_err(|_| PersistentMapRejection::storage("persistent literal root sizes"))?;
             if let Some(key_root) = prepared_key.fragment_root() {
                 area_roots.push(key_root.clone());
                 root_semantic_words.push(
@@ -1520,9 +1518,9 @@ fn persistent_literal_area_build_rejection(
     rejection: ResidentLiteralAreaBuildRejection,
 ) -> PersistentMapRejection {
     match rejection {
-        ResidentLiteralAreaBuildRejection::Allocation => PersistentMapRejection::Storage {
-            stage: "persistent literal source area",
-        },
+        ResidentLiteralAreaBuildRejection::Allocation => {
+            PersistentMapRejection::storage("persistent literal source area")
+        }
         ResidentLiteralAreaBuildRejection::EmptyRoots
         | ResidentLiteralAreaBuildRejection::MixedBacking
         | ResidentLiteralAreaBuildRejection::MultipleSegments

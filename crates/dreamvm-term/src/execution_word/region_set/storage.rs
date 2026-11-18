@@ -21858,9 +21858,7 @@ pub(in crate::execution_word) fn copy_persistent_binding_original_roots(
     let mut roots = BuildVec::new_in(capture_allocator());
     roots
         .try_reserve_exact(2)
-        .map_err(|_| PersistentMapRejection::Storage {
-            stage: "persistent binding copy roots",
-        })?;
+        .map_err(|_| PersistentMapRejection::storage("persistent binding copy roots"))?;
     let mut roles = [None; 2];
     let mut normalized_immediates = [None, None];
     for (role, root) in [key, value].into_iter().enumerate() {
@@ -21928,14 +21926,10 @@ pub(in crate::execution_word) fn copy_persistent_binding_original_roots(
     let shared = detached
         .fragment
         .into_shared()
-        .map_err(|_| PersistentMapRejection::Storage {
-            stage: "persistent binding shared copy",
-        })?;
+        .map_err(|_| PersistentMapRejection::storage("persistent binding shared copy"))?;
     let outputs = shared
         .publish_roots()
-        .map_err(|_| PersistentMapRejection::Storage {
-            stage: "persistent binding copy publication",
-        })?
+        .map_err(|_| PersistentMapRejection::storage("persistent binding copy publication"))?
         .into_roots();
     drop(shared);
     let mut outputs = outputs.into_iter();
@@ -21957,17 +21951,15 @@ fn map_persistent_binding_copy_rejection(
     rejection: RegionSetFragmentDetachRejection,
 ) -> PersistentMapRejection {
     match rejection {
-        RegionSetFragmentDetachRejection::AllocationFailure => PersistentMapRejection::Storage {
-            stage: "persistent binding literal copy",
-        },
+        RegionSetFragmentDetachRejection::AllocationFailure => {
+            PersistentMapRejection::storage("persistent binding literal copy")
+        }
         RegionSetFragmentDetachRejection::Capacity => PersistentMapRejection::CounterOverflow,
         RegionSetFragmentDetachRejection::Fragment(
             FragmentBuildRejection::DomainClosed | FragmentBuildRejection::VmTerminal,
         ) => PersistentMapRejection::PublicationClosed,
         RegionSetFragmentDetachRejection::Fragment(FragmentBuildRejection::ManifestStorage) => {
-            PersistentMapRejection::Storage {
-                stage: "persistent binding copy manifest",
-            }
+            PersistentMapRejection::storage("persistent binding copy manifest")
         }
         _ => PersistentMapRejection::InvalidFragmentProjection,
     }

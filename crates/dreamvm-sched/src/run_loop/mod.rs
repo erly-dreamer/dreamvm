@@ -1931,7 +1931,7 @@ enum DispatcherSlotOutcome {
     Interpreter(Result<dreamvm_interp::ProcessWord, ()>),
     Native(
         crate::SelectedNativeScopedRunResult,
-        std::time::Duration,
+        Option<std::time::Duration>,
         u32,
     ),
 }
@@ -2069,6 +2069,7 @@ fn run_dispatcher_with_native_term_entry(
     trace_generation: &AtomicU64,
     identity_runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
     quiet_refill: &mut crate::selected_native_execution::NativeQuietRefill<'_>,
+    slot_timing_on: bool,
     out_error: &mut Option<InterpError>,
 ) -> DispatcherSlotOutcome {
     let Some(executor) = executor else {
@@ -2084,7 +2085,7 @@ fn run_dispatcher_with_native_term_entry(
                     Some(InterpError::NativeLocalCallEntryRequested(request)) => request,
                     #[cfg(feature = "scoped-transaction-jit")]
                     Some(InterpError::NativeTransactionEntryRequested(request)) => {
-                        let native_started = std::time::Instant::now();
+                        let native_started = slot_timing_on.then(std::time::Instant::now);
                         let entered = dispatcher.with_native_term_entry(|dispatcher| {
                             enter_transaction_offer_in_dispatcher(
                                 dispatcher,
@@ -2100,7 +2101,7 @@ fn run_dispatcher_with_native_term_entry(
                         if let Some(entered) = entered {
                             return DispatcherSlotOutcome::Native(
                                 entered,
-                                native_started.elapsed(),
+                                native_started.map(|start| start.elapsed()),
                                 dispatcher.slot_steps(),
                             );
                         }
@@ -2124,7 +2125,7 @@ fn run_dispatcher_with_native_term_entry(
             return DispatcherSlotOutcome::Interpreter(Err(()));
         }
 
-        let native_started = std::time::Instant::now();
+        let native_started = slot_timing_on.then(std::time::Instant::now);
         let entered = dispatcher.with_native_term_entry(|dispatcher| {
             executor.enter_in_scope(
                 crate::SelectedNativeRunScope::with_dispatcher(
@@ -2141,7 +2142,7 @@ fn run_dispatcher_with_native_term_entry(
         if let Some(entered) = entered {
             return DispatcherSlotOutcome::Native(
                 entered,
-                native_started.elapsed(),
+                native_started.map(|start| start.elapsed()),
                 dispatcher.slot_steps(),
             );
         }
@@ -2167,6 +2168,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     zero_charge_lexical_root_admissions: &'ctx mut usize,
     identity_runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
     quiet_refill: &mut crate::selected_native_execution::NativeQuietRefill<'_>,
+    slot_timing_on: bool,
     out_error: &mut Option<InterpError>,
 ) -> DispatcherSlotOutcome {
     let Some(executor) = executor else {
@@ -2180,7 +2182,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                 Some(InterpError::NativeLocalCallEntryRequested(request)) => request,
                 #[cfg(feature = "scoped-transaction-jit")]
                 Some(InterpError::NativeTransactionEntryRequested(request)) => {
-                    let native_started = std::time::Instant::now();
+                    let native_started = slot_timing_on.then(std::time::Instant::now);
                     #[cfg(feature = "test-observability")]
                     let refuse_workspace = refuse_transaction_workspace(&request);
                     #[cfg(not(feature = "test-observability"))]
@@ -2202,6 +2204,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                                 trace_generation,
                                 identity_runtime_owner,
                                 quiet_refill,
+                                slot_timing_on,
                                 out_error,
                             );
                         }
@@ -2223,7 +2226,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                             ) {
                                 DispatcherSlotOutcome::Native(
                                     entered,
-                                    native_started.elapsed(),
+                                    native_started.map(|start| start.elapsed()),
                                     dispatcher.slot_steps(),
                                 )
                             } else {
@@ -2236,6 +2239,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                                     trace_generation,
                                     identity_runtime_owner,
                                     quiet_refill,
+                                    slot_timing_on,
                                     out_error,
                                 )
                             }
@@ -2261,7 +2265,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     }
 
     if request.entry_mode() == dreamvm_interp::NativeLocalCallEntryMode::Direct {
-        let native_started = std::time::Instant::now();
+        let native_started = slot_timing_on.then(std::time::Instant::now);
         let entered = dispatcher.with_native_term_entry(|dispatcher| {
             executor.enter_in_scope(
                 crate::SelectedNativeRunScope::with_dispatcher(
@@ -2278,7 +2282,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
         return match entered {
             Some(entered) => DispatcherSlotOutcome::Native(
                 entered,
-                native_started.elapsed(),
+                native_started.map(|start| start.elapsed()),
                 dispatcher.slot_steps(),
             ),
             None => run_dispatcher_with_native_term_entry(
@@ -2290,12 +2294,13 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                 trace_generation,
                 identity_runtime_owner,
                 quiet_refill,
+                slot_timing_on,
                 out_error,
             ),
         };
     }
 
-    let native_started = std::time::Instant::now();
+    let native_started = slot_timing_on.then(std::time::Instant::now);
     let workspace = match Task::try_prepare_lexical_semantic_workspace_slot(workspace_slot) {
         Ok(workspace) => workspace,
         Err(_) => {
@@ -2310,6 +2315,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                 trace_generation,
                 identity_runtime_owner,
                 quiet_refill,
+                slot_timing_on,
                 out_error,
             );
         }
@@ -2333,7 +2339,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
             ) {
                 return DispatcherSlotOutcome::Native(
                     entered,
-                    native_started.elapsed(),
+                    native_started.map(|start| start.elapsed()),
                     dispatcher.slot_steps(),
                 );
             }
@@ -2349,6 +2355,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                 trace_generation,
                 identity_runtime_owner,
                 quiet_refill,
+                slot_timing_on,
                 out_error,
             )
         },
@@ -8806,7 +8813,7 @@ impl Scheduler {
                                 .pending_native_execution
                                 .take()
                                 .expect("the admitted integer continuation remains pending");
-                            let native_started = std::time::Instant::now();
+                            let native_started = slot_timing_on.then(std::time::Instant::now);
                             let (outcome, retirement) = task
                                 .with_optional_lexical_semantic_workspace(
                                     |process, workspace, _home| {
@@ -8824,7 +8831,9 @@ impl Scheduler {
                                             .into_parts()
                                     },
                                 );
-                            operand_materialization_elapsed += native_started.elapsed();
+                            if let Some(start) = native_started {
+                                operand_materialization_elapsed += start.elapsed();
+                            }
                             let step = selected_native_step_from_outcome(task, outcome);
                             native_settlement = Some(step);
                             if retirement.is_some()
@@ -8855,7 +8864,7 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    Some(operand_materialization_elapsed),
+                                    slot_timing_on.then_some(operand_materialization_elapsed),
                                 );
                             }
                         }
@@ -8898,7 +8907,7 @@ impl Scheduler {
                                 }),
                                 slot.take_default_message_wakes(),
                                 slot.take_default_signal_wakes(),
-                                Some(operand_materialization_elapsed),
+                                slot_timing_on.then_some(operand_materialization_elapsed),
                             );
                         }
                         // A generated escape is the original dispatch outcome.
@@ -9179,7 +9188,8 @@ impl Scheduler {
                                             // dispatch owner. Its native-resume boundary validates
                                             // against that retained owner and restores it before
                                             // the scheduler settles any native outcome.
-                                            let native_started = std::time::Instant::now();
+                                            let native_started =
+                                                slot_timing_on.then(std::time::Instant::now);
                                             let _attribution = ProcessSlotAttributionGuard::install(
                                                 slot.async_bif_vm_state,
                                                 &erl_pid,
@@ -9239,7 +9249,7 @@ impl Scheduler {
                                             slot_steps.set(result.1);
                                             context_native_result = Some((
                                                 result.0,
-                                                native_started.elapsed(),
+                                                native_started.map(|start| start.elapsed()),
                                                 result.1,
                                             ));
                                             slot_stop_error = Some(InterpError::Yielded {
@@ -9303,6 +9313,7 @@ impl Scheduler {
                                                             .selected_trace_pattern_generation,
                                                         slot.identity_runtime_owner,
                                                         &mut quiet_refill,
+                                                        slot_timing_on,
                                                         &mut slot_stop_error,
                                                     );
                                                     slot_steps.set(dispatcher.slot_steps());
@@ -9370,6 +9381,7 @@ impl Scheduler {
                                                 &mut zero_charge_lexical_root_admissions,
                                                 slot.identity_runtime_owner,
                                                 &mut quiet_refill,
+                                                slot_timing_on,
                                                 &mut slot_stop_error,
                                             );
                                             slot_steps.set(dispatcher.slot_steps());
@@ -9466,7 +9478,9 @@ impl Scheduler {
                         if let Some((result, native_elapsed, slot_steps)) =
                             context_native_result.take()
                         {
-                            operand_materialization_elapsed += native_elapsed;
+                            if let Some(elapsed) = native_elapsed {
+                                operand_materialization_elapsed += elapsed;
+                            }
                             let (outcome, retirement) = result.into_parts();
                             let retained_control = matches!(
                                 &outcome,
@@ -9481,7 +9495,7 @@ impl Scheduler {
                             #[cfg(feature = "scoped-transaction-jit")]
                             if transaction && let Some(elapsed) = iteration_elapsed {
                                 operand_materialization_elapsed +=
-                                    elapsed.saturating_sub(native_elapsed);
+                                    elapsed.saturating_sub(native_elapsed.unwrap_or_default());
                                 transaction_timing = true;
                             }
                             let step = selected_native_step_from_outcome(task, outcome);
@@ -9518,7 +9532,7 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    Some(operand_materialization_elapsed),
+                                    slot_timing_on.then_some(operand_materialization_elapsed),
                                 );
                             }
                             if matches!(
@@ -9533,7 +9547,7 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    Some(operand_materialization_elapsed),
+                                    slot_timing_on.then_some(operand_materialization_elapsed),
                                 );
                             }
                             if transaction {

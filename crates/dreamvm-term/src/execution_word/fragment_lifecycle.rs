@@ -7305,9 +7305,9 @@ impl ResidentLiteralArea {
         }
         let mut selected = Vec::new();
         selected.try_reserve_exact(roots.len()).map_err(|_| {
-            super::persistent_map_store::PersistentMapRejection::Storage {
-                stage: "retired literal public size roots",
-            }
+            super::persistent_map_store::PersistentMapRejection::storage(
+                "retired literal public size roots",
+            )
         })?;
         for &coordinate in roots {
             let root = self.select_internal_root(coordinate).ok_or(

@@ -174,9 +174,9 @@ impl OwnedTermExactCompareWorkspace {
     ) -> Result<OwnedTermValueProjectionProgress, OwnedTermExactCompareFailure> {
         if !self.projection_mode {
             return Err(OwnedTermExactCompareFailure {
-                rejection: PersistentMapRejection::SemanticContract {
-                    message: "workspace is not a value projection",
-                },
+                rejection: PersistentMapRejection::semantic_contract(
+                    "workspace is not a value projection",
+                ),
                 work_charged: 0,
             });
         }
@@ -241,9 +241,9 @@ impl OwnedTermExactCompareWorkspace {
     ) -> Result<OwnedTermExactCompareProgress, OwnedTermExactCompareFailure> {
         if !self.lookup_mode {
             return Err(OwnedTermExactCompareFailure {
-                rejection: PersistentMapRejection::SemanticContract {
-                    message: "workspace is not a map lookup",
-                },
+                rejection: PersistentMapRejection::semantic_contract(
+                    "workspace is not a map lookup",
+                ),
                 work_charged: 0,
             });
         }
@@ -644,9 +644,9 @@ impl OwnedTermExactCompareWorkspace {
     ) -> Result<OwnedTermContainerShapeProgress, OwnedTermExactCompareFailure> {
         if !self.shape_only {
             return Err(OwnedTermExactCompareFailure {
-                rejection: PersistentMapRejection::SemanticContract {
-                    message: "comparison workspace is not a shape projection",
-                },
+                rejection: PersistentMapRejection::semantic_contract(
+                    "comparison workspace is not a shape projection",
+                ),
                 work_charged: 0,
             });
         }
@@ -677,9 +677,9 @@ impl OwnedTermExactCompareWorkspace {
     ) -> Result<OwnedTermExactCompareProgress, OwnedTermExactCompareFailure> {
         if self.shape_only || self.lookup_mode || self.projection_mode {
             return Err(OwnedTermExactCompareFailure {
-                rejection: PersistentMapRejection::SemanticContract {
-                    message: "shape workspace is not an exact comparison",
-                },
+                rejection: PersistentMapRejection::semantic_contract(
+                    "shape workspace is not an exact comparison",
+                ),
                 work_charged: 0,
             });
         }
@@ -694,9 +694,9 @@ impl OwnedTermExactCompareWorkspace {
     ) -> Result<OwnedTermExactCompareProgress, OwnedTermExactCompareFailure> {
         if work_budget == 0 {
             return Err(OwnedTermExactCompareFailure {
-                rejection: PersistentMapRejection::SemanticContract {
-                    message: "owned comparison needs work budget",
-                },
+                rejection: PersistentMapRejection::semantic_contract(
+                    "owned comparison needs work budget",
+                ),
                 work_charged: 0,
             });
         }

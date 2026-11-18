@@ -358,9 +358,9 @@ where
                             charge(digits_len);
                             let mut digits = Vec::new();
                             digits.try_reserve_exact(digits_len).map_err(|_| {
-                                PersistentMapRejection::Storage {
-                                    stage: "native-resource map numeric projection",
-                                }
+                                PersistentMapRejection::storage(
+                                    "native-resource map numeric projection",
+                                )
                             })?;
                             for limb in 0..value.limb_count() {
                                 let limb = value
@@ -494,9 +494,7 @@ where
             let mut fields = Vec::new();
             fields
                 .try_reserve_exact(arity)
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "bounded lexical map tuple",
-                })?;
+                .map_err(|_| PersistentMapRejection::storage("bounded lexical map tuple"))?;
             for index in 0..arity {
                 let SemanticValue::Scalar(SemanticScalar::Small(value)) =
                     source.object_field_value(object, index)?
@@ -537,9 +535,7 @@ pub(in crate::execution_word) fn lexical_visit_projected_list<
             _ => return Ok(super::super::region_set::RegionSetListVisit::Improper { elements }),
         };
         seen.try_reserve(1)
-            .map_err(|_| PersistentMapRejection::Storage {
-                stage: "lexical map list visit",
-            })?;
+            .map_err(|_| PersistentMapRejection::storage("lexical map list visit"))?;
         if !seen.insert(object) {
             return Ok(super::super::region_set::RegionSetListVisit::Cycle { elements });
         }
@@ -571,9 +567,7 @@ pub(in crate::execution_word) fn lexical_project_iodata<
     let mut stack = Vec::new();
     let mut active = std::collections::HashSet::new();
     let mut bytes = Vec::new();
-    let allocation = || PersistentMapRejection::Storage {
-        stage: "lexical map iodata",
-    };
+    let allocation = || PersistentMapRejection::storage("lexical map iodata");
     stack.try_reserve(1).map_err(|_| allocation())?;
     stack.push(Frame::Value(value, false));
     while let Some(frame) = stack.pop() {
@@ -770,9 +764,7 @@ pub(in crate::execution_word) fn lexical_socket_address<Source: ExactMapKeySeman
             let field = lexical_bounded_map_field(source, value, 8)?;
             fields
                 .try_reserve(1)
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "socket address projection",
-                })?;
+                .map_err(|_| PersistentMapRejection::storage("socket address projection"))?;
             fields.push((
                 Atom::from_utf8(key.as_bytes())
                     .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
@@ -842,9 +834,7 @@ pub(in crate::execution_word) fn lexical_socket_iov_prefix<Source: ExactMapKeySe
         }
         active
             .try_reserve(1)
-            .map_err(|_| PersistentMapRejection::Storage {
-                stage: "socket message iov traversal",
-            })?;
+            .map_err(|_| PersistentMapRejection::storage("socket message iov traversal"))?;
         if !active.insert(cell) {
             return Ok(LexicalSocketField::Invalid);
         }
@@ -861,16 +851,12 @@ pub(in crate::execution_word) fn lexical_socket_iov_prefix<Source: ExactMapKeySe
             .byte_len
             .checked_add(bytes.len())
             .filter(|length| *length <= isize::MAX as usize)
-            .ok_or(PersistentMapRejection::Storage {
-                stage: "socket message iov length",
-            })?;
+            .ok_or(PersistentMapRejection::storage("socket message iov length"))?;
         if !bytes.is_empty() {
             result
                 .chunks
                 .try_reserve(1)
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "socket message iov chunks",
-                })?;
+                .map_err(|_| PersistentMapRejection::storage("socket message iov chunks"))?;
             result.chunks.push(bytes);
         }
         inspected += 1;
@@ -903,9 +889,7 @@ pub(in crate::execution_word) fn lexical_socket_controls<Source: ExactMapKeySema
         };
         active
             .try_reserve(1)
-            .map_err(|_| PersistentMapRejection::Storage {
-                stage: "socket control list projection",
-            })?;
+            .map_err(|_| PersistentMapRejection::storage("socket control list projection"))?;
         if !active.insert(cell) {
             return Ok(LexicalSocketField::Invalid);
         }
@@ -948,11 +932,9 @@ pub(in crate::execution_word) fn lexical_socket_controls<Source: ExactMapKeySema
                 let mut fields = Vec::new();
                 for key in ["sec", "usec", "nsec", "precedence", "tos"] {
                     if let Some(field) = socket_map_field(source, value, key)? {
-                        fields
-                            .try_reserve(1)
-                            .map_err(|_| PersistentMapRejection::Storage {
-                                stage: "socket control value projection",
-                            })?;
+                        fields.try_reserve(1).map_err(|_| {
+                            PersistentMapRejection::storage("socket control value projection")
+                        })?;
                         fields.push((
                             Atom::from_utf8(key.as_bytes())
                                 .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
@@ -967,9 +949,7 @@ pub(in crate::execution_word) fn lexical_socket_controls<Source: ExactMapKeySema
         };
         controls
             .try_reserve(1)
-            .map_err(|_| PersistentMapRejection::Storage {
-                stage: "socket control list projection",
-            })?;
+            .map_err(|_| PersistentMapRejection::storage("socket control list projection"))?;
         controls.push(LexicalSocketControlMessage {
             level,
             kind,

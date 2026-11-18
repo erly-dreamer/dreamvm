@@ -145,9 +145,7 @@ pub(in crate::execution_word) fn module_literal_area_and_root_words(
     let mut roots = Vec::new();
     roots
         .try_reserve_exact(forest.roots.len())
-        .map_err(|_| PersistentMapRejection::Storage {
-            stage: "module literal root sizes",
-        })?;
+        .map_err(|_| PersistentMapRejection::storage("module literal root sizes"))?;
     for index in 0..forest.roots.len() {
         let words = if matches!(
             forest.roots[index].project()?,
@@ -216,9 +214,7 @@ fn literal_area_words_with_scratch<'root>(
     visited_hamt_allocations.clear();
     pending
         .try_reserve_exact(root_end - root_start)
-        .map_err(|_| PersistentMapRejection::Storage {
-            stage: "persistent literal size roots",
-        })?;
+        .map_err(|_| PersistentMapRejection::storage("persistent literal size roots"))?;
     pending.extend(
         forest.roots[root_start..root_end]
             .iter()
@@ -303,9 +299,7 @@ fn literal_area_words_with_scratch<'root>(
                         FragmentBinaryProjection::Inline { .. } => unreachable!(),
                     };
                     binary_carriers.try_reserve(1).map_err(|_| {
-                        PersistentMapRejection::Storage {
-                            stage: "persistent literal binary identities",
-                        }
+                        PersistentMapRejection::storage("persistent literal binary identities")
                     })?;
                     // copy.c shared calculation visits each original BinRef
                     // once, independently of payload backing identity.
@@ -398,9 +392,7 @@ fn literal_area_words_with_scratch<'root>(
             .ok_or(PersistentMapRejection::CounterOverflow)?;
         visits
             .try_reserve(1)
-            .map_err(|_| PersistentMapRejection::Storage {
-                stage: "persistent literal size identities",
-            })?;
+            .map_err(|_| PersistentMapRejection::storage("persistent literal size identities"))?;
         visits.insert((identity, resolved), Visit::Active);
         let flat_children = if let Some((keys_tuple, values)) = flat_map_children {
             values
@@ -417,9 +409,7 @@ fn literal_area_words_with_scratch<'root>(
                     .and_then(|children| children.checked_add(1))
                     .ok_or(PersistentMapRejection::CounterOverflow)?,
             )
-            .map_err(|_| PersistentMapRejection::Storage {
-                stage: "persistent literal size children",
-            })?;
+            .map_err(|_| PersistentMapRejection::storage("persistent literal size children"))?;
         pending.push(Work::Complete(identity, resolved));
         if let Some(store) = store_to_schedule {
             words = words
@@ -490,19 +480,15 @@ fn schedule_store_allocations<'root>(
 ) -> Result<u64, PersistentMapRejection> {
     visited_stores
         .try_reserve(1)
-        .map_err(|_| PersistentMapRejection::Storage {
-            stage: "persistent literal store identities",
-        })?;
+        .map_err(|_| PersistentMapRejection::storage("persistent literal store identities"))?;
     if !visited_stores.insert(PersistentNestedStoreIdentity::from_store(store)) {
         return Ok(0);
     }
     if store.len() <= 32 {
         for entry in store.map.iter() {
-            pending
-                .try_reserve(2)
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "persistent literal store children",
-                })?;
+            pending.try_reserve(2).map_err(|_| {
+                PersistentMapRejection::storage("persistent literal store children")
+            })?;
             pending.push(Work::Root(entry.value()));
             pending.push(Work::Root(entry.key()));
         }
@@ -529,11 +515,9 @@ fn schedule_store_allocations<'root>(
             | OtpHamtPhysicalEvent::CollisionSequenceEnd => continue,
         };
         let identity = identity.ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        visited_hamt_allocations
-            .try_reserve(1)
-            .map_err(|_| PersistentMapRejection::Storage {
-                stage: "persistent literal HAMT allocation identities",
-            })?;
+        visited_hamt_allocations.try_reserve(1).map_err(|_| {
+            PersistentMapRejection::storage("persistent literal HAMT allocation identities")
+        })?;
         if !visited_hamt_allocations.insert(identity) {
             if container {
                 events.skip_current_container();
@@ -548,11 +532,9 @@ fn schedule_store_allocations<'root>(
             .checked_add(own_words)
             .ok_or(PersistentMapRejection::CounterOverflow)?;
         if let Some(entry) = entry {
-            pending
-                .try_reserve(2)
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "persistent literal store children",
-                })?;
+            pending.try_reserve(2).map_err(|_| {
+                PersistentMapRejection::storage("persistent literal store children")
+            })?;
             pending.push(Work::Root(entry.value()));
             pending.push(Work::Root(entry.key()));
         }

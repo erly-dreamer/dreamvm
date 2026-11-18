@@ -91,7 +91,7 @@ pub(super) fn lineage_reserve_attempt(stage: &'static str) -> Result<(), Persist
             .ok_or(PersistentMapRejection::CounterOverflow)?;
         if armed == Some(ordinal) {
             control.set((None, next));
-            Err(PersistentMapRejection::Storage { stage })
+            Err(PersistentMapRejection::storage(stage))
         } else {
             control.set((armed, next));
             Ok(())
@@ -272,19 +272,19 @@ impl OwnedSemanticNestedStoreSortComparator {
         work_budget: usize,
     ) -> Result<OwnedSemanticNestedStoreCompareProgress, PersistentMapRejection> {
         if work_budget == 0 {
-            return Err(PersistentMapRejection::SemanticContract {
-                message: "owned semantic nested Store comparison needs work budget",
-            });
+            return Err(PersistentMapRejection::semantic_contract(
+                "owned semantic nested Store comparison needs work budget",
+            ));
         }
         let request = sorter
             .awaiting
-            .ok_or(PersistentMapRejection::SemanticContract {
-                message: "owned semantic nested Store sorter has no comparison request",
-            })?;
+            .ok_or(PersistentMapRejection::semantic_contract(
+                "owned semantic nested Store sorter has no comparison request",
+            ))?;
         if self.active.is_some_and(|active| active != request) {
-            return Err(PersistentMapRejection::SemanticContract {
-                message: "owned semantic nested Store comparison request changed",
-            });
+            return Err(PersistentMapRejection::semantic_contract(
+                "owned semantic nested Store comparison request changed",
+            ));
         }
         let result = {
             let order = sorter.current_order()?;

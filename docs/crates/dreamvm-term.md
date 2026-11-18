@@ -346,8 +346,10 @@ Under a live `YoungCursor`, persistent and owned Fragment
 tuples whose elements are all immediates copy in one flat pass without frame
 allocation, immediate `LocalPid` projections read or rebind the owner's
 validated VM domain without opening a full segment source, and immediate-keyed
-ETS and `persistent_term` point probes hash and compare canonical immediate
-words directly. Detached carriers never borrow a process heap
+ETS, `persistent_term`, and `PersistentMapStore` root lookups hash and compare
+validated immediates directly without constructing a semantic workspace, while
+`PersistentMapRejection` boxes cold diagnostic payloads within two machine
+words. Detached carriers never borrow a process heap
 or running execution word. Cohorts preserve the relationship among payload,
 trace label and other semantic roles during import, cancellation and final
 release.

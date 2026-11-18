@@ -275,11 +275,9 @@ impl<'a> MapFrame<'a> {
             (MapPhase::Keys(0), Sort::default(), None)
         };
         let mut scratch = Vec::new();
-        scratch.try_reserve_exact(left.entries.len()).map_err(|_| {
-            PersistentMapRejection::Storage {
-                stage: "borrowed map order scratch",
-            }
-        })?;
+        scratch
+            .try_reserve_exact(left.entries.len())
+            .map_err(|_| PersistentMapRejection::storage("borrowed map order scratch"))?;
         // Preserve coordinates outside a partial atom-run sort across swaps.
         scratch.extend_from_slice(if matches!(phase, MapPhase::SortRight) {
             &right.entries

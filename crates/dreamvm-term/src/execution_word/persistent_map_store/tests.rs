@@ -4523,13 +4523,11 @@ fn nested_workspace_latch_and_peak_accounting_are_exact() {
     .expect("disjoint nested bulk must exceed a zero workspace limit");
     let (cause, returned) = failure.into_parts();
     assert!(matches!(
-        cause,
-        PersistentMapRejection::SemanticWorkspaceLimit {
-            required_nested_store_slots,
-            required_nested_entry_slots,
-            configured_known_payload_bytes: 0,
-            ..
-        } if required_nested_store_slots > 0 && required_nested_entry_slots > 0
+        &cause,
+        PersistentMapRejection::SemanticWorkspaceLimit { limit }
+            if limit.required_nested_store_slots > 0
+                && limit.required_nested_entry_slots > 0
+                && limit.configured_known_payload_bytes == 0
     ));
     assert_eq!(returned.as_ptr(), source_ptr);
     assert_eq!(returned.capacity(), source_capacity);
@@ -4662,16 +4660,20 @@ fn semantic_workspace_limit_precedes_reserve_and_returns_exact_bulk_source() {
     let (inline_cause, inline_pairs) = inline_error.into_parts();
     let display = inline_cause.to_string();
     assert!(matches!(
-        inline_cause,
-        PersistentMapRejection::SemanticWorkspaceLimit {
-            required_pair_visits: 0,
-            required_task_slots: 1,
-            required_nested_store_slots: 0,
-            required_nested_entry_slots: 0,
-            required_nested_dependency_slots: 0,
-            configured_known_payload_bytes: 0,
-            ..
-        }
+        &inline_cause,
+        PersistentMapRejection::SemanticWorkspaceLimit { limit }
+            if matches!(
+                **limit,
+                PersistentSemanticWorkspaceLimit {
+                    required_pair_visits: 0,
+                    required_task_slots: 1,
+                    required_nested_store_slots: 0,
+                    required_nested_entry_slots: 0,
+                    required_nested_dependency_slots: 0,
+                    configured_known_payload_bytes: 0,
+                    ..
+                }
+            )
     ));
     assert!(display.contains("nested Store slots"));
     assert!(display.contains("nested dependency slots"));
@@ -4695,16 +4697,20 @@ fn semantic_workspace_limit_precedes_reserve_and_returns_exact_bulk_source() {
     assert!(
         matches!(
             &cause,
-            PersistentMapRejection::SemanticWorkspaceLimit {
-                required_pair_visits: 3,
-                required_task_slots: 2,
-                required_nested_store_slots: 0,
-                required_nested_entry_slots: 0,
-                required_nested_dependency_slots: 0,
-                required_known_payload_bytes,
-                configured_known_payload_bytes: 0,
-                ..
-            } if *required_known_payload_bytes > 0
+            PersistentMapRejection::SemanticWorkspaceLimit { limit }
+                if matches!(
+                    **limit,
+                    PersistentSemanticWorkspaceLimit {
+                        required_pair_visits: 3,
+                        required_task_slots: 2,
+                        required_nested_store_slots: 0,
+                        required_nested_entry_slots: 0,
+                        required_nested_dependency_slots: 0,
+                        required_known_payload_bytes,
+                        configured_known_payload_bytes: 0,
+                        ..
+                    } if required_known_payload_bytes > 0
+                )
         ),
         "unexpected semantic workspace rejection: {cause:?}"
     );
@@ -5142,7 +5148,7 @@ fn persistent_map_local_magic_external_foreign_and_collision_boundaries_are_exac
         .unwrap();
     assert_eq!(
         failure.cause(),
-        &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        &PersistentMapRejection::fault_injected(PersistentMapFault::BeforeKernelMutation)
     );
     let (_, deferred_key, fault_value) = failure.into_parts();
     assert!(empty.is_empty());
@@ -5226,7 +5232,7 @@ fn persistent_map_local_magic_miri_fault_and_retirement_matrix() {
         .unwrap();
     assert_eq!(
         failure.cause(),
-        &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        &PersistentMapRejection::fault_injected(PersistentMapFault::BeforeKernelMutation)
     );
     let (_, fault_key, fault_value) = failure.into_parts();
     assert!(empty.is_empty());
@@ -5335,7 +5341,7 @@ fn persistent_map_resource_fault_collision_foreign_and_hostile_retirement_are_ex
         .unwrap();
     assert_eq!(
         error.cause(),
-        &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        &PersistentMapRejection::fault_injected(PersistentMapFault::BeforeKernelMutation)
     );
     let (_, resource_key, fault_value) = error.into_parts();
     assert!(empty.is_empty());
@@ -5357,7 +5363,7 @@ fn persistent_map_resource_fault_collision_foreign_and_hostile_retirement_are_ex
         .unwrap();
     assert_eq!(
         error.cause(),
-        &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        &PersistentMapRejection::fault_injected(PersistentMapFault::BeforeKernelMutation)
     );
     let (_, fault_key, _) = error.into_parts();
     assert!(fault_probe.upgrade().is_some());
@@ -5705,7 +5711,7 @@ fn persistent_map_local_identity_miri_fault_and_retirement_matrix() {
         .unwrap();
     assert_eq!(
         fault.cause(),
-        &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        &PersistentMapRejection::fault_injected(PersistentMapFault::BeforeKernelMutation)
     );
     let (_, fault_key, fault_value) = fault.into_parts();
     assert!(empty.is_empty());
@@ -5821,16 +5827,11 @@ fn shared_semantic_kernel_budget_is_typed_lexical_and_reentrant() {
             .unwrap_err(),
         exact_semantic_hash_with_limit(&FixedMapKeyState, &source, 0).unwrap_err(),
     ] {
-        let PersistentMapRejection::SemanticWorkspaceLimit {
-            required_known_payload_bytes,
-            configured_known_payload_bytes,
-            ..
-        } = error
-        else {
+        let PersistentMapRejection::SemanticWorkspaceLimit { limit } = error else {
             panic!("tiny semantic scratch cap must return its typed limit")
         };
-        assert!(required_known_payload_bytes > 0);
-        assert_eq!(configured_known_payload_bytes, 0);
+        assert!(limit.required_known_payload_bytes > 0);
+        assert_eq!(limit.configured_known_payload_bytes, 0);
     }
 
     let outer = PreparedSemanticOperation::with_limit((), 4 * 1024);
@@ -5880,16 +5881,11 @@ fn shared_semantic_kernel_budget_is_typed_lexical_and_reentrant() {
 #[test]
 fn store_semantic_operation_budget_covers_preparation_planners_and_retry() {
     fn assert_limit(error: PersistentMapRejection, configured: usize) {
-        let PersistentMapRejection::SemanticWorkspaceLimit {
-            required_known_payload_bytes,
-            configured_known_payload_bytes,
-            ..
-        } = error
-        else {
+        let PersistentMapRejection::SemanticWorkspaceLimit { limit } = error else {
             panic!("Store semantic operation must return its typed workspace limit")
         };
-        assert!(required_known_payload_bytes > configured);
-        assert_eq!(configured_known_payload_bytes, configured);
+        assert!(limit.required_known_payload_bytes > configured);
+        assert_eq!(limit.configured_known_payload_bytes, configured);
     }
 
     let domains = TestDomains::new();
@@ -6574,9 +6570,7 @@ fn live_semantic_store_root_box_overcapacity_fault_is_typed_and_retryable() {
     .expect("the armed exact root box reserve must reject");
     assert_eq!(
         failure,
-        PersistentMapRejection::Storage {
-            stage: "live semantic Store roots box",
-        }
+        PersistentMapRejection::storage("live semantic Store roots box")
     );
     assert!(!clear_semantic_reserve_fault().0);
 
@@ -7471,7 +7465,7 @@ fn ordered_materialization_faults_leave_store_and_root_owners_unchanged() {
             Ok(_) => panic!("ordered reserve fault must reject"),
             Err(error) => error,
         };
-        assert_eq!(error, PersistentMapRejection::FaultInjected(fault));
+        assert_eq!(error, PersistentMapRejection::fault_injected(fault));
         assert!(probes.iter().all(|probe| probe.strong_count() == 1));
         assert_eq!(store.len(), 2);
     }
@@ -7498,7 +7492,7 @@ fn ordered_materialization_faults_leave_store_and_root_owners_unchanged() {
             Ok(_) => panic!("ordered clone fault must reject"),
             Err(error) => error,
         };
-        assert_eq!(error, PersistentMapRejection::FaultInjected(fault));
+        assert_eq!(error, PersistentMapRejection::fault_injected(fault));
         assert!(probes.iter().all(|probe| probe.strong_count() == 1));
         assert_eq!(store.len(), 2);
     }
@@ -7640,7 +7634,7 @@ fn fault_matrix_preserves_source_and_retires_candidates_once() {
                 .put(key, value)
                 .err()
                 .unwrap(),
-            PersistentMapRejection::FaultInjected(fault)
+            PersistentMapRejection::fault_injected(fault)
         );
         assert!(store.is_empty());
         assert!(key_probe.upgrade().is_none());
@@ -7660,7 +7654,7 @@ fn fault_matrix_preserves_source_and_retires_candidates_once() {
             .put(small(1), replacement)
             .err()
             .unwrap(),
-        PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        PersistentMapRejection::fault_injected(PersistentMapFault::BeforeKernelMutation)
     );
     assert_small(
         base.scope(&domains.vm)
@@ -7681,7 +7675,7 @@ fn fault_matrix_preserves_source_and_retires_candidates_once() {
             .remove(&small(2))
             .err()
             .unwrap(),
-        PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        PersistentMapRejection::fault_injected(PersistentMapFault::BeforeKernelMutation)
     );
     assert_eq!(base.len(), 2);
     assert!(
@@ -8239,7 +8233,7 @@ fn persistent_map_miri_path_copy_fault_and_terminal_matrix() {
             .err()
             .unwrap()
             .cause(),
-        &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        &PersistentMapRejection::fault_injected(PersistentMapFault::BeforeKernelMutation)
     );
     assert!(replacement_probe.upgrade().is_none());
     drop(first);
@@ -8259,7 +8253,7 @@ fn persistent_map_miri_path_copy_fault_and_terminal_matrix() {
             .put(faulted_record, small(1))
             .err()
             .unwrap(),
-        PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        PersistentMapRejection::fault_injected(PersistentMapFault::BeforeKernelMutation)
     );
     assert!(empty.is_empty());
     assert!(faulted_probe.upgrade().is_none());
@@ -8315,7 +8309,7 @@ fn persistent_map_binary_miri_fault_and_retirement_matrix() {
         .unwrap();
     assert_eq!(
         failure.cause(),
-        &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        &PersistentMapRejection::fault_injected(PersistentMapFault::BeforeKernelMutation)
     );
     let (_, replacement, value) = failure.into_parts();
     assert_eq!(store.observe().unwrap().binary_lease_count, 1);
@@ -8393,7 +8387,7 @@ fn persistent_map_ordered_materialization_miri_lifecycle_and_fault_matrix() {
     };
     assert_eq!(
         reserve_error,
-        PersistentMapRejection::FaultInjected(
+        PersistentMapRejection::fault_injected(
             PersistentMapFault::BeforeOrderedMaterializationReserve { ordinal: 2 }
         )
     );
@@ -8408,7 +8402,7 @@ fn persistent_map_ordered_materialization_miri_lifecycle_and_fault_matrix() {
     };
     assert_eq!(
         clone_error,
-        PersistentMapRejection::FaultInjected(
+        PersistentMapRejection::fault_injected(
             PersistentMapFault::AfterOrderedMaterializationRootClone { cloned: 2 }
         )
     );
@@ -8461,7 +8455,7 @@ fn persistent_map_exact_compare_miri_fault_and_retirement_matrix() {
             .unwrap()
             .compare_store_exact(&right)
             .unwrap_err(),
-        PersistentMapRejection::FaultInjected(fault)
+        PersistentMapRejection::fault_injected(fault)
     );
     assert_eq!(first.strong_count(), first_edges);
     assert_eq!(second.strong_count(), second_edges);
@@ -8649,7 +8643,7 @@ fn persistent_map_exact_compare_faults_preserve_stores_and_owner_edges() {
                 .unwrap()
                 .compare_store_exact(&right)
                 .unwrap_err(),
-            PersistentMapRejection::FaultInjected(fault)
+            PersistentMapRejection::fault_injected(fault)
         );
         assert!(probes.iter().all(|probe| probe.strong_count() == 1));
     }
@@ -8666,7 +8660,7 @@ fn persistent_map_exact_compare_faults_preserve_stores_and_owner_edges() {
                 .unwrap()
                 .compare_store_exact(&right)
                 .unwrap_err(),
-            PersistentMapRejection::FaultInjected(fault)
+            PersistentMapRejection::fault_injected(fault)
         );
         assert!(probes.iter().all(|probe| probe.strong_count() == 1));
     }
@@ -8722,7 +8716,7 @@ fn persistent_map_exact_compare_foreign_and_size_precede_faultable_work() {
             .unwrap()
             .compare_store_exact(&local_right)
             .unwrap_err(),
-        PersistentMapRejection::FaultInjected(fault)
+        PersistentMapRejection::fault_injected(fault)
     );
 
     let shorter = PersistentMapStore::from_hamt_pairs_last_wins(
@@ -8745,7 +8739,7 @@ fn persistent_map_exact_compare_foreign_and_size_precede_faultable_work() {
             .unwrap()
             .compare_store_exact(&local_right)
             .unwrap_err(),
-        PersistentMapRejection::FaultInjected(fault)
+        PersistentMapRejection::fault_injected(fault)
     );
 }
 
@@ -8830,7 +8824,7 @@ fn persistent_map_numeric_fragment_miri_faults_and_final_retirement_are_exact() 
                 .put(key, value)
                 .err()
                 .unwrap(),
-            PersistentMapRejection::FaultInjected(fault)
+            PersistentMapRejection::fault_injected(fault)
         );
         assert!(store.is_empty());
         assert!(key_probe.upgrade().is_none());
@@ -8850,7 +8844,7 @@ fn persistent_map_numeric_fragment_miri_faults_and_final_retirement_are_exact() 
             .put(small(1), replacement)
             .err()
             .unwrap(),
-        PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        PersistentMapRejection::fault_injected(PersistentMapFault::BeforeKernelMutation)
     );
     assert_small(
         base.scope(&domains.vm)
@@ -9402,7 +9396,7 @@ fn persistent_map_nested_store_miri_fault_census_and_retirement_matrix() {
         arm_fault(fault);
         assert_eq!(
             store.observe().unwrap_err(),
-            PersistentMapRejection::FaultInjected(fault)
+            PersistentMapRejection::fault_injected(fault)
         );
         assert_eq!(store.observe().unwrap(), before);
         assert!(leaf_probe.upgrade().is_some());
@@ -9444,7 +9438,7 @@ fn persistent_map_nested_store_miri_fault_census_and_retirement_matrix() {
     let (cause, returned_key, returned_value) = error.into_parts();
     assert_eq!(
         cause,
-        PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        PersistentMapRejection::fault_injected(PersistentMapFault::BeforeKernelMutation)
     );
     assert_eq!(store.observe().unwrap(), before);
     assert!(
@@ -9926,13 +9920,10 @@ fn prepared_raw_flat_hamt_store_shares_the_operation_payload_budget() {
         .prepared
         .prepare_nested_maps(&[&root], Some(&limited.budget));
     assert!(matches!(
-        error,
-        Err(PersistentMapRejection::SemanticWorkspaceLimit {
-            required_known_payload_bytes,
-            configured_known_payload_bytes,
-            ..
-        }) if required_known_payload_bytes > build_bound
-            && configured_known_payload_bytes == build_bound
+        &error,
+        Err(PersistentMapRejection::SemanticWorkspaceLimit { limit })
+            if limit.required_known_payload_bytes > build_bound
+                && limit.configured_known_payload_bytes == build_bound
     ));
     assert!(root.same_storage(&retained_root));
     drop(limited);
@@ -10402,7 +10393,7 @@ fn persistent_map_fragment_hamt_miri_fault_replace_remove_and_retirement_matrix(
     let (cause, returned_key, returned_value) = failure.into_parts();
     assert_eq!(
         cause,
-        PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        PersistentMapRejection::fault_injected(PersistentMapFault::BeforeKernelMutation)
     );
     assert_eq!(first.observe().unwrap(), before);
     assert_eq!(
@@ -11112,13 +11103,9 @@ fn point_binary_validation_retains_preparation_budgets_and_fallback_work() {
                         assert!(work.field_visits >= 6);
                     }
                 }
-                Err(PersistentMapRejection::SemanticWorkspaceLimit {
-                    required_known_payload_bytes,
-                    configured_known_payload_bytes,
-                    ..
-                }) => {
-                    assert_eq!(configured_known_payload_bytes, limit);
-                    assert!(required_known_payload_bytes > limit);
+                Err(PersistentMapRejection::SemanticWorkspaceLimit { limit: rejected }) => {
+                    assert_eq!(rejected.configured_known_payload_bytes, limit);
+                    assert!(rejected.required_known_payload_bytes > limit);
                     assert_ne!(limit, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES);
                 }
                 Err(other) => panic!("valid value validation rejected: {other:?}"),
@@ -11148,7 +11135,7 @@ fn point_binary_validation_keeps_key_routing_and_refused_value_custody() {
         .unwrap();
     assert_eq!(
         failure.cause(),
-        &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
+        &PersistentMapRejection::fault_injected(PersistentMapFault::BeforeKernelMutation)
     );
     assert!(value_probe.upgrade().is_some());
     let (_, key, value) = failure.into_parts();
@@ -11301,4 +11288,104 @@ fn flat_map_scan_preserves_semantic_order_over_original_physical_pairs() {
         .unwrap();
     drop(forest);
     assert!(probe.upgrade().is_none());
+}
+
+#[test]
+fn lookup_root_checked_immediate_fast_path_and_compact_rejection_layout() {
+    assert!(size_of::<PersistentMapRejection>() <= 16);
+    assert!(size_of::<Result<u64, PersistentMapRejection>>() <= 16);
+
+    let domains = TestDomains::new();
+    let other_domains = TestDomains::new();
+    let (foreign_pid, _) = other_domains.local_pid(7, 2);
+    let nil_key = PersistentRoot::inline(PortableImmediate::nil());
+    let empty_tuple_key = PersistentRoot::inline(PortableImmediate::empty_tuple());
+
+    let pairs = vec![
+        (small(-42), small(100)),
+        (atom("tls_key"), small(200)),
+        (nil_key.clone(), small(300)),
+        (empty_tuple_key.clone(), small(400)),
+        (domains.local_pid(7, 2).0, small(500)),
+        (domains.local_port(19).0, small(600)),
+        (domains.tuple_of_smalls(&[1, 2]).0, small(700)),
+    ];
+    let store = PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), pairs).unwrap();
+
+    for (key, expected) in [
+        (small(-42), Some(100)),
+        (small(99), None),
+        (atom("tls_key"), Some(200)),
+        (atom("absent_atom"), None),
+        (nil_key, Some(300)),
+        (empty_tuple_key, Some(400)),
+        (domains.local_pid(7, 2).0, Some(500)),
+        (domains.local_pid(8, 2).0, None),
+        (domains.local_port(19).0, Some(600)),
+        (domains.local_port(23).0, None),
+        (domains.tuple_of_smalls(&[1, 2]).0, Some(700)),
+    ] {
+        let actual = store
+            .lookup_root_checked(&key)
+            .unwrap()
+            .and_then(|val| val.as_inline().and_then(PortableImmediate::as_small));
+        assert_eq!(actual, expected);
+    }
+
+    assert_eq!(
+        store.lookup_root_checked(&foreign_pid).unwrap_err(),
+        PersistentMapRejection::ForeignRoot
+    );
+
+    // Full-hash collision between a compound key and an immediate key falls back
+    // cleanly past the compound candidate and finds the immediate entry.
+    let (probe_pid, _) = domains.local_pid(7, 2);
+    let forced_hash = MapKeyHash64::from_raw(
+        PersistentSemanticWorkspace::default()
+            .hash_root(&FixedMapKeyState, &probe_pid)
+            .unwrap(),
+    );
+    let mut builder = PersistentSemanticWorkspace::default();
+    let Ok(first_insert) = OtpHamtMap::new().insert(
+        forced_hash,
+        domains.tuple_of_smalls(&[1, 2]).0,
+        small(11),
+        InsertPolicy::Put,
+        &PersistentSemantics,
+        &mut builder,
+        &PersistentValueIdentity,
+    ) else {
+        panic!("first preplanned collision insert must succeed");
+    };
+    let Ok(second_insert) = first_insert.into_parts().map.insert(
+        forced_hash,
+        domains.local_pid(7, 2).0,
+        small(22),
+        InsertPolicy::Put,
+        &PersistentSemantics,
+        &mut builder,
+        &PersistentValueIdentity,
+    ) else {
+        panic!("second preplanned collision insert must succeed");
+    };
+    let collision_store = PersistentMapStore {
+        vm: domains.vm.clone(),
+        map: second_insert.into_parts().map,
+        order_lineage: PersistentMapOrderLineage::HamtDynamic,
+    };
+    assert_eq!(
+        collision_store
+            .lookup_root_checked(&probe_pid)
+            .unwrap()
+            .unwrap()
+            .as_inline()
+            .and_then(PortableImmediate::as_small),
+        Some(22)
+    );
+    assert!(
+        collision_store
+            .lookup_root_checked(&domains.local_pid(8, 2).0)
+            .unwrap()
+            .is_none()
+    );
 }

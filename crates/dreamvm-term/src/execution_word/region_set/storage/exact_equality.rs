@@ -792,15 +792,11 @@ pub(super) fn refuse_stack_reservations() -> StackReservationFault {
 fn push<T>(stack: &mut Vec<T>, frame: T) -> Result<(), PersistentMapRejection> {
     #[cfg(test)]
     if stack.len() == stack.capacity() && REFUSE_STACK_RESERVATION.with(Cell::get) {
-        return Err(PersistentMapRejection::Storage {
-            stage: "exact comparison stack",
-        });
+        return Err(PersistentMapRejection::storage("exact comparison stack"));
     }
     stack
         .try_reserve(1)
-        .map_err(|_| PersistentMapRejection::Storage {
-            stage: "exact comparison stack",
-        })?;
+        .map_err(|_| PersistentMapRejection::storage("exact comparison stack"))?;
     stack.push(frame);
     Ok(())
 }
@@ -1535,15 +1531,13 @@ fn equal_resident_direct_inner<'a>(
                     #[cfg(test)]
                     if fields.len() == fields.capacity() && REFUSE_STACK_RESERVATION.with(Cell::get)
                     {
-                        return Err(PersistentMapRejection::Storage {
-                            stage: "direct exact equality continuations",
-                        });
+                        return Err(PersistentMapRejection::storage(
+                            "direct exact equality continuations",
+                        ));
                     }
-                    fields
-                        .try_reserve(1)
-                        .map_err(|_| PersistentMapRejection::Storage {
-                            stage: "direct exact equality continuations",
-                        })?;
+                    fields.try_reserve(1).map_err(|_| {
+                        PersistentMapRejection::storage("direct exact equality continuations")
+                    })?;
                     fields.push((&a[idx + 1..], &b[idx + 1..]));
                 }
                 left = la;
@@ -1684,15 +1678,13 @@ fn push_spill_continuation<'a>(
 ) -> Result<(), PersistentMapRejection> {
     #[cfg(test)]
     if spill.len() == spill.capacity() && REFUSE_STACK_RESERVATION.with(Cell::get) {
-        return Err(PersistentMapRejection::Storage {
-            stage: "direct exact equality continuations",
-        });
+        return Err(PersistentMapRejection::storage(
+            "direct exact equality continuations",
+        ));
     }
     spill
         .try_reserve(1)
-        .map_err(|_| PersistentMapRejection::Storage {
-            stage: "direct exact equality continuations",
-        })?;
+        .map_err(|_| PersistentMapRejection::storage("direct exact equality continuations"))?;
     spill.push(pair);
     Ok(())
 }

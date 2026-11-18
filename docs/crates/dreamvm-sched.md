@@ -273,7 +273,8 @@ queue depth but cannot steal another home's token. Priority and fairness rules
 must preserve the same exact membership through park, wake, suspension,
 introspection, callback and terminal retries. Native Rust work has no arbitrary
 Rust reduction safepoints; its time is attributed separately rather than
-reported as invented BEAM reductions.
+reported as invented BEAM reductions, and native entry and continuation
+wall-clock timing samples only when `long_schedule` observation is active.
 
 Budget, call, BIF, send, receive and collection charging follows the
 [reduction model](../design/scheduler/reduction-cost-model.md).

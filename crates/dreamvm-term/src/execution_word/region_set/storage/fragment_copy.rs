@@ -5900,7 +5900,7 @@ impl FragmentCopyPlan {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum FragmentHeapCopyRejection {
     Admission(FragmentHeapCopyAdmissionRejection),
     Transfer(UniqueFragmentTransferRejection),

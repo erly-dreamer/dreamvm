@@ -18,9 +18,7 @@ fn actual_direct_hamt_words(
     let mut pending = Vec::new();
     pending
         .try_reserve(1)
-        .map_err(|_| PersistentMapRejection::Storage {
-            stage: "copied HAMT node stack",
-        })?;
+        .map_err(|_| PersistentMapRejection::storage("copied HAMT node stack"))?;
     pending.push(root);
     let mut words = 0_u64;
     let mut entries = 0_usize;
@@ -57,9 +55,7 @@ fn actual_direct_hamt_words(
                 | DirectMapAllocationKind::Collision { .. } => {
                     pending
                         .try_reserve(1)
-                        .map_err(|_| PersistentMapRejection::Storage {
-                            stage: "copied HAMT node stack",
-                        })?;
+                        .map_err(|_| PersistentMapRejection::storage("copied HAMT node stack"))?;
                     pending.push(child);
                 }
                 DirectMapAllocationKind::FlatMap { .. }
@@ -82,9 +78,7 @@ fn actual_store_hamt_words(
     let (words, entries) =
         crate::otp_hamt::flat_copy_actual_container_words(root).map_err(|error| match error {
             crate::otp_hamt::OtpHamtError::Semantic(never) => match never {},
-            crate::otp_hamt::OtpHamtError::Storage(stage) => {
-                PersistentMapRejection::Storage { stage }
-            }
+            crate::otp_hamt::OtpHamtError::Storage(stage) => PersistentMapRejection::storage(stage),
             _ => PersistentMapRejection::InvalidFragmentProjection,
         })?;
     if entries != pair_count {
@@ -101,9 +95,7 @@ fn actual_fragment_hamt_words(
     let mut pending = Vec::new();
     pending
         .try_reserve(1)
-        .map_err(|_| PersistentMapRejection::Storage {
-            stage: "copied Fragment HAMT node stack",
-        })?;
+        .map_err(|_| PersistentMapRejection::storage("copied Fragment HAMT node stack"))?;
     pending.push(root);
     let mut words = 0_u64;
     let mut entries = 0_usize;
@@ -136,11 +128,9 @@ fn actual_fragment_hamt_words(
                     .checked_add(1)
                     .ok_or(PersistentMapRejection::CounterOverflow)?;
             } else {
-                pending
-                    .try_reserve(1)
-                    .map_err(|_| PersistentMapRejection::Storage {
-                        stage: "copied Fragment HAMT node stack",
-                    })?;
+                pending.try_reserve(1).map_err(|_| {
+                    PersistentMapRejection::storage("copied Fragment HAMT node stack")
+                })?;
                 pending.push(child);
             }
         }
@@ -215,9 +205,7 @@ fn container_words(
             let mut routes = Vec::new();
             routes
                 .try_reserve_exact(pair_count)
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "copied map routes",
-                })?;
+                .map_err(|_| PersistentMapRejection::storage("copied map routes"))?;
             for key in 0..pair_count {
                 let value = source.object_field_value(object, key)?;
                 let (digest, _) = exact_semantic_value_hash_using_budget(
@@ -232,7 +220,7 @@ fn container_words(
                 match error {
                     crate::otp_hamt::OtpHamtError::Semantic(never) => match never {},
                     crate::otp_hamt::OtpHamtError::Storage(stage) => {
-                        PersistentMapRejection::Storage { stage }
+                        PersistentMapRejection::storage(stage)
                     }
                     _ => PersistentMapRejection::InvalidFragmentProjection,
                 }
@@ -493,21 +481,15 @@ pub(super) fn count(source: &SocketMessageSource<'_>) -> Result<u64, PersistentM
                     if fields == 0 {
                         words
                     } else {
-                        stack
-                            .try_reserve(1)
-                            .map_err(|_| PersistentMapRejection::Storage {
-                                stage: "copied-size traversal",
-                            })?;
-                        active
-                            .try_reserve(1)
-                            .map_err(|_| PersistentMapRejection::Storage {
-                                stage: "copied-size active path",
-                            })?;
+                        stack.try_reserve(1).map_err(|_| {
+                            PersistentMapRejection::storage("copied-size traversal")
+                        })?;
+                        active.try_reserve(1).map_err(|_| {
+                            PersistentMapRejection::storage("copied-size active path")
+                        })?;
                         if map_fields_for_object.is_some() {
                             map_fields.try_reserve(1).map_err(|_| {
-                                PersistentMapRejection::Storage {
-                                    stage: "copied-size HAMT cursors",
-                                }
+                                PersistentMapRejection::storage("copied-size HAMT cursors")
                             })?;
                         }
                         let first = match map_fields_for_object.as_mut() {
@@ -575,9 +557,7 @@ pub(super) fn count(source: &SocketMessageSource<'_>) -> Result<u64, PersistentM
             active.remove(&frame.object);
             completed
                 .try_reserve(1)
-                .map_err(|_| PersistentMapRejection::Storage {
-                    stage: "copied-size completed objects",
-                })?;
+                .map_err(|_| PersistentMapRejection::storage("copied-size completed objects"))?;
             completed.insert(frame.object, frame.words);
             subtotal = frame.words;
         }
