@@ -2420,6 +2420,7 @@ mod portable_alias_tests {
     enum Reply {
         AliasList,
         Map,
+        OversizeMap,
     }
 
     #[test]
@@ -2427,7 +2428,7 @@ mod portable_alias_tests {
         std::thread::Builder::new()
             .stack_size(crate::BEAM_INTERP_STACK_SIZE)
             .spawn(|| {
-                for reply in [Reply::AliasList, Reply::Map] {
+                for reply in [Reply::AliasList, Reply::Map, Reply::OversizeMap] {
                     for off_heap in [false, true] {
                         for deactivate in [false, true] {
                             exercise_alias_reply(reply, off_heap, deactivate);
@@ -2502,6 +2503,19 @@ mod portable_alias_tests {
                     erly_etf::Term::SmallInteger(31),
                 )]),
             ]),
+            Reply::OversizeMap => erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Reference(alias.to_erly()),
+                erly_etf::Term::Map(
+                    (0..12)
+                        .map(|idx| {
+                            (
+                                erly_etf::Term::SmallInteger(idx),
+                                erly_etf::Term::SmallInteger(100 + idx),
+                            )
+                        })
+                        .collect(),
+                ),
+            ]),
         };
         let retirement = std::cell::RefCell::new(None);
         let mut retained = None;
@@ -2535,6 +2549,18 @@ mod portable_alias_tests {
                             let value = builder.small(31)?;
                             (reference, builder.singleton_map(key, value)?)
                         }
+                        Reply::OversizeMap => {
+                            let pairs = (0..12)
+                                .map(|idx| Ok((builder.small(idx)?, builder.small(100 + idx)?)))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let budget = dreamvm_term::CanonicalMapBuildBudget::new(
+                                16,
+                                128,
+                                100_000,
+                                1 << 20,
+                            );
+                            (reference, builder.canonical_map(&pairs, budget)?)
+                        }
                     };
                     let message = builder.tuple(&[tag, payload])?;
                     builder.select_result(message)
@@ -2565,7 +2591,10 @@ mod portable_alias_tests {
                 let mut message = source.nil();
                 built.publish_into(&mut message);
                 let small = source.try_detach_portable_small_message(term_lease, message);
-                assert_eq!(small.is_some(), matches!(reply, Reply::AliasList));
+                assert_eq!(
+                    small.is_some(),
+                    matches!(reply, Reply::AliasList | Reply::Map)
+                );
                 // Price the original graph through the ordinary selected detach
                 // authority, independently of the portable carrier's copy price.
                 let mut detach = source
