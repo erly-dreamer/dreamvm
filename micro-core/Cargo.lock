@@ -29,6 +29,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-core-exec"
+version = "0.1.0"
+dependencies = [
+ "dreamvm-core-actor",
+ "dreamvm-core-bif",
+ "dreamvm-core-code",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+]
+
+[[package]]
 name = "dreamvm-core-heap"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,396 @@
+//! Polyglot `SchedulerRuntime<D: RuntimeDriver>` (`RealDriver` + deterministic `SimDriver`)
+//! driving both BEAM bytecode actors and Rust `AsyncActorBody` actors under unified `Pid`,
+//! `ActorTable::send_direct` (`[Option<Actor>]::get_disjoint_mut`), `LocalTimerWheel`,
+//! reply-alias tokens, and OTP monitor `{'DOWN', ...}` semantics.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Instant;
+
+use dreamvm_core_actor::{
+    Actor, ActorStatus, ActorTable, AsyncActorBody, AsyncPoll, AsyncTurnCtx, ExecutionHome,
+    LocalTimerWheel, OutboundMsg, TimerToken, TurnOutcome, TurnOutcomeView, enqueue_down_tuple,
+};
+use dreamvm_core_code::{CodeModule, NUM_X_REGS};
+use dreamvm_core_heap::OriginAlloc;
+use dreamvm_core_word::{ATOM_NORMAL, ATOM_TIMEOUT, RawWord};
+
+use crate::interp::{InterpTurnEnv, run_turn};
+
+/// Pluggable clock and idle-quiescence driver separating deterministic discrete-event
+/// simulation (`SimDriver`) from production wall-clock execution (`RealDriver`).
+pub trait RuntimeDriver {
+    fn now_ms(&self) -> u64;
+
+    /// Invoked when `run_queue` drains while actors remain parked on `LocalTimerWheel`.
+    /// Returning `Some(advance_to_ms)` deterministically advances the wheel clock and wakes
+    /// expired timers without sleeping OS threads.
+    fn on_quiescent_timers(&mut self, earliest_deadline_ms: Option<u64>) -> Option<u64>;
+}
+
+/// Monotonic wall-clock runtime driver (`std::time::Instant`).
+pub struct RealDriver {
+    boot: Instant,
+}
+
+impl Default for RealDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RealDriver {
+    pub fn new() -> Self {
+        Self {
+            boot: Instant::now(),
+        }
+    }
+}
+
+impl RuntimeDriver for RealDriver {
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        self.boot.elapsed().as_millis() as u64
+    }
+
+    #[inline]
+    fn on_quiescent_timers(&mut self, _earliest_deadline_ms: Option<u64>) -> Option<u64> {
+        None
+    }
+}
+
+/// Deterministic discrete-event virtual-clock simulation driver (`0.00ms` real sleep!).
+pub struct SimDriver {
+    pub virtual_ms: u64,
+    pub auto_advance: bool,
+    pub wake_epochs_ms: Vec<u64>,
+}
+
+impl SimDriver {
+    pub fn new(start_ms: u64, auto_advance: bool) -> Self {
+        Self {
+            virtual_ms: start_ms,
+            auto_advance,
+            wake_epochs_ms: Vec::new(),
+        }
+    }
+}
+
+impl RuntimeDriver for SimDriver {
+    #[inline(always)]
+    fn now_ms(&self) -> u64 {
+        self.virtual_ms
+    }
+
+    fn on_quiescent_timers(&mut self, earliest_deadline_ms: Option<u64>) -> Option<u64> {
+        if !self.auto_advance {
+            return None;
+        }
+        let next = earliest_deadline_ms?;
+        let target = next.max(self.virtual_ms);
+        self.virtual_ms = target;
+        self.wake_epochs_ms.push(target);
+        Some(target)
+    }
+}
+
+/// Single-cache-line fast turn-entry check on `ActorHot` (`0x0A` `cold_flag` + `0x10` `pc`).
+#[inline(always)]
+pub fn turn_entry_fast_pc(actor: &Actor) -> Option<u32> {
+    if actor.hot.cold_flag != 0 {
+        return None;
+    }
+    Some(actor.hot.pc)
+}
+
+/// Executes one scheduler turn of `reduction_budget` reductions on `actor`, returning
+/// the 16-byte `TurnOutcome` directly in `(rax, rdx)`.
+pub fn poll_actor_turn(
+    actor: &mut Actor,
+    reduction_budget: u32,
+    timer_wheel: &mut LocalTimerWheel,
+    outbox: &mut Vec<OutboundMsg>,
+) -> TurnOutcome {
+    actor.hot.reds = reduction_budget;
+    let outcome = match &mut actor.exec.home {
+        ExecutionHome::Beam(beam) => {
+            let mut regs = [RawWord::nil(); NUM_X_REGS];
+            regs[..6].copy_from_slice(&actor.hot.x);
+            regs[6..].copy_from_slice(&actor.exec.x_ext);
+
+            let mut env = InterpTurnEnv {
+                self_pid: actor.hot.pid,
+                regs: &mut regs,
+                pc: &mut actor.hot.pc,
+                reductions_left: &mut actor.hot.reds,
+                msg_head: &mut actor.hot.msg_head,
+                save_cursor: &mut actor.hot.save_cursor,
+                heap: &mut actor.exec.heap,
+                mailbox: &mut actor.exec.mailbox,
+                call_frames: &mut beam.call_frames,
+                saved_words: &mut beam.saved_words,
+                ic_table: &mut beam.ic_table,
+                module: &beam.module,
+                timer_wheel,
+                outbox,
+            };
+            let out = run_turn(&mut env);
+            actor.hot.x.copy_from_slice(&regs[..6]);
+            actor.exec.x_ext.copy_from_slice(&regs[6..]);
+            actor.hot.y_top = beam.saved_words.len() as u32;
+            out
+        }
+        ExecutionHome::RustAsync(body) => {
+            let mut ctx = AsyncTurnCtx {
+                pid: actor.hot.pid,
+                reply_alias_token: actor.hot.reply_alias_token,
+                msg_head: &mut actor.hot.msg_head,
+                save_cursor: &mut actor.hot.save_cursor,
+                mailbox: &mut actor.exec.mailbox,
+                heap: &mut actor.exec.heap,
+                timer_wheel,
+                outbox,
+            };
+            match body.poll_turn(&mut ctx) {
+                AsyncPoll::Ready(val) => TurnOutcome::completed(val),
+                AsyncPoll::Yield => TurnOutcome::YIELD,
+                AsyncPoll::WaitRecv => {
+                    if actor.exec.mailbox.has_unread(actor.hot.msg_head) {
+                        TurnOutcome::YIELD
+                    } else {
+                        TurnOutcome::WAITING_RECV
+                    }
+                }
+                AsyncPoll::WaitTimerMs(ms) => {
+                    let tok = timer_wheel.schedule(ms, actor.hot.pid.0);
+                    TurnOutcome::waiting_timer(tok.0)
+                }
+                AsyncPoll::Fault(code) => TurnOutcome::fault(code),
+            }
+        }
+    };
+
+    let consumed = reduction_budget.saturating_sub(actor.hot.reds);
+    actor.hot.total_reds = actor.hot.total_reds.saturating_add(consumed as u64);
+    actor.hot.young_top = actor.exec.heap.young_used() as u32;
+    actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+
+    match outcome.view() {
+        TurnOutcomeView::Completed(val) => {
+            actor.hot.status = ActorStatus::Completed;
+            actor.hot.x[0] = val;
+        }
+        TurnOutcomeView::Yield | TurnOutcomeView::Trap => {
+            actor.hot.status = ActorStatus::Runnable;
+        }
+        TurnOutcomeView::WaitingRecv => {
+            actor.hot.status = ActorStatus::WaitingRecv;
+        }
+        TurnOutcomeView::WaitingTimer(tok_raw) => {
+            actor.hot.active_timer = TimerToken(tok_raw);
+            actor.hot.status = ActorStatus::WaitingTimer;
+        }
+        TurnOutcomeView::Fault(code) => {
+            actor.hot.status = ActorStatus::Faulted;
+            actor.exec.exit_reason = code;
+        }
+    }
+    outcome
+}
+
+/// Reusable per-worker scratch buffers avoiding per-turn allocations.
+#[derive(Default)]
+pub struct WorkerScratch {
+    pub outbox: Vec<OutboundMsg>,
+    pub expired_pids: Vec<RawWord>,
+}
+
+/// Cooperative single-scheduler runtime parameterized over `D: RuntimeDriver`.
+pub struct SchedulerRuntime<D: RuntimeDriver> {
+    pub driver: D,
+    pub actors: ActorTable,
+    pub run_queue: VecDeque<RawWord>,
+    pub timer_wheel: LocalTimerWheel,
+    pub scratch: WorkerScratch,
+}
+
+impl<D: RuntimeDriver> SchedulerRuntime<D> {
+    pub fn new(driver: D) -> Self {
+        let now_ms = driver.now_ms();
+        Self {
+            driver,
+            actors: ActorTable::new(),
+            run_queue: VecDeque::new(),
+            timer_wheel: LocalTimerWheel::new(now_ms),
+            scratch: WorkerScratch::default(),
+        }
+    }
+
+    pub fn spawn_beam(
+        &mut self,
+        module: Arc<CodeModule>,
+        arg0: RawWord,
+        young_cap: usize,
+        old_cap: usize,
+    ) -> RawWord {
+        let pid = self.actors.alloc_pid();
+        let mut actor = Actor::new_beam(pid, module, young_cap, old_cap);
+        actor.hot.x[0] = arg0;
+        self.actors.insert(actor);
+        self.run_queue.push_back(pid);
+        pid
+    }
+
+    pub fn spawn_rust_async(
+        &mut self,
+        body: Box<dyn AsyncActorBody>,
+        young_cap: usize,
+        old_cap: usize,
+    ) -> RawWord {
+        let pid = self.actors.alloc_pid();
+        let actor = Actor::new_rust_async(pid, body, young_cap, old_cap);
+        self.actors.insert(actor);
+        self.run_queue.push_back(pid);
+        pid
+    }
+
+    pub fn monitor(&mut self, observer_pid: RawWord, target_pid: RawWord) -> Option<u64> {
+        let (mon_ref, woke) =
+            self.actors
+                .monitor_direct(observer_pid, target_pid, &mut self.timer_wheel)?;
+        if woke {
+            self.run_queue.push_back(observer_pid);
+        }
+        Some(mon_ref)
+    }
+
+    pub fn link(&mut self, pid_a: RawWord, pid_b: RawWord) -> bool {
+        self.actors.link_direct(pid_a, pid_b)
+    }
+
+    /// Runs ready actors until `run_queue` drains (and, when `driver` advances timers on
+    /// quiescence like `SimDriver`, jumps across timer epochs until no runnable or timed
+    /// actors remain or `max_turns` is reached).
+    pub fn run_until_quiescent(&mut self, reduction_budget: u32, max_turns: usize) -> usize {
+        let mut turns = 0;
+        while turns < max_turns {
+            let Some(pid) = self.run_queue.pop_front() else {
+                let earliest = self.timer_wheel.earliest_active_deadline();
+                if let Some(target_ms) = self.driver.on_quiescent_timers(earliest) {
+                    self.advance_time(target_ms);
+                    if !self.run_queue.is_empty() {
+                        continue;
+                    }
+                }
+                break;
+            };
+
+            let Some(&slot) = self.actors.pid_to_slot.get(&pid.0) else {
+                continue;
+            };
+            let outcome = {
+                let Some(actor) = self.actors.slots[slot].as_mut() else {
+                    continue;
+                };
+                if actor.hot.status != ActorStatus::Runnable {
+                    continue;
+                }
+                self.scratch.outbox.clear();
+                poll_actor_turn(
+                    actor,
+                    reduction_budget,
+                    &mut self.timer_wheel,
+                    &mut self.scratch.outbox,
+                )
+            };
+            turns += 1;
+
+            // Zero-slab `[Option<Actor>]::get_disjoint_mut` delivery for every outbound message!
+            for i in 0..self.scratch.outbox.len() {
+                let msg = self.scratch.outbox[i];
+                if self.actors.send_direct(
+                    msg.from_pid,
+                    msg.target_pid,
+                    msg.payload,
+                    &mut self.timer_wheel,
+                ) {
+                    self.run_queue.push_back(msg.target_pid);
+                }
+            }
+
+            match outcome.view() {
+                TurnOutcomeView::Completed(_) | TurnOutcomeView::Fault(_) => {
+                    let reason_word = match outcome.view() {
+                        TurnOutcomeView::Completed(_) => RawWord::atom(ATOM_NORMAL),
+                        TurnOutcomeView::Fault(code) => RawWord::small(code as i64),
+                        _ => unreachable!(),
+                    };
+                    let monitors = self.actors.slots[slot]
+                        .as_mut()
+                        .map(|a| {
+                            core::mem::replace(
+                                &mut a.exec.monitors,
+                                Vec::new_in(OriginAlloc::new()),
+                            )
+                        })
+                        .unwrap_or_else(|| Vec::new_in(OriginAlloc::new()));
+                    for mon in monitors {
+                        if let Some(obs) = self.actors.get_mut(mon.observer_pid)
+                            && enqueue_down_tuple(
+                                obs,
+                                mon.monitor_ref,
+                                pid,
+                                reason_word,
+                                &mut self.timer_wheel,
+                            )
+                        {
+                            self.run_queue.push_back(mon.observer_pid);
+                        }
+                    }
+                }
+                TurnOutcomeView::Yield | TurnOutcomeView::Trap => {
+                    self.run_queue.push_back(pid);
+                }
+                TurnOutcomeView::WaitingRecv | TurnOutcomeView::WaitingTimer(_) => {
+                    if let Some(actor) = self.actors.slots[slot].as_mut() {
+                        let mut probe_cur = actor.hot.save_cursor;
+                        if actor
+                            .exec
+                            .mailbox
+                            .peek_at_cursor(actor.hot.msg_head, &mut probe_cur)
+                            .is_some()
+                        {
+                            if actor.hot.active_timer.is_some() {
+                                let _ = self.timer_wheel.cancel(actor.hot.active_timer);
+                                actor.hot.active_timer = TimerToken::NONE;
+                            }
+                            actor.hot.status = ActorStatus::Runnable;
+                            self.run_queue.push_back(pid);
+                        }
+                    }
+                }
+            }
+        }
+        turns
+    }
+
+    /// Advances `timer_wheel` to `target_ms`, waking any `WaitingTimer` actors with `:timeout`
+    /// and invalidating any active `reply_alias_token` on timeout!
+    pub fn advance_time(&mut self, target_ms: u64) {
+        self.scratch.expired_pids.clear();
+        self.timer_wheel
+            .advance_to(target_ms, &mut self.scratch.expired_pids);
+        for i in 0..self.scratch.expired_pids.len() {
+            let pid = self.scratch.expired_pids[i];
+            if let Some(actor) = self.actors.get_mut(pid)
+                && actor.hot.status == ActorStatus::WaitingTimer
+            {
+                actor.hot.active_timer = TimerToken::NONE;
+                actor.invalidate_reply_alias();
+                actor.exec.mailbox.push_back(RawWord::atom(ATOM_TIMEOUT));
+                actor.hot.status = ActorStatus::Runnable;
+                self.run_queue.push_back(pid);
+            }
+        }
+    }
+}
