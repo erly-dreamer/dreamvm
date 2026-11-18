@@ -4,6 +4,8 @@ members = [
     "crates/dreamvm-core-word",
     "crates/dreamvm-core-heap",
     "crates/dreamvm-core-bif",
+    "crates/dreamvm-core-code",
+    "crates/dreamvm-core-actor",
 ]
 
 [workspace.package]

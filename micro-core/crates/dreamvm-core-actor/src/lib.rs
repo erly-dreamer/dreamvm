@@ -1,0 +1,1080 @@
+#![forbid(unsafe_code)]
+
+//! # `dreamvm-core-actor` (Layer 7)
+//!
+//! Cache-line-split unified `Actor`:
+//! - Exact **`128 B` `#[repr(C, align(64))] ActorHot`** (`2 × 64 B` cache lines) +
+//!   **`<= 512 B` `ActorColdExec`**, driving both BEAM bytecode and Rust `AsyncActorBody`
+//!   homes under one `Pid`!
+//! - **`16 B` `#[repr(C)] TurnOutcome`** (`ScalarPair(u64, u64)` returned in `(rax, rdx)`
+//!   with zero `sret` spills).
+//! - **`32 B` `TimerEntry` `LocalTimerWheel`** (`O(1)` generational cancel + Rust `1.88`
+//!   `core::hint::select_unpredictable` branchless deadline min).
+//! - **`MailboxQueue`** with `O(1)` `recv_mark` / `recv_set` selective-receive cursors.
+//! - **`ActorTable`** using **Rust `1.86` `[Option<Actor>]::get_disjoint_mut`** for 100% safe
+//!   simultaneous `(&mut sender, &mut receiver)` zero-slab same-scheduler `Send`, `Link`,
+//!   and `Monitor`!
+
+use core::hint::select_unpredictable;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use dreamvm_core_code::{CallFrame, CodeModule, NUM_X_REGS};
+use dreamvm_core_heap::{MinorGcStats, OriginAlloc, OverflowScratch, Processes, RegionOwner};
+use dreamvm_core_word::{ATOM_DOWN, ATOM_PROCESS, ERR_SENTINEL_TAG, RawWord};
+
+// ============================================================================
+// 16-Byte `(rax, rdx)` `ScalarPair` `TurnOutcome`
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u64)]
+pub enum TurnKind {
+    Completed = 0,
+    Yield = 1,
+    WaitingRecv = 2,
+    WaitingTimer = 3,
+    Trap = 4,
+    Fault = 5,
+}
+
+/// 16-byte register-returned turn outcome (`ScalarPair(u64, u64)` -> returned directly
+/// in `(rax, rdx)` under System V AMD64 ABI, eliminating `576 B` `sret` stack spills!).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(C)]
+pub struct TurnOutcome {
+    pub kind: TurnKind,
+    pub payload: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<TurnOutcome>() == 16);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TurnOutcomeView {
+    Completed(RawWord),
+    Yield,
+    WaitingRecv,
+    WaitingTimer(u64),
+    Trap,
+    Fault(u32),
+}
+
+impl TurnOutcome {
+    pub const YIELD: Self = Self {
+        kind: TurnKind::Yield,
+        payload: 0,
+    };
+    pub const WAITING_RECV: Self = Self {
+        kind: TurnKind::WaitingRecv,
+        payload: 0,
+    };
+    pub const TRAP: Self = Self {
+        kind: TurnKind::Trap,
+        payload: 0,
+    };
+
+    #[inline(always)]
+    pub const fn completed(val: RawWord) -> Self {
+        Self {
+            kind: TurnKind::Completed,
+            payload: val.0,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn waiting_timer(token_raw: u64) -> Self {
+        Self {
+            kind: TurnKind::WaitingTimer,
+            payload: token_raw,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn fault(code: u32) -> Self {
+        Self {
+            kind: TurnKind::Fault,
+            payload: code as u64,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn view(self) -> TurnOutcomeView {
+        match self.kind {
+            TurnKind::Completed => TurnOutcomeView::Completed(RawWord(self.payload)),
+            TurnKind::Yield => TurnOutcomeView::Yield,
+            TurnKind::WaitingRecv => TurnOutcomeView::WaitingRecv,
+            TurnKind::WaitingTimer => TurnOutcomeView::WaitingTimer(self.payload),
+            TurnKind::Trap => TurnOutcomeView::Trap,
+            TurnKind::Fault => TurnOutcomeView::Fault(self.payload as u32),
+        }
+    }
+}
+
+// ============================================================================
+// Intrusive-Freelist Fixed-Array LocalTimerWheel (32B entries, O(1) cancel)
+// ============================================================================
+
+pub const WHEEL_SLOTS: usize = 4096;
+pub const WHEEL_MASK: usize = WHEEL_SLOTS - 1;
+const NO_FREE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(transparent)]
+pub struct TimerToken(pub u64);
+
+impl TimerToken {
+    pub const NONE: Self = Self(0);
+
+    #[inline(always)]
+    pub const fn pack(slot: usize, entry_idx: u32, generation: u32) -> Self {
+        Self(
+            ((slot as u64) & 0xFFF)
+                | (((entry_idx as u64) & 0xFF_FFFF) << 12)
+                | (((generation as u64) & 0xFFF_FFFF) << 36),
+        )
+    }
+
+    #[inline(always)]
+    pub const fn unpack(self) -> (usize, usize, u32) {
+        let slot = (self.0 & 0xFFF) as usize;
+        let idx = ((self.0 >> 12) & 0xFF_FFFF) as usize;
+        let generation = (self.0 >> 36) as u32;
+        (slot, idx, generation)
+    }
+
+    #[inline(always)]
+    pub const fn is_some(self) -> bool {
+        self.0 != 0
+    }
+}
+
+/// Power-of-two 32-byte (`shl 5`, zero `* 24` `lea`) entry with intrusive `next_free`.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct TimerEntry {
+    pub deadline_ms: u64,
+    pub target_pid: u64,
+    pub generation: u32,
+    pub next_free: u32,
+    pub active: u32,
+    pub _pad: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<TimerEntry>() == 32);
+
+pub struct TimerBucket {
+    entries: Vec<TimerEntry>,
+    free_head: u32,
+}
+
+pub struct LocalTimerWheel {
+    buckets: Box<[TimerBucket; WHEEL_SLOTS]>,
+    pub current_ms: u64,
+    pub next_deadline_hint_ms: u64,
+}
+
+impl LocalTimerWheel {
+    pub fn new(now_ms: u64) -> Self {
+        let buckets_vec: Vec<TimerBucket> = (0..WHEEL_SLOTS)
+            .map(|_| TimerBucket {
+                entries: Vec::new(),
+                free_head: NO_FREE,
+            })
+            .collect();
+        let buckets = match buckets_vec.into_boxed_slice().try_into() {
+            Ok(arr) => arr,
+            Err(_) => unreachable!(),
+        };
+        Self {
+            buckets,
+            current_ms: now_ms,
+            next_deadline_hint_ms: u64::MAX,
+        }
+    }
+
+    #[inline(always)]
+    pub fn schedule(&mut self, delay_ms: u64, target_pid: u64) -> TimerToken {
+        let deadline_ms = self.current_ms.saturating_add(delay_ms);
+        // Branchless `cmov` update via Rust `1.88` `select_unpredictable`.
+        self.next_deadline_hint_ms = select_unpredictable(
+            deadline_ms < self.next_deadline_hint_ms,
+            deadline_ms,
+            self.next_deadline_hint_ms,
+        );
+        let slot = (deadline_ms as usize) & WHEEL_MASK;
+        let bucket = &mut self.buckets[slot];
+        let free_idx = bucket.free_head;
+        if let Some(entry) = bucket.entries.get_mut(free_idx as usize) {
+            bucket.free_head = entry.next_free;
+            let mut next_gen = entry.generation.wrapping_add(1) & 0xFFF_FFFF;
+            if next_gen == 0 {
+                next_gen = 1;
+            }
+            *entry = TimerEntry {
+                deadline_ms,
+                target_pid,
+                generation: next_gen,
+                next_free: NO_FREE,
+                active: 1,
+                _pad: 0,
+            };
+            TimerToken::pack(slot, free_idx, next_gen)
+        } else {
+            let idx = bucket.entries.len() as u32;
+            bucket.entries.push(TimerEntry {
+                deadline_ms,
+                target_pid,
+                generation: 1,
+                next_free: NO_FREE,
+                active: 1,
+                _pad: 0,
+            });
+            TimerToken::pack(slot, idx, 1)
+        }
+    }
+
+    /// `O(1)` array-indexed cancel with intrusive freelist (`0` panics, `0` allocs, `0` pushes).
+    #[inline(always)]
+    pub fn cancel(&mut self, token: TimerToken) -> Option<u64> {
+        let (slot, idx, generation) = token.unpack();
+        let bucket = &mut self.buckets[slot & WHEEL_MASK];
+        let entry = bucket.entries.get_mut(idx)?;
+        if entry.active != 0 && entry.generation == generation {
+            entry.active = 0;
+            entry.next_free = bucket.free_head;
+            bucket.free_head = idx as u32;
+            Some(entry.deadline_ms.saturating_sub(self.current_ms))
+        } else {
+            None
+        }
+    }
+
+    pub fn earliest_active_deadline(&self) -> Option<u64> {
+        let mut best = u64::MAX;
+        for bucket in self.buckets.iter() {
+            for e in &bucket.entries {
+                if e.active != 0 {
+                    best = select_unpredictable(e.deadline_ms < best, e.deadline_ms, best);
+                }
+            }
+        }
+        if best == u64::MAX { None } else { Some(best) }
+    }
+
+    pub fn advance_to(&mut self, target_ms: u64, expired_pids: &mut Vec<RawWord>) {
+        if target_ms <= self.current_ms {
+            return;
+        }
+        let steps = (target_ms - self.current_ms).min(WHEEL_SLOTS as u64);
+        for step in 1..=steps {
+            let tick = if step == steps {
+                target_ms
+            } else {
+                self.current_ms + step
+            };
+            let slot = (tick as usize) & WHEEL_MASK;
+            let bucket = &mut self.buckets[slot];
+            for (idx, entry) in bucket.entries.iter_mut().enumerate() {
+                if entry.active != 0 && entry.deadline_ms <= target_ms {
+                    entry.active = 0;
+                    entry.next_free = bucket.free_head;
+                    bucket.free_head = idx as u32;
+                    expired_pids.push(RawWord(entry.target_pid));
+                }
+            }
+        }
+        self.current_ms = target_ms;
+        self.next_deadline_hint_ms = self.earliest_active_deadline().unwrap_or(u64::MAX);
+    }
+}
+
+// ============================================================================
+// Random-Access Mailbox + 4-Slot Inline `recv_mark` / `recv_set` Table
+// ============================================================================
+
+const MAILBOX_TOMBSTONE: RawWord = RawWord(ERR_SENTINEL_TAG);
+pub const RECV_MARKER_SLOTS: usize = 4;
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct RecvMarkerSlot {
+    pub abs_idx: u32,
+    pub active: bool,
+}
+
+pub struct MailboxQueue {
+    pub entries: Vec<RawWord, OriginAlloc<Processes>>,
+    pub markers: [RecvMarkerSlot; RECV_MARKER_SLOTS],
+}
+
+impl Default for MailboxQueue {
+    fn default() -> Self {
+        Self::with_capacity(0)
+    }
+}
+
+impl MailboxQueue {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity_in(cap, OriginAlloc::new()),
+            markers: [RecvMarkerSlot::default(); RECV_MARKER_SLOTS],
+        }
+    }
+
+    #[inline(always)]
+    pub fn push_back(&mut self, msg: RawWord) {
+        self.entries.push(msg);
+    }
+
+    #[inline(always)]
+    pub fn has_unread(&self, msg_head: u32) -> bool {
+        let mut idx = msg_head as usize;
+        while let Some(&w) = self.entries.get(idx) {
+            if w != MAILBOX_TOMBSTONE {
+                return true;
+            }
+            idx += 1;
+        }
+        false
+    }
+
+    #[inline(always)]
+    pub fn pop_front(&mut self, msg_head: &mut u32, save_cursor: &mut u32) -> Option<RawWord> {
+        let mut idx = *msg_head as usize;
+        while let Some(&w) = self.entries.get(idx) {
+            idx += 1;
+            if w != MAILBOX_TOMBSTONE {
+                *msg_head = idx as u32;
+                *save_cursor = 0;
+                self.reclaim_if_drained(msg_head);
+                return Some(w);
+            }
+        }
+        *msg_head = self.entries.len() as u32;
+        self.reclaim_if_drained(msg_head);
+        None
+    }
+
+    #[inline(always)]
+    pub fn recv_mark(&mut self, slot: usize) {
+        self.markers[slot & 3] = RecvMarkerSlot {
+            abs_idx: self.entries.len() as u32,
+            active: true,
+        };
+    }
+
+    #[inline(always)]
+    pub fn recv_set(&self, slot: usize, msg_head: u32, save_cursor: &mut u32) {
+        let m = self.markers[slot & 3];
+        if m.active {
+            *save_cursor = m.abs_idx.saturating_sub(msg_head);
+        }
+    }
+
+    #[inline(always)]
+    pub fn peek_at_cursor(&self, msg_head: u32, save_cursor: &mut u32) -> Option<RawWord> {
+        let head = msg_head as usize;
+        let mut cur = *save_cursor as usize;
+        while let Some(&w) = self.entries.get(head + cur) {
+            if w != MAILBOX_TOMBSTONE {
+                *save_cursor = cur as u32;
+                return Some(w);
+            }
+            cur += 1;
+        }
+        *save_cursor = cur as u32;
+        None
+    }
+
+    #[inline(always)]
+    pub fn remove_at_cursor(&mut self, msg_head: &mut u32, save_cursor: &mut u32) {
+        let abs = (*msg_head as usize) + (*save_cursor as usize);
+        if let Some(slot) = self.entries.get_mut(abs) {
+            *slot = MAILBOX_TOMBSTONE;
+        }
+        if *save_cursor == 0 {
+            let mut h = (*msg_head as usize) + 1;
+            while self.entries.get(h) == Some(&MAILBOX_TOMBSTONE) {
+                h += 1;
+            }
+            *msg_head = h as u32;
+            self.reclaim_if_drained(msg_head);
+        }
+        *save_cursor = 0;
+    }
+
+    #[inline(always)]
+    fn reclaim_if_drained(&mut self, msg_head: &mut u32) {
+        if (*msg_head as usize) >= self.entries.len() && self.markers.iter().all(|m| !m.active) {
+            self.entries.clear();
+            *msg_head = 0;
+        }
+    }
+
+    pub fn push_live_roots(&self, msg_head: u32, out: &mut Vec<RawWord>) {
+        if let Some(tail) = self.entries.get(msg_head as usize..) {
+            for &w in tail {
+                if w != MAILBOX_TOMBSTONE {
+                    out.push(w);
+                }
+            }
+        }
+    }
+
+    pub fn write_back_live_roots(&mut self, msg_head: u32, relocated: &[RawWord]) {
+        let mut r_idx = 0;
+        if let Some(tail) = self.entries.get_mut(msg_head as usize..) {
+            for slot in tail {
+                if *slot != MAILBOX_TOMBSTONE {
+                    *slot = relocated[r_idx];
+                    r_idx += 1;
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Exact 128 B `ActorHot` + `<= 512 B` `ActorColdExec` Split (`MASTER-BLUEPRINT.md`)
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum ActorStatus {
+    Runnable = 0,
+    WaitingRecv = 1,
+    WaitingTimer = 2,
+    Completed = 3,
+    Faulted = 4,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum HomeTag {
+    Beam = 0,
+    RustAsync = 1,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct OutboundMsg {
+    pub from_pid: RawWord,
+    pub target_pid: RawWord,
+    pub payload: RawWord,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MonitorEntry {
+    pub monitor_ref: u64,
+    pub observer_pid: RawWord,
+}
+
+pub struct ColdSuspendedState {
+    pub wait_reason: u32,
+    pub last_fault_pc: u32,
+    pub saved_regs: [RawWord; NUM_X_REGS],
+}
+
+pub struct BeamHome {
+    pub module: Arc<CodeModule>,
+    pub ic_table: Vec<u32, OriginAlloc<Processes>>,
+    pub call_frames: Vec<CallFrame, OriginAlloc<Processes>>,
+    pub saved_words: Vec<RawWord, OriginAlloc<Processes>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AsyncPoll {
+    Ready(RawWord),
+    Yield,
+    WaitRecv,
+    WaitTimerMs(u64),
+    Fault(u32),
+}
+
+/// Turn context lending a Rust `AsyncActorBody` direct access to the **exact same**
+/// `Actor` `Pid`, `MailboxQueue`, `RegionOwner`, and `reply_alias_token` as BEAM bytecode.
+pub struct AsyncTurnCtx<'a> {
+    pub pid: RawWord,
+    pub reply_alias_token: u64,
+    pub msg_head: &'a mut u32,
+    pub save_cursor: &'a mut u32,
+    pub mailbox: &'a mut MailboxQueue,
+    pub heap: &'a mut RegionOwner,
+    pub timer_wheel: &'a mut LocalTimerWheel,
+    pub outbox: &'a mut Vec<OutboundMsg>,
+}
+
+impl<'a> AsyncTurnCtx<'a> {
+    #[inline(always)]
+    pub fn recv_pop(&mut self) -> Option<RawWord> {
+        self.mailbox.pop_front(self.msg_head, self.save_cursor)
+    }
+
+    #[inline(always)]
+    pub fn send(&mut self, target_pid: RawWord, payload: RawWord) {
+        self.outbox.push(OutboundMsg {
+            from_pid: self.pid,
+            target_pid,
+            payload,
+        });
+    }
+}
+
+pub trait AsyncActorBody: Send {
+    fn poll_turn(&mut self, ctx: &mut AsyncTurnCtx<'_>) -> AsyncPoll;
+
+    fn pinned_roots_mut(&mut self) -> &mut [RawWord] {
+        &mut []
+    }
+}
+
+pub enum ExecutionHome {
+    Beam(BeamHome),
+    RustAsync(Box<dyn AsyncActorBody>),
+}
+
+/// Exact **128-byte** (`2 × 64 B` cache-line-aligned) hot actor prefix (`MASTER-BLUEPRINT.md` §4.1).
+#[repr(C, align(64))]
+pub struct ActorHot {
+    // --- Cache Line 0 (64 B = 0x00..0x40): Dispatch, Gates, Heap & Mailbox Cursors ---
+    pub pid: RawWord,             // 0x00..0x08 (8 B)
+    pub status: ActorStatus,      // 0x08       (1 B)
+    pub home_tag: HomeTag,        // 0x09       (1 B)
+    pub cold_flag: u8,            // 0x0A       (1 B)
+    pub trap_exit: bool,          // 0x0B       (1 B)
+    pub gates: u32,               // 0x0C..0x10 (4 B)
+    pub pc: u32,                  // 0x10..0x14 (4 B)
+    pub reds: u32,                // 0x14..0x18 (4 B)
+    pub total_reds: u64,          // 0x18..0x20 (8 B)
+    pub active_timer: TimerToken, // 0x20..0x28 (8 B)
+    pub reply_alias_token: u64,   // 0x28..0x30 (8 B)
+    pub young_top: u32,           // 0x30..0x34 (4 B)
+    pub young_limit: u32,         // 0x34..0x38 (4 B)
+    pub msg_head: u32,            // 0x38..0x3C (4 B)
+    pub save_cursor: u32,         // 0x3C..0x40 (4 B)
+
+    // --- Cache Line 1 (64 B = 0x40..0x80): Inline X0..X5 Register File & Run-Queue Links ---
+    pub x: [RawWord; 6],       // 0x40..0x70 (48 B)
+    pub y_top: u32,            // 0x70..0x74 (4 B)
+    pub x_live: u16,           // 0x74..0x76 (2 B)
+    pub prio_save_cursor: u16, // 0x76..0x78 (2 B)
+    pub run_link_prev: u32,    // 0x78..0x7C (4 B)
+    pub run_link_next: u32,    // 0x7C..0x80 (4 B)
+}
+
+pub const ACTOR_HOT_BYTE_SIZE: usize = core::mem::size_of::<ActorHot>();
+const _: () = assert!(ACTOR_HOT_BYTE_SIZE == 128);
+const _: () = assert!(core::mem::align_of::<ActorHot>() == 64);
+
+/// Companion warm/cold execution state (`<= 512` bytes).
+pub struct ActorColdExec {
+    pub x_ext: [RawWord; NUM_X_REGS - 6],
+    pub heap: RegionOwner,
+    pub mailbox: MailboxQueue,
+    pub monitors: Vec<MonitorEntry, OriginAlloc<Processes>>,
+    pub links: Vec<RawWord, OriginAlloc<Processes>>,
+    pub cold_suspended: Option<Box<ColdSuspendedState>>,
+    pub home: ExecutionHome,
+    pub exit_reason: u32,
+}
+
+pub const ACTOR_COLD_EXEC_BYTE_SIZE: usize = core::mem::size_of::<ActorColdExec>();
+const _: () = assert!(ACTOR_COLD_EXEC_BYTE_SIZE <= 512);
+
+/// Composed actor record pairing `ActorHot` (`128 B`) + `ActorColdExec` (`<= 512 B`).
+#[repr(C)]
+pub struct Actor {
+    pub hot: ActorHot,
+    pub exec: ActorColdExec,
+}
+
+pub const ACTOR_BYTE_SIZE: usize = core::mem::size_of::<Actor>();
+const _: () = assert!(ACTOR_BYTE_SIZE <= 2048);
+
+impl Actor {
+    pub fn new_beam(
+        pid: RawWord,
+        module: Arc<CodeModule>,
+        young_cap: usize,
+        old_cap: usize,
+    ) -> Self {
+        let mut ic_table: Vec<u32, OriginAlloc<Processes>> =
+            Vec::with_capacity_in(module.ic_count, OriginAlloc::new());
+        ic_table.resize(module.ic_count, 0u32);
+        let heap = RegionOwner::with_literals(young_cap, old_cap, Arc::clone(&module.literal_pool));
+        Self {
+            hot: ActorHot {
+                pid,
+                status: ActorStatus::Runnable,
+                home_tag: HomeTag::Beam,
+                cold_flag: 0,
+                trap_exit: false,
+                gates: 0,
+                pc: 0,
+                reds: 2_000,
+                total_reds: 0,
+                active_timer: TimerToken::NONE,
+                reply_alias_token: (pid.0 >> 8) ^ 0xA5A5_0001,
+                young_top: 0,
+                young_limit: young_cap as u32,
+                msg_head: 0,
+                save_cursor: 0,
+                x: [RawWord::nil(); 6],
+                y_top: 0,
+                x_live: 1,
+                prio_save_cursor: 0,
+                run_link_prev: u32::MAX,
+                run_link_next: u32::MAX,
+            },
+            exec: ActorColdExec {
+                x_ext: [RawWord::nil(); NUM_X_REGS - 6],
+                heap,
+                mailbox: MailboxQueue::with_capacity(8),
+                monitors: Vec::new_in(OriginAlloc::new()),
+                links: Vec::new_in(OriginAlloc::new()),
+                cold_suspended: None,
+                home: ExecutionHome::Beam(BeamHome {
+                    module,
+                    ic_table,
+                    call_frames: Vec::new_in(OriginAlloc::new()),
+                    saved_words: Vec::new_in(OriginAlloc::new()),
+                }),
+                exit_reason: 0,
+            },
+        }
+    }
+
+    pub fn new_rust_async(
+        pid: RawWord,
+        body: Box<dyn AsyncActorBody>,
+        young_cap: usize,
+        old_cap: usize,
+    ) -> Self {
+        Self {
+            hot: ActorHot {
+                pid,
+                status: ActorStatus::Runnable,
+                home_tag: HomeTag::RustAsync,
+                cold_flag: 0,
+                trap_exit: false,
+                gates: 0,
+                pc: 0,
+                reds: 2_000,
+                total_reds: 0,
+                active_timer: TimerToken::NONE,
+                reply_alias_token: (pid.0 >> 8) ^ 0xA5A5_0001,
+                young_top: 0,
+                young_limit: young_cap as u32,
+                msg_head: 0,
+                save_cursor: 0,
+                x: [RawWord::nil(); 6],
+                y_top: 0,
+                x_live: 0,
+                prio_save_cursor: 0,
+                run_link_prev: u32::MAX,
+                run_link_next: u32::MAX,
+            },
+            exec: ActorColdExec {
+                x_ext: [RawWord::nil(); NUM_X_REGS - 6],
+                heap: RegionOwner::with_capacity(young_cap, old_cap),
+                mailbox: MailboxQueue::with_capacity(8),
+                monitors: Vec::new_in(OriginAlloc::new()),
+                links: Vec::new_in(OriginAlloc::new()),
+                cold_suspended: None,
+                home: ExecutionHome::RustAsync(body),
+                exit_reason: 0,
+            },
+        }
+    }
+
+    #[inline(always)]
+    pub fn pid(&self) -> RawWord {
+        self.hot.pid
+    }
+
+    #[inline(always)]
+    pub fn status(&self) -> ActorStatus {
+        self.hot.status
+    }
+
+    #[inline(always)]
+    pub fn reg(&self, idx: usize) -> RawWord {
+        if idx < 6 {
+            self.hot.x[idx]
+        } else {
+            self.exec.x_ext[idx - 6]
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_reg(&mut self, idx: usize, val: RawWord) {
+        if idx < 6 {
+            self.hot.x[idx] = val;
+        } else if idx < NUM_X_REGS {
+            self.exec.x_ext[idx - 6] = val;
+        }
+    }
+
+    #[inline(always)]
+    pub fn load_reg_file(&self) -> [RawWord; NUM_X_REGS] {
+        let mut regs = [RawWord::nil(); NUM_X_REGS];
+        regs[..6].copy_from_slice(&self.hot.x);
+        regs[6..].copy_from_slice(&self.exec.x_ext);
+        regs
+    }
+
+    #[inline(always)]
+    pub fn store_reg_file(&mut self, regs: &[RawWord; NUM_X_REGS]) {
+        self.hot.x.copy_from_slice(&regs[..6]);
+        self.exec.x_ext.copy_from_slice(&regs[6..]);
+    }
+
+    /// Collects all live roots across `hot.x`, `exec.x_ext`, `mailbox`, and `BeamHome` /
+    /// `AsyncActorBody` and runs `RegionOwner::collect_minor`.
+    pub fn collect_minor_all(&mut self, overflow: Option<&OverflowScratch>) -> MinorGcStats {
+        let mut roots: Vec<RawWord> = Vec::with_capacity(NUM_X_REGS + 16);
+        roots.extend_from_slice(&self.hot.x);
+        roots.extend_from_slice(&self.exec.x_ext);
+
+        let mbox_start = roots.len();
+        self.exec
+            .mailbox
+            .push_live_roots(self.hot.msg_head, &mut roots);
+        let mbox_end = roots.len();
+
+        let home_start = roots.len();
+        match &mut self.exec.home {
+            ExecutionHome::Beam(beam) => {
+                roots.extend_from_slice(&beam.saved_words);
+            }
+            ExecutionHome::RustAsync(body) => {
+                roots.extend_from_slice(body.pinned_roots_mut());
+            }
+        }
+        let home_end = roots.len();
+
+        let stats = self.exec.heap.collect_minor(&mut roots, overflow);
+
+        self.hot.x.copy_from_slice(&roots[..6]);
+        self.exec.x_ext.copy_from_slice(&roots[6..NUM_X_REGS]);
+        self.exec
+            .mailbox
+            .write_back_live_roots(self.hot.msg_head, &roots[mbox_start..mbox_end]);
+        match &mut self.exec.home {
+            ExecutionHome::Beam(beam) => {
+                beam.saved_words
+                    .copy_from_slice(&roots[home_start..home_end]);
+            }
+            ExecutionHome::RustAsync(body) => {
+                body.pinned_roots_mut()
+                    .copy_from_slice(&roots[home_start..home_end]);
+            }
+        }
+        self.hot.young_top = self.exec.heap.young_used() as u32;
+        self.hot.young_limit = self.exec.heap.young_capacity() as u32;
+        stats
+    }
+
+    pub fn invalidate_reply_alias(&mut self) {
+        self.hot.reply_alias_token = self.hot.reply_alias_token.wrapping_add(1);
+    }
+
+    #[inline(always)]
+    pub fn wake_on_message(&mut self, wheel: &mut LocalTimerWheel) -> bool {
+        match self.hot.status {
+            ActorStatus::WaitingRecv => {
+                self.hot.status = ActorStatus::Runnable;
+                true
+            }
+            ActorStatus::WaitingTimer => {
+                if self.hot.active_timer.is_some() {
+                    let _ = wheel.cancel(self.hot.active_timer);
+                    self.hot.active_timer = TimerToken::NONE;
+                }
+                self.hot.status = ActorStatus::Runnable;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+// ============================================================================
+// `ActorTable` Leveraging Rust `1.86` `[Option<Actor>]::get_disjoint_mut`
+// ============================================================================
+
+/// Contiguous slot-indexed actor table supporting **zero-slab same-scheduler `Send`, `Link`,
+/// and `Monitor`** via Rust `1.86` `[Option<Actor>]::get_disjoint_mut([a, b])`!
+pub struct ActorTable {
+    pub slots: Vec<Option<Actor>>,
+    pub pid_to_slot: HashMap<u64, usize>,
+    next_local_id: u32,
+    next_monitor_ref: u64,
+}
+
+impl Default for ActorTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ActorTable {
+    pub fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            pid_to_slot: HashMap::new(),
+            next_local_id: 1,
+            next_monitor_ref: 1,
+        }
+    }
+
+    pub fn alloc_pid(&mut self) -> RawWord {
+        let id = self.next_local_id;
+        self.next_local_id = self.next_local_id.wrapping_add(1);
+        RawWord::pid(id, 1)
+    }
+
+    pub fn insert(&mut self, actor: Actor) -> RawWord {
+        let pid = actor.pid();
+        let slot = self.slots.len();
+        self.slots.push(Some(actor));
+        self.pid_to_slot.insert(pid.0, slot);
+        pid
+    }
+
+    #[inline(always)]
+    pub fn get(&self, pid: RawWord) -> Option<&Actor> {
+        let &slot = self.pid_to_slot.get(&pid.0)?;
+        self.slots.get(slot)?.as_ref()
+    }
+
+    #[inline(always)]
+    pub fn get_mut(&mut self, pid: RawWord) -> Option<&mut Actor> {
+        let &slot = self.pid_to_slot.get(&pid.0)?;
+        self.slots.get_mut(slot)?.as_mut()
+    }
+
+    /// Delivers `payload` from `from_pid` directly into `target_pid` on the same scheduler:
+    /// - Uses **Rust `1.86` `self.slots.get_disjoint_mut([s_slot, r_slot])`** to borrow
+    ///   `(&mut sender, &mut receiver)` simultaneously in 100% `#![forbid(unsafe_code)]` Rust,
+    ///   copying the DAG **straight from `sender.exec.heap` to `receiver.exec.heap`** with
+    ///   **zero intermediate `RegionSlab` allocation**!
+    /// - Returns `true` if `receiver` transitioned from `WaitingRecv` / `WaitingTimer` -> `Runnable`.
+    pub fn send_direct(
+        &mut self,
+        from_pid: RawWord,
+        target_pid: RawWord,
+        payload: RawWord,
+        wheel: &mut LocalTimerWheel,
+    ) -> bool {
+        let Some(&r_slot) = self.pid_to_slot.get(&target_pid.0) else {
+            return false;
+        };
+        let Some(&s_slot) = self.pid_to_slot.get(&from_pid.0) else {
+            // System / external sender: payload must already be immediate!
+            if let Some(Some(receiver)) = self.slots.get_mut(r_slot)
+                && !matches!(
+                    receiver.hot.status,
+                    ActorStatus::Completed | ActorStatus::Faulted
+                )
+            {
+                receiver.exec.mailbox.push_back(payload);
+                return receiver.wake_on_message(wheel);
+            }
+            return false;
+        };
+
+        if s_slot == r_slot {
+            // Self-send: term already lives in `actor.exec.heap`, zero copy needed!
+            if let Some(Some(actor)) = self.slots.get_mut(r_slot)
+                && !matches!(
+                    actor.hot.status,
+                    ActorStatus::Completed | ActorStatus::Faulted
+                )
+            {
+                actor.exec.mailbox.push_back(payload);
+                return actor.wake_on_message(wheel);
+            }
+            return false;
+        }
+
+        let Ok([Some(sender), Some(receiver)]) = self.slots.get_disjoint_mut([s_slot, r_slot])
+        else {
+            return false;
+        };
+        if matches!(
+            receiver.hot.status,
+            ActorStatus::Completed | ActorStatus::Faulted
+        ) {
+            return false;
+        }
+        let copied = receiver
+            .exec
+            .heap
+            .copy_term_from(&mut sender.exec.heap, payload);
+        receiver.hot.young_top = receiver.exec.heap.young_used() as u32;
+        receiver.hot.young_limit = receiver.exec.heap.young_capacity() as u32;
+        receiver.exec.mailbox.push_back(copied);
+        receiver.wake_on_message(wheel)
+    }
+
+    /// Bidirectional link establishment via `self.slots.get_disjoint_mut([a_slot, b_slot])`.
+    pub fn link_direct(&mut self, pid_a: RawWord, pid_b: RawWord) -> bool {
+        if pid_a == pid_b {
+            return true;
+        }
+        let (Some(&a_slot), Some(&b_slot)) = (
+            self.pid_to_slot.get(&pid_a.0),
+            self.pid_to_slot.get(&pid_b.0),
+        ) else {
+            return false;
+        };
+        let Ok([Some(a), Some(b)]) = self.slots.get_disjoint_mut([a_slot, b_slot]) else {
+            return false;
+        };
+        if !a.exec.links.contains(&pid_b) {
+            a.exec.links.push(pid_b);
+        }
+        if !b.exec.links.contains(&pid_a) {
+            b.exec.links.push(pid_a);
+        }
+        true
+    }
+
+    /// Registers an OTP process monitor (`erlang:monitor(process, Target)`) using
+    /// `self.slots.get_disjoint_mut([obs_slot, tgt_slot])`. If `target` has already exited,
+    /// immediately delivers `{'DOWN', ref, :process, target_pid, reason_atom}` into `observer`!
+    pub fn monitor_direct(
+        &mut self,
+        observer_pid: RawWord,
+        target_pid: RawWord,
+        wheel: &mut LocalTimerWheel,
+    ) -> Option<(u64, bool)> {
+        let mon_ref = self.next_monitor_ref;
+        self.next_monitor_ref = self.next_monitor_ref.wrapping_add(1);
+
+        let &obs_slot = self.pid_to_slot.get(&observer_pid.0)?;
+        let Some(&tgt_slot) = self.pid_to_slot.get(&target_pid.0) else {
+            let obs = self.slots.get_mut(obs_slot)?.as_mut()?;
+            let woke = enqueue_down_tuple(obs, mon_ref, target_pid, RawWord::atom(8), wheel);
+            return Some((mon_ref, woke));
+        };
+
+        if obs_slot == tgt_slot {
+            return Some((mon_ref, false));
+        }
+
+        let Ok([Some(obs), Some(tgt)]) = self.slots.get_disjoint_mut([obs_slot, tgt_slot]) else {
+            return None;
+        };
+        if matches!(
+            tgt.hot.status,
+            ActorStatus::Completed | ActorStatus::Faulted
+        ) {
+            let reason = RawWord::atom(tgt.exec.exit_reason.max(1));
+            let woke = enqueue_down_tuple(obs, mon_ref, target_pid, reason, wheel);
+            return Some((mon_ref, woke));
+        }
+        tgt.exec.monitors.push(MonitorEntry {
+            monitor_ref: mon_ref,
+            observer_pid,
+        });
+        Some((mon_ref, false))
+    }
+}
+
+pub fn enqueue_down_tuple(
+    observer: &mut Actor,
+    mon_ref: u64,
+    dead_pid: RawWord,
+    reason: RawWord,
+    wheel: &mut LocalTimerWheel,
+) -> bool {
+    let elems = [
+        RawWord::atom(ATOM_DOWN),
+        RawWord::small(mon_ref as i64),
+        RawWord::atom(ATOM_PROCESS),
+        dead_pid,
+        reason,
+    ];
+    let down_tuple = observer
+        .exec
+        .heap
+        .try_alloc_tuple(&elems)
+        .unwrap_or_else(|| {
+            observer.collect_minor_all(None);
+            observer
+                .exec
+                .heap
+                .try_alloc_tuple(&elems)
+                .expect("post-GC Young has space for 5-tuple DOWN message")
+        });
+    observer.hot.young_top = observer.exec.heap.young_used() as u32;
+    observer.exec.mailbox.push_back(down_tuple);
+    observer.wake_on_message(wheel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_code::Insn;
+
+    #[test]
+    fn actor_hot_128b_layout_and_get_disjoint_mut_zero_slab_send_link_monitor() {
+        assert_eq!(core::mem::size_of::<ActorHot>(), 128);
+        assert_eq!(core::mem::align_of::<ActorHot>(), 64);
+        assert!(core::mem::size_of::<ActorColdExec>() <= 512);
+        assert_eq!(core::mem::size_of::<TurnOutcome>(), 16);
+        assert_eq!(core::mem::size_of::<TimerEntry>(), 32);
+
+        let mut wheel = LocalTimerWheel::new(1_000);
+        let mut table = ActorTable::new();
+        let code = Arc::new(CodeModule::new(
+            1,
+            &[Insn::load_small(0, 0), Insn::ret(0)],
+            Arc::from([RawWord::nil()]),
+            &[],
+            0,
+        ));
+
+        let pid_a = table.alloc_pid();
+        let pid_b = table.alloc_pid();
+        table.insert(Actor::new_beam(pid_a, Arc::clone(&code), 64, 64));
+        let mut actor_b = Actor::new_beam(pid_b, Arc::clone(&code), 64, 64);
+        actor_b.hot.status = ActorStatus::WaitingRecv;
+        table.insert(actor_b);
+
+        assert!(table.link_direct(pid_a, pid_b));
+        let (mon_ref, woke_early) = table.monitor_direct(pid_b, pid_a, &mut wheel).unwrap();
+        assert_eq!(mon_ref, 1);
+        assert!(!woke_early);
+
+        let msg_on_a = table
+            .get_mut(pid_a)
+            .unwrap()
+            .exec
+            .heap
+            .try_alloc_tuple2(RawWord::small(11), RawWord::small(22))
+            .unwrap();
+
+        let woke = table.send_direct(pid_a, pid_b, msg_on_a, &mut wheel);
+        assert!(woke);
+
+        let b = table.get_mut(pid_b).unwrap();
+        assert_eq!(b.status(), ActorStatus::Runnable);
+        let mut mh = b.hot.msg_head;
+        let mut sc = b.hot.save_cursor;
+        let delivered = b.exec.mailbox.pop_front(&mut mh, &mut sc).unwrap();
+        b.exec
+            .heap
+            .with_turn_read(delivered, |read, bw| {
+                assert_eq!(
+                    read.tuple_element_1based(bw, 1).unwrap().as_small(),
+                    Some(11)
+                );
+                assert_eq!(
+                    read.tuple_element_1based(bw, 2).unwrap().as_small(),
+                    Some(22)
+                );
+            })
+            .unwrap();
+    }
+}
