@@ -1,0 +1,68 @@
+# `dreamvm-core-bif`
+
+Layer: 5 (same-layer peer above `dreamvm-core-word` and `dreamvm-core-heap`, plus `erly-term-hash`).
+
+## Purpose
+
+`dreamvm-core-bif` provides DREAM's zero-`dyn`, register-returned BEAM BIF
+calling convention (`BifCtx<'call>`, `BifVal<'call>`, `BifRet<'call>`), the
+static core BIF dispatch table (`CORE_BIF_TABLE`), and the zero-copy Rustler
+`0.37.4` NIF compatibility bridge (`nif_rustler_bridge`). It sits between
+`dreamvm-core-heap` and the `.beam` code/execution layers so BIFs and NIFs
+allocate directly into the caller's `Young` heap without intermediate
+`OwnedTerm` staging.
+
+## Scope
+
+- **Single-register BIF ABI (`BifRet<'call>`, `BifVal<'call>`, `BifCtx<'call>`).**
+  `BifVal<'call>` carries an invariant `'call` lifetime brand over `RawWord`.
+  `BifRet<'call>` is an 8-byte `#[repr(transparent)]` value returned in `rax`
+  with zero `sret` spills, packing compact `BifErr` error codes (`BadArg`,
+  `BadArity`, `BadMap`, `BadKey`, `SystemLimit`) alongside `ERR_SENTINEL_TAG`
+  (`0x7D`). `BifCtx<'call>` exposes `split_young_for_write` and core fast-path
+  primitives (`bif_hd`, `bif_tl`, `bif_ok_tuple`, `bif_update_map_exact`,
+  `bif_sub_binary_slice`, `bif_bs_get_u32_be`, `bif_ws_mask_xor4`).
+- **Static BIF dispatch registry (`registry`).** `CORE_BIF_TABLE`,
+  `CoreBifRegistry`, and `Bif1Id`/`Bif2Id`/`Bif3Id` provide zero-`dyn` typed
+  dispatch for core `erlang`, `lists`, `maps`, and `ets` BIFs used by the
+  interpreter and JIT.
+- **Zero-cost Rustler `0.37.4` bridge (`nif_rustler_bridge`).** Implements
+  Rustler-compatible `Env<'a>`, `Term<'a>` (16-byte `Copy`), `OwnedEnv`
+  (backed by a `SPACE_DETACHED` `DetachedArena`), `NewBinary`,
+  `OwnedNifBinary`, `ResourceArc<T>`, `Encoder`/`Decoder`, `TermType`,
+  `NifError`, and `erlang:phash2` via `erly-term-hash` directly over
+  `BifCtx<'call>`, `ColdResourceTable`, and `BytePinSlab`.
+
+## Out of scope
+
+### Out of domain
+
+- **Scheduler loops, process mailboxes, links/monitors, and I/O polling.** Owned
+  by `dreamvm-core-actor` (Layer 7) and `dreamvm-core-exec` (Layer 8).
+- **`.beam` module loading and `CodeServer` versioning.** Owned by
+  `dreamvm-core-code` (Layer 6).
+- **Proc-macro expansion for `#[bif]` and `#[rustler::nif]`.** Owned by the
+  proc-macro crates outside the runtime layer graph.
+
+### Deferred (with engineering reason)
+
+- **Rich cold BIF outcome carrier (`BifErr::ColdOutcome` for exceptions,
+  yields, and I/O traps) and `#[bif]` v1/v2 compatibility adapter.** Waiting on
+  workspace graduation of `dreamvm-core-*` into `crates/` so `dreamvm-bif-*`
+  crates and `dreamvm-bif-macro` can target the shared `BifCtx<'call>` surface
+  in a coordinated cutover.
+
+## Runtime stance
+
+`#![forbid(unsafe_code)]`. Synchronous, sans-I/O BIF/NIF execution within an
+active actor turn.
+
+## Verification
+
+- Unit tests in `src/lib.rs` and `src/registry.rs` verify `BifRet` register
+  size (`8` bytes), `ERR_SENTINEL_TAG` encoding, core BIF fast paths, and
+  dispatch table lookups.
+- Integration tests in `tests/nif_rustler_bridge_otp29.rs` verify Rustler
+  `Term<'a>` round-trips, `OwnedEnv` cross-heap messaging, `NewBinary` /
+  `SubBin` slicing, `ResourceArc<T>` lifecycle and finalization, and
+  `phash2` parity against OTP 29.

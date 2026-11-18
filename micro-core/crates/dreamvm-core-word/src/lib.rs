@@ -815,3 +815,5 @@ mod tests {
         assert_eq!(nodes.resolve(s1), Some(("peer@host".to_owned(), 3)));
     }
 }
+
+pub mod erly_bridge;

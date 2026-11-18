@@ -1,0 +1,70 @@
+# `dreamvm-core-jit`
+
+Layer: 8 (same-layer peer depending on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-code`, `dreamvm-core-actor`, and `dreamvm-core-exec`).
+
+## Purpose
+
+`dreamvm-core-jit` compiles `dreamvm-core-code`'s 64-bit `BytecodeStream` into
+native host machine code using Cranelift, seals generated buffers behind a
+strict W^X boundary (`safe_loader`), and executes compiled modules through
+`JitEngine` with exact BEAM semantic parity against `dreamvm-core-exec`.
+
+## Scope
+
+- **Register-pinned Cranelift compiler (`compiler`).** `JitCompiler` lowers
+  `CodeModule::insns` into System V AMD64 `extern "C"` machine code (`fn(*mut
+  ActorHot, *mut JitTurnCtx) -> RawOutcomePair` in `(rax, rdx)`), pinning
+  `young_top`, `reds`, `X[0..5]`, and XMM `FR[0..15]` in SSA registers, using
+  branchless `space_ptrs[(w & 0x18)]` direct loads across `Young`, `Old`, and
+  `Literal`, inline `i61` overflow arithmetic, inline `Young` bump allocation
+  for `Cons`/`Tuple`/`Float`, inline `MapKeyIC` field loads, intra-module
+  `BCallOnly` loops, and `DenseInt` `br_table` jumps.
+- **Zero-Stackmap Pre-Callout Sync (`helpers`).** Before invoking any
+  `extern "C"` helper in `JitHelperTable` (`JIT_HELPERS`), generated code
+  flushes pinned `ActorHot` fields so `collect_minor_all` inspects only safe
+  Rust slices without Cranelift stackmaps or pointer-walking ABI frames.
+  Helpers signal guard failure, intra-module jumps, or turn exit using
+  `ERR_SENTINEL_TAG` (`0x7D`) values in `rax`.
+- **Audited W^X native loader (`safe_loader`, [ADR 0053](../decisions/0053-execution-word-integer-native-product.md)).**
+  `SealedNativeArtifact::seal_wx` (under 250 lines in `safe_loader.rs`) rejects
+  empty buffers, artifacts exceeding `MAX_ARTIFACT_BYTES` (`4 MiB`), any
+  external relocations, any hardware traps, and any stackmaps, copies bytes into
+  anonymous `MmapMut`, transitions to `PROT_READ | PROT_EXEC` (`make_exec`)
+  before any call, and bounds-checks `entry_offset` on `enter_jit_module`.
+- **Multi-module execution (`JitEngine`).** Compiles and caches
+  `SealedNativeArtifact` instances per `mod_id`, driving preemptive reduction
+  slices (`reds`) and cross-module `RAW_KIND_MODULE_SWITCH` transitions.
+
+## Out of scope
+
+### Out of domain
+
+- **`.beam` parsing, bytecode lowering, and `CodeServer` module registration.**
+  Owned by `dreamvm-core-code` (Layer 6).
+- **Cross-scheduler process management, mailboxes, and drivers.** Owned by
+  `dreamvm-core-actor` (Layer 7) and `dreamvm-core-exec` (Layer 8).
+
+### Deferred (with engineering reason)
+
+- **Lock-free `FuncJitSlot` call-count warmup tiering.** `JitEngine` currently
+  compiles whole modules on demand via `get_or_compile`; per-function warmup
+  thresholds between `run_turn` and JIT depend on adding atomic tiering slots
+  to `CodeServer` and `SchedulerRuntime`.
+
+## Runtime stance
+
+`#![deny(unsafe_code)]`. `compiler.rs` and `helpers.rs` carry
+`#![forbid(unsafe_code)]`; `unsafe` is confined exclusively to `safe_loader.rs`
+for `memmap2` RX sealing and the bounds-checked `extern "C"` function-pointer
+cast. Synchronous execution.
+
+## Verification
+
+- `tests/safe_loader_wx_and_faults.rs`: verifies fail-closed rejection of
+  empty, oversized, relocating, trapping, or stackmap-bearing code buffers and
+  out-of-bounds entry offsets, plus W^X RX sealing.
+- `tests/i61_interval_boundary_proofs.rs`: verifies exact `SMALL_MIN..=SMALL_MAX`
+  boundary arithmetic and `BigInt` promotion parity across JIT and interpreter.
+- `tests/jit_beam_differential_parity.rs`: runs real OTP 29 `.beam` fixtures
+  through both `JitEngine` and `dreamvm-core-exec`, asserting identical
+  results, exceptions, and `erl` parity.

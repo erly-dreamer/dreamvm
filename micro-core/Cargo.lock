@@ -286,6 +286,9 @@ dependencies = [
 [[package]]
 name = "dreamvm-core-word"
 version = "0.1.0"
+dependencies = [
+ "erly-symbols",
+]
 
 [[package]]
 name = "equivalent"
