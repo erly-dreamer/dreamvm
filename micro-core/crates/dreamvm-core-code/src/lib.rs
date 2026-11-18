@@ -1298,7 +1298,13 @@ impl CodeModule {
         let Some(idx) = self.func_slot_index_for_pc(entry_pc) else {
             return 0;
         };
-        let slot = &self.func_jit_slots[idx];
+        let Some(slot) = self
+            .func_jit_slots
+            .get(idx)
+            .or_else(|| self.func_jit_slots.first())
+        else {
+            return 0;
+        };
         let mut cur = slot.state.load(Ordering::Relaxed);
         while cur < JIT_WARMUP_THRESHOLD {
             match slot.state.compare_exchange_weak(
