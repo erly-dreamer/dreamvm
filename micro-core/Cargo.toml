@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/dreamvm-core-word",
+    "crates/dreamvm-core-heap",
 ]
 
 [workspace.package]

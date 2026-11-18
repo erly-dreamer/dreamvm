@@ -1,0 +1,1462 @@
+//! Generational per-actor `RegionOwner` (`Young`, `Old`, `Literal`), `OriginAlloc`-backed
+//! slabs (`Vec<RawWord, OriginAlloc<Processes>>`), `bin_vheap` off-heap binary pressure
+//! tracking, `std::mem::DropGuard` (`1.100.0`) transactional bump checkpoints, lifetime-branded
+//! `TurnRead<'a, 'turn>`, and 4-phase Cheney copying Minor GC + `OverflowScratch` DAG promotion.
+
+use core::hint::cold_path;
+use core::marker::PhantomData;
+use std::collections::HashMap;
+use std::mem::DropGuard;
+use std::sync::Arc;
+
+use dreamvm_core_word::{
+    BrandWord, HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
+    HDR_TUPLE, KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON, RawWord, SPACE_LITERAL,
+    SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_HEADER, TAG_MASK, TAG_TUPLE,
+};
+
+use crate::origin_alloc::{Binary, OriginAlloc, Processes};
+
+const NO_FREE_BIN: u32 = u32::MAX;
+pub const DEFAULT_BIN_VHEAP_LIMIT: usize = 64 * 1024;
+
+pub type ProcWordVec = Vec<RawWord, OriginAlloc<Processes>>;
+pub type TrackedBinVec = Vec<u8, OriginAlloc<Binary>>;
+pub type TrackedBinBox = Box<[u8], OriginAlloc<Binary>>;
+
+/// Allocates a `Box<[u8], OriginAlloc<Binary>>` tracked under the `Binary` category.
+pub fn alloc_tracked_bin_box(bytes: &[u8]) -> TrackedBinBox {
+    let mut vec: TrackedBinVec = Vec::with_capacity_in(bytes.len(), OriginAlloc::new());
+    vec.extend_from_slice(bytes);
+    vec.into_boxed_slice()
+}
+
+/// Allocates a `Vec<u8, OriginAlloc<Binary>>` tracked under the `Binary` category.
+pub fn alloc_tracked_bin_vec(bytes: &[u8], extra_cap: usize) -> TrackedBinVec {
+    let mut vec: TrackedBinVec =
+        Vec::with_capacity_in(bytes.len().saturating_add(extra_cap), OriginAlloc::new());
+    vec.extend_from_slice(bytes);
+    vec
+}
+
+/// Off-heap binary payload backing tracked by `OriginAlloc<Binary>`.
+pub enum BinBacking {
+    /// Immutable reference-counted bytes shared zero-copy across actors and slices.
+    Shared(Arc<TrackedBinBox>),
+    /// Uniquely owned growable buffer supporting amortized `O(1)` in-place `bs_append`.
+    Writable(TrackedBinVec),
+}
+
+impl BinBacking {
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Shared(arc) => arc.as_ref().as_ref(),
+            Self::Writable(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn byte_capacity(&self) -> usize {
+        match self {
+            Self::Shared(arc) => arc.len(),
+            Self::Writable(vec) => vec.capacity(),
+        }
+    }
+}
+
+pub struct BinSlot {
+    pub backing: Option<BinBacking>,
+    pub next_free: u32,
+    pub in_old: bool,
+    pub marked_young: bool,
+}
+
+/// Per-actor off-heap binary table (`MSO` / `ProcBin` equivalent with `O(1)` indexed access).
+pub struct OffHeapBinTable {
+    pub slots: Vec<BinSlot, OriginAlloc<Processes>>,
+    free_head: u32,
+}
+
+impl OffHeapBinTable {
+    pub fn new() -> Self {
+        Self {
+            slots: Vec::new_in(OriginAlloc::new()),
+            free_head: NO_FREE_BIN,
+        }
+    }
+
+    fn insert_backing(&mut self, backing: BinBacking) -> u32 {
+        let free_idx = self.free_head;
+        if let Some(slot) = self.slots.get_mut(free_idx as usize) {
+            self.free_head = slot.next_free;
+            slot.backing = Some(backing);
+            slot.next_free = NO_FREE_BIN;
+            slot.in_old = false;
+            slot.marked_young = false;
+            free_idx
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(BinSlot {
+                backing: Some(backing),
+                next_free: NO_FREE_BIN,
+                in_old: false,
+                marked_young: false,
+            });
+            idx
+        }
+    }
+
+    pub fn alloc_shared_bytes(&mut self, bytes: &[u8]) -> u32 {
+        self.insert_backing(BinBacking::Shared(Arc::new(alloc_tracked_bin_box(bytes))))
+    }
+
+    pub fn alloc_shared_arc(&mut self, arc: Arc<TrackedBinBox>) -> u32 {
+        self.insert_backing(BinBacking::Shared(arc))
+    }
+
+    pub fn alloc_writable(&mut self, bytes: TrackedBinVec) -> u32 {
+        self.insert_backing(BinBacking::Writable(bytes))
+    }
+
+    #[inline(always)]
+    pub fn get_slice(&self, id: u32, byte_len: usize) -> Option<&[u8]> {
+        let backing = self.slots.get(id as usize)?.backing.as_ref()?;
+        backing.as_slice().get(..byte_len)
+    }
+
+    /// Freezes a `Writable` buffer into `Shared(Arc<TrackedBinBox>)` when sent across actors,
+    /// returning a cloned `Arc` handle with zero subsequent copies.
+    pub fn freeze_to_shared(&mut self, id: u32, byte_len: usize) -> Option<Arc<TrackedBinBox>> {
+        let slot = self.slots.get_mut(id as usize)?;
+        match slot.backing.as_ref()? {
+            BinBacking::Shared(arc) => {
+                if byte_len == arc.len() {
+                    Some(Arc::clone(arc))
+                } else {
+                    let sub = arc.get(..byte_len)?;
+                    Some(Arc::new(alloc_tracked_bin_box(sub)))
+                }
+            }
+            BinBacking::Writable(vec) => {
+                let prefix = vec.get(..byte_len)?;
+                let shared = Arc::new(alloc_tracked_bin_box(prefix));
+                if byte_len == vec.len() {
+                    slot.backing = Some(BinBacking::Shared(Arc::clone(&shared)));
+                }
+                Some(shared)
+            }
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.backing.is_some()).count()
+    }
+
+    pub(crate) fn begin_minor_gc(&mut self) {
+        for slot in &mut self.slots {
+            slot.marked_young = false;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_young(&mut self, id: u32) {
+        if let Some(slot) = self.slots.get_mut(id as usize) {
+            slot.marked_young = true;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark_promoted_old(&mut self, id: u32) -> bool {
+        if let Some(slot) = self.slots.get_mut(id as usize) {
+            let newly_old = !slot.in_old;
+            slot.in_old = true;
+            newly_old
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn sweep_unmarked_young(&mut self) -> usize {
+        let mut swept = 0;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.backing.is_some() && !slot.in_old && !slot.marked_young {
+                slot.backing = None;
+                slot.next_free = self.free_head;
+                self.free_head = idx as u32;
+                swept += 1;
+            }
+        }
+        swept
+    }
+}
+
+impl Default for OffHeapBinTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Cold spill arena created lazily only if `Young` fills mid-BIF before a safe GC point.
+pub struct OverflowScratch {
+    pub words: ProcWordVec,
+}
+
+impl OverflowScratch {
+    pub fn with_capacity(cap: usize) -> Self {
+        cold_path();
+        Self {
+            words: Vec::with_capacity_in(cap, OriginAlloc::new()),
+        }
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub fn alloc_cons(&mut self, head: RawWord, tail: RawWord) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words.push(head);
+        self.words.push(tail);
+        RawWord::overflow_ref(TAG_CONS, idx)
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub fn alloc_tuple2(&mut self, a: RawWord, b: RawWord) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words.push(RawWord::tuple_header(2));
+        self.words.push(a);
+        self.words.push(b);
+        RawWord::overflow_ref(TAG_TUPLE, idx)
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub fn alloc_tuple(&mut self, elems: &[RawWord]) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words.push(RawWord::tuple_header(elems.len()));
+        self.words.extend_from_slice(elems);
+        RawWord::overflow_ref(TAG_TUPLE, idx)
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub fn alloc_key_tuple(&mut self, flags: u8, sorted_keys: &[RawWord]) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words
+            .push(RawWord::key_tuple_header(sorted_keys.len(), flags));
+        self.words.extend_from_slice(sorted_keys);
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub fn alloc_flatmap(&mut self, flags: u8, keys_word: RawWord, vals: &[RawWord]) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words.push(RawWord::flatmap_header(vals.len(), flags));
+        self.words.push(keys_word);
+        self.words.extend_from_slice(vals);
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub fn alloc_heap_bin(&mut self, bytes: &[u8]) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words.push(RawWord::heap_bin_header(bytes.len()));
+        pack_bytes_le_into_proc_vec(&mut self.words, bytes);
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub fn alloc_refc_bin(&mut self, byte_len: usize, bin_id: u32) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words.push(RawWord::refc_bin_header(byte_len));
+        self.words.push(RawWord(bin_id as u64));
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub fn alloc_sub_bin(
+        &mut self,
+        bit_len_rem: u8,
+        bit_off_rem: u8,
+        orig_bin: RawWord,
+        byte_offset: usize,
+        byte_len: usize,
+    ) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words
+            .push(RawWord::sub_bin_header(bit_len_rem, bit_off_rem));
+        self.words.push(orig_bin);
+        self.words.push(RawWord(byte_offset as u64));
+        self.words.push(RawWord(byte_len as u64));
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub fn alloc_float(&mut self, val: f64) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words.push(RawWord::float_header());
+        self.words.push(RawWord(val.to_bits()));
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub fn alloc_hamt_bitmap(
+        &mut self,
+        count_hint: u32,
+        bitmap: u32,
+        slots: &[RawWord],
+    ) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words
+            .push(RawWord::hamt_bitmap_header(count_hint, bitmap));
+        self.words.extend_from_slice(slots);
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub fn alloc_hamt_collision(&mut self, pairs: &[RawWord]) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words.push(RawWord::hamt_collision_header(pairs.len()));
+        self.words.extend_from_slice(pairs);
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub fn alloc_match_ctx(
+        &mut self,
+        orig_bin: RawWord,
+        bit_offset: u64,
+        bit_limit: u64,
+    ) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words.push(RawWord::match_ctx_header());
+        self.words.push(orig_bin);
+        self.words.push(RawWord(bit_offset));
+        self.words.push(RawWord(bit_limit));
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
+}
+
+/// Packs `&[u8]` into `RawWord` slots in little-endian native word order using Rust `1.88`
+/// `[u8]::as_chunks::<8>()`.
+#[inline(always)]
+pub fn pack_bytes_le_into_slice(dst: &mut [RawWord], bytes: &[u8]) {
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for (slot, chunk) in dst.iter_mut().zip(chunks.iter()) {
+        *slot = RawWord(u64::from_le_bytes(*chunk));
+    }
+    if !rem.is_empty() {
+        let mut arr = [0u8; 8];
+        arr[..rem.len()].copy_from_slice(rem);
+        if let Some(tail_slot) = dst.get_mut(chunks.len()) {
+            *tail_slot = RawWord(u64::from_le_bytes(arr));
+        }
+    }
+}
+
+pub fn pack_bytes_le_into_proc_vec(dst: &mut ProcWordVec, bytes: &[u8]) {
+    let data_words = bytes.len().div_ceil(8);
+    let base = dst.len();
+    dst.resize(base + data_words, RawWord(0));
+    pack_bytes_le_into_slice(&mut dst[base..base + data_words], bytes);
+}
+
+pub fn pack_bytes_le_into_std_vec(dst: &mut Vec<RawWord>, bytes: &[u8]) {
+    let data_words = bytes.len().div_ceil(8);
+    let base = dst.len();
+    dst.resize(base + data_words, RawWord(0));
+    pack_bytes_le_into_slice(&mut dst[base..base + data_words], bytes);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeaderLayout {
+    pub total_words: usize,
+    pub traced_start: usize,
+    pub traced_end: usize,
+    pub marks_refc_bin: bool,
+}
+
+#[inline(always)]
+pub fn decode_header_layout(hdr: u64) -> Option<HeaderLayout> {
+    let payload = RawWord::header_payload(hdr);
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_TUPLE | HDR_KEY_TUPLE => Some(HeaderLayout {
+            total_words: 1 + payload,
+            traced_start: 1,
+            traced_end: 1 + payload,
+            marks_refc_bin: false,
+        }),
+        HDR_FLATMAP => Some(HeaderLayout {
+            total_words: 2 + payload,
+            traced_start: 1,
+            traced_end: 2 + payload,
+            marks_refc_bin: false,
+        }),
+        HDR_HEAP_BIN => {
+            let data_words = payload.div_ceil(8);
+            Some(HeaderLayout {
+                total_words: 1 + data_words,
+                traced_start: 0,
+                traced_end: 0,
+                marks_refc_bin: false,
+            })
+        }
+        HDR_REFC_BIN => Some(HeaderLayout {
+            total_words: 2,
+            traced_start: 0,
+            traced_end: 0,
+            marks_refc_bin: true,
+        }),
+        HDR_SUB_BIN | HDR_MATCH_CTX => Some(HeaderLayout {
+            total_words: 4,
+            traced_start: 1,
+            traced_end: 2,
+            marks_refc_bin: false,
+        }),
+        HDR_HAMT_NODE => {
+            let children = RawWord::hamt_child_len(hdr);
+            Some(HeaderLayout {
+                total_words: 1 + children,
+                traced_start: 1,
+                traced_end: 1 + children,
+                marks_refc_bin: false,
+            })
+        }
+        HDR_CLOSURE => Some(HeaderLayout {
+            total_words: 2 + payload,
+            traced_start: 2,
+            traced_end: 2 + payload,
+            marks_refc_bin: false,
+        }),
+        HDR_FLOAT | HDR_LOCAL_REF | HDR_EXTERNAL_ID => Some(HeaderLayout {
+            total_words: 2,
+            traced_start: 0,
+            traced_end: 0,
+            marks_refc_bin: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Computes canonical `KeyTuple` / `FlatMap` flags (`ALL_ATOMS`, `SORTED_CANON`) using
+/// Rust `1.94` `[T]::array_windows::<2>()`.
+#[inline]
+pub fn compute_key_tuple_flags(keys: &[RawWord]) -> u8 {
+    let all_atoms = keys.iter().all(|k| k.is_atom());
+    let sorted = keys
+        .array_windows::<2>()
+        .all(|[a, b]| a.immediate_key_cmp(*b).is_lt());
+    let mut flags = 0u8;
+    if all_atoms {
+        flags |= KEY_TUPLE_FLAG_ALL_ATOMS;
+    }
+    if sorted {
+        flags |= KEY_TUPLE_FLAG_SORTED_CANON;
+    }
+    flags
+}
+
+/// Statistics returned by `RegionOwner::collect_minor`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct MinorGcStats {
+    pub copied_young_words: usize,
+    pub promoted_old_words: usize,
+    pub materialized_overflow_words: usize,
+    pub swept_offheap_bins: usize,
+    pub surviving_bin_vheap_young: usize,
+}
+
+/// Pre-validated turn read view over `[Young, Old, Literal, Detached]`.
+/// `spaces` is placed at byte offset 0 (`#[repr(C)]`) so `spaces[(w >> 3) & 3]` compiles
+/// to a single branchless indexed load with zero bounds checks.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct TurnRead<'a, 'turn> {
+    spaces: [&'a [RawWord]; 4],
+    bins: &'a OffHeapBinTable,
+    _brand: PhantomData<fn(&'turn ()) -> &'turn ()>,
+}
+
+impl<'a, 'turn> TurnRead<'a, 'turn> {
+    #[inline(always)]
+    pub const fn new(spaces: [&'a [RawWord]; 4], bins: &'a OffHeapBinTable) -> Self {
+        Self {
+            spaces,
+            bins,
+            _brand: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn spaces(&self) -> &[&'a [RawWord]; 4] {
+        &self.spaces
+    }
+
+    #[inline(always)]
+    pub const fn bins(&self) -> &'a OffHeapBinTable {
+        self.bins
+    }
+
+    #[inline(always)]
+    pub fn space_slice(&self, word: u64) -> &'a [RawWord] {
+        self.spaces[((word >> 3) as usize) & 0b11]
+    }
+
+    #[inline(always)]
+    pub fn brand(&self, raw: RawWord) -> BrandWord<'turn> {
+        BrandWord::from_raw_unchecked_brand(raw)
+    }
+
+    #[inline(always)]
+    pub fn as_cons(&self, word: BrandWord<'turn>) -> Option<(BrandWord<'turn>, BrandWord<'turn>)> {
+        let w = word.raw().0;
+        if (w & TAG_MASK) != TAG_CONS {
+            return None;
+        }
+        let idx = (w >> 5) as usize;
+        let pair = self.space_slice(w).get(idx..idx + 2)?;
+        Some((
+            BrandWord::from_raw_unchecked_brand(pair[0]),
+            BrandWord::from_raw_unchecked_brand(pair[1]),
+        ))
+    }
+
+    #[inline(always)]
+    pub fn tuple_element_1based(
+        &self,
+        word: BrandWord<'turn>,
+        index_1based: usize,
+    ) -> Option<BrandWord<'turn>> {
+        let w = word.raw().0;
+        if (w & TAG_MASK) != TAG_TUPLE || index_1based == 0 {
+            return None;
+        }
+        let idx = (w >> 5) as usize;
+        let slice = self.space_slice(w);
+        let hdr = slice.get(idx)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+            return None;
+        }
+        let arity = RawWord::header_payload(hdr);
+        if index_1based > arity {
+            return None;
+        }
+        let elem = *slice.get(idx.checked_add(index_1based)?)?;
+        Some(BrandWord::from_raw_unchecked_brand(elem))
+    }
+
+    #[inline(always)]
+    pub fn tuple_arity(&self, word: BrandWord<'turn>) -> Option<usize> {
+        let w = word.raw().0;
+        if (w & TAG_MASK) != TAG_TUPLE {
+            return None;
+        }
+        let idx = (w >> 5) as usize;
+        let hdr = self.space_slice(w).get(idx)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+            return None;
+        }
+        Some(RawWord::header_payload(hdr))
+    }
+
+    #[inline(always)]
+    pub fn as_float(&self, word: BrandWord<'turn>) -> Option<f64> {
+        let w = word.raw().0;
+        if (w & TAG_MASK) != TAG_BOXED {
+            return None;
+        }
+        let idx = (w >> 5) as usize;
+        let pair = self.space_slice(w).get(idx..idx + 2)?;
+        if (pair[0].0 & HDR_SUBTAG_MASK) != HDR_FLOAT {
+            return None;
+        }
+        Some(f64::from_bits(pair[1].0))
+    }
+}
+
+/// Disjoint borrow bundle returned by `RegionOwner::raw_bif_parts` for `BifCtx<'call>`.
+pub struct RawBifParts<'a> {
+    pub young: &'a mut [RawWord],
+    pub young_top: &'a mut usize,
+    pub old: &'a [RawWord],
+    pub lit: &'a [RawWord],
+    pub bins: &'a mut OffHeapBinTable,
+    pub bin_vheap_young: &'a mut usize,
+    pub bin_vheap_limit: usize,
+    pub needs_gc: &'a mut bool,
+}
+
+/// Generational per-actor memory owner backed by `Vec<RawWord, OriginAlloc<Processes>>`.
+pub struct RegionOwner {
+    pub young: ProcWordVec,
+    pub young_top: usize,
+    pub young_mature_limit: usize,
+    pub spare_young: ProcWordVec,
+    pub old: ProcWordVec,
+    pub old_top: usize,
+    pub lit: Arc<[RawWord]>,
+    pub bins: OffHeapBinTable,
+    pub bin_vheap_young: usize,
+    pub bin_vheap_old: usize,
+    pub bin_vheap_limit: usize,
+    pub needs_gc: bool,
+    pub minor_gc_count: u32,
+}
+
+fn alloc_zeroed_proc_vec(len: usize) -> ProcWordVec {
+    let mut vec: ProcWordVec = Vec::with_capacity_in(len, OriginAlloc::new());
+    vec.resize(len, RawWord(0));
+    vec
+}
+
+impl RegionOwner {
+    pub fn with_capacity(young_cap: usize, old_cap: usize) -> Self {
+        Self::with_literals(young_cap, old_cap, Arc::from([RawWord::nil()]))
+    }
+
+    pub fn with_literals(young_cap: usize, old_cap: usize, lit: Arc<[RawWord]>) -> Self {
+        let lit = if lit.is_empty() {
+            Arc::from([RawWord::nil()])
+        } else {
+            lit
+        };
+        Self {
+            young: alloc_zeroed_proc_vec(young_cap),
+            young_top: 0,
+            young_mature_limit: 0,
+            spare_young: alloc_zeroed_proc_vec(young_cap),
+            old: alloc_zeroed_proc_vec(old_cap),
+            old_top: 0,
+            lit,
+            bins: OffHeapBinTable::new(),
+            bin_vheap_young: 0,
+            bin_vheap_old: 0,
+            bin_vheap_limit: DEFAULT_BIN_VHEAP_LIMIT,
+            needs_gc: false,
+            minor_gc_count: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn young_used(&self) -> usize {
+        self.young_top
+    }
+
+    #[inline(always)]
+    pub fn young_capacity(&self) -> usize {
+        self.young.len()
+    }
+
+    #[inline(always)]
+    pub fn old_used(&self) -> usize {
+        self.old_top
+    }
+
+    #[inline(always)]
+    pub fn offheap_bin_count(&self) -> usize {
+        self.bins.active_count()
+    }
+
+    #[inline(always)]
+    pub fn note_refc_bin_young(&mut self, byte_len: usize) {
+        self.bin_vheap_young = self.bin_vheap_young.saturating_add(byte_len);
+        if self.bin_vheap_young >= self.bin_vheap_limit {
+            self.needs_gc = true;
+        }
+    }
+
+    #[inline(always)]
+    pub fn should_trigger_minor_gc(&self, required_young_words: usize) -> bool {
+        self.needs_gc
+            || self.young_top.saturating_add(required_young_words) > self.young.len()
+            || self.bin_vheap_young >= self.bin_vheap_limit
+    }
+
+    #[inline(always)]
+    pub fn set_literals(&mut self, lit: Arc<[RawWord]>) {
+        self.lit = if lit.is_empty() {
+            Arc::from([RawWord::nil()])
+        } else {
+            lit
+        };
+    }
+
+    #[inline(always)]
+    pub fn raw_bif_parts(&mut self) -> Option<RawBifParts<'_>> {
+        let old = self.old.get(..self.old_top)?;
+        Some(RawBifParts {
+            young: &mut self.young,
+            young_top: &mut self.young_top,
+            old,
+            lit: &self.lit,
+            bins: &mut self.bins,
+            bin_vheap_young: &mut self.bin_vheap_young,
+            bin_vheap_limit: self.bin_vheap_limit,
+            needs_gc: &mut self.needs_gc,
+        })
+    }
+
+    /// Executes a multi-step bump allocation on `Young` guarded by Rust `1.100.0`
+    /// `std::mem::DropGuard`: if the closure returns `None` or unwinds, `young_top`
+    /// rolls back cleanly to its pre-transaction watermark.
+    #[inline]
+    pub fn try_transactional_young<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        let saved_top = self.young_top;
+        let mut guard = DropGuard::new(self, move |owner| {
+            owner.young_top = saved_top;
+        });
+        let out = f(&mut guard)?;
+        let _ = DropGuard::dismiss(guard);
+        Some(out)
+    }
+
+    /// Appends a sorted `KeyTuple` into the literal pool (reserving index `0` as `Nil`).
+    pub fn intern_literal_key_tuple(&mut self, keys: &[RawWord]) -> RawWord {
+        let mut vec = self.lit.to_vec();
+        if vec.is_empty() {
+            vec.push(RawWord::nil());
+        }
+        let mut sorted = keys.to_vec();
+        sorted.sort_by(|a, b| a.immediate_key_cmp(*b));
+        let flags = compute_key_tuple_flags(&sorted);
+        let idx = vec.len();
+        vec.push(RawWord::key_tuple_header(sorted.len(), flags));
+        vec.extend_from_slice(&sorted);
+        self.lit = Arc::from(vec);
+        RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx)
+    }
+
+    /// Appends a `FlatMap` into the literal pool (e.g. compile-time Elixir `%Struct{}` template).
+    pub fn intern_literal_flatmap(&mut self, keys_word: RawWord, vals: &[RawWord]) -> RawWord {
+        let mut vec = self.lit.to_vec();
+        if vec.is_empty() {
+            vec.push(RawWord::nil());
+        }
+        let flags = if keys_word.ptr_space() == SPACE_LITERAL {
+            let kt_hdr = vec
+                .get(keys_word.ptr_index())
+                .copied()
+                .unwrap_or(RawWord(0));
+            ((kt_hdr.0 >> 7) & 0xFF) as u8
+        } else {
+            0
+        };
+        let idx = vec.len();
+        vec.push(RawWord::flatmap_header(vals.len(), flags));
+        vec.push(keys_word);
+        vec.extend_from_slice(vals);
+        self.lit = Arc::from(vec);
+        RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx)
+    }
+
+    /// Appends an inline `HeapBin` literal (`<= 64` bytes) into the literal pool.
+    pub fn intern_literal_heap_bin(&mut self, bytes: &[u8]) -> RawWord {
+        let mut vec = self.lit.to_vec();
+        if vec.is_empty() {
+            vec.push(RawWord::nil());
+        }
+        let idx = vec.len();
+        vec.push(RawWord::heap_bin_header(bytes.len()));
+        pack_bytes_le_into_std_vec(&mut vec, bytes);
+        self.lit = Arc::from(vec);
+        RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx)
+    }
+
+    /// Validates slice prefix invariants ONCE when opening a turn read scope.
+    #[inline(always)]
+    pub fn with_turn_read<R>(
+        &self,
+        raw_root: RawWord,
+        f: impl for<'turn> FnOnce(&TurnRead<'_, 'turn>, BrandWord<'turn>) -> R,
+    ) -> Option<R> {
+        self.with_turn_read_detached(raw_root, &[], f)
+    }
+
+    /// Opens a turn read scope with an explicit `SPACE_DETACHED` (`0b11`) slab (e.g. an ETS entry).
+    #[inline(always)]
+    pub fn with_turn_read_detached<R>(
+        &self,
+        raw_root: RawWord,
+        detached: &[RawWord],
+        f: impl for<'turn> FnOnce(&TurnRead<'_, 'turn>, BrandWord<'turn>) -> R,
+    ) -> Option<R> {
+        let young = self.young.get(..self.young_top)?;
+        let old = self.old.get(..self.old_top)?;
+        let read = TurnRead::new([young, old, &self.lit, detached], &self.bins);
+        let root = BrandWord::from_raw_unchecked_brand(raw_root);
+        Some(f(&read, root))
+    }
+
+    #[inline(always)]
+    pub fn try_alloc_cons(&mut self, head: RawWord, tail: RawWord) -> Option<RawWord> {
+        let top = self.young_top;
+        let end = top.checked_add(2)?;
+        let slot = self.young.get_mut(top..end)?;
+        slot[0] = head;
+        slot[1] = tail;
+        self.young_top = end;
+        Some(RawWord::direct(TAG_CONS, SPACE_YOUNG, top))
+    }
+
+    #[inline(always)]
+    pub fn try_alloc_tuple2(&mut self, a: RawWord, b: RawWord) -> Option<RawWord> {
+        let top = self.young_top;
+        let end = top.checked_add(3)?;
+        let slot = self.young.get_mut(top..end)?;
+        slot[0] = RawWord::tuple_header(2);
+        slot[1] = a;
+        slot[2] = b;
+        self.young_top = end;
+        Some(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top))
+    }
+
+    pub fn try_alloc_tuple(&mut self, elems: &[RawWord]) -> Option<RawWord> {
+        let top = self.young_top;
+        let end = top.checked_add(1 + elems.len())?;
+        let slot = self.young.get_mut(top..end)?;
+        slot[0] = RawWord::tuple_header(elems.len());
+        slot[1..].copy_from_slice(elems);
+        self.young_top = end;
+        Some(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top))
+    }
+
+    pub fn try_alloc_refc_bin(&mut self, bytes: &[u8]) -> Option<RawWord> {
+        let top = self.young_top;
+        let end = top.checked_add(2)?;
+        if end > self.young.len() {
+            return None;
+        }
+        let bin_id = self.bins.alloc_shared_bytes(bytes);
+        let slot = self.young.get_mut(top..end)?;
+        slot[0] = RawWord::refc_bin_header(bytes.len());
+        slot[1] = RawWord(bin_id as u64);
+        self.young_top = end;
+        self.note_refc_bin_young(bytes.len());
+        Some(RawWord::direct(TAG_BOXED, SPACE_YOUNG, top))
+    }
+
+    /// 4-Phase Generational Cheney Copying Minor GC + `OverflowScratch` Mixed-DAG Promotion:
+    ///
+    /// - **Phase 1:** Relocates live roots from `from_young` (`idx >= mature_limit` -> `to_space`,
+    ///   `idx < mature_limit` -> `Old`) using 1-word `TAG_FORWARD` (`0b110`) pointers and
+    ///   materializes root-referenced `OverflowScratch` objects via `ov_forward`.
+    /// - **Phase 2 & 3:** Iteratively scans `to_space` and newly promoted `Old` words until both
+    ///   Cheney frontiers converge, relocating nested `Young` <-> `OverflowScratch` cycles/DAGs
+    ///   with exact pointer-identity preservation and accurate `bin_vheap` accounting.
+    /// - **Phase 4:** Sweeps unmarked `Young` off-heap binaries (`OriginAlloc<Binary>` freed)
+    ///   and swaps `spare_young` into `young` with zero steady-state allocations.
+    pub fn collect_minor(
+        &mut self,
+        roots: &mut [RawWord],
+        overflow: Option<&OverflowScratch>,
+    ) -> MinorGcStats {
+        self.bins.begin_minor_gc();
+
+        let mut to_space = core::mem::replace(
+            &mut self.spare_young,
+            Vec::new_in(OriginAlloc::<Processes>::new()),
+        );
+        let min_cap = self.young.len().max(16);
+        if to_space.len() < min_cap {
+            to_space.resize(min_cap, RawWord(0));
+        }
+
+        let mut to_top: usize = 0;
+        let mut old_scan: usize = self.old_top;
+        let mature_limit = self.young_mature_limit;
+
+        let mut ov_forward: ProcWordVec = match overflow {
+            Some(ov) => alloc_zeroed_proc_vec(ov.words.len()),
+            None => Vec::new_in(OriginAlloc::new()),
+        };
+
+        let mut stats = MinorGcStats::default();
+        let mut surviving_vheap_young: usize = 0;
+
+        // Phase 1: Relocate root set.
+        for root in roots.iter_mut() {
+            *root = relocate_one(
+                *root,
+                &mut self.young[..self.young_top],
+                mature_limit,
+                &mut to_space,
+                &mut to_top,
+                &mut self.old,
+                &mut self.old_top,
+                overflow,
+                &mut ov_forward,
+                &mut stats,
+            );
+        }
+
+        // Phases 2 & 3: Cheney transitive scan over `to_space` and newly tenured `Old`.
+        let mut young_scan: usize = 0;
+        while young_scan < to_top || old_scan < self.old_top {
+            while young_scan < to_top {
+                let w0 = to_space[young_scan];
+                if (w0.0 & TAG_MASK) != TAG_HEADER {
+                    let h = to_space[young_scan];
+                    to_space[young_scan] = relocate_one(
+                        h,
+                        &mut self.young[..self.young_top],
+                        mature_limit,
+                        &mut to_space,
+                        &mut to_top,
+                        &mut self.old,
+                        &mut self.old_top,
+                        overflow,
+                        &mut ov_forward,
+                        &mut stats,
+                    );
+                    let t = to_space[young_scan + 1];
+                    to_space[young_scan + 1] = relocate_one(
+                        t,
+                        &mut self.young[..self.young_top],
+                        mature_limit,
+                        &mut to_space,
+                        &mut to_top,
+                        &mut self.old,
+                        &mut self.old_top,
+                        overflow,
+                        &mut ov_forward,
+                        &mut stats,
+                    );
+                    young_scan += 2;
+                } else {
+                    let layout = decode_header_layout(w0.0)
+                        .expect("valid heap header at object boundary in to_space");
+                    if layout.marks_refc_bin {
+                        let byte_len = RawWord::header_payload(w0.0);
+                        let bin_id = to_space[young_scan + 1].0 as u32;
+                        self.bins.mark_young(bin_id);
+                        surviving_vheap_young = surviving_vheap_young.saturating_add(byte_len);
+                    }
+                    for off in layout.traced_start..layout.traced_end {
+                        let child = to_space[young_scan + off];
+                        to_space[young_scan + off] = relocate_one(
+                            child,
+                            &mut self.young[..self.young_top],
+                            mature_limit,
+                            &mut to_space,
+                            &mut to_top,
+                            &mut self.old,
+                            &mut self.old_top,
+                            overflow,
+                            &mut ov_forward,
+                            &mut stats,
+                        );
+                    }
+                    young_scan += layout.total_words;
+                }
+            }
+
+            while old_scan < self.old_top {
+                let w0 = self.old[old_scan];
+                if (w0.0 & TAG_MASK) != TAG_HEADER {
+                    let h = self.old[old_scan];
+                    self.old[old_scan] = relocate_one(
+                        h,
+                        &mut self.young[..self.young_top],
+                        mature_limit,
+                        &mut to_space,
+                        &mut to_top,
+                        &mut self.old,
+                        &mut self.old_top,
+                        overflow,
+                        &mut ov_forward,
+                        &mut stats,
+                    );
+                    let t = self.old[old_scan + 1];
+                    self.old[old_scan + 1] = relocate_one(
+                        t,
+                        &mut self.young[..self.young_top],
+                        mature_limit,
+                        &mut to_space,
+                        &mut to_top,
+                        &mut self.old,
+                        &mut self.old_top,
+                        overflow,
+                        &mut ov_forward,
+                        &mut stats,
+                    );
+                    old_scan += 2;
+                } else {
+                    let layout = decode_header_layout(w0.0)
+                        .expect("valid heap header at object boundary in old_space");
+                    if layout.marks_refc_bin {
+                        let byte_len = RawWord::header_payload(w0.0);
+                        let bin_id = self.old[old_scan + 1].0 as u32;
+                        if self.bins.mark_promoted_old(bin_id) {
+                            self.bin_vheap_old = self.bin_vheap_old.saturating_add(byte_len);
+                        }
+                    }
+                    for off in layout.traced_start..layout.traced_end {
+                        let child = self.old[old_scan + off];
+                        self.old[old_scan + off] = relocate_one(
+                            child,
+                            &mut self.young[..self.young_top],
+                            mature_limit,
+                            &mut to_space,
+                            &mut to_top,
+                            &mut self.old,
+                            &mut self.old_top,
+                            overflow,
+                            &mut ov_forward,
+                            &mut stats,
+                        );
+                    }
+                    old_scan += layout.total_words;
+                }
+            }
+        }
+
+        // Phase 4: Off-heap binary sweep & semi-space flip.
+        stats.swept_offheap_bins = self.bins.sweep_unmarked_young();
+        stats.surviving_bin_vheap_young = surviving_vheap_young;
+
+        self.bin_vheap_young = surviving_vheap_young;
+        self.needs_gc = self.bin_vheap_young >= self.bin_vheap_limit;
+        self.spare_young = core::mem::replace(&mut self.young, to_space);
+        self.young_top = to_top;
+        self.young_mature_limit = to_top;
+        self.minor_gc_count = self.minor_gc_count.saturating_add(1);
+
+        stats
+    }
+
+    /// Copies an arbitrary term DAG from `sender` into `self` (`receiver`), preserving
+    /// DAG sharing, keeping shared `Literal` pointers zero-copy when literal pools match,
+    /// and sharing off-heap binaries zero-copy via `Arc<TrackedBinBox>`.
+    pub fn copy_term_from(&mut self, sender: &mut RegionOwner, root: RawWord) -> RawWord {
+        if !root.is_direct_ptr() {
+            return root;
+        }
+        let share_literals = Arc::ptr_eq(&self.lit, &sender.lit);
+        let mut memo: HashMap<u64, RawWord> = HashMap::new();
+        copy_dag_rec(self, sender, root, share_literals, &mut memo)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relocate_one(
+    word: RawWord,
+    from_young: &mut [RawWord],
+    mature_limit: usize,
+    to_space: &mut ProcWordVec,
+    to_top: &mut usize,
+    old_space: &mut ProcWordVec,
+    old_top: &mut usize,
+    overflow: Option<&OverflowScratch>,
+    ov_forward: &mut [RawWord],
+    stats: &mut MinorGcStats,
+) -> RawWord {
+    if word.is_direct_ptr() {
+        let ptr_tag = word.tag();
+        if word.ptr_space() != SPACE_YOUNG {
+            return word;
+        }
+        let from_idx = word.ptr_index();
+        let w0 = from_young[from_idx];
+        // 1-word `TAG_FORWARD = 0b110` check (`(w0 & 7) == 6`).
+        if let Some((dst_space, dst_idx)) = w0.as_forward() {
+            return RawWord::direct(ptr_tag, dst_space, dst_idx);
+        }
+        let obj_len = if ptr_tag == TAG_CONS {
+            2
+        } else {
+            decode_header_layout(w0.0)
+                .expect("valid header in from_young")
+                .total_words
+        };
+        if from_idx < mature_limit {
+            ensure_proc_vec_space(old_space, *old_top, obj_len);
+            let dst_idx = *old_top;
+            old_space[dst_idx..dst_idx + obj_len]
+                .copy_from_slice(&from_young[from_idx..from_idx + obj_len]);
+            *old_top = dst_idx + obj_len;
+            from_young[from_idx] = RawWord::forward(SPACE_OLD, dst_idx);
+            stats.promoted_old_words += obj_len;
+            RawWord::direct(ptr_tag, SPACE_OLD, dst_idx)
+        } else {
+            ensure_proc_vec_space(to_space, *to_top, obj_len);
+            let dst_idx = *to_top;
+            to_space[dst_idx..dst_idx + obj_len]
+                .copy_from_slice(&from_young[from_idx..from_idx + obj_len]);
+            *to_top = dst_idx + obj_len;
+            from_young[from_idx] = RawWord::forward(SPACE_YOUNG, dst_idx);
+            stats.copied_young_words += obj_len;
+            RawWord::direct(ptr_tag, SPACE_YOUNG, dst_idx)
+        }
+    } else if let Some((orig_ptr_tag, ov_idx)) = word.as_overflow_ref() {
+        cold_path();
+        if ov_forward[ov_idx].0 != 0 {
+            return ov_forward[ov_idx];
+        }
+        let ov = overflow.expect("TAG_OVERFLOW word requires OverflowScratch");
+        let w0 = ov.words[ov_idx];
+        let obj_len = if orig_ptr_tag == TAG_CONS {
+            2
+        } else {
+            decode_header_layout(w0.0)
+                .expect("valid header in OverflowScratch")
+                .total_words
+        };
+        ensure_proc_vec_space(to_space, *to_top, obj_len);
+        let dst_idx = *to_top;
+        to_space[dst_idx..dst_idx + obj_len].copy_from_slice(&ov.words[ov_idx..ov_idx + obj_len]);
+        *to_top = dst_idx + obj_len;
+        let materialized = RawWord::direct(orig_ptr_tag, SPACE_YOUNG, dst_idx);
+        ov_forward[ov_idx] = materialized;
+        stats.materialized_overflow_words += obj_len;
+        materialized
+    } else {
+        word
+    }
+}
+
+#[inline(always)]
+pub fn ensure_proc_vec_space(buf: &mut ProcWordVec, top: usize, add: usize) {
+    let needed = top + add;
+    if needed > buf.len() {
+        cold_path();
+        let new_cap = (buf.len().saturating_mul(2)).max(needed).max(32);
+        buf.resize(new_cap, RawWord(0));
+    }
+}
+
+fn alloc_raw_slice_on_young_growable(dst: &mut RegionOwner, len: usize) -> usize {
+    ensure_proc_vec_space(&mut dst.young, dst.young_top, len);
+    let idx = dst.young_top;
+    dst.young_top += len;
+    idx
+}
+
+fn copy_dag_rec(
+    dst: &mut RegionOwner,
+    src: &mut RegionOwner,
+    word: RawWord,
+    share_literals: bool,
+    memo: &mut HashMap<u64, RawWord>,
+) -> RawWord {
+    if !word.is_direct_ptr() {
+        return word;
+    }
+    if share_literals && word.ptr_space() == SPACE_LITERAL {
+        return word;
+    }
+    if let Some(&cached) = memo.get(&word.0) {
+        return cached;
+    }
+    let ptr_tag = word.tag();
+
+    if ptr_tag == TAG_CONS {
+        let (h, t) = read_src_pair(src, word);
+        let h2 = copy_dag_rec(dst, src, h, share_literals, memo);
+        let t2 = copy_dag_rec(dst, src, t, share_literals, memo);
+        let dst_idx = alloc_raw_slice_on_young_growable(dst, 2);
+        dst.young[dst_idx] = h2;
+        dst.young[dst_idx + 1] = t2;
+        let out = RawWord::direct(TAG_CONS, SPACE_YOUNG, dst_idx);
+        memo.insert(word.0, out);
+        return out;
+    }
+
+    let hdr = read_src_word(src, word, 0);
+    let layout = decode_header_layout(hdr.0).expect("valid source header in copy_dag_rec");
+    if layout.marks_refc_bin {
+        let byte_len = RawWord::header_payload(hdr.0);
+        let src_bin_id = read_src_word(src, word, 1).0 as u32;
+        let shared = src
+            .bins
+            .freeze_to_shared(src_bin_id, byte_len)
+            .expect("valid source off-heap binary");
+        let dst_bin_id = dst.bins.alloc_shared_arc(shared);
+        dst.note_refc_bin_young(byte_len);
+        let dst_idx = alloc_raw_slice_on_young_growable(dst, 2);
+        dst.young[dst_idx] = hdr;
+        dst.young[dst_idx + 1] = RawWord(dst_bin_id as u64);
+        let out = RawWord::direct(ptr_tag, SPACE_YOUNG, dst_idx);
+        memo.insert(word.0, out);
+        return out;
+    }
+
+    let mut scratch_words: ProcWordVec =
+        Vec::with_capacity_in(layout.total_words, OriginAlloc::new());
+    for off in 0..layout.total_words {
+        let w = read_src_word(src, word, off);
+        if off >= layout.traced_start && off < layout.traced_end {
+            scratch_words.push(copy_dag_rec(dst, src, w, share_literals, memo));
+        } else {
+            scratch_words.push(w);
+        }
+    }
+    let dst_idx = alloc_raw_slice_on_young_growable(dst, layout.total_words);
+    dst.young[dst_idx..dst_idx + layout.total_words].copy_from_slice(&scratch_words);
+    let out = RawWord::direct(ptr_tag, SPACE_YOUNG, dst_idx);
+    memo.insert(word.0, out);
+    out
+}
+
+fn read_src_word(src: &RegionOwner, ptr: RawWord, offset: usize) -> RawWord {
+    let idx = ptr.ptr_index() + offset;
+    match ptr.ptr_space() {
+        SPACE_YOUNG => src.young[idx],
+        SPACE_OLD => src.old[idx],
+        SPACE_LITERAL => src.lit[idx],
+        _ => unreachable!(),
+    }
+}
+
+fn read_src_pair(src: &RegionOwner, ptr: RawWord) -> (RawWord, RawWord) {
+    (read_src_word(src, ptr, 0), read_src_word(src, ptr, 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_word::{ATOM_OK, TAG_OVERFLOW};
+    use std::collections::HashSet;
+    use std::rc::Rc;
+
+    #[test]
+    fn drop_guard_transactional_young_rolls_back_on_none_and_commits_on_some() {
+        let mut owner = RegionOwner::with_capacity(5, 8);
+        // First tuple2 takes 3 words (`0..3`), second tuple2 needs 3 words (`3..6` > 5) -> None!
+        let failed = owner.try_transactional_young(|o| {
+            let t1 = o.try_alloc_tuple2(RawWord::small(1), RawWord::small(2))?;
+            let t2 = o.try_alloc_tuple2(t1, RawWord::small(3))?;
+            Some(t2)
+        });
+        assert!(failed.is_none());
+        // `DropGuard` restored `young_top` back to 0!
+        assert_eq!(owner.young_used(), 0);
+
+        let committed = owner
+            .try_transactional_young(|o| {
+                let c1 = o.try_alloc_cons(RawWord::small(10), RawWord::nil())?;
+                let t1 = o.try_alloc_tuple2(RawWord::atom(ATOM_OK), c1)?;
+                Some(t1)
+            })
+            .unwrap();
+        assert_eq!(owner.young_used(), 5);
+        owner
+            .with_turn_read(committed, |read, root| {
+                assert_eq!(
+                    read.tuple_element_1based(root, 1).unwrap().as_atom(),
+                    Some(ATOM_OK)
+                );
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn minor_gc_relocates_mixed_young_overflow_dag_and_tracks_bin_vheap() {
+        let mut owner = RegionOwner::with_capacity(8, 16);
+        owner.bin_vheap_limit = 128;
+
+        let young_tuple = owner
+            .try_alloc_tuple2(RawWord::small(10), RawWord::small(20))
+            .unwrap();
+        let young_elem = owner
+            .try_alloc_tuple2(RawWord::small(30), RawWord::small(40))
+            .unwrap();
+        let _dead_garbage = owner
+            .try_alloc_cons(RawWord::small(999), RawWord::small(888))
+            .unwrap();
+        assert_eq!(owner.young_used(), 8);
+
+        let mut ov = OverflowScratch::with_capacity(32);
+        let _dead_bin_id = owner.bins.alloc_shared_bytes(&[0xEE; 100]);
+        owner.note_refc_bin_young(100);
+        let live_payload: Vec<u8> = (0u8..96).map(|i| i.wrapping_mul(7) ^ 0x5A).collect();
+        let live_bin_id = owner.bins.alloc_shared_bytes(&live_payload);
+        owner.note_refc_bin_young(live_payload.len());
+        // Total `bin_vheap_young` = 196 >= 128 -> `needs_gc` triggered!
+        assert!(owner.needs_gc);
+
+        let spilled_bin = ov.alloc_refc_bin(live_payload.len(), live_bin_id);
+        let spilled_cons = ov.alloc_cons(RawWord::small(50), RawWord::small(60));
+        let mixed_pair = ov.alloc_tuple2(young_elem, spilled_cons);
+        let diamond = ov.alloc_tuple2(young_tuple, young_tuple);
+        let l3 = ov.alloc_cons(diamond, RawWord::nil());
+        let l2 = ov.alloc_cons(mixed_pair, l3);
+        let l1 = ov.alloc_cons(spilled_bin, l2);
+        let list = ov.alloc_cons(young_tuple, l1);
+        let ok_root = ov.alloc_tuple2(RawWord::atom(ATOM_OK), list);
+        assert_eq!(ok_root.tag(), TAG_OVERFLOW);
+
+        let mut roots = [ok_root];
+        let stats = owner.collect_minor(&mut roots, Some(&ov));
+        assert_eq!(stats.copied_young_words, 6);
+        assert_eq!(stats.swept_offheap_bins, 1);
+        assert_eq!(stats.surviving_bin_vheap_young, 96);
+        assert_eq!(owner.bin_vheap_young, 96);
+        assert!(!owner.needs_gc);
+        assert_eq!(owner.offheap_bin_count(), 1);
+
+        owner
+            .with_turn_read(roots[0], |read, root| {
+                let list = read.tuple_element_1based(root, 2).unwrap();
+                let (e0, rest0) = read.as_cons(list).unwrap();
+                let (_e1, rest1) = read.as_cons(rest0).unwrap();
+                let (_e2, rest2) = read.as_cons(rest1).unwrap();
+                let (e3, rest3) = read.as_cons(rest2).unwrap();
+                assert!(rest3.raw().is_nil());
+                let d1 = read.tuple_element_1based(e3, 1).unwrap();
+                let d2 = read.tuple_element_1based(e3, 2).unwrap();
+                assert_eq!(d1.raw(), e0.raw());
+                assert_eq!(d2.raw(), e0.raw());
+            })
+            .unwrap();
+
+        // Second Minor GC promotes mature survivors + `bin_vheap` to `Old`!
+        let stats2 = owner.collect_minor(&mut roots, None);
+        assert!(stats2.promoted_old_words > 0);
+        assert_eq!(roots[0].ptr_space(), SPACE_OLD);
+        assert_eq!(owner.bin_vheap_young, 0);
+        assert_eq!(owner.bin_vheap_old, 96);
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum ModelTerm {
+        Small(i64),
+        Atom(u32),
+        Nil,
+        Cons(Rc<ModelTerm>, Rc<ModelTerm>),
+        Tuple2(Rc<ModelTerm>, Rc<ModelTerm>),
+    }
+
+    fn verify_model<'turn>(
+        read: &TurnRead<'_, 'turn>,
+        word: BrandWord<'turn>,
+        expected: &Rc<ModelTerm>,
+        visited: &mut HashSet<(usize, u64)>,
+    ) {
+        let model_ptr = Rc::as_ptr(expected) as usize;
+        if !visited.insert((model_ptr, word.raw().0)) {
+            return;
+        }
+        match expected.as_ref() {
+            ModelTerm::Small(v) => assert_eq!(word.as_small(), Some(*v)),
+            ModelTerm::Atom(a) => assert_eq!(word.as_atom(), Some(*a)),
+            ModelTerm::Nil => assert!(word.raw().is_nil()),
+            ModelTerm::Cons(h, t) => {
+                let (wh, wt) = read.as_cons(word).unwrap();
+                verify_model(read, wh, h, visited);
+                verify_model(read, wt, t, visited);
+            }
+            ModelTerm::Tuple2(a, b) => {
+                let wa = read.tuple_element_1based(word, 1).unwrap();
+                let wb = read.tuple_element_1based(word, 2).unwrap();
+                if Rc::ptr_eq(a, b) {
+                    assert_eq!(wa.raw(), wb.raw());
+                }
+                verify_model(read, wa, a, visited);
+                verify_model(read, wb, b, visited);
+            }
+        }
+    }
+
+    #[test]
+    fn randomized_200_round_mixed_young_overflow_dag_and_tenuring_stress() {
+        let mut rng: u64 = 0xDEAD_BEEF_CAFE_1234;
+        let mut next_u64 = || -> u64 {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let mut owner = RegionOwner::with_capacity(12, 32);
+        let mut live_roots: Vec<(RawWord, Rc<ModelTerm>)> = vec![
+            (RawWord::nil(), Rc::new(ModelTerm::Nil)),
+            (RawWord::atom(ATOM_OK), Rc::new(ModelTerm::Atom(ATOM_OK))),
+        ];
+
+        for round in 0..200 {
+            let idx_a = (next_u64() as usize) % live_roots.len();
+            let idx_b = (next_u64() as usize) % live_roots.len();
+            let (mut cur_raw, mut cur_model) = live_roots[idx_a].clone();
+            let (other_raw, other_model) = live_roots[idx_b].clone();
+            let mut ov: Option<OverflowScratch> = None;
+
+            for s in 0..(4 + ((next_u64() as usize) % 5)) {
+                match (next_u64().wrapping_add(s as u64)) % 3 {
+                    0 => {
+                        let v = (round as i64) * 100 + (s as i64);
+                        let w_small = RawWord::small(v);
+                        cur_raw = owner.try_alloc_cons(w_small, cur_raw).unwrap_or_else(|| {
+                            ov.get_or_insert_with(|| OverflowScratch::with_capacity(16))
+                                .alloc_cons(w_small, cur_raw)
+                        });
+                        cur_model =
+                            Rc::new(ModelTerm::Cons(Rc::new(ModelTerm::Small(v)), cur_model));
+                    }
+                    1 => {
+                        cur_raw = owner.try_alloc_tuple2(cur_raw, cur_raw).unwrap_or_else(|| {
+                            ov.get_or_insert_with(|| OverflowScratch::with_capacity(16))
+                                .alloc_tuple2(cur_raw, cur_raw)
+                        });
+                        cur_model = Rc::new(ModelTerm::Tuple2(cur_model.clone(), cur_model));
+                    }
+                    _ => {
+                        cur_raw = owner
+                            .try_alloc_tuple2(cur_raw, other_raw)
+                            .unwrap_or_else(|| {
+                                ov.get_or_insert_with(|| OverflowScratch::with_capacity(16))
+                                    .alloc_tuple2(cur_raw, other_raw)
+                            });
+                        cur_model = Rc::new(ModelTerm::Tuple2(cur_model, other_model.clone()));
+                    }
+                }
+            }
+
+            live_roots.push((cur_raw, cur_model));
+            if live_roots.len() > 6 {
+                live_roots.swap_remove(2);
+            }
+
+            if ov.is_some() || round % 3 == 0 {
+                let mut raw_vec: Vec<RawWord> = live_roots.iter().map(|(w, _)| *w).collect();
+                owner.collect_minor(&mut raw_vec, ov.as_ref());
+                for ((slot, _), relocated) in live_roots.iter_mut().zip(raw_vec) {
+                    *slot = relocated;
+                }
+                for (raw, model) in &live_roots {
+                    owner
+                        .with_turn_read(*raw, |read, branded| {
+                            let mut visited = HashSet::new();
+                            verify_model(read, branded, model, &mut visited);
+                        })
+                        .unwrap();
+                }
+            }
+        }
+        assert!(owner.minor_gc_count >= 60);
+    }
+}

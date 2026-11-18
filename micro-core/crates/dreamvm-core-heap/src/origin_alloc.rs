@@ -1,0 +1,272 @@
+//! Rust `1.100.0` native `std::alloc::Allocator` implementation (`OriginAlloc<C>`)
+//! providing zero-sized, lock-free per-subsystem byte accounting (`Processes`, `Ets`,
+//! `Code`, `Binary`) directly on standard `Vec<T, OriginAlloc<C>>` and `Box<[T], OriginAlloc<C>>`.
+//!
+//! Per ADR 0052 and `MASTER-BLUEPRINT.md`, this ~110-line module is the sole audited
+//! `unsafe impl Allocator` seam in the workspace, delegating 1:1 to `std::alloc::Global`.
+
+use core::marker::PhantomData;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::alloc::{AllocError, Allocator, Global, Layout};
+
+/// Lock-free atomic allocation counters for a subsystem category.
+pub struct OriginStats {
+    live_bytes: AtomicUsize,
+    peak_bytes: AtomicUsize,
+    alloc_count: AtomicUsize,
+    dealloc_count: AtomicUsize,
+}
+
+impl OriginStats {
+    pub const fn new() -> Self {
+        Self {
+            live_bytes: AtomicUsize::new(0),
+            peak_bytes: AtomicUsize::new(0),
+            alloc_count: AtomicUsize::new(0),
+            dealloc_count: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline(always)]
+    pub fn record_alloc(&self, bytes: usize) {
+        if bytes > 0 {
+            let prev = self.live_bytes.fetch_add(bytes, Ordering::Relaxed);
+            let cur = prev.saturating_add(bytes);
+            self.peak_bytes.fetch_max(cur, Ordering::Relaxed);
+            self.alloc_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub fn record_dealloc(&self, bytes: usize) {
+        if bytes > 0 {
+            self.live_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            self.dealloc_count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub fn record_grow(&self, old_bytes: usize, new_bytes: usize) {
+        let delta = new_bytes.saturating_sub(old_bytes);
+        if delta > 0 {
+            let prev = self.live_bytes.fetch_add(delta, Ordering::Relaxed);
+            let cur = prev.saturating_add(delta);
+            self.peak_bytes.fetch_max(cur, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub fn record_shrink(&self, old_bytes: usize, new_bytes: usize) {
+        let delta = old_bytes.saturating_sub(new_bytes);
+        if delta > 0 {
+            self.live_bytes.fetch_sub(delta, Ordering::Relaxed);
+        }
+    }
+
+    #[inline(always)]
+    pub fn live_bytes(&self) -> usize {
+        self.live_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub fn peak_bytes(&self) -> usize {
+        self.peak_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub fn alloc_count(&self) -> usize {
+        self.alloc_count.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub fn dealloc_count(&self) -> usize {
+        self.dealloc_count.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for OriginStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Marker trait identifying a subsystem memory accounting bucket (`erlang:memory/0,1`).
+pub trait AllocCategory: Copy + Clone + Default + 'static {
+    const NAME: &'static str;
+    fn stats() -> &'static OriginStats;
+
+    #[inline(always)]
+    fn live_bytes() -> usize {
+        Self::stats().live_bytes()
+    }
+
+    #[inline(always)]
+    fn peak_bytes() -> usize {
+        Self::stats().peak_bytes()
+    }
+
+    #[inline(always)]
+    fn alloc_count() -> usize {
+        Self::stats().alloc_count()
+    }
+
+    #[inline(always)]
+    fn dealloc_count() -> usize {
+        Self::stats().dealloc_count()
+    }
+}
+
+macro_rules! define_alloc_category {
+    ($vis:vis struct $name:ident => $label:literal) => {
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        $vis struct $name;
+
+        impl AllocCategory for $name {
+            const NAME: &'static str = $label;
+
+            #[inline(always)]
+            fn stats() -> &'static OriginStats {
+                static STATS: OriginStats = OriginStats::new();
+                &STATS
+            }
+        }
+    };
+}
+
+define_alloc_category!(pub struct Processes => "processes");
+define_alloc_category!(pub struct Ets => "ets");
+define_alloc_category!(pub struct Code => "code");
+define_alloc_category!(pub struct Binary => "binary");
+
+/// Zero-sized `std::alloc::Allocator` tagging allocations to category `C`.
+///
+/// Wraps returned slices to exact `layout.size()` so `Vec<T, OriginAlloc<C>>` records
+/// deterministic byte capacities and deallocates the exact matching byte count on drop.
+#[derive(Debug, PartialEq, Eq)]
+pub struct OriginAlloc<C: AllocCategory>(PhantomData<C>);
+
+impl<C: AllocCategory> OriginAlloc<C> {
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<C: AllocCategory> Clone for OriginAlloc<C> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<C: AllocCategory> Copy for OriginAlloc<C> {}
+
+impl<C: AllocCategory> Default for OriginAlloc<C> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline(always)]
+fn exact_slice(ptr: NonNull<[u8]>, requested_len: usize) -> NonNull<[u8]> {
+    NonNull::slice_from_raw_parts(ptr.cast::<u8>(), requested_len)
+}
+
+// SAFETY: Delegates every allocation, growth, shrinkage, and deallocation 1:1 to
+// `std::alloc::Global` while clamping the returned slice length to `layout.size()`
+// (which is always `<= ptr.len()` guaranteed by `Global`).
+unsafe impl<C: AllocCategory> Allocator for OriginAlloc<C> {
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let ptr = Global.allocate(layout)?;
+        C::stats().record_alloc(layout.size());
+        Ok(exact_slice(ptr, layout.size()))
+    }
+
+    #[inline]
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let ptr = Global.allocate_zeroed(layout)?;
+        C::stats().record_alloc(layout.size());
+        Ok(exact_slice(ptr, layout.size()))
+    }
+
+    #[inline]
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: Upheld by the `Allocator::deallocate` caller contract.
+        unsafe { Global.deallocate(ptr, layout) };
+        C::stats().record_dealloc(layout.size());
+    }
+
+    #[inline]
+    unsafe fn grow(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: Upheld by the `Allocator::grow` caller contract.
+        let new_ptr = unsafe { Global.grow(ptr, old_layout, new_layout)? };
+        C::stats().record_grow(old_layout.size(), new_layout.size());
+        Ok(exact_slice(new_ptr, new_layout.size()))
+    }
+
+    #[inline]
+    unsafe fn grow_zeroed(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: Upheld by the `Allocator::grow_zeroed` caller contract.
+        let new_ptr = unsafe { Global.grow_zeroed(ptr, old_layout, new_layout)? };
+        C::stats().record_grow(old_layout.size(), new_layout.size());
+        Ok(exact_slice(new_ptr, new_layout.size()))
+    }
+
+    #[inline]
+    unsafe fn shrink(
+        &self,
+        ptr: NonNull<u8>,
+        old_layout: Layout,
+        new_layout: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: Upheld by the `Allocator::shrink` caller contract.
+        let new_ptr = unsafe { Global.shrink(ptr, old_layout, new_layout)? };
+        C::stats().record_shrink(old_layout.size(), new_layout.size());
+        Ok(exact_slice(new_ptr, new_layout.size()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    define_alloc_category!(struct IsolatedTestCat => "isolated_test");
+
+    #[test]
+    fn origin_alloc_tracks_exact_bytes_across_alloc_grow_shrink_and_drop() {
+        assert_eq!(core::mem::size_of::<OriginAlloc<IsolatedTestCat>>(), 0);
+        assert_eq!(IsolatedTestCat::live_bytes(), 0);
+
+        {
+            let mut v: Vec<u64, OriginAlloc<IsolatedTestCat>> =
+                Vec::with_capacity_in(16, OriginAlloc::new());
+            assert_eq!(IsolatedTestCat::live_bytes(), 16 * 8);
+            v.extend(0..32u64);
+            assert!(IsolatedTestCat::live_bytes() >= 32 * 8);
+            assert!(IsolatedTestCat::peak_bytes() >= 32 * 8);
+            v.truncate(4);
+            v.shrink_to_fit();
+            assert_eq!(IsolatedTestCat::live_bytes(), 4 * 8);
+        }
+
+        assert_eq!(IsolatedTestCat::live_bytes(), 0);
+        assert!(IsolatedTestCat::alloc_count() >= 1);
+        assert_eq!(
+            IsolatedTestCat::alloc_count(),
+            IsolatedTestCat::dealloc_count()
+        );
+    }
+}

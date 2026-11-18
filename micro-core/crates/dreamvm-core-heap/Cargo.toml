@@ -1,0 +1,13 @@
+[package]
+name = "dreamvm-core-heap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+dreamvm-core-word = { path = "../dreamvm-core-word" }
+
+[lints]
+workspace = true
