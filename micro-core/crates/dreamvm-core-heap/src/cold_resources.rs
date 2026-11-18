@@ -1,13 +1,17 @@
+#![forbid(unsafe_code)]
+
 //! Unified `HDR_COLD_HANDLE` (`0x5D`) resource & magic-ref table (`ColdResourceTable`),
-//! `CR-8` deferred `catch_unwind`-contained `PendingFinalizerQueue` drain, and call-scoped
-//! `OriginAlloc<Binary>` `BytePinSlab` for `#![forbid(unsafe_code)]` Rustler / BIF slicing.
+//! `CR-8` deferred `catch_unwind`-contained `PendingFinalizerQueue` drain with external
+//! `ResourceArc<T>` keep-ref lifecycle tracking, and call-scoped `OriginAlloc<Binary>`
+//! `BytePinSlab` for `#![forbid(unsafe_code)]` Rustler / BIF slicing.
 
 use core::any::Any;
+use core::fmt;
 use core::ops::Deref;
-use core::sync::atomic::{AtomicI64, AtomicU64};
+use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering as AtomicOrd};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use dreamvm_core_word::{
     BrandWord, HDR_COLD_HANDLE, HDR_SUBTAG_MASK, HeaderSubtag, HeaderWord, RawWord, SPACE_YOUNG,
@@ -116,11 +120,64 @@ const fn decode_cold_handle_words(hdr_w: RawWord, slot_w: RawWord) -> Option<Col
     })
 }
 
-/// Typed NIF/BIF handle wrapping `Arc<T>` alongside an optional `ColdHandleId`.
-#[derive(Debug)]
+struct ResourceLifecycle {
+    keep_count: AtomicUsize,
+    deferred_on_keep_drop: Mutex<Option<ResourceEntry>>,
+    pending_sink: Weak<Mutex<VecDeque<PendingFinalizer>>>,
+}
+
+struct KeepGuard(Arc<ResourceLifecycle>);
+
+impl Clone for KeepGuard {
+    #[inline]
+    fn clone(&self) -> Self {
+        self.0.keep_count.fetch_add(1, AtomicOrd::Relaxed);
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl Drop for KeepGuard {
+    fn drop(&mut self) {
+        if self.0.keep_count.fetch_sub(1, AtomicOrd::AcqRel) == 1 {
+            let deferred = self
+                .0
+                .deferred_on_keep_drop
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(res_entry) = deferred {
+                let fin = PendingFinalizer {
+                    kind: ColdEntry::Resource(res_entry),
+                };
+                if let Some(sink) = self.0.pending_sink.upgrade() {
+                    sink.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_back(fin);
+                } else {
+                    let _ = catch_unwind(AssertUnwindSafe(move || fin.run_destructor()));
+                }
+            }
+        }
+    }
+}
+
+/// Typed NIF/BIF handle wrapping `Arc<T>` alongside an optional `ColdHandleId` and keep-ref guard.
+/// While any `ResourceArc<T>` clone obtained from `ColdResourceTable` remains alive, retiring the
+/// table slot defers `dtor` execution and `ResourceMonitor` firing until the last `ResourceArc<T>`
+/// also drops (matching OTP `enif_keep_resource` / `enif_release_resource`).
 pub struct ResourceArc<T: Any + Send + Sync + 'static> {
     inner: Arc<T>,
     handle: Option<ColdHandleId>,
+    keep_guard: Option<KeepGuard>,
+}
+
+impl<T: Any + Send + Sync + 'static + fmt::Debug> fmt::Debug for ResourceArc<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResourceArc")
+            .field("inner", &self.inner)
+            .field("handle", &self.handle)
+            .finish()
+    }
 }
 
 impl<T: Any + Send + Sync + 'static> Clone for ResourceArc<T> {
@@ -129,6 +186,7 @@ impl<T: Any + Send + Sync + 'static> Clone for ResourceArc<T> {
         Self {
             inner: Arc::clone(&self.inner),
             handle: self.handle,
+            keep_guard: self.keep_guard.clone(),
         }
     }
 }
@@ -148,12 +206,17 @@ impl<T: Any + Send + Sync + 'static> ResourceArc<T> {
         Self {
             inner: Arc::new(value),
             handle: None,
+            keep_guard: None,
         }
     }
 
     #[inline]
     pub fn from_arc(inner: Arc<T>, handle: Option<ColdHandleId>) -> Self {
-        Self { inner, handle }
+        Self {
+            inner,
+            handle,
+            keep_guard: None,
+        }
     }
 
     #[inline(always)]
@@ -208,6 +271,7 @@ struct ResourceEntry {
     arc: Arc<dyn Any + Send + Sync + 'static>,
     dtor: Option<ResourceDtor>,
     monitors: Vec<ResourceMonitor>,
+    lifecycle: Arc<ResourceLifecycle>,
 }
 
 enum ColdEntry {
@@ -329,7 +393,7 @@ pub struct ColdResourceTable {
     slots: Vec<ColdSlot>,
     free_head: u32,
     live_count: usize,
-    pending: PendingFinalizerQueue,
+    pending_sink: Arc<Mutex<VecDeque<PendingFinalizer>>>,
 }
 
 impl Default for ColdResourceTable {
@@ -344,7 +408,7 @@ impl ColdResourceTable {
             slots: Vec::new(),
             free_head: NO_FREE_SLOT,
             live_count: 0,
-            pending: PendingFinalizerQueue::new(),
+            pending_sink: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -353,7 +417,7 @@ impl ColdResourceTable {
             slots: Vec::with_capacity(cap),
             free_head: NO_FREE_SLOT,
             live_count: 0,
-            pending: PendingFinalizerQueue::new(),
+            pending_sink: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
@@ -367,9 +431,20 @@ impl ColdResourceTable {
         self.slots.len()
     }
 
-    #[inline(always)]
+    #[inline]
     pub fn pending_count(&self) -> usize {
-        self.pending.len()
+        self.pending_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    fn new_lifecycle(&self, initial_keeps: usize) -> Arc<ResourceLifecycle> {
+        Arc::new(ResourceLifecycle {
+            keep_count: AtomicUsize::new(initial_keeps),
+            deferred_on_keep_drop: Mutex::new(None),
+            pending_sink: Arc::downgrade(&self.pending_sink),
+        })
     }
 
     fn alloc_entry(&mut self, kind: ColdKind, entry: ColdEntry) -> ColdHandleId {
@@ -403,12 +478,14 @@ impl ColdResourceTable {
     /// Inserts a typed resource without a custom destructor callback.
     pub fn alloc_resource<T: Any + Send + Sync + 'static>(&mut self, value: T) -> ColdHandleId {
         let arc: Arc<dyn Any + Send + Sync + 'static> = Arc::new(value);
+        let lifecycle = self.new_lifecycle(0);
         self.alloc_entry(
             ColdKind::Resource,
             ColdEntry::Resource(ResourceEntry {
                 arc,
                 dtor: None,
                 monitors: Vec::new(),
+                lifecycle,
             }),
         )
     }
@@ -420,32 +497,43 @@ impl ColdResourceTable {
         dtor: impl FnOnce(&dyn Any) + Send + 'static,
     ) -> ColdHandleId {
         let arc: Arc<dyn Any + Send + Sync + 'static> = Arc::new(value);
+        let lifecycle = self.new_lifecycle(0);
         self.alloc_entry(
             ColdKind::Resource,
             ColdEntry::Resource(ResourceEntry {
                 arc,
                 dtor: Some(Box::new(dtor)),
                 monitors: Vec::new(),
+                lifecycle,
             }),
         )
     }
 
-    /// Registers an existing `Arc<T>` resource and returns `(ColdHandleId, ResourceArc<T>)`.
+    /// Registers an existing `Arc<T>` resource and returns `(ColdHandleId, ResourceArc<T>)`
+    /// with an active external keep-ref guard on `ResourceArc<T>`.
     pub fn alloc_resource_arc<T: Any + Send + Sync + 'static>(
         &mut self,
         arc: Arc<T>,
         dtor: Option<ResourceDtor>,
     ) -> (ColdHandleId, ResourceArc<T>) {
         let dyn_arc: Arc<dyn Any + Send + Sync + 'static> = Arc::clone(&arc) as _;
+        let lifecycle = self.new_lifecycle(1);
+        let guard = KeepGuard(Arc::clone(&lifecycle));
         let id = self.alloc_entry(
             ColdKind::Resource,
             ColdEntry::Resource(ResourceEntry {
                 arc: dyn_arc,
                 dtor,
                 monitors: Vec::new(),
+                lifecycle,
             }),
         );
-        (id, ResourceArc::from_arc(arc, Some(id)))
+        let res_arc = ResourceArc {
+            inner: arc,
+            handle: Some(id),
+            keep_guard: Some(guard),
+        };
+        (id, res_arc)
     }
 
     /// Inserts a `MagicRef` payload (`counters`, `atomics`, `persistent_term`, `alias`).
@@ -503,7 +591,8 @@ impl ColdResourceTable {
         self.get::<T>(id.slot_idx, id.generation)
     }
 
-    /// Clones a typed `ResourceArc<T>` out of a live resource slot.
+    /// Clones a typed `ResourceArc<T>` out of a live resource slot, incrementing its keep-ref count
+    /// so `retire` defers `dtor` & `ResourceMonitor` firing until this `ResourceArc<T>` drops.
     pub fn get_resource_arc<T: Any + Send + Sync + 'static>(
         &self,
         slot_idx: u32,
@@ -517,14 +606,17 @@ impl ColdResourceTable {
             return None;
         };
         let typed = Arc::clone(&res.arc).downcast::<T>().ok()?;
-        Some(ResourceArc::from_arc(
-            typed,
-            Some(ColdHandleId {
+        res.lifecycle.keep_count.fetch_add(1, AtomicOrd::Relaxed);
+        let guard = KeepGuard(Arc::clone(&res.lifecycle));
+        Some(ResourceArc {
+            inner: typed,
+            handle: Some(ColdHandleId {
                 slot_idx,
                 generation,
                 kind: ColdKind::Resource,
             }),
-        ))
+            keep_guard: Some(guard),
+        })
     }
 
     /// Looks up a `MagicRef` payload by generational `(slot_idx, generation)`.
@@ -579,9 +671,42 @@ impl ColdResourceTable {
         }
     }
 
+    fn enqueue_or_defer_retired_entry(&self, entry: ColdEntry) {
+        match entry {
+            ColdEntry::Resource(res) => {
+                if res.lifecycle.keep_count.load(AtomicOrd::Acquire) > 0 {
+                    let lc = Arc::clone(&res.lifecycle);
+                    let mut deferred = lc
+                        .deferred_on_keep_drop
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if lc.keep_count.load(AtomicOrd::Acquire) > 0 {
+                        *deferred = Some(res);
+                        return;
+                    }
+                    drop(deferred);
+                }
+                self.pending_sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(PendingFinalizer {
+                        kind: ColdEntry::Resource(res),
+                    });
+            }
+            ColdEntry::MagicRef(payload) => {
+                self.pending_sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back(PendingFinalizer {
+                        kind: ColdEntry::MagicRef(payload),
+                    });
+            }
+        }
+    }
+
     /// Retires `(slot_idx, generation)` immediately (invalidating the generation and recycling the slot
-    /// onto the free list) and pushes its payload onto `PendingFinalizerQueue` without running
-    /// any destructor while `self` is borrowed.
+    /// onto the free list). If zero external `ResourceArc<T>` keep-refs are live, enqueues its payload
+    /// onto `PendingFinalizerQueue`; otherwise defers finalization until the last `ResourceArc<T>` drops.
     pub fn retire(&mut self, slot_idx: u32, generation: u32) -> bool {
         let Some(slot) = self.slots.get_mut(slot_idx as usize) else {
             return false;
@@ -597,7 +722,7 @@ impl ColdResourceTable {
         slot.next_free = self.free_head;
         self.free_head = slot_idx;
         self.live_count -= 1;
-        self.pending.push(PendingFinalizer { kind: entry });
+        self.enqueue_or_defer_retired_entry(entry);
         true
     }
 
@@ -617,19 +742,25 @@ impl ColdResourceTable {
         self.retire(id.slot_idx, id.generation)
     }
 
-    /// Extracts the `PendingFinalizerQueue` so the caller can drop all table/heap borrows
+    /// Extracts ready items into a `PendingFinalizerQueue` (preserving the shared sink for any
+    /// still-live `ResourceArc<T>` keep-refs) so the caller can drop all table/heap borrows
     /// before running destructors.
     pub fn take_pending(&mut self) -> PendingFinalizerQueue {
-        core::mem::take(&mut self.pending)
+        let items =
+            core::mem::take(&mut *self.pending_sink.lock().unwrap_or_else(|e| e.into_inner()));
+        PendingFinalizerQueue { queue: items }
     }
 
     /// Pops one retired entry from the internal `PendingFinalizerQueue`.
     #[inline]
     pub fn pop_pending(&mut self) -> Option<PendingFinalizer> {
-        self.pending.pop_front()
+        self.pending_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
     }
 
-    /// Extracts and iteratively drains all pending finalizers inside `catch_unwind`.
+    /// Extracts and iteratively drains all ready pending finalizers inside `catch_unwind`.
     pub fn drain_finalizers(&mut self) -> FinalizerDrainStats {
         let mut queue = self.take_pending();
         queue.drain_all()
@@ -638,11 +769,15 @@ impl ColdResourceTable {
 
 impl Drop for ColdResourceTable {
     fn drop(&mut self) {
+        let mut remaining = Vec::new();
         for slot in &mut self.slots {
             if let Some(entry) = slot.entry.take() {
                 self.live_count = self.live_count.saturating_sub(1);
-                self.pending.push(PendingFinalizer { kind: entry });
+                remaining.push(entry);
             }
+        }
+        for entry in remaining {
+            self.enqueue_or_defer_retired_entry(entry);
         }
         let mut queue = self.take_pending();
         let _ = queue.drain_all();
@@ -665,19 +800,31 @@ impl SharedColdResourceTable {
     }
 
     pub fn live_count(&self) -> usize {
-        self.inner.lock().unwrap().live_count()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .live_count()
     }
 
     pub fn slot_capacity(&self) -> usize {
-        self.inner.lock().unwrap().slot_capacity()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .slot_capacity()
     }
 
     pub fn pending_count(&self) -> usize {
-        self.inner.lock().unwrap().pending_count()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_count()
     }
 
     pub fn alloc_resource<T: Any + Send + Sync + 'static>(&self, value: T) -> ColdHandleId {
-        self.inner.lock().unwrap().alloc_resource(value)
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alloc_resource(value)
     }
 
     pub fn alloc_resource_with_dtor<T: Any + Send + Sync + 'static>(
@@ -687,12 +834,26 @@ impl SharedColdResourceTable {
     ) -> ColdHandleId {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .alloc_resource_with_dtor(value, dtor)
     }
 
+    pub fn alloc_resource_arc<T: Any + Send + Sync + 'static>(
+        &self,
+        arc: Arc<T>,
+        dtor: Option<ResourceDtor>,
+    ) -> (ColdHandleId, ResourceArc<T>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alloc_resource_arc(arc, dtor)
+    }
+
     pub fn alloc_magic_ref(&self, payload: MagicRefPayload) -> ColdHandleId {
-        self.inner.lock().unwrap().alloc_magic_ref(payload)
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alloc_magic_ref(payload)
     }
 
     pub fn with_resource<T: Any + Send + Sync + 'static, R>(
@@ -701,7 +862,7 @@ impl SharedColdResourceTable {
         generation: u32,
         f: impl FnOnce(&T) -> R,
     ) -> Option<R> {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let val = guard.get::<T>(slot_idx, generation)?;
         Some(f(val))
     }
@@ -713,27 +874,36 @@ impl SharedColdResourceTable {
     ) -> Option<ResourceArc<T>> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get_resource_arc::<T>(slot_idx, generation)
     }
 
     pub fn add_monitor(&self, slot_idx: u32, generation: u32, monitor: ResourceMonitor) -> bool {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .add_monitor(slot_idx, generation, monitor)
     }
 
     pub fn retire(&self, slot_idx: u32, generation: u32) -> bool {
-        self.inner.lock().unwrap().retire(slot_idx, generation)
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retire(slot_idx, generation)
     }
 
     pub fn retire_handle(&self, id: ColdHandleId) -> bool {
-        self.inner.lock().unwrap().retire_handle(id)
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retire_handle(id)
     }
 
     fn pop_one_pending(&self) -> Option<PendingFinalizer> {
-        self.inner.lock().unwrap().pop_pending()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_pending()
     }
 
     /// Drains all pending finalizers (and any linked resources retired by those finalizers)
@@ -876,9 +1046,14 @@ impl BytePinSlab {
             };
         }
         let (page_idx, start) = self.alloc_slice_mut(len);
-        let page = &mut self.pages[page_idx as usize];
         let s = start as usize;
-        page.buf[s..s + len].copy_from_slice(bytes);
+        if let Some(dst) = self
+            .pages
+            .get_mut(page_idx as usize)
+            .and_then(|p| p.buf.get_mut(s..s + len))
+        {
+            dst.copy_from_slice(bytes);
+        }
         PinHandle {
             page_idx,
             start,
@@ -965,8 +1140,11 @@ impl BytePinSlab {
                     return Some(PinnedBin::Slab(self.pin_slot(&[])));
                 }
                 let (page_idx, start) = self.alloc_slice_mut(byte_len);
-                let dst = &mut self.pages[page_idx as usize].buf
-                    [start as usize..start as usize + byte_len];
+                let s = start as usize;
+                let dst = self
+                    .pages
+                    .get_mut(page_idx as usize)
+                    .and_then(|p| p.buf.get_mut(s..s + byte_len))?;
                 for (i, slot) in dst.iter_mut().enumerate() {
                     let b = read_bits_be_u64(read, word, i * 8, 8)? as u8;
                     *slot = b;

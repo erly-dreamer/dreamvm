@@ -98,37 +98,40 @@ pub fn read_bigint_limbs<'turn>(
 }
 
 #[derive(Clone, Copy)]
-enum IntSource<'a> {
+pub(crate) enum IntSource<'a> {
     Small { neg: bool, mag: u64 },
     Big { neg: bool, limbs: &'a [RawWord] },
+    Limbs { neg: bool, limbs: &'a [u64] },
 }
 
 impl<'a> IntSource<'a> {
     #[inline(always)]
-    fn is_negative(self) -> bool {
+    pub(crate) fn is_negative(self) -> bool {
         match self {
-            Self::Small { neg, .. } | Self::Big { neg, .. } => neg,
+            Self::Small { neg, .. } | Self::Big { neg, .. } | Self::Limbs { neg, .. } => neg,
         }
     }
 
     #[inline(always)]
-    fn is_zero(self) -> bool {
+    pub(crate) fn is_zero(self) -> bool {
         match self {
             Self::Small { mag, .. } => mag == 0,
             Self::Big { limbs, .. } => limbs.is_empty(),
+            Self::Limbs { limbs, .. } => limbs.is_empty(),
         }
     }
 
     #[inline(always)]
-    fn len(self) -> usize {
+    pub(crate) fn len(self) -> usize {
         match self {
             Self::Small { mag, .. } => usize::from(mag != 0),
             Self::Big { limbs, .. } => limbs.len(),
+            Self::Limbs { limbs, .. } => limbs.len(),
         }
     }
 
     #[inline(always)]
-    fn limb(self, idx: usize) -> u64 {
+    pub(crate) fn limb(self, idx: usize) -> u64 {
         match self {
             Self::Small { mag, .. } => {
                 if idx == 0 {
@@ -138,14 +141,16 @@ impl<'a> IntSource<'a> {
                 }
             }
             Self::Big { limbs, .. } => limbs.get(idx).map_or(0, |w| w.0),
+            Self::Limbs { limbs, .. } => limbs.get(idx).copied().unwrap_or(0),
         }
     }
 
-    fn to_vec(self) -> Vec<u64> {
+    pub(crate) fn to_vec(self) -> Vec<u64> {
         match self {
             Self::Small { mag: 0, .. } => Vec::new(),
             Self::Small { mag, .. } => vec![mag],
             Self::Big { limbs, .. } => limbs.iter().map(|w| w.0).collect(),
+            Self::Limbs { limbs, .. } => limbs.to_vec(),
         }
     }
 }
@@ -280,56 +285,45 @@ pub fn is_integer_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> bool {
 
 /// Extracts an `i64` from `Small` or 1-limb `BigInt` if it fits in `i64`.
 pub fn to_i64_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<i64> {
-    match read_int_in_heap(heap, raw).ok()? {
-        IntSource::Small { neg, mag } => {
-            if neg {
-                Some((mag as i64).wrapping_neg())
-            } else {
-                Some(mag as i64)
-            }
+    let src = read_int_in_heap(heap, raw).ok()?;
+    if src.is_zero() {
+        return Some(0);
+    }
+    if src.len() != 1 {
+        return None;
+    }
+    let mag = src.limb(0);
+    if src.is_negative() {
+        if mag <= (i64::MAX as u64) + 1 {
+            Some((mag as i64).wrapping_neg())
+        } else {
+            None
         }
-        IntSource::Big { neg, limbs } => {
-            if limbs.len() != 1 {
-                return None;
-            }
-            let mag = limbs[0].0;
-            if neg {
-                if mag <= (i64::MAX as u64) + 1 {
-                    Some((mag as i64).wrapping_neg())
-                } else {
-                    None
-                }
-            } else {
-                i64::try_from(mag).ok()
-            }
-        }
+    } else {
+        i64::try_from(mag).ok()
     }
 }
 
 /// Extracts an `i128` from `Small` or `<= 2`-limb `BigInt` if it fits in `i128`.
 pub fn to_i128_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<i128> {
-    match read_int_in_heap(heap, raw).ok()? {
-        IntSource::Small { neg, mag } => {
-            let v = mag as i128;
-            Some(if neg { -v } else { v })
+    let src = read_int_in_heap(heap, raw).ok()?;
+    if src.is_zero() {
+        return Some(0);
+    }
+    if src.len() > 2 {
+        return None;
+    }
+    let lo = src.limb(0) as u128;
+    let hi = (src.limb(1) as u128) << 64;
+    let mag = lo | hi;
+    if src.is_negative() {
+        if mag <= (i128::MAX as u128) + 1 {
+            Some((mag as i128).wrapping_neg())
+        } else {
+            None
         }
-        IntSource::Big { neg, limbs } => {
-            if limbs.len() > 2 {
-                return None;
-            }
-            let lo = limbs[0].0 as u128;
-            let hi = limbs.get(1).map_or(0u128, |w| (w.0 as u128) << 64);
-            let mag = lo | hi;
-            if neg {
-                if mag <= (i128::MAX as u128) + 1 {
-                    Some((mag as i128).wrapping_neg())
-                } else {
-                    None
-                }
-            } else {
-                i128::try_from(mag).ok()
-            }
-        }
+    } else {
+        i128::try_from(mag).ok()
     }
 }
 
@@ -882,7 +876,7 @@ fn div_rem_knuth_d(u: &[u64], v: &[u64]) -> (Vec<u64>, Vec<u64>) {
 // ============================================================================
 
 #[derive(Clone, Copy)]
-enum BitOp {
+pub(crate) enum BitOp {
     And,
     Or,
     Xor,
@@ -1275,17 +1269,19 @@ fn get_bit(limb_at: impl Fn(usize) -> u64, bit_idx: usize) -> bool {
     ((limb_at(word_idx) >> bit_off) & 1) != 0
 }
 
-fn limbs_to_f64(is_neg: bool, limbs: &[RawWord]) -> Option<f64> {
-    let len = limbs.len();
-    let Some(&top_w) = limbs.last() else {
+fn int_source_to_f64_inner(
+    is_neg: bool,
+    len: usize,
+    limb_at: impl Fn(usize) -> u64,
+) -> Option<f64> {
+    if len == 0 {
         return Some(0.0);
-    };
-    let top = top_w.0;
+    }
+    let top = limb_at(len - 1);
     if top == 0 {
         return Some(0.0);
     }
     let bit_len = (len - 1) * 64 + (64 - top.leading_zeros() as usize);
-    let limb_at = |i: usize| limbs.get(i).map_or(0, |w| w.0);
     if bit_len <= 53 {
         let mag = limb_at(0) as f64;
         return Some(if is_neg { -mag } else { mag });
@@ -1295,9 +1291,9 @@ fn limbs_to_f64(is_neg: bool, limbs: &[RawWord]) -> Option<f64> {
     }
     let mut exp = bit_len - 1;
     let shift = exp - 52;
-    let mut mant = extract_53_bits(limb_at, len, shift);
-    let half = get_bit(limb_at, shift - 1);
-    let sticky = any_low_bit_set(limb_at, shift - 1);
+    let mut mant = extract_53_bits(&limb_at, len, shift);
+    let half = get_bit(&limb_at, shift - 1);
+    let sticky = any_low_bit_set(&limb_at, shift - 1);
     if half && (sticky || (mant & 1) == 1) {
         mant += 1;
         if mant == (1u64 << 53) {
@@ -1312,6 +1308,10 @@ fn limbs_to_f64(is_neg: bool, limbs: &[RawWord]) -> Option<f64> {
     let biased_exp = ((exp + 1023) as u64) << 52;
     let frac = mant & ((1u64 << 52) - 1);
     Some(f64::from_bits(sign_bit | biased_exp | frac))
+}
+
+fn limbs_to_f64(is_neg: bool, limbs: &[RawWord]) -> Option<f64> {
+    int_source_to_f64_inner(is_neg, limbs.len(), |i| limbs.get(i).map_or(0, |w| w.0))
 }
 
 /// Converts a `Small` or `HDR_BIG_INT` to `f64`, returning `None` if not an integer
@@ -1332,6 +1332,9 @@ pub fn bigint_to_f64_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Result<Option<
             Ok(Some(v))
         }
         IntSource::Big { neg, limbs } => Ok(limbs_to_f64(neg, limbs)),
+        IntSource::Limbs { neg, limbs } => Ok(int_source_to_f64_inner(neg, limbs.len(), |i| {
+            limbs.get(i).copied().unwrap_or(0)
+        })),
     }
 }
 
@@ -1450,4 +1453,313 @@ pub(crate) fn cmp_bigint_f64(is_neg: bool, limbs: &[RawWord], f: f64) -> Orderin
         len,
         f,
     )
+}
+
+// ============================================================================
+// Shared Crate-Internal Arbitrary-Precision `OwnedBigInt` (`ets_full` & `DirectMatchSpec`)
+// ============================================================================
+
+pub(crate) trait RawWordSink {
+    fn len(&self) -> usize;
+    fn push_word(&mut self, w: RawWord);
+}
+
+impl<A: core::alloc::Allocator> RawWordSink for Vec<RawWord, A> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+
+    #[inline(always)]
+    fn push_word(&mut self, w: RawWord) {
+        self.push(w);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OwnedBigInt {
+    pub neg: bool,
+    pub limbs: Vec<u64>,
+}
+
+impl OwnedBigInt {
+    #[inline]
+    pub(crate) fn zero() -> Self {
+        Self {
+            neg: false,
+            limbs: Vec::new(),
+        }
+    }
+
+    pub(crate) fn normalized(neg: bool, mut limbs: Vec<u64>) -> Self {
+        while limbs.last() == Some(&0) {
+            limbs.pop();
+        }
+        let neg = if limbs.is_empty() { false } else { neg };
+        Self { neg, limbs }
+    }
+
+    pub(crate) fn from_compare_source<'a, S: crate::compare::CompareSource<'a>>(
+        src: S,
+        w: RawWord,
+    ) -> Option<Self> {
+        if let Some(v) = w.as_small() {
+            return Some(if v == 0 {
+                Self::zero()
+            } else {
+                Self {
+                    neg: v < 0,
+                    limbs: vec![v.unsigned_abs()],
+                }
+            });
+        }
+        let tail = src.object_tail(w, TAG_BOXED)?;
+        let hdr = tail.first()?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
+            return None;
+        }
+        let len = RawWord::header_payload(hdr);
+        if len == 0 {
+            return None;
+        }
+        let limbs: Vec<u64> = tail.get(1..1 + len)?.iter().map(|rw| rw.0).collect();
+        Some(Self::normalized(RawWord::big_int_is_negative(hdr), limbs))
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    #[inline(always)]
+    fn as_source(&self) -> IntSource<'_> {
+        IntSource::Limbs {
+            neg: self.neg,
+            limbs: &self.limbs,
+        }
+    }
+
+    pub(crate) fn cmp_val(&self, other: &Self) -> Ordering {
+        if self.neg != other.neg {
+            return if self.neg {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            };
+        }
+        let mag = cmp_mag_u64(&self.limbs, &other.limbs);
+        if self.neg { mag.reverse() } else { mag }
+    }
+
+    pub(crate) fn neg_val(&self) -> Self {
+        if self.is_zero() {
+            Self::zero()
+        } else {
+            Self {
+                neg: !self.neg,
+                limbs: self.limbs.clone(),
+            }
+        }
+    }
+
+    pub(crate) fn add_signed(&self, other: &Self) -> Result<Self, HeapErr> {
+        let (neg, limbs) =
+            add_signed_sources(self.neg, self.as_source(), other.neg, other.as_source());
+        let out = Self::normalized(neg, limbs);
+        if out.limbs.len() > MAX_BIGINT_LIMBS {
+            return Err(HeapErr::SystemLimit);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn sub_signed(&self, other: &Self) -> Result<Self, HeapErr> {
+        let (neg, limbs) =
+            add_signed_sources(self.neg, self.as_source(), !other.neg, other.as_source());
+        let out = Self::normalized(neg, limbs);
+        if out.limbs.len() > MAX_BIGINT_LIMBS {
+            return Err(HeapErr::SystemLimit);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn mul_signed(&self, other: &Self) -> Result<Self, HeapErr> {
+        if self.is_zero() || other.is_zero() {
+            return Ok(Self::zero());
+        }
+        let alen = self.limbs.len();
+        let blen = other.limbs.len();
+        if alen.saturating_add(blen) > MAX_BIGINT_LIMBS {
+            return Err(HeapErr::SystemLimit);
+        }
+        let mut prod = vec![0u64; alen + blen];
+        for (i, &ai) in self.limbs.iter().enumerate() {
+            let mut carry = 0u128;
+            for (j, &bj) in other.limbs.iter().enumerate() {
+                let acc = (ai as u128) * (bj as u128) + (prod[i + j] as u128) + carry;
+                prod[i + j] = acc as u64;
+                carry = acc >> 64;
+            }
+            prod[i + blen] = carry as u64;
+        }
+        Ok(Self::normalized(self.neg ^ other.neg, prod))
+    }
+
+    pub(crate) fn div_rem_signed(&self, other: &Self) -> Option<(Self, Self)> {
+        if other.is_zero() {
+            return None;
+        }
+        if self.is_zero() {
+            return Some((Self::zero(), Self::zero()));
+        }
+        match cmp_mag_u64(&self.limbs, &other.limbs) {
+            Ordering::Less => Some((Self::zero(), self.clone())),
+            Ordering::Equal => Some((
+                Self {
+                    neg: self.neg ^ other.neg,
+                    limbs: vec![1],
+                },
+                Self::zero(),
+            )),
+            Ordering::Greater => {
+                let (q_limbs, r_limbs) = if other.limbs.len() == 1 {
+                    div_rem_u64(&self.limbs, other.limbs[0])
+                } else {
+                    div_rem_knuth_d(&self.limbs, &other.limbs)
+                };
+                Some((
+                    Self::normalized(self.neg ^ other.neg, q_limbs),
+                    Self::normalized(self.neg, r_limbs),
+                ))
+            }
+        }
+    }
+
+    pub(crate) fn bitwise_op(&self, other: &Self, op: BitOp) -> Result<Self, HeapErr> {
+        let sa = self.as_source();
+        let sb = other.as_source();
+        let fz_a = first_nonzero_limb(sa);
+        let fz_b = first_nonzero_limb(sb);
+        let sign_a = if self.neg { u64::MAX } else { 0 };
+        let sign_b = if other.neg { u64::MAX } else { 0 };
+        let len = sa.len().max(sb.len());
+        let mut out = Vec::with_capacity(len + 1);
+        for i in 0..len {
+            out.push(op.apply(tc_limb(sa, fz_a, i), tc_limb(sb, fz_b, i)));
+        }
+        let out_sign = op.apply(sign_a, sign_b);
+        if out_sign == 0 {
+            Ok(Self::normalized(false, out))
+        } else {
+            let mut carry = 1u64;
+            for slot in &mut out {
+                let (v, c) = (!*slot).overflowing_add(carry);
+                *slot = v;
+                carry = u64::from(c);
+            }
+            if carry != 0 {
+                out.push(carry);
+            }
+            let norm = Self::normalized(true, out);
+            if norm.limbs.len() > MAX_BIGINT_LIMBS {
+                return Err(HeapErr::SystemLimit);
+            }
+            Ok(norm)
+        }
+    }
+
+    pub(crate) fn bnot_val(&self) -> Result<Self, HeapErr> {
+        let (neg, limbs) = add_signed_sources(
+            self.neg,
+            self.as_source(),
+            false,
+            IntSource::Small { neg: false, mag: 1 },
+        );
+        let norm = Self::normalized(!neg, limbs);
+        if norm.limbs.len() > MAX_BIGINT_LIMBS {
+            return Err(HeapErr::SystemLimit);
+        }
+        Ok(norm)
+    }
+
+    pub(crate) fn bsl_signed(&self, shift: &Self) -> Result<Self, HeapErr> {
+        if shift.is_zero() || self.is_zero() {
+            return Ok(self.clone());
+        }
+        let out = if shift.neg {
+            shift_right_mag_limbs(self.as_source(), shift.as_source())?
+        } else {
+            shift_left_mag_limbs(self.as_source(), shift.as_source())?
+        };
+        Ok(Self::from_shift_out(out))
+    }
+
+    pub(crate) fn bsr_signed(&self, shift: &Self) -> Result<Self, HeapErr> {
+        if shift.is_zero() || self.is_zero() {
+            return Ok(self.clone());
+        }
+        let out = if shift.neg {
+            shift_left_mag_limbs(self.as_source(), shift.as_source())?
+        } else {
+            shift_right_mag_limbs(self.as_source(), shift.as_source())?
+        };
+        Ok(Self::from_shift_out(out))
+    }
+
+    fn from_shift_out(out: ShiftOut) -> Self {
+        match out {
+            ShiftOut::Immediate(w) => {
+                let v = w.as_small().unwrap_or(0);
+                if v == 0 {
+                    Self::zero()
+                } else {
+                    Self {
+                        neg: v < 0,
+                        limbs: vec![v.unsigned_abs()],
+                    }
+                }
+            }
+            ShiftOut::Limbs(neg, limbs) => Self::normalized(neg, limbs),
+        }
+    }
+
+    pub(crate) fn to_f64(&self) -> Option<f64> {
+        int_source_to_f64_inner(self.neg, self.limbs.len(), |i| {
+            self.limbs.get(i).copied().unwrap_or(0)
+        })
+    }
+
+    pub(crate) fn try_as_small(&self) -> Option<RawWord> {
+        if self.limbs.is_empty() {
+            return Some(RawWord::small(0));
+        }
+        if self.limbs.len() == 1 {
+            let mag = self.limbs[0];
+            if !self.neg && mag <= SMALL_MAX as u64 {
+                return Some(RawWord::small(mag as i64));
+            }
+            if self.neg && mag <= (1u64 << 60) {
+                return Some(RawWord::small((mag as i64).wrapping_neg()));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn alloc_in_heap(&self, heap: &mut HeapMut<'_>) -> RawWord {
+        if let Some(s) = self.try_as_small() {
+            return s;
+        }
+        from_sign_and_limbs(heap, self.neg, &self.limbs)
+    }
+
+    pub(crate) fn alloc_in_words(&self, words: &mut impl RawWordSink, space: usize) -> RawWord {
+        if let Some(s) = self.try_as_small() {
+            return s;
+        }
+        let idx = words.len();
+        words.push_word(RawWord::big_int_header(self.neg, self.limbs.len()));
+        for &l in &self.limbs {
+            words.push_word(RawWord(l));
+        }
+        RawWord::direct(TAG_BOXED, space, idx)
+    }
 }

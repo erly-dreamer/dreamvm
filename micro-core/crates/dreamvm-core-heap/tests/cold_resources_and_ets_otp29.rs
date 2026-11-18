@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use dreamvm_core_heap::binary::{alloc_binary_raw, sub_binary_slice_raw, sub_bitstring_slice_raw};
 use dreamvm_core_heap::cold_resources::{
     BytePinSlab, ColdHandleId, ColdKind, ColdResourceTable, MagicRefPayload, PinnedBin,
-    ResourceMonitor, SharedColdResourceTable, alloc_cold_handle_in_heap, read_cold_handle,
-    read_cold_handle_in_heap,
+    ResourceArc, ResourceMonitor, SharedColdResourceTable, alloc_cold_handle_in_heap,
+    read_cold_handle, read_cold_handle_in_heap,
 };
-use dreamvm_core_heap::compare::{beam_cmp_with_atom_table, beam_eq_exact};
+use dreamvm_core_heap::compare::{beam_cmp_with_atom_table, beam_eq_exact, beam_eq_exact_in_heap};
 use dreamvm_core_heap::ets_full::{
     CompiledMatchSpec, CounterOp, EtsTable, EtsTableType, SelectStep, hash_term_exact,
 };
@@ -20,27 +20,52 @@ use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::{AllocCategory, Binary, Ets, HeapErr, HeapMut, Processes, RegionOwner};
 use dreamvm_core_word::{
-    ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, RawWord, SMALL_MAX, SMALL_MIN, TAG_OVERFLOW,
+    ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, RawWord, SMALL_MAX, SMALL_MIN,
+    TAG_OVERFLOW,
 };
 
 static ORIGIN_LOCK: Mutex<()> = Mutex::new(());
 
 fn run_erl(eval: &str) -> String {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if let Ok(out) = Command::new("erl")
-        .args(["-noshell", "-eval", eval])
+    if let Ok(out) = Command::new("mise")
+        .current_dir(&repo_root)
+        .args([
+            "exec",
+            "--",
+            "erl",
+            "-noshell",
+            "-eval",
+            eval,
+            "-s",
+            "init",
+            "stop",
+            "-env",
+            "ERL_CRASH_DUMP",
+            "/dev/null",
+        ])
         .stdin(std::process::Stdio::null())
         .output()
         && out.status.success()
     {
         return String::from_utf8_lossy(&out.stdout).trim().to_string();
     }
-    let out = Command::new("mise")
+    let out = Command::new("erl")
         .current_dir(repo_root)
-        .args(["exec", "--", "erl", "-noshell", "-eval", eval])
+        .args([
+            "-noshell",
+            "-eval",
+            eval,
+            "-s",
+            "init",
+            "stop",
+            "-env",
+            "ERL_CRASH_DUMP",
+            "/dev/null",
+        ])
         .stdin(std::process::Stdio::null())
         .output()
-        .expect("failed to invoke mise exec -- erl");
+        .expect("failed to invoke erl");
     assert!(
         out.status.success(),
         "erl failed: stdout={} stderr={}",
@@ -1054,6 +1079,416 @@ fn ets_full_match_spec_all_guards_repeated_var_bindings_match_object_and_set_tom
                         .unwrap(),
                     RawWord::small(840)
                 );
+            })
+            .unwrap();
+    }
+
+    assert_eq!(Ets::live_bytes(), base_ets);
+}
+
+#[test]
+fn cold_resource_keep_refs_defer_dtor_and_monitors_until_last_arc_drops() {
+    let _guard = ORIGIN_LOCK.lock().unwrap();
+    let base_proc = Processes::live_bytes();
+
+    {
+        let dtor_hits = Arc::new(AtomicUsize::new(0));
+        let mut tbl = ColdResourceTable::new();
+
+        let d_hit = Arc::clone(&dtor_hits);
+        let (hid, arc1): (ColdHandleId, ResourceArc<u64>) = tbl.alloc_resource_arc(
+            Arc::new(0xDEAD_BEEFu64),
+            Some(Box::new(move |any| {
+                assert_eq!(any.downcast_ref::<u64>(), Some(&0xDEAD_BEEF));
+                d_hit.fetch_add(1, AtomicOrd::SeqCst);
+            })),
+        );
+        assert_eq!(*arc1, 0xDEAD_BEEF);
+
+        assert!(tbl.add_monitor(
+            hid.slot_idx,
+            hid.generation,
+            ResourceMonitor {
+                pid_raw: RawWord::small(101),
+                ref_raw: RawWord::small(9001),
+            },
+        ));
+        let arc2 = tbl
+            .get_resource_arc::<u64>(hid.slot_idx, hid.generation)
+            .expect("handle live");
+        let arc3 = arc1.clone();
+        assert_eq!(*arc2, 0xDEAD_BEEF);
+        assert_eq!(*arc3, 0xDEAD_BEEF);
+
+        // Retiring the table entry invalidates future handle lookups immediately,
+        // while deferring dtor + ResourceMonitor firing until all external keep-refs drop.
+        assert!(tbl.retire_handle(hid));
+        assert!(!tbl.retire_handle(hid));
+        assert!(tbl.get_handle::<u64>(hid).is_none());
+        assert!(
+            tbl.get_resource_arc::<u64>(hid.slot_idx, hid.generation)
+                .is_none()
+        );
+
+        let s0 = tbl.drain_finalizers();
+        assert_eq!(s0.drained_resources, 0);
+        assert!(s0.monitors_fired.is_empty());
+        assert_eq!(dtor_hits.load(AtomicOrd::SeqCst), 0);
+
+        drop(arc1);
+        drop(arc2);
+        let s1 = tbl.drain_finalizers();
+        assert_eq!(s1.drained_resources, 0);
+        assert!(s1.monitors_fired.is_empty());
+        assert_eq!(dtor_hits.load(AtomicOrd::SeqCst), 0);
+
+        // Dropping the final external `ResourceArc` queues the finalizer onto `tbl`.
+        drop(arc3);
+        let s2 = tbl.drain_finalizers();
+        assert_eq!(s2.drained_resources, 1);
+        assert_eq!(dtor_hits.load(AtomicOrd::SeqCst), 1);
+        assert_eq!(
+            s2.monitors_fired,
+            vec![ResourceMonitor {
+                pid_raw: RawWord::small(101),
+                ref_raw: RawWord::small(9001),
+            }]
+        );
+    }
+
+    assert_eq!(Processes::live_bytes(), base_proc);
+}
+
+#[test]
+fn ets_deep_5000_singleton_map_chain_hashes_and_looks_up_in_o1_rust_stack() {
+    let _guard = ORIGIN_LOCK.lock().unwrap();
+    let base_ets = Ets::live_bytes();
+
+    // Run inside a tight 512 KiB stack thread so any residual Rust call recursion on maps would fault.
+    std::thread::Builder::new()
+        .name("ets-5000-map-hash".to_owned())
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let tab = EtsTable::new(EtsTableType::Set, 1).unwrap();
+            let mut owner = RegionOwner::with_capacity(64 * 1024, 4096);
+            owner
+                .with_heap_mut(|heap| {
+                    let mut m1 = RawWord::small(0);
+                    let mut m2 = RawWord::small(0);
+                    for _ in 0..5_000 {
+                        m1 = alloc_flatmap_pairs_raw(heap, &[(m1, RawWord::small(0))]).unwrap();
+                        m2 = alloc_flatmap_pairs_raw(heap, &[(m2, RawWord::small(0))]).unwrap();
+                    }
+                    let h1 = hash_term_exact(&*heap, m1);
+                    let h2 = hash_term_exact(&*heap, m2);
+                    assert_eq!(h1, h2);
+
+                    let row = heap.alloc_tuple2(m1, RawWord::small(777));
+                    tab.insert_in_heap(heap, row).unwrap();
+                    assert_eq!(
+                        tab.lookup_element_in_heap(heap, m2, 2).unwrap(),
+                        RawWord::small(777)
+                    );
+                })
+                .unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+
+    assert_eq!(Ets::live_bytes(), base_ets);
+}
+
+#[test]
+fn ets_ordered_set_select_continuation_is_key_bound_under_concurrent_mutations() {
+    let _guard = ORIGIN_LOCK.lock().unwrap();
+    let base_ets = Ets::live_bytes();
+
+    let erl_out = run_erl(
+        "MS = [{{'$1', '$2'}, [], ['$1']}], \
+         T1 = ets:new(t1, [ordered_set]), \
+         ets:insert(T1, [{10, a}, {20, b}, {30, c}, {40, d}, {50, e}]), \
+         {B1, C1} = ets:select(T1, MS, 2), \
+         ets:delete(T1, 10), ets:delete(T1, 20), \
+         {B2, C2} = ets:select(C1), \
+         {B3, _} = ets:select(C2), \
+         T2 = ets:new(t2, [ordered_set]), \
+         ets:insert(T2, [{10, a}, {20, b}, {30, c}, {40, d}]), \
+         {I1, IC1} = ets:select(T2, MS, 2), \
+         ets:insert(T2, [{5, z}, {15, y}, {25, x}]), \
+         {I2, IC2} = ets:select(IC1), \
+         {I3, _} = ets:select(IC2), \
+         io:format(\"~w|~w\", [{B1, B2, B3}, {I1, I2, I3}]).",
+    );
+    assert_eq!(erl_out, "{[10,20],[30,40],[50]}|{[10,20],[25,30],[40]}");
+
+    {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let a = |name: &str| RawWord::atom(atoms.intern(name));
+        let mut owner = RegionOwner::with_capacity(2048, 512);
+
+        owner
+            .with_heap_mut(|heap| {
+                let pat = heap.alloc_tuple2(a("$1"), a("$2"));
+                let body = heap.alloc_cons(a("$1"), RawWord::nil());
+                let clause = heap.alloc_tuple(&[pat, RawWord::nil(), body]);
+                let ms_w = heap.alloc_cons(clause, RawWord::nil());
+                let ms =
+                    Arc::new(CompiledMatchSpec::compile_from_heap(heap, &atoms, ms_w).unwrap());
+
+                // Case 1: delete before cursor AND delete cursor key itself
+                let t1 =
+                    EtsTable::with_atoms(EtsTableType::OrderedSet, 1, Arc::clone(&atoms)).unwrap();
+                for k in [10i64, 20, 30, 40, 50] {
+                    let r = heap.alloc_tuple2(RawWord::small(k), RawWord::atom(ATOM_OK));
+                    t1.insert_in_heap(heap, r).unwrap();
+                }
+                let SelectStep::Batch(b1_w, mut c1) =
+                    t1.select_limit_in_heap(heap, Arc::clone(&ms), 2).unwrap()
+                else {
+                    panic!("expected batch 1");
+                };
+                assert_eq!(
+                    collect_list_words(heap, b1_w),
+                    vec![RawWord::small(10), RawWord::small(20)]
+                );
+                assert!(t1.delete_key_in_heap(heap, RawWord::small(10)));
+                assert!(t1.delete_key_in_heap(heap, RawWord::small(20)));
+                let SelectStep::Batch(b2_w, mut c2) =
+                    t1.select_continue_in_heap(heap, &mut c1).unwrap()
+                else {
+                    panic!("expected batch 2");
+                };
+                assert_eq!(
+                    collect_list_words(heap, b2_w),
+                    vec![RawWord::small(30), RawWord::small(40)]
+                );
+                let SelectStep::Batch(b3_w, mut c3) =
+                    t1.select_continue_in_heap(heap, &mut c2).unwrap()
+                else {
+                    panic!("expected batch 3");
+                };
+                assert_eq!(collect_list_words(heap, b3_w), vec![RawWord::small(50)]);
+                assert!(matches!(
+                    t1.select_continue_in_heap(heap, &mut c3).unwrap(),
+                    SelectStep::EndOfTable
+                ));
+
+                // Case 2: insert before cursor AND insert after cursor (with compound tuple keys too)
+                let t2 =
+                    EtsTable::with_atoms(EtsTableType::OrderedSet, 1, Arc::clone(&atoms)).unwrap();
+                for k in [10i64, 20, 30, 40] {
+                    let kt = heap.alloc_tuple2(a("k"), RawWord::small(k));
+                    let r = heap.alloc_tuple2(kt, RawWord::small(k));
+                    t2.insert_in_heap(heap, r).unwrap();
+                }
+                let pat2 = heap.alloc_tuple2(a("_"), a("$1"));
+                let clause2 = heap.alloc_tuple(&[pat2, RawWord::nil(), body]);
+                let ms2_w = heap.alloc_cons(clause2, RawWord::nil());
+                let ms2 =
+                    Arc::new(CompiledMatchSpec::compile_from_heap(heap, &atoms, ms2_w).unwrap());
+
+                let SelectStep::Batch(i1_w, mut ic1) =
+                    t2.select_limit_in_heap(heap, ms2, 2).unwrap()
+                else {
+                    panic!("expected batch i1");
+                };
+                assert_eq!(
+                    collect_list_words(heap, i1_w),
+                    vec![RawWord::small(10), RawWord::small(20)]
+                );
+                for k in [5i64, 15, 25] {
+                    let kt = heap.alloc_tuple2(a("k"), RawWord::small(k));
+                    let r = heap.alloc_tuple2(kt, RawWord::small(k));
+                    t2.insert_in_heap(heap, r).unwrap();
+                }
+                let SelectStep::Batch(i2_w, mut ic2) =
+                    t2.select_continue_in_heap(heap, &mut ic1).unwrap()
+                else {
+                    panic!("expected batch i2");
+                };
+                assert_eq!(
+                    collect_list_words(heap, i2_w),
+                    vec![RawWord::small(25), RawWord::small(30)]
+                );
+                let SelectStep::Batch(i3_w, mut ic3) =
+                    t2.select_continue_in_heap(heap, &mut ic2).unwrap()
+                else {
+                    panic!("expected batch i3");
+                };
+                assert_eq!(collect_list_words(heap, i3_w), vec![RawWord::small(40)]);
+                assert!(matches!(
+                    t2.select_continue_in_heap(heap, &mut ic3).unwrap(),
+                    SelectStep::EndOfTable
+                ));
+            })
+            .unwrap();
+    }
+
+    assert_eq!(Ets::live_bytes(), base_ets);
+}
+
+#[test]
+fn ets_match_spec_guard_tuples_body_exit_leading_zero_vars_and_4limb_bigint_ops_match_otp29() {
+    let _guard = ORIGIN_LOCK.lock().unwrap();
+    let base_ets = Ets::live_bytes();
+
+    let erl_out = run_erl(
+        "G1 = ets:test_ms({a, 1, {}}, [{{'$1', '$2', '$3'}, [{'=:=', {{'$1', '$2'}}, {{a, 1}}}, {'=:=', '$3', {{}}}], [ok]}]), \
+         B1 = ets:test_ms({b, 0, #{k => 9}}, [{{'$1', '$2', '$3'}, [], [{{'$1', {'+', 1, {'div', 10, '$2'}}, {element, 9, '$_'}, {map_get, missing, '$3'}}}]}]), \
+         B2 = ets:test_ms({b, 0}, [{{'$1', '$2'}, [], [{'div', 10, '$2'}, ok]}]), \
+         V1 = ets:test_ms({'$01', 7}, [{{'$01', '$0'}, [], ['$$']}]), \
+         V2 = ets:test_ms({other, 7}, [{{'$01', '$0'}, [], ['$$']}]), \
+         BigA = (1 bsl 200) + 123456789, BigB = (1 bsl 130) + 77, \
+         M1 = ets:test_ms({BigA, BigB}, [{{'$1', '$2'}, [{'>', {'bsr', '$1', 190}, 1000}], \
+                [{{{'div', '$1', '$2'}, {'rem', '$1', '$2'}, {'bxor', '$1', '$2'}, {'bsl', '$2', 5}, {'bnot', '$1'}}}]}]), \
+         ExpBig = {ok, {BigA div BigB, BigA rem BigB, BigA bxor BigB, BigB bsl 5, bnot BigA}}, \
+         SDT = ets:new(sdt, [set]), ets:insert(SDT, {k, 0}), \
+         DelN = ets:select_delete(SDT, [{{'$1', '$2'}, [], [{'div', 10, '$2'}, true]}]), \
+         io:format(\"~p|~p|~p|~p|~p|~p|~p\", [G1, B1, B2, V1, V2, M1 =:= ExpBig, DelN]).",
+    );
+    assert_eq!(
+        erl_out,
+        "{ok,ok}|{ok,{b,'EXIT','EXIT','EXIT'}}|{ok,ok}|{ok,[7]}|{ok,false}|true|1"
+    );
+
+    {
+        let atoms = Arc::new(AtomTable::with_bootstrap());
+        let a = |name: &str| RawWord::atom(atoms.intern(name));
+        let mut owner = RegionOwner::with_capacity(4096, 1024);
+
+        let compile_clause = |heap: &mut HeapMut<'_>,
+                              pat: RawWord,
+                              guards: &[RawWord],
+                              body: &[RawWord]|
+         -> CompiledMatchSpec {
+            let mut g_list = RawWord::nil();
+            for &g in guards.iter().rev() {
+                g_list = heap.alloc_cons(g, g_list);
+            }
+            let mut b_list = RawWord::nil();
+            for &b in body.iter().rev() {
+                b_list = heap.alloc_cons(b, b_list);
+            }
+            let cl = heap.alloc_tuple(&[pat, g_list, b_list]);
+            let ms_w = heap.alloc_cons(cl, RawWord::nil());
+            CompiledMatchSpec::compile_from_heap(heap, &atoms, ms_w).unwrap()
+        };
+        let select_vec =
+            |heap: &mut HeapMut<'_>, tab: &EtsTable, ms: &CompiledMatchSpec| -> Vec<RawWord> {
+                let list_w = tab.select_in_heap(heap, ms);
+                collect_list_words(heap, list_w)
+            };
+
+        owner
+            .with_heap_mut(|heap| {
+                let tab = EtsTable::with_atoms(EtsTableType::Set, 1, Arc::clone(&atoms)).unwrap();
+
+                // 1. Guard `{{...}}` escaped tuple construction + `{{}}` empty tuple
+                let row_g1 = heap.alloc_tuple(&[a("a"), RawWord::small(1), RawWord::EMPTY_TUPLE]);
+                tab.insert_in_heap(heap, row_g1).unwrap();
+                let pat_g1 = heap.alloc_tuple(&[a("$1"), a("$2"), a("$3")]);
+                let esc_lhs = {
+                    let inner = heap.alloc_tuple2(a("$1"), a("$2"));
+                    heap.alloc_tuple(&[inner])
+                };
+                let esc_rhs = {
+                    let inner = heap.alloc_tuple2(a("a"), RawWord::small(1));
+                    heap.alloc_tuple(&[inner])
+                };
+                let esc_empty = heap.alloc_tuple(&[RawWord::EMPTY_TUPLE]);
+                let g1_a = heap.alloc_tuple(&[a("=:="), esc_lhs, esc_rhs]);
+                let g1_b = heap.alloc_tuple(&[a("=:="), a("$3"), esc_empty]);
+                let ms_g1 = compile_clause(heap, pat_g1, &[g1_a, g1_b], &[RawWord::atom(ATOM_OK)]);
+                assert_eq!(select_vec(heap, &tab, &ms_g1), vec![RawWord::atom(ATOM_OK)]);
+
+                // 2. Body `'EXIT'` (`ATOM_EXIT_UPPER`) without aborting enclosing tuple or subsequent exprs
+                tab.delete_all_objects();
+                let map_k9 = alloc_flatmap_pairs_raw(heap, &[(a("k"), RawWord::small(9))]).unwrap();
+                let row_b = heap.alloc_tuple(&[a("b"), RawWord::small(0), map_k9]);
+                tab.insert_in_heap(heap, row_b).unwrap();
+
+                let div_zero = heap.alloc_tuple(&[a("div"), RawWord::small(10), a("$2")]);
+                let plus_div = heap.alloc_tuple(&[a("+"), RawWord::small(1), div_zero]);
+                let oob_elem = heap.alloc_tuple(&[a("element"), RawWord::small(9), a("$_")]);
+                let miss_map = heap.alloc_tuple(&[a("map_get"), a("missing"), a("$3")]);
+                let out_tup_inner = heap.alloc_tuple(&[a("$1"), plus_div, oob_elem, miss_map]);
+                let out_tup_esc = heap.alloc_tuple(&[out_tup_inner]);
+                let ms_b1 = compile_clause(heap, pat_g1, &[], &[out_tup_esc]);
+                let b1_res = select_vec(heap, &tab, &ms_b1);
+                assert_eq!(b1_res.len(), 1);
+                let expected_exit_tup = heap.alloc_tuple(&[
+                    a("b"),
+                    RawWord::atom(ATOM_EXIT_UPPER),
+                    RawWord::atom(ATOM_EXIT_UPPER),
+                    RawWord::atom(ATOM_EXIT_UPPER),
+                ]);
+                assert!(beam_eq_exact_in_heap(heap, b1_res[0], expected_exit_tup));
+
+                // Multi-expression body `[{'div', 10, '$2'}, ok]` -> `[ok]` and `select_delete` `[{'div', 10, '$2'}, true]` -> 1
+                let ms_b2 = compile_clause(heap, pat_g1, &[], &[div_zero, RawWord::atom(ATOM_OK)]);
+                assert_eq!(select_vec(heap, &tab, &ms_b2), vec![RawWord::atom(ATOM_OK)]);
+
+                let ms_del =
+                    compile_clause(heap, pat_g1, &[], &[div_zero, RawWord::atom(ATOM_TRUE)]);
+                assert_eq!(tab.select_delete(&ms_del), 1);
+                assert!(tab.is_empty());
+
+                // 3. Leading-zero `$01`, `$00` are literal atoms while `$0` is a valid variable
+                let row_v1 = heap.alloc_tuple2(a("$01"), RawWord::small(7));
+                let row_v2 = heap.alloc_tuple2(a("other"), RawWord::small(7));
+                tab.insert_in_heap(heap, row_v1).unwrap();
+                tab.insert_in_heap(heap, row_v2).unwrap();
+                let pat_v = heap.alloc_tuple2(a("$01"), a("$0"));
+                let ms_v = compile_clause(heap, pat_v, &[], &[a("$$")]);
+                let v_matches = select_vec(heap, &tab, &ms_v);
+                assert_eq!(v_matches.len(), 1);
+                assert_eq!(
+                    collect_list_words(heap, v_matches[0]),
+                    vec![RawWord::small(7)]
+                );
+
+                // Unbound `$01` in body is NOT rejected as an unbound variable (it's a literal atom!)
+                let ms_lit_00 = compile_clause(heap, pat_v, &[], &[a("$00")]);
+                assert_eq!(select_vec(heap, &tab, &ms_lit_00), vec![a("$00")]);
+
+                // 4. Arbitrary 4-limb (200-bit+) BigInt div/rem/bxor/bsl/bsr/bnot in DirectMatchSpec
+                tab.delete_all_objects();
+                let one = RawWord::small(1);
+                let pow200 = dreamvm_core_heap::bigint::bigint_bsl_i64(heap, one, 200).unwrap();
+                let big_a = dreamvm_core_heap::bigint::bigint_add(
+                    heap,
+                    pow200,
+                    RawWord::small(123_456_789),
+                )
+                .unwrap();
+                let pow130 = dreamvm_core_heap::bigint::bigint_bsl_i64(heap, one, 130).unwrap();
+                let big_b = dreamvm_core_heap::bigint::bigint_add(heap, pow130, RawWord::small(77))
+                    .unwrap();
+                let row_big = heap.alloc_tuple2(big_a, big_b);
+                tab.insert_in_heap(heap, row_big).unwrap();
+
+                let pat_2 = heap.alloc_tuple2(a("$1"), a("$2"));
+                let bsr_expr = heap.alloc_tuple(&[a("bsr"), a("$1"), RawWord::small(190)]);
+                let g_bsr = heap.alloc_tuple(&[a(">"), bsr_expr, RawWord::small(1000)]);
+                let b_div = heap.alloc_tuple(&[a("div"), a("$1"), a("$2")]);
+                let b_rem = heap.alloc_tuple(&[a("rem"), a("$1"), a("$2")]);
+                let b_bxor = heap.alloc_tuple(&[a("bxor"), a("$1"), a("$2")]);
+                let b_bsl = heap.alloc_tuple(&[a("bsl"), a("$2"), RawWord::small(5)]);
+                let b_bnot = heap.alloc_tuple2(a("bnot"), a("$1"));
+                let b_inner = heap.alloc_tuple(&[b_div, b_rem, b_bxor, b_bsl, b_bnot]);
+                let b_tup = heap.alloc_tuple(&[b_inner]);
+                let ms_big = compile_clause(heap, pat_2, &[g_bsr], &[b_tup]);
+                let big_sel = select_vec(heap, &tab, &ms_big);
+                assert_eq!(big_sel.len(), 1);
+
+                let exp_div = dreamvm_core_heap::bigint::bigint_div(heap, big_a, big_b).unwrap();
+                let exp_rem = dreamvm_core_heap::bigint::bigint_rem(heap, big_a, big_b).unwrap();
+                let exp_bxor = dreamvm_core_heap::bigint::bigint_bxor(heap, big_a, big_b).unwrap();
+                let exp_bsl = dreamvm_core_heap::bigint::bigint_bsl_i64(heap, big_b, 5).unwrap();
+                let exp_bnot = dreamvm_core_heap::bigint::bigint_bnot(heap, big_a).unwrap();
+                let exp_tup = heap.alloc_tuple(&[exp_div, exp_rem, exp_bxor, exp_bsl, exp_bnot]);
+                assert!(beam_eq_exact_in_heap(heap, big_sel[0], exp_tup));
             })
             .unwrap();
     }
