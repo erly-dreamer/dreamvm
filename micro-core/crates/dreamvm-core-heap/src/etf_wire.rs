@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Zero-AST Streaming External Term Format (ETF `131`) & Erlang Distribution
 //! (`DIST_HEADER` `OutAtomCache` + `DFLAG_FRAGMENTS`) Wire Engine.
 //!
@@ -23,7 +21,7 @@ use dreamvm_core_word::{
 };
 
 use crate::binary::{ON_HEAP_BIN_LIMIT, alloc_sub_bin_raw};
-use crate::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw, alloc_key_tuple_raw};
+use crate::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
 use crate::origin_alloc::OriginAlloc;
 use crate::region::{
     HeapMut, OffHeapBinTable, ProcWordVec, TurnRead, alloc_tracked_bin_box,
@@ -39,6 +37,7 @@ pub const ETF_VERSION_MAGIC: u8 = 131;
 pub const MAX_ETF_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_ETF_CONTAINERS: usize = 16 * 1024 * 1024;
 pub const MAX_BIGINT_BYTES: usize = 32 * 1024;
+pub const MAX_ATOM_CHARACTERS: usize = 255;
 pub const MAX_REF_IDS: usize = 5;
 pub const EXT_REF_NODE_SLOT_MASK: u64 = (1 << 17) - 1;
 
@@ -302,56 +301,65 @@ pub fn encode_etf_fast_probe(word: RawWord, out: &mut [u8]) -> ScalarPair {
     if !is_immediate_word(word) {
         return ScalarPair { lo: 0, hi: 0 };
     }
-    let Some((b0, rest)) = out.split_first_mut() else {
-        return ScalarPair { lo: 0, hi: 0 };
-    };
-    *b0 = ETF_VERSION_MAGIC;
     if word.0 == NIL_RAW {
-        let Some((b1, _)) = rest.split_first_mut() else {
+        let Some(dst) = out.first_chunk_mut::<2>() else {
             return ScalarPair { lo: 0, hi: 0 };
         };
-        *b1 = TAG_NIL_EXT;
+        *dst = [ETF_VERSION_MAGIC, TAG_NIL_EXT];
         return ScalarPair { lo: 2, hi: 1 };
     }
     if word.0 == EMPTY_TUPLE_RAW {
-        let Some((hdr, _)) = rest.split_first_chunk_mut::<2>() else {
+        let Some(dst) = out.first_chunk_mut::<3>() else {
             return ScalarPair { lo: 0, hi: 0 };
         };
-        *hdr = [TAG_SMALL_TUPLE_EXT, 0];
+        *dst = [ETF_VERSION_MAGIC, TAG_SMALL_TUPLE_EXT, 0];
         return ScalarPair { lo: 3, hi: 1 };
     }
     if let Some(v) = word.as_small() {
         if (0..=255).contains(&v) {
-            let Some((pair, _)) = rest.split_first_chunk_mut::<2>() else {
+            let Some(dst) = out.first_chunk_mut::<3>() else {
                 return ScalarPair { lo: 0, hi: 0 };
             };
-            *pair = [TAG_SMALL_INTEGER_EXT, v as u8];
+            *dst = [ETF_VERSION_MAGIC, TAG_SMALL_INTEGER_EXT, v as u8];
             return ScalarPair { lo: 3, hi: 1 };
         }
         if let Ok(v32) = i32::try_from(v) {
-            let Some((slot, _)) = rest.split_first_chunk_mut::<5>() else {
+            let Some(dst) = out.first_chunk_mut::<6>() else {
                 return ScalarPair { lo: 0, hi: 0 };
             };
             let be = v32.to_be_bytes();
-            *slot = [TAG_INTEGER_EXT, be[0], be[1], be[2], be[3]];
+            *dst = [
+                ETF_VERSION_MAGIC,
+                TAG_INTEGER_EXT,
+                be[0],
+                be[1],
+                be[2],
+                be[3],
+            ];
             return ScalarPair { lo: 6, hi: 1 };
         }
         let mag = v.unsigned_abs();
         let le = mag.to_le_bytes();
         let n_bytes = (8 - (mag.leading_zeros() / 8)) as usize;
-        let Some((hdr, tail)) = rest.split_first_chunk_mut::<3>() else {
+        let total = 4 + n_bytes;
+        let Some(dst) = out.get_mut(..total) else {
             return ScalarPair { lo: 0, hi: 0 };
         };
-        *hdr = [TAG_SMALL_BIG_EXT, n_bytes as u8, u8::from(v < 0)];
-        let Some((dst, _)) = tail.split_at_mut_checked(n_bytes) else {
+        let Some((hdr, tail)) = dst.split_first_chunk_mut::<4>() else {
             return ScalarPair { lo: 0, hi: 0 };
         };
         let Some(src) = le.get(..n_bytes) else {
             return ScalarPair { lo: 0, hi: 0 };
         };
-        dst.copy_from_slice(src);
+        *hdr = [
+            ETF_VERSION_MAGIC,
+            TAG_SMALL_BIG_EXT,
+            n_bytes as u8,
+            u8::from(v < 0),
+        ];
+        tail.copy_from_slice(src);
         return ScalarPair {
-            lo: (4 + n_bytes) as u64,
+            lo: total as u64,
             hi: 1,
         };
     }
@@ -891,8 +899,8 @@ pub fn etf_term_eq_exact(src: &impl RawWordSource, a_root: RawWord, b_root: RawW
                 if pa.len() != pb.len() {
                     return false;
                 }
-                sort_pairs_iter(src, None, &mut pa);
-                sort_pairs_iter(src, None, &mut pb);
+                sort_pairs_iter(src, None, None, &mut pa);
+                sort_pairs_iter(src, None, None, &mut pb);
                 for ((ka, va), (kb, vb)) in pa.into_iter().zip(pb).rev() {
                     stack.push((va, vb));
                     stack.push((ka, kb));
@@ -974,6 +982,7 @@ fn map_key_rank(src: &impl RawWordSource, w: RawWord) -> u8 {
 fn sort_pairs_iter(
     src: &impl RawWordSource,
     atoms: Option<&AtomTable>,
+    ctx: Option<EtfContext<'_>>,
     pairs: &mut Vec<(RawWord, RawWord)>,
 ) {
     if pairs.len() <= 1 {
@@ -993,7 +1002,7 @@ fn sort_pairs_iter(
             let mut j = mid;
             while i < mid && j < right {
                 if let (Some(&pi), Some(&pj)) = (pairs.get(i), pairs.get(j)) {
-                    if etf_map_key_cmp(src, atoms, pi.0, pj.0) != Ordering::Greater {
+                    if etf_map_key_cmp_with_ctx(src, atoms, ctx, pi.0, pj.0) != Ordering::Greater {
                         scratch.push(pi);
                         i += 1;
                     } else {
@@ -1016,6 +1025,115 @@ fn sort_pairs_iter(
         pairs.extend_from_slice(&scratch);
         width *= 2;
     }
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NodeCmpKey {
+    Named(String, u32),
+    LocalFallback,
+    SlotFallback(u32),
+}
+
+fn resolve_node_cmp_key_local(ctx: Option<EtfContext<'_>>) -> NodeCmpKey {
+    if let Some(c) = ctx {
+        NodeCmpKey::Named(c.local_id.node_name.clone(), c.local_id.creation)
+    } else {
+        NodeCmpKey::LocalFallback
+    }
+}
+
+fn resolve_node_cmp_key_slot(ctx: Option<EtfContext<'_>>, slot: NodeSlot) -> NodeCmpKey {
+    if let Some(c) = ctx
+        && let Some((name, cr)) = c.nodes.resolve(slot)
+    {
+        NodeCmpKey::Named(name, cr)
+    } else {
+        NodeCmpKey::SlotFallback(slot.0)
+    }
+}
+
+fn cmp_atom_ids(atoms: Option<&AtomTable>, ia: u32, ib: u32) -> Ordering {
+    if ia == ib {
+        return Ordering::Equal;
+    }
+    if let Some(tbl) = atoms
+        && let (Some(sa), Some(sb)) = (tbl.resolve(ia), tbl.resolve(ib))
+    {
+        sa.as_bytes().cmp(sb.as_bytes())
+    } else {
+        ia.cmp(&ib)
+    }
+}
+
+fn read_ref_cmp_tuple(
+    src: &impl RawWordSource,
+    w: RawWord,
+    ctx: Option<EtfContext<'_>>,
+) -> Option<(NodeCmpKey, [u32; 3])> {
+    let tail = src.read_tail(w, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    let w1 = tail.get(1)?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_LOCAL_REF => {
+            let id0 = w1 as u32;
+            let id1 = (w1 >> 32) as u32;
+            let id2 = RawWord::header_payload(hdr) as u32;
+            Some((resolve_node_cmp_key_local(ctx), [id2, id1, id0]))
+        }
+        HDR_EXTERNAL_ID if (HeaderWord(hdr).flags() & 0b11) == EXT_KIND_REF => {
+            let payload = RawWord::header_payload(hdr) as u64;
+            let slot = NodeSlot((payload & EXT_REF_NODE_SLOT_MASK) as u32);
+            let id0 = w1 as u32;
+            let id1 = (w1 >> 32) as u32;
+            let id2 = (payload >> 17) as u32;
+            Some((resolve_node_cmp_key_slot(ctx, slot), [id2, id1, id0]))
+        }
+        _ => None,
+    }
+}
+
+fn read_port_cmp_tuple(
+    src: &impl RawWordSource,
+    w: RawWord,
+    ctx: Option<EtfContext<'_>>,
+) -> Option<(NodeCmpKey, u64)> {
+    if let Some((local_port_id, generation)) = w.as_port() {
+        let port_id_u64 = (u64::from(generation & 0x3FFF) << 32) | u64::from(local_port_id);
+        return Some((resolve_node_cmp_key_local(ctx), port_id_u64));
+    }
+    let tail = src.read_tail(w, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    let w1 = tail.get(1)?.0;
+    if (hdr & HDR_SUBTAG_MASK) == HDR_EXTERNAL_ID
+        && (HeaderWord(hdr).flags() & 0b11) == EXT_KIND_PORT
+    {
+        let slot = NodeSlot(RawWord::header_payload(hdr) as u32);
+        return Some((resolve_node_cmp_key_slot(ctx, slot), w1));
+    }
+    None
+}
+
+fn read_pid_cmp_tuple(
+    src: &impl RawWordSource,
+    w: RawWord,
+    ctx: Option<EtfContext<'_>>,
+) -> Option<(u32, u32, NodeCmpKey)> {
+    if let Some((sched_home, generation, local_pid_id)) = w.as_pid() {
+        let serial = ((u32::from(sched_home) & 0x3FF) << 14) | (u32::from(generation) & 0x3FFF);
+        return Some((serial, local_pid_id, resolve_node_cmp_key_local(ctx)));
+    }
+    let tail = src.read_tail(w, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    let w1 = tail.get(1)?.0;
+    if (hdr & HDR_SUBTAG_MASK) == HDR_EXTERNAL_ID
+        && (HeaderWord(hdr).flags() & 0b11) == EXT_KIND_PID
+    {
+        let slot = NodeSlot(RawWord::header_payload(hdr) as u32);
+        let id = w1 as u32;
+        let serial = (w1 >> 32) as u32;
+        return Some((serial, id, resolve_node_cmp_key_slot(ctx, slot)));
+    }
+    None
 }
 
 enum CmpState {
@@ -1048,6 +1166,17 @@ pub fn etf_map_key_cmp(
     a_root: RawWord,
     b_root: RawWord,
 ) -> Ordering {
+    etf_map_key_cmp_with_ctx(src, atoms, None, a_root, b_root)
+}
+
+fn etf_map_key_cmp_with_ctx(
+    src: &impl RawWordSource,
+    atoms: Option<&AtomTable>,
+    ctx: Option<EtfContext<'_>>,
+    a_root: RawWord,
+    b_root: RawWord,
+) -> Ordering {
+    let atoms = atoms.or_else(|| ctx.map(|c| c.atoms));
     if a_root == b_root {
         return Ordering::Equal;
     }
@@ -1183,7 +1312,8 @@ pub fn etf_map_key_cmp(
                                 continue;
                             }
                         }
-                        // Both sorted -> push value comparisons then key comparisons.
+                        // Reset `last_ord` after internal sort steps before comparing sorted map pairs!
+                        last_ord = Ordering::Equal;
                         for ((_, va), (_, vb)) in pa.iter().zip(pb.iter()).rev() {
                             if va != vb {
                                 stack.push(CmpState::ComparePair(*va, *vb));
@@ -1196,6 +1326,7 @@ pub fn etf_map_key_cmp(
                         }
                     }
                     MapSortPhase::SortB => {
+                        last_ord = Ordering::Equal;
                         for ((_, va), (_, vb)) in pa.iter().zip(pb.iter()).rev() {
                             if va != vb {
                                 stack.push(CmpState::ComparePair(*va, *vb));
@@ -1253,16 +1384,75 @@ pub fn etf_map_key_cmp(
                     2 => {
                         let ia = a.as_atom().unwrap_or(0);
                         let ib = b.as_atom().unwrap_or(0);
-                        let c = if let Some(tbl) = atoms
-                            && let (Some(sa), Some(sb)) = (tbl.resolve(ia), tbl.resolve(ib))
-                        {
-                            sa.as_bytes().cmp(sb.as_bytes())
-                        } else {
-                            ia.cmp(&ib)
-                        };
-                        Some(c)
+                        Some(cmp_atom_ids(atoms, ia, ib))
                     }
-                    3..=6 => Some(a.0.cmp(&b.0)),
+                    3 => match (
+                        read_ref_cmp_tuple(src, a, ctx),
+                        read_ref_cmp_tuple(src, b, ctx),
+                    ) {
+                        (Some(ka), Some(kb)) => Some(ka.cmp(&kb)),
+                        _ => Some(Ordering::Equal),
+                    },
+                    4 => {
+                        if let (Some(ta), Some(tb)) =
+                            (src.read_tail(a, TAG_BOXED), src.read_tail(b, TAG_BOXED))
+                            && let (Some(&ha), Some(&hb)) = (ta.first(), tb.first())
+                        {
+                            let fa = ((ha.0 >> 7) & 0xFF) as u8;
+                            let fb = ((hb.0 >> 7) & 0xFF) as u8;
+                            let ext_a = (fa & CLOSURE_FLAG_EXT_FUN) != 0;
+                            let ext_b = (fb & CLOSURE_FLAG_EXT_FUN) != 0;
+                            if ext_a && ext_b {
+                                let pa = ta.get(1).map_or(0, |w| w.0);
+                                let pb = tb.get(1).map_or(0, |w| w.0);
+                                let ar_a = ta.get(2).and_then(|w| w.as_small()).unwrap_or(0);
+                                let ar_b = tb.get(2).and_then(|w| w.as_small()).unwrap_or(0);
+                                let c = cmp_atom_ids(atoms, (pa >> 32) as u32, (pb >> 32) as u32)
+                                    .then_with(|| cmp_atom_ids(atoms, pa as u32, pb as u32))
+                                    .then_with(|| ar_a.cmp(&ar_b));
+                                Some(c)
+                            } else if ext_a != ext_b {
+                                Some(ext_a.cmp(&ext_b))
+                            } else {
+                                let t_a = ta.get(1).map_or(0, |w| w.0);
+                                let t_b = tb.get(1).map_or(0, |w| w.0);
+                                let ea_len = RawWord::header_payload(ha.0);
+                                let eb_len = RawWord::header_payload(hb.0);
+                                let c = t_a.cmp(&t_b).then_with(|| ea_len.cmp(&eb_len));
+                                if c != Ordering::Equal {
+                                    Some(c)
+                                } else {
+                                    last_ord = Ordering::Equal;
+                                    if let (Some(ea), Some(eb)) =
+                                        (ta.get(2..2 + ea_len), tb.get(2..2 + eb_len))
+                                    {
+                                        for (&x, &y) in ea.iter().zip(eb.iter()).rev() {
+                                            if x != y {
+                                                stack.push(CmpState::ComparePair(x, y));
+                                            }
+                                        }
+                                    }
+                                    None
+                                }
+                            }
+                        } else {
+                            Some(Ordering::Equal)
+                        }
+                    }
+                    5 => match (
+                        read_port_cmp_tuple(src, a, ctx),
+                        read_port_cmp_tuple(src, b, ctx),
+                    ) {
+                        (Some(ka), Some(kb)) => Some(ka.cmp(&kb)),
+                        _ => Some(Ordering::Equal),
+                    },
+                    6 => match (
+                        read_pid_cmp_tuple(src, a, ctx),
+                        read_pid_cmp_tuple(src, b, ctx),
+                    ) {
+                        (Some(ka), Some(kb)) => Some(ka.cmp(&kb)),
+                        _ => Some(Ordering::Equal),
+                    },
                     7 => {
                         if a.0 == EMPTY_TUPLE_RAW {
                             Some(Ordering::Less)
@@ -1276,6 +1466,7 @@ pub fn etf_map_key_cmp(
                             if aa != ab {
                                 Some(aa.cmp(&ab))
                             } else {
+                                last_ord = Ordering::Equal;
                                 if let (Some(ea), Some(eb)) = (ta.get(1..1 + aa), tb.get(1..1 + ab))
                                 {
                                     for (&x, &y) in ea.iter().zip(eb.iter()).rev() {
@@ -1287,7 +1478,7 @@ pub fn etf_map_key_cmp(
                                 None
                             }
                         } else {
-                            Some(a.0.cmp(&b.0))
+                            Some(Ordering::Equal)
                         }
                     }
                     8 => {
@@ -1300,6 +1491,7 @@ pub fn etf_map_key_cmp(
                             } else if pa.is_empty() {
                                 Some(Ordering::Equal)
                             } else if pa.len() == 1 {
+                                last_ord = Ordering::Equal;
                                 let (ka, va) = pa
                                     .first()
                                     .copied()
@@ -1334,7 +1526,7 @@ pub fn etf_map_key_cmp(
                                 None
                             }
                         } else {
-                            Some(a.0.cmp(&b.0))
+                            Some(Ordering::Equal)
                         }
                     }
                     9 => Some(Ordering::Equal),
@@ -1623,7 +1815,7 @@ fn encode_term_body_with_cache(
                             let len32 = u32::try_from(pairs.len())
                                 .map_err(|_| EtfEncodeErr::SystemLimit)?;
                             if opts.deterministic && pairs.len() > 1 {
-                                sort_pairs_iter(src, Some(atoms), &mut pairs);
+                                sort_pairs_iter(src, Some(atoms), Some(ctx), &mut pairs);
                             }
                             out.push(TAG_MAP_EXT);
                             out.extend_from_slice(&len32.to_be_bytes());
@@ -1931,6 +2123,40 @@ fn count_cons_spine_len(src: &impl RawWordSource, head_cons: RawWord) -> Result<
 // Zero-AST Iterative `binary_to_term` Decoder (`HeapMut` & `DetachedEtfSlab`)
 // ============================================================================
 
+struct HeapRollbackCheckpoint {
+    young_top: usize,
+    bin_vheap_young: usize,
+    needs_gc: bool,
+    overflow_len: Option<usize>,
+}
+
+impl HeapRollbackCheckpoint {
+    #[inline]
+    fn capture(heap: &HeapMut<'_>) -> Self {
+        Self {
+            young_top: heap.young_top,
+            bin_vheap_young: heap.bin_vheap_young,
+            needs_gc: heap.needs_gc,
+            overflow_len: heap.overflow.as_ref().map(|ov| ov.words.len()),
+        }
+    }
+
+    #[inline]
+    fn restore(self, heap: &mut HeapMut<'_>) {
+        heap.young_top = self.young_top;
+        heap.bin_vheap_young = self.bin_vheap_young;
+        heap.needs_gc = self.needs_gc;
+        match self.overflow_len {
+            Some(len) => {
+                if let Some(ov) = heap.overflow.as_mut() {
+                    ov.words.truncate(len);
+                }
+            }
+            None => heap.overflow = None,
+        }
+    }
+}
+
 /// Decodes ETF v131 bytes directly into `HeapMut<'_>` (`SPACE_YOUNG` with `OverflowScratch`
 /// fallback) using an explicit continuation frame stack (`0` Rust call-stack recursion).
 pub fn decode_etf_v131_to_heap(
@@ -1947,13 +2173,21 @@ pub fn decode_etf_v131_to_heap(
     if ver != ETF_VERSION_MAGIC {
         return Err(EtfDecodeErr::InvalidVersion(ver));
     }
-    let mut arena = HeapMutArena { heap };
-    let (root, body_used) =
-        decode_term_body_with_arena(rest, &mut arena, atoms, nodes, local_id, &[], opts)?;
-    Ok(EtfDecoded {
-        root,
-        bytes_consumed: 1 + body_used,
-    })
+    let ckpt = HeapRollbackCheckpoint::capture(heap);
+    let res = {
+        let mut arena = HeapMutArena { heap };
+        decode_term_body_with_arena(rest, &mut arena, atoms, nodes, local_id, &[], opts)
+    };
+    match res {
+        Ok((root, body_used)) => Ok(EtfDecoded {
+            root,
+            bytes_consumed: 1 + body_used,
+        }),
+        Err(e) => {
+            ckpt.restore(heap);
+            Err(e)
+        }
+    }
 }
 
 /// Decodes ETF v131 bytes directly into a fresh `OriginAlloc<Processes>`-backed
@@ -1986,14 +2220,26 @@ pub fn decode_etf_v131_to_detached_into(
     if ver != ETF_VERSION_MAGIC {
         return Err(EtfDecodeErr::InvalidVersion(ver));
     }
-    let mut arena = DetachedSlabArena { slab };
-    let (root, body_used) =
-        decode_term_body_with_arena(rest, &mut arena, atoms, nodes, local_id, &[], opts)?;
-    slab.root = root;
-    Ok(EtfDecoded {
-        root,
-        bytes_consumed: 1 + body_used,
-    })
+    let saved_words_len = slab.words.len();
+    let saved_root = slab.root;
+    let res = {
+        let mut arena = DetachedSlabArena { slab };
+        decode_term_body_with_arena(rest, &mut arena, atoms, nodes, local_id, &[], opts)
+    };
+    match res {
+        Ok((root, body_used)) => {
+            slab.root = root;
+            Ok(EtfDecoded {
+                root,
+                bytes_consumed: 1 + body_used,
+            })
+        }
+        Err(e) => {
+            slab.words.truncate(saved_words_len);
+            slab.root = saved_root;
+            Err(e)
+        }
+    }
 }
 
 /// Decodes a distribution message body (without `131`, resolving `ATOM_CACHE_REF` via `attab`)
@@ -2006,20 +2252,11 @@ pub fn decode_dist_body_to_heap(
     ctx: EtfContext<'_>,
     opts: EtfDecodeOpts,
 ) -> Result<(RawWord, Option<RawWord>), EtfDecodeErr> {
-    let mut arena = HeapMutArena { heap };
-    let (ctrl, used) = decode_term_body_with_arena(
-        body,
-        &mut arena,
-        ctx.atoms,
-        ctx.nodes,
-        ctx.local_id,
-        attab,
-        opts,
-    )?;
-    if has_payload {
-        let rest = body.get(used..).ok_or(EtfDecodeErr::Truncated)?;
-        let (payload, _) = decode_term_body_with_arena(
-            rest,
+    let ckpt = HeapRollbackCheckpoint::capture(heap);
+    let res = (|| {
+        let mut arena = HeapMutArena { heap };
+        let (ctrl, used) = decode_term_body_with_arena(
+            body,
             &mut arena,
             ctx.atoms,
             ctx.nodes,
@@ -2027,10 +2264,26 @@ pub fn decode_dist_body_to_heap(
             attab,
             opts,
         )?;
-        Ok((ctrl, Some(payload)))
-    } else {
-        Ok((ctrl, None))
+        if has_payload {
+            let rest = body.get(used..).ok_or(EtfDecodeErr::Truncated)?;
+            let (payload, _) = decode_term_body_with_arena(
+                rest,
+                &mut arena,
+                ctx.atoms,
+                ctx.nodes,
+                ctx.local_id,
+                attab,
+                opts,
+            )?;
+            Ok((ctrl, Some(payload)))
+        } else {
+            Ok((ctrl, None))
+        }
+    })();
+    if res.is_err() {
+        ckpt.restore(heap);
     }
+    res
 }
 
 /// Decodes a distribution message body (without `131`, resolving `ATOM_CACHE_REF` via `attab`)
@@ -2239,9 +2492,38 @@ impl DecodeArena for HeapMutArena<'_, '_> {
             )
             .map_err(|_| EtfDecodeErr::SystemLimit);
         }
-        let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
-        let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
-        let (flags, kt_word) = alloc_key_tuple_raw(self.heap, &keys);
+        // Co-sort `(key, val)` pairs by `immediate_key_cmp` so `KeyTuple` and `FlatMap` value
+        // slots stay in 1-to-1 lockstep (without invoking `slice::sort_by` bounds panics).
+        let mut sorted_pairs = pairs.to_vec();
+        for i in 1..sorted_pairs.len() {
+            let mut j = i;
+            while j > 0
+                && let (Some(&prev), Some(&cur)) = (sorted_pairs.get(j - 1), sorted_pairs.get(j))
+                && prev.0.immediate_key_cmp(cur.0).is_gt()
+            {
+                sorted_pairs.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let keys: Vec<RawWord> = sorted_pairs.iter().map(|(k, _)| *k).collect();
+        let vals: Vec<RawWord> = sorted_pairs.iter().map(|(_, v)| *v).collect();
+        let flags = compute_key_tuple_flags(&keys);
+        let any_overflow = keys.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
+        let kt_total = 1 + keys.len();
+        let top = self.heap.young_top;
+        let kt_word = if !any_overflow
+            && let Some(end) = top.checked_add(kt_total)
+            && let Some(dst) = self.heap.young.get_mut(top..end)
+        {
+            dst[0] = RawWord::key_tuple_header(keys.len(), flags);
+            if let Some(payload) = dst.get_mut(1..) {
+                payload.copy_from_slice(&keys);
+            }
+            self.heap.young_top = end;
+            RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+        } else {
+            self.heap.overflow_mut().alloc_key_tuple(flags, &keys)
+        };
         alloc_flatmap_with_descriptor_raw(self.heap, flags, kt_word, &vals)
             .map_err(|_| EtfDecodeErr::SystemLimit)
     }
@@ -2564,6 +2846,17 @@ fn lookup_node_readonly(
     None
 }
 
+fn validate_utf8_atom_str(raw: &[u8]) -> Result<&str, EtfDecodeErr> {
+    if raw.len() > MAX_ATOM_CHARACTERS * 4 {
+        return Err(EtfDecodeErr::BadArg);
+    }
+    let s = core::str::from_utf8(raw).map_err(|_| EtfDecodeErr::BadArg)?;
+    if s.chars().count() > MAX_ATOM_CHARACTERS {
+        return Err(EtfDecodeErr::BadArg);
+    }
+    Ok(s)
+}
+
 fn resolve_wire_atom(
     r: &mut WireReader<'_>,
     atoms: &AtomTable,
@@ -2585,7 +2878,7 @@ fn resolve_wire_atom(
                 usize::from(r.read_u16_be()?)
             };
             let raw = r.read_slice(len)?;
-            let s = core::str::from_utf8(raw).map_err(|_| EtfDecodeErr::BadArg)?;
+            let s = validate_utf8_atom_str(raw)?;
             let atom_id = if safe {
                 lookup_atom_readonly(atoms, s).ok_or(EtfDecodeErr::BadArg)?
             } else {
@@ -2600,6 +2893,9 @@ fn resolve_wire_atom(
                 usize::from(r.read_u16_be()?)
             };
             let raw = r.read_slice(len)?;
+            if raw.len() > MAX_ATOM_CHARACTERS {
+                return Err(EtfDecodeErr::BadArg);
+            }
             let mut s = String::with_capacity(raw.len());
             for &b in raw {
                 s.push(char::from(b));
@@ -2724,7 +3020,7 @@ fn decode_term_body_with_arena(
                     return Err(EtfDecodeErr::Truncated);
                 }
                 let raw = r.read_slice(len)?;
-                let s = core::str::from_utf8(raw).map_err(|_| EtfDecodeErr::BadArg)?;
+                let s = validate_utf8_atom_str(raw)?;
                 let atom_id = if opts.safe {
                     lookup_atom_readonly(atoms, s).ok_or(EtfDecodeErr::BadArg)?
                 } else {
@@ -2742,6 +3038,9 @@ fn decode_term_body_with_arena(
                     return Err(EtfDecodeErr::Truncated);
                 }
                 let raw = r.read_slice(len)?;
+                if raw.len() > MAX_ATOM_CHARACTERS {
+                    return Err(EtfDecodeErr::BadArg);
+                }
                 let mut s = String::with_capacity(raw.len());
                 for &b in raw {
                     s.push(char::from(b));
@@ -2843,7 +3142,12 @@ fn decode_term_body_with_arena(
                     let sched_home = ((serial >> 14) & 0x3FF) as u16;
                     Some(RawWord::local_pid(sched_home, generation, id))
                 } else {
-                    let slot = nodes.intern(&node_name, creation);
+                    let slot = if opts.safe {
+                        lookup_node_readonly(nodes, &node_name, creation)
+                            .ok_or(EtfDecodeErr::BadArg)?
+                    } else {
+                        nodes.intern(&node_name, creation)
+                    };
                     let packed = (u64::from(serial) << 32) | u64::from(id);
                     Some(arena.alloc_external_id(EXT_KIND_PID, u64::from(slot.0), packed))
                 }
@@ -2873,7 +3177,12 @@ fn decode_term_body_with_arena(
                     let generation = ((port_id >> 32) & 0x3FFF) as u16;
                     Some(RawWord::port(port_id as u32, generation))
                 } else {
-                    let slot = nodes.intern(&node_name, creation);
+                    let slot = if opts.safe {
+                        lookup_node_readonly(nodes, &node_name, creation)
+                            .ok_or(EtfDecodeErr::BadArg)?
+                    } else {
+                        nodes.intern(&node_name, creation)
+                    };
                     Some(arena.alloc_external_id(EXT_KIND_PORT, u64::from(slot.0), port_id))
                 }
             }
@@ -3067,7 +3376,12 @@ fn decode_term_body_with_arena(
                         };
                         pending_containers =
                             pending_containers.saturating_sub(pairs.len().saturating_mul(2));
-                        val = finalize_decoded_map(arena, atoms, &mut pairs)?;
+                        let ctx = EtfContext {
+                            atoms,
+                            nodes,
+                            local_id,
+                        };
+                        val = finalize_decoded_map(arena, ctx, &mut pairs)?;
                     } else {
                         *pending_key = Some(val);
                         break;
@@ -3080,11 +3394,11 @@ fn decode_term_body_with_arena(
 
 fn finalize_decoded_map(
     arena: &mut impl DecodeArena,
-    atoms: &AtomTable,
+    ctx: EtfContext<'_>,
     pairs: &mut Vec<(RawWord, RawWord)>,
 ) -> Result<RawWord, EtfDecodeErr> {
     if pairs.len() > 1 {
-        sort_pairs_iter(arena, Some(atoms), pairs);
+        sort_pairs_iter(arena, Some(ctx.atoms), Some(ctx), pairs);
         for pair_win in pairs.array_windows::<2>() {
             let [(k0, _), (k1, _)] = pair_win;
             if etf_term_eq_exact(arena, *k0, *k1) {
@@ -3162,7 +3476,7 @@ fn etf_term_hash32(src: &impl RawWordSource, root: RawWord) -> u32 {
         if let Some(mut pairs) = collect_map_pairs_iter(src, w) {
             mix_u64(pairs.len() as u64);
             if pairs.len() > 1 {
-                sort_pairs_iter(src, None, &mut pairs);
+                sort_pairs_iter(src, None, None, &mut pairs);
             }
             for (k, v) in pairs.into_iter().rev() {
                 stack.push(v);
@@ -3609,7 +3923,7 @@ pub fn decode_dist_atom_cache_section(
                 usize::from(r.read_u8()?)
             };
             let raw = r.read_slice(atom_len)?;
-            let s = core::str::from_utf8(raw).map_err(|_| EtfDecodeErr::BadArg)?;
+            let s = validate_utf8_atom_str(raw)?;
             let atom_id = if safe {
                 lookup_atom_readonly(atoms, s).ok_or(EtfDecodeErr::BadArg)?
             } else {
@@ -3694,6 +4008,7 @@ impl FragmentFramer {
             max_hdr_cache_bytes,
         };
         encode_term_body_with_cache(src, ctrl, ctx, opts, Some(dc), &mut body)?;
+        let ctrl_len = body.len();
         if let Some(pay) = payload {
             let dc2 = DistCacheEncoder {
                 out_cache: &self.out_cache,
@@ -3726,6 +4041,7 @@ impl FragmentFramer {
         let first_body_cap = self
             .fragment_size
             .saturating_sub(DIST_FRAG_HDR_OVERHEAD.saturating_add(cache_hdr.len()))
+            .max(ctrl_len)
             .max(1);
         let cont_body_cap = self
             .fragment_size

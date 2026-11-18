@@ -9,11 +9,15 @@ static ORIGIN_TEST_GATE: RwLock<()> = RwLock::new(());
 use dreamvm_core_heap::binary::alloc_binary_raw;
 use dreamvm_core_heap::etf_wire::{
     ATOM_CACHE_HASH_MOD, DIST_FRAG_CONT_TAG, DIST_FRAG_HEADER_TAG, DIST_FRAGMENT_SIZE,
-    DIST_HEADER_TAG, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF, EtfContext,
-    EtfDecodeErr, EtfDecodeOpts, EtfEncodeOpts, FragmentFramer, FragmentReassembler,
-    MAX_BIGINT_BYTES, TAG_ATOM_CACHE_REF, TAG_LARGE_BIG_EXT, TAG_LARGE_TUPLE_EXT, TAG_LIST_EXT,
-    TAG_STRING_EXT, VmIdentity, decode_etf_fast_probe, decode_etf_v131_to_detached,
-    decode_etf_v131_to_heap, encode_etf_fast_probe, encode_etf_v131, etf_term_eq_exact,
+    DIST_HEADER_TAG, DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
+    EtfContext, EtfDecodeErr, EtfDecodeOpts, EtfEncodeOpts, FragmentFramer, FragmentReassembler,
+    InAtomCache, MAX_ATOM_CHARACTERS, MAX_BIGINT_BYTES, TAG_ATOM_CACHE_REF, TAG_ATOM_EXT,
+    TAG_ATOM_UTF8_EXT, TAG_EXPORT_EXT, TAG_LARGE_BIG_EXT, TAG_LARGE_TUPLE_EXT, TAG_LIST_EXT,
+    TAG_MAP_EXT, TAG_NEW_PID_EXT, TAG_NEWER_REFERENCE_EXT, TAG_SMALL_ATOM_UTF8_EXT,
+    TAG_SMALL_INTEGER_EXT, TAG_SMALL_TUPLE_EXT, TAG_STRING_EXT, TAG_V4_PORT_EXT, VmIdentity,
+    decode_dist_atom_cache_section, decode_dist_body_to_heap, decode_etf_fast_probe,
+    decode_etf_v131_to_detached, decode_etf_v131_to_detached_into, decode_etf_v131_to_heap,
+    encode_etf_fast_probe, encode_etf_v131, etf_map_key_cmp, etf_term_eq_exact,
 };
 use dreamvm_core_heap::{AllocCategory, Binary, Processes, RegionOwner};
 use dreamvm_core_word::{
@@ -1305,4 +1309,669 @@ fn dist_header_out_atom_cache_interleaved_fragments_and_zero_origin_leak() {
 
 fn next_unique_suffix(atoms: &AtomTable) -> u32 {
     atoms.with_read_slice(|s| s.len() as u32)
+}
+
+#[test]
+fn regression_dual_arena_flatmap_key_val_order_rank3_to_6_cmp_and_equal_nested_maps() {
+    let _guard = ORIGIN_TEST_GATE.read().unwrap();
+    assert!(erl_available());
+
+    let atoms = AtomTable::with_bootstrap();
+    let nodes = NodeIdentityTable::new();
+    let local_id = VmIdentity::new(&atoms, "nonode@nohost", 0);
+
+    // Deliberately intern `z` BEFORE `a` so `AtomId(z) < AtomId(a)` while UTF-8 `"a" < "z"`!
+    let z_atom = atoms.intern("zz_first_interned");
+    let a_atom = atoms.intern("aa_second_interned");
+    assert!(
+        z_atom < a_atom,
+        "z_atom must have smaller AtomId than a_atom to exercise immediate_key_cmp vs UTF-8 order"
+    );
+
+    let otp_flatmap_bytes = eval_erl_hex(
+        "term_to_binary(#{ \
+            zz_first_interned => 100, \
+            aa_second_interned => 200, \
+            1 => 300, \
+            1.0 => 400, \
+            -0.0 => 500, \
+            0.0 => 600 \
+        }, [deterministic])",
+    );
+
+    // 1. MAJOR-1: Decode into BOTH HeapMut and DetachedEtfSlab; verify lookups and re-encoding!
+    let (slab, _) = decode_etf_v131_to_detached(
+        &otp_flatmap_bytes,
+        &atoms,
+        &nodes,
+        &local_id,
+        EtfDecodeOpts::default(),
+    )
+    .unwrap();
+    {
+        let read = slab.as_turn_read();
+        assert_eq!(
+            dreamvm_core_heap::term_cmp::map_get_general(
+                &read,
+                slab.root,
+                RawWord::atom(z_atom),
+                None
+            )
+            .unwrap(),
+            Some(RawWord::small(100))
+        );
+        assert_eq!(
+            dreamvm_core_heap::term_cmp::map_get_general(
+                &read,
+                slab.root,
+                RawWord::atom(a_atom),
+                None
+            )
+            .unwrap(),
+            Some(RawWord::small(200))
+        );
+        assert_eq!(
+            dreamvm_core_heap::term_cmp::map_get_general(&read, slab.root, RawWord::small(1), None)
+                .unwrap(),
+            Some(RawWord::small(300))
+        );
+    }
+
+    let mut owner = RegionOwner::with_capacity(2048, 2048);
+    let ((dec_heap, f_one, f_neg_z, f_pos_z), _) = owner
+        .with_heap_mut(|heap| {
+            let dec = decode_etf_v131_to_heap(
+                &otp_flatmap_bytes,
+                heap,
+                &atoms,
+                &nodes,
+                &local_id,
+                EtfDecodeOpts::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap(
+                    heap,
+                    dec.root,
+                    RawWord::atom(z_atom),
+                )
+                .unwrap(),
+                RawWord::small(100)
+            );
+            assert_eq!(
+                dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap(
+                    heap,
+                    dec.root,
+                    RawWord::atom(a_atom),
+                )
+                .unwrap(),
+                RawWord::small(200)
+            );
+            assert_eq!(
+                dreamvm_core_heap::flatmap::flatmap_or_hamt_get_in_heap(
+                    heap,
+                    dec.root,
+                    RawWord::small(1),
+                )
+                .unwrap(),
+                RawWord::small(300)
+            );
+            let f_one = heap.alloc_float(1.0);
+            let f_neg_z = heap.alloc_float(-0.0);
+            let f_pos_z = heap.alloc_float(0.0);
+
+            let reenc = encode_etf_v131(
+                heap,
+                dec.root,
+                &atoms,
+                &nodes,
+                &local_id,
+                EtfEncodeOpts {
+                    deterministic: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(reenc, otp_flatmap_bytes);
+            (dec, f_one, f_neg_z, f_pos_z)
+        })
+        .unwrap();
+    owner
+        .with_turn_read(dec_heap.root, |read, _| {
+            assert_eq!(
+                dreamvm_core_heap::term_cmp::map_get_general(
+                    read,
+                    dec_heap.root,
+                    RawWord::atom(z_atom),
+                    None,
+                )
+                .unwrap(),
+                Some(RawWord::small(100))
+            );
+            assert_eq!(
+                dreamvm_core_heap::term_cmp::map_get_general(
+                    read,
+                    dec_heap.root,
+                    RawWord::atom(a_atom),
+                    None,
+                )
+                .unwrap(),
+                Some(RawWord::small(200))
+            );
+            assert_eq!(
+                dreamvm_core_heap::term_cmp::map_get_general(read, dec_heap.root, f_one, None)
+                    .unwrap(),
+                Some(RawWord::small(400))
+            );
+            assert_eq!(
+                dreamvm_core_heap::term_cmp::map_get_general(read, dec_heap.root, f_neg_z, None)
+                    .unwrap(),
+                Some(RawWord::small(500))
+            );
+            assert_eq!(
+                dreamvm_core_heap::term_cmp::map_get_general(read, dec_heap.root, f_pos_z, None)
+                    .unwrap(),
+                Some(RawWord::small(600))
+            );
+        })
+        .unwrap();
+
+    // 2. MAJOR-2: Rank 3..=6 (`Ref`, `Export`, `Port`, `Pid`) deterministic map order vs OTP 29,
+    //    `[RefA, RefB, RefA]` duplicate-key rejection, and heap-address-independent `etf_term_eq_exact`!
+    let otp_rank3_to_6_det = eval_erl_hex(
+        "begin \
+            MkRef = fun(N, Cr, I0, I1, I2) -> \
+                NB = list_to_binary(N), NL = byte_size(NB), \
+                binary_to_term(<<131, 90, 3:16, 119, NL:8, NB/binary, Cr:32, I0:32, I1:32, I2:32>>) \
+            end, \
+            MkPort = fun(N, Cr, Id) -> \
+                NB = list_to_binary(N), NL = byte_size(NB), \
+                binary_to_term(<<131, 120, 119, NL:8, NB/binary, Id:64, Cr:32>>) \
+            end, \
+            MkPid = fun(N, Cr, Id, Ser) -> \
+                NB = list_to_binary(N), NL = byte_size(NB), \
+                binary_to_term(<<131, 88, 119, NL:8, NB/binary, Id:32, Ser:32, Cr:32>>) \
+            end, \
+            M = #{ \
+                MkRef(\"z@h\", 1, 1, 1, 1) => r1, \
+                MkRef(\"nonode@nohost\", 0, 5, 2, 1) => r2, \
+                MkRef(\"nonode@nohost\", 0, 1, 9, 1) => r3, \
+                MkRef(\"a@h\", 2, 9, 9, 9) => r4, \
+                (fun lists:seq/3) => e1, \
+                (fun lists:seq/2) => e2, \
+                (fun erlang:abs/1) => e3, \
+                MkPort(\"z@h\", 1, 10) => p1, \
+                MkPort(\"nonode@nohost\", 0, 20) => p2, \
+                MkPort(\"nonode@nohost\", 0, 5) => p3, \
+                MkPid(\"a@h\", 1, 9, 5) => pid1, \
+                MkPid(\"z@h\", 9, 1, 2) => pid2, \
+                MkPid(\"nonode@nohost\", 0, 3, 2) => pid3 \
+            }, \
+            term_to_binary(M, [deterministic]) \
+        end",
+    );
+
+    let (slab_r36, _) = decode_etf_v131_to_detached(
+        &otp_rank3_to_6_det,
+        &atoms,
+        &nodes,
+        &local_id,
+        EtfDecodeOpts::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        encode_etf_v131(
+            &slab_r36.as_turn_read(),
+            slab_r36.root,
+            &atoms,
+            &nodes,
+            &local_id,
+            EtfEncodeOpts {
+                deterministic: true
+            },
+        )
+        .unwrap(),
+        otp_rank3_to_6_det
+    );
+
+    owner
+        .with_heap_mut(|heap| {
+            let dec = decode_etf_v131_to_heap(
+                &otp_rank3_to_6_det,
+                heap,
+                &atoms,
+                &nodes,
+                &local_id,
+                EtfDecodeOpts::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                encode_etf_v131(
+                    heap,
+                    dec.root,
+                    &atoms,
+                    &nodes,
+                    &local_id,
+                    EtfEncodeOpts {
+                        deterministic: true
+                    },
+                )
+                .unwrap(),
+                otp_rank3_to_6_det
+            );
+
+            // Heap-address-independent `etf_term_eq_exact` on Ref-keyed maps allocated in reverse order!
+            let alloc_lref = |h: &mut dreamvm_core_heap::HeapMut<'_>, id0: u32, id2: u32| {
+                let hdr = RawWord(HeaderWord::new(HeaderSubtag::LocalRef, 0, u64::from(id2)).0);
+                let top = h.young_top;
+                h.young[top] = hdr;
+                h.young[top + 1] = RawWord(u64::from(id0));
+                h.young_top = top + 2;
+                RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+            };
+            let ra_1 = alloc_lref(heap, 10, 1);
+            let rb_1 = alloc_lref(heap, 20, 2);
+            let map1 = dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(
+                heap,
+                &[(ra_1, RawWord::small(1)), (rb_1, RawWord::small(2))],
+            )
+            .unwrap();
+
+            // Allocate in opposite heap order (`rb_2` at lower address than `ra_2`)!
+            let rb_2 = alloc_lref(heap, 20, 2);
+            let ra_2 = alloc_lref(heap, 10, 1);
+            let map2 = dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(
+                heap,
+                &[(rb_2, RawWord::small(2)), (ra_2, RawWord::small(1))],
+            )
+            .unwrap();
+            assert!(etf_term_eq_exact(heap, map1, map2));
+
+            // 3. MAJOR-3: Equal >=2-key maps in `etf_map_key_cmp` MUST return `Ordering::Equal`!
+            let m_eq_a = dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(
+                heap,
+                &[
+                    (RawWord::atom(z_atom), RawWord::small(1)),
+                    (RawWord::atom(a_atom), RawWord::small(2)),
+                ],
+            )
+            .unwrap();
+            let m_eq_b = dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(
+                heap,
+                &[
+                    (RawWord::atom(a_atom), RawWord::small(2)),
+                    (RawWord::atom(z_atom), RawWord::small(1)),
+                ],
+            )
+            .unwrap();
+            assert_ne!(m_eq_a, m_eq_b);
+            assert_eq!(
+                etf_map_key_cmp(heap, Some(&atoms), m_eq_a, m_eq_b),
+                core::cmp::Ordering::Equal
+            );
+        })
+        .unwrap();
+
+    // Non-adjacent duplicate `[RefA, RefB, RefA]`, `[ExportA, ExportB, ExportA]`, and
+    // `[#{a=>1,b=>2}, #{c=>3,d=>4}, #{b=>2,a=>1}]` in MAP_EXT MUST all fail with `BadArg`!
+    let make_ref_wire = |id0: u32| -> Vec<u8> {
+        let mut v = vec![TAG_NEWER_REFERENCE_EXT, 0, 3, TAG_SMALL_ATOM_UTF8_EXT, 3];
+        v.extend_from_slice(b"n@h");
+        v.extend_from_slice(&1u32.to_be_bytes());
+        v.extend_from_slice(&id0.to_be_bytes());
+        v.extend_from_slice(&0u32.to_be_bytes());
+        v.extend_from_slice(&0u32.to_be_bytes());
+        v
+    };
+    let mut dup_ref_map = vec![ETF_VERSION_MAGIC, TAG_MAP_EXT, 0, 0, 0, 3];
+    dup_ref_map.extend_from_slice(&make_ref_wire(11));
+    dup_ref_map.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, 1]);
+    dup_ref_map.extend_from_slice(&make_ref_wire(22));
+    dup_ref_map.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, 2]);
+    dup_ref_map.extend_from_slice(&make_ref_wire(11));
+    dup_ref_map.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, 3]);
+
+    let make_exp_wire = |fn_ch: u8| -> Vec<u8> {
+        vec![
+            TAG_EXPORT_EXT,
+            TAG_SMALL_ATOM_UTF8_EXT,
+            1,
+            b'm',
+            TAG_SMALL_ATOM_UTF8_EXT,
+            1,
+            fn_ch,
+            TAG_SMALL_INTEGER_EXT,
+            1,
+        ]
+    };
+    let mut dup_exp_map = vec![ETF_VERSION_MAGIC, TAG_MAP_EXT, 0, 0, 0, 3];
+    dup_exp_map.extend_from_slice(&make_exp_wire(b'f'));
+    dup_exp_map.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, 1]);
+    dup_exp_map.extend_from_slice(&make_exp_wire(b'g'));
+    dup_exp_map.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, 2]);
+    dup_exp_map.extend_from_slice(&make_exp_wire(b'f'));
+    dup_exp_map.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, 3]);
+
+    let make_2key_map_wire = |k1: u8, v1: u8, k2: u8, v2: u8| -> Vec<u8> {
+        vec![
+            TAG_MAP_EXT,
+            0,
+            0,
+            0,
+            2,
+            TAG_SMALL_ATOM_UTF8_EXT,
+            1,
+            k1,
+            TAG_SMALL_INTEGER_EXT,
+            v1,
+            TAG_SMALL_ATOM_UTF8_EXT,
+            1,
+            k2,
+            TAG_SMALL_INTEGER_EXT,
+            v2,
+        ]
+    };
+    let mut dup_nested_map = vec![ETF_VERSION_MAGIC, TAG_MAP_EXT, 0, 0, 0, 3];
+    dup_nested_map.extend_from_slice(&make_2key_map_wire(b'a', 1, b'b', 2));
+    dup_nested_map.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, 10]);
+    dup_nested_map.extend_from_slice(&make_2key_map_wire(b'c', 3, b'd', 4));
+    dup_nested_map.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, 20]);
+    dup_nested_map.extend_from_slice(&make_2key_map_wire(b'b', 2, b'a', 1));
+    dup_nested_map.extend_from_slice(&[TAG_SMALL_INTEGER_EXT, 30]);
+
+    for bad_wire in [&dup_ref_map, &dup_exp_map, &dup_nested_map] {
+        assert_eq!(
+            decode_etf_v131_to_detached(
+                bad_wire,
+                &atoms,
+                &nodes,
+                &local_id,
+                EtfDecodeOpts::default()
+            )
+            .err(),
+            Some(EtfDecodeErr::BadArg)
+        );
+        owner
+            .with_heap_mut(|heap| {
+                assert_eq!(
+                    decode_etf_v131_to_heap(
+                        bad_wire,
+                        heap,
+                        &atoms,
+                        &nodes,
+                        &local_id,
+                        EtfDecodeOpts::default()
+                    )
+                    .err(),
+                    Some(EtfDecodeErr::BadArg)
+                );
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn regression_atom_255_cap_unsplit_dist_ctrl_probe_bounds_rollback_and_safe_high_bit_ids() {
+    let _guard = ORIGIN_TEST_GATE.read().unwrap();
+    let atoms = AtomTable::with_bootstrap();
+    let nodes = NodeIdentityTable::new();
+    let local_id = VmIdentity::new(&atoms, "dream_safe@127.0.0.1", 7);
+    let ctx = EtfContext {
+        atoms: &atoms,
+        nodes: &nodes,
+        local_id: &local_id,
+    };
+
+    // 1. MINOR-1: MAX_ATOM_CHARACTERS = 255 on UTF-8, Latin-1 ATOM_EXT, and DIST_HEADER long_atoms
+    assert_eq!(MAX_ATOM_CHARACTERS, 255);
+    let utf8_255 = "å".repeat(255); // 510 UTF-8 bytes, 255 chars -> OK!
+    let mut ok_utf8_wire = vec![ETF_VERSION_MAGIC, TAG_ATOM_UTF8_EXT];
+    ok_utf8_wire.extend_from_slice(&(utf8_255.len() as u16).to_be_bytes());
+    ok_utf8_wire.extend_from_slice(utf8_255.as_bytes());
+    assert!(
+        decode_etf_v131_to_detached(
+            &ok_utf8_wire,
+            &atoms,
+            &nodes,
+            &local_id,
+            EtfDecodeOpts::default()
+        )
+        .is_ok()
+    );
+
+    let utf8_256 = "a".repeat(256); // 256 chars -> BadArg!
+    let mut bad_utf8_wire = vec![ETF_VERSION_MAGIC, TAG_ATOM_UTF8_EXT, 1, 0];
+    bad_utf8_wire.extend_from_slice(utf8_256.as_bytes());
+    assert_eq!(
+        decode_etf_v131_to_detached(
+            &bad_utf8_wire,
+            &atoms,
+            &nodes,
+            &local_id,
+            EtfDecodeOpts::default()
+        )
+        .err(),
+        Some(EtfDecodeErr::BadArg)
+    );
+
+    let mut bad_latin1_wire = vec![ETF_VERSION_MAGIC, TAG_ATOM_EXT, 1, 0];
+    bad_latin1_wire.extend_from_slice(&[b'x'; 256]);
+    assert_eq!(
+        decode_etf_v131_to_detached(
+            &bad_latin1_wire,
+            &atoms,
+            &nodes,
+            &local_id,
+            EtfDecodeOpts::default()
+        )
+        .err(),
+        Some(EtfDecodeErr::BadArg)
+    );
+
+    // DIST_HEADER `long_atoms`: 200-char (400-byte) UTF-8 succeeds; 256-char fails with BadArg!
+    let mut in_cache = InAtomCache::new();
+    let utf8_200 = "å".repeat(200);
+    let mut ok_dist_hdr = vec![1u8, 0x18, 0x00]; // n=1, nibble0=0x8 (new, cix_hi=0), nibble1=0x1 (long_atoms=true), cix_lo=0
+    ok_dist_hdr.extend_from_slice(&(utf8_200.len() as u16).to_be_bytes());
+    ok_dist_hdr.extend_from_slice(utf8_200.as_bytes());
+    assert!(decode_dist_atom_cache_section(&ok_dist_hdr, &atoms, &mut in_cache, false).is_ok());
+
+    let mut bad_dist_hdr = vec![1u8, 0x18, 0x01, 1, 0]; // cix=1, len=256
+    bad_dist_hdr.extend_from_slice(&[b'z'; 256]);
+    assert_eq!(
+        decode_dist_atom_cache_section(&bad_dist_hdr, &atoms, &mut in_cache, false).err(),
+        Some(EtfDecodeErr::BadArg)
+    );
+
+    // 2. MINOR-2: FragmentFramer never splits `ctrl` across `'E'` and `'F'` fragments!
+    let mut owner = RegionOwner::with_capacity(2048, 2048);
+    let (big_ctrl, big_pay) = owner
+        .with_heap_mut(|heap| {
+            let c_bin = alloc_binary_raw(heap, &[0x41; 320]);
+            let ctrl = heap.alloc_tuple2(RawWord::small(2), c_bin);
+            let pay = alloc_binary_raw(heap, &[0x42; 700]);
+            (ctrl, pay)
+        })
+        .unwrap()
+        .0;
+    let mut tiny_framer = FragmentFramer::with_fragment_size(256);
+    let frags = owner
+        .with_turn_read(big_ctrl, |read, _| {
+            tiny_framer
+                .encode_dist_frames(read, big_ctrl, Some(big_pay), ctx, EtfEncodeOpts::default())
+                .unwrap()
+        })
+        .unwrap();
+    assert!(frags.len() >= 2);
+    assert_eq!(frags[0][1], DIST_FRAG_HEADER_TAG);
+    // Verify the `'E'` frame alone contains the entire `ctrl` term without truncation!
+    {
+        let mut check_cache = InAtomCache::new();
+        let (attab, hdr_used) =
+            decode_dist_atom_cache_section(&frags[0][18..], &atoms, &mut check_cache, false)
+                .unwrap();
+        let first_body = &frags[0][18 + hdr_used..];
+        owner
+            .with_heap_mut(|heap| {
+                let (decoded_ctrl, _) = decode_dist_body_to_heap(
+                    first_body,
+                    &attab,
+                    false,
+                    heap,
+                    ctx,
+                    EtfDecodeOpts::default(),
+                )
+                .unwrap();
+                assert!(etf_term_eq_exact(heap, decoded_ctrl, big_ctrl));
+            })
+            .unwrap();
+    }
+
+    // 3. MINOR-3: `encode_etf_fast_probe` never mutates `out` on unsupported tag or short buffer!
+    let mut sentinel = [0xAAu8; 6];
+    let p_atom = encode_etf_fast_probe(RawWord::atom(ATOM_OK), &mut sentinel);
+    assert_eq!(p_atom.hi, 0);
+    assert_eq!(sentinel, [0xAAu8; 6]);
+
+    let p_short_i32 = encode_etf_fast_probe(RawWord::small(1_000), &mut sentinel[..5]);
+    assert_eq!(p_short_i32.hi, 0);
+    assert_eq!(sentinel, [0xAAu8; 6]);
+
+    let p_short_big = encode_etf_fast_probe(RawWord::small(SMALL_MAX), &mut sentinel);
+    assert_eq!(p_short_big.hi, 0);
+    assert_eq!(sentinel, [0xAAu8; 6]);
+
+    // 4. MINOR-4a: Mid-decode `Err` rolls back `HeapMut` (`young_top` & `overflow`) and `DetachedEtfSlab`!
+    let bad_4tuple_wire = [
+        ETF_VERSION_MAGIC,
+        TAG_SMALL_TUPLE_EXT,
+        4,
+        70,
+        0x3F,
+        0xF0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0, // 1.0 (allocates float!)
+        TAG_SMALL_TUPLE_EXT,
+        2,
+        TAG_SMALL_INTEGER_EXT,
+        1,
+        TAG_SMALL_INTEGER_EXT,
+        2, // {1, 2} (allocates tuple!)
+        109,
+        0,
+        0,
+        0,
+        5,
+        b'h',
+        b'e',
+        b'l',
+        b'l',
+        b'o', // <<"hello">> (allocates heap bin!)
+        TAG_MAP_EXT,
+        0,
+        0,
+        0,
+        2,
+        TAG_SMALL_INTEGER_EXT,
+        7,
+        TAG_SMALL_INTEGER_EXT,
+        1,
+        TAG_SMALL_INTEGER_EXT,
+        7,
+        TAG_SMALL_INTEGER_EXT,
+        2, // duplicate map key -> Err(BadArg)!
+    ];
+    let mut rb_owner = RegionOwner::with_capacity(4, 16); // tiny young so elements also spill into overflow!
+    rb_owner
+        .with_heap_mut(|heap| {
+            let pre_keep = heap.alloc_tuple2(RawWord::small(11), RawWord::small(22));
+            let top_before = heap.young_top;
+            let ov_before = heap.overflow.as_ref().map(|o| o.words.len());
+            assert_eq!(
+                decode_etf_v131_to_heap(
+                    &bad_4tuple_wire,
+                    heap,
+                    &atoms,
+                    &nodes,
+                    &local_id,
+                    EtfDecodeOpts::default(),
+                )
+                .err(),
+                Some(EtfDecodeErr::BadArg)
+            );
+            assert_eq!(heap.young_top, top_before);
+            assert_eq!(heap.overflow.as_ref().map(|o| o.words.len()), ov_before);
+            let _ = pre_keep;
+        })
+        .unwrap();
+
+    let mut slab = DetachedEtfSlab::new();
+    let ok_elem = [ETF_VERSION_MAGIC, TAG_SMALL_INTEGER_EXT, 99];
+    decode_etf_v131_to_detached_into(
+        &ok_elem,
+        &mut slab,
+        &atoms,
+        &nodes,
+        &local_id,
+        EtfDecodeOpts::default(),
+    )
+    .unwrap();
+    let slab_len_before = slab.words.len();
+    let slab_root_before = slab.root;
+    assert_eq!(
+        decode_etf_v131_to_detached_into(
+            &bad_4tuple_wire,
+            &mut slab,
+            &atoms,
+            &nodes,
+            &local_id,
+            EtfDecodeOpts::default(),
+        )
+        .err(),
+        Some(EtfDecodeErr::BadArg)
+    );
+    assert_eq!(slab.words.len(), slab_len_before);
+    assert_eq!(slab.root, slab_root_before);
+
+    // 5. MINOR-4b: `opts.safe == true` MUST NOT intern into `NodeIdentityTable` on high-bit local PID/Port!
+    let safe_opts = EtfDecodeOpts {
+        safe: true,
+        ..EtfDecodeOpts::default()
+    };
+    let node_bytes = local_id.node_name.as_bytes();
+    let mut high_bit_local_pid = vec![
+        ETF_VERSION_MAGIC,
+        TAG_NEW_PID_EXT,
+        TAG_SMALL_ATOM_UTF8_EXT,
+        node_bytes.len() as u8,
+    ];
+    high_bit_local_pid.extend_from_slice(node_bytes);
+    high_bit_local_pid.extend_from_slice(&1u32.to_be_bytes());
+    high_bit_local_pid.extend_from_slice(&0xFF00_0001u32.to_be_bytes()); // serial >> 24 != 0!
+    high_bit_local_pid.extend_from_slice(&local_id.creation.to_be_bytes());
+    assert_eq!(
+        decode_etf_v131_to_detached(&high_bit_local_pid, &atoms, &nodes, &local_id, safe_opts)
+            .err(),
+        Some(EtfDecodeErr::BadArg)
+    );
+    assert!(nodes.resolve(dreamvm_core_word::NodeSlot(0)).is_none());
+
+    let mut high_bit_local_port = vec![
+        ETF_VERSION_MAGIC,
+        TAG_V4_PORT_EXT,
+        TAG_SMALL_ATOM_UTF8_EXT,
+        node_bytes.len() as u8,
+    ];
+    high_bit_local_port.extend_from_slice(node_bytes);
+    high_bit_local_port.extend_from_slice(&(1u64 << 50).to_be_bytes()); // port_id >> 46 != 0!
+    high_bit_local_port.extend_from_slice(&local_id.creation.to_be_bytes());
+    assert_eq!(
+        decode_etf_v131_to_detached(&high_bit_local_port, &atoms, &nodes, &local_id, safe_opts)
+            .err(),
+        Some(EtfDecodeErr::BadArg)
+    );
+    assert!(nodes.resolve(dreamvm_core_word::NodeSlot(0)).is_none());
 }
