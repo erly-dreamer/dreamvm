@@ -32,6 +32,8 @@ use crate::beam_ops::{
     alloc_float_gc, alloc_tuple_gc, check_tagged_tuple, cmp_terms,
     dispatch_mfa_dynamic_with_kernel, dispatch_mfa_with_ic_kernel, eq_arith, eq_exact,
     eval_bif_site_with_kernel, eval_body_binop, eval_body_unop, eval_is_function2, eval_type_test,
+    exec_beam_bs_general, exec_beam_bs_get_binary, exec_beam_bs_get_fast_int, exec_beam_bs_get_pos,
+    exec_beam_bs_set_pos, exec_beam_bs_start_match, exec_beam_bs_test_tail,
     exec_call_fun_with_kernel, exec_catch_end, exec_get_map_elements, exec_has_map_fields,
     exec_make_fun3, exec_put_map, extract_symbolic_trace, extract_trace_class, raise_beam_error,
     raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16, read_reg16, tuple_arity_of,
@@ -114,6 +116,7 @@ pub fn run_turn_with_kernel(
 ) -> TurnOutcome {
     let mut pc = *env.pc as usize;
     let mut reds = *env.reductions_left;
+    let _ = env.module.note_warmup_call(pc as u32);
 
     loop {
         if reds == 0 {
@@ -723,11 +726,15 @@ pub fn run_turn_with_kernel(
                     saved_count: 0,
                 });
                 reds = reds.saturating_sub(1);
-                pc = insn.imm_u32() as usize;
+                let target_pc = insn.imm_u32();
+                let _ = env.module.note_warmup_call(target_pc);
+                pc = target_pc as usize;
             }
             x if x == Opcode::BCallOnly as u8 => {
                 reds = reds.saturating_sub(1);
-                pc = insn.imm_u32() as usize;
+                let target_pc = insn.imm_u32();
+                let _ = env.module.note_warmup_call(target_pc);
+                pc = target_pc as usize;
             }
             x if x == Opcode::BCallExt as u8 || x == Opcode::BCallExtOnly as u8 => {
                 let is_tail = x == Opcode::BCallExtOnly as u8;
@@ -763,7 +770,14 @@ pub fn run_turn_with_kernel(
                     } else if let Some((target_id, entry_pc)) =
                         cs.resolve_export(ext.mod_atom, ext.fun_atom, ext.arity)
                     {
-                        ic.populate(mod_ep, target_id, entry_pc);
+                        let rx_ptr = cs
+                            .get_by_id(target_id)
+                            .map(|m| {
+                                m.module_rx_entry_ptr
+                                    .load(core::sync::atomic::Ordering::Acquire)
+                            })
+                            .unwrap_or(0);
+                        ic.populate_with_rx(mod_ep, target_id, entry_pc, rx_ptr);
                         Some((target_id, entry_pc))
                     } else {
                         None
@@ -793,6 +807,7 @@ pub fn run_turn_with_kernel(
                         env.module = next_mod;
                         *env.active_mod_id = target_mod_id;
                     }
+                    let _ = env.module.note_warmup_call(entry_pc);
                     reds = reds.saturating_sub(1);
                     pc = entry_pc as usize;
                 } else {
@@ -1566,6 +1581,70 @@ pub fn run_turn_with_kernel(
             }
             x if x == Opcode::BNop as u8 => {
                 pc += 1;
+            }
+            x if x == Opcode::BBsStartMatch4 as u8 => {
+                match exec_beam_bs_start_match(
+                    env,
+                    pc,
+                    insn.reg_a16(),
+                    insn.op_b16(),
+                    insn.target_pc24(),
+                ) {
+                    Ok(next_pc) => pc = next_pc,
+                    Err(out) => return out,
+                }
+            }
+            x if x == Opcode::BBsGetPos as u8 => {
+                if !exec_beam_bs_get_pos(env, insn.reg_a16(), insn.op_b16()) {
+                    *env.pc = pc as u32;
+                    return TurnOutcome::fault(FAULT_BAD_BS_MATCH);
+                }
+                pc += 1;
+            }
+            x if x == Opcode::BBsSetPos as u8 => {
+                if !exec_beam_bs_set_pos(env, insn.op_b16(), insn.op_c16()) {
+                    *env.pc = pc as u32;
+                    return TurnOutcome::fault(FAULT_BAD_BS_MATCH);
+                }
+                pc += 1;
+            }
+            x if x == Opcode::BBsGetU8 as u8
+                || x == Opcode::BBsGetU16Be as u8
+                || x == Opcode::BBsGetU32Be as u8 =>
+            {
+                let width = if x == Opcode::BBsGetU8 as u8 {
+                    8
+                } else if x == Opcode::BBsGetU16Be as u8 {
+                    16
+                } else {
+                    32
+                };
+                pc = exec_beam_bs_get_fast_int(
+                    env,
+                    pc,
+                    insn.reg_a16(),
+                    insn.op_b16(),
+                    width,
+                    insn.target_pc24(),
+                );
+            }
+            x if x == Opcode::BBsTestTail as u8 => {
+                match exec_beam_bs_test_tail(env, pc, insn.imm_u32() as usize) {
+                    Ok(next_pc) => pc = next_pc,
+                    Err(out) => return out,
+                }
+            }
+            x if x == Opcode::BBsGetBinary as u8 => {
+                match exec_beam_bs_get_binary(env, pc, reds, insn.imm_u32() as usize) {
+                    Ok(next_pc) => pc = next_pc,
+                    Err(out) => return out,
+                }
+            }
+            x if x == Opcode::BBsGeneral as u8 => {
+                match exec_beam_bs_general(env, pc, reds, insn.imm_u32() as usize) {
+                    Ok(next_pc) => pc = next_pc,
+                    Err(out) => return out,
+                }
             }
             x if x == Opcode::BUnimplemented as u8 => {
                 *env.pc = pc as u32;

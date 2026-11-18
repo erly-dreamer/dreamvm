@@ -297,8 +297,25 @@ pub enum Opcode {
     BWaitTimeout = 0x8F,
     BTimeout = 0x90,
     BNop = 0x91,
+
+    // OTP 29 `.beam` zero-`ColdSlot` bit-syntax matching opcodes (`0x92..=0x9A`)
+    BBsStartMatch4 = 0x92,
+    BBsGetPos = 0x93,
+    BBsSetPos = 0x94,
+    BBsGetU8 = 0x95,
+    BBsGetU16Be = 0x96,
+    BBsGetU32Be = 0x97,
+    BBsGetBinary = 0x98,
+    BBsTestTail = 0x99,
+    BBsGeneral = 0x9A,
+
     BUnimplemented = 0x9F,
 }
+
+/// `pc24` sentinel on `BBsStartMatch4` indicating `no_fail` (type-verified bitstring input).
+pub const BS_START_PC24_NO_FAIL: u32 = 0xFF_FFFF;
+/// `pc24` sentinel on `BBsStartMatch4` indicating `resume` (zero-alloc existing `HDR_MATCH_CTX`).
+pub const BS_START_PC24_RESUME: u32 = 0xFF_FFFE;
 
 /// Flat 64-bit bytecode instruction word (`#[repr(transparent)] u64`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -638,21 +655,22 @@ impl Insn {
 // Exact-Size Inline-Cache Side-Tables (`ExportIC` = 24B, `MapKeyIC` = 24B, `BifIC` = 16B)
 // ============================================================================
 
-/// 24-byte cross-module export call inline cache (`mfa_packed`, `epoch`, `(mod_id << 32) | entry_pc`).
+/// 24-byte cross-module export call inline cache (`cached_epoch`, `target_rx_ptr`, `(mod_id << 32) | entry_pc`).
+/// Shared by both interpreter (`probe`) and Cranelift JIT (`target_rx_ptr` direct native call!).
 #[repr(C)]
 pub struct ExportIC {
-    pub mfa_packed: u64,
     pub cached_epoch: AtomicU64,
+    pub target_rx_ptr: AtomicU64,
     pub target_mod_and_pc: AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<ExportIC>() == 24);
 
 impl ExportIC {
-    pub const fn new(mfa_packed: u64) -> Self {
+    pub const fn new(_mfa_packed: u64) -> Self {
         Self {
-            mfa_packed,
             cached_epoch: AtomicU64::new(0),
+            target_rx_ptr: AtomicU64::new(0),
             target_mod_and_pc: AtomicU64::new(0),
         }
     }
@@ -668,10 +686,27 @@ impl ExportIC {
     }
 
     #[inline(always)]
+    pub fn probe_with_rx(&self, current_epoch: u64) -> Option<(u32, u32, u64)> {
+        if current_epoch != 0 && self.cached_epoch.load(Ordering::Acquire) == current_epoch {
+            let packed = self.target_mod_and_pc.load(Ordering::Relaxed);
+            let rx = self.target_rx_ptr.load(Ordering::Acquire);
+            Some(((packed >> 32) as u32, packed as u32, rx))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
     pub fn populate(&self, epoch: u64, mod_id: u32, entry_pc: u32) {
+        self.populate_with_rx(epoch, mod_id, entry_pc, 0);
+    }
+
+    #[inline(always)]
+    pub fn populate_with_rx(&self, epoch: u64, mod_id: u32, entry_pc: u32, rx_ptr: u64) {
         if epoch != 0 {
             let packed = ((mod_id as u64) << 32) | (entry_pc as u64);
             self.target_mod_and_pc.store(packed, Ordering::Relaxed);
+            self.target_rx_ptr.store(rx_ptr, Ordering::Release);
             self.cached_epoch.store(epoch, Ordering::Release);
         }
     }
@@ -945,7 +980,92 @@ pub struct MapOpDesc {
     pub entries: Box<[(Op16, u16, u32)], OriginAlloc<Code>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BsBinaryDesc {
+    pub fail_pc: u32,
+    pub ctx: Op16,
+    pub size: Op16,
+    pub unit: u8,
+    pub size_all: bool,
+    pub dst: Reg16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BsTailDesc {
+    pub fail_pc: u32,
+    pub ctx: Op16,
+    pub bits: u64,
+    pub unit: u32,
+    pub exact: bool,
+}
+
+pub enum BsGeneralOp {
+    Int {
+        ctx: Op16,
+        size_units: Op16,
+        unit: u8,
+        signed: bool,
+        little: bool,
+        dst: Reg16,
+    },
+    Skip {
+        ctx: Op16,
+        size_units: Op16,
+        unit: u32,
+    },
+    EqBits {
+        ctx: Op16,
+        bits: u64,
+        value: i64,
+    },
+    MatchString {
+        ctx: Op16,
+        bits: u32,
+        bytes: Box<[u8], OriginAlloc<Code>>,
+    },
+    NeverMatches,
+}
+
+pub struct BsGeneralDesc {
+    pub fail_pc: u32,
+    pub op: BsGeneralOp,
+}
+
+pub const JIT_WARMUP_THRESHOLD: u8 = 8;
+pub const JIT_STATE_COMPILING: u8 = 9;
+pub const JIT_STATE_READY: u8 = 10;
+pub const JIT_STATE_REFUSED: u8 = 0xFF;
+
+/// Lock-free per-function JIT warmup & tier-up slot (`08-cranelift-full-coverage-jit-spec.md` §4.1).
+#[repr(C)]
+pub struct FuncJitSlot {
+    /// `0..=7`: interpreter call count; `8`: warmup threshold reached; `9`: compiling; `10`: RX ready.
+    pub state: AtomicU8,
+    pub _pad: [u8; 7],
+    /// Non-zero native RX entry address once `state == JIT_STATE_READY` (`10`).
+    pub rx_entry_ptr: AtomicU64,
+}
+
+const _: () = assert!(core::mem::size_of::<FuncJitSlot>() == 16);
+
+impl Default for FuncJitSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FuncJitSlot {
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(0),
+            _pad: [0; 7],
+            rx_entry_ptr: AtomicU64::new(0),
+        }
+    }
+}
+
 /// Saved caller activation record indexing into `BeamHome::saved_words`.
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CallFrame {
     pub caller_mod_id: u32,
@@ -962,6 +1082,7 @@ pub enum CatchKind {
     StructuredTry = 1,
 }
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct CatchFrame {
     pub kind: CatchKind,
@@ -1084,6 +1205,12 @@ pub struct CodeModule {
     pub lambdas: Box<[LambdaDesc], OriginAlloc<Code>>,
     pub make_funs: Vec<MakeFunDesc, OriginAlloc<Code>>,
     pub map_ops: Vec<MapOpDesc, OriginAlloc<Code>>,
+    pub bs_binaries: Box<[BsBinaryDesc], OriginAlloc<Code>>,
+    pub bs_tails: Box<[BsTailDesc], OriginAlloc<Code>>,
+    pub bs_generals: Box<[BsGeneralDesc], OriginAlloc<Code>>,
+    pub func_jit_slots: Box<[FuncJitSlot], OriginAlloc<Code>>,
+    pub module_rx_entry_ptr: AtomicU64,
+    pub jit_keepalive: std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
     pub ic_count: usize,
 }
 
@@ -1146,7 +1273,79 @@ impl CodeModule {
             lambdas: alloc_code_slice(&[]),
             make_funs: Vec::new_in(OriginAlloc::new()),
             map_ops: Vec::new_in(OriginAlloc::new()),
+            bs_binaries: alloc_code_slice(&[]),
+            bs_tails: alloc_code_slice(&[]),
+            bs_generals: alloc_code_vec_with(0, |_| unreachable!()),
+            func_jit_slots: alloc_code_vec_with(1, |_| FuncJitSlot::new()),
+            module_rx_entry_ptr: AtomicU64::new(0),
+            jit_keepalive: std::sync::OnceLock::new(),
             ic_count,
+        }
+    }
+
+    #[inline]
+    pub fn func_slot_index_for_pc(&self, entry_pc: u32) -> Option<usize> {
+        if self.functions.is_empty() {
+            return (!self.func_jit_slots.is_empty()).then_some(0);
+        }
+        self.functions.iter().position(|f| f.entry_pc == entry_pc)
+    }
+
+    /// Lock-free `AtomicU8` warmup counter (`0..7 -> 8`): increments on interpreter function entry
+    /// and returns the updated state (`JIT_WARMUP_THRESHOLD == 8` when ready to claim compilation!).
+    #[inline]
+    pub fn note_warmup_call(&self, entry_pc: u32) -> u8 {
+        let Some(idx) = self.func_slot_index_for_pc(entry_pc) else {
+            return 0;
+        };
+        let slot = &self.func_jit_slots[idx];
+        let mut cur = slot.state.load(Ordering::Relaxed);
+        while cur < JIT_WARMUP_THRESHOLD {
+            match slot.state.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return cur + 1,
+                Err(actual) => cur = actual,
+            }
+        }
+        cur
+    }
+
+    /// Atomically claims compilation (`CAS(8 -> 9)`) for any function slot at `JIT_WARMUP_THRESHOLD`.
+    #[inline]
+    pub fn try_claim_warmup_compile(&self) -> bool {
+        if self.module_rx_entry_ptr.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        for slot in &*self.func_jit_slots {
+            if slot.state.load(Ordering::Acquire) == JIT_WARMUP_THRESHOLD
+                && slot
+                    .state
+                    .compare_exchange(
+                        JIT_WARMUP_THRESHOLD,
+                        JIT_STATE_COMPILING,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Publishes the sealed native RX entry pointer (`rx_ptr`) and pins `keepalive` inside `CodeModule`
+    /// so the RX mapping lives strictly as long as `Arc<CodeModule>`!
+    pub fn publish_jit_rx(&self, rx_ptr: u64, keepalive: Arc<dyn core::any::Any + Send + Sync>) {
+        let _ = self.jit_keepalive.set(keepalive);
+        self.module_rx_entry_ptr.store(rx_ptr, Ordering::Release);
+        for slot in &*self.func_jit_slots {
+            slot.rx_entry_ptr.store(rx_ptr, Ordering::Release);
+            slot.state.store(JIT_STATE_READY, Ordering::Release);
         }
     }
 
@@ -1219,6 +1418,7 @@ pub struct CodeServer {
     epoch: u64,
     slots: HashMap<u32, ModuleGenerationSlot>,
     modules_by_id: Vec<Option<Arc<CodeModule>>>,
+    mod_gen_epochs: Vec<AtomicU64>,
     pending_on_load_count: usize,
     global_lit_words: Vec<RawWord>,
     global_lit_arc: Arc<[RawWord]>,
@@ -1239,11 +1439,22 @@ impl CodeServer {
             epoch: 1,
             slots: HashMap::new(),
             modules_by_id: Vec::new(),
+            mod_gen_epochs: Vec::new(),
             pending_on_load_count: 0,
             global_lit_words,
             global_lit_arc,
             ets: dreamvm_core_heap::ets::EtsRegistry::new(),
         }
+    }
+
+    #[inline(always)]
+    pub fn mod_gen_epochs_slice(&self) -> &[AtomicU64] {
+        &self.mod_gen_epochs
+    }
+
+    #[inline(always)]
+    pub fn module_count_by_id(&self) -> usize {
+        self.modules_by_id.len()
     }
 
     #[inline(always)]
@@ -1411,9 +1622,11 @@ impl CodeServer {
 
         let arc_mod = Arc::new(module);
         self.modules_by_id.push(Some(Arc::clone(&arc_mod)));
+        self.mod_gen_epochs.push(AtomicU64::new(0));
         slot.pending = Some((mod_id, Arc::clone(&arc_mod)));
         slot.on_load_owner_pid = Some(owner_pid);
         self.pending_on_load_count += 1;
+        Self::sync_slot_gen_epochs(slot, &self.mod_gen_epochs);
         Ok((mod_id, arc_mod))
     }
 
@@ -1436,10 +1649,14 @@ impl CodeServer {
             prev_arc
                 .flags
                 .fetch_or(MODULE_FLAG_OLD_GEN, Ordering::AcqRel);
+            if let Some(ge) = self.mod_gen_epochs.get(prev_id as usize) {
+                ge.store(0, Ordering::Release);
+            }
             slot.old = Some((prev_id, prev_arc));
         }
         slot.curr = Some((pend_id, Arc::clone(&pend_arc)));
         slot.epoch.bump();
+        Self::sync_slot_gen_epochs(slot, &self.mod_gen_epochs);
         self.epoch = self.epoch.wrapping_add(1);
         Ok(pend_arc)
     }
@@ -1458,6 +1675,10 @@ impl CodeServer {
         if let Some(entry) = self.modules_by_id.get_mut(pend_id as usize) {
             *entry = None;
         }
+        if let Some(ge) = self.mod_gen_epochs.get(pend_id as usize) {
+            ge.store(0, Ordering::Release);
+        }
+        Self::sync_slot_gen_epochs(slot, &self.mod_gen_epochs);
         true
     }
 
@@ -1568,8 +1789,12 @@ impl CodeServer {
         prev_arc
             .flags
             .fetch_or(MODULE_FLAG_OLD_GEN, Ordering::AcqRel);
+        if let Some(ge) = self.mod_gen_epochs.get(prev_id as usize) {
+            ge.store(0, Ordering::Release);
+        }
         slot.old = Some((prev_id, prev_arc));
         slot.epoch.bump();
+        Self::sync_slot_gen_epochs(slot, &self.mod_gen_epochs);
         self.epoch = self.epoch.wrapping_add(1);
         Ok(true)
     }
@@ -1590,7 +1815,11 @@ impl CodeServer {
         if let Some(entry) = self.modules_by_id.get_mut(old_id as usize) {
             *entry = None;
         }
+        if let Some(ge) = self.mod_gen_epochs.get(old_id as usize) {
+            ge.store(0, Ordering::Release);
+        }
         slot.epoch.bump();
+        Self::sync_slot_gen_epochs(slot, &self.mod_gen_epochs);
         true
     }
 
@@ -1608,8 +1837,36 @@ impl CodeServer {
         if let Some(entry) = self.modules_by_id.get_mut(old_id as usize) {
             *entry = None;
         }
+        if let Some(ge) = self.mod_gen_epochs.get(old_id as usize) {
+            ge.store(0, Ordering::Release);
+        }
         slot.epoch.bump();
+        Self::sync_slot_gen_epochs(slot, &self.mod_gen_epochs);
         killed > 0
+    }
+
+    #[inline]
+    fn sync_slot_gen_epochs(slot: &ModuleGenerationSlot, gen_epochs: &[AtomicU64]) {
+        if let Some((old_id, _)) = slot.old.as_ref()
+            && let Some(ge) = gen_epochs.get(*old_id as usize)
+        {
+            ge.store(0, Ordering::Release);
+        }
+        if let Some((pend_id, _)) = slot.pending.as_ref()
+            && let Some(ge) = gen_epochs.get(*pend_id as usize)
+        {
+            ge.store(0, Ordering::Release);
+        }
+        if let Some((curr_id, _)) = slot.curr.as_ref()
+            && let Some(ge) = gen_epochs.get(*curr_id as usize)
+        {
+            let active_ep = if slot.pending.is_some() {
+                0
+            } else {
+                slot.epoch.get()
+            };
+            ge.store(active_ep, Ordering::Release);
+        }
     }
 
     fn relocate_module_literals(&mut self, module: &mut CodeModule, mod_id: u32) {

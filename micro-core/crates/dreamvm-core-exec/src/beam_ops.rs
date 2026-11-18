@@ -9,11 +9,17 @@ static NEXT_LOCAL_REF_ID: AtomicU64 = AtomicU64::new(1);
 use dreamvm_core_actor::{Actor, LocalTimerWheel, TurnOutcome, TurnOutcomeView};
 use dreamvm_core_bif::{BifErr, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt};
 use dreamvm_core_code::{
-    BifIC, BifSiteDesc, CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CodeModule,
-    CodeServer, ExportLookup, FAULT_UNCAUGHT_EXCEPTION, MapOpDesc, NO_FAIL_PC, NUM_F_REGS,
-    NUM_X_REGS, Op16, Opcode, Reg16, TypeTestKind,
+    BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsGeneralOp,
+    CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CodeModule, CodeServer,
+    ExportLookup, FAULT_BAD_BS_MATCH, FAULT_BAD_INSN, FAULT_UNCAUGHT_EXCEPTION, MapOpDesc,
+    NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS, Op16, Opcode, Reg16, TypeTestKind,
 };
 use dreamvm_core_heap::RegionOwner;
+use dreamvm_core_heap::binary::sub_bitstring_slice_raw;
+use dreamvm_core_heap::bs_match::{
+    bs_get_binary_bytes_raw, bs_get_u8_raw, bs_get_u16_be_raw, bs_get_u32_be_raw,
+    bs_start_match_raw,
+};
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
 use dreamvm_core_heap::hamt::{
     alloc_empty_hamt_raw, hamt_get_in_heap, hamt_insert_raw, map_put_raw,
@@ -132,13 +138,26 @@ pub fn eval_type_test(heap: &RegionOwner, kind: TypeTestKind, val: RawWord) -> b
                     TypeTestKind::Map => sub == HDR_FLATMAP || sub == HDR_HAMT_NODE,
                     TypeTestKind::Function => sub == HDR_CLOSURE,
                     TypeTestKind::Bitstr => {
-                        matches!(sub, HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN)
+                        matches!(
+                            sub,
+                            HDR_HEAP_BIN
+                                | HDR_REFC_BIN
+                                | HDR_SUB_BIN
+                                | dreamvm_core_word::HDR_MATCH_CTX
+                        )
                     }
                     TypeTestKind::Binary => match sub {
                         HDR_HEAP_BIN | HDR_REFC_BIN => true,
                         HDR_SUB_BIN => {
                             let (rem_len, _) = RawWord::sub_bin_rem_bits(hdr_w.0);
                             rem_len == 0
+                        }
+                        dreamvm_core_word::HDR_MATCH_CTX => {
+                            let s = read.space_slice(val.0);
+                            let idx = val.ptr_index();
+                            let bit_off = s.get(idx + 2).map(|w| w.0).unwrap_or(0);
+                            let bit_lim = s.get(idx + 3).map(|w| w.0).unwrap_or(0);
+                            (bit_lim.saturating_sub(bit_off) & 7) == 0
                         }
                         _ => false,
                     },
@@ -418,6 +437,30 @@ pub fn try_eval_core_bif_ic(
     bif_ic: Option<&BifIC>,
 ) -> Option<Result<RawWord, (BifErr, RawWord)>> {
     let atoms = env.atoms?;
+    // OTP 29 `beam_ssa_bsm` passes live `HDR_MATCH_CTX` (`t_bs_matchable`) directly to
+    // `byte_size/1`, `bit_size/1`, `is_binary/1`, and `is_bitstring/1` without `bs_get_tail`!
+    if arity == 1
+        && let Some(&arg0) = args_raw.first()
+        && let Some((_, bit_off, bit_lim)) = read_mctx_fields(env.heap, arg0)
+        && atoms.resolve(mod_atom).as_deref() == Some("erlang")
+        && let Some(fname) = atoms.resolve(fun_atom)
+    {
+        let rem_bits = bit_lim.saturating_sub(bit_off);
+        match fname.as_str() {
+            "byte_size" => return Some(Ok(RawWord::small(((rem_bits + 7) >> 3) as i64))),
+            "bit_size" => return Some(Ok(RawWord::small(rem_bits as i64))),
+            "is_bitstring" => return Some(Ok(RawWord::atom(ATOM_TRUE))),
+            "is_binary" => {
+                let b = if (rem_bits & 7) == 0 {
+                    ATOM_TRUE
+                } else {
+                    ATOM_FALSE
+                };
+                return Some(Ok(RawWord::atom(b)));
+            }
+            _ => {}
+        }
+    }
     let slot = if let Some(ic) = bif_ic {
         match ic.probe_slot() {
             Some(cached) => cached?,
@@ -698,6 +741,10 @@ fn eval_erlang_op_bif(
             Ok(RawWord::small(count as i64))
         }
         ("byte_size", 1) => {
+            if let Some((_, bit_off, bit_lim)) = read_mctx_fields(env.heap, a0) {
+                let rem = bit_lim.saturating_sub(bit_off);
+                return Ok(RawWord::small(((rem + 7) >> 3) as i64));
+            }
             let Some((res, _)) = env
                 .heap
                 .with_heap_mut(|h| dreamvm_core_heap::binary::binary_byte_size_raw(h, a0))
@@ -893,6 +940,11 @@ fn eval_bit_size(heap: &RegionOwner, bin: RawWord) -> Option<RawWord> {
                 let bytes = s.get(idx + 3)?.0 as i64;
                 let (rem, _) = RawWord::sub_bin_rem_bits(hdr);
                 Some(RawWord::small(bytes * 8 + (rem as i64)))
+            }
+            dreamvm_core_word::HDR_MATCH_CTX => {
+                let bit_off = s.get(idx + 2)?.0;
+                let bit_lim = s.get(idx + 3)?.0;
+                Some(RawWord::small(bit_lim.saturating_sub(bit_off) as i64))
             }
             _ => None,
         }
@@ -1935,6 +1987,441 @@ pub fn exec_has_map_fields(
 }
 
 const _: fn(&mut dreamvm_core_heap::HeapMut<'_>) -> RawWord = alloc_empty_hamt_raw;
+
+// ============================================================================
+// OTP 29 Zero-`ColdSlot` Bit-Syntax Matching Execution (`BBsStartMatch4..=BBsGeneral`)
+// ============================================================================
+
+#[inline]
+pub fn read_mctx_fields(heap: &RegionOwner, mctx: RawWord) -> Option<(RawWord, u64, u64)> {
+    if mctx.tag() != TAG_BOXED {
+        return None;
+    }
+    let idx = mctx.ptr_index();
+    let slice = match mctx.ptr_space() {
+        SPACE_YOUNG => heap.young.get(..heap.young_top)?,
+        dreamvm_core_word::SPACE_OLD => heap.old.as_slice(),
+        _ => return None,
+    };
+    let mc = slice.get(idx..)?.first_chunk::<4>()?;
+    if mc[0].0 != dreamvm_core_word::HDR_MATCH_CTX {
+        return None;
+    }
+    Some((mc[1], mc[2].0, mc[3].0))
+}
+
+#[inline]
+pub fn write_mctx_bit_offset(heap: &mut RegionOwner, mctx: RawWord, new_bit_off: u64) -> bool {
+    if mctx.tag() != TAG_BOXED {
+        return false;
+    }
+    let idx = mctx.ptr_index();
+    match mctx.ptr_space() {
+        SPACE_YOUNG => {
+            let Some(slot) = heap.young.get_mut(idx + 2) else {
+                return false;
+            };
+            *slot = RawWord(new_bit_off);
+            true
+        }
+        dreamvm_core_word::SPACE_OLD => {
+            let Some(slot) = heap.old.get_mut(idx + 2) else {
+                return false;
+            };
+            *slot = RawWord(new_bit_off);
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn exec_beam_bs_start_match(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    dst: Reg16,
+    src_op: Op16,
+    pc24: u32,
+) -> Result<usize, TurnOutcome> {
+    let src = read_op16(env.regs, env.saved_words, env.module, src_op);
+    if pc24 == BS_START_PC24_RESUME {
+        if read_mctx_fields(env.heap, src).is_none() {
+            return Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH));
+        }
+        write_reg16(env.regs, env.saved_words, dst, src);
+        return Ok(pc + 1);
+    }
+    match env.heap.with_heap_mut(|h| bs_start_match_raw(h, src)) {
+        Some((Ok(mc), ov)) => {
+            write_reg16(env.regs, env.saved_words, dst, mc);
+            if ov.is_some() {
+                gc_turn_roots(env, ov.as_ref(), 8);
+            }
+            Ok(pc + 1)
+        }
+        _ => {
+            if pc24 == BS_START_PC24_NO_FAIL {
+                Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH))
+            } else {
+                Ok(pc24 as usize)
+            }
+        }
+    }
+}
+
+pub fn exec_beam_bs_get_pos(env: &mut InterpTurnEnv<'_, '_>, dst: Reg16, ctx_op: Op16) -> bool {
+    let mctx = read_op16(env.regs, env.saved_words, env.module, ctx_op);
+    let Some((_, bit_off, _)) = read_mctx_fields(env.heap, mctx) else {
+        return false;
+    };
+    write_reg16(
+        env.regs,
+        env.saved_words,
+        dst,
+        RawWord::small(bit_off as i64),
+    );
+    true
+}
+
+pub fn exec_beam_bs_set_pos(env: &mut InterpTurnEnv<'_, '_>, ctx_op: Op16, pos_op: Op16) -> bool {
+    let mctx = read_op16(env.regs, env.saved_words, env.module, ctx_op);
+    let pos = read_op16(env.regs, env.saved_words, env.module, pos_op);
+    let Some(bit_off) = pos.as_small().filter(|&v| v >= 0) else {
+        return false;
+    };
+    write_mctx_bit_offset(env.heap, mctx, bit_off as u64)
+}
+
+pub fn exec_beam_bs_get_fast_int(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    dst: Reg16,
+    ctx_op: Op16,
+    width_bits: u32,
+    fail_pc: u32,
+) -> usize {
+    let mctx = read_op16(env.regs, env.saved_words, env.module, ctx_op);
+    let res = env.heap.with_heap_mut(|h| match width_bits {
+        8 => bs_get_u8_raw(h, mctx),
+        16 => bs_get_u16_be_raw(h, mctx),
+        _ => bs_get_u32_be_raw(h, mctx),
+    });
+    match res {
+        Some((Ok(val), _)) => {
+            write_reg16(env.regs, env.saved_words, dst, val);
+            pc + 1
+        }
+        _ => fail_pc as usize,
+    }
+}
+
+pub fn exec_beam_bs_test_tail(
+    env: &InterpTurnEnv<'_, '_>,
+    pc: usize,
+    desc_idx: usize,
+) -> Result<usize, TurnOutcome> {
+    let Some(&desc) = env.module.bs_tails.get(desc_idx) else {
+        return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+    };
+    let mctx = read_op16(env.regs, env.saved_words, env.module, desc.ctx);
+    let Some((_, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
+        return Ok(desc.fail_pc as usize);
+    };
+    let rem = bit_lim.saturating_sub(bit_off);
+    let ok = if desc.exact {
+        rem == desc.bits
+    } else {
+        rem >= desc.bits && ((rem - desc.bits) % (desc.unit.max(1) as u64) == 0)
+    };
+    Ok(if ok { pc + 1 } else { desc.fail_pc as usize })
+}
+
+pub fn exec_beam_bs_get_binary(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    desc_idx: usize,
+) -> Result<usize, TurnOutcome> {
+    let Some(&desc) = env.module.bs_binaries.get(desc_idx) else {
+        return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+    };
+    let mctx = read_op16(env.regs, env.saved_words, env.module, desc.ctx);
+    let Some((orig, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
+        return if desc.fail_pc != NO_FAIL_PC {
+            Ok(desc.fail_pc as usize)
+        } else {
+            Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH))
+        };
+    };
+    let rem = bit_lim.saturating_sub(bit_off);
+    let bits_needed = if desc.size_all {
+        if desc.unit > 1 && (rem % (desc.unit as u64)) != 0 {
+            return Ok(desc.fail_pc as usize);
+        }
+        rem
+    } else {
+        let sz_w = read_op16(env.regs, env.saved_words, env.module, desc.size);
+        let Some(sz) = sz_w.as_small() else {
+            return if desc.fail_pc != NO_FAIL_PC {
+                Ok(desc.fail_pc as usize)
+            } else {
+                raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG))
+            };
+        };
+        if sz < 0 {
+            return if desc.fail_pc != NO_FAIL_PC {
+                Ok(desc.fail_pc as usize)
+            } else {
+                raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG))
+            };
+        }
+        let Some(bits) = (sz as u64).checked_mul(desc.unit as u64) else {
+            return Ok(desc.fail_pc as usize);
+        };
+        if rem < bits {
+            return Ok(desc.fail_pc as usize);
+        }
+        bits
+    };
+
+    if (bits_needed & 7) == 0 {
+        let byte_len = (bits_needed >> 3) as usize;
+        match env
+            .heap
+            .with_heap_mut(|h| bs_get_binary_bytes_raw(h, mctx, byte_len))
+        {
+            Some((Ok(sub), ov)) => {
+                write_reg16(env.regs, env.saved_words, desc.dst, sub);
+                if ov.is_some() {
+                    gc_turn_roots(env, ov.as_ref(), 8);
+                }
+                Ok(pc + 1)
+            }
+            _ => Ok(desc.fail_pc as usize),
+        }
+    } else {
+        match env.heap.with_heap_mut(|h| {
+            sub_bitstring_slice_raw(h, orig, bit_off as usize, bits_needed as usize)
+        }) {
+            Some((Ok(sub), ov)) => {
+                let _ = write_mctx_bit_offset(env.heap, mctx, bit_off + bits_needed);
+                write_reg16(env.regs, env.saved_words, desc.dst, sub);
+                if ov.is_some() {
+                    gc_turn_roots(env, ov.as_ref(), 8);
+                }
+                Ok(pc + 1)
+            }
+            _ => {
+                if desc.fail_pc != NO_FAIL_PC {
+                    Ok(desc.fail_pc as usize)
+                } else {
+                    Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH))
+                }
+            }
+        }
+    }
+}
+
+pub fn exec_beam_bs_general(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    desc_idx: usize,
+) -> Result<usize, TurnOutcome> {
+    let Some(desc) = env.module.bs_generals.get(desc_idx) else {
+        return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+    };
+    let fail_pc = desc.fail_pc;
+    match &desc.op {
+        BsGeneralOp::NeverMatches => Ok(fail_pc as usize),
+        BsGeneralOp::Skip {
+            ctx,
+            size_units,
+            unit,
+        } => {
+            let mctx = read_op16(env.regs, env.saved_words, env.module, *ctx);
+            let sz_w = read_op16(env.regs, env.saved_words, env.module, *size_units);
+            let Some((_, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
+                return Ok(fail_pc as usize);
+            };
+            let Some(sz) = sz_w.as_small() else {
+                return if fail_pc != NO_FAIL_PC {
+                    Ok(fail_pc as usize)
+                } else {
+                    raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG))
+                };
+            };
+            if sz < 0 {
+                return Ok(fail_pc as usize);
+            }
+            let Some(skip_bits) = (sz as u64).checked_mul(*unit as u64) else {
+                return Ok(fail_pc as usize);
+            };
+            if bit_lim.saturating_sub(bit_off) < skip_bits {
+                return Ok(fail_pc as usize);
+            }
+            let _ = write_mctx_bit_offset(env.heap, mctx, bit_off + skip_bits);
+            Ok(pc + 1)
+        }
+        BsGeneralOp::Int {
+            ctx,
+            size_units,
+            unit,
+            signed,
+            little,
+            dst,
+        } => {
+            let mctx = read_op16(env.regs, env.saved_words, env.module, *ctx);
+            let sz_w = read_op16(env.regs, env.saved_words, env.module, *size_units);
+            let Some((orig, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
+                return Ok(fail_pc as usize);
+            };
+            let Some(sz) = sz_w.as_small() else {
+                return if fail_pc != NO_FAIL_PC {
+                    Ok(fail_pc as usize)
+                } else {
+                    raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG))
+                };
+            };
+            if sz < 0 {
+                return Ok(fail_pc as usize);
+            }
+            let Some(nbits) = (sz as u64).checked_mul(*unit as u64) else {
+                return Ok(fail_pc as usize);
+            };
+            if bit_lim.saturating_sub(bit_off) < nbits {
+                return Ok(fail_pc as usize);
+            }
+            if nbits == 0 {
+                write_reg16(env.regs, env.saved_words, *dst, RawWord::small(0));
+                return Ok(pc + 1);
+            }
+            if nbits > 60 {
+                return Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH));
+            }
+            let Some(raw_bits) = read_n_bits(env.heap, orig, bit_off as usize, nbits as usize)
+            else {
+                return Ok(fail_pc as usize);
+            };
+            let ordered_u64 = if *little && (nbits & 7) == 0 {
+                let nbytes = (nbits >> 3) as usize;
+                let mut acc = 0u64;
+                for b_idx in 0..nbytes {
+                    let b = (raw_bits >> ((nbytes - 1 - b_idx) * 8)) & 0xFF;
+                    acc |= b << (b_idx * 8);
+                }
+                acc
+            } else {
+                raw_bits
+            };
+            let final_i64 = if *signed {
+                let shift = 64 - nbits;
+                ((ordered_u64 << shift) as i64) >> shift
+            } else {
+                ordered_u64 as i64
+            };
+            let Some(val_w) = RawWord::try_from_i64(final_i64) else {
+                return Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH));
+            };
+            let _ = write_mctx_bit_offset(env.heap, mctx, bit_off + nbits);
+            write_reg16(env.regs, env.saved_words, *dst, val_w);
+            Ok(pc + 1)
+        }
+        BsGeneralOp::EqBits { ctx, bits, value } => {
+            let mctx = read_op16(env.regs, env.saved_words, env.module, *ctx);
+            let Some((orig, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
+                return Ok(fail_pc as usize);
+            };
+            if bit_lim.saturating_sub(bit_off) < *bits || *bits > 64 {
+                return Ok(fail_pc as usize);
+            }
+            if *bits == 0 {
+                return Ok(if *value == 0 {
+                    pc + 1
+                } else {
+                    fail_pc as usize
+                });
+            }
+            let Some(got) = read_n_bits(env.heap, orig, bit_off as usize, *bits as usize) else {
+                return Ok(fail_pc as usize);
+            };
+            let mask = if *bits == 64 {
+                u64::MAX
+            } else {
+                (1u64 << *bits) - 1
+            };
+            if got == ((*value as u64) & mask) {
+                let _ = write_mctx_bit_offset(env.heap, mctx, bit_off + *bits);
+                Ok(pc + 1)
+            } else {
+                Ok(fail_pc as usize)
+            }
+        }
+        BsGeneralOp::MatchString { ctx, bits, bytes } => {
+            let mctx = read_op16(env.regs, env.saved_words, env.module, *ctx);
+            let Some((orig, bit_off, bit_lim)) = read_mctx_fields(env.heap, mctx) else {
+                return Ok(fail_pc as usize);
+            };
+            let nbits = *bits as u64;
+            if bit_lim.saturating_sub(bit_off) < nbits {
+                return Ok(fail_pc as usize);
+            }
+            for k in 0..(*bits as usize) {
+                let Some(actual_bit) = read_n_bits(env.heap, orig, (bit_off as usize) + k, 1)
+                else {
+                    return Ok(fail_pc as usize);
+                };
+                let exp_bit = ((bytes[k >> 3] >> (7 - (k & 7))) & 1) as u64;
+                if actual_bit != exp_bit {
+                    return Ok(fail_pc as usize);
+                }
+            }
+            let _ = write_mctx_bit_offset(env.heap, mctx, bit_off + nbits);
+            Ok(pc + 1)
+        }
+    }
+}
+
+fn read_n_bits(heap: &RegionOwner, orig: RawWord, bit_pos: usize, bit_count: usize) -> Option<u64> {
+    heap.with_turn_read(orig, |read, _| {
+        let s = read.space_slice(orig.0);
+        let idx = orig.ptr_index();
+        let hdr = s.get(idx)?.0;
+        let mut acc = 0u64;
+        match hdr & HDR_SUBTAG_MASK {
+            HDR_REFC_BIN => {
+                let total_len = RawWord::header_payload(hdr);
+                let bin_id = s.get(idx + 1)?.0 as u32;
+                let slice = read.bins().get_slice(bin_id, total_len)?;
+                for k in 0..bit_count {
+                    let abs = bit_pos + k;
+                    let byte = *slice.get(abs >> 3)?;
+                    let bit = (byte >> (7 - (abs & 7))) & 1;
+                    acc = (acc << 1) | (bit as u64);
+                }
+                Some(acc)
+            }
+            HDR_HEAP_BIN => {
+                let total_len = RawWord::header_payload(hdr);
+                if bit_pos.checked_add(bit_count)? > total_len.saturating_mul(8) {
+                    return None;
+                }
+                let data_words = total_len.div_ceil(8);
+                let words = s.get(idx + 1..idx + 1 + data_words)?;
+                for k in 0..bit_count {
+                    let abs = bit_pos + k;
+                    let byte_idx = abs >> 3;
+                    let w = words.get(byte_idx >> 3)?.0;
+                    let byte = ((w >> ((byte_idx & 7) * 8)) & 0xFF) as u8;
+                    let bit = (byte >> (7 - (abs & 7))) & 1;
+                    acc = (acc << 1) | (bit as u64);
+                }
+                Some(acc)
+            }
+            _ => None,
+        }
+    })
+    .flatten()
+}
 
 /// Result of executing an exported `.beam` function to completion on a standalone `Actor`.
 pub enum BeamExecResult {

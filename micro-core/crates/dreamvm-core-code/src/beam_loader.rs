@@ -27,10 +27,11 @@ use erly_beam_format::{BeamError, ParsedBeam};
 use erly_etf::{BigInt, Sign, Term};
 
 use crate::{
-    BifIC, BifSiteDesc, CodeModule, ExportIC, ExtCallDesc, FunctionDesc, Insn, JumpTableDesc,
-    LambdaDesc, MakeFunDesc, MapKeyIC, MapOpDesc, NO_FAIL_PC, NO_FAIL_PC24, NUM_F_REGS, NUM_X_REGS,
-    Op16, Opcode, RecvMarkerTable, Reg16, TaggedTupleDesc, TupleBuildDesc, TypeTestKind,
-    UpdateRecordDesc, alloc_code_slice, alloc_code_vec_with,
+    BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsBinaryDesc, BsGeneralDesc,
+    BsGeneralOp, BsTailDesc, CodeModule, ExportIC, ExtCallDesc, FuncJitSlot, FunctionDesc, Insn,
+    JumpTableDesc, LambdaDesc, MakeFunDesc, MapKeyIC, MapOpDesc, NO_FAIL_PC, NO_FAIL_PC24,
+    NUM_F_REGS, NUM_X_REGS, Op16, Opcode, RecvMarkerTable, Reg16, TaggedTupleDesc, TupleBuildDesc,
+    TypeTestKind, UpdateRecordDesc, alloc_code_slice, alloc_code_vec_with,
 };
 
 const FLATMAP_LITERAL_LIMIT: usize = 32;
@@ -185,6 +186,15 @@ fn insn_word_count(insn: &DisasmInsn) -> Result<usize, BeamLoadError> {
             let dealloc = extract_u32(insn.args.get(1), "apply_last", "dealloc")?;
             Ok(if dealloc > 0 { 2 } else { 1 })
         }
+        "bs_match" => {
+            let Some(Operand::List(items)) = insn.args.get(2) else {
+                return Err(BeamLoadError::MalformedOperand {
+                    op: "bs_match",
+                    detail: "expected command list",
+                });
+            };
+            count_bs_match_commands(items)
+        }
         _ => Ok(1),
     }
 }
@@ -210,6 +220,9 @@ struct LowerCtx<'a> {
     update_records: Vec<UpdateRecordDesc>,
     make_funs: Vec<MakeFunDesc>,
     map_ops: Vec<MapOpDesc>,
+    bs_binaries: Vec<BsBinaryDesc>,
+    bs_tails: Vec<BsTailDesc>,
+    bs_generals: Vec<BsGeneralDesc>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -235,6 +248,9 @@ impl<'a> LowerCtx<'a> {
             update_records: Vec::new(),
             make_funs: Vec::new(),
             map_ops: Vec::new(),
+            bs_binaries: Vec::new(),
+            bs_tails: Vec::new(),
+            bs_generals: Vec::new(),
         }
     }
 
@@ -260,6 +276,9 @@ impl<'a> LowerCtx<'a> {
         let mut mo = Vec::with_capacity_in(self.map_ops.len(), OriginAlloc::new());
         mo.extend(self.map_ops);
 
+        let mut bgen = Vec::with_capacity_in(self.bs_generals.len(), OriginAlloc::new());
+        bgen.extend(self.bs_generals);
+
         let export_ics = alloc_code_vec_with(self.export_ic_mfas.len(), |i| {
             ExportIC::new(self.export_ic_mfas[i])
         });
@@ -268,6 +287,8 @@ impl<'a> LowerCtx<'a> {
         let ic_count = self.map_key_ic_atoms.len();
         let map_key_ics =
             alloc_code_vec_with(ic_count, |i| MapKeyIC::new(self.map_key_ic_atoms[i]));
+        let slot_len = functions.len().max(1);
+        let func_jit_slots = alloc_code_vec_with(slot_len, |_| FuncJitSlot::new());
 
         CodeModule {
             name_atom: self.mod_atom,
@@ -292,6 +313,12 @@ impl<'a> LowerCtx<'a> {
             lambdas: alloc_code_slice(&lambdas),
             make_funs: mf,
             map_ops: mo,
+            bs_binaries: alloc_code_slice(&self.bs_binaries),
+            bs_tails: alloc_code_slice(&self.bs_tails),
+            bs_generals: bgen.into_boxed_slice(),
+            func_jit_slots,
+            module_rx_entry_ptr: core::sync::atomic::AtomicU64::new(0),
+            jit_keepalive: std::sync::OnceLock::new(),
             ic_count,
         }
     }
@@ -423,6 +450,12 @@ impl<'a> LowerCtx<'a> {
                 Ok(Op16::y_reg(y))
             }
             Operand::TypedReg { reg, .. } => self.lower_operand_ref(reg, op_name),
+            Operand::U(u) => {
+                let v = i64::try_from(*u).map_err(|_| BeamLoadError::UnsupportedBigIntLiteral)?;
+                let raw =
+                    RawWord::try_from_i64(v).ok_or(BeamLoadError::UnsupportedBigIntLiteral)?;
+                self.intern_root_word(raw)
+            }
             Operand::Integer(v) => {
                 let raw =
                     RawWord::try_from_i64(*v).ok_or(BeamLoadError::UnsupportedBigIntLiteral)?;
@@ -1536,6 +1569,229 @@ impl<'a> LowerCtx<'a> {
                     .push(Insn::pack_ri32(Opcode::BFnegate, dst, src, fail_pc));
             }
 
+            // --- Zero-`ColdSlot` OTP 29 Bit-Syntax Matching (`bs_start_match*`, `bs_match`, `bs_get_*`) ---
+            "bs_start_match3" | "bs_start_match4" => {
+                let pc24 = match args.first() {
+                    Some(Operand::Label(lbl)) => {
+                        let resolved = self.resolve_label(*lbl)?;
+                        if resolved == NO_FAIL_PC {
+                            BS_START_PC24_NO_FAIL
+                        } else {
+                            resolved
+                        }
+                    }
+                    Some(Operand::Atom(Some(a))) if a.as_str() == "resume" => BS_START_PC24_RESUME,
+                    Some(Operand::Atom(Some(a))) if a.as_str() == "no_fail" => {
+                        BS_START_PC24_NO_FAIL
+                    }
+                    _ => {
+                        return Err(BeamLoadError::MalformedOperand {
+                            op,
+                            detail: "expected Label, resume, or no_fail",
+                        });
+                    }
+                };
+                let src_idx = if op == "bs_start_match3" { 1 } else { 2 };
+                let src = self.lower_src_op(args.get(src_idx), op)?;
+                let dst = self.lower_dst_reg(args.get(3), op)?;
+                self.insns.push(Insn::pack_ab_pc24(
+                    Opcode::BBsStartMatch4,
+                    dst.0,
+                    src.0,
+                    pc24,
+                ));
+            }
+
+            "bs_get_position" => {
+                let ctx = self.lower_src_op(args.first(), op)?;
+                let dst = self.lower_dst_reg(args.get(1), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BBsGetPos, 0, dst.0, ctx.0, 0));
+            }
+
+            "bs_set_position" => {
+                let ctx = self.lower_src_op(args.first(), op)?;
+                let pos = self.lower_src_op(args.get(1), op)?;
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BBsSetPos, 0, 0, ctx.0, pos.0));
+            }
+
+            "bs_get_tail" => {
+                let ctx = self.lower_src_op(args.first(), op)?;
+                let dst = self.lower_dst_reg(args.get(1), op)?;
+                let desc_idx = self.bs_binaries.len() as u32;
+                self.bs_binaries.push(BsBinaryDesc {
+                    fail_pc: NO_FAIL_PC,
+                    ctx,
+                    size: Op16::small_imm14(0),
+                    unit: 1,
+                    size_all: true,
+                    dst,
+                });
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BBsGetBinary, 0, dst.0, desc_idx));
+            }
+
+            "bs_test_tail2" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let ctx = self.lower_src_op(args.get(1), op)?;
+                match args.get(2) {
+                    Some(Operand::U(bits)) => {
+                        let desc_idx = self.bs_tails.len() as u32;
+                        self.bs_tails.push(BsTailDesc {
+                            fail_pc,
+                            ctx,
+                            bits: *bits,
+                            unit: 1,
+                            exact: true,
+                        });
+                        self.insns
+                            .push(Insn::pack_ri32(Opcode::BBsTestTail, 0, ctx.0, desc_idx));
+                    }
+                    Some(Operand::UOverflow(_)) => {
+                        self.emit_bs_never_matches(fail_pc);
+                    }
+                    _ => {
+                        return Err(BeamLoadError::MalformedOperand {
+                            op,
+                            detail: "expected U bit count",
+                        });
+                    }
+                }
+            }
+
+            "bs_get_integer2" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let ctx = self.lower_src_op(args.get(1), op)?;
+                let unit = extract_u32(args.get(4), op, "unit")?;
+                let (signed, little) = parse_bs_flags(args.get(5), op)?;
+                let dst = self.lower_dst_reg(args.get(6), op)?;
+                if let Some(static_units) = try_extract_u64(args.get(3))
+                    && let Some(total_bits) = static_units.checked_mul(unit as u64)
+                    && !signed
+                    && !little
+                    && matches!(total_bits, 8 | 16 | 32)
+                    && fail_pc < 0xFF_FFFE
+                {
+                    let fast_op = match total_bits {
+                        8 => Opcode::BBsGetU8,
+                        16 => Opcode::BBsGetU16Be,
+                        _ => Opcode::BBsGetU32Be,
+                    };
+                    self.insns
+                        .push(Insn::pack_ab_pc24(fast_op, dst.0, ctx.0, fail_pc));
+                } else if matches!(args.get(3), Some(Operand::UOverflow(_))) {
+                    self.emit_bs_never_matches(fail_pc);
+                } else {
+                    let size_units = self.lower_src_op(args.get(3), op)?;
+                    let desc_idx = self.bs_generals.len() as u32;
+                    self.bs_generals.push(BsGeneralDesc {
+                        fail_pc,
+                        op: BsGeneralOp::Int {
+                            ctx,
+                            size_units,
+                            unit: unit.min(255) as u8,
+                            signed,
+                            little,
+                            dst,
+                        },
+                    });
+                    self.insns
+                        .push(Insn::pack_ri32(Opcode::BBsGeneral, 0, 0, desc_idx));
+                }
+            }
+
+            "bs_get_binary2" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let ctx = self.lower_src_op(args.get(1), op)?;
+                let unit = extract_u32(args.get(4), op, "unit")?.min(255) as u8;
+                let dst = self.lower_dst_reg(args.get(6), op)?;
+                if matches!(args.get(3), Some(Operand::UOverflow(_))) {
+                    self.emit_bs_never_matches(fail_pc);
+                } else {
+                    let (size, size_all) = match args.get(3) {
+                        Some(Operand::Atom(Some(a))) if a.as_str() == "all" => {
+                            (Op16::small_imm14(0), true)
+                        }
+                        _ => (self.lower_src_op(args.get(3), op)?, false),
+                    };
+                    let desc_idx = self.bs_binaries.len() as u32;
+                    self.bs_binaries.push(BsBinaryDesc {
+                        fail_pc,
+                        ctx,
+                        size,
+                        unit,
+                        size_all,
+                        dst,
+                    });
+                    self.insns
+                        .push(Insn::pack_ri32(Opcode::BBsGetBinary, 0, dst.0, desc_idx));
+                }
+            }
+
+            "bs_skip_bits2" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let ctx = self.lower_src_op(args.get(1), op)?;
+                let unit = extract_u32(args.get(3), op, "unit")?;
+                if matches!(args.get(2), Some(Operand::UOverflow(_))) {
+                    self.emit_bs_never_matches(fail_pc);
+                } else {
+                    let size_units = self.lower_src_op(args.get(2), op)?;
+                    let desc_idx = self.bs_generals.len() as u32;
+                    self.bs_generals.push(BsGeneralDesc {
+                        fail_pc,
+                        op: BsGeneralOp::Skip {
+                            ctx,
+                            size_units,
+                            unit,
+                        },
+                    });
+                    self.insns
+                        .push(Insn::pack_ri32(Opcode::BBsGeneral, 0, 0, desc_idx));
+                }
+            }
+
+            "bs_match_string" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let ctx = self.lower_src_op(args.get(1), op)?;
+                let bits = extract_u32(args.get(2), op, "bits")?;
+                let Some(Operand::String(bytes)) = args.get(3) else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected String",
+                    });
+                };
+                let desc_idx = self.bs_generals.len() as u32;
+                self.bs_generals.push(BsGeneralDesc {
+                    fail_pc,
+                    op: BsGeneralOp::MatchString {
+                        ctx,
+                        bits,
+                        bytes: alloc_code_slice(bytes),
+                    },
+                });
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BBsGeneral, 0, 0, desc_idx));
+            }
+
+            "bs_match" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let ctx = self.lower_src_op(args.get(1), op)?;
+                let Some(Operand::List(items)) = args.get(2) else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected command list",
+                    });
+                };
+                self.lower_bs_match_list(fail_pc, ctx, items)?;
+            }
+
             _ => {
                 self.insns.push(Insn::pack_ri32(
                     Opcode::BUnimplemented,
@@ -1543,6 +1799,284 @@ impl<'a> LowerCtx<'a> {
                     0,
                     insn.op.num as u32,
                 ));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_bs_never_matches(&mut self, fail_pc: u32) {
+        let desc_idx = self.bs_generals.len() as u32;
+        self.bs_generals.push(BsGeneralDesc {
+            fail_pc,
+            op: BsGeneralOp::NeverMatches,
+        });
+        self.insns
+            .push(Insn::pack_ri32(Opcode::BBsGeneral, 0, 0, desc_idx));
+    }
+
+    fn lower_bs_match_list(
+        &mut self,
+        fail_pc: u32,
+        ctx: Op16,
+        items: &[Operand],
+    ) -> Result<(), BeamLoadError> {
+        if items.is_empty() {
+            self.insns.push(Insn::pack_rrr(Opcode::BNop, 0, 0, 0, 0));
+            return Ok(());
+        }
+        let mut i = 0usize;
+        while i < items.len() {
+            let Some(Operand::Atom(Some(sel_atom))) = items.get(i) else {
+                return Err(BeamLoadError::MalformedOperand {
+                    op: "bs_match",
+                    detail: "expected atom command selector",
+                });
+            };
+            i += 1;
+            match sel_atom.as_str() {
+                "ensure_at_least" => {
+                    let unit = extract_u32(items.get(i + 1), "bs_match", "unit")?.max(1);
+                    match items.get(i) {
+                        Some(Operand::U(size)) => {
+                            let desc_idx = self.bs_tails.len() as u32;
+                            self.bs_tails.push(BsTailDesc {
+                                fail_pc,
+                                ctx,
+                                bits: *size,
+                                unit,
+                                exact: false,
+                            });
+                            self.insns.push(Insn::pack_ri32(
+                                Opcode::BBsTestTail,
+                                0,
+                                ctx.0,
+                                desc_idx,
+                            ));
+                        }
+                        Some(Operand::UOverflow(_)) => self.emit_bs_never_matches(fail_pc),
+                        _ => {
+                            return Err(BeamLoadError::MalformedOperand {
+                                op: "bs_match",
+                                detail: "ensure_at_least size",
+                            });
+                        }
+                    }
+                    i += 2;
+                }
+                "ensure_exactly" => {
+                    match items.get(i) {
+                        Some(Operand::U(stride)) => {
+                            let desc_idx = self.bs_tails.len() as u32;
+                            self.bs_tails.push(BsTailDesc {
+                                fail_pc,
+                                ctx,
+                                bits: *stride,
+                                unit: 1,
+                                exact: true,
+                            });
+                            self.insns.push(Insn::pack_ri32(
+                                Opcode::BBsTestTail,
+                                0,
+                                ctx.0,
+                                desc_idx,
+                            ));
+                        }
+                        Some(Operand::UOverflow(_)) => self.emit_bs_never_matches(fail_pc),
+                        _ => {
+                            return Err(BeamLoadError::MalformedOperand {
+                                op: "bs_match",
+                                detail: "ensure_exactly stride",
+                            });
+                        }
+                    }
+                    i += 1;
+                }
+                "integer" => {
+                    let (signed, little) = parse_bs_flags(items.get(i + 1), "bs_match")?;
+                    let unit = extract_u32(items.get(i + 3), "bs_match", "unit")?;
+                    let dst = self.lower_dst_reg(items.get(i + 4), "bs_match")?;
+                    if let Some(sz) = try_extract_u64(items.get(i + 2))
+                        && let Some(total_bits) = sz.checked_mul(unit as u64)
+                    {
+                        if !signed
+                            && !little
+                            && matches!(total_bits, 8 | 16 | 32)
+                            && fail_pc < 0xFF_FFFE
+                        {
+                            let fast_op = match total_bits {
+                                8 => Opcode::BBsGetU8,
+                                16 => Opcode::BBsGetU16Be,
+                                _ => Opcode::BBsGetU32Be,
+                            };
+                            self.insns
+                                .push(Insn::pack_ab_pc24(fast_op, dst.0, ctx.0, fail_pc));
+                        } else if let Ok(bits_i64) = i64::try_from(total_bits)
+                            && let Some(raw) = RawWord::try_from_i64(bits_i64)
+                        {
+                            let size_op = self.intern_root_word(raw)?;
+                            let desc_idx = self.bs_generals.len() as u32;
+                            self.bs_generals.push(BsGeneralDesc {
+                                fail_pc,
+                                op: BsGeneralOp::Int {
+                                    ctx,
+                                    size_units: size_op,
+                                    unit: 1,
+                                    signed,
+                                    little,
+                                    dst,
+                                },
+                            });
+                            self.insns
+                                .push(Insn::pack_ri32(Opcode::BBsGeneral, 0, 0, desc_idx));
+                        } else {
+                            self.emit_bs_never_matches(fail_pc);
+                        }
+                    } else {
+                        self.emit_bs_never_matches(fail_pc);
+                    }
+                    i += 5;
+                }
+                "binary" => {
+                    let unit = extract_u32(items.get(i + 3), "bs_match", "unit")?.min(255) as u8;
+                    let dst = self.lower_dst_reg(items.get(i + 4), "bs_match")?;
+                    match items.get(i + 2) {
+                        Some(Operand::Atom(Some(a))) if a.as_str() == "all" => {
+                            let desc_idx = self.bs_binaries.len() as u32;
+                            self.bs_binaries.push(BsBinaryDesc {
+                                fail_pc,
+                                ctx,
+                                size: Op16::small_imm14(0),
+                                unit,
+                                size_all: true,
+                                dst,
+                            });
+                            self.insns.push(Insn::pack_ri32(
+                                Opcode::BBsGetBinary,
+                                0,
+                                dst.0,
+                                desc_idx,
+                            ));
+                        }
+                        Some(Operand::UOverflow(_)) => self.emit_bs_never_matches(fail_pc),
+                        Some(sz_arg) => {
+                            let size = self.lower_operand_ref(sz_arg, "bs_match")?;
+                            let desc_idx = self.bs_binaries.len() as u32;
+                            self.bs_binaries.push(BsBinaryDesc {
+                                fail_pc,
+                                ctx,
+                                size,
+                                unit,
+                                size_all: false,
+                                dst,
+                            });
+                            self.insns.push(Insn::pack_ri32(
+                                Opcode::BBsGetBinary,
+                                0,
+                                dst.0,
+                                desc_idx,
+                            ));
+                        }
+                        None => {
+                            return Err(BeamLoadError::MalformedOperand {
+                                op: "bs_match",
+                                detail: "binary size",
+                            });
+                        }
+                    }
+                    i += 5;
+                }
+                "=:=" => {
+                    let val = match items.get(i + 2) {
+                        Some(Operand::Integer(v)) => *v,
+                        Some(Operand::U(u)) => *u as i64,
+                        _ => {
+                            return Err(BeamLoadError::MalformedOperand {
+                                op: "bs_match",
+                                detail: "=:= value",
+                            });
+                        }
+                    };
+                    match items.get(i + 1) {
+                        Some(Operand::U(bits)) => {
+                            let desc_idx = self.bs_generals.len() as u32;
+                            self.bs_generals.push(BsGeneralDesc {
+                                fail_pc,
+                                op: BsGeneralOp::EqBits {
+                                    ctx,
+                                    bits: *bits,
+                                    value: val,
+                                },
+                            });
+                            self.insns
+                                .push(Insn::pack_ri32(Opcode::BBsGeneral, 0, 0, desc_idx));
+                        }
+                        Some(Operand::UOverflow(_)) => self.emit_bs_never_matches(fail_pc),
+                        _ => {
+                            return Err(BeamLoadError::MalformedOperand {
+                                op: "bs_match",
+                                detail: "=:= bits",
+                            });
+                        }
+                    }
+                    i += 3;
+                }
+                "skip" => {
+                    match items.get(i) {
+                        Some(Operand::U(stride)) => {
+                            if let Ok(s_i64) = i64::try_from(*stride)
+                                && let Some(raw) = RawWord::try_from_i64(s_i64)
+                            {
+                                let size_units = self.intern_root_word(raw)?;
+                                let desc_idx = self.bs_generals.len() as u32;
+                                self.bs_generals.push(BsGeneralDesc {
+                                    fail_pc,
+                                    op: BsGeneralOp::Skip {
+                                        ctx,
+                                        size_units,
+                                        unit: 1,
+                                    },
+                                });
+                                self.insns.push(Insn::pack_ri32(
+                                    Opcode::BBsGeneral,
+                                    0,
+                                    0,
+                                    desc_idx,
+                                ));
+                            } else {
+                                self.emit_bs_never_matches(fail_pc);
+                            }
+                        }
+                        Some(Operand::UOverflow(_)) => self.emit_bs_never_matches(fail_pc),
+                        _ => {
+                            return Err(BeamLoadError::MalformedOperand {
+                                op: "bs_match",
+                                detail: "skip stride",
+                            });
+                        }
+                    }
+                    i += 1;
+                }
+                "get_tail" => {
+                    let dst = self.lower_dst_reg(items.get(i + 2), "bs_match")?;
+                    let desc_idx = self.bs_binaries.len() as u32;
+                    self.bs_binaries.push(BsBinaryDesc {
+                        fail_pc: NO_FAIL_PC,
+                        ctx,
+                        size: Op16::small_imm14(0),
+                        unit: 1,
+                        size_all: true,
+                        dst,
+                    });
+                    self.insns
+                        .push(Insn::pack_ri32(Opcode::BBsGetBinary, 0, dst.0, desc_idx));
+                    i += 3;
+                }
+                _ => {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op: "bs_match",
+                        detail: "unsupported bs_match command",
+                    });
+                }
             }
         }
         Ok(())
@@ -1889,6 +2423,87 @@ fn extract_alloc_words(arg: Option<&Operand>, op: &'static str) -> Result<u32, B
             op,
             detail: "expected U or AllocList",
         }),
+    }
+}
+
+fn count_bs_match_commands(items: &[Operand]) -> Result<usize, BeamLoadError> {
+    if items.is_empty() {
+        return Ok(1);
+    }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < items.len() {
+        let Some(Operand::Atom(Some(sel))) = items.get(i) else {
+            return Err(BeamLoadError::MalformedOperand {
+                op: "bs_match",
+                detail: "expected atom command selector",
+            });
+        };
+        let step = match sel.as_str() {
+            "ensure_at_least" => 3,
+            "ensure_exactly" | "skip" => 2,
+            "integer" | "binary" => 6,
+            "=:=" | "get_tail" | "utf8" | "utf16" | "utf32" => 4,
+            _ => {
+                return Err(BeamLoadError::MalformedOperand {
+                    op: "bs_match",
+                    detail: "unknown bs_match command selector",
+                });
+            }
+        };
+        if i + step > items.len() {
+            return Err(BeamLoadError::MalformedOperand {
+                op: "bs_match",
+                detail: "truncated bs_match command list",
+            });
+        }
+        i += step;
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn parse_bs_flags(arg: Option<&Operand>, op: &'static str) -> Result<(bool, bool), BeamLoadError> {
+    let mut signed = false;
+    let mut little = false;
+    match arg {
+        Some(Operand::Atom(None)) => {}
+        Some(Operand::U(bits)) => {
+            // Raw BSF_LITTLE = 2, BSF_SIGNED = 4, BSF_NATIVE = 16
+            little = (bits & 2) != 0 || ((bits & 16) != 0 && cfg!(target_endian = "little"));
+            signed = (bits & 4) != 0;
+        }
+        Some(Operand::Literal {
+            value: Term::List { elements, .. },
+            ..
+        }) => {
+            for elem in elements {
+                if let Term::Atom(a) = elem {
+                    match a.as_str() {
+                        "signed" => signed = true,
+                        "little" => little = true,
+                        "native" if cfg!(target_endian = "little") => little = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Some(Operand::Literal { .. }) => {}
+        _ => {
+            return Err(BeamLoadError::MalformedOperand {
+                op,
+                detail: "expected bs_flags list, nil, or U",
+            });
+        }
+    }
+    Ok((signed, little))
+}
+
+fn try_extract_u64(arg: Option<&Operand>) -> Option<u64> {
+    match arg {
+        Some(Operand::U(u)) => Some(*u),
+        Some(Operand::Integer(v)) if *v >= 0 => Some(*v as u64),
+        _ => None,
     }
 }
 

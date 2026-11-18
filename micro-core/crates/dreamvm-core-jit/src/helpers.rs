@@ -8,20 +8,25 @@ use dreamvm_core_actor::{
     ActorColdExec, ActorHot, ExecutionHome, LocalTimerWheel, OutboundMsg, TurnKind, TurnOutcome,
 };
 use dreamvm_core_code::{
-    CALL_FRAME_BEAM_MARKER, CallFrame, CatchFrame, CatchKind, CodeModule, CodeServer,
-    FAULT_BAD_ARITH, FAULT_BAD_CALL_FRAME, FAULT_BAD_INSN, FAULT_BAD_JUMP_TABLE, FAULT_BAD_MAP_GET,
-    FAULT_UNIMPLEMENTED_BEAM_OP, Insn, NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS, Opcode, Reg16,
-    TypeTestKind,
+    CALL_FRAME_BEAM_MARKER, CallFrame, CatchFrame, CatchKind, CodeModule, CodeServer, ExportIC,
+    ExportLookup, FAULT_BAD_ARITH, FAULT_BAD_BS_MATCH, FAULT_BAD_CALL_FRAME, FAULT_BAD_INSN,
+    FAULT_BAD_JUMP_TABLE, FAULT_BAD_MAP_GET, FAULT_UNIMPLEMENTED_BEAM_OP, Insn, NO_FAIL_PC,
+    NUM_F_REGS, NUM_X_REGS, Opcode, Reg16, TypeTestKind, pack_on_load_trap_payload,
 };
 use dreamvm_core_exec::beam_ops::{
     alloc_float_gc, alloc_tuple_gc, cmp_terms, dispatch_mfa_dynamic, dispatch_mfa_with_ic,
     eq_arith, eq_exact, eval_bif_site, eval_body_binop, eval_body_unop, eval_is_function2,
-    eval_type_test, exec_call_fun, exec_catch_end, exec_get_map_elements, exec_has_map_fields,
-    exec_make_fun3, exec_put_map, extract_symbolic_trace, extract_trace_class, raise_beam_error,
-    raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16, tuple_arity_of,
-    unpack_proper_list, write_reg16,
+    eval_type_test, exec_beam_bs_general, exec_beam_bs_get_binary, exec_beam_bs_get_fast_int,
+    exec_beam_bs_get_pos, exec_beam_bs_set_pos, exec_beam_bs_start_match, exec_beam_bs_test_tail,
+    exec_call_fun, exec_catch_end, exec_get_map_elements, exec_has_map_fields, exec_make_fun3,
+    exec_put_map, extract_symbolic_trace, extract_trace_class, raise_beam_error, raise_or_unwind,
+    read_exact_f64, read_num_as_f64, read_op16, tuple_arity_of, unpack_proper_list, write_reg16,
 };
 use dreamvm_core_exec::interp::{InterpTurnEnv, gc_turn_roots};
+use dreamvm_core_heap::bs_match::{
+    bs_get_binary_bytes_raw, bs_get_u8_raw, bs_get_u16_be_raw, bs_get_u32_be_raw,
+    bs_start_match_raw, bs_test_tail_raw,
+};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADMATCH, ATOM_BADRECORD, ATOM_CASE_CLAUSE, ATOM_ERROR,
     ATOM_FUNCTION_CLAUSE, ATOM_IF_CLAUSE, ATOM_INFINITY, ATOM_TRY_CLAUSE, AtomTable,
@@ -104,6 +109,7 @@ pub struct JitHelperTable {
     pub select_jump: JitHelperFn,
     pub raise_clause: JitHelperFn,
     pub exec_complex: JitHelperFn,
+    pub cache_refc_bin: JitHelperFn,
 }
 
 pub static JIT_HELPERS: JitHelperTable = JitHelperTable {
@@ -119,6 +125,37 @@ pub static JIT_HELPERS: JitHelperTable = JitHelperTable {
     select_jump: rt_select_jump,
     raise_clause: rt_raise_clause,
     exec_complex: rt_exec_complex,
+    cache_refc_bin: rt_cache_refc_bin,
+};
+
+/// 16-byte per-module pointer pair enabling zero-callout `JitTurnCtx` switching across
+/// direct native-to-native `ExportIC` calls (`mod_views_ptr + (target_mod_id << 4)`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct JitModView {
+    pub root_lits_ptr: *const RawWord,
+    pub export_ics_ptr: *const ExportIC,
+}
+
+const _: () = assert!(core::mem::size_of::<JitModView>() == 16);
+
+const CALL_FRAME_SLACK: usize = 32;
+const CATCH_FRAME_SLACK: usize = 16;
+
+const DUMMY_CALL_FRAME: CallFrame = CallFrame {
+    caller_mod_id: 0,
+    ret_pc: 0,
+    saved_base: 0,
+    ret_dst: CALL_FRAME_BEAM_MARKER,
+    saved_count: 0,
+};
+
+const DUMMY_CATCH_FRAME: CatchFrame = CatchFrame {
+    kind: CatchKind::LegacyCatch,
+    mod_id: 0,
+    handler_pc: 0,
+    call_depth: 0,
+    y_stack_depth: 0,
 };
 
 pub struct JitRustEnv<'turn, 'code> {
@@ -134,7 +171,7 @@ pub struct JitRustEnv<'turn, 'code> {
 }
 
 /// Turn-local context passed in `rsi` (`arg1`) to Cranelift-compiled native functions.
-/// All machine-code-visible fields sit in the `#[repr(C)]` prefix (`0x00..0x68`).
+/// All machine-code-visible fields sit in the `#[repr(C)]` prefix.
 #[repr(C)]
 pub struct JitTurnCtx<'turn, 'code> {
     /// `[0] = young_base`, `[1] = old_base`, `[2] = lit_base`, `[3] = young_base`.
@@ -145,16 +182,54 @@ pub struct JitTurnCtx<'turn, 'code> {
     pub x_ext_ptr: *mut RawWord,
     pub ic_table_ptr: *mut u32,
     pub root_lits_ptr: *const RawWord,
+    pub export_ics_ptr: *const ExportIC,
+    pub mod_epochs_ptr: *const core::sync::atomic::AtomicU64,
+    pub mod_epochs_len: usize,
+    pub mod_views_ptr: *const JitModView,
+    pub mod_views_len: usize,
+    pub call_frames_ptr: *mut CallFrame,
+    pub catch_frames_ptr: *mut CatchFrame,
     pub helpers_ptr: *const JitHelperTable,
     pub exit_kind: u64,
     pub exit_payload: u64,
     pub call_depth: u32,
-    pub _pad: u32,
+    pub call_frames_cap: u32,
+    pub catch_depth: u32,
+    pub catch_frames_cap: u32,
+    pub active_mod_id: u32,
+    pub native_floor_depth: u32,
+    pub native_call_depth: u32,
+    pub has_code_server: u32,
+    pub cached_refc_bin_id: u64,
+    pub cached_refc_ptr: *const u8,
+    pub cached_refc_len: usize,
+    pub native_ext_calls: u64,
+    mod_views_storage: Vec<JitModView>,
     pub rust_env: JitRustEnv<'turn, 'code>,
 }
 
 impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
     pub fn new(rust_env: JitRustEnv<'turn, 'code>) -> Self {
+        let mut mod_views_storage = Vec::new();
+        if let Some(cs) = rust_env.code_server {
+            let count = cs.module_count_by_id();
+            mod_views_storage.reserve(count);
+            for id in 0..count {
+                if let Some(m) = cs.get_by_id(id as u32) {
+                    mod_views_storage.push(JitModView {
+                        root_lits_ptr: m.root_literals.as_ptr(),
+                        export_ics_ptr: m.export_ics.as_ptr(),
+                    });
+                } else {
+                    mod_views_storage.push(JitModView {
+                        root_lits_ptr: core::ptr::null(),
+                        export_ics_ptr: core::ptr::null(),
+                    });
+                }
+            }
+        }
+        let init_mod_id = rust_env.active_mod_id;
+        let has_cs = u32::from(rust_env.code_server.is_some());
         let mut ctx = Self {
             space_ptrs: [core::ptr::null(); 4],
             y_stack_ptr: core::ptr::null_mut(),
@@ -162,32 +237,123 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             x_ext_ptr: core::ptr::null_mut(),
             ic_table_ptr: core::ptr::null_mut(),
             root_lits_ptr: core::ptr::null(),
+            export_ics_ptr: core::ptr::null(),
+            mod_epochs_ptr: core::ptr::null(),
+            mod_epochs_len: 0,
+            mod_views_ptr: core::ptr::null(),
+            mod_views_len: 0,
+            call_frames_ptr: core::ptr::null_mut(),
+            catch_frames_ptr: core::ptr::null_mut(),
             helpers_ptr: &raw const JIT_HELPERS,
             exit_kind: 0,
             exit_payload: 0,
             call_depth: 0,
-            _pad: 0,
+            call_frames_cap: 0,
+            catch_depth: 0,
+            catch_frames_cap: 0,
+            active_mod_id: init_mod_id,
+            native_floor_depth: 0,
+            native_call_depth: 0,
+            has_code_server: has_cs,
+            cached_refc_bin_id: u64::MAX,
+            cached_refc_ptr: core::ptr::null(),
+            cached_refc_len: 0,
+            native_ext_calls: 0,
+            mod_views_storage,
             rust_env,
         };
+        if let ExecutionHome::Beam(beam) = &ctx.rust_env.exec.home {
+            ctx.call_depth = beam.call_frames.len() as u32;
+            ctx.catch_depth = beam.catch_frames.len() as u32;
+        }
         ctx.refresh_raw_views();
         ctx
     }
 
-    /// Re-derives all raw base pointers from `self.rust_env.exec` so Stacked/Tree Borrows
-    /// always keep fresh `SharedRW` tags above `self.rust_env.exec` across helper returns!
+    /// Commits native-side `active_mod_id`, `call_depth`, `catch_depth`, `y_top`, and `young_top`
+    /// back into safe `BeamHome` `Vec` lengths before running any Rust helper or exiting the turn.
+    #[inline]
+    pub fn sync_native_depths_into_exec(&mut self, actor: &ActorHot) {
+        self.rust_env.active_mod_id = self.active_mod_id;
+        if let Some(cs) = self.rust_env.code_server
+            && let Some(m) = cs.get_by_id(self.active_mod_id)
+        {
+            self.rust_env.module = m;
+        }
+        self.rust_env.exec.heap.young_top = actor.young_top as usize;
+        if let ExecutionHome::Beam(beam) = &mut self.rust_env.exec.home {
+            beam.active_mod_id = self.active_mod_id;
+            beam.call_frames.truncate(self.call_depth as usize);
+            beam.catch_frames.truncate(self.catch_depth as usize);
+            beam.saved_words
+                .resize(actor.y_top as usize, RawWord::nil());
+        }
+    }
+
+    /// Re-derives all raw base pointers from `self.rust_env.exec` (pre-extending initialized
+    /// `call_frames` and `catch_frames` slack) so Stacked/Tree Borrows always keep fresh
+    /// `SharedRW` tags above `self.rust_env.exec` across helper returns!
     #[inline]
     pub fn refresh_raw_views(&mut self) {
+        if let Some(cs) = self.rust_env.code_server {
+            if let Some(m) = cs.get_by_id(self.active_mod_id) {
+                self.rust_env.module = m;
+            }
+            let epochs = cs.mod_gen_epochs_slice();
+            self.mod_epochs_ptr = epochs.as_ptr();
+            self.mod_epochs_len = epochs.len();
+        } else {
+            self.mod_epochs_ptr = core::ptr::null();
+            self.mod_epochs_len = 0;
+        }
+        self.mod_views_ptr = self.mod_views_storage.as_ptr();
+        self.mod_views_len = self.mod_views_storage.len();
+
         let young_ptr = self.rust_env.exec.heap.young.as_mut_ptr().cast_const();
         let old_ptr = self.rust_env.exec.heap.old.as_ptr();
         let lit_ptr = self.rust_env.exec.heap.lit.as_ptr();
         self.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
         self.x_ext_ptr = self.rust_env.exec.x_ext.as_mut_ptr();
         self.root_lits_ptr = self.rust_env.module.root_literals.as_ptr();
+        self.export_ics_ptr = self.rust_env.module.export_ics.as_ptr();
+
+        // Refresh cached `RefcBin` slice pointer in case `bins` compacted during Minor GC!
+        if self.cached_refc_bin_id != u64::MAX {
+            if let Some(slice) = self
+                .rust_env
+                .exec
+                .heap
+                .bins
+                .get_slice(self.cached_refc_bin_id as u32, self.cached_refc_len)
+            {
+                self.cached_refc_ptr = slice.as_ptr();
+            } else {
+                self.cached_refc_bin_id = u64::MAX;
+                self.cached_refc_ptr = core::ptr::null();
+                self.cached_refc_len = 0;
+            }
+        }
+
         if let ExecutionHome::Beam(beam) = &mut self.rust_env.exec.home {
+            let cd = (self.call_depth as usize).min(beam.call_frames.len());
+            beam.call_frames.truncate(cd);
+            beam.call_frames
+                .resize(cd + CALL_FRAME_SLACK, DUMMY_CALL_FRAME);
+            self.call_depth = cd as u32;
+            self.call_frames_cap = (cd + CALL_FRAME_SLACK) as u32;
+            self.call_frames_ptr = beam.call_frames.as_mut_ptr();
+
+            let khd = (self.catch_depth as usize).min(beam.catch_frames.len());
+            beam.catch_frames.truncate(khd);
+            beam.catch_frames
+                .resize(khd + CATCH_FRAME_SLACK, DUMMY_CATCH_FRAME);
+            self.catch_depth = khd as u32;
+            self.catch_frames_cap = (khd + CATCH_FRAME_SLACK) as u32;
+            self.catch_frames_ptr = beam.catch_frames.as_mut_ptr();
+
             self.y_stack_len = beam.saved_words.len();
             self.y_stack_ptr = beam.saved_words.as_mut_ptr();
             self.ic_table_ptr = beam.ic_table.as_mut_ptr();
-            self.call_depth = beam.call_frames.len() as u32;
         }
     }
 
@@ -214,19 +380,17 @@ fn with_synced_env<R>(
     f: impl FnOnce(&mut InterpTurnEnv<'_, '_>) -> R,
 ) -> R {
     ctx.rust_env.callout_count = ctx.rust_env.callout_count.wrapping_add(1);
+    ctx.sync_native_depths_into_exec(actor);
     let out = {
         let ExecutionHome::Beam(beam) = &mut ctx.rust_env.exec.home else {
             unreachable!("JIT requires Beam execution home");
         };
-        beam.saved_words
-            .resize(actor.y_top as usize, RawWord::nil());
-        ctx.rust_env.exec.heap.young_top = actor.young_top as usize;
 
         let mut regs = [RawWord::nil(); NUM_X_REGS];
         regs[..6].copy_from_slice(&actor.x);
         regs[6..].copy_from_slice(&ctx.rust_env.exec.x_ext);
 
-        let mut active_id = ctx.rust_env.active_mod_id;
+        let mut active_id = ctx.active_mod_id;
         let mut env = InterpTurnEnv {
             self_pid: actor.pid,
             regs: &mut regs,
@@ -251,6 +415,9 @@ fn with_synced_env<R>(
         let res = f(&mut env);
         ctx.rust_env.module = env.module;
         ctx.rust_env.active_mod_id = active_id;
+        ctx.active_mod_id = active_id;
+        ctx.call_depth = beam.call_frames.len() as u32;
+        ctx.catch_depth = beam.catch_frames.len() as u32;
         actor.x.copy_from_slice(&regs[..6]);
         ctx.rust_env.exec.x_ext.copy_from_slice(&regs[6..]);
         actor.young_top = ctx.rust_env.exec.heap.young_top as u32;
@@ -271,7 +438,7 @@ fn finish_unwind_result(
 ) -> u64 {
     match unwind_res {
         Ok(handler_pc) => {
-            if ctx.rust_env.active_mod_id == entry_mod_id {
+            if ctx.active_mod_id == entry_mod_id && ctx.call_depth >= ctx.native_floor_depth {
                 sentinel_jump_local(handler_pc as u32)
             } else {
                 actor.pc = handler_pc as u32;
@@ -318,13 +485,14 @@ pub extern "C" fn rt_allocate_stack_heap(
 
 #[allow(improper_ctypes_definitions)]
 pub extern "C" fn rt_push_beam_frame(
-    _actor: &mut ActorHot,
+    actor: &mut ActorHot,
     ctx: &mut JitTurnCtx<'_, '_>,
     ret_pc: u64,
     saved_base_y: u64,
 ) -> u64 {
     ctx.rust_env.callout_count = ctx.rust_env.callout_count.wrapping_add(1);
-    let mod_id = ctx.rust_env.active_mod_id;
+    ctx.sync_native_depths_into_exec(actor);
+    let mod_id = ctx.active_mod_id;
     if let ExecutionHome::Beam(beam) = &mut ctx.rust_env.exec.home {
         beam.call_frames.push(CallFrame {
             caller_mod_id: mod_id,
@@ -333,6 +501,7 @@ pub extern "C" fn rt_push_beam_frame(
             ret_dst: CALL_FRAME_BEAM_MARKER,
             saved_count: 0,
         });
+        ctx.call_depth = beam.call_frames.len() as u32;
     }
     ctx.refresh_raw_views();
     0
@@ -346,10 +515,13 @@ pub extern "C" fn rt_pop_beam_frame(
     _current_pc: u64,
 ) -> u64 {
     ctx.rust_env.callout_count = ctx.rust_env.callout_count.wrapping_add(1);
+    ctx.sync_native_depths_into_exec(actor);
     let ret_val = RawWord(ret_val_raw);
-    let entry_mod_id = ctx.rust_env.active_mod_id;
+    let entry_mod_id = ctx.active_mod_id;
     let popped = if let ExecutionHome::Beam(beam) = &mut ctx.rust_env.exec.home {
-        beam.call_frames.pop()
+        let f = beam.call_frames.pop();
+        ctx.call_depth = beam.call_frames.len() as u32;
+        f
     } else {
         None
     };
@@ -378,7 +550,7 @@ pub extern "C" fn rt_pop_beam_frame(
         actor.x[0] = ret_val;
     }
 
-    if frame.caller_mod_id == entry_mod_id {
+    if frame.caller_mod_id == entry_mod_id && ctx.call_depth >= ctx.native_floor_depth {
         ctx.refresh_raw_views();
         sentinel_jump_local(frame.ret_pc)
     } else {
@@ -388,6 +560,7 @@ pub extern "C" fn rt_pop_beam_frame(
             ctx.rust_env.module = caller_mod;
         }
         ctx.rust_env.active_mod_id = frame.caller_mod_id;
+        ctx.active_mod_id = frame.caller_mod_id;
         if let ExecutionHome::Beam(beam) = &mut ctx.rust_env.exec.home {
             beam.active_mod_id = frame.caller_mod_id;
         }
@@ -406,21 +579,55 @@ pub extern "C" fn rt_call_ext(
     let ext_idx = (packed_ext_and_tail & 0xFFFF_FFFF) as usize;
     let is_tail = (packed_ext_and_tail >> 32) != 0;
     let pc = current_pc as usize;
-    let entry_mod_id = ctx.rust_env.active_mod_id;
+    let entry_mod_id = ctx.active_mod_id;
 
     let res = with_synced_env(actor, ctx, |env| -> Result<Option<usize>, TurnOutcome> {
         let Some(&ext) = env.module.ext_calls.get(ext_idx) else {
             return Err(TurnOutcome::fault(FAULT_BAD_INSN));
         };
         let resolved_target = if let Some(cs) = env.code_server {
-            let epoch = cs.epoch();
+            let mod_ep = cs.module_epoch_of(ext.mod_atom);
             let ic = &env.module.export_ics[ext.export_ic_idx as usize];
-            if let Some(hit) = ic.probe(epoch) {
+            if let Some(hit) = ic.probe(mod_ep) {
+                if let Some(m) = cs.get_by_id(hit.0) {
+                    let rx = m
+                        .module_rx_entry_ptr
+                        .load(core::sync::atomic::Ordering::Acquire);
+                    if rx != 0 && ic.target_rx_ptr.load(core::sync::atomic::Ordering::Relaxed) == 0
+                    {
+                        ic.populate_with_rx(mod_ep, hit.0, hit.1, rx);
+                    }
+                }
                 Some(hit)
+            } else if cs.has_pending_on_load(ext.mod_atom) {
+                match cs.resolve_export_for_caller(
+                    env.self_pid,
+                    ext.mod_atom,
+                    ext.fun_atom,
+                    ext.arity,
+                ) {
+                    ExportLookup::Resolved { mod_id, entry_pc } => Some((mod_id, entry_pc)),
+                    ExportLookup::ParkOnLoadPending => {
+                        *env.pc = pc as u32;
+                        *env.reductions_left = 0;
+                        return Err(TurnOutcome {
+                            kind: TurnKind::Trap,
+                            payload: pack_on_load_trap_payload(ext.mod_atom),
+                        });
+                    }
+                    ExportLookup::Undef => None,
+                }
             } else if let Some((target_id, entry_pc)) =
                 cs.resolve_export(ext.mod_atom, ext.fun_atom, ext.arity)
             {
-                ic.populate(epoch, target_id, entry_pc);
+                let rx_ptr = cs
+                    .get_by_id(target_id)
+                    .map(|m| {
+                        m.module_rx_entry_ptr
+                            .load(core::sync::atomic::Ordering::Acquire)
+                    })
+                    .unwrap_or(0);
+                ic.populate_with_rx(mod_ep, target_id, entry_pc, rx_ptr);
                 Some((target_id, entry_pc))
             } else {
                 None
@@ -472,7 +679,7 @@ pub extern "C" fn rt_call_ext(
 
     match res {
         Ok(Some(next_pc)) => {
-            if ctx.rust_env.active_mod_id != entry_mod_id {
+            if ctx.active_mod_id != entry_mod_id || ctx.call_depth < ctx.native_floor_depth {
                 actor.pc = next_pc as u32;
                 ctx.set_exit(RAW_KIND_MODULE_SWITCH, next_pc as u64)
             } else if next_pc == pc + 1 && !is_tail {
@@ -497,7 +704,7 @@ pub extern "C" fn rt_call_bif_site(
     current_pc: u64,
 ) -> u64 {
     let pc = current_pc as usize;
-    let entry_mod_id = ctx.rust_env.active_mod_id;
+    let entry_mod_id = ctx.active_mod_id;
     let outcome = with_synced_env(actor, ctx, |env| {
         let Some(&site) = env.module.bif_sites.get(site_idx as usize) else {
             return Err(Err(TurnOutcome::fault(FAULT_BAD_INSN)));
@@ -544,7 +751,7 @@ pub extern "C" fn rt_body_binop(
         v if v == Opcode::BBsl as u8 => Opcode::BBsl,
         _ => Opcode::BBsr,
     };
-    let entry_mod_id = ctx.rust_env.active_mod_id;
+    let entry_mod_id = ctx.active_mod_id;
     let res = with_synced_env(actor, ctx, |env| {
         let lhs = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
         let rhs = read_op16(env.regs, env.saved_words, env.module, insn.op_c16());
@@ -583,7 +790,7 @@ pub extern "C" fn rt_body_unop(
     } else {
         Opcode::BBnot
     };
-    let entry_mod_id = ctx.rust_env.active_mod_id;
+    let entry_mod_id = ctx.active_mod_id;
     let res = with_synced_env(actor, ctx, |env| {
         let arg = read_op16(env.regs, env.saved_words, env.module, insn.op_b16());
         match eval_body_unop(env, code, arg) {
@@ -706,7 +913,7 @@ pub extern "C" fn rt_raise_clause(
     let op_byte = (packed_op_and_pc & 0xFF) as u8;
     let pc = (packed_op_and_pc >> 32) as usize;
     let insn = Insn(insn_raw);
-    let entry_mod_id = ctx.rust_env.active_mod_id;
+    let entry_mod_id = ctx.active_mod_id;
     let unwind_res = with_synced_env(actor, ctx, |env| {
         let reds = *env.reductions_left;
         let reason = match op_byte {
@@ -754,7 +961,7 @@ pub extern "C" fn rt_exec_complex(
 ) -> u64 {
     let pc = current_pc as usize;
     let insn = Insn(insn_raw);
-    let entry_mod_id = ctx.rust_env.active_mod_id;
+    let entry_mod_id = ctx.active_mod_id;
 
     let step = with_synced_env(actor, ctx, |env| -> Result<usize, TurnOutcome> {
         let mut reds = *env.reductions_left;
@@ -1066,6 +1273,118 @@ pub extern "C" fn rt_exec_complex(
                 *env.pc = (pc + 1) as u32;
                 Err(TurnOutcome::TRAP)
             }
+            // --- Synthetic & OTP 29 `.beam` Bit-Syntax Slow/Fallback Paths ---
+            x if x == Opcode::BsStartMatch as u8 => {
+                let dst = insn.a();
+                let src_raw = env.regs[insn.b()];
+                match env.heap.with_heap_mut(|h| bs_start_match_raw(h, src_raw)) {
+                    Some((Ok(mc), ov)) => {
+                        env.regs[dst] = mc;
+                        if ov.is_some() {
+                            gc_turn_roots(env, ov.as_ref(), 8);
+                        }
+                        Ok(pc + 1)
+                    }
+                    _ => Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH)),
+                }
+            }
+            x if x == Opcode::BsGetU8 as u8
+                || x == Opcode::BsGetU16Be as u8
+                || x == Opcode::BsGetU32Be as u8 =>
+            {
+                let dst = insn.a();
+                let mctx = env.regs[insn.b()];
+                let r = env.heap.with_heap_mut(|h| {
+                    if x == Opcode::BsGetU8 as u8 {
+                        bs_get_u8_raw(h, mctx)
+                    } else if x == Opcode::BsGetU16Be as u8 {
+                        bs_get_u16_be_raw(h, mctx)
+                    } else {
+                        bs_get_u32_be_raw(h, mctx)
+                    }
+                });
+                match r {
+                    Some((Ok(val), _)) => {
+                        env.regs[dst] = val;
+                        Ok(pc + 1)
+                    }
+                    _ => Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH)),
+                }
+            }
+            x if x == Opcode::BsGetBinaryReg as u8 => {
+                let dst = insn.a();
+                let mctx = env.regs[insn.b()];
+                let Some(len_i64) = env.regs[insn.c()].as_small().filter(|&n| n >= 0) else {
+                    return Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH));
+                };
+                match env
+                    .heap
+                    .with_heap_mut(|h| bs_get_binary_bytes_raw(h, mctx, len_i64 as usize))
+                {
+                    Some((Ok(sub), ov)) => {
+                        env.regs[dst] = sub;
+                        if ov.is_some() {
+                            gc_turn_roots(env, ov.as_ref(), 8);
+                        }
+                        Ok(pc + 1)
+                    }
+                    _ => Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH)),
+                }
+            }
+            x if x == Opcode::BsJumpIfTailZero as u8 => {
+                let mctx = env.regs[insn.a()];
+                match env.heap.with_heap_mut(|h| bs_test_tail_raw(h, mctx, 0)) {
+                    Some((Some(true), _)) => Ok(insn.imm_u32() as usize),
+                    Some((Some(false), _)) => Ok(pc + 1),
+                    _ => Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH)),
+                }
+            }
+            x if x == Opcode::BBsStartMatch4 as u8 => {
+                exec_beam_bs_start_match(env, pc, insn.reg_a16(), insn.op_b16(), insn.target_pc24())
+            }
+            x if x == Opcode::BBsGetPos as u8 => {
+                if exec_beam_bs_get_pos(env, insn.reg_a16(), insn.op_b16()) {
+                    Ok(pc + 1)
+                } else {
+                    Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH))
+                }
+            }
+            x if x == Opcode::BBsSetPos as u8 => {
+                if exec_beam_bs_set_pos(env, insn.op_b16(), insn.op_c16()) {
+                    Ok(pc + 1)
+                } else {
+                    Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH))
+                }
+            }
+            x if x == Opcode::BBsGetU8 as u8
+                || x == Opcode::BBsGetU16Be as u8
+                || x == Opcode::BBsGetU32Be as u8 =>
+            {
+                let width = if x == Opcode::BBsGetU8 as u8 {
+                    8
+                } else if x == Opcode::BBsGetU16Be as u8 {
+                    16
+                } else {
+                    32
+                };
+                Ok(exec_beam_bs_get_fast_int(
+                    env,
+                    pc,
+                    insn.reg_a16(),
+                    insn.op_b16(),
+                    width,
+                    insn.target_pc24(),
+                ))
+            }
+            x if x == Opcode::BBsTestTail as u8 => {
+                exec_beam_bs_test_tail(env, pc, insn.imm_u32() as usize)
+            }
+            x if x == Opcode::BBsGetBinary as u8 => {
+                exec_beam_bs_get_binary(env, pc, reds, insn.imm_u32() as usize)
+            }
+            x if x == Opcode::BBsGeneral as u8 => {
+                exec_beam_bs_general(env, pc, reds, insn.imm_u32() as usize)
+            }
             x if x == Opcode::BUnimplemented as u8 => {
                 Err(TurnOutcome::fault(FAULT_UNIMPLEMENTED_BEAM_OP))
             }
@@ -1075,7 +1394,7 @@ pub extern "C" fn rt_exec_complex(
 
     match step {
         Ok(next_pc) => {
-            if ctx.rust_env.active_mod_id != entry_mod_id {
+            if ctx.active_mod_id != entry_mod_id || ctx.call_depth < ctx.native_floor_depth {
                 actor.pc = next_pc as u32;
                 ctx.set_exit(RAW_KIND_MODULE_SWITCH, next_pc as u64)
             } else if next_pc == pc + 1 {
@@ -1088,5 +1407,30 @@ pub extern "C" fn rt_exec_complex(
             }
         }
         Err(out) => ctx.set_exit_outcome(out),
+    }
+}
+
+/// Populates `ctx.cached_refc_bin_id` / `cached_refc_ptr` / `cached_refc_len` on the first
+/// `RefcBin` packet read in a turn (`1` callout on Frame 1 -> `0` callouts on Frames `2..N`!).
+#[allow(improper_ctypes_definitions)]
+pub extern "C" fn rt_cache_refc_bin(
+    _actor: &mut ActorHot,
+    ctx: &mut JitTurnCtx<'_, '_>,
+    bin_id: u64,
+    total_len: u64,
+) -> u64 {
+    if let Some(slice) = ctx
+        .rust_env
+        .exec
+        .heap
+        .bins
+        .get_slice(bin_id as u32, total_len as usize)
+    {
+        ctx.cached_refc_bin_id = bin_id;
+        ctx.cached_refc_ptr = slice.as_ptr();
+        ctx.cached_refc_len = total_len as usize;
+        slice.as_ptr() as usize as u64
+    } else {
+        0
     }
 }

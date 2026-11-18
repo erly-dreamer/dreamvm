@@ -117,6 +117,19 @@ impl SealedNativeArtifact {
         self.code_len
     }
 
+    /// Returns the bounds-checked RX virtual address for `entry_offset` (`0` = module entry)
+    /// for publication in `CodeModule::module_rx_entry_ptr` and `ExportIC::target_rx_ptr`.
+    #[inline]
+    pub fn entry_rx_addr(&self, entry_offset: usize) -> Result<u64, SafeLoaderError> {
+        if entry_offset >= self.code_len {
+            return Err(SafeLoaderError::EntryOutOfBounds {
+                offset: entry_offset,
+                len: self.code_len,
+            });
+        }
+        Ok((self.rx_map.as_ptr().wrapping_add(entry_offset) as usize) as u64)
+    }
+
     /// Enters the sealed RX function at `entry_offset`, passing `actor_hot` and `ctx`
     /// and receiving the 16-byte `RawOutcomePair` directly in `(rax, rdx)`.
     #[allow(unsafe_code)]
