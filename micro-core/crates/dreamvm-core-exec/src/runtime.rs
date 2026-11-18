@@ -436,7 +436,23 @@ impl<D: RuntimeDriver> SchedulerRuntime<D> {
             {
                 actor.hot.active_timer = TimerToken::NONE;
                 actor.invalidate_reply_alias();
-                actor.exec.mailbox.push_back(RawWord::atom(ATOM_TIMEOUT));
+                let is_beam_wait_timeout = match &actor.exec.home {
+                    ExecutionHome::Beam(beam) => {
+                        let m = self
+                            .code_server
+                            .get_by_id(beam.active_mod_id)
+                            .unwrap_or(&beam.module);
+                        m.insns.get(actor.hot.pc as usize).is_some_and(|insn| {
+                            insn.op_byte() == dreamvm_core_code::Opcode::BWaitTimeout as u8
+                        })
+                    }
+                    _ => false,
+                };
+                if is_beam_wait_timeout {
+                    actor.hot.pc = actor.hot.pc.saturating_add(1);
+                } else {
+                    actor.exec.mailbox.push_back(RawWord::atom(ATOM_TIMEOUT));
+                }
                 actor.hot.status = ActorStatus::Runnable;
                 self.run_queue.push_back(pid);
             }

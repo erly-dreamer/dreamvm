@@ -29,13 +29,15 @@ use dreamvm_core_word::{
 };
 
 use crate::beam_ops::{
-    alloc_float_gc, alloc_tuple_gc, check_tagged_tuple, cmp_terms, dispatch_mfa_dynamic,
-    dispatch_mfa_with_ic, eq_arith, eq_exact, eval_bif_site, eval_body_binop, eval_body_unop,
-    eval_is_function2, eval_type_test, exec_call_fun, exec_catch_end, exec_get_map_elements,
-    exec_has_map_fields, exec_make_fun3, exec_put_map, extract_symbolic_trace, extract_trace_class,
-    raise_beam_error, raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16, read_reg16,
-    tuple_arity_of, write_reg16,
+    alloc_float_gc, alloc_tuple_gc, check_tagged_tuple, cmp_terms,
+    dispatch_mfa_dynamic_with_kernel, dispatch_mfa_with_ic_kernel, eq_arith, eq_exact,
+    eval_bif_site_with_kernel, eval_body_binop, eval_body_unop, eval_is_function2, eval_type_test,
+    exec_call_fun_with_kernel, exec_catch_end, exec_get_map_elements, exec_has_map_fields,
+    exec_make_fun3, exec_put_map, extract_symbolic_trace, extract_trace_class, raise_beam_error,
+    raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16, read_reg16, tuple_arity_of,
+    write_reg16,
 };
+use crate::cluster::{KernelTurnCtx, emit_beam_send};
 
 /// Mutable state view passed into `run_turn`.
 pub struct InterpTurnEnv<'a, 'code> {
@@ -103,6 +105,13 @@ pub fn step_fast_insn(
 /// Single-loop bytecode interpreter executing until completion, wait, trap, fault,
 /// or reduction budget exhaustion (`Yield`).
 pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
+    run_turn_with_kernel(env, None)
+}
+
+pub fn run_turn_with_kernel(
+    env: &mut InterpTurnEnv<'_, '_>,
+    mut kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> TurnOutcome {
     let mut pc = *env.pc as usize;
     let mut reds = *env.reductions_left;
 
@@ -463,11 +472,7 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
             x if x == Opcode::Send as u8 => {
                 let dst_pid = env.regs[insn.a()];
                 let msg = env.regs[insn.b()];
-                env.outbox.push(OutboundMsg {
-                    from_pid: env.self_pid,
-                    target_pid: dst_pid,
-                    payload: msg,
-                });
+                let _ = emit_beam_send(env, kctx.as_deref_mut(), dst_pid, msg);
                 reds = reds.saturating_sub(1);
                 pc += 1;
             }
@@ -772,7 +777,7 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                     pc = entry_pc as usize;
                 } else {
                     let bif_ic = env.module.bif_ics.get(ext.bif_ic_idx as usize);
-                    match dispatch_mfa_with_ic(
+                    match dispatch_mfa_with_ic_kernel(
                         env,
                         pc,
                         &mut reds,
@@ -781,6 +786,7 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                         ext.arity,
                         is_tail,
                         bif_ic,
+                        kctx.as_deref_mut(),
                     ) {
                         Ok(Some(next_pc)) => pc = next_pc,
                         Ok(None) => pc += 1,
@@ -1127,7 +1133,7 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                 let Some(&site) = env.module.bif_sites.get(insn.imm_u32() as usize) else {
                     return TurnOutcome::fault(FAULT_BAD_INSN);
                 };
-                match eval_bif_site(env, &site) {
+                match eval_bif_site_with_kernel(env, &site, kctx.as_deref_mut()) {
                     Ok(res) => {
                         write_reg16(env.regs, env.saved_words, site.dst, res);
                         pc += 1;
@@ -1193,7 +1199,15 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
             x if x == Opcode::BCallFun as u8 => {
                 let arity = insn.flags_u8();
                 let fun_word = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
-                match exec_call_fun(env, pc, &mut reds, arity, fun_word, false) {
+                match exec_call_fun_with_kernel(
+                    env,
+                    pc,
+                    &mut reds,
+                    arity,
+                    fun_word,
+                    false,
+                    kctx.as_deref_mut(),
+                ) {
                     Ok(Some(next_pc)) => pc = next_pc,
                     Ok(None) => pc += 1,
                     Err(out) => return out,
@@ -1212,7 +1226,16 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                     }
                     continue;
                 };
-                match dispatch_mfa_dynamic(env, pc, &mut reds, m_atom, f_atom, arity, is_tail) {
+                match dispatch_mfa_dynamic_with_kernel(
+                    env,
+                    pc,
+                    &mut reds,
+                    m_atom,
+                    f_atom,
+                    arity,
+                    is_tail,
+                    kctx.as_deref_mut(),
+                ) {
                     Ok(Some(next_pc)) => pc = next_pc,
                     Ok(None) => pc += 1,
                     Err(out) => return out,
@@ -1431,14 +1454,19 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
             x if x == Opcode::BBeamSend as u8 => {
                 let dst_pid = env.regs[0];
                 let msg = env.regs[1];
-                env.outbox.push(OutboundMsg {
-                    from_pid: env.self_pid,
-                    target_pid: dst_pid,
-                    payload: msg,
-                });
-                env.regs[0] = msg;
-                reds = reds.saturating_sub(1);
-                pc += 1;
+                match emit_beam_send(env, kctx.as_deref_mut(), dst_pid, msg) {
+                    Ok(()) => {
+                        env.regs[0] = msg;
+                        reds = reds.saturating_sub(1);
+                        pc += 1;
+                    }
+                    Err(atom_err) => {
+                        match raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(atom_err)) {
+                            Ok(next_pc) => pc = next_pc,
+                            Err(out) => return out,
+                        }
+                    }
+                }
             }
             x if x == Opcode::BLoopRec as u8 => {
                 if let Some(msg) = env.mailbox.peek_at_cursor(*env.msg_head, env.save_cursor) {
@@ -1463,6 +1491,14 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                 return TurnOutcome::WAITING_RECV;
             }
             x if x == Opcode::BWaitTimeout as u8 => {
+                if env
+                    .mailbox
+                    .peek_at_cursor(*env.msg_head, env.save_cursor)
+                    .is_some()
+                {
+                    pc = insn.imm_u32() as usize;
+                    continue;
+                }
                 let t_val = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
                 if t_val == RawWord::atom(ATOM_INFINITY) {
                     *env.pc = insn.imm_u32();
@@ -1498,7 +1534,7 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                 if ms == 0 {
                     pc += 1;
                 } else {
-                    *env.pc = insn.imm_u32();
+                    *env.pc = pc as u32;
                     *env.reductions_left = reds;
                     let tok = env.timer_wheel.schedule(ms as u64, env.self_pid.0);
                     return TurnOutcome::waiting_timer(tok.0);

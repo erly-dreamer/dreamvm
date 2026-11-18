@@ -12,9 +12,15 @@
 //! - Exported `asm_probe_*` codegen verification seams for `rustc 1.100.0` (`LLVM 23.1.5`).
 
 pub mod beam_ops;
+pub mod cluster;
 pub mod interp;
 pub mod programs;
 pub mod runtime;
+
+pub use cluster::{
+    CompletedActorRecord, KernelTurnCtx, KernelTurnEvent, MultiSchedulerPool, SchedulerShard,
+    SimCluster,
+};
 
 use dreamvm_core_actor::{Actor, ActorHot, LocalTimerWheel, MailboxQueue, TimerToken, TurnOutcome};
 use dreamvm_core_bif::{

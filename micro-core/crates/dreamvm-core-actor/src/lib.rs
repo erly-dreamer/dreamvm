@@ -23,6 +23,15 @@ use dreamvm_core_code::{CallFrame, CatchFrame, CodeModule, NUM_X_REGS};
 use dreamvm_core_heap::{MinorGcStats, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{ATOM_DOWN, ATOM_PROCESS, ERR_SENTINEL_TAG, RawWord};
 
+pub mod kernel;
+pub use kernel::{
+    ALIAS_ONESHOT_REPLY_FLAG, ALIAS_REF_FLAG, DetachedTerm, PendingSpawn, PidSlot,
+    PidSlotDirectory, ProcessSlab, SchedulerDoorbell, SchedulerShardDir, SignalEnvelope,
+    SignalFoldResult, SpawnTarget, alloc_kernel_ref_id, alloc_local_ref_on_owner,
+    enqueue_down_ref_tuple, enqueue_exit_tuple, flush_monitor_down_from_mailbox,
+    fold_signal_into_actor, pack_alias_ref_id, read_local_ref_id, unpack_alias_ref_id,
+};
+
 // ============================================================================
 // 16-Byte `(rax, rdx)` `ScalarPair` `TurnOutcome`
 // ============================================================================
@@ -471,6 +480,27 @@ pub struct ColdSuspendedState {
     pub wait_reason: u32,
     pub last_fault_pc: u32,
     pub saved_regs: [RawWord; NUM_X_REGS],
+    pub outbound_monitors: Vec<(u64, RawWord), OriginAlloc<Processes>>,
+    pub flushed_monitors: Vec<u64, OriginAlloc<Processes>>,
+    pub active_aliases: Vec<u64, OriginAlloc<Processes>>,
+    pub exit_term: Option<DetachedTerm>,
+}
+
+impl ColdSuspendedState {
+    pub fn new_empty() -> Box<Self, OriginAlloc<Processes>> {
+        Box::new_in(
+            Self {
+                wait_reason: 0,
+                last_fault_pc: 0,
+                saved_regs: [RawWord::nil(); NUM_X_REGS],
+                outbound_monitors: Vec::new_in(OriginAlloc::new()),
+                flushed_monitors: Vec::new_in(OriginAlloc::new()),
+                active_aliases: Vec::new_in(OriginAlloc::new()),
+                exit_term: None,
+            },
+            OriginAlloc::new(),
+        )
+    }
 }
 
 pub struct BeamHome {
@@ -573,7 +603,7 @@ pub struct ActorColdExec {
     pub mailbox: MailboxQueue,
     pub monitors: Vec<MonitorEntry, OriginAlloc<Processes>>,
     pub links: Vec<RawWord, OriginAlloc<Processes>>,
-    pub cold_suspended: Option<Box<ColdSuspendedState>>,
+    pub cold_suspended: Option<Box<ColdSuspendedState, OriginAlloc<Processes>>>,
     pub home: ExecutionHome,
     pub exit_reason: u32,
 }
@@ -779,6 +809,82 @@ impl Actor {
 
     pub fn invalidate_reply_alias(&mut self) {
         self.hot.reply_alias_token = self.hot.reply_alias_token.wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn cold_mut(&mut self) -> &mut ColdSuspendedState {
+        self.exec
+            .cold_suspended
+            .get_or_insert_with(ColdSuspendedState::new_empty)
+    }
+
+    pub fn register_outbound_monitor(&mut self, mon_ref: u64, target_pid: RawWord) {
+        self.cold_mut()
+            .outbound_monitors
+            .push((mon_ref, target_pid));
+    }
+
+    pub fn remove_outbound_monitor(&mut self, mon_ref: u64) -> Option<RawWord> {
+        let cold = self.exec.cold_suspended.as_mut()?;
+        let pos = cold
+            .outbound_monitors
+            .iter()
+            .position(|&(r, _)| r == mon_ref)?;
+        Some(cold.outbound_monitors.swap_remove(pos).1)
+    }
+
+    pub fn mark_monitor_flushed(&mut self, mon_ref: u64) {
+        let cold = self.cold_mut();
+        if !cold.flushed_monitors.contains(&mon_ref) {
+            cold.flushed_monitors.push(mon_ref);
+        }
+    }
+
+    pub fn take_flushed_monitor(&mut self, mon_ref: u64) -> bool {
+        let Some(cold) = self.exec.cold_suspended.as_mut() else {
+            return false;
+        };
+        let Some(pos) = cold.flushed_monitors.iter().position(|&r| r == mon_ref) else {
+            return false;
+        };
+        cold.flushed_monitors.swap_remove(pos);
+        true
+    }
+
+    pub fn register_alias(&mut self, alias_ref: u64) {
+        self.cold_mut().active_aliases.push(alias_ref);
+    }
+
+    pub fn deactivate_alias(&mut self, alias_ref: u64) -> bool {
+        let Some(cold) = self.exec.cold_suspended.as_mut() else {
+            return false;
+        };
+        let Some(pos) = cold.active_aliases.iter().position(|&r| r == alias_ref) else {
+            return false;
+        };
+        cold.active_aliases.swap_remove(pos);
+        true
+    }
+
+    pub fn consume_or_check_alias(&mut self, alias_ref: u64) -> bool {
+        let Some(cold) = self.exec.cold_suspended.as_mut() else {
+            return false;
+        };
+        let Some(pos) = cold.active_aliases.iter().position(|&r| r == alias_ref) else {
+            return false;
+        };
+        if (alias_ref & ALIAS_ONESHOT_REPLY_FLAG) != 0 {
+            cold.active_aliases.swap_remove(pos);
+        }
+        true
+    }
+
+    pub fn set_exit_term(&mut self, term: DetachedTerm) {
+        self.cold_mut().exit_term = Some(term);
+    }
+
+    pub fn take_exit_term(&mut self) -> Option<DetachedTerm> {
+        self.exec.cold_suspended.as_mut()?.exit_term.take()
     }
 
     #[inline(always)]

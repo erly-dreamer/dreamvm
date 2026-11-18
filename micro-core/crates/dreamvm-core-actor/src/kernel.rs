@@ -1,0 +1,1070 @@
+//! Multi-scheduler `ActorKernel` primitives (`#![forbid(unsafe_code)]`):
+//! - **`DetachedTerm` & `ProcessSlab`** (`SPACE_DETACHED = 0b11`): zero-allocation inline
+//!   transport for immediates and `<= 4`-word (`<= 32 B`) small tuples/lists/floats/refs,
+//!   spilling larger compound DAGs into `OriginAlloc<Processes>`-tracked `ProcessSlab`s.
+//! - **Generational `PidSlot` & `PidSlotDirectory`**: `O(1)` `(home_sched, slot_idx, generation)`
+//!   resolution via `RawWord::local_pid` / `as_pid`, atomic `SLOT_KILLED` bit for unconditional
+//!   `exit(Pid, kill)`, per-slot MPSC `SignalEnvelope` queues with lock-free empty fast path,
+//!   and `SeqCst` `SchedulerDoorbell` OS-thread parking.
+//! - **OTP 29 Causal Signal Folding**: in-order `Message`, `AliasReply`, `Link`, `Unlink`,
+//!   `Monitor`, `Demonitor`, `Down`, and `Exit` (`process_flag(trap_exit, bool)` conversion
+//!   to `{'EXIT', From, Reason}` and `kill -> killed` propagation).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::Duration;
+
+use dreamvm_core_heap::region::ensure_proc_vec_space;
+use dreamvm_core_heap::{
+    OriginAlloc, ProcWordVec, Processes, RegionOwner, TrackedBinBox, decode_header_layout,
+};
+use dreamvm_core_word::{
+    ATOM_DOWN, ATOM_EXIT_UPPER, ATOM_NORMAL, ATOM_PROCESS, HDR_LOCAL_REF, HDR_SUBTAG_MASK,
+    HDR_TUPLE, RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
+    TAG_OVERFLOW, TAG_TUPLE,
+};
+
+use crate::{Actor, ActorStatus, AsyncActorBody, LocalTimerWheel, MonitorEntry};
+
+/// High-bit marker distinguishing process-alias `HDR_LOCAL_REF` IDs from ordinary `make_ref/0`
+/// and `ETS_TID_REF_FLAG` (`1 << 62`) references.
+pub const ALIAS_REF_FLAG: u64 = 1_u64 << 61;
+/// Marks an alias created with `alias([reply])` (automatically deactivated upon first reply).
+pub const ALIAS_ONESHOT_REPLY_FLAG: u64 = 1_u64 << 60;
+
+static NEXT_KERNEL_REF_SEQ: AtomicU64 = AtomicU64::new(1 << 20);
+
+#[inline]
+pub fn alloc_kernel_ref_id() -> u64 {
+    NEXT_KERNEL_REF_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+#[inline]
+pub fn pack_alias_ref_id(sched_id: u16, slot_idx: u32, reply_only: bool) -> u64 {
+    let seq = (NEXT_KERNEL_REF_SEQ.fetch_add(1, Ordering::Relaxed)) & 0xFFFF_FFFF;
+    let oneshot = if reply_only {
+        ALIAS_ONESHOT_REPLY_FLAG
+    } else {
+        0
+    };
+    ALIAS_REF_FLAG
+        | oneshot
+        | (((sched_id as u64) & 0x3FF) << 48)
+        | (((slot_idx as u64) & 0xFFFF) << 32)
+        | seq
+}
+
+#[inline]
+pub const fn unpack_alias_ref_id(ref_id: u64) -> Option<(u16, u32, bool)> {
+    if (ref_id & ALIAS_REF_FLAG) == 0 {
+        return None;
+    }
+    let sched_id = ((ref_id >> 48) & 0x3FF) as u16;
+    let slot_idx = ((ref_id >> 32) & 0xFFFF) as u32;
+    let reply_only = (ref_id & ALIAS_ONESHOT_REPLY_FLAG) != 0;
+    Some((sched_id, slot_idx, reply_only))
+}
+
+#[inline]
+pub fn read_local_ref_id(heap: &RegionOwner, w: RawWord) -> Option<u64> {
+    if w.tag() != TAG_BOXED {
+        return None;
+    }
+    heap.with_turn_read(w, |read, _| {
+        let s = read.space_slice(w.0);
+        let idx = w.ptr_index();
+        let hdr = s.get(idx)?.0;
+        if (hdr & HDR_SUBTAG_MASK) == HDR_LOCAL_REF {
+            Some(s.get(idx + 1)?.0)
+        } else {
+            None
+        }
+    })
+    .flatten()
+}
+
+#[inline]
+pub fn alloc_local_ref_on_owner(owner: &mut RegionOwner, ref_id: u64) -> RawWord {
+    ensure_proc_vec_space(&mut owner.young, owner.young_top, 2);
+    let idx = owner.young_top;
+    owner.young[idx] = RawWord::local_ref_header();
+    owner.young[idx + 1] = RawWord(ref_id);
+    owner.young_top = idx + 2;
+    RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx)
+}
+
+// ============================================================================
+// `DetachedTerm` (`Immediate` | `InlineWords <= 32B` | `SPACE_DETACHED ProcessSlab`)
+// ============================================================================
+
+pub type ProcBinVec = Vec<Arc<TrackedBinBox>, OriginAlloc<Processes>>;
+
+/// Self-contained heap-independent term packet accounted under `OriginAlloc<Processes>`.
+pub struct ProcessSlab {
+    pub words: ProcWordVec,
+    pub shared_bins: ProcBinVec,
+    pub root: RawWord,
+}
+
+impl Clone for ProcessSlab {
+    fn clone(&self) -> Self {
+        let mut words: ProcWordVec = Vec::with_capacity_in(self.words.len(), OriginAlloc::new());
+        words.extend_from_slice(&self.words);
+        let mut shared_bins: ProcBinVec =
+            Vec::with_capacity_in(self.shared_bins.len(), OriginAlloc::new());
+        for b in &self.shared_bins {
+            shared_bins.push(Arc::clone(b));
+        }
+        Self {
+            words,
+            shared_bins,
+            root: self.root,
+        }
+    }
+}
+
+impl core::fmt::Debug for ProcessSlab {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ProcessSlab")
+            .field("root", &self.root)
+            .field("words_len", &self.words.len())
+            .field("bins_len", &self.shared_bins.len())
+            .finish()
+    }
+}
+
+/// Zero-AST cross-scheduler term envelope:
+/// - `Immediate`: `0` heap bytes (`Small`, `Atom`, `Pid`, `Port`, `Nil`, `{}`).
+/// - `InlineWords`: `<= 4` words (`<= 32 B`, e.g. `{Pid, Reply}`, `{:ok, Val}`, `[H | T]`,
+///   `Float`, `LocalRef`) carried inline in the MPSC envelope with **`0` allocator calls**.
+/// - `Slab`: arbitrary compound DAG stamped with `SPACE_DETACHED` (`0b11`) in `OriginAlloc<Processes>`.
+#[derive(Clone, Debug)]
+pub enum DetachedTerm {
+    Immediate(RawWord),
+    InlineWords {
+        root: RawWord,
+        len: u8,
+        words: [RawWord; 4],
+    },
+    Slab(ProcessSlab),
+}
+
+impl DetachedTerm {
+    #[inline(always)]
+    pub const fn immediate(word: RawWord) -> Self {
+        Self::Immediate(word)
+    }
+
+    #[inline(always)]
+    pub const fn as_atom(&self) -> Option<u32> {
+        match self {
+            Self::Immediate(w) => w.as_atom(),
+            _ => None,
+        }
+    }
+
+    /// Deep-copies `word` out of `src` into a self-contained `DetachedTerm`.
+    pub fn from_owner(src: &mut RegionOwner, word: RawWord) -> Self {
+        let tag = word.tag();
+        if !word.is_direct_ptr() && tag != TAG_OVERFLOW {
+            return Self::Immediate(word);
+        }
+
+        // Fast inline `<= 4`-word probe (`0` heap allocations!).
+        if word.is_direct_ptr() {
+            if tag == TAG_CONS {
+                let h = read_owner_word(src, word, 0);
+                let t = read_owner_word(src, word, 1);
+                if !h.is_direct_ptr() && !t.is_direct_ptr() {
+                    let mut words = [RawWord::nil(); 4];
+                    words[0] = h;
+                    words[1] = t;
+                    return Self::InlineWords {
+                        root: RawWord::direct(TAG_CONS, SPACE_DETACHED, 0),
+                        len: 2,
+                        words,
+                    };
+                }
+            } else {
+                let hdr = read_owner_word(src, word, 0);
+                if let Some(layout) = decode_header_layout(hdr.0)
+                    && !layout.marks_refc_bin
+                    && layout.total_words <= 4
+                {
+                    let mut all_imm = true;
+                    let mut words = [RawWord::nil(); 4];
+                    for (off, slot) in words.iter_mut().enumerate().take(layout.total_words) {
+                        let w = read_owner_word(src, word, off);
+                        if off >= layout.traced_start
+                            && off < layout.traced_end
+                            && w.is_direct_ptr()
+                        {
+                            all_imm = false;
+                            break;
+                        }
+                        *slot = w;
+                    }
+                    if all_imm {
+                        return Self::InlineWords {
+                            root: RawWord::direct(tag, SPACE_DETACHED, 0),
+                            len: layout.total_words as u8,
+                            words,
+                        };
+                    }
+                }
+            }
+        }
+
+        let mut words: ProcWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
+        let mut shared_bins: ProcBinVec = Vec::new_in(OriginAlloc::new());
+        let mut memo: HashMap<u64, RawWord> = HashMap::new();
+        let root = copy_owner_to_slab_rec(src, word, &mut words, &mut shared_bins, &mut memo);
+        Self::Slab(ProcessSlab {
+            words,
+            shared_bins,
+            root,
+        })
+    }
+
+    /// Materializes `self` onto `dst.young`, returning the relocated `RawWord` on `dst`.
+    pub fn materialize_into(&self, dst: &mut RegionOwner) -> RawWord {
+        match self {
+            Self::Immediate(w) => *w,
+            Self::InlineWords { root, len, words } => {
+                let count = (*len as usize).min(4);
+                ensure_proc_vec_space(&mut dst.young, dst.young_top, count);
+                let base = dst.young_top;
+                dst.young[base..base + count].copy_from_slice(&words[..count]);
+                dst.young_top = base + count;
+                rebase_inline_word(*root, base)
+            }
+            Self::Slab(slab) => {
+                let mut memo: HashMap<u64, RawWord> = HashMap::new();
+                copy_slab_to_owner_rec(dst, slab, slab.root, &mut memo)
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn rebase_inline_word(w: RawWord, young_base: usize) -> RawWord {
+    if w.is_direct_ptr() && w.ptr_space() == SPACE_DETACHED {
+        RawWord::direct(w.tag(), SPACE_YOUNG, young_base + w.ptr_index())
+    } else {
+        w
+    }
+}
+
+#[inline(always)]
+fn read_owner_word(src: &RegionOwner, ptr: RawWord, off: usize) -> RawWord {
+    let idx = ptr.ptr_index() + off;
+    match ptr.ptr_space() {
+        SPACE_YOUNG => src.young[idx],
+        SPACE_OLD => src.old[idx],
+        SPACE_LITERAL => src.lit[idx],
+        _ => RawWord::nil(),
+    }
+}
+
+fn copy_owner_to_slab_rec(
+    src: &mut RegionOwner,
+    word: RawWord,
+    words: &mut ProcWordVec,
+    shared_bins: &mut ProcBinVec,
+    memo: &mut HashMap<u64, RawWord>,
+) -> RawWord {
+    if !word.is_direct_ptr() {
+        return word;
+    }
+    if let Some(&cached) = memo.get(&word.0) {
+        return cached;
+    }
+    let ptr_tag = word.tag();
+    if ptr_tag == TAG_CONS {
+        let h = read_owner_word(src, word, 0);
+        let t = read_owner_word(src, word, 1);
+        let h2 = copy_owner_to_slab_rec(src, h, words, shared_bins, memo);
+        let t2 = copy_owner_to_slab_rec(src, t, words, shared_bins, memo);
+        let dst_idx = words.len();
+        words.push(h2);
+        words.push(t2);
+        let out = RawWord::direct(TAG_CONS, SPACE_DETACHED, dst_idx);
+        memo.insert(word.0, out);
+        return out;
+    }
+
+    let hdr = read_owner_word(src, word, 0);
+    let layout = decode_header_layout(hdr.0).expect("valid header in DetachedTerm::from_owner");
+    if layout.marks_refc_bin {
+        let byte_len = RawWord::header_payload(hdr.0);
+        let src_bin_id = read_owner_word(src, word, 1).0 as u32;
+        let arc = src
+            .bins
+            .freeze_to_shared(src_bin_id, byte_len)
+            .expect("valid off-heap binary in DetachedTerm::from_owner");
+        let slab_bin_id = shared_bins.len() as u32;
+        shared_bins.push(arc);
+        let dst_idx = words.len();
+        words.push(RawWord::refc_bin_header(byte_len));
+        words.push(RawWord(slab_bin_id as u64));
+        let out = RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
+        memo.insert(word.0, out);
+        return out;
+    }
+
+    let mut staged: ProcWordVec = Vec::with_capacity_in(layout.total_words, OriginAlloc::new());
+    for off in 0..layout.total_words {
+        let w = read_owner_word(src, word, off);
+        if off >= layout.traced_start && off < layout.traced_end {
+            staged.push(copy_owner_to_slab_rec(src, w, words, shared_bins, memo));
+        } else {
+            staged.push(w);
+        }
+    }
+    let dst_idx = words.len();
+    words.extend_from_slice(&staged);
+    let out = RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
+    memo.insert(word.0, out);
+    out
+}
+
+fn copy_slab_to_owner_rec(
+    dst: &mut RegionOwner,
+    slab: &ProcessSlab,
+    word: RawWord,
+    memo: &mut HashMap<u64, RawWord>,
+) -> RawWord {
+    if !word.is_direct_ptr() {
+        return word;
+    }
+    if let Some(&cached) = memo.get(&word.0) {
+        return cached;
+    }
+    let ptr_tag = word.tag();
+    let src_idx = word.ptr_index();
+
+    if ptr_tag == TAG_CONS {
+        let h = copy_slab_to_owner_rec(dst, slab, slab.words[src_idx], memo);
+        let t = copy_slab_to_owner_rec(dst, slab, slab.words[src_idx + 1], memo);
+        ensure_proc_vec_space(&mut dst.young, dst.young_top, 2);
+        let base = dst.young_top;
+        dst.young[base] = h;
+        dst.young[base + 1] = t;
+        dst.young_top = base + 2;
+        let out = RawWord::direct(TAG_CONS, SPACE_YOUNG, base);
+        memo.insert(word.0, out);
+        return out;
+    }
+
+    let hdr = slab.words[src_idx];
+    let layout = decode_header_layout(hdr.0).expect("valid header in ProcessSlab");
+    if layout.marks_refc_bin {
+        let byte_len = RawWord::header_payload(hdr.0);
+        let slab_bin_id = slab.words[src_idx + 1].0 as usize;
+        let arc = Arc::clone(&slab.shared_bins[slab_bin_id]);
+        let dst_bin_id = dst.bins.alloc_shared_arc(arc);
+        dst.note_refc_bin_young(byte_len);
+        ensure_proc_vec_space(&mut dst.young, dst.young_top, 2);
+        let base = dst.young_top;
+        dst.young[base] = RawWord::refc_bin_header(byte_len);
+        dst.young[base + 1] = RawWord(dst_bin_id as u64);
+        dst.young_top = base + 2;
+        let out = RawWord::direct(TAG_BOXED, SPACE_YOUNG, base);
+        memo.insert(word.0, out);
+        return out;
+    }
+
+    let mut staged: ProcWordVec = Vec::with_capacity_in(layout.total_words, OriginAlloc::new());
+    for off in 0..layout.total_words {
+        let w = slab.words[src_idx + off];
+        if off >= layout.traced_start && off < layout.traced_end {
+            staged.push(copy_slab_to_owner_rec(dst, slab, w, memo));
+        } else {
+            staged.push(w);
+        }
+    }
+    ensure_proc_vec_space(&mut dst.young, dst.young_top, layout.total_words);
+    let base = dst.young_top;
+    dst.young[base..base + layout.total_words].copy_from_slice(&staged);
+    dst.young_top = base + layout.total_words;
+    let out = RawWord::direct(ptr_tag, SPACE_YOUNG, base);
+    memo.insert(word.0, out);
+    out
+}
+
+// ============================================================================
+// Cross-Scheduler MPSC `SignalEnvelope`, `Doorbell`, & `PidSlotDirectory`
+// ============================================================================
+
+/// Causal cross-scheduler OTP signal envelope queued on a target `PidSlot`.
+#[derive(Debug)]
+pub enum SignalEnvelope {
+    Message {
+        from: RawWord,
+        payload: DetachedTerm,
+    },
+    AliasReply {
+        from: RawWord,
+        alias_ref: u64,
+        payload: DetachedTerm,
+    },
+    Link {
+        from: RawWord,
+    },
+    Unlink {
+        from: RawWord,
+        unlink_id: u64,
+    },
+    Monitor {
+        observer: RawWord,
+        monitor_ref: u64,
+    },
+    Demonitor {
+        observer: RawWord,
+        monitor_ref: u64,
+    },
+    Down {
+        monitor_ref: u64,
+        dead_pid: RawWord,
+        reason: DetachedTerm,
+    },
+    Exit {
+        from: RawWord,
+        reason: DetachedTerm,
+        linked: bool,
+        direct_kill: bool,
+    },
+}
+
+/// Spawn specification pushed into a target scheduler's `spawn_inbox`.
+pub enum SpawnTarget {
+    BeamMfa {
+        mod_atom: u32,
+        fun_atom: u32,
+        args: Vec<DetachedTerm, OriginAlloc<Processes>>,
+    },
+    BeamClosure {
+        fun: DetachedTerm,
+        args: Vec<DetachedTerm, OriginAlloc<Processes>>,
+    },
+    RustHome(Box<dyn AsyncActorBody>),
+}
+
+pub struct PendingSpawn {
+    pub pid: RawWord,
+    pub slot_idx: u32,
+    pub target: SpawnTarget,
+    pub initial_link: Option<RawWord>,
+    pub initial_monitor: Option<MonitorEntry>,
+    pub young_cap: usize,
+    pub old_cap: usize,
+}
+
+const SLOT_GEN_MASK: u32 = 0x3FFF;
+const SLOT_ALIVE_BIT: u32 = 1 << 16;
+const SLOT_KILLED_BIT: u32 = 1 << 17;
+
+/// Generational process directory entry (`(home_sched, slot_idx, generation)`) owning the
+/// per-process inbound MPSC signal queue with an `AtomicBool` zero-lock empty fast path.
+pub struct PidSlot {
+    state: AtomicU32,
+    has_signals: AtomicBool,
+    inbox: Mutex<Vec<SignalEnvelope, OriginAlloc<Processes>>>,
+}
+
+impl PidSlot {
+    pub fn new_empty() -> Self {
+        Self {
+            state: AtomicU32::new(0),
+            has_signals: AtomicBool::new(false),
+            inbox: Mutex::new(Vec::new_in(OriginAlloc::new())),
+        }
+    }
+
+    #[inline(always)]
+    pub fn activate(&self, generation: u16) {
+        {
+            let mut q = self.inbox.lock().unwrap();
+            q.clear();
+        }
+        self.has_signals.store(false, Ordering::Release);
+        self.state.store(
+            ((generation as u32) & SLOT_GEN_MASK) | SLOT_ALIVE_BIT,
+            Ordering::Release,
+        );
+    }
+
+    #[inline(always)]
+    pub fn mark_dead(&self) {
+        let prev = self.state.load(Ordering::Acquire);
+        let gen_only = prev & SLOT_GEN_MASK;
+        self.state.store(gen_only, Ordering::Release);
+        let mut q = self.inbox.lock().unwrap();
+        q.clear();
+        q.shrink_to_fit();
+        self.has_signals.store(false, Ordering::Release);
+    }
+
+    #[inline(always)]
+    pub fn matches_live(&self, generation: u16) -> bool {
+        let s = self.state.load(Ordering::Acquire);
+        (s & SLOT_ALIVE_BIT) != 0 && ((s & SLOT_GEN_MASK) as u16) == (generation & 0x3FFF)
+    }
+
+    #[inline(always)]
+    pub fn mark_direct_kill(&self, generation: u16) -> bool {
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            if (cur & SLOT_ALIVE_BIT) == 0
+                || ((cur & SLOT_GEN_MASK) as u16) != (generation & 0x3FFF)
+            {
+                return false;
+            }
+            if self
+                .state
+                .compare_exchange_weak(
+                    cur,
+                    cur | SLOT_KILLED_BIT,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_killed(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & SLOT_KILLED_BIT) != 0
+    }
+
+    #[inline(always)]
+    pub fn has_pending_signals(&self) -> bool {
+        self.has_signals.load(Ordering::Acquire)
+    }
+
+    pub fn push_signal(&self, generation: u16, sig: SignalEnvelope) -> bool {
+        let mut guard = self.inbox.lock().unwrap();
+        if !self.matches_live(generation) {
+            return false;
+        }
+        guard.push(sig);
+        self.has_signals.store(true, Ordering::Release);
+        true
+    }
+
+    pub fn push_alias_signal(&self, sig: SignalEnvelope) -> bool {
+        let mut guard = self.inbox.lock().unwrap();
+        if (self.state.load(Ordering::Acquire) & SLOT_ALIVE_BIT) == 0 {
+            return false;
+        }
+        guard.push(sig);
+        self.has_signals.store(true, Ordering::Release);
+        true
+    }
+
+    #[inline]
+    pub fn drain_into(&self, out: &mut Vec<SignalEnvelope, OriginAlloc<Processes>>) {
+        if !self.has_signals.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.inbox.lock().unwrap();
+        self.has_signals.store(false, Ordering::Release);
+        core::mem::swap(&mut *guard, out);
+    }
+}
+
+/// Store-buffering-safe (`SeqCst`) scheduler wakeup parker: `notify()` is a single atomic
+/// swap (`0` locks, `0` syscalls) whenever the target scheduler is unparked.
+pub struct SchedulerDoorbell {
+    notified: AtomicBool,
+    parked: AtomicBool,
+    mtx: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl Default for SchedulerDoorbell {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SchedulerDoorbell {
+    pub fn new() -> Self {
+        Self {
+            notified: AtomicBool::new(false),
+            parked: AtomicBool::new(false),
+            mtx: Mutex::new(()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    pub fn notify(&self) {
+        if !self.notified.swap(true, Ordering::SeqCst) && self.parked.load(Ordering::SeqCst) {
+            let _guard = self.mtx.lock().unwrap();
+            self.cvar.notify_one();
+        }
+    }
+
+    pub fn park_timeout(&self, timeout: Duration) {
+        if self.notified.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let guard = self.mtx.lock().unwrap();
+        self.parked.store(true, Ordering::SeqCst);
+        if !self.notified.swap(false, Ordering::SeqCst) {
+            let _ = self.cvar.wait_timeout(guard, timeout);
+        }
+        self.parked.store(false, Ordering::SeqCst);
+    }
+}
+
+pub struct SchedulerShardDir {
+    pub sched_id: u16,
+    slots: RwLock<Vec<Arc<PidSlot>>>,
+    free_slots: Mutex<Vec<(u32, u16)>>,
+    has_spawns: AtomicBool,
+    spawn_inbox: Mutex<Vec<PendingSpawn, OriginAlloc<Processes>>>,
+    pub doorbell: SchedulerDoorbell,
+}
+
+impl SchedulerShardDir {
+    fn new(sched_id: u16, initial_slots: usize) -> Self {
+        let mut slots = Vec::with_capacity(initial_slots);
+        let mut free_slots = Vec::with_capacity(initial_slots);
+        for idx in (0..initial_slots as u32).rev() {
+            slots.push(Arc::new(PidSlot::new_empty()));
+            free_slots.push((idx, 1u16));
+        }
+        Self {
+            sched_id,
+            slots: RwLock::new(slots),
+            free_slots: Mutex::new(free_slots),
+            has_spawns: AtomicBool::new(false),
+            spawn_inbox: Mutex::new(Vec::new_in(OriginAlloc::new())),
+            doorbell: SchedulerDoorbell::new(),
+        }
+    }
+
+    pub fn reserve_slot(&self) -> (RawWord, u32, Arc<PidSlot>) {
+        let popped = self.free_slots.lock().unwrap().pop();
+        if let Some((slot_idx, generation)) = popped {
+            let slot_arc = Arc::clone(&self.slots.read().unwrap()[slot_idx as usize]);
+            slot_arc.activate(generation);
+            let pid = RawWord::local_pid(self.sched_id, generation, slot_idx);
+            return (pid, slot_idx, slot_arc);
+        }
+        let mut guard = self.slots.write().unwrap();
+        let slot_idx = guard.len() as u32;
+        let generation = 1u16;
+        let slot_arc = Arc::new(PidSlot::new_empty());
+        slot_arc.activate(generation);
+        guard.push(Arc::clone(&slot_arc));
+        let pid = RawWord::local_pid(self.sched_id, generation, slot_idx);
+        (pid, slot_idx, slot_arc)
+    }
+
+    pub fn release_slot(&self, pid: RawWord) {
+        let Some((sched, cur_gen, slot_idx)) = pid.as_pid() else {
+            return;
+        };
+        if sched != self.sched_id {
+            return;
+        }
+        if let Some(slot) = self.slots.read().unwrap().get(slot_idx as usize) {
+            slot.mark_dead();
+        }
+        let mut next_gen = cur_gen.wrapping_add(1) & 0x3FFF;
+        if next_gen == 0 {
+            next_gen = 1;
+        }
+        self.free_slots.lock().unwrap().push((slot_idx, next_gen));
+    }
+
+    #[inline]
+    pub fn slot_arc(&self, slot_idx: u32) -> Option<Arc<PidSlot>> {
+        self.slots.read().unwrap().get(slot_idx as usize).cloned()
+    }
+
+    pub fn enqueue_spawn(&self, req: PendingSpawn) {
+        {
+            let mut guard = self.spawn_inbox.lock().unwrap();
+            guard.push(req);
+            self.has_spawns.store(true, Ordering::Release);
+        }
+        self.doorbell.notify();
+    }
+
+    #[inline(always)]
+    pub fn has_pending_spawns(&self) -> bool {
+        self.has_spawns.load(Ordering::Acquire)
+    }
+
+    pub fn drain_spawns(&self, out: &mut Vec<PendingSpawn, OriginAlloc<Processes>>) {
+        if !self.has_spawns.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.spawn_inbox.lock().unwrap();
+        self.has_spawns.store(false, Ordering::Release);
+        core::mem::swap(&mut *guard, out);
+    }
+}
+
+/// Shared multi-scheduler generational `PidSlot` directory.
+pub struct PidSlotDirectory {
+    pub shards: Vec<SchedulerShardDir>,
+    rr_cursor: AtomicUsize,
+    pub live_actors: AtomicUsize,
+    pub atom_kill: u32,
+    pub atom_killed: u32,
+    pub atom_noproc: u32,
+}
+
+impl PidSlotDirectory {
+    pub fn new(
+        num_schedulers: usize,
+        atom_kill: u32,
+        atom_killed: u32,
+        atom_noproc: u32,
+    ) -> Arc<Self> {
+        let count = num_schedulers.clamp(1, 1024);
+        let shards = (0..count)
+            .map(|i| SchedulerShardDir::new(i as u16, 64))
+            .collect();
+        Arc::new(Self {
+            shards,
+            rr_cursor: AtomicUsize::new(0),
+            live_actors: AtomicUsize::new(0),
+            atom_kill,
+            atom_killed,
+            atom_noproc,
+        })
+    }
+
+    #[inline(always)]
+    pub fn num_schedulers(&self) -> usize {
+        self.shards.len()
+    }
+
+    pub fn reserve_pid_round_robin(&self) -> (u16, RawWord, u32) {
+        let sched_idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % self.shards.len();
+        self.reserve_pid_on(sched_idx as u16)
+    }
+
+    pub fn reserve_pid_on(&self, sched_id: u16) -> (u16, RawWord, u32) {
+        let shard = &self.shards[(sched_id as usize) % self.shards.len()];
+        let (pid, slot_idx, _) = shard.reserve_slot();
+        self.live_actors.fetch_add(1, Ordering::AcqRel);
+        (shard.sched_id, pid, slot_idx)
+    }
+
+    pub fn release_pid(&self, pid: RawWord) {
+        if let Some((sched, _, _)) = pid.as_pid()
+            && let Some(shard) = self.shards.get(sched as usize)
+        {
+            shard.release_slot(pid);
+            self.live_actors.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    pub fn is_alive(&self, pid: RawWord) -> bool {
+        let Some((sched, generation, slot_idx)) = pid.as_pid() else {
+            return false;
+        };
+        let Some(shard) = self.shards.get(sched as usize) else {
+            return false;
+        };
+        let Some(slot) = shard.slot_arc(slot_idx) else {
+            return false;
+        };
+        slot.matches_live(generation)
+    }
+
+    /// Enqueues a causal `SignalEnvelope` onto `target_pid`'s `PidSlot` and rings its
+    /// home scheduler's `SchedulerDoorbell`. Returns `false` if `target_pid` is dead or stale.
+    pub fn send_signal(&self, target_pid: RawWord, sig: SignalEnvelope) -> bool {
+        let Some((sched, generation, slot_idx)) = target_pid.as_pid() else {
+            return false;
+        };
+        let Some(shard) = self.shards.get(sched as usize) else {
+            return false;
+        };
+        let Some(slot) = shard.slot_arc(slot_idx) else {
+            return false;
+        };
+        if let SignalEnvelope::Exit {
+            direct_kill: true, ..
+        } = &sig
+        {
+            let _ = slot.mark_direct_kill(generation);
+        }
+        if slot.push_signal(generation, sig) {
+            shard.doorbell.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Routes a reply addressed to an alias `HDR_LOCAL_REF` (`ALIAS_REF_FLAG`) directly to
+    /// `(home_sched, slot_idx)` in `O(1)`.
+    pub fn send_alias_reply(&self, from: RawWord, alias_ref: u64, payload: DetachedTerm) -> bool {
+        let Some((sched, slot_idx, _)) = unpack_alias_ref_id(alias_ref) else {
+            return false;
+        };
+        let Some(shard) = self.shards.get(sched as usize) else {
+            return false;
+        };
+        let Some(slot) = shard.slot_arc(slot_idx) else {
+            return false;
+        };
+        if slot.push_alias_signal(SignalEnvelope::AliasReply {
+            from,
+            alias_ref,
+            payload,
+        }) {
+            shard.doorbell.notify();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+// ============================================================================
+// OTP 29 Signal Folding (`trap_exit`, `DOWN`, `EXIT`, `AliasReply`)
+// ============================================================================
+
+#[derive(Debug)]
+pub enum SignalFoldResult {
+    KeepRunning { woke: bool },
+    Terminate { reason: DetachedTerm },
+}
+
+/// Allocates `{'EXIT', from_pid, reason_word}` on `actor.exec.heap` and pushes it into `mailbox`.
+pub fn enqueue_exit_tuple(
+    actor: &mut Actor,
+    from_pid: RawWord,
+    reason_word: RawWord,
+    wheel: &mut LocalTimerWheel,
+) -> bool {
+    let elems = [RawWord::atom(ATOM_EXIT_UPPER), from_pid, reason_word];
+    ensure_proc_vec_space(&mut actor.exec.heap.young, actor.exec.heap.young_top, 4);
+    let idx = actor.exec.heap.young_top;
+    actor.exec.heap.young[idx] = RawWord::tuple_header(3);
+    actor.exec.heap.young[idx + 1..idx + 4].copy_from_slice(&elems);
+    actor.exec.heap.young_top = idx + 4;
+    actor.hot.young_top = actor.exec.heap.young_top as u32;
+    actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+    let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+    actor.exec.mailbox.push_back(tup);
+    actor.wake_on_message(wheel)
+}
+
+/// Allocates a real `HDR_LOCAL_REF` + `{'DOWN', Ref, :process, dead_pid, reason_word}` 5-tuple
+/// on `observer.exec.heap` and pushes it into `mailbox`.
+pub fn enqueue_down_ref_tuple(
+    observer: &mut Actor,
+    mon_ref_id: u64,
+    dead_pid: RawWord,
+    reason_word: RawWord,
+    wheel: &mut LocalTimerWheel,
+) -> bool {
+    ensure_proc_vec_space(
+        &mut observer.exec.heap.young,
+        observer.exec.heap.young_top,
+        8,
+    );
+    let ref_word = alloc_local_ref_on_owner(&mut observer.exec.heap, mon_ref_id);
+    let elems = [
+        RawWord::atom(ATOM_DOWN),
+        ref_word,
+        RawWord::atom(ATOM_PROCESS),
+        dead_pid,
+        reason_word,
+    ];
+    let idx = observer.exec.heap.young_top;
+    observer.exec.heap.young[idx] = RawWord::tuple_header(5);
+    observer.exec.heap.young[idx + 1..idx + 6].copy_from_slice(&elems);
+    observer.exec.heap.young_top = idx + 6;
+    observer.hot.young_top = observer.exec.heap.young_top as u32;
+    observer.hot.young_limit = observer.exec.heap.young_capacity() as u32;
+    let down_tuple = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+    observer.exec.mailbox.push_back(down_tuple);
+    observer.wake_on_message(wheel)
+}
+
+/// Scans unread mailbox entries for `{'DOWN', Ref(mon_ref_id), :process, _, _}` and tombstones
+/// any match (`demonitor(Ref, [flush])`). Returns `true` if a `'DOWN'` message was flushed.
+pub fn flush_monitor_down_from_mailbox(actor: &mut Actor, mon_ref_id: u64) -> bool {
+    let mut flushed = false;
+    let start = actor.hot.msg_head as usize;
+    for abs_idx in start..actor.exec.mailbox.entries.len() {
+        let msg = actor.exec.mailbox.entries[abs_idx];
+        if msg.tag() != TAG_TUPLE {
+            continue;
+        }
+        let is_matching_down = actor
+            .exec
+            .heap
+            .with_turn_read(msg, |read, _| {
+                let s = read.space_slice(msg.0);
+                let idx = msg.ptr_index();
+                let hdr = s.get(idx)?.0;
+                if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 5 {
+                    return Some(false);
+                }
+                if s.get(idx + 1)?.as_atom() != Some(ATOM_DOWN) {
+                    return Some(false);
+                }
+                let ref_w = *s.get(idx + 2)?;
+                if ref_w.tag() != TAG_BOXED {
+                    return Some(false);
+                }
+                let rs = read.space_slice(ref_w.0);
+                let r_idx = ref_w.ptr_index();
+                if (rs.get(r_idx)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
+                    return Some(false);
+                }
+                Some(rs.get(r_idx + 1)?.0 == mon_ref_id)
+            })
+            .flatten()
+            .unwrap_or(false);
+        if is_matching_down {
+            let mut cur = (abs_idx - start) as u32;
+            actor
+                .exec
+                .mailbox
+                .remove_at_cursor(&mut actor.hot.msg_head, &mut cur);
+            flushed = true;
+            break;
+        }
+    }
+    flushed
+}
+
+/// Folds one inbound `SignalEnvelope` into `actor` in exact OTP arrival order.
+pub fn fold_signal_into_actor(
+    actor: &mut Actor,
+    sig: SignalEnvelope,
+    dir: &PidSlotDirectory,
+    wheel: &mut LocalTimerWheel,
+) -> SignalFoldResult {
+    if matches!(
+        actor.hot.status,
+        ActorStatus::Completed | ActorStatus::Faulted
+    ) {
+        return SignalFoldResult::KeepRunning { woke: false };
+    }
+
+    match sig {
+        SignalEnvelope::Message { payload, .. } => {
+            let msg_word = payload.materialize_into(&mut actor.exec.heap);
+            actor.hot.young_top = actor.exec.heap.young_used() as u32;
+            actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+            actor.exec.mailbox.push_back(msg_word);
+            let woke = actor.wake_on_message(wheel);
+            SignalFoldResult::KeepRunning { woke }
+        }
+        SignalEnvelope::AliasReply {
+            alias_ref, payload, ..
+        } => {
+            if !actor.consume_or_check_alias(alias_ref) {
+                return SignalFoldResult::KeepRunning { woke: false };
+            }
+            let msg_word = payload.materialize_into(&mut actor.exec.heap);
+            actor.hot.young_top = actor.exec.heap.young_used() as u32;
+            actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+            actor.exec.mailbox.push_back(msg_word);
+            let woke = actor.wake_on_message(wheel);
+            SignalFoldResult::KeepRunning { woke }
+        }
+        SignalEnvelope::Link { from } => {
+            if !actor.exec.links.contains(&from) {
+                actor.exec.links.push(from);
+            }
+            SignalFoldResult::KeepRunning { woke: false }
+        }
+        SignalEnvelope::Unlink { from, .. } => {
+            actor.exec.links.retain(|&p| p != from);
+            SignalFoldResult::KeepRunning { woke: false }
+        }
+        SignalEnvelope::Monitor {
+            observer,
+            monitor_ref,
+        } => {
+            actor.exec.monitors.push(MonitorEntry {
+                monitor_ref,
+                observer_pid: observer,
+            });
+            SignalFoldResult::KeepRunning { woke: false }
+        }
+        SignalEnvelope::Demonitor {
+            observer,
+            monitor_ref,
+        } => {
+            actor
+                .exec
+                .monitors
+                .retain(|m| !(m.monitor_ref == monitor_ref && m.observer_pid == observer));
+            SignalFoldResult::KeepRunning { woke: false }
+        }
+        SignalEnvelope::Down {
+            monitor_ref,
+            dead_pid,
+            reason,
+        } => {
+            if actor.take_flushed_monitor(monitor_ref) {
+                return SignalFoldResult::KeepRunning { woke: false };
+            }
+            actor.remove_outbound_monitor(monitor_ref);
+            let reason_word = reason.materialize_into(&mut actor.exec.heap);
+            let woke = enqueue_down_ref_tuple(actor, monitor_ref, dead_pid, reason_word, wheel);
+            SignalFoldResult::KeepRunning { woke }
+        }
+        SignalEnvelope::Exit {
+            from,
+            reason,
+            linked,
+            direct_kill,
+        } => {
+            if direct_kill {
+                return SignalFoldResult::Terminate {
+                    reason: DetachedTerm::immediate(RawWord::atom(dir.atom_killed)),
+                };
+            }
+            if linked {
+                let Some(pos) = actor.exec.links.iter().position(|&p| p == from) else {
+                    // Already unlinked before this linked exit arrived!
+                    return SignalFoldResult::KeepRunning { woke: false };
+                };
+                actor.exec.links.swap_remove(pos);
+                if actor.hot.trap_exit {
+                    let reason_word = reason.materialize_into(&mut actor.exec.heap);
+                    let woke = enqueue_exit_tuple(actor, from, reason_word, wheel);
+                    return SignalFoldResult::KeepRunning { woke };
+                }
+                if reason.as_atom() == Some(ATOM_NORMAL) {
+                    return SignalFoldResult::KeepRunning { woke: false };
+                }
+                return SignalFoldResult::Terminate { reason };
+            }
+
+            // Explicit `erlang:exit(Pid, Reason)` (`linked == false`, `direct_kill == false`)
+            if actor.hot.trap_exit {
+                let reason_word = reason.materialize_into(&mut actor.exec.heap);
+                let woke = enqueue_exit_tuple(actor, from, reason_word, wheel);
+                SignalFoldResult::KeepRunning { woke }
+            } else if reason.as_atom() == Some(ATOM_NORMAL) && from != actor.hot.pid {
+                SignalFoldResult::KeepRunning { woke: false }
+            } else {
+                SignalFoldResult::Terminate { reason }
+            }
+        }
+    }
+}

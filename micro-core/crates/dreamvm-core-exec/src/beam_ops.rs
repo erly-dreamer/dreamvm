@@ -31,6 +31,7 @@ use dreamvm_core_word::{
     TAG_MASK, TAG_SMALL, TAG_TUPLE,
 };
 
+use crate::cluster::{KernelTurnCtx, try_eval_kernel_bif};
 use crate::interp::{InterpTurnEnv, gc_turn_roots, run_turn};
 
 #[inline(always)]
@@ -499,6 +500,14 @@ pub fn eval_bif_site(
     env: &mut InterpTurnEnv<'_, '_>,
     site: &BifSiteDesc,
 ) -> Result<RawWord, RawWord> {
+    eval_bif_site_with_kernel(env, site, None)
+}
+
+pub fn eval_bif_site_with_kernel(
+    env: &mut InterpTurnEnv<'_, '_>,
+    site: &BifSiteDesc,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Result<RawWord, RawWord> {
     let mut args_buf = [RawWord::nil(); 3];
     let arity_u = (site.arity as usize).min(3);
     for (i, slot) in args_buf.iter_mut().enumerate().take(arity_u) {
@@ -532,6 +541,17 @@ pub fn eval_bif_site(
     };
     if m_name != "erlang" {
         return Err(RawWord::atom(ATOM_UNDEF));
+    }
+
+    if f_name == "is_process_alive"
+        && site.arity == 1
+        && let Some(kc) = kctx
+    {
+        return if args_buf[0].as_pid().is_some() {
+            Ok(bool_word(kc.dir.is_alive(args_buf[0])))
+        } else {
+            Err(RawWord::atom(ATOM_BADARG))
+        };
     }
 
     eval_erlang_op_bif(env, f_name, site.arity, args_buf[0], args_buf[1]).map_err(RawWord::atom)
@@ -1122,6 +1142,19 @@ pub fn exec_call_fun<'code>(
     fun_word: RawWord,
     is_tail: bool,
 ) -> Result<Option<usize>, TurnOutcome> {
+    exec_call_fun_with_kernel(env, pc, reds, call_arity, fun_word, is_tail, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn exec_call_fun_with_kernel<'code>(
+    env: &mut InterpTurnEnv<'_, 'code>,
+    pc: usize,
+    reds: &mut u32,
+    call_arity: u8,
+    fun_word: RawWord,
+    is_tail: bool,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Result<Option<usize>, TurnOutcome> {
     if fun_word.tag() != TAG_BOXED {
         let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
         return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
@@ -1159,7 +1192,9 @@ pub fn exec_call_fun<'code>(
         }
         let mod_atom = (packed >> 32) as u32;
         let fun_atom = packed as u32;
-        return dispatch_mfa_dynamic(env, pc, reds, mod_atom, fun_atom, call_arity, is_tail);
+        return dispatch_mfa_dynamic_with_kernel(
+            env, pc, reds, mod_atom, fun_atom, call_arity, is_tail, kctx,
+        );
     }
 
     let def_mod_atom = packed as u32;
@@ -1251,7 +1286,23 @@ pub fn dispatch_mfa_dynamic<'code>(
     arity: u8,
     is_tail: bool,
 ) -> Result<Option<usize>, TurnOutcome> {
-    dispatch_mfa_with_ic(env, pc, reds, mod_atom, fun_atom, arity, is_tail, None)
+    dispatch_mfa_dynamic_with_kernel(env, pc, reds, mod_atom, fun_atom, arity, is_tail, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_mfa_dynamic_with_kernel<'code>(
+    env: &mut InterpTurnEnv<'_, 'code>,
+    pc: usize,
+    reds: &mut u32,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+    is_tail: bool,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) -> Result<Option<usize>, TurnOutcome> {
+    dispatch_mfa_with_ic_kernel(
+        env, pc, reds, mod_atom, fun_atom, arity, is_tail, None, kctx,
+    )
 }
 
 /// Dispatches an external `M:F/A` call with optional `16 B` `BifIC` inline cache.
@@ -1265,6 +1316,23 @@ pub fn dispatch_mfa_with_ic<'code>(
     arity: u8,
     is_tail: bool,
     bif_ic: Option<&BifIC>,
+) -> Result<Option<usize>, TurnOutcome> {
+    dispatch_mfa_with_ic_kernel(
+        env, pc, reds, mod_atom, fun_atom, arity, is_tail, bif_ic, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_mfa_with_ic_kernel<'code>(
+    env: &mut InterpTurnEnv<'_, 'code>,
+    pc: usize,
+    reds: &mut u32,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+    is_tail: bool,
+    bif_ic: Option<&BifIC>,
+    mut kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
     let arity_u = (arity as usize).min(NUM_X_REGS);
 
@@ -1292,7 +1360,8 @@ pub fn dispatch_mfa_with_ic<'code>(
         }
     }
 
-    // Intercept special control BIFs `erlang:apply/2,3`, `erlang:error/1,2`, `erlang:throw/1`, `erlang:exit/1`!
+    // Intercept special control & process-kernel BIFs (`erlang:apply/2,3`, `error/1,2`, `throw/1`,
+    // `exit/1,2`, `spawn*`, `monitor/2`, `demonitor/1,2`, `link/1`, `unlink/1`, `process_flag/2`).
     let is_erlang = env.atoms.and_then(|t| t.resolve(mod_atom)).as_deref() == Some("erlang");
     if is_erlang && let Some(fname) = env.atoms.and_then(|t| t.resolve(fun_atom)) {
         match (fname.as_str(), arity) {
@@ -1322,7 +1391,15 @@ pub fn dispatch_mfa_with_ic<'code>(
                 for (i, &a) in args.iter().enumerate() {
                     env.regs[i] = a;
                 }
-                return exec_call_fun(env, pc, reds, args.len() as u8, fun_w, is_tail);
+                return exec_call_fun_with_kernel(
+                    env,
+                    pc,
+                    reds,
+                    args.len() as u8,
+                    fun_w,
+                    is_tail,
+                    kctx,
+                );
             }
             ("apply", 3) => {
                 let Some(m_atom) = env.regs[0].as_atom() else {
@@ -1368,7 +1445,7 @@ pub fn dispatch_mfa_with_ic<'code>(
                 for (i, &a) in args.iter().enumerate() {
                     env.regs[i] = a;
                 }
-                return dispatch_mfa_dynamic(
+                return dispatch_mfa_dynamic_with_kernel(
                     env,
                     pc,
                     reds,
@@ -1376,6 +1453,7 @@ pub fn dispatch_mfa_with_ic<'code>(
                     f_atom,
                     args.len() as u8,
                     is_tail,
+                    kctx,
                 );
             }
             ("error", 1) | ("error", 2) => {
@@ -1390,7 +1468,19 @@ pub fn dispatch_mfa_with_ic<'code>(
                 let reason = env.regs[0];
                 return raise_beam_error(env, pc, *reds, ATOM_EXIT, reason).map(Some);
             }
-            _ => {}
+            _ => {
+                if let Some(kc) = kctx.as_deref_mut()
+                    && let Some(kres) =
+                        try_eval_kernel_bif(env, kc, pc, reds, fname.as_str(), arity)
+                {
+                    *reds = reds.saturating_sub(1);
+                    return match kres {
+                        Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail),
+                        Err(Ok(handler_pc)) => Ok(Some(handler_pc)),
+                        Err(Err(turn_out)) => Err(turn_out),
+                    };
+                }
+            }
         }
     }
 
@@ -1462,7 +1552,7 @@ pub fn dispatch_mfa_with_ic<'code>(
         bif_ic_idx: u32::MAX,
     };
     *reds = reds.saturating_sub(1);
-    match eval_bif_site(env, &synth_site) {
+    match eval_bif_site_with_kernel(env, &synth_site, kctx) {
         Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail),
         Err(reason_word) => raise_beam_error(env, pc, *reds, ATOM_ERROR, reason_word).map(Some),
     }
