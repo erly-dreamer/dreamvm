@@ -8,6 +8,27 @@ per-row minima from incompatible products. The
 [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves its workloads
 and settings. Current pinned OTP separately owns semantic correctness.
 
+## Peripheral socket, TLS, and dispatch comparison
+
+The [peripheral socket, TLS, and dispatch comparison](runs/peripheral-socket-tls-dispatch-2026-11-18.md)
+adds synchronous uncontended native `gen_tcp:send/2` completion, owner-targeted
+per-scheduler wakers in `SocketDeliveryRegistry` and `native_trap`, pre-expanded
+`ring::aead::LessSafeKey` schedules with single-allocation `seal_in_place_append_tag`
+on stateful `AeadState`, observed-only `long_schedule` native slot timing,
+two-word (`16 B`) fallibly boxed `PersistentMapRejection`, and workspace-free
+immediate-key lookups in `PersistentMapStore::lookup_root_checked`.
+
+Against the matched structural-recovery parent on a quiet host, `+S32` Phoenix
+LiveView TLS WebSocket throughput rises `+24.8%` on `pingpong` (`761.6 -> 950.5`
+`rt/s`, `p50` `-16.2%`, `p99` `-23.9%`) and `+13.2%` on `saturation`
+(`873.2 -> 988.5 rt/s`, `p50` `-9.8%`, `p99` `-25.8%`), turning `+S4 -> +S32`
+scaling positive (`+32.9%` and `+20.1%` vs `0%` on the parent). Single-scheduler
+bulk subsystem and stateless `1 MiB` NIF rows remain essentially unchanged
+(`socket_recv_binary` `0.87x` OTP instructions, `socket_recv_list` `3.09x`,
+`zstd` `0.72x`), and focused probes isolate `erts_internal:port_command/3` on
+the linked `tcp_inet` Port driver as the remaining pure-BEAM `prim_inet:send`
+bottleneck. Full-basket pre-C1/C3 recovery remains open.
+
 ## Integrated structural recovery qualification
 
 The [integrated structural recovery qualification](runs/structural-recovery-qualification-2026-11-18.md)
