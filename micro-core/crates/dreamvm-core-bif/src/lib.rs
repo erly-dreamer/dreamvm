@@ -24,6 +24,8 @@ pub use stdlib_ext::{
     bif_maps_keys, bif_maps_to_list, bif_maps_values, bif_tuple_to_list,
 };
 
+#[forbid(unsafe_code)]
+pub mod compat_v1_shim;
 pub mod nif_rustler_bridge;
 
 use dreamvm_core_heap::binary::{
