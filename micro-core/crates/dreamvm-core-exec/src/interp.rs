@@ -13,7 +13,7 @@ use dreamvm_core_bif::{
     bif_byte_size, bif_element, bif_hd, bif_map_get, bif_map_put, bif_tl, bif_update_map_exact,
 };
 use dreamvm_core_code::{
-    CALL_FRAME_BEAM_MARKER, CallFrame, CatchFrame, CatchKind, CodeModule, CodeServer,
+    CALL_FRAME_BEAM_MARKER, CallFrame, CatchFrame, CatchKind, CodeModule, CodeServer, ExportLookup,
     FAULT_BAD_ARITH, FAULT_BAD_BS_MATCH, FAULT_BAD_CALL_FRAME, FAULT_BAD_INSN,
     FAULT_BAD_JUMP_TABLE, FAULT_BAD_LITERAL, FAULT_BAD_MAP_GET, FAULT_BAD_PC, FAULT_BAD_TUPLE_ELEM,
     FAULT_UNIMPLEMENTED_BEAM_OP, Insn, NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS, Opcode, Reg16,
@@ -736,14 +736,34 @@ pub fn run_turn_with_kernel(
                     return TurnOutcome::fault(FAULT_BAD_INSN);
                 };
                 let resolved_target = if let Some(cs) = env.code_server {
-                    let epoch = cs.epoch();
+                    let mod_ep = cs.module_epoch_of(ext.mod_atom);
                     let ic = &env.module.export_ics[ext.export_ic_idx as usize];
-                    if let Some(hit) = ic.probe(epoch) {
+                    if let Some(hit) = ic.probe(mod_ep) {
                         Some(hit)
+                    } else if cs.has_pending_on_load(ext.mod_atom) {
+                        match cs.resolve_export_for_caller(
+                            env.self_pid,
+                            ext.mod_atom,
+                            ext.fun_atom,
+                            ext.arity,
+                        ) {
+                            ExportLookup::Resolved { mod_id, entry_pc } => Some((mod_id, entry_pc)),
+                            ExportLookup::ParkOnLoadPending => {
+                                *env.pc = pc as u32;
+                                *env.reductions_left = 0;
+                                return TurnOutcome {
+                                    kind: dreamvm_core_actor::TurnKind::Trap,
+                                    payload: dreamvm_core_code::pack_on_load_trap_payload(
+                                        ext.mod_atom,
+                                    ),
+                                };
+                            }
+                            ExportLookup::Undef => None,
+                        }
                     } else if let Some((target_id, entry_pc)) =
                         cs.resolve_export(ext.mod_atom, ext.fun_atom, ext.arity)
                     {
-                        ic.populate(epoch, target_id, entry_pc);
+                        ic.populate(mod_ep, target_id, entry_pc);
                         Some((target_id, entry_pc))
                     } else {
                         None

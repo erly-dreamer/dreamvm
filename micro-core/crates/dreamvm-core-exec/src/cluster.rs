@@ -20,13 +20,16 @@ use dreamvm_core_actor::{
     enqueue_down_ref_tuple, enqueue_exit_tuple, fold_signal_into_actor, gate_bits,
     pack_alias_ref_id, read_local_ref_id,
 };
-use dreamvm_core_code::{CodeModule, CodeServer, FAULT_UNCAUGHT_EXCEPTION, NUM_F_REGS, NUM_X_REGS};
+use dreamvm_core_code::{
+    CLOSURE_FLAG_HAS_MOD_ID, CodeGen, CodeLoadError, CodeModule, CodeServer,
+    FAULT_UNCAUGHT_EXCEPTION, NUM_F_REGS, NUM_X_REGS,
+};
 use dreamvm_core_heap::region::ensure_proc_vec_space;
 use dreamvm_core_heap::{OriginAlloc, Processes, RegionOwner};
 use dreamvm_core_word::{
-    ATOM_BADARG, ATOM_ERROR, ATOM_EXIT, ATOM_FALSE, ATOM_NORMAL, ATOM_PROCESS, ATOM_THROW,
-    ATOM_TIMEOUT, ATOM_TRUE, AtomTable, CLOSURE_FLAG_EXT_FUN, HDR_CLOSURE, HDR_SUBTAG_MASK,
-    RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
+    ATOM_BADARG, ATOM_BADFUN, ATOM_ERROR, ATOM_EXIT, ATOM_FALSE, ATOM_NORMAL, ATOM_OK,
+    ATOM_PROCESS, ATOM_THROW, ATOM_TIMEOUT, ATOM_TRUE, AtomTable, CLOSURE_FLAG_EXT_FUN,
+    HDR_CLOSURE, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
 };
 
 use crate::beam_ops::{alloc_tuple_gc, bool_word, raise_beam_error, unpack_proper_list};
@@ -562,6 +565,57 @@ pub fn try_eval_kernel_bif(
             }
             Some(Ok(RawWord::atom(ATOM_TRUE)))
         }
+        ("check_process_code", 2) => {
+            let target_pid = env.regs[0];
+            let Some(mod_atom) = env.regs[1].as_atom() else {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            };
+            if target_pid.as_pid().is_none() {
+                return Some(Err(raise_beam_error(
+                    env,
+                    pc,
+                    *reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                )));
+            }
+            if target_pid == env.self_pid {
+                let holds = env.code_server.is_some_and(|cs| {
+                    let mut hit = cs.check_process_code(
+                        mod_atom,
+                        CodeGen::Old,
+                        Some(*env.active_mod_id),
+                        env.call_frames,
+                        env.catch_frames,
+                    );
+                    if !hit && let Some(cold) = kctx.cold.as_ref() {
+                        for sc in &cold.suspended_continuations {
+                            if let ExecutionHome::Beam(beam) = &sc.parked_home
+                                && cs.check_process_code(
+                                    mod_atom,
+                                    CodeGen::Old,
+                                    Some(beam.active_mod_id),
+                                    &beam.call_frames,
+                                    &beam.catch_frames,
+                                )
+                            {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    hit
+                });
+                return Some(Ok(bool_word(holds)));
+            }
+            Some(Ok(bool_word(false)))
+        }
         _ => None,
     }
 }
@@ -641,6 +695,7 @@ pub struct SchedulerShard {
     outbox: Vec<OutboundMsg>,
     turn_events: Vec<KernelTurnEvent>,
     expired_pids: Vec<RawWord>,
+    on_load_waiters: Vec<(u32, u32)>,
     drain_signals: Vec<SignalEnvelope, OriginAlloc<Processes>>,
     drain_spawns: Vec<PendingSpawn, OriginAlloc<Processes>>,
     results: Option<Arc<Mutex<HashMap<u64, CompletedActorRecord>>>>,
@@ -697,6 +752,7 @@ impl SchedulerShard {
             outbox: Vec::new(),
             turn_events: Vec::new(),
             expired_pids: Vec::new(),
+            on_load_waiters: Vec::new(),
             drain_signals: Vec::new_in(OriginAlloc::new()),
             drain_spawns: Vec::new_in(OriginAlloc::new()),
             results,
@@ -950,17 +1006,20 @@ impl SchedulerShard {
             return Ok(actor);
         }
 
-        let def_mod_atom = packed as u32;
         let lam_idx = (packed >> 32) as usize;
-        let Some(mod_id) = self.code_server.active_id_of(def_mod_atom) else {
-            return Err(DetachedTerm::immediate(RawWord::atom(
-                dreamvm_core_word::ATOM_UNDEF,
-            )));
+        let mod_id = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+            packed as u32
+        } else {
+            let def_mod_atom = packed as u32;
+            let Some(id) = self.code_server.active_id_of(def_mod_atom) else {
+                return Err(DetachedTerm::immediate(RawWord::atom(
+                    dreamvm_core_word::ATOM_UNDEF,
+                )));
+            };
+            id
         };
         let Some(mod_arc) = self.code_server.get_arc_by_id(mod_id) else {
-            return Err(DetachedTerm::immediate(RawWord::atom(
-                dreamvm_core_word::ATOM_UNDEF,
-            )));
+            return Err(DetachedTerm::immediate(RawWord::atom(ATOM_BADFUN)));
         };
         let Some(&lam) = mod_arc.lambdas.get(lam_idx) else {
             return Err(DetachedTerm::immediate(RawWord::atom(ATOM_BADARG)));
@@ -1066,6 +1125,11 @@ impl SchedulerShard {
             let mut self_term: Option<DetachedTerm> = None;
             let prev_gc_count = actor.exec.heap.minor_gc_count;
 
+            let global_lits = self.code_server.global_literals();
+            if !Arc::ptr_eq(&actor.exec.heap.lit, global_lits) {
+                actor.exec.heap.lit = Arc::clone(global_lits);
+            }
+
             let outcome = match &mut actor.exec.home {
                 ExecutionHome::Beam(beam) => {
                     let mut regs = [RawWord::nil(); NUM_X_REGS];
@@ -1112,6 +1176,11 @@ impl SchedulerShard {
                     let out = run_turn_with_kernel(&mut env, Some(&mut kctx));
                     self_term = kctx.terminate_self;
                     beam.active_mod_id = active_id;
+                    if let Some(cur_arc) = self.code_server.get_arc_by_id(active_id)
+                        && !Arc::ptr_eq(&beam.module, cur_arc)
+                    {
+                        beam.module = Arc::clone(cur_arc);
+                    }
                     actor.hot.x.copy_from_slice(&regs[..6]);
                     actor.exec.x_ext.copy_from_slice(&regs[6..]);
                     actor.hot.y_top = beam.saved_words.len() as u32;
@@ -1285,11 +1354,27 @@ impl SchedulerShard {
                 };
                 self.terminate_actor(slot_idx, None, exit_reason);
             }
-            TurnOutcomeView::Yield | TurnOutcomeView::Trap => {
+            TurnOutcomeView::Yield => {
                 if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
                     actor.hot.status = ActorStatus::Runnable;
                 }
                 self.run_queue.push_back(slot_idx);
+            }
+            TurnOutcomeView::Trap => {
+                if let Some(wait_mod) =
+                    dreamvm_core_code::unpack_on_load_trap_payload(outcome.payload)
+                    && self.code_server.has_pending_on_load(wait_mod)
+                {
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                        actor.hot.status = ActorStatus::WaitingRecv;
+                    }
+                    self.on_load_waiters.push((wait_mod, slot_idx));
+                } else {
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                        actor.hot.status = ActorStatus::Runnable;
+                    }
+                    self.run_queue.push_back(slot_idx);
+                }
             }
             TurnOutcomeView::WaitingRecv => {
                 if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
@@ -1465,6 +1550,21 @@ impl SchedulerShard {
         self.dir.send_signal(target_pid, sig)
     }
 
+    pub fn wake_on_load_waiters(&mut self, mod_atom: u32) {
+        let mut idx = 0usize;
+        while idx < self.on_load_waiters.len() {
+            if self.on_load_waiters[idx].0 == mod_atom {
+                let (_, slot_idx) = self.on_load_waiters.swap_remove(idx);
+                if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                    actor.hot.status = ActorStatus::Runnable;
+                    self.run_queue.push_back(slot_idx);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
     fn terminate_actor(
         &mut self,
         slot_idx: u32,
@@ -1477,6 +1577,8 @@ impl SchedulerShard {
         if let Some(pos) = self.active_slot_indices.iter().position(|&i| i == slot_idx) {
             self.active_slot_indices.swap_remove(pos);
         }
+        self.on_load_waiters.retain(|&(_, s)| s != slot_idx);
+        self.run_queue.retain(|&s| s != slot_idx);
         if actor.hot.active_timer.is_some() {
             let _ = self.timer_wheel.cancel(actor.hot.active_timer);
             actor.hot.active_timer = TimerToken::NONE;
@@ -1909,6 +2011,334 @@ impl SimCluster {
         }
         turns
     }
+
+    /// Executes a single simulated cluster step (advancing virtual timers if needed), returning
+    /// `true` iff a turn executed or timers advanced.
+    pub fn step_one_cluster_turn(&mut self, reduction_budget: u32) -> bool {
+        for shard in &mut self.shards {
+            shard.drain_spawns_and_signals();
+        }
+        let mut ready_scheds: Vec<usize> = Vec::with_capacity(self.shards.len());
+        for (idx, shard) in self.shards.iter().enumerate() {
+            if !shard.run_queue.is_empty() {
+                ready_scheds.push(idx);
+            }
+        }
+        if ready_scheds.is_empty() {
+            let earliest = self
+                .shards
+                .iter()
+                .filter_map(|s| s.timer_wheel.earliest_active_deadline())
+                .min();
+            let Some(next_ms) = earliest else {
+                return false;
+            };
+            let target_ms = next_ms.max(self.virtual_ms);
+            self.virtual_ms = target_ms;
+            self.wake_epochs_ms.push(target_ms);
+            for shard in &mut self.shards {
+                shard.advance_timers_to(target_ms);
+            }
+            return self.shards.iter().any(|s| s.has_work());
+        }
+        let pick = (self.next_u64() as usize) % ready_scheds.len();
+        let sched_idx = ready_scheds[pick];
+        self.shards[sched_idx].step_one_turn(reduction_budget)
+    }
+
+    /// Mutates the shared `CodeServer` between cluster turns without locking during hot turns.
+    pub fn mutate_code_server<R>(&mut self, f: impl FnOnce(&mut CodeServer) -> R) -> R {
+        let placeholder = Arc::new(CodeServer::new());
+        for shard in &mut self.shards {
+            shard.code_server = Arc::clone(&placeholder);
+        }
+        drop(placeholder);
+        let cs_mut = Arc::get_mut(&mut self.code_server)
+            .expect("SimCluster holds sole Arc<CodeServer> reference between turns");
+        let out = f(cs_mut);
+        for shard in &mut self.shards {
+            shard.code_server = Arc::clone(&self.code_server);
+        }
+        out
+    }
+
+    /// Stages a `CodeModule` into `CodeServer`:
+    /// - If `module.on_load_entry_pc` is `None`, commits `curr -> old`, `pending -> curr` immediately
+    ///   and returns `Ok(None)`.
+    /// - If `module.on_load_entry_pc` is `Some(epc)`, installs `pending` (`MODULE_FLAG_ON_LOAD_PENDING`)
+    ///   owned by a freshly spawned `owner_pid` executing at `(pend_id, epc)` and returns `Ok(Some(owner_pid))`,
+    ///   leaving `curr` active for external callers until `finish_staged_on_load` commits!
+    pub fn stage_beam_on_load(
+        &mut self,
+        mod_in: CodeModule,
+    ) -> Result<Option<RawWord>, CodeLoadError> {
+        for shard in &mut self.shards {
+            shard.drain_spawns_and_signals();
+        }
+        let name_atom = mod_in.name_atom;
+        let Some(epc) = mod_in.on_load_entry_pc else {
+            self.mutate_code_server(|cs| {
+                cs.stage_on_load(mod_in, RawWord::nil())?;
+                cs.commit_on_load(name_atom)?;
+                Ok(())
+            })?;
+            for shard in &mut self.shards {
+                shard.wake_on_load_waiters(name_atom);
+            }
+            return Ok(None);
+        };
+
+        let (sched_id, owner_pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        let staged = self.mutate_code_server(|cs| cs.stage_on_load(mod_in, owner_pid));
+        let (pend_id, pend_arc) = match staged {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.dir.release_pid(owner_pid);
+                return Err(e);
+            }
+        };
+
+        let shard = &mut self.shards[sched_id as usize];
+        shard.ensure_slot_len(slot_idx);
+        let mut actor = Actor::new_beam(
+            owner_pid,
+            pend_arc,
+            shard.default_young_cap,
+            shard.default_old_cap,
+        );
+        actor.exec.heap.lit = self.code_server.global_literals().clone();
+        if let ExecutionHome::Beam(beam) = &mut actor.exec.home {
+            beam.active_mod_id = pend_id;
+        }
+        actor.hot.pc = epc;
+        actor.hot.gates |= self.default_gates.load(Ordering::Relaxed);
+        shard.slots[slot_idx as usize] = Some(actor);
+        if !shard.active_slot_indices.contains(&slot_idx) {
+            shard.active_slot_indices.push(slot_idx);
+        }
+        shard.run_queue.push_back(slot_idx);
+        Ok(Some(owner_pid))
+    }
+
+    /// Commits or rolls back a staged `on_load` transaction based on `owner_pid`'s completion
+    /// record (`ok` -> `commit_on_load`; non-`ok` or crash -> `abort_on_load`), waking any
+    /// parked first-load external callers!
+    pub fn finish_staged_on_load(
+        &mut self,
+        mod_atom: u32,
+        owner_pid: RawWord,
+    ) -> Result<Arc<CodeModule>, CodeOnLoadFailure> {
+        let Some(rec) = self.completed_record(owner_pid) else {
+            self.mutate_code_server(|cs| {
+                cs.abort_on_load(mod_atom);
+            });
+            for shard in &mut self.shards {
+                shard.wake_on_load_waiters(mod_atom);
+            }
+            return Err(CodeOnLoadFailure::TimedOut);
+        };
+        let res = if rec.normal_return.as_ref().and_then(|d| d.as_atom()) == Some(ATOM_OK) {
+            self.mutate_code_server(|cs| {
+                cs.commit_on_load(mod_atom).map_err(CodeOnLoadFailure::Load)
+            })
+        } else if let Some(ret) = rec.normal_return {
+            self.mutate_code_server(|cs| {
+                cs.abort_on_load(mod_atom);
+            });
+            Err(CodeOnLoadFailure::ReturnedNonOk(ret))
+        } else {
+            self.mutate_code_server(|cs| {
+                cs.abort_on_load(mod_atom);
+            });
+            Err(CodeOnLoadFailure::Crashed(rec.exit_reason))
+        };
+        for shard in &mut self.shards {
+            shard.wake_on_load_waiters(mod_atom);
+        }
+        res
+    }
+
+    /// Loads `mod_in` into the 2-generation `CodeServer`, running any `-on_load(Fun/0)` hook on a
+    /// dedicated `Actor` while concurrent cluster actors continue running against prior `curr`
+    /// (or park on first load), and committing iff `Fun/0` returns `ok`.
+    pub fn load_beam_module(
+        &mut self,
+        mod_in: CodeModule,
+        reduction_budget: u32,
+        max_turns: usize,
+    ) -> Result<Arc<CodeModule>, CodeOnLoadFailure> {
+        let mod_atom = mod_in.name_atom;
+        let maybe_owner = self
+            .stage_beam_on_load(mod_in)
+            .map_err(CodeOnLoadFailure::Load)?;
+        let Some(owner_pid) = maybe_owner else {
+            return Ok(Arc::clone(
+                self.code_server
+                    .get_active(mod_atom)
+                    .expect("active module present after immediate commit"),
+            ));
+        };
+        let mut steps = 0usize;
+        while steps < max_turns && self.completed_record(owner_pid).is_none() {
+            if !self.step_one_cluster_turn(reduction_budget) {
+                break;
+            }
+            steps += 1;
+        }
+        self.finish_staged_on_load(mod_atom, owner_pid)
+    }
+
+    /// OTP `erlang:check_process_code/2` across all `SimCluster` shards: checks `IP`,
+    /// `call_frames`, and `catch_frames` (including parked `suspended_continuations`).
+    pub fn check_process_code(&mut self, pid: RawWord, mod_name: &str, code_gen: CodeGen) -> bool {
+        for shard in &mut self.shards {
+            shard.drain_spawns_and_signals();
+        }
+        let mod_atom = self.atoms.intern(mod_name);
+        let Some((sched_id, _, slot_idx)) = pid.as_pid() else {
+            return false;
+        };
+        let Some(actor) = self
+            .shards
+            .get(sched_id as usize)
+            .and_then(|s| s.slots.get(slot_idx as usize))
+            .and_then(|o| o.as_ref())
+        else {
+            return false;
+        };
+        if actor.hot.pid != pid {
+            return false;
+        }
+        actor_holds_code_gen(&self.code_server, actor, mod_atom, code_gen)
+    }
+
+    /// OTP `erlang:delete_module/1`: moves `curr -> old` (`ExportIC` invalidated via `ModuleEpoch`).
+    pub fn delete_module(&mut self, mod_name: &str) -> Result<bool, CodeLoadError> {
+        let mod_atom = self.atoms.intern(mod_name);
+        self.mutate_code_server(|cs| cs.delete_module(mod_atom))
+    }
+
+    /// OTP `code:soft_purge/1`: purges `old` iff zero live actors hold `old_mod_id`.
+    pub fn soft_purge(&mut self, mod_name: &str) -> bool {
+        for shard in &mut self.shards {
+            shard.drain_spawns_and_signals();
+        }
+        let mod_atom = self.atoms.intern(mod_name);
+        let Some(old_id) = self.code_server.old_id_of(mod_atom) else {
+            return true;
+        };
+        let lingering = self.shards.iter().any(|shard| {
+            shard
+                .slots
+                .iter()
+                .flatten()
+                .any(|actor| actor_holds_mod_id(actor, old_id))
+        });
+        if lingering {
+            return false;
+        }
+        self.mutate_code_server(|cs| cs.soft_purge(mod_atom, |_| false))
+    }
+
+    /// OTP `code:purge/1`: kills all lingering actors holding `old_mod_id` with reason `:killed`,
+    /// drops `old` so `OriginAlloc<Code>` frees immediately, and returns `true` iff any lingering
+    /// process was killed.
+    pub fn purge(&mut self, mod_name: &str) -> bool {
+        for shard in &mut self.shards {
+            shard.drain_spawns_and_signals();
+        }
+        let mod_atom = self.atoms.intern(mod_name);
+        let Some(old_id) = self.code_server.old_id_of(mod_atom) else {
+            return false;
+        };
+        let killed_atom = self.dir.atom_killed;
+        let mut killed_count = 0usize;
+        for shard in &mut self.shards {
+            let mut to_kill: Vec<u32> = Vec::new();
+            for &slot_idx in &shard.active_slot_indices {
+                if let Some(Some(actor)) = shard.slots.get(slot_idx as usize)
+                    && actor_holds_mod_id(actor, old_id)
+                {
+                    to_kill.push(slot_idx);
+                }
+            }
+            for slot_idx in to_kill {
+                shard.terminate_actor(
+                    slot_idx,
+                    None,
+                    DetachedTerm::immediate(RawWord::atom(killed_atom)),
+                );
+                killed_count += 1;
+            }
+        }
+        self.mutate_code_server(|cs| cs.purge(mod_atom, |_| killed_count))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum CodeOnLoadFailure {
+    Load(CodeLoadError),
+    ReturnedNonOk(DetachedTerm),
+    Crashed(DetachedTerm),
+    TimedOut,
+}
+
+fn actor_holds_mod_id(actor: &Actor, target_mod_id: u32) -> bool {
+    if let ExecutionHome::Beam(beam) = &actor.exec.home
+        && CodeServer::frames_hold_mod_id(
+            target_mod_id,
+            Some(beam.active_mod_id),
+            &beam.call_frames,
+            &beam.catch_frames,
+        )
+    {
+        return true;
+    }
+    if let Some(cold) = actor.exec.cold_suspended.as_ref() {
+        for sc in &cold.suspended_continuations {
+            if let ExecutionHome::Beam(beam) = &sc.parked_home
+                && CodeServer::frames_hold_mod_id(
+                    target_mod_id,
+                    Some(beam.active_mod_id),
+                    &beam.call_frames,
+                    &beam.catch_frames,
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn actor_holds_code_gen(cs: &CodeServer, actor: &Actor, mod_atom: u32, code_gen: CodeGen) -> bool {
+    if let ExecutionHome::Beam(beam) = &actor.exec.home
+        && cs.check_process_code(
+            mod_atom,
+            code_gen,
+            Some(beam.active_mod_id),
+            &beam.call_frames,
+            &beam.catch_frames,
+        )
+    {
+        return true;
+    }
+    if let Some(cold) = actor.exec.cold_suspended.as_ref() {
+        for sc in &cold.suspended_continuations {
+            if let ExecutionHome::Beam(beam) = &sc.parked_home
+                && cs.check_process_code(
+                    mod_atom,
+                    code_gen,
+                    Some(beam.active_mod_id),
+                    &beam.call_frames,
+                    &beam.catch_frames,
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // ============================================================================

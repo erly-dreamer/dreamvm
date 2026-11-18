@@ -263,13 +263,17 @@ trigger(err_it) -> erlang:error(boom_after).
     ));
     assert_eq!(hop_val.as_small(), Some(oracle[0]));
 
-    // Verify `ExportIC` caches on all 3 modules are populated at `server.epoch()`!
-    let cur_epoch = server.epoch();
+    // Verify `ExportIC` caches on all 3 modules are populated at their target `ModuleEpoch`!
     for m_name in ["c8_alpha", "c8_beta", "c8_gamma"] {
         let m = server.get_active(atoms.intern(m_name)).unwrap();
         assert!(
-            m.export_ics.iter().any(|ic| ic.probe(cur_epoch).is_some()),
-            "{m_name} ExportIC must be warm at epoch {cur_epoch}"
+            m.ext_calls.iter().any(|ext| {
+                let target_ep = server.module_epoch_of(ext.mod_atom);
+                m.export_ics[ext.export_ic_idx as usize]
+                    .probe(target_ep)
+                    .is_some()
+            }),
+            "{m_name} ExportIC must be warm at target ModuleEpoch"
         );
     }
 

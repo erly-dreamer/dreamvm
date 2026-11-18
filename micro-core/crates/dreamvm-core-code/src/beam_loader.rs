@@ -126,6 +126,7 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
     // Pass 2: Materialize `SPACE_LITERAL` values and lower instructions + side-tables.
     let mut ctx = LowerCtx::new(mod_atom, atoms, &label_to_pc);
     let mut functions: Vec<FunctionDesc> = Vec::with_capacity(disasm.functions.len());
+    let mut on_load_entry_pc: Option<u32> = None;
 
     for func in &disasm.functions {
         let fun_atom = atoms.intern(func.name.as_str());
@@ -134,6 +135,9 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
         let entry_pc = *label_to_pc
             .get(&func.entry)
             .ok_or(BeamLoadError::LabelNotFound(func.entry))?;
+        if func.instructions.iter().any(|i| i.op.name == "on_load") {
+            on_load_entry_pc = Some(entry_pc);
+        }
         let is_exported = exports.contains_key(&(fun_atom, arity));
         let func_idx = functions.len() as u32;
         functions.push(FunctionDesc {
@@ -157,7 +161,7 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
         }
     }
 
-    Ok(ctx.finish(functions, exports, lambdas))
+    Ok(ctx.finish(functions, exports, lambdas, on_load_entry_pc))
 }
 
 /// Exact number of `Insn` words emitted for a single `erly_beam_disasm::Instruction`.
@@ -239,6 +243,7 @@ impl<'a> LowerCtx<'a> {
         functions: Vec<FunctionDesc>,
         exports: HashMap<(u32, u8), u32>,
         lambdas: Vec<LambdaDesc>,
+        on_load_entry_pc: Option<u32>,
     ) -> CodeModule {
         let mut jt = Vec::with_capacity_in(self.jump_tables.len(), OriginAlloc::new());
         jt.extend(self.jump_tables);
@@ -266,6 +271,9 @@ impl<'a> LowerCtx<'a> {
 
         CodeModule {
             name_atom: self.mod_atom,
+            module_epoch: Arc::new(crate::ModuleEpoch::new(1)),
+            flags: core::sync::atomic::AtomicU8::new(0),
+            on_load_entry_pc,
             insns: alloc_code_slice(&self.insns),
             literal_pool: Arc::from(self.lit_words),
             root_literals: alloc_code_slice(&self.root_literals),

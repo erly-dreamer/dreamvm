@@ -11,7 +11,7 @@
 
 pub mod beam_loader;
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::mem::DropGuard;
 use std::sync::Arc;
@@ -669,9 +669,11 @@ impl ExportIC {
 
     #[inline(always)]
     pub fn populate(&self, epoch: u64, mod_id: u32, entry_pc: u32) {
-        let packed = ((mod_id as u64) << 32) | (entry_pc as u64);
-        self.target_mod_and_pc.store(packed, Ordering::Relaxed);
-        self.cached_epoch.store(epoch, Ordering::Release);
+        if epoch != 0 {
+            let packed = ((mod_id as u64) << 32) | (entry_pc as u64);
+            self.target_mod_and_pc.store(packed, Ordering::Relaxed);
+            self.cached_epoch.store(epoch, Ordering::Release);
+        }
     }
 }
 
@@ -969,10 +971,101 @@ pub struct CatchFrame {
     pub y_stack_depth: u32,
 }
 
+/// Per-module atomic invalidation counter (`MASTER-BLUEPRINT.md` §4.4.3).
+/// Returning `0` indicates no current generation is active (`delete_module`), causing any
+/// `ExportIC` targeting this module to miss in `1` instruction without touching other modules!
+pub struct ModuleEpoch {
+    counter: AtomicU64,
+}
+
+impl Default for ModuleEpoch {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+impl ModuleEpoch {
+    pub const fn new(initial: u64) -> Self {
+        Self {
+            counter: AtomicU64::new(initial),
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self) -> u64 {
+        self.counter.load(Ordering::Acquire)
+    }
+
+    #[inline(always)]
+    pub fn bump(&self) -> u64 {
+        let mut next = self.counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if next == 0 {
+            next = 1;
+            self.counter.store(1, Ordering::Release);
+        }
+        next
+    }
+}
+
+pub const MODULE_FLAG_ON_LOAD_PENDING: u8 = 1 << 0;
+pub const MODULE_FLAG_OLD_GEN: u8 = 1 << 1;
+/// Set in `HDR_CLOSURE` `flags` when `packed as u32` stores an exact `CodeServer` `mod_id`
+/// (allowing closures created in `pending` or `old` to resolve their exact generation, and
+/// raising `{badfun, Fun}` once `old` is purged!).
+pub const CLOSURE_FLAG_HAS_MOD_ID: u8 = 0x02;
+/// High-32-bit tag in `TurnOutcome::TRAP` `payload` indicating an external caller parked
+/// awaiting initial `on_load` completion for `mod_atom` (`payload as u32`).
+pub const TRAP_ON_LOAD_MAGIC: u32 = 0x4F4E_4C44;
+
+#[inline(always)]
+pub const fn pack_on_load_trap_payload(mod_atom: u32) -> u64 {
+    ((TRAP_ON_LOAD_MAGIC as u64) << 32) | (mod_atom as u64)
+}
+
+#[inline(always)]
+pub const fn unpack_on_load_trap_payload(payload: u64) -> Option<u32> {
+    if (payload >> 32) as u32 == TRAP_ON_LOAD_MAGIC {
+        Some(payload as u32)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CodeGen {
+    Current,
+    Old,
+    PendingOnLoad,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CodeLoadError {
+    /// Cannot load or delete module because an unpurged `old` generation already exists.
+    NotPurged,
+    /// Another `on_load` transaction is already in progress for this module.
+    OnLoadAlreadyPending,
+    /// No `pending` `on_load` module was staged for `commit_on_load`.
+    NoPendingOnLoad,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExportLookup {
+    Resolved {
+        mod_id: u32,
+        entry_pc: u32,
+    },
+    /// Module's initial load is running `on_load` (`curr` is `None`); external callers park!
+    ParkOnLoadPending,
+    Undef,
+}
+
 /// Immutable compiled bytecode module with `OriginAlloc<Code>`-accounted instruction stream
 /// and side-tables + shared `SPACE_LITERAL` pool.
 pub struct CodeModule {
     pub name_atom: u32,
+    pub module_epoch: Arc<ModuleEpoch>,
+    pub flags: AtomicU8,
+    pub on_load_entry_pc: Option<u32>,
     pub insns: Box<[Insn], OriginAlloc<Code>>,
     pub literal_pool: Arc<[RawWord]>,
     pub root_literals: Box<[RawWord], OriginAlloc<Code>>,
@@ -1032,6 +1125,9 @@ impl CodeModule {
         jt.extend(jump_tables_in);
         Self {
             name_atom,
+            module_epoch: Arc::new(ModuleEpoch::new(1)),
+            flags: AtomicU8::new(0),
+            on_load_entry_pc: None,
             insns: alloc_code_slice(insns),
             literal_pool,
             root_literals: alloc_code_slice(root_literals),
@@ -1052,6 +1148,16 @@ impl CodeModule {
             map_ops: Vec::new_in(OriginAlloc::new()),
             ic_count,
         }
+    }
+
+    #[inline(always)]
+    pub fn is_on_load_pending(&self) -> bool {
+        (self.flags.load(Ordering::Acquire) & MODULE_FLAG_ON_LOAD_PENDING) != 0
+    }
+
+    #[inline(always)]
+    pub fn is_old_generation(&self) -> bool {
+        (self.flags.load(Ordering::Acquire) & MODULE_FLAG_OLD_GEN) != 0
     }
 
     #[inline]
@@ -1081,14 +1187,39 @@ impl CodeModule {
     }
 }
 
-/// Module registry with `O(1)` `mod_id` indexing (`0` `Arc` clones per `ExportIC` call!),
-/// epoch-counted hot code swap, and transactional `on_load` staging guarded by
-/// Rust `1.100.0` `std::mem::DropGuard`.
+/// 2-generation `(curr, old, pending)` slot for a single module atom.
+pub struct ModuleGenerationSlot {
+    pub epoch: Arc<ModuleEpoch>,
+    pub curr: Option<(u32, Arc<CodeModule>)>,
+    pub old: Option<(u32, Arc<CodeModule>)>,
+    pub pending: Option<(u32, Arc<CodeModule>)>,
+    pub on_load_owner_pid: Option<RawWord>,
+}
+
+impl ModuleGenerationSlot {
+    fn new() -> Self {
+        Self {
+            epoch: Arc::new(ModuleEpoch::new(1)),
+            curr: None,
+            old: None,
+            pending: None,
+            on_load_owner_pid: None,
+        }
+    }
+}
+
+/// OTP 2-generation `(curr, old, pending)` `CodeServer` with:
+/// - `O(1)` `mod_id` indexing (`0` `Arc` clones per `ExportIC` call!),
+/// - Per-module `ModuleEpoch` (`AtomicU64`) invalidation + global `vm_epoch`,
+/// - Pre-public `on_load` isolation (`ON_LOAD_PENDING`: intra-module calls on `on_load_owner_pid`
+///   resolve `pending` while external callers continue seeing prior `curr` or park on first load),
+/// - `check_process_code` scanning `IP`, `call_frames`, and `catch_frames`,
+/// - `delete_module`, `soft_purge`, and `purge` (dropping `old` so `OriginAlloc<Code>` frees!).
 pub struct CodeServer {
     epoch: u64,
-    active: HashMap<u32, u32>,
-    modules_by_id: Vec<Arc<CodeModule>>,
-    staged_on_load: HashMap<u32, Arc<CodeModule>>,
+    slots: HashMap<u32, ModuleGenerationSlot>,
+    modules_by_id: Vec<Option<Arc<CodeModule>>>,
+    pending_on_load_count: usize,
     global_lit_words: Vec<RawWord>,
     global_lit_arc: Arc<[RawWord]>,
     pub ets: dreamvm_core_heap::ets::EtsRegistry,
@@ -1106,9 +1237,9 @@ impl CodeServer {
         let global_lit_arc: Arc<[RawWord]> = Arc::from(global_lit_words.as_slice());
         Self {
             epoch: 1,
-            active: HashMap::new(),
+            slots: HashMap::new(),
             modules_by_id: Vec::new(),
-            staged_on_load: HashMap::new(),
+            pending_on_load_count: 0,
             global_lit_words,
             global_lit_arc,
             ets: dreamvm_core_heap::ets::EtsRegistry::new(),
@@ -1120,82 +1251,368 @@ impl CodeServer {
         self.epoch
     }
 
+    /// Per-module `ModuleEpoch` value (`0` if `curr` is `None`, e.g. uninstalled or `delete_module`).
+    #[inline]
+    pub fn module_epoch_of(&self, name_atom: u32) -> u64 {
+        let Some(slot) = self.slots.get(&name_atom) else {
+            return 0;
+        };
+        if slot.curr.is_none() || slot.pending.is_some() {
+            0
+        } else {
+            slot.epoch.get()
+        }
+    }
+
+    #[inline(always)]
+    pub fn has_any_pending_on_load(&self) -> bool {
+        self.pending_on_load_count != 0
+    }
+
+    #[inline]
+    pub fn has_pending_on_load(&self, name_atom: u32) -> bool {
+        self.pending_on_load_count != 0
+            && self
+                .slots
+                .get(&name_atom)
+                .is_some_and(|s| s.pending.is_some())
+    }
+
     #[inline(always)]
     pub fn global_literals(&self) -> &Arc<[RawWord]> {
         &self.global_lit_arc
     }
 
     pub fn get_active(&self, name_atom: u32) -> Option<&Arc<CodeModule>> {
-        let &mod_id = self.active.get(&name_atom)?;
-        self.modules_by_id.get(mod_id as usize)
+        self.slots
+            .get(&name_atom)
+            .and_then(|s| s.curr.as_ref().map(|(_, m)| m))
+    }
+
+    pub fn get_old(&self, name_atom: u32) -> Option<&Arc<CodeModule>> {
+        self.slots
+            .get(&name_atom)
+            .and_then(|s| s.old.as_ref().map(|(_, m)| m))
+    }
+
+    pub fn get_pending(&self, name_atom: u32) -> Option<&Arc<CodeModule>> {
+        self.slots
+            .get(&name_atom)
+            .and_then(|s| s.pending.as_ref().map(|(_, m)| m))
     }
 
     #[inline(always)]
     pub fn get_by_id(&self, mod_id: u32) -> Option<&CodeModule> {
         self.modules_by_id
             .get(mod_id as usize)
-            .map(|arc| arc.as_ref())
+            .and_then(|o| o.as_deref())
     }
 
     #[inline(always)]
     pub fn get_arc_by_id(&self, mod_id: u32) -> Option<&Arc<CodeModule>> {
-        self.modules_by_id.get(mod_id as usize)
+        self.modules_by_id
+            .get(mod_id as usize)
+            .and_then(|o| o.as_ref())
     }
 
     #[inline]
     pub fn active_id_of(&self, name_atom: u32) -> Option<u32> {
-        self.active.get(&name_atom).copied()
+        self.slots
+            .get(&name_atom)
+            .and_then(|s| s.curr.as_ref().map(|&(id, _)| id))
     }
 
-    /// Resolves `(mod_atom, fun_atom, arity)` to `(mod_id, entry_pc)` on `ExportIC` miss.
+    #[inline]
+    pub fn old_id_of(&self, name_atom: u32) -> Option<u32> {
+        self.slots
+            .get(&name_atom)
+            .and_then(|s| s.old.as_ref().map(|&(id, _)| id))
+    }
+
+    /// Resolves `(mod_atom, fun_atom, arity)` to `(mod_id, entry_pc)` for public `curr` callers.
     pub fn resolve_export(&self, mod_atom: u32, fun_atom: u32, arity: u8) -> Option<(u32, u32)> {
-        let &mod_id = self.active.get(&mod_atom)?;
-        let module = self.modules_by_id.get(mod_id as usize)?;
+        let slot = self.slots.get(&mod_atom)?;
+        let (mod_id, module) = slot.curr.as_ref()?;
         let entry_pc = module.find_export(fun_atom, arity)?;
-        Some((mod_id, entry_pc))
+        Some((*mod_id, entry_pc))
     }
 
+    /// Caller-aware export lookup enforcing OTP 29 `on_load` pre-public isolation:
+    /// - Intra-module local calls (`BCall`/`BCallOnly`) and local closures on `on_load_owner_pid`
+    ///   execute directly inside `pending`.
+    /// - Qualified `M:F/A` calls while `pending` is staged resolve `curr` if a prior generation is
+    ///   active; on initial load (`curr` is `None`), external callers receive `ParkOnLoadPending`,
+    ///   whereas `on_load_owner_pid` receives `Undef` (matching OTP 29 and avoiding self-deadlock!).
+    pub fn resolve_export_for_caller(
+        &self,
+        caller_pid: RawWord,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+    ) -> ExportLookup {
+        let Some(slot) = self.slots.get(&mod_atom) else {
+            return ExportLookup::Undef;
+        };
+        if slot.pending.is_some() {
+            if let Some((curr_id, curr_mod)) = slot.curr.as_ref() {
+                return match curr_mod.find_export(fun_atom, arity) {
+                    Some(entry_pc) => ExportLookup::Resolved {
+                        mod_id: *curr_id,
+                        entry_pc,
+                    },
+                    None => ExportLookup::Undef,
+                };
+            }
+            if slot.on_load_owner_pid == Some(caller_pid) {
+                return ExportLookup::Undef;
+            }
+            return ExportLookup::ParkOnLoadPending;
+        }
+        if let Some((curr_id, curr_mod)) = slot.curr.as_ref()
+            && let Some(entry_pc) = curr_mod.find_export(fun_atom, arity)
+        {
+            ExportLookup::Resolved {
+                mod_id: *curr_id,
+                entry_pc,
+            }
+        } else {
+            ExportLookup::Undef
+        }
+    }
+
+    /// Stages `module` into `pending` (`MODULE_FLAG_ON_LOAD_PENDING`) owned by `owner_pid`,
+    /// keeping `curr` untouched until `commit_on_load` succeeds.
+    pub fn stage_on_load(
+        &mut self,
+        mut module: CodeModule,
+        owner_pid: RawWord,
+    ) -> Result<(u32, Arc<CodeModule>), CodeLoadError> {
+        let name_atom = module.name_atom;
+        if let Some(existing) = self.slots.get(&name_atom) {
+            if existing.pending.is_some() {
+                return Err(CodeLoadError::OnLoadAlreadyPending);
+            }
+            if existing.curr.is_some() && existing.old.is_some() {
+                return Err(CodeLoadError::NotPurged);
+            }
+        }
+
+        let mod_id = self.modules_by_id.len() as u32;
+        self.relocate_module_literals(&mut module, mod_id);
+
+        let slot = self
+            .slots
+            .entry(name_atom)
+            .or_insert_with(ModuleGenerationSlot::new);
+        module.module_epoch = Arc::clone(&slot.epoch);
+        module
+            .flags
+            .store(MODULE_FLAG_ON_LOAD_PENDING, Ordering::Release);
+
+        let arc_mod = Arc::new(module);
+        self.modules_by_id.push(Some(Arc::clone(&arc_mod)));
+        slot.pending = Some((mod_id, Arc::clone(&arc_mod)));
+        slot.on_load_owner_pid = Some(owner_pid);
+        self.pending_on_load_count += 1;
+        Ok((mod_id, arc_mod))
+    }
+
+    /// Commits a staged `pending` module (`curr -> old`, `pending -> curr`), clearing
+    /// `MODULE_FLAG_ON_LOAD_PENDING` and bumping both `vm_epoch` and `ModuleEpoch`.
+    pub fn commit_on_load(&mut self, name_atom: u32) -> Result<Arc<CodeModule>, CodeLoadError> {
+        let Some(slot) = self.slots.get_mut(&name_atom) else {
+            return Err(CodeLoadError::NoPendingOnLoad);
+        };
+        let Some((pend_id, pend_arc)) = slot.pending.take() else {
+            return Err(CodeLoadError::NoPendingOnLoad);
+        };
+        slot.on_load_owner_pid = None;
+        self.pending_on_load_count = self.pending_on_load_count.saturating_sub(1);
+        pend_arc
+            .flags
+            .fetch_and(!MODULE_FLAG_ON_LOAD_PENDING, Ordering::AcqRel);
+
+        if let Some((prev_id, prev_arc)) = slot.curr.take() {
+            prev_arc
+                .flags
+                .fetch_or(MODULE_FLAG_OLD_GEN, Ordering::AcqRel);
+            slot.old = Some((prev_id, prev_arc));
+        }
+        slot.curr = Some((pend_id, Arc::clone(&pend_arc)));
+        slot.epoch.bump();
+        self.epoch = self.epoch.wrapping_add(1);
+        Ok(pend_arc)
+    }
+
+    /// Aborts a staged `pending` module on non-`ok` return or exception, leaving `curr` and `old`
+    /// completely untouched and freeing `pending` from `modules_by_id`.
+    pub fn abort_on_load(&mut self, name_atom: u32) -> bool {
+        let Some(slot) = self.slots.get_mut(&name_atom) else {
+            return false;
+        };
+        let Some((pend_id, _)) = slot.pending.take() else {
+            return false;
+        };
+        slot.on_load_owner_pid = None;
+        self.pending_on_load_count = self.pending_on_load_count.saturating_sub(1);
+        if let Some(entry) = self.modules_by_id.get_mut(pend_id as usize) {
+            *entry = None;
+        }
+        true
+    }
+
+    /// Convenience synchronous registration (`curr -> old`; if `old` was already occupied in a
+    /// unit test, replaces `old` cleanly).
     pub fn register_module(&mut self, module: CodeModule) -> Arc<CodeModule> {
+        let name_atom = module.name_atom;
+        if self
+            .slots
+            .get(&name_atom)
+            .is_some_and(|s| s.curr.is_some() && s.old.is_some())
+        {
+            let _ = self.purge(name_atom, |_| 0);
+        }
         let Ok(arc) = self.load_with_on_load::<core::convert::Infallible>(module, |_| Ok(()));
         arc
     }
 
-    /// Stages `module` into `staged_on_load`, runs `on_load_hook(&module)`, and promotes it
-    /// to `active` (bumping `epoch`) ONLY on `Ok(())`. If `on_load_hook` returns `Err` or
-    /// unwinds, Rust `1.100.0` `std::mem::DropGuard` automatically purges the staged entry!
+    /// Stages `module` into `pending`, runs `on_load_hook(&module)`, and promotes it to `curr`
+    /// (`curr -> old`) ONLY on `Ok(())`. If `on_load_hook` returns `Err` or unwinds, Rust `1.100.0`
+    /// `std::mem::DropGuard` automatically rolls back `pending` and `global_lit_words`!
     pub fn load_with_on_load<E>(
         &mut self,
-        mut module: CodeModule,
+        module: CodeModule,
         on_load_hook: impl FnOnce(&CodeModule) -> Result<(), E>,
     ) -> Result<Arc<CodeModule>, E> {
         let saved_lit_len = self.global_lit_words.len();
-        self.relocate_module_literals(&mut module);
-
         let name_atom = module.name_atom;
-        let arc_mod = Arc::new(module);
-        self.staged_on_load.insert(name_atom, Arc::clone(&arc_mod));
+        if self
+            .slots
+            .get(&name_atom)
+            .is_some_and(|s| s.curr.is_some() && s.old.is_some())
+        {
+            let _ = self.purge(name_atom, |_| 0);
+        }
+        let (_, arc_mod) = self
+            .stage_on_load(module, RawWord::nil())
+            .expect("stage_on_load after old-slot check");
 
-        let guard = DropGuard::new(
-            (&mut self.staged_on_load, &mut self.global_lit_words),
-            move |(staged, lit_words)| {
-                staged.remove(&name_atom);
-                lit_words.truncate(saved_lit_len);
-            },
-        );
+        let guard = DropGuard::new(self, move |srv| {
+            let _ = srv.abort_on_load(name_atom);
+            srv.global_lit_words.truncate(saved_lit_len);
+            srv.global_lit_arc = Arc::from(srv.global_lit_words.as_slice());
+        });
 
         on_load_hook(&arc_mod)?;
 
-        let (staged, _) = DropGuard::dismiss(guard);
-        staged.remove(&name_atom);
-        self.global_lit_arc = Arc::from(self.global_lit_words.as_slice());
-        let mod_id = self.modules_by_id.len() as u32;
-        self.modules_by_id.push(Arc::clone(&arc_mod));
-        self.epoch = self.epoch.wrapping_add(1);
-        self.active.insert(name_atom, mod_id);
-        Ok(arc_mod)
+        let srv = DropGuard::dismiss(guard);
+        Ok(srv
+            .commit_on_load(name_atom)
+            .expect("commit staged on_load module"))
     }
 
-    fn relocate_module_literals(&mut self, module: &mut CodeModule) {
+    /// OTP `erlang:check_process_code/2` primitive: returns `true` iff a process holds a live
+    /// direct pointer (`active_mod_id` IP, `call_frames` return continuation, or `catch_frames`
+    /// landing pad) into the specified `(name_atom, code_gen)` module generation.
+    pub fn check_process_code(
+        &self,
+        name_atom: u32,
+        code_gen: CodeGen,
+        active_mod_id: Option<u32>,
+        call_frames: &[CallFrame],
+        catch_frames: &[CatchFrame],
+    ) -> bool {
+        let Some(slot) = self.slots.get(&name_atom) else {
+            return false;
+        };
+        let target_id = match code_gen {
+            CodeGen::Current => slot.curr.as_ref().map(|&(id, _)| id),
+            CodeGen::Old => slot.old.as_ref().map(|&(id, _)| id),
+            CodeGen::PendingOnLoad => slot.pending.as_ref().map(|&(id, _)| id),
+        };
+        let Some(tid) = target_id else {
+            return false;
+        };
+        Self::frames_hold_mod_id(tid, active_mod_id, call_frames, catch_frames)
+    }
+
+    #[inline]
+    pub fn frames_hold_mod_id(
+        target_mod_id: u32,
+        active_mod_id: Option<u32>,
+        call_frames: &[CallFrame],
+        catch_frames: &[CatchFrame],
+    ) -> bool {
+        if active_mod_id == Some(target_mod_id) {
+            return true;
+        }
+        if call_frames.iter().any(|f| f.caller_mod_id == target_mod_id) {
+            return true;
+        }
+        catch_frames.iter().any(|cf| cf.mod_id == target_mod_id)
+    }
+
+    /// OTP `erlang:delete_module/1`: moves `curr -> old` (`ExportIC` invalidated via `ModuleEpoch`),
+    /// failing with `Err(CodeLoadError::NotPurged)` if `old` is already occupied.
+    pub fn delete_module(&mut self, name_atom: u32) -> Result<bool, CodeLoadError> {
+        let Some(slot) = self.slots.get_mut(&name_atom) else {
+            return Ok(false);
+        };
+        if slot.curr.is_none() {
+            return Ok(false);
+        }
+        if slot.old.is_some() {
+            return Err(CodeLoadError::NotPurged);
+        }
+        let (prev_id, prev_arc) = slot.curr.take().unwrap();
+        prev_arc
+            .flags
+            .fetch_or(MODULE_FLAG_OLD_GEN, Ordering::AcqRel);
+        slot.old = Some((prev_id, prev_arc));
+        slot.epoch.bump();
+        self.epoch = self.epoch.wrapping_add(1);
+        Ok(true)
+    }
+
+    /// OTP `code:soft_purge/1`: purges `old` iff `any_lingering(old_mod_id)` returns `false`.
+    pub fn soft_purge(&mut self, name_atom: u32, any_lingering: impl FnOnce(u32) -> bool) -> bool {
+        let Some(slot) = self.slots.get_mut(&name_atom) else {
+            return true;
+        };
+        let Some((old_id, _)) = slot.old.as_ref() else {
+            return true;
+        };
+        let old_id = *old_id;
+        if any_lingering(old_id) {
+            return false;
+        }
+        slot.old = None;
+        if let Some(entry) = self.modules_by_id.get_mut(old_id as usize) {
+            *entry = None;
+        }
+        slot.epoch.bump();
+        true
+    }
+
+    /// OTP `code:purge/1`: invokes `kill_lingering(old_mod_id)` to terminate every lingering
+    /// process holding `old_mod_id` with reason `:killed`, drops `old`, and returns `true` iff
+    /// at least one lingering process was killed.
+    pub fn purge(&mut self, name_atom: u32, kill_lingering: impl FnOnce(u32) -> usize) -> bool {
+        let Some(slot) = self.slots.get_mut(&name_atom) else {
+            return false;
+        };
+        let Some((old_id, _)) = slot.old.take() else {
+            return false;
+        };
+        let killed = kill_lingering(old_id);
+        if let Some(entry) = self.modules_by_id.get_mut(old_id as usize) {
+            *entry = None;
+        }
+        slot.epoch.bump();
+        killed > 0
+    }
+
+    fn relocate_module_literals(&mut self, module: &mut CodeModule, mod_id: u32) {
         if module.literal_pool.len() <= 1 {
             module.literal_pool = Arc::clone(&self.global_lit_arc);
             return;
@@ -1212,6 +1629,23 @@ impl CodeServer {
                 self.global_lit_words
                     .push(shift_lit_ptr(tail[cursor + 1], delta));
                 cursor += 2;
+            } else if (w0.0 & HDR_SUBTAG_MASK) == HDR_CLOSURE
+                && (((w0.0 >> 7) & 0xFF) as u8 & dreamvm_core_word::CLOSURE_FLAG_EXT_FUN) == 0
+            {
+                let flags = ((w0.0 >> 7) & 0xFF) as u8;
+                let payload = RawWord::header_payload(w0.0);
+                let orig_packed = tail[cursor + 1].0;
+                let new_packed = (mod_id as u64) | (orig_packed & 0xFFFF_FFFF_0000_0000);
+                self.global_lit_words.push(RawWord::closure_header(
+                    payload,
+                    flags | CLOSURE_FLAG_HAS_MOD_ID,
+                ));
+                self.global_lit_words.push(RawWord(new_packed));
+                for off in 2..(2 + payload) {
+                    self.global_lit_words
+                        .push(shift_lit_ptr(tail[cursor + off], delta));
+                }
+                cursor += 2 + payload;
             } else {
                 let payload = RawWord::header_payload(w0.0);
                 let (total, traced_start, traced_end) = match w0.0 & HDR_SUBTAG_MASK {
@@ -1246,7 +1680,8 @@ impl CodeServer {
                 *kt = shift_lit_ptr(*kt, delta);
             }
         }
-        module.literal_pool = Arc::from(self.global_lit_words.as_slice());
+        self.global_lit_arc = Arc::from(self.global_lit_words.as_slice());
+        module.literal_pool = Arc::clone(&self.global_lit_arc);
     }
 }
 
@@ -1290,7 +1725,7 @@ mod tests {
             server.load_with_on_load(failed_mod, |_| Err("on_load_aborted"));
         assert!(res.is_err());
         assert!(server.get_active(77).is_none());
-        assert!(!server.staged_on_load.contains_key(&77));
+        assert!(server.get_pending(77).is_none());
 
         let ok_mod = CodeModule::new(
             77,

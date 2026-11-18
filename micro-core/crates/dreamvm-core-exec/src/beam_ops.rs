@@ -9,9 +9,9 @@ static NEXT_LOCAL_REF_ID: AtomicU64 = AtomicU64::new(1);
 use dreamvm_core_actor::{Actor, LocalTimerWheel, TurnOutcome, TurnOutcomeView};
 use dreamvm_core_bif::{BifErr, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt};
 use dreamvm_core_code::{
-    BifIC, BifSiteDesc, CALL_FRAME_BEAM_MARKER, CallFrame, CodeModule, CodeServer,
-    FAULT_UNCAUGHT_EXCEPTION, MapOpDesc, NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS, Op16, Opcode, Reg16,
-    TypeTestKind,
+    BifIC, BifSiteDesc, CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CodeModule,
+    CodeServer, ExportLookup, FAULT_UNCAUGHT_EXCEPTION, MapOpDesc, NO_FAIL_PC, NUM_F_REGS,
+    NUM_X_REGS, Op16, Opcode, Reg16, TypeTestKind,
 };
 use dreamvm_core_heap::RegionOwner;
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
@@ -177,14 +177,19 @@ pub fn eval_is_function2(
             s.get(idx + 2).and_then(|w| w.as_small()) == Some(expected_arity)
         } else {
             let packed = s.get(idx + 1).map(|w| w.0).unwrap_or(0);
-            let def_mod_atom = packed as u32;
             let lam_idx = (packed >> 32) as usize;
-            let def_mod = if def_mod_atom == module.name_atom {
-                Some(module)
+            let def_mod = if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+                let mod_id = packed as u32;
+                code_server.and_then(|cs| cs.get_by_id(mod_id))
             } else {
-                code_server
-                    .and_then(|cs| cs.get_active(def_mod_atom))
-                    .map(|a| a.as_ref())
+                let def_mod_atom = packed as u32;
+                if def_mod_atom == module.name_atom {
+                    Some(module)
+                } else {
+                    code_server
+                        .and_then(|cs| cs.get_active(def_mod_atom))
+                        .map(|a| a.as_ref())
+                }
             };
             def_mod
                 .and_then(|m| m.lambdas.get(lam_idx))
@@ -1089,7 +1094,17 @@ pub fn exec_make_fun3(env: &mut InterpTurnEnv<'_, '_>, dst: Reg16, desc_idx: usi
     for &op in &*desc.env {
         env_words.push(read_op16(env.regs, env.saved_words, env.module, op));
     }
-    let packed = (env.module.name_atom as u64) | ((desc.lambda_idx as u64) << 32);
+    let (cls_flags, packed) = if env.code_server.is_some() {
+        (
+            CLOSURE_FLAG_HAS_MOD_ID,
+            (*env.active_mod_id as u64) | ((desc.lambda_idx as u64) << 32),
+        )
+    } else {
+        (
+            0,
+            (env.module.name_atom as u64) | ((desc.lambda_idx as u64) << 32),
+        )
+    };
     if env.heap.young_top + need > env.heap.young.len() {
         let base = env.saved_words.len();
         env.saved_words.extend_from_slice(&env_words);
@@ -1098,7 +1113,7 @@ pub fn exec_make_fun3(env: &mut InterpTurnEnv<'_, '_>, dst: Reg16, desc_idx: usi
         env.saved_words.truncate(base);
     }
     let top = env.heap.young_top;
-    env.heap.young[top] = RawWord::closure_header(env_len, 0);
+    env.heap.young[top] = RawWord::closure_header(env_len, cls_flags);
     env.heap.young[top + 1] = RawWord(packed);
     env.heap.young[top + 2..top + 2 + env_len].copy_from_slice(&env_words);
     env.heap.young_top = top + need;
@@ -1197,8 +1212,49 @@ pub fn exec_call_fun_with_kernel<'code>(
         );
     }
 
-    let def_mod_atom = packed as u32;
     let lam_idx = (packed >> 32) as usize;
+    if (flags & CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+        let mod_id = packed as u32;
+        let Some(target_mod) = env.code_server.and_then(|cs| cs.get_by_id(mod_id)) else {
+            let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
+            return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+        };
+        let Some(&lam) = target_mod.lambdas.get(lam_idx) else {
+            let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADFUN), fun_word]);
+            return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+        };
+        if lam.arity != call_arity {
+            env.saved_words.push(fun_word);
+            let args_list = build_args_list(env, call_arity as usize);
+            let fw = env.saved_words.pop().unwrap_or(fun_word);
+            let inner = alloc_tuple_gc(env, &[fw, args_list]);
+            let reason = alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADARITY), inner]);
+            return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
+        }
+        let arity_u = call_arity as usize;
+        for (i, &w) in env_words.iter().enumerate() {
+            if let Some(slot) = env.regs.get_mut(arity_u + i) {
+                *slot = w;
+            }
+        }
+        if !is_tail {
+            env.call_frames.push(CallFrame {
+                caller_mod_id: *env.active_mod_id,
+                ret_pc: (pc + 1) as u32,
+                saved_base: env.saved_words.len() as u32,
+                ret_dst: CALL_FRAME_BEAM_MARKER,
+                saved_count: 0,
+            });
+        }
+        if mod_id != *env.active_mod_id {
+            env.module = target_mod;
+            *env.active_mod_id = mod_id;
+        }
+        *reds = reds.saturating_sub(1);
+        return Ok(Some(lam.entry_pc as usize));
+    }
+
+    let def_mod_atom = packed as u32;
     let resolved_mod: Option<(u32, &'code CodeModule)> = if let Some(cs) = env.code_server {
         cs.active_id_of(def_mod_atom)
             .and_then(|id| cs.get_by_id(id).map(|m| (id, m)))
@@ -1442,6 +1498,24 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     )
                     .map(Some);
                 }
+                if let Some(cs) = env.code_server
+                    && matches!(
+                        cs.resolve_export_for_caller(
+                            env.self_pid,
+                            m_atom,
+                            f_atom,
+                            args.len() as u8
+                        ),
+                        ExportLookup::ParkOnLoadPending
+                    )
+                {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = 0;
+                    return Err(TurnOutcome {
+                        kind: dreamvm_core_actor::TurnKind::Trap,
+                        payload: dreamvm_core_code::pack_on_load_trap_payload(m_atom),
+                    });
+                }
                 for (i, &a) in args.iter().enumerate() {
                     env.regs[i] = a;
                 }
@@ -1508,8 +1582,20 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
     }
 
     let resolved = if let Some(cs) = env.code_server {
-        cs.resolve_export(mod_atom, fun_atom, arity)
-            .and_then(|(id, epc)| cs.get_by_id(id).map(|m| (id, m, epc)))
+        match cs.resolve_export_for_caller(env.self_pid, mod_atom, fun_atom, arity) {
+            ExportLookup::Resolved { mod_id, entry_pc } => {
+                cs.get_by_id(mod_id).map(|m| (mod_id, m, entry_pc))
+            }
+            ExportLookup::ParkOnLoadPending => {
+                *env.pc = pc as u32;
+                *env.reductions_left = 0;
+                return Err(TurnOutcome {
+                    kind: dreamvm_core_actor::TurnKind::Trap,
+                    payload: dreamvm_core_code::pack_on_load_trap_payload(mod_atom),
+                });
+            }
+            ExportLookup::Undef => None,
+        }
     } else if mod_atom == env.module.name_atom {
         env.module
             .find_export(fun_atom, arity)

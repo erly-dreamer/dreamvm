@@ -19,8 +19,8 @@ pub mod programs;
 pub mod runtime;
 
 pub use cluster::{
-    CompletedActorRecord, KernelTurnCtx, KernelTurnEvent, MultiSchedulerPool, SchedulerShard,
-    SimCluster,
+    CodeOnLoadFailure, CompletedActorRecord, KernelTurnCtx, KernelTurnEvent, MultiSchedulerPool,
+    SchedulerShard, SimCluster,
 };
 
 use dreamvm_core_actor::{Actor, ActorHot, LocalTimerWheel, MailboxQueue, TimerToken, TurnOutcome};
