@@ -712,6 +712,12 @@ impl AtomTable {
         }
         self.inner.read().unwrap().by_id.get(id as usize).cloned()
     }
+
+    #[inline]
+    pub fn with_read_slice<R>(&self, f: impl FnOnce(&[String]) -> R) -> R {
+        let guard = self.inner.read().unwrap();
+        f(&guard.by_id)
+    }
 }
 
 #[cfg(test)]

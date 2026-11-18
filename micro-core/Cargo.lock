@@ -67,6 +67,7 @@ version = "0.1.0"
 dependencies = [
  "dreamvm-core-heap",
  "dreamvm-core-word",
+ "erly-term-hash",
 ]
 
 [[package]]

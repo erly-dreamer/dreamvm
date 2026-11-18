@@ -202,6 +202,39 @@ impl ShardedEtsSet {
         Ok(())
     }
 
+    /// Inserts `tuple_root` directly from an active `HeapMut<'_>` (`Young`, `Old`, `Literal`,
+    /// or `OverflowScratch`) into the appropriate shard as a `SPACE_DETACHED` `RegionSlab`.
+    pub fn insert_in_heap(
+        &self,
+        heap: &mut HeapMut<'_>,
+        tuple_root: RawWord,
+    ) -> Result<(), HeapErr> {
+        let Some(tail) = heap.object_tail(tuple_root, TAG_TUPLE) else {
+            return Err(HeapErr::BadArg);
+        };
+        let Some(&hdr) = tail.first() else {
+            return Err(HeapErr::BadArg);
+        };
+        if (hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
+            return Err(HeapErr::BadArg);
+        }
+        let arity = RawWord::header_payload(hdr.0);
+        if self.keypos_1based == 0 || self.keypos_1based > arity {
+            return Err(HeapErr::BadArg);
+        }
+        let Some(&key) = tail.get(self.keypos_1based) else {
+            return Err(HeapErr::BadArg);
+        };
+        if key.is_direct_ptr() || (key.0 & TAG_MASK) == TAG_OVERFLOW {
+            return Err(HeapErr::BadArg);
+        }
+        let slab = build_detached_slab_from_heap_mut(heap, tuple_root);
+        let shard_idx = Self::shard_index(key);
+        let mut guard = self.shards[shard_idx].write().unwrap();
+        guard.insert(key, slab);
+        Ok(())
+    }
+
     /// OTP `ets:lookup(Tab, Key)` — returns `[RowTuple]` or `[]` (`Nil`).
     pub fn lookup_raw(&self, heap: &mut HeapMut<'_>, key: RawWord) -> RawWord {
         if key.is_direct_ptr() {
@@ -413,6 +446,173 @@ fn read_owner_word(src: &RegionOwner, ptr: RawWord, off: usize) -> RawWord {
         SPACE_OLD => src.old[idx],
         SPACE_LITERAL => src.lit[idx],
         _ => unreachable!(),
+    }
+}
+
+fn build_detached_slab_from_heap_mut(src: &mut HeapMut<'_>, root: RawWord) -> RegionSlab {
+    let mut words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
+    words.push(RawWord::nil());
+    let mut shared_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
+    let mut memo = HashMap::new();
+    let detached_root =
+        copy_heap_mut_to_slab_rec(src, root, &mut words, &mut shared_bins, &mut memo);
+    words.shrink_to_fit();
+    shared_bins.shrink_to_fit();
+    RegionSlab {
+        words,
+        shared_bins,
+        root: detached_root,
+    }
+}
+
+fn copy_heap_mut_to_slab_rec(
+    src: &mut HeapMut<'_>,
+    word: RawWord,
+    words: &mut EtsWordVec,
+    shared_bins: &mut EtsBinVec,
+    memo: &mut HashMap<u64, RawWord>,
+) -> RawWord {
+    let tag = word.0 & TAG_MASK;
+    if !word.is_direct_ptr() && tag != TAG_OVERFLOW {
+        return word;
+    }
+    if let Some(&cached) = memo.get(&word.0) {
+        return cached;
+    }
+    let ptr_tag = if let Some((orig_tag, _)) = word.as_overflow_ref() {
+        orig_tag
+    } else {
+        tag
+    };
+    if ptr_tag == TAG_CONS {
+        let pair = src
+            .object_tail(word, TAG_CONS)
+            .and_then(|s| s.get(..2))
+            .map(|p| (p[0], p[1]))
+            .expect("valid cons in ETS insert");
+        let h2 = copy_heap_mut_to_slab_rec(src, pair.0, words, shared_bins, memo);
+        let t2 = copy_heap_mut_to_slab_rec(src, pair.1, words, shared_bins, memo);
+        let dst_idx = words.len();
+        words.push(h2);
+        words.push(t2);
+        let out = RawWord::direct(TAG_CONS, SPACE_DETACHED, dst_idx);
+        memo.insert(word.0, out);
+        return out;
+    }
+    let obj_words: Vec<RawWord> = {
+        let tail = src
+            .object_tail(word, ptr_tag)
+            .expect("valid object tail in ETS insert");
+        let hdr = tail[0];
+        let layout = decode_header_layout(hdr.0).expect("valid header in ETS insert");
+        tail[..layout.total_words].to_vec()
+    };
+    let hdr = obj_words[0];
+    let layout = decode_header_layout(hdr.0).expect("valid header in ETS insert");
+    if layout.marks_refc_bin {
+        let byte_len = RawWord::header_payload(hdr.0);
+        let src_bin_id = obj_words[1].0 as u32;
+        let arc = src
+            .bins
+            .freeze_to_shared(src_bin_id, byte_len)
+            .expect("valid offheap binary in ETS insert");
+        let slab_bin_id = shared_bins.len() as u32;
+        shared_bins.push(arc);
+        let dst_idx = words.len();
+        words.push(hdr);
+        words.push(RawWord(slab_bin_id as u64));
+        let out = RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
+        memo.insert(word.0, out);
+        return out;
+    }
+    let mut staged = Vec::with_capacity(layout.total_words);
+    for (off, &w) in obj_words.iter().enumerate() {
+        if off >= layout.traced_start && off < layout.traced_end {
+            staged.push(copy_heap_mut_to_slab_rec(src, w, words, shared_bins, memo));
+        } else {
+            staged.push(w);
+        }
+    }
+    let dst_idx = words.len();
+    words.extend_from_slice(&staged);
+    let out = RawWord::direct(ptr_tag, SPACE_DETACHED, dst_idx);
+    memo.insert(word.0, out);
+    out
+}
+
+pub const ETS_TID_REF_FLAG: u64 = 1_u64 << 62;
+
+struct EtsRegistryInner {
+    tables: Vec<Arc<ShardedEtsSet>, OriginAlloc<Ets>>,
+    named: HashMap<u32, u32>,
+}
+
+/// VM-owned ETS table registry accounted under `OriginAlloc<Ets>`.
+pub struct EtsRegistry {
+    inner: RwLock<EtsRegistryInner>,
+}
+
+impl Default for EtsRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EtsRegistry {
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(EtsRegistryInner {
+                tables: Vec::new_in(OriginAlloc::new()),
+                named: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Creates a new `ShardedEtsSet(keypos_1based)`. Returns `Ok(Some(tid_idx))` for anonymous
+    /// tables, `Ok(None)` when registered under `name_atom` (`named_table`), or `Err(BadArg)`
+    /// if `named_table` collides with an existing named table.
+    pub fn create_table(
+        &self,
+        name_atom: u32,
+        named_table: bool,
+        keypos_1based: usize,
+    ) -> Result<Option<u32>, HeapErr> {
+        if keypos_1based == 0 {
+            return Err(HeapErr::BadArg);
+        }
+        let mut guard = self.inner.write().unwrap();
+        if named_table && guard.named.contains_key(&name_atom) {
+            return Err(HeapErr::BadArg);
+        }
+        let idx = guard.tables.len() as u32;
+        guard
+            .tables
+            .push(Arc::new(ShardedEtsSet::new(keypos_1based)));
+        if named_table {
+            guard.named.insert(name_atom, idx);
+            Ok(None)
+        } else {
+            Ok(Some(idx))
+        }
+    }
+
+    pub fn lookup_table(&self, heap: &HeapMut<'_>, tab: RawWord) -> Option<Arc<ShardedEtsSet>> {
+        let guard = self.inner.read().unwrap();
+        if let Some(atom_id) = tab.as_atom() {
+            let &idx = guard.named.get(&atom_id)?;
+            return guard.tables.get(idx as usize).cloned();
+        }
+        let tail = heap.object_tail(tab, TAG_BOXED)?;
+        let hdr = tail.first()?.0;
+        if (hdr & HDR_SUBTAG_MASK) != dreamvm_core_word::HDR_LOCAL_REF {
+            return None;
+        }
+        let ref_id = tail.get(1)?.0;
+        if (ref_id & ETS_TID_REF_FLAG) == 0 {
+            return None;
+        }
+        let idx = (ref_id & !ETS_TID_REF_FLAG) as usize;
+        guard.tables.get(idx).cloned()
     }
 }
 

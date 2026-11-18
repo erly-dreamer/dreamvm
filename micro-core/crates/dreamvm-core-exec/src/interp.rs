@@ -29,11 +29,12 @@ use dreamvm_core_word::{
 };
 
 use crate::beam_ops::{
-    alloc_float_gc, alloc_tuple_gc, check_tagged_tuple, cmp_terms, dispatch_mfa_dynamic, eq_arith,
-    eq_exact, eval_bif_site, eval_body_binop, eval_body_unop, eval_is_function2, eval_type_test,
-    exec_call_fun, exec_catch_end, exec_get_map_elements, exec_has_map_fields, exec_make_fun3,
-    exec_put_map, extract_symbolic_trace, extract_trace_class, raise_beam_error, raise_or_unwind,
-    read_exact_f64, read_num_as_f64, read_op16, read_reg16, tuple_arity_of, write_reg16,
+    alloc_float_gc, alloc_tuple_gc, check_tagged_tuple, cmp_terms, dispatch_mfa_dynamic,
+    dispatch_mfa_with_ic, eq_arith, eq_exact, eval_bif_site, eval_body_binop, eval_body_unop,
+    eval_is_function2, eval_type_test, exec_call_fun, exec_catch_end, exec_get_map_elements,
+    exec_has_map_fields, exec_make_fun3, exec_put_map, extract_symbolic_trace, extract_trace_class,
+    raise_beam_error, raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16, read_reg16,
+    tuple_arity_of, write_reg16,
 };
 
 /// Mutable state view passed into `run_turn`.
@@ -770,7 +771,8 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                     reds = reds.saturating_sub(1);
                     pc = entry_pc as usize;
                 } else {
-                    match dispatch_mfa_dynamic(
+                    let bif_ic = env.module.bif_ics.get(ext.bif_ic_idx as usize);
+                    match dispatch_mfa_with_ic(
                         env,
                         pc,
                         &mut reds,
@@ -778,6 +780,7 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                         ext.fun_atom,
                         ext.arity,
                         is_tail,
+                        bif_ic,
                     ) {
                         Ok(Some(next_pc)) => pc = next_pc,
                         Ok(None) => pc += 1,
@@ -1129,17 +1132,11 @@ pub fn run_turn(env: &mut InterpTurnEnv<'_, '_>) -> TurnOutcome {
                         write_reg16(env.regs, env.saved_words, site.dst, res);
                         pc += 1;
                     }
-                    Err(reason_atom) => {
+                    Err(reason_word) => {
                         if site.fail_pc != NO_FAIL_PC {
                             pc = site.fail_pc as usize;
                         } else {
-                            match raise_beam_error(
-                                env,
-                                pc,
-                                reds,
-                                ATOM_ERROR,
-                                RawWord::atom(reason_atom),
-                            ) {
+                            match raise_beam_error(env, pc, reds, ATOM_ERROR, reason_word) {
                                 Ok(next_pc) => pc = next_pc,
                                 Err(out) => return out,
                             }

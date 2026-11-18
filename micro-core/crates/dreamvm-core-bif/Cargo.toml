@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-core-heap = { path = "../dreamvm-core-heap" }
+erly-term-hash = { path = "../../../../erly/crates/erly-term-hash" }
 
 [lints]
 workspace = true

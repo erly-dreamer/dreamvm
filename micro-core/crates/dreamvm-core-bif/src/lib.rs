@@ -11,6 +11,9 @@
 use core::hint::cold_path;
 use core::marker::PhantomData;
 
+pub mod registry;
+pub use registry::{CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifRegistry};
+
 use dreamvm_core_heap::binary::{
     ON_HEAP_BIN_LIMIT, alloc_binary_raw, binary_byte_size_raw, binary_part_signed_raw,
     bs_append_bytes_raw, sub_binary_slice_raw,

@@ -696,6 +696,9 @@ impl MapKeyIC {
 }
 
 /// 16-byte direct BIF inline cache (`arity_and_name_hash`, `resolved_bif_table_slot`).
+pub const BIF_IC_UNRESOLVED: u64 = u64::MAX;
+pub const BIF_IC_NOT_FOUND: u64 = u64::MAX - 1;
+
 #[repr(C)]
 pub struct BifIC {
     pub arity_and_name: u64,
@@ -708,8 +711,30 @@ impl BifIC {
     pub const fn new(arity_and_name: u64) -> Self {
         Self {
             arity_and_name,
-            resolved_slot: AtomicU64::new(u64::MAX),
+            resolved_slot: AtomicU64::new(BIF_IC_UNRESOLVED),
         }
+    }
+
+    /// Probes the cached `CoreBifRegistry` slot:
+    /// - `None` -> cold unresolved (`BIF_IC_UNRESOLVED`)
+    /// - `Some(None)` -> cached negative hit (`BIF_IC_NOT_FOUND`, not in `CoreBifRegistry`)
+    /// - `Some(Some(slot))` -> `O(1)` static function pointer slot in `CORE_BIF_TABLE`!
+    #[inline(always)]
+    pub fn probe_slot(&self) -> Option<Option<usize>> {
+        match self.resolved_slot.load(Ordering::Acquire) {
+            BIF_IC_UNRESOLVED => None,
+            BIF_IC_NOT_FOUND => Some(None),
+            slot => Some(Some(slot as usize)),
+        }
+    }
+
+    #[inline(always)]
+    pub fn populate_slot(&self, slot: Option<usize>) {
+        let encoded = match slot {
+            Some(idx) => idx as u64,
+            None => BIF_IC_NOT_FOUND,
+        };
+        self.resolved_slot.store(encoded, Ordering::Release);
     }
 }
 
@@ -1066,6 +1091,7 @@ pub struct CodeServer {
     staged_on_load: HashMap<u32, Arc<CodeModule>>,
     global_lit_words: Vec<RawWord>,
     global_lit_arc: Arc<[RawWord]>,
+    pub ets: dreamvm_core_heap::ets::EtsRegistry,
 }
 
 impl Default for CodeServer {
@@ -1085,6 +1111,7 @@ impl CodeServer {
             staged_on_load: HashMap::new(),
             global_lit_words,
             global_lit_arc,
+            ets: dreamvm_core_heap::ets::EtsRegistry::new(),
         }
     }
 
