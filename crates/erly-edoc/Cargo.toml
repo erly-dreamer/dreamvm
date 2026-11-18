@@ -2,6 +2,7 @@
 name = "erly-edoc"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -16,3 +17,5 @@ description = "Scanner for legacy EDoc comment blocks in Erlang source."
 # not apply. Public surface declared in docs/crates/erly-edoc.md.
 
 [dependencies]
+
+[lints]

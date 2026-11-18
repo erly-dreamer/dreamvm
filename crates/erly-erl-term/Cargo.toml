@@ -2,6 +2,7 @@
 name = "erly-erl-term"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -21,3 +22,5 @@ thiserror = { workspace = true }
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+
+[lints]

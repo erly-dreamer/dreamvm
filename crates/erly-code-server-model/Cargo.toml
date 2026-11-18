@@ -2,6 +2,7 @@
 name = "erly-code-server-model"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -16,3 +17,5 @@ erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 
 [dev-dependencies]
 proptest = "1.11.0"
+
+[lints]

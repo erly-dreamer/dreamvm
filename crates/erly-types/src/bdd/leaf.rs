@@ -176,11 +176,7 @@ fn line_is_empty(
     }
 
     // 3. Per-kind emptiness rules.
-    if positives_disjoint_in_kind(ctx, line, assumptions, current_module) {
-        return true;
-    }
-
-    false
+    positives_disjoint_in_kind(ctx, line, assumptions, current_module)
 }
 
 fn positives_disjoint_in_kind(
@@ -441,15 +437,11 @@ fn check_tuple_kind(
         }
     }
 
-    if has_tuple_any
+    has_tuple_any
         && line
             .negative
             .iter()
             .any(|n| matches!(n, AtomKind::TupleAny))
-    {
-        return true;
-    }
-    false
 }
 
 // ---------------------------------------------------------------------

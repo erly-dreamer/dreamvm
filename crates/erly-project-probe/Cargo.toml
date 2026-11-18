@@ -2,6 +2,7 @@
 name = "erly-project-probe"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -14,3 +15,5 @@ description = "Subprocess adapter for erly-project: shells out to mix/rebar3/gle
 [dependencies]
 erly-project = { path = "../erly-project", version = "0.1.0" }
 thiserror = { workspace = true }
+
+[lints]

@@ -2,6 +2,7 @@
 name = "erly-dist-pool-blocking"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -25,3 +26,5 @@ crossbeam-channel = { workspace = true }
 erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }
 erly-erldist = { path = "../erly-erldist", version = "0.1.0", features = ["test-helpers"] }
 erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
+
+[lints]

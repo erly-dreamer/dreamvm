@@ -166,8 +166,10 @@ fn fifty_thousand_unary_tuples_encode_on_a_128_kib_stack() {
             assert_eq!(encoded[0], 131);
             assert!(
                 encoded[1..1 + depth * 2]
-                    .chunks_exact(2)
-                    .all(|header| header == [104, 1])
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|header| *header == [104, 1])
             );
             assert_eq!(encoded.last(), Some(&106));
             drop(encoded);

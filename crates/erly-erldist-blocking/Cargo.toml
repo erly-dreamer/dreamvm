@@ -2,6 +2,7 @@
 name = "erly-erldist-blocking"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -27,3 +28,5 @@ if-addrs = { workspace = true }
 # (ADR 0030). eventfd is the Linux fast path; socketpair + MSG_NOSIGNAL
 # is the POSIX fallback. select watches two fds per connection.
 nix = { workspace = true }
+
+[lints]

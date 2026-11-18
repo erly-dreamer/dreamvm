@@ -2,6 +2,7 @@
 name = "erly-project-lock"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -20,3 +21,5 @@ erly-erl-term = { path = "../erly-erl-term", version = "0.1.0" }
 erly-source = { path = "../erly-source", version = "0.1.0" }
 tree-sitter = { workspace = true }
 thiserror = { workspace = true }
+
+[lints]

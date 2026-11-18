@@ -2,6 +2,7 @@
 name = "erly-elixir-spec"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -25,3 +26,5 @@ erly-beam-format = { path = "../erly-beam-format", version = "0.1.0" }
 erly-elixir-dbgi = { path = "../erly-elixir-dbgi", version = "0.1.0" }
 erly-erl-ast = { path = "../erly-erl-ast", version = "0.1.0" }
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+
+[lints]

@@ -2,6 +2,7 @@
 name = "erly-epmd"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -25,3 +26,5 @@ serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 # proptest for response-side round-trip property tests.
 proptest = "1"
+
+[lints]

@@ -2,6 +2,7 @@
 name = "erly-cover-blocking"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -35,3 +36,5 @@ thiserror = { workspace = true }
 erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features = ["mock"] }
 erly-erldist-blocking = { path = "../erly-erldist-blocking", version = "0.1.0" }
 erly-companion-beams = { path = "../erly-companion-beams", version = "0.1.0" }
+
+[lints]

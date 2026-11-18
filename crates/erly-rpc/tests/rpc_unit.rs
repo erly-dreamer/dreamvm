@@ -1056,7 +1056,7 @@ fn call_with_gleader_send_stdout_to_caller_encodes_two_tuple_in_gleader_slot() {
     let Term::Tuple(gl_tuple) = &request[4] else {
         panic!(
             "Gleader slot must be a 2-tuple for SendStdoutToCaller, got {:?}",
-            &request[4]
+            request[4]
         );
     };
     assert_eq!(gl_tuple.len(), 2, "gleader tuple is a 2-tuple");
@@ -1098,7 +1098,7 @@ fn block_call_with_gleader_send_stdout_to_caller_encodes_two_tuple_in_gleader_sl
     let Term::Tuple(gl_tuple) = &request[4] else {
         panic!(
             "Gleader slot must be a 2-tuple for SendStdoutToCaller, got {:?}",
-            &request[4]
+            request[4]
         );
     };
     assert_eq!(gl_tuple.len(), 2);
@@ -1135,7 +1135,7 @@ fn call_with_gleader_pid_variant_still_encodes_bare_pid() {
     let Term::Pid(gleader_in_msg) = &request[4] else {
         panic!(
             "GleaderSlot::Pid must encode as a bare Pid, got {:?}",
-            &request[4]
+            request[4]
         );
     };
     assert_eq!(gleader_in_msg, &gl_pid);

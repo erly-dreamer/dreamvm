@@ -1053,7 +1053,7 @@ impl<A: Adapter + Send + 'static> Pool<A> {
         // Drain events first so remove_peer can emit PeerDown accurately.
         self.drain_worker_events(Duration::ZERO);
 
-        let nodes: Vec<NodeName> = self.peer_order.drain(..).collect();
+        let nodes: Vec<NodeName> = std::mem::take(&mut self.peer_order);
         let mut workers = Vec::new();
 
         for node in &nodes {

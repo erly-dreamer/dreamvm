@@ -1794,8 +1794,10 @@ mod tests {
         assert_eq!(&encoded[..5], &[105, 0, 15, 66, 64]);
         assert!(
             encoded[5..]
-                .chunks_exact(2)
-                .all(|element| element == [97, 7])
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|element| *element == [97, 7])
         );
     }
 

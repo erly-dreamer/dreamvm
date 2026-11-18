@@ -2,6 +2,7 @@
 name = "erly-epmd-host-core"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -20,3 +21,5 @@ erly-epmd = { path = "../erly-epmd", version = "0.1.0" }
 
 [dev-dependencies]
 erly-epmd = { path = "../erly-epmd", version = "0.1.0" }
+
+[lints]

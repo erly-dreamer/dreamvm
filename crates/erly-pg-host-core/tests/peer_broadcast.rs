@@ -828,7 +828,7 @@ fn v0_peer_broadcast_update_splits_into_legacy_join_and_leave() {
                 assert!(
                     matches!(&elems[3], Term::List { elements, tail } if elements.len() == 1 && matches!(**tail, Term::Nil)),
                     "join carries [Pid] list, got {:?}",
-                    &elems[3]
+                    elems[3]
                 );
             }
             other => panic!("expected join tuple, got {other:?}"),

@@ -2,6 +2,7 @@
 name = "erly-otp-harness"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -50,3 +51,5 @@ erly-epmd-blocking = { path = "../erly-epmd-blocking", version = "0.1.0" }
 erly-erl-term = { path = "../erly-erl-term", version = "0.1.0" }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pki-types = { workspace = true }
+
+[lints]

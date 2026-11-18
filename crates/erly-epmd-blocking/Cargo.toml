@@ -2,6 +2,7 @@
 name = "erly-epmd-blocking"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -13,3 +14,5 @@ description = "Synchronous TCP adapter for the erly-epmd EPMD client (std-only, 
 
 [dependencies]
 erly-epmd = { path = "../erly-epmd", version = "0.1.0" }
+
+[lints]

@@ -2,6 +2,7 @@
 name = "erly-port-info"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -25,3 +26,5 @@ erly-otp-harness = { path = "../erly-otp-harness", version = "0.1.0", features =
 # oracle TOML and decodes captured BIF replies via erly-etf. See ADR 0008.
 serde = { workspace = true, features = ["derive"] }
 toml = { workspace = true }
+
+[lints]

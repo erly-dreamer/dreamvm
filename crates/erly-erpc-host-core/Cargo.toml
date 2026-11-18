@@ -2,6 +2,7 @@
 name = "erly-erpc-host-core"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -15,3 +16,5 @@ description = "Substrate-generic erpc spawn-request decode and envelope-build lo
 erly-node-substrate = { path = "../erly-node-substrate", version = "0.1.0" }
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 erly-etf = { path = "../erly-etf", version = "0.1.0" }
+
+[lints]

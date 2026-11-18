@@ -230,8 +230,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::pin::Pin;
     use std::process::Command;
-    use std::sync::Arc;
-    use std::task::{Context, Poll, Wake, Waker};
+    use std::task::{Context, Poll, Waker};
     use std::thread;
     use std::time::Duration;
 
@@ -242,12 +241,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-
-    struct NoopWake;
-
-    impl Wake for NoopWake {
-        fn wake(self: Arc<Self>) {}
-    }
 
     fn node_config() -> NodeConfig {
         NodeConfig {
@@ -305,8 +298,7 @@ mod tests {
             &node,
             MailboxEvent::GenCall { envelope },
         ));
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut context = Context::from_waker(&waker);
+        let mut context = Context::from_waker(Waker::noop());
         assert!(matches!(
             Pin::as_mut(&mut future).poll(&mut context),
             Poll::Pending

@@ -2,6 +2,7 @@
 name = "erly-cover-types"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -14,3 +15,5 @@ description = "Shared coverage data model (CoverageSnapshot), factored low so re
 [dependencies]
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 erly-erl-rewrite = { path = "../erly-erl-rewrite", version = "0.1.0" }
+
+[lints]

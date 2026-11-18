@@ -253,7 +253,9 @@ fn read_index_table(
         return Err(BeamError::IndexTableMalformed);
     }
     let entries = data[4..end]
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .map(|entry| (be_u32(entry, 0), be_u32(entry, 4), be_u32(entry, 8)));
     Ok((count, entries))
 }

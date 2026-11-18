@@ -1644,12 +1644,12 @@ mod tests {
         assert!(
             matches!(&all_args[0][1], Expr::Integer { value: 1, .. }),
             "first site arg[1] must be 1: {:?}",
-            &all_args[0][1]
+            all_args[0][1]
         );
         assert!(
             matches!(&all_args[1][1], Expr::Integer { value: 2, .. }),
             "second site arg[1] must be 2: {:?}",
-            &all_args[1][1]
+            all_args[1][1]
         );
     }
 

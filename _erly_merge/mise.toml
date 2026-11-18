@@ -61,4 +61,4 @@ just = "1.51.0"
 # override). The workspace MSRV (1.88, in root Cargo.toml) is the
 # lower bound; this pin is the exact dev/CI compiler, matching DREAM
 # so a shared checkout resolves one rustc and one set of clippy lints.
-rust = { version = "1.95.0", components = "clippy,rustfmt" }
+rust = { version = "1.100.0", components = "clippy,rustfmt" }

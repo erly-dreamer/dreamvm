@@ -2,6 +2,7 @@
 name = "erly-fprof"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -27,3 +28,5 @@ criterion = { version = "0.8.2", features = ["html_reports"] }
 [[bench]]
 name = "deep_unwind"
 harness = false
+
+[lints]

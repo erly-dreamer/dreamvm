@@ -601,14 +601,22 @@ fn resolve(host: &str, options: &ConnectOptions) -> Result<Vec<SocketAddr>, Epmd
     // spawns once RESOLVER_THREAD_CAP threads are in-flight. The compare-
     // exchange loop is wait-free -- no spin needed because we only need a
     // monotonic "is there room?" check.
-    let prev = RESOLVER_THREADS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-        if n < RESOLVER_THREAD_CAP {
-            Some(n + 1)
-        } else {
-            None
+    let mut cur = RESOLVER_THREADS.load(Ordering::Acquire);
+    let acquired = loop {
+        if cur >= RESOLVER_THREAD_CAP {
+            break false;
         }
-    });
-    if prev.is_err() {
+        match RESOLVER_THREADS.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break true,
+            Err(actual) => cur = actual,
+        }
+    };
+    if !acquired {
         return Err(EpmdBlockingError::Timeout {
             stage: TimeoutStage::Resolve,
         });

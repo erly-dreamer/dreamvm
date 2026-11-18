@@ -2,6 +2,7 @@
 name = "erly-test-epmd"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 # INTERNAL test infrastructure -- never published. See the crate-root
 # docs and docs/crates/erly-test-epmd.md.
 publish = false
@@ -13,3 +14,5 @@ description = "Internal test infra: workspace EPMD coordinator (one epmd -daemon
 # via `mise exec` as a subprocess and probes it with a plain TCP connect,
 # so it pulls in neither the EPMD client crate nor a runtime. This keeps
 # it a leaf in the (test-infra) dependency graph and cheap to build.
+
+[lints]

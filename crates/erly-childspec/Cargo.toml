@@ -2,6 +2,7 @@
 name = "erly-childspec"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -16,3 +17,5 @@ description = "Static extractor of supervisor child specs from Core Erlang Modul
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
 erly-core-erlang = { path = "../erly-core-erlang", version = "0.1.0" }
 erly-etf = { path = "../erly-etf", version = "0.1.0" }
+
+[lints]

@@ -2,6 +2,7 @@
 name = "erly-node-blocking"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -55,3 +56,5 @@ erly-erldist = { path = "../erly-erldist", version = "0.1.0", features = ["test-
 erly-erldist-tls-blocking = { path = "../erly-erldist-tls-blocking", version = "0.1.0" }
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+
+[lints]

@@ -83,7 +83,7 @@ fn validate_lambdas(bytes: &[u8], atoms: usize, labels: u32) -> Result<(), Disas
     {
         return Err(bad());
     }
-    for row in body.chunks_exact(24).take(count as usize) {
+    for row in body.as_chunks::<24>().0.iter().take(count as usize) {
         let name = word(row, 0);
         let label = word(row, 8);
         if name as usize > atoms || label == 0 || label >= labels {

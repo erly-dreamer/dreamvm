@@ -52,3 +52,5 @@ erly-etf = { path = "../erly-etf", version = "0.1.0" }
 # wrap this internal test-infra coordinator crate (one `epmd -daemon` per
 # preflight run). Build-time only.
 erly-test-epmd = { path = "../erly-test-epmd", version = "0.1.0" }
+
+[lints]

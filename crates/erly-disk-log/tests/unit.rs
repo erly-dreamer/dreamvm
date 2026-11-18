@@ -725,7 +725,7 @@ fn large_entry_wrong_md5_at_tail_advances_one_byte() {
                 if *offset == entry_offset && *declared == size
         ),
         "first item must be EntryBadMd5 at entry_offset, got: {:?}",
-        &results[0]
+        results[0]
     );
     // Subsequent items (from the 1-byte advance) must all be EntryBadMagic.
     // Critically: no Ok entry, no EntrySizeOverflow, no Etf -- the size word

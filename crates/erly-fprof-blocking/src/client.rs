@@ -482,10 +482,8 @@ impl<A: Adapter> FprofClient<A> {
             });
         }
         // Sleep succeeded; surface stop errors.
-        match stop_result {
-            Err(e) => return Err(e),
-            Ok(stop_reply) => expect_ok(stop_reply, "fprof:trace/1 stop")?,
-        }
+        let stop_reply = stop_result?;
+        expect_ok(stop_reply, "fprof:trace/1 stop")?;
 
         // Step 4: profile the trace file.
         let profile_reply = self.0.run_rpc(encode_profile1_call(filename))?;

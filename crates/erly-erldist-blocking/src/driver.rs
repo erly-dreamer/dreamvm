@@ -1120,13 +1120,9 @@ pub fn send_blocking<T: BlockingTransport>(
             .tick
             .poll_interval
             .min(deadline.saturating_duration_since(Instant::now()));
-        match poll(state, transport, wakeup_rx, poll_dur) {
-            Ok(events) => {
-                if requeue_poll_events(state, events) {
-                    return Err(DriverError::Closed);
-                }
-            }
-            Err(e) => return Err(e),
+        let events = poll(state, transport, wakeup_rx, poll_dur)?;
+        if requeue_poll_events(state, events) {
+            return Err(DriverError::Closed);
         }
     }
 
@@ -1178,13 +1174,9 @@ pub fn send_blocking<T: BlockingTransport>(
             .tick
             .poll_interval
             .min(deadline.saturating_duration_since(Instant::now()));
-        match poll(state, transport, wakeup_rx, poll_dur) {
-            Ok(events) => {
-                if requeue_poll_events(state, events) {
-                    return Err(DriverError::Closed);
-                }
-            }
-            Err(e) => return Err(e),
+        let events = poll(state, transport, wakeup_rx, poll_dur)?;
+        if requeue_poll_events(state, events) {
+            return Err(DriverError::Closed);
         }
     }
 }

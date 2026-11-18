@@ -2,6 +2,7 @@
 name = "erly-gleam-cache"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -35,3 +36,5 @@ gleam-core = { git = "https://github.com/gleam-lang/gleam", tag = "v1.18.1" }
 # Runtime uses std only (see lib.rs header).
 im = { version = "15", default-features = false, features = ["serde"] }
 bimap = { version = "0.6.3", features = ["serde"] }
+
+[lints]

@@ -2,6 +2,7 @@
 name = "erly-types-stdlib"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -21,3 +22,5 @@ description = "OTP stdlib type-signature corpus over the erly-types lattice."
 [dependencies]
 erly-types = { path = "../erly-types", version = "0.1.0" }
 erly-symbols = { path = "../erly-symbols", version = "0.1.0" }
+
+[lints]

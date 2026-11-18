@@ -2,6 +2,7 @@
 name = "erly-epmd-tokio"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -21,3 +22,5 @@ thiserror = { workspace = true }
 # TcpStream::set_linger` is gated behind the unstable `tcp_linger` feature
 # (rust-lang/rust#88494), so we set the sockopt directly via nix.
 nix = { workspace = true, features = ["socket"] }
+
+[lints]

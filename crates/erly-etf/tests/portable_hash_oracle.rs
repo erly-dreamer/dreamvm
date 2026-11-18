@@ -309,7 +309,9 @@ fn decode_hex(hex: &str) -> Term {
     let bytes = hex.as_bytes();
     assert_eq!(bytes.len() % 2, 0);
     let decoded: Vec<u8> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| (nibble(pair[0]) << 4) | nibble(pair[1]))
         .collect();
     decode_with_prefix(&decoded).expect("OTP ETF fixture decodes")

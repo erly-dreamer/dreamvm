@@ -2,6 +2,7 @@
 name = "erly-crashdump-encode"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -33,3 +34,5 @@ serde = { workspace = true, optional = true }
 # The round-trip tests parse fixtures via the reader, re-encode, and
 # re-parse to assert section/field fidelity.
 erly-crashdump = { path = "../erly-crashdump", version = "0.1.0" }
+
+[lints]

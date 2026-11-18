@@ -2,6 +2,7 @@
 name = "erly-rpc"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -25,3 +26,5 @@ toml = "0.8"
 [[bench]]
 name = "reply_path"
 harness = false
+
+[lints]

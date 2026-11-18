@@ -2,6 +2,7 @@
 name = "erly-app-resource"
 version = "0.1.0"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -20,3 +21,5 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = "1.11.0"
+
+[lints]
