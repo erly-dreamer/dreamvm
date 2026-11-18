@@ -1,0 +1,3964 @@
+#![forbid(unsafe_code)]
+
+//! Wave 4.1 Zero-Cost Rustler `0.37.4` Compatibility Core, `OwnedEnv` (`DetachedArena`),
+//! and `Encoder`/`Decoder` Bridge directly over `BifCtx<'call>`, `ColdResourceTable`, and
+//! `OriginAlloc<Binary>` / `OriginAlloc<Processes>` with **zero `TermDocument` / `OwnedTerm` staging**.
+
+use core::any::Any;
+use core::cell::{Cell, RefCell};
+use core::cmp::Ordering;
+use core::fmt;
+use core::hash::{Hash, Hasher};
+use core::marker::PhantomData;
+use core::ops::{Deref, DerefMut};
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::mem::DropGuard;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
+use std::sync::{Arc, LazyLock, OnceLock};
+
+use dreamvm_core_heap::bigint::{
+    bigint_to_f64_in_heap, from_i64, from_i128, from_u64, from_u128, to_i64_in_heap,
+    to_i128_in_heap,
+};
+use dreamvm_core_heap::binary::{
+    ON_HEAP_BIN_LIMIT, alloc_binary_raw, sub_binary_slice_raw, sub_bitstring_slice_raw,
+};
+use dreamvm_core_heap::cold_resources::{
+    BytePinSlab, ColdHandleId, ColdKind, ColdResourceTable, ResourceArc, ResourceDtor,
+    SharedColdResourceTable, alloc_cold_handle_in_heap, read_cold_handle_in_heap,
+};
+use dreamvm_core_heap::compare::{
+    beam_cmp_in_heap_with_atom_table, beam_eq_arith_in_heap, beam_eq_exact_in_heap,
+};
+use dreamvm_core_heap::flatmap::{
+    MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_with_descriptor_raw,
+};
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw, map_put_raw};
+use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
+use dreamvm_core_heap::region::{
+    BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeaderLayout, HeapErr, HeapMut, OffHeapBinTable,
+    OverflowScratch, ProcWordVec, RegionOwner, TrackedBinBox, TurnRead, compute_key_tuple_flags,
+    decode_header_layout,
+};
+use dreamvm_core_word::{
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
+    CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE,
+    HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE,
+    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
+    IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_EMPTY_TUPLE_TAG, IMM_NIL_TAG, IMM_PID_TAG, IMM_PORT_TAG,
+    RawWord, SPACE_DETACHED, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
+    TAG_OVERFLOW, TAG_SMALL, TAG_TUPLE,
+};
+use erly_term_hash::{
+    BigInteger, BitString as HashBitString, HashError, TermSource, TermView, make_hash2,
+};
+
+use crate::{BifCtx, BifErr, BifRet, BifVal};
+
+/// Hard `system_limit` cap (`256 MiB`) on `OwnedNifBinary` / `NewBinary` allocations.
+pub const MAX_NIF_BINARY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Hard `system_limit` cap on container decoders before calling `with_capacity`.
+pub const MAX_NIF_CONTAINER_LEN: usize = 16 * 1024 * 1024;
+
+const SMALL_PIN_PAGE_SLOTS: usize = 64;
+const REFC_PIN_PAGE_SLOTS: usize = 16;
+
+static NEXT_NIF_REF_ID: AtomicU64 = AtomicU64::new(0x1000_0000);
+static PROBE_BOOTSTRAP_ATOMS: LazyLock<AtomTable> = LazyLock::new(AtomTable::with_bootstrap);
+
+/// Returns `true` iff `w` is an immediate word (`TAG_SMALL` `0b000` or `TAG_IMM` `0b001`).
+/// Unlike `!w.is_direct_ptr()`, this correctly returns `false` for `TAG_OVERFLOW` (`0b111`).
+#[inline(always)]
+pub const fn is_immediate_word(w: RawWord) -> bool {
+    (w.0 & 0b110) == 0
+}
+
+#[inline(always)]
+const fn is_cons_word(w: RawWord) -> bool {
+    let t = w.0 & TAG_MASK;
+    t == TAG_CONS || (t == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_CONS)
+}
+
+#[inline(always)]
+const fn is_tuple_word(w: RawWord) -> bool {
+    let t = w.0 & TAG_MASK;
+    t == TAG_TUPLE || (t == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_TUPLE)
+}
+
+const TAG_IMM_BITS: u64 = 0b001;
+
+#[inline(always)]
+fn decode_layout_ext(hdr: u64) -> Option<HeaderLayout> {
+    let sub = hdr & HDR_SUBTAG_MASK;
+    if sub == HDR_COLD_HANDLE {
+        return Some(HeaderLayout {
+            total_words: 2,
+            traced_start: 0,
+            traced_end: 0,
+            marks_refc_bin: false,
+        });
+    }
+    if sub == HDR_NATIVE_REC {
+        let fields = RawWord::header_payload(hdr);
+        return Some(HeaderLayout {
+            total_words: 2 + fields,
+            traced_start: 1,
+            traced_end: 2 + fields,
+            marks_refc_bin: false,
+        });
+    }
+    decode_header_layout(hdr)
+}
+
+// ============================================================================
+// Rustler `0.37.4` TermType, Errors, Options, & Truthiness
+// ============================================================================
+
+/// Rustler `0.37.4` term classification with explicit `Bitstring` and `EmptyList` distinction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TermType {
+    Atom,
+    Binary,
+    Bitstring,
+    Float,
+    Fun,
+    Integer,
+    List,
+    Map,
+    Pid,
+    Port,
+    Ref,
+    Tuple,
+    EmptyList,
+    Unknown,
+}
+
+/// Rustler `0.37.4` NIF error signaling return vs raise semantics.
+pub enum NifError {
+    BadArg,
+    Atom(&'static str),
+    RaiseAtom(&'static str),
+    RaiseTerm(Box<dyn Encoder>),
+    Term(Box<dyn Encoder>),
+}
+
+impl fmt::Debug for NifError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadArg => write!(f, "NifError::BadArg"),
+            Self::Atom(name) => write!(f, "NifError::Atom({name})"),
+            Self::RaiseAtom(name) => write!(f, "NifError::RaiseAtom({name})"),
+            Self::RaiseTerm(_) => write!(f, "NifError::RaiseTerm(<term>)"),
+            Self::Term(_) => write!(f, "NifError::Term(<term>)"),
+        }
+    }
+}
+
+pub type Error = NifError;
+pub type NifResult<T> = Result<T, NifError>;
+
+/// Erlang-style option encoding `None` as `undefined`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ErlOption<T>(pub Option<T>);
+
+impl<T> ErlOption<T> {
+    #[inline(always)]
+    pub const fn some(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    #[inline(always)]
+    pub const fn none() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> Default for ErlOption<T> {
+    #[inline(always)]
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> From<Option<T>> for ErlOption<T> {
+    #[inline(always)]
+    fn from(value: Option<T>) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> From<ErlOption<T>> for Option<T> {
+    #[inline(always)]
+    fn from(value: ErlOption<T>) -> Self {
+        value.0
+    }
+}
+
+/// Elixir truthiness wrapper: only `false` and `nil` decode as `false`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Truthy(pub bool);
+
+// ============================================================================
+// `#![forbid(unsafe_code)]` Call-Scoped Pinning Arena (`OriginAlloc<Binary>`)
+// ============================================================================
+
+struct SmallPinPage {
+    slots: Box<[OnceLock<[u8; ON_HEAP_BIN_LIMIT]>], OriginAlloc<Binary>>,
+    next: OnceLock<Box<SmallPinPage>>,
+}
+
+impl SmallPinPage {
+    fn new() -> Box<Self> {
+        let mut vec: Vec<OnceLock<[u8; ON_HEAP_BIN_LIMIT]>, OriginAlloc<Binary>> =
+            Vec::with_capacity_in(SMALL_PIN_PAGE_SLOTS, OriginAlloc::new());
+        vec.resize_with(SMALL_PIN_PAGE_SLOTS, OnceLock::new);
+        Box::new(Self {
+            slots: vec.into_boxed_slice(),
+            next: OnceLock::new(),
+        })
+    }
+}
+
+enum PinnedRefc {
+    Arc(Arc<TrackedBinBox>),
+    Owned(Box<[u8], OriginAlloc<Binary>>),
+}
+
+impl PinnedRefc {
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Arc(a) => a.as_ref().as_ref(),
+            Self::Owned(b) => b.as_ref(),
+        }
+    }
+}
+
+struct RefcPinPage {
+    slots: [OnceLock<PinnedRefc>; REFC_PIN_PAGE_SLOTS],
+    next: OnceLock<Box<RefcPinPage>>,
+}
+
+impl RefcPinPage {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            slots: core::array::from_fn(|_| OnceLock::new()),
+            next: OnceLock::new(),
+        })
+    }
+}
+
+struct CallPinArena {
+    small_head: OnceLock<Box<SmallPinPage>>,
+    small_count: Cell<usize>,
+    refc_head: OnceLock<Box<RefcPinPage>>,
+    refc_count: Cell<usize>,
+    pinned_bytes: Cell<usize>,
+}
+
+impl CallPinArena {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            small_head: OnceLock::new(),
+            small_count: Cell::new(0),
+            refc_head: OnceLock::new(),
+            refc_count: Cell::new(0),
+            pinned_bytes: Cell::new(0),
+        }
+    }
+
+    fn pin_small<'a>(&'a self, bytes: &[u8]) -> &'a [u8] {
+        if bytes.is_empty() {
+            return &[];
+        }
+        let len = bytes.len().min(ON_HEAP_BIN_LIMIT);
+        let idx = self.small_count.get();
+        self.small_count.set(idx + 1);
+        let page_idx = idx / SMALL_PIN_PAGE_SLOTS;
+        let slot_idx = idx % SMALL_PIN_PAGE_SLOTS;
+
+        let mut page = self.small_head.get_or_init(SmallPinPage::new).as_ref();
+        for _ in 0..page_idx {
+            page = page.next.get_or_init(SmallPinPage::new).as_ref();
+        }
+        let mut arr = [0u8; ON_HEAP_BIN_LIMIT];
+        if let (Some(dst), Some(src)) = (arr.get_mut(..len), bytes.get(..len)) {
+            for (d, s) in dst.iter_mut().zip(src.iter()) {
+                *d = *s;
+            }
+        }
+        self.pinned_bytes.set(self.pinned_bytes.get() + len);
+        let Some(slot) = page.slots.get(slot_idx) else {
+            return &[];
+        };
+        let stored = slot.get_or_init(|| arr);
+        stored.get(..len).unwrap_or(&[])
+    }
+
+    fn pin_refc(&self, entry: PinnedRefc) -> &[u8] {
+        let len = entry.as_slice().len();
+        let idx = self.refc_count.get();
+        self.refc_count.set(idx + 1);
+        let page_idx = idx / REFC_PIN_PAGE_SLOTS;
+        let slot_idx = idx % REFC_PIN_PAGE_SLOTS;
+
+        let mut page = self.refc_head.get_or_init(RefcPinPage::new).as_ref();
+        for _ in 0..page_idx {
+            page = page.next.get_or_init(RefcPinPage::new).as_ref();
+        }
+        self.pinned_bytes.set(self.pinned_bytes.get() + len);
+        let Some(slot) = page.slots.get(slot_idx) else {
+            return &[];
+        };
+        let stored = slot.get_or_init(|| entry);
+        stored.as_slice()
+    }
+}
+
+// ============================================================================
+// Resource Table Borrowing, `NifCallState<'a>`, & `8 B Copy` `Env<'a>`
+// ============================================================================
+
+/// Borrowed or shared `ColdResourceTable` handle visible inside an `Env<'a>`.
+pub enum ResourceTableRef<'a> {
+    None,
+    Borrowed(&'a ColdResourceTable),
+    BorrowedMut(&'a mut ColdResourceTable),
+    Shared(&'a SharedColdResourceTable),
+}
+
+impl<'a> ResourceTableRef<'a> {
+    fn get_resource_arc<T: Any + Send + Sync + 'static>(
+        &self,
+        slot_idx: u32,
+        generation: u32,
+    ) -> Option<ResourceArc<T>> {
+        match self {
+            Self::None => None,
+            Self::Borrowed(tbl) => tbl.get_resource_arc::<T>(slot_idx, generation),
+            Self::BorrowedMut(tbl) => tbl.get_resource_arc::<T>(slot_idx, generation),
+            Self::Shared(tbl) => tbl.get_resource_arc::<T>(slot_idx, generation),
+        }
+    }
+
+    fn alloc_resource_arc<T: Any + Send + Sync + 'static>(
+        &mut self,
+        arc: Arc<T>,
+        dtor: Option<ResourceDtor>,
+    ) -> Option<(ColdHandleId, ResourceArc<T>)> {
+        match self {
+            Self::BorrowedMut(tbl) => Some(tbl.alloc_resource_arc(arc, dtor)),
+            Self::Shared(tbl) => Some(tbl.alloc_resource_arc(arc, dtor)),
+            Self::None | Self::Borrowed(_) => None,
+        }
+    }
+}
+
+/// Mutable call state backing `Env<'a>` across both `BifCtx<'call>` and `OwnedEnv` (`DetachedArena`).
+pub struct NifCallState<'a> {
+    pub heap: HeapMut<'a>,
+    pub atoms: &'a AtomTable,
+    pub resources: ResourceTableRef<'a>,
+    pub byte_pins: BytePinSlab,
+    pub self_pid: Option<RawWord>,
+    pub badarg_marked: bool,
+    owned_generation: Option<u64>,
+    kept_handles: HashMap<(u32, u32), Arc<dyn Any + Send + Sync>>,
+    _brand: PhantomData<fn(&'a ()) -> &'a ()>,
+}
+
+impl<'a> NifCallState<'a> {
+    #[inline]
+    pub fn total_pinned_bytes(&self) -> usize {
+        self.byte_pins.total_pinned_bytes()
+    }
+
+    fn retain_resource_arc<T: Any + Send + Sync + 'static>(
+        &mut self,
+        id: ColdHandleId,
+        arc: &ResourceArc<T>,
+    ) {
+        self.kept_handles
+            .entry((id.slot_idx, id.generation))
+            .or_insert_with(|| Arc::new(arc.clone()));
+    }
+
+    fn lookup_kept_resource_arc<T: Any + Send + Sync + 'static>(
+        &self,
+        id: ColdHandleId,
+    ) -> Option<ResourceArc<T>> {
+        self.kept_handles
+            .get(&(id.slot_idx, id.generation))
+            .and_then(|any_arc| any_arc.downcast_ref::<ResourceArc<T>>())
+            .cloned()
+    }
+}
+
+/// Stack-allocated frame backing `Env<'a>` (`8 B` `Copy`) with zero heap allocations on fast paths.
+pub struct NifEnvFrame<'a> {
+    state: RefCell<NifCallState<'a>>,
+    pins: CallPinArena,
+}
+
+/// Zero-`dyn` `8 B` `Copy` Rustler call environment referencing `&'a NifEnvFrame<'a>`.
+#[derive(Clone, Copy)]
+pub struct Env<'a>(&'a NifEnvFrame<'a>);
+
+const _: () = assert!(core::mem::size_of::<Env<'static>>() == 8);
+
+impl<'a> Env<'a> {
+    #[inline(always)]
+    pub fn pid(&self) -> Option<NifTerm<'a>> {
+        let raw = self.0.state.borrow().self_pid?;
+        Some(NifTerm { env: *self, raw })
+    }
+
+    #[inline]
+    pub fn make_ref(&self) -> NifTerm<'a> {
+        let id = NEXT_NIF_REF_ID.fetch_add(1, AtomicOrd::Relaxed);
+        let raw = self.0.state.borrow_mut().heap.alloc_local_ref(id);
+        NifTerm { env: *self, raw }
+    }
+
+    #[inline]
+    pub fn intern_atom(&self, name: &str) -> NifResult<NifAtom> {
+        if name.chars().count() > 255 {
+            return Err(NifError::BadArg);
+        }
+        let id = self.0.state.borrow().atoms.intern(name);
+        Ok(NifAtom(id))
+    }
+
+    #[inline]
+    pub fn intern_atom_latin1(&self, bytes: &[u8]) -> NifResult<NifAtom> {
+        if bytes.len() > 255 {
+            return Err(NifError::BadArg);
+        }
+        let mut s = String::with_capacity(bytes.len());
+        for &b in bytes {
+            s.push(b as char);
+        }
+        let id = self.0.state.borrow().atoms.intern(&s);
+        Ok(NifAtom(id))
+    }
+
+    #[inline]
+    pub fn existing_atom(&self, name: &str) -> Option<NifAtom> {
+        if name.chars().count() > 255 {
+            return None;
+        }
+        self.0.state.borrow().atoms.with_read_slice(|slice| {
+            slice
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(idx, s)| (s == name).then_some(NifAtom(idx as u32)))
+        })
+    }
+
+    #[inline(always)]
+    pub fn make_badarg_term(&self) -> NifTerm<'a> {
+        self.0.state.borrow_mut().badarg_marked = true;
+        NifTerm {
+            env: *self,
+            raw: RawWord::nil(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_badarg_marked(&self) -> bool {
+        self.0.state.borrow().badarg_marked
+    }
+
+    #[inline]
+    pub fn error_tuple<E: Encoder>(&self, reason: E) -> NifTerm<'a> {
+        let r = reason.encode(*self);
+        let raw = self
+            .0
+            .state
+            .borrow_mut()
+            .heap
+            .alloc_tuple2(RawWord::atom(ATOM_ERROR), r.raw);
+        NifTerm { env: *self, raw }
+    }
+
+    #[inline]
+    pub fn ok_tuple<T: Encoder>(&self, value: T) -> NifTerm<'a> {
+        let v = value.encode(*self);
+        let raw = self
+            .0
+            .state
+            .borrow_mut()
+            .heap
+            .alloc_tuple2(RawWord::atom(ATOM_OK), v.raw);
+        NifTerm { env: *self, raw }
+    }
+
+    #[inline]
+    pub fn pinned_bytes(&self) -> usize {
+        self.0.pins.pinned_bytes.get() + self.0.state.borrow().total_pinned_bytes()
+    }
+
+    pub fn alloc_resource<T: Any + Send + Sync + 'static>(
+        &self,
+        value: T,
+    ) -> NifResult<ResourceArc<T>> {
+        let mut st = self.0.state.borrow_mut();
+        let (id, arc) = st
+            .resources
+            .alloc_resource_arc(Arc::new(value), None)
+            .ok_or(NifError::BadArg)?;
+        st.retain_resource_arc(id, &arc);
+        Ok(arc)
+    }
+
+    pub fn alloc_resource_with_dtor<T: Any + Send + Sync + 'static>(
+        &self,
+        value: T,
+        dtor: impl FnOnce(&dyn Any) + Send + 'static,
+    ) -> NifResult<ResourceArc<T>> {
+        let mut st = self.0.state.borrow_mut();
+        let (id, arc) = st
+            .resources
+            .alloc_resource_arc(Arc::new(value), Some(Box::new(dtor)))
+            .ok_or(NifError::BadArg)?;
+        st.retain_resource_arc(id, &arc);
+        Ok(arc)
+    }
+
+    /// Saves `term` when this `Env<'a>` belongs to an `OwnedEnv` (`DetachedArena`).
+    pub fn save(&self, term: NifTerm<'a>) -> NifResult<SavedTerm> {
+        if !core::ptr::eq(self.0, term.env.0) {
+            return Err(NifError::BadArg);
+        }
+        let st = self.0.state.borrow();
+        let Some(generation) = st.owned_generation else {
+            return Err(NifError::BadArg);
+        };
+        let root = term.raw;
+        Ok(SavedTerm { root, generation })
+    }
+
+    /// Loads a `SavedTerm` belonging to this `OwnedEnv` (`DetachedArena`).
+    pub fn load(&self, saved: &SavedTerm) -> NifResult<NifTerm<'a>> {
+        let st = self.0.state.borrow();
+        let Some(generation) = st.owned_generation else {
+            return Err(NifError::BadArg);
+        };
+        if saved.generation != generation {
+            return Err(NifError::BadArg);
+        }
+        Ok(NifTerm {
+            env: *self,
+            raw: saved.root,
+        })
+    }
+
+    #[inline(always)]
+    pub fn brand_raw(&self, raw: RawWord) -> NifTerm<'a> {
+        NifTerm { env: *self, raw }
+    }
+
+    pub fn alloc_ext_fun(&self, module: &str, fun: &str, arity: i64) -> NifTerm<'a> {
+        let mut st = self.0.state.borrow_mut();
+        let mod_id = st.atoms.intern(module) as u64;
+        let fun_id = st.atoms.intern(fun) as u64;
+        let packed = (mod_id << 32) | fun_id;
+        let raw = st
+            .heap
+            .alloc_closure(CLOSURE_FLAG_EXT_FUN, packed, &[RawWord::small(arity)]);
+        NifTerm { env: *self, raw }
+    }
+
+    pub fn alloc_sub_bitstring(
+        &self,
+        bin: NifTerm<'a>,
+        bit_offset: usize,
+        bit_len: usize,
+    ) -> NifResult<NifTerm<'a>> {
+        let mut st = self.0.state.borrow_mut();
+        let raw = sub_bitstring_slice_raw(&mut st.heap, bin.raw, bit_offset, bit_len)
+            .map_err(NifError::from_heap_err)?;
+        Ok(NifTerm { env: *self, raw })
+    }
+}
+
+/// Opens a zero-cost `Env<'env>` over an active `BifCtx<'call>`.
+pub fn with_nif_env<'call, R>(
+    ctx: &mut BifCtx<'call>,
+    atoms: &AtomTable,
+    resources: ResourceTableRef<'_>,
+    self_pid: Option<RawWord>,
+    f: impl for<'env> FnOnce(Env<'env>) -> R,
+) -> R {
+    let young_top_slot = &mut ctx.heap.young_top;
+    let bin_vheap_slot = &mut ctx.heap.bin_vheap_young;
+    let needs_gc_slot = &mut ctx.heap.needs_gc;
+    let overflow_slot = &mut ctx.heap.overflow;
+    let reborrowed = HeapMut {
+        young: ctx.heap.young,
+        young_top: *young_top_slot,
+        old: ctx.heap.old,
+        lit: ctx.heap.lit,
+        bins: ctx.heap.bins,
+        bin_vheap_young: *bin_vheap_slot,
+        bin_vheap_limit: ctx.heap.bin_vheap_limit,
+        needs_gc: *needs_gc_slot,
+        overflow: overflow_slot.take(),
+    };
+    let frame = NifEnvFrame {
+        state: RefCell::new(NifCallState {
+            heap: reborrowed,
+            atoms,
+            resources,
+            byte_pins: BytePinSlab::new(),
+            self_pid,
+            badarg_marked: false,
+            owned_generation: None,
+            kept_handles: HashMap::new(),
+            _brand: PhantomData,
+        }),
+        pins: CallPinArena::new(),
+    };
+    let guard = DropGuard::new(
+        (
+            young_top_slot,
+            bin_vheap_slot,
+            needs_gc_slot,
+            overflow_slot,
+            &frame,
+        ),
+        |(yt, bv, ng, ov, frame_ref)| {
+            let mut st = frame_ref.state.borrow_mut();
+            *yt = st.heap.young_top;
+            *bv = st.heap.bin_vheap_young;
+            *ng = st.heap.needs_gc;
+            *ov = st.heap.overflow.take();
+        },
+    );
+    let out = f(Env(&frame));
+    drop(guard);
+    out
+}
+
+/// Convenience extension opening a NIF environment directly from a `RegionOwner`.
+pub trait RegionOwnerNifExt {
+    fn with_nif_env<R>(
+        &mut self,
+        atoms: &AtomTable,
+        resources: ResourceTableRef<'_>,
+        self_pid: Option<RawWord>,
+        f: impl for<'env> FnOnce(Env<'env>) -> R,
+    ) -> Option<(R, Option<OverflowScratch>)>;
+}
+
+impl RegionOwnerNifExt for RegionOwner {
+    fn with_nif_env<R>(
+        &mut self,
+        atoms: &AtomTable,
+        resources: ResourceTableRef<'_>,
+        self_pid: Option<RawWord>,
+        f: impl for<'env> FnOnce(Env<'env>) -> R,
+    ) -> Option<(R, Option<OverflowScratch>)> {
+        use crate::RegionOwnerBifExt;
+        self.with_bif_ctx(|ctx| with_nif_env(ctx, atoms, resources, self_pid, f))
+    }
+}
+
+// ============================================================================
+// `16 B Copy` `NifTerm<'a>`
+// ============================================================================
+
+/// `16 B` `Copy` Rustler term handle directly wrapping `(Env<'a>, RawWord)`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NifTerm<'a> {
+    env: Env<'a>,
+    raw: RawWord,
+}
+
+const _: () = assert!(core::mem::size_of::<NifTerm<'static>>() == 16);
+
+impl fmt::Debug for NifTerm<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "NifTerm({:?}, 0x{:016x})", self.get_type(), self.raw.0)
+    }
+}
+
+impl PartialEq for NifTerm<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.eq_exact(*other)
+    }
+}
+
+impl Eq for NifTerm<'_> {}
+
+impl PartialOrd for NifTerm<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NifTerm<'_> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cmp_exact(*other)
+    }
+}
+
+impl Hash for NifTerm<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u32(self.hash_internal(0));
+    }
+}
+
+impl<'a> NifTerm<'a> {
+    #[inline(always)]
+    pub const fn get_env(self) -> Env<'a> {
+        self.env
+    }
+
+    #[inline(always)]
+    pub const fn raw(self) -> RawWord {
+        self.raw
+    }
+
+    /// Encodes a value into `env` as a `NifTerm<'a>`.
+    #[inline]
+    pub fn encode<T: Encoder>(env: Env<'a>, value: T) -> Self {
+        value.encode(env)
+    }
+
+    /// Rebrands this term handle to `dst` in `O(1)` (`1` pointer comparison, panics on mismatch).
+    #[inline]
+    pub fn in_env<'to>(self, dst: Env<'to>) -> NifTerm<'to> {
+        assert!(
+            core::ptr::eq(
+                self.env.0 as *const NifEnvFrame<'_> as *const (),
+                dst.0 as *const NifEnvFrame<'_> as *const ()
+            ),
+            "NifTerm::in_env requires the term's own Env"
+        );
+        NifTerm {
+            env: dst,
+            raw: self.raw,
+        }
+    }
+
+    #[inline]
+    pub fn decode<T: Decoder<'a>>(self) -> NifResult<T> {
+        T::decode(self)
+    }
+
+    /// Classifies this term per Rustler `0.37.4` (`Binary` vs `Bitstring` vs `EmptyList`).
+    pub fn get_type(self) -> TermType {
+        let w = self.raw.0;
+        let tag = w & TAG_MASK;
+        if tag == TAG_SMALL {
+            return TermType::Integer;
+        }
+        if tag == TAG_IMM_BITS {
+            return match w & IMM_BYTE_MASK {
+                IMM_NIL_TAG => TermType::EmptyList,
+                IMM_EMPTY_TUPLE_TAG => TermType::Tuple,
+                IMM_ATOM_TAG => TermType::Atom,
+                IMM_PID_TAG => TermType::Pid,
+                IMM_PORT_TAG => TermType::Port,
+                _ => TermType::Unknown,
+            };
+        }
+        if is_cons_word(self.raw) {
+            return TermType::List;
+        }
+        if is_tuple_word(self.raw) {
+            return TermType::Tuple;
+        }
+        let st = self.env.0.state.borrow();
+        let Some(tail) = st.heap.object_tail(self.raw, TAG_BOXED) else {
+            return TermType::Unknown;
+        };
+        let Some(&hdr_w) = tail.first() else {
+            return TermType::Unknown;
+        };
+        let hdr = hdr_w.0;
+        match hdr & HDR_SUBTAG_MASK {
+            HDR_BIG_INT => TermType::Integer,
+            HDR_FLOAT => TermType::Float,
+            HDR_FLATMAP | HDR_HAMT_NODE => TermType::Map,
+            HDR_HEAP_BIN | HDR_REFC_BIN => TermType::Binary,
+            HDR_SUB_BIN => {
+                let (bit_len_rem, _) = RawWord::sub_bin_rem_bits(hdr);
+                if bit_len_rem == 0 {
+                    TermType::Binary
+                } else {
+                    TermType::Bitstring
+                }
+            }
+            HDR_CLOSURE => TermType::Fun,
+            HDR_LOCAL_REF | HDR_COLD_HANDLE => TermType::Ref,
+            HDR_EXTERNAL_ID => match (hdr >> 7) & 0b11 {
+                0 => TermType::Pid,
+                1 => TermType::Port,
+                2 => TermType::Ref,
+                _ => TermType::Unknown,
+            },
+            _ => TermType::Unknown,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_atom(self) -> bool {
+        self.get_type() == TermType::Atom
+    }
+
+    #[inline(always)]
+    pub fn is_binary(self) -> bool {
+        self.get_type() == TermType::Binary
+    }
+
+    #[inline(always)]
+    pub fn is_bitstring(self) -> bool {
+        matches!(self.get_type(), TermType::Binary | TermType::Bitstring)
+    }
+
+    #[inline(always)]
+    pub fn is_empty_list(self) -> bool {
+        self.get_type() == TermType::EmptyList
+    }
+
+    #[inline(always)]
+    pub fn is_fun(self) -> bool {
+        self.get_type() == TermType::Fun
+    }
+
+    #[inline(always)]
+    pub fn is_list(self) -> bool {
+        matches!(self.get_type(), TermType::List | TermType::EmptyList)
+    }
+
+    #[inline(always)]
+    pub fn is_map(self) -> bool {
+        self.get_type() == TermType::Map
+    }
+
+    #[inline(always)]
+    pub fn is_number(self) -> bool {
+        matches!(self.get_type(), TermType::Integer | TermType::Float)
+    }
+
+    #[inline(always)]
+    pub fn is_pid(self) -> bool {
+        self.get_type() == TermType::Pid
+    }
+
+    #[inline(always)]
+    pub fn is_port(self) -> bool {
+        self.get_type() == TermType::Port
+    }
+
+    #[inline(always)]
+    pub fn is_ref(self) -> bool {
+        self.get_type() == TermType::Ref
+    }
+
+    #[inline(always)]
+    pub fn is_tuple(self) -> bool {
+        self.get_type() == TermType::Tuple
+    }
+
+    #[inline(always)]
+    pub fn is_float(self) -> bool {
+        self.get_type() == TermType::Float
+    }
+
+    #[inline(always)]
+    pub fn is_integer(self) -> bool {
+        self.get_type() == TermType::Integer
+    }
+
+    /// Exact Erlang equality (`=:=`).
+    #[inline]
+    pub fn eq_exact(self, other: Self) -> bool {
+        if !core::ptr::eq(self.env.0, other.env.0) {
+            return false;
+        }
+        let st = self.env.0.state.borrow();
+        beam_eq_exact_in_heap(&st.heap, self.raw, other.raw)
+    }
+
+    /// Arithmetic Erlang equality (`==`, where `1 == 1.0` and `+0.0 == -0.0`).
+    #[inline]
+    pub fn eq_arith(self, other: Self) -> bool {
+        if !core::ptr::eq(self.env.0, other.env.0) {
+            return false;
+        }
+        let st = self.env.0.state.borrow();
+        beam_eq_arith_in_heap(&st.heap, self.raw, other.raw)
+    }
+
+    /// Exact total Erlang ordering (`Integer < Float`, `-0.0 < +0.0`, consistent with `=:=`).
+    #[inline]
+    pub fn cmp_exact(self, other: Self) -> Ordering {
+        assert!(
+            core::ptr::eq(self.env.0, other.env.0),
+            "cannot compare NifTerms from distinct Envs"
+        );
+        let st = self.env.0.state.borrow();
+        beam_cmp_in_heap_with_atom_table(&st.heap, Some(st.atoms), self.raw, other.raw, true)
+    }
+
+    /// Standard Erlang `<` / `>` / `==` comparison across all 11 Erlang term ranks (`exact = false`).
+    #[inline]
+    pub fn cmp_beam(self, other: Self) -> Ordering {
+        assert!(
+            core::ptr::eq(self.env.0, other.env.0),
+            "cannot compare NifTerms from distinct Envs"
+        );
+        let st = self.env.0.state.borrow();
+        beam_cmp_in_heap_with_atom_table(&st.heap, Some(st.atoms), self.raw, other.raw, false)
+    }
+
+    pub fn atom_to_string(self) -> NifResult<String> {
+        let id = self.raw.as_atom().ok_or(NifError::BadArg)?;
+        self.env
+            .0
+            .state
+            .borrow()
+            .atoms
+            .resolve(id)
+            .ok_or(NifError::BadArg)
+    }
+
+    #[inline(always)]
+    pub fn list_new_empty(env: Env<'a>) -> Self {
+        Self {
+            env,
+            raw: RawWord::nil(),
+        }
+    }
+
+    #[inline]
+    pub fn into_list_iterator(self) -> NifResult<ListIterator<'a>> {
+        ListIterator::new(self).ok_or(NifError::BadArg)
+    }
+
+    pub fn list_length(self) -> NifResult<usize> {
+        let st = self.env.0.state.borrow();
+        let mut cur = self.raw;
+        let mut len = 0usize;
+        while is_cons_word(cur) {
+            let pair = st
+                .heap
+                .object_tail(cur, TAG_CONS)
+                .and_then(|s| s.get(..2))
+                .ok_or(NifError::BadArg)?;
+            len = len.checked_add(1).ok_or(NifError::BadArg)?;
+            cur = pair[1];
+        }
+        if cur.is_nil() {
+            Ok(len)
+        } else {
+            Err(NifError::BadArg)
+        }
+    }
+
+    pub fn list_get_cell(self) -> NifResult<(NifTerm<'a>, NifTerm<'a>)> {
+        let st = self.env.0.state.borrow();
+        let pair = st
+            .heap
+            .object_tail(self.raw, TAG_CONS)
+            .and_then(|s| s.get(..2))
+            .ok_or(NifError::BadArg)?;
+        Ok((
+            NifTerm {
+                env: self.env,
+                raw: pair[0],
+            },
+            NifTerm {
+                env: self.env,
+                raw: pair[1],
+            },
+        ))
+    }
+
+    pub fn list_reverse(self) -> NifResult<NifTerm<'a>> {
+        let mut heads = Vec::new();
+        {
+            let st = self.env.0.state.borrow();
+            let mut cur = self.raw;
+            while is_cons_word(cur) {
+                if heads.len() >= MAX_NIF_CONTAINER_LEN {
+                    return Err(NifError::RaiseAtom("system_limit"));
+                }
+                let pair = st
+                    .heap
+                    .object_tail(cur, TAG_CONS)
+                    .and_then(|s| s.get(..2))
+                    .ok_or(NifError::BadArg)?;
+                heads.push(pair[0]);
+                cur = pair[1];
+            }
+            if !cur.is_nil() {
+                return Err(NifError::BadArg);
+            }
+        }
+        let mut st = self.env.0.state.borrow_mut();
+        let mut acc = RawWord::nil();
+        for h in heads {
+            acc = st.heap.alloc_cons(h, acc);
+        }
+        Ok(NifTerm {
+            env: self.env,
+            raw: acc,
+        })
+    }
+
+    pub fn tuple_arity(self) -> NifResult<usize> {
+        if self.raw.0 == EMPTY_TUPLE_RAW {
+            return Ok(0);
+        }
+        let st = self.env.0.state.borrow();
+        let tail = st
+            .heap
+            .object_tail(self.raw, TAG_TUPLE)
+            .ok_or(NifError::BadArg)?;
+        let &hdr = tail.first().ok_or(NifError::BadArg)?;
+        if (hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
+            return Err(NifError::BadArg);
+        }
+        Ok(RawWord::header_payload(hdr.0))
+    }
+
+    pub fn tuple_element(self, index_0based: usize) -> NifResult<NifTerm<'a>> {
+        let st = self.env.0.state.borrow();
+        let tail = st
+            .heap
+            .object_tail(self.raw, TAG_TUPLE)
+            .ok_or(NifError::BadArg)?;
+        let &hdr = tail.first().ok_or(NifError::BadArg)?;
+        if (hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
+            return Err(NifError::BadArg);
+        }
+        let arity = RawWord::header_payload(hdr.0);
+        if index_0based >= arity {
+            return Err(NifError::BadArg);
+        }
+        let elem = *tail.get(1 + index_0based).ok_or(NifError::BadArg)?;
+        Ok(NifTerm {
+            env: self.env,
+            raw: elem,
+        })
+    }
+
+    pub fn get_tuple(self) -> NifResult<Vec<NifTerm<'a>>> {
+        if self.raw.0 == EMPTY_TUPLE_RAW {
+            return Ok(Vec::new());
+        }
+        let st = self.env.0.state.borrow();
+        let tail = st
+            .heap
+            .object_tail(self.raw, TAG_TUPLE)
+            .ok_or(NifError::BadArg)?;
+        let &hdr = tail.first().ok_or(NifError::BadArg)?;
+        if (hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
+            return Err(NifError::BadArg);
+        }
+        let arity = RawWord::header_payload(hdr.0);
+        if arity > MAX_NIF_CONTAINER_LEN {
+            return Err(NifError::RaiseAtom("system_limit"));
+        }
+        let elems = tail.get(1..1 + arity).ok_or(NifError::BadArg)?;
+        let mut out = Vec::with_capacity(arity);
+        for &w in elems {
+            out.push(NifTerm {
+                env: self.env,
+                raw: w,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn make_tuple(env: Env<'a>, terms: &[NifTerm<'a>]) -> NifTerm<'a> {
+        if terms.is_empty() {
+            return NifTerm {
+                env,
+                raw: RawWord::EMPTY_TUPLE,
+            };
+        }
+        let mut raw_elems = Vec::with_capacity(terms.len());
+        for t in terms {
+            raw_elems.push(t.in_env(env).raw);
+        }
+        let raw = env.0.state.borrow_mut().heap.alloc_tuple(&raw_elems);
+        NifTerm { env, raw }
+    }
+
+    pub fn map_new(env: Env<'a>) -> Self {
+        let raw = {
+            let mut st = env.0.state.borrow_mut();
+            alloc_flatmap_pairs_raw(&mut st.heap, &[]).unwrap_or(RawWord::nil())
+        };
+        Self { env, raw }
+    }
+
+    pub fn map_from_arrays(
+        env: Env<'a>,
+        keys: &[NifTerm<'a>],
+        vals: &[NifTerm<'a>],
+    ) -> NifResult<Self> {
+        if keys.len() != vals.len() {
+            return Err(NifError::BadArg);
+        }
+        if keys.len() > MAX_NIF_CONTAINER_LEN {
+            return Err(NifError::RaiseAtom("system_limit"));
+        }
+        let mut pairs = Vec::with_capacity(keys.len());
+        for (k, v) in keys.iter().zip(vals.iter()) {
+            pairs.push((k.in_env(env).raw, v.in_env(env).raw));
+        }
+        let mut st = env.0.state.borrow_mut();
+        for (i, (ki, _)) in pairs.iter().enumerate() {
+            for (kj, _) in pairs.iter().skip(i + 1) {
+                if beam_eq_exact_in_heap(&st.heap, *ki, *kj) {
+                    return Err(NifError::BadArg);
+                }
+            }
+        }
+        let raw = build_map_from_unique_pairs(&mut st, pairs)?;
+        Ok(Self { env, raw })
+    }
+
+    pub fn map_size(self) -> NifResult<usize> {
+        let st = self.env.0.state.borrow();
+        let pairs = collect_map_pairs_in_heap(&st.heap, self.raw)?;
+        Ok(pairs.len())
+    }
+
+    pub fn map_get(self, key: impl Encoder) -> NifResult<NifTerm<'a>> {
+        let key_term = key.encode(self.env);
+        let st = self.env.0.state.borrow();
+        let val = map_lookup_in_heap(&st.heap, self.raw, key_term.raw)?.ok_or(NifError::BadArg)?;
+        Ok(NifTerm {
+            env: self.env,
+            raw: val,
+        })
+    }
+
+    pub fn map_put(self, key: impl Encoder, value: impl Encoder) -> NifResult<NifTerm<'a>> {
+        let key_term = key.encode(self.env);
+        let val_term = value.encode(self.env);
+        let mut st = self.env.0.state.borrow_mut();
+        let raw = map_put_in_state(&mut st, self.raw, key_term.raw, val_term.raw)?;
+        Ok(NifTerm { env: self.env, raw })
+    }
+
+    pub fn map_remove(self, key: impl Encoder) -> NifResult<NifTerm<'a>> {
+        let key_term = key.encode(self.env);
+        let mut st = self.env.0.state.borrow_mut();
+        let mut pairs = collect_map_pairs_in_heap(&st.heap, self.raw)?;
+        let orig_len = pairs.len();
+        pairs.retain(|(k, _)| !beam_eq_exact_in_heap(&st.heap, *k, key_term.raw));
+        if pairs.len() == orig_len {
+            return Ok(self);
+        }
+        let raw = build_map_from_unique_pairs(&mut st, pairs)?;
+        Ok(NifTerm { env: self.env, raw })
+    }
+
+    pub fn map_update(self, key: impl Encoder, new_value: impl Encoder) -> NifResult<NifTerm<'a>> {
+        let key_term = key.encode(self.env);
+        let val_term = new_value.encode(self.env);
+        let mut st = self.env.0.state.borrow_mut();
+        let mut pairs = collect_map_pairs_in_heap(&st.heap, self.raw)?;
+        let Some((_, slot)) = pairs
+            .iter_mut()
+            .find(|(k, _)| beam_eq_exact_in_heap(&st.heap, *k, key_term.raw))
+        else {
+            return Err(NifError::BadArg);
+        };
+        *slot = val_term.raw;
+        let raw = build_map_from_unique_pairs(&mut st, pairs)?;
+        Ok(NifTerm { env: self.env, raw })
+    }
+
+    #[inline]
+    pub fn into_map_iterator(self) -> NifResult<MapIterator<'a>> {
+        MapIterator::new(self).ok_or(NifError::BadArg)
+    }
+
+    #[inline]
+    pub fn into_binary(self) -> NifResult<NifBinary<'a>> {
+        NifBinary::from_term(self)
+    }
+
+    #[inline]
+    pub fn decode_as_binary(self) -> NifResult<NifBinary<'a>> {
+        if self.is_binary() {
+            NifBinary::from_term(self)
+        } else {
+            NifBinary::from_iolist(self)
+        }
+    }
+
+    #[inline]
+    pub fn into_bitstring(self) -> NifResult<NifBitstring<'a>> {
+        NifBitstring::from_term(self)
+    }
+
+    pub fn try_get_resource<T: Any + Send + Sync + 'static>(self) -> Option<ResourceArc<T>> {
+        ResourceArc::<T>::decode(self).ok()
+    }
+
+    pub fn hash_phash2(self) -> NifResult<u32> {
+        let st = self.env.0.state.borrow();
+        let res = st.atoms.with_read_slice(|atom_slice| {
+            let src = NifHashSource {
+                heap: &st.heap,
+                atoms: atom_slice,
+                root: self.raw,
+            };
+            make_hash2(&src)
+        });
+        // OTP `erlang:phash2/1` / `enif_hash(ERL_NIF_PHASH2)` is the low 27 bits of `make_hash2`.
+        res.map(|o| o.hash & ((1 << 27) - 1))
+            .map_err(|_| NifError::BadArg)
+    }
+
+    pub fn hash_internal(self, salt: u32) -> u32 {
+        let h = self.hash_phash2().unwrap_or(0);
+        let mut z = ((h as u64) << 32) | (salt as u64);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) as u32
+    }
+}
+
+// ============================================================================
+// Iterative Map Helpers (`FlatMap` & `HAMT`, `TAG_OVERFLOW`-Safe)
+// ============================================================================
+
+fn collect_map_pairs_in_heap(
+    heap: &HeapMut<'_>,
+    map: RawWord,
+) -> NifResult<Vec<(RawWord, RawWord)>> {
+    let tail = heap.object_tail(map, TAG_BOXED).ok_or(NifError::BadArg)?;
+    let &hdr_w = tail.first().ok_or(NifError::BadArg)?;
+    let hdr = hdr_w.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_FLATMAP => {
+            let arity = RawWord::header_payload(hdr);
+            if arity == 0 {
+                return Ok(Vec::new());
+            }
+            if arity > MAX_FLATMAP_ARITY {
+                return Err(NifError::BadArg);
+            }
+            let &kt_word = tail.get(1).ok_or(NifError::BadArg)?;
+            let kt_tail = heap
+                .object_tail(kt_word, TAG_BOXED)
+                .ok_or(NifError::BadArg)?;
+            let &kt_hdr = kt_tail.first().ok_or(NifError::BadArg)?;
+            if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
+                return Err(NifError::BadArg);
+            }
+            let keys = kt_tail.get(1..1 + arity).ok_or(NifError::BadArg)?;
+            let vals = tail.get(2..2 + arity).ok_or(NifError::BadArg)?;
+            let mut out = Vec::with_capacity(arity);
+            for (&k, &v) in keys.iter().zip(vals.iter()) {
+                out.push((k, v));
+            }
+            Ok(out)
+        }
+        HDR_HAMT_NODE => {
+            let mut out = Vec::new();
+            let mut stack = vec![map];
+            while let Some(node) = stack.pop() {
+                let ns = heap.object_tail(node, TAG_BOXED).ok_or(NifError::BadArg)?;
+                let &nhdr = ns.first().ok_or(NifError::BadArg)?;
+                if (nhdr.0 & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
+                    return Err(NifError::BadArg);
+                }
+                let len = RawWord::hamt_child_len(nhdr.0);
+                let children = ns.get(1..1 + len).ok_or(NifError::BadArg)?;
+                for &c in children {
+                    if is_cons_word(c) {
+                        let kv = heap
+                            .object_tail(c, TAG_CONS)
+                            .and_then(|s| s.get(..2))
+                            .ok_or(NifError::BadArg)?;
+                        out.push((kv[0], kv[1]));
+                    } else {
+                        stack.push(c);
+                    }
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(NifError::BadArg),
+    }
+}
+
+fn map_lookup_in_heap(
+    heap: &HeapMut<'_>,
+    map: RawWord,
+    key: RawWord,
+) -> NifResult<Option<RawWord>> {
+    let tail = heap.object_tail(map, TAG_BOXED).ok_or(NifError::BadArg)?;
+    let &hdr_w = tail.first().ok_or(NifError::BadArg)?;
+    match hdr_w.0 & HDR_SUBTAG_MASK {
+        HDR_FLATMAP => {
+            let arity = RawWord::header_payload(hdr_w.0);
+            if arity == 0 {
+                return Ok(None);
+            }
+            if arity > MAX_FLATMAP_ARITY {
+                return Err(NifError::BadArg);
+            }
+            let &kt_word = tail.get(1).ok_or(NifError::BadArg)?;
+            let kt_tail = heap
+                .object_tail(kt_word, TAG_BOXED)
+                .ok_or(NifError::BadArg)?;
+            let keys = kt_tail.get(1..1 + arity).ok_or(NifError::BadArg)?;
+            let vals = tail.get(2..2 + arity).ok_or(NifError::BadArg)?;
+            for (&k, &v) in keys.iter().zip(vals.iter()) {
+                if beam_eq_exact_in_heap(heap, k, key) {
+                    return Ok(Some(v));
+                }
+            }
+            Ok(None)
+        }
+        HDR_HAMT_NODE => {
+            if is_immediate_word(key)
+                && let Ok(val) = dreamvm_core_heap::hamt::hamt_get_in_heap(heap, map, key)
+            {
+                return Ok(Some(val));
+            }
+            let pairs = collect_map_pairs_in_heap(heap, map)?;
+            for (k, v) in pairs {
+                if beam_eq_exact_in_heap(heap, k, key) {
+                    return Ok(Some(v));
+                }
+            }
+            Ok(None)
+        }
+        _ => Err(NifError::BadArg),
+    }
+}
+
+fn map_put_in_state(
+    st: &mut NifCallState<'_>,
+    map: RawWord,
+    key: RawWord,
+    val: RawWord,
+) -> NifResult<RawWord> {
+    if is_immediate_word(key) {
+        let all_imm_canon = {
+            let tail = st
+                .heap
+                .object_tail(map, TAG_BOXED)
+                .ok_or(NifError::BadArg)?;
+            let &hdr = tail.first().ok_or(NifError::BadArg)?;
+            match hdr.0 & HDR_SUBTAG_MASK {
+                HDR_FLATMAP => {
+                    let arity = RawWord::header_payload(hdr.0);
+                    if arity == 0 {
+                        true
+                    } else if let Some(&kt_word) = tail.get(1)
+                        && let Some(kt_tail) = st.heap.object_tail(kt_word, TAG_BOXED)
+                        && let Some(keys) = kt_tail.get(1..1 + arity)
+                    {
+                        keys.iter().all(|k| is_immediate_word(*k))
+                            && keys
+                                .array_windows::<2>()
+                                .all(|[a, b]| a.immediate_key_cmp(*b).is_lt())
+                    } else {
+                        false
+                    }
+                }
+                HDR_HAMT_NODE => collect_map_pairs_in_heap(&st.heap, map)?
+                    .iter()
+                    .all(|(k, _)| is_immediate_word(*k)),
+                _ => return Err(NifError::BadArg),
+            }
+        };
+        if all_imm_canon {
+            return map_put_raw(&mut st.heap, map, key, val).map_err(NifError::from_heap_err);
+        }
+    }
+
+    let mut pairs = collect_map_pairs_in_heap(&st.heap, map)?;
+    if let Some((_, existing_val)) = pairs
+        .iter_mut()
+        .find(|(k, _)| beam_eq_exact_in_heap(&st.heap, *k, key))
+    {
+        *existing_val = val;
+    } else {
+        pairs.push((key, val));
+    }
+    build_map_from_unique_pairs(st, pairs)
+}
+
+fn build_map_from_unique_pairs(
+    st: &mut NifCallState<'_>,
+    mut pairs: Vec<(RawWord, RawWord)>,
+) -> NifResult<RawWord> {
+    if pairs.len() <= MAX_FLATMAP_ARITY {
+        let all_imm = pairs.iter().all(|(k, _)| is_immediate_word(*k));
+        if all_imm {
+            return alloc_flatmap_pairs_raw(&mut st.heap, &pairs).map_err(NifError::from_heap_err);
+        }
+        // Insertion sort (`<= 32` entries) avoids `slice::sort_by` quicksort bounds-check codegen.
+        for i in 1..pairs.len() {
+            let mut j = i;
+            while j > 0 {
+                let (Some(&(ka, _)), Some(&(kb, _))) = (pairs.get(j - 1), pairs.get(j)) else {
+                    break;
+                };
+                if beam_cmp_in_heap_with_atom_table(&st.heap, Some(st.atoms), ka, kb, true)
+                    != Ordering::Greater
+                {
+                    break;
+                }
+                pairs.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
+        let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
+        let flags = compute_key_tuple_flags(&keys);
+        let any_ov_k = keys.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
+        let total_k = 1 + keys.len();
+        let top = st.heap.young_top;
+        let kt_word = if !any_ov_k
+            && let Some(end) = top.checked_add(total_k)
+            && let Some(dst) = st.heap.young.get_mut(top..end)
+            && let Some((hdr_slot, body_slots)) = dst.split_first_mut()
+            && body_slots.len() == keys.len()
+        {
+            *hdr_slot = RawWord::key_tuple_header(keys.len(), flags);
+            for (d, s) in body_slots.iter_mut().zip(keys.iter()) {
+                *d = *s;
+            }
+            st.heap.young_top = end;
+            RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+        } else {
+            st.heap.overflow_mut().alloc_key_tuple(flags, &keys)
+        };
+        return alloc_flatmap_with_descriptor_raw(&mut st.heap, flags, kt_word, &vals)
+            .map_err(NifError::from_heap_err);
+    }
+
+    let mut acc = alloc_empty_hamt_raw(&mut st.heap);
+    for (k, v) in pairs {
+        acc = hamt_insert_raw(&mut st.heap, acc, k, v).map_err(NifError::from_heap_err)?;
+    }
+    Ok(acc)
+}
+
+impl NifError {
+    #[inline(always)]
+    const fn from_heap_err(err: HeapErr) -> Self {
+        match err {
+            HeapErr::SystemLimit => Self::RaiseAtom("system_limit"),
+            _ => Self::BadArg,
+        }
+    }
+}
+
+// ============================================================================
+// `ListIterator<'a>` & `MapIterator<'a>`
+// ============================================================================
+
+/// Zero-staging iterator over a BEAM list's cons spine (handles `TAG_OVERFLOW`).
+pub struct ListIterator<'a> {
+    env: Env<'a>,
+    cursor: RawWord,
+}
+
+impl<'a> ListIterator<'a> {
+    #[inline]
+    pub fn new(term: NifTerm<'a>) -> Option<Self> {
+        term.is_list().then_some(Self {
+            env: term.env,
+            cursor: term.raw,
+        })
+    }
+
+    /// Fallible step returning `Err(NifError::BadArg)` if an improper tail is reached.
+    pub fn next_checked(&mut self) -> NifResult<Option<NifTerm<'a>>> {
+        if self.cursor.is_nil() {
+            return Ok(None);
+        }
+        let st = self.env.0.state.borrow();
+        let pair = st
+            .heap
+            .object_tail(self.cursor, TAG_CONS)
+            .and_then(|s| s.get(..2))
+            .ok_or(NifError::BadArg)?;
+        self.cursor = pair[1];
+        Ok(Some(NifTerm {
+            env: self.env,
+            raw: pair[0],
+        }))
+    }
+}
+
+impl<'a> Iterator for ListIterator<'a> {
+    type Item = NifTerm<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cursor.is_nil() {
+            return None;
+        }
+        let st = self.env.0.state.borrow();
+        if let Some(pair) = st
+            .heap
+            .object_tail(self.cursor, TAG_CONS)
+            .and_then(|s| s.get(..2))
+        {
+            self.cursor = pair[1];
+            return Some(NifTerm {
+                env: self.env,
+                raw: pair[0],
+            });
+        }
+        panic!("list iterator found improper list");
+    }
+}
+
+impl<'a> Decoder<'a> for ListIterator<'a> {
+    #[inline]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        Self::new(term).ok_or(NifError::BadArg)
+    }
+}
+
+/// Double-ended iterator over `FlatMap` (`<= 32`) or `HAMT` (`> 32`) pairs (`TAG_OVERFLOW`-safe).
+pub struct MapIterator<'a> {
+    env: Env<'a>,
+    pairs: VecDeque<(RawWord, RawWord)>,
+}
+
+impl<'a> MapIterator<'a> {
+    pub fn new(map: NifTerm<'a>) -> Option<Self> {
+        let st = map.env.0.state.borrow();
+        let pairs = collect_map_pairs_in_heap(&st.heap, map.raw).ok()?;
+        Some(Self {
+            env: map.env,
+            pairs: pairs.into(),
+        })
+    }
+}
+
+impl<'a> Iterator for MapIterator<'a> {
+    type Item = (NifTerm<'a>, NifTerm<'a>);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.pairs.pop_front().map(|(k, v)| {
+            (
+                NifTerm {
+                    env: self.env,
+                    raw: k,
+                },
+                NifTerm {
+                    env: self.env,
+                    raw: v,
+                },
+            )
+        })
+    }
+}
+
+impl DoubleEndedIterator for MapIterator<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.pairs.pop_back().map(|(k, v)| {
+            (
+                NifTerm {
+                    env: self.env,
+                    raw: k,
+                },
+                NifTerm {
+                    env: self.env,
+                    raw: v,
+                },
+            )
+        })
+    }
+}
+
+impl<'a> Decoder<'a> for MapIterator<'a> {
+    #[inline]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        Self::new(term).ok_or(NifError::BadArg)
+    }
+}
+
+// ============================================================================
+// Zero-Copy `NifBinary<'a>`, `NifBitstring<'a>`, `OwnedNifBinary`, `NewBinary<'a>`
+// ============================================================================
+
+/// Zero-copy borrowed BEAM binary view (`RefcBin` borrowed directly; `HeapBin` pinned into `CallPinArena`).
+#[derive(Clone, Copy)]
+pub struct NifBinary<'a> {
+    bytes: &'a [u8],
+    term: NifTerm<'a>,
+}
+
+impl Deref for NifBinary<'_> {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.bytes
+    }
+}
+
+impl AsRef<[u8]> for NifBinary<'_> {
+    #[inline(always)]
+    fn as_ref(&self) -> &[u8] {
+        self.bytes
+    }
+}
+
+impl PartialEq for NifBinary<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for NifBinary<'_> {}
+
+impl fmt::Debug for NifBinary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NifBinary")
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+fn unpack_heap_bin_words(words: &[RawWord], byte_off: usize, byte_len: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(byte_len);
+    for idx in 0..byte_len {
+        let abs = byte_off + idx;
+        let w = words.get(abs >> 3)?.0;
+        out.push(((w >> ((abs & 7) * 8)) & 0xFF) as u8);
+    }
+    Some(out)
+}
+
+fn read_root_byte(heap: &HeapMut<'_>, orig_word: RawWord, abs_byte: usize) -> Option<u8> {
+    let tail = heap.object_tail(orig_word, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN => {
+            let total = RawWord::header_payload(hdr);
+            if abs_byte >= total {
+                return None;
+            }
+            let w = tail.get(1 + (abs_byte >> 3))?.0;
+            Some(((w >> ((abs_byte & 7) * 8)) & 0xFF) as u8)
+        }
+        HDR_REFC_BIN => {
+            let total = RawWord::header_payload(hdr);
+            if abs_byte >= total {
+                return None;
+            }
+            let bin_id = tail.get(1)?.0 as u32;
+            heap.bins.get_slice(bin_id, total)?.get(abs_byte).copied()
+        }
+        _ => None,
+    }
+}
+
+fn pin_refc_arc<'a>(
+    bins: &mut OffHeapBinTable,
+    pins: &'a CallPinArena,
+    bin_id: u32,
+    total_len: usize,
+) -> Option<&'a [u8]> {
+    let slot = bins.slots.get(bin_id as usize)?;
+    match slot.backing.as_ref()? {
+        BinBacking::Shared(arc) => {
+            let cloned = Arc::clone(arc);
+            let slice = pins.pin_refc(PinnedRefc::Arc(cloned));
+            slice.get(..total_len)
+        }
+        BinBacking::Writable(_) => {
+            let arc = bins.freeze_to_shared(bin_id, total_len)?;
+            let slice = pins.pin_refc(PinnedRefc::Arc(arc));
+            slice.get(..total_len)
+        }
+    }
+}
+
+impl<'a> NifBinary<'a> {
+    #[inline(always)]
+    pub const fn as_slice(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    #[inline]
+    pub fn to_term<'other>(&self, env: Env<'other>) -> NifTerm<'other> {
+        self.term.in_env(env)
+    }
+
+    #[inline]
+    pub fn to_owned(&self) -> Option<OwnedNifBinary> {
+        OwnedNifBinary::from_slice(self.bytes)
+    }
+
+    #[inline]
+    pub fn from_owned(owned: OwnedNifBinary, env: Env<'a>) -> Self {
+        let term = owned.release(env);
+        Self::from_term(term).expect("released OwnedNifBinary is always a valid binary")
+    }
+
+    /// Inspects `term` as a byte-aligned binary:
+    /// - `RefcBin` and byte-aligned `SubBin` over `RefcBin` borrow `&'a [u8]` with **zero byte copy**,
+    /// - `HeapBin` (`<= 64 B`) unpacks and pins into `CallPinArena` (`OriginAlloc<Binary>`),
+    /// - Non-byte-aligned bitstrings (`bit_len % 8 != 0`) are rejected with `NifError::BadArg`.
+    pub fn from_term(term: NifTerm<'a>) -> NifResult<Self> {
+        let mut st = term.env.0.state.borrow_mut();
+        let pins = &term.env.0.pins;
+        let tail = st
+            .heap
+            .object_tail(term.raw, TAG_BOXED)
+            .ok_or(NifError::BadArg)?;
+        let hdr = tail.first().ok_or(NifError::BadArg)?.0;
+        let bytes: &'a [u8] = match hdr & HDR_SUBTAG_MASK {
+            HDR_HEAP_BIN => {
+                let len = RawWord::header_payload(hdr);
+                let data_words = len.div_ceil(8);
+                let words = tail.get(1..1 + data_words).ok_or(NifError::BadArg)?;
+                if len <= ON_HEAP_BIN_LIMIT {
+                    let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+                    for i in 0..len {
+                        let w = words.get(i >> 3).map_or(0, |rw| rw.0);
+                        if let Some(slot) = buf.get_mut(i) {
+                            *slot = ((w >> ((i & 7) * 8)) & 0xFF) as u8;
+                        }
+                    }
+                    pins.pin_small(buf.get(..len).unwrap_or(&[]))
+                } else {
+                    let unpacked = unpack_heap_bin_words(words, 0, len).ok_or(NifError::BadArg)?;
+                    let mut tracked: Vec<u8, OriginAlloc<Binary>> =
+                        Vec::with_capacity_in(unpacked.len(), OriginAlloc::new());
+                    tracked.extend_from_slice(&unpacked);
+                    pins.pin_refc(PinnedRefc::Owned(tracked.into_boxed_slice()))
+                }
+            }
+            HDR_REFC_BIN => {
+                let len = RawWord::header_payload(hdr);
+                let bin_id = tail.get(1).ok_or(NifError::BadArg)?.0 as u32;
+                let _ = tail;
+                pin_refc_arc(st.heap.bins, pins, bin_id, len).ok_or(NifError::BadArg)?
+            }
+            HDR_SUB_BIN => {
+                let sub = tail.get(..4).ok_or(NifError::BadArg)?;
+                let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+                if bit_len_rem != 0 {
+                    return Err(NifError::BadArg);
+                }
+                let orig = sub[1];
+                let byte_off = sub[2].0 as usize;
+                let byte_len = sub[3].0 as usize;
+                if bit_off_rem == 0 {
+                    let orig_tail = st
+                        .heap
+                        .object_tail(orig, TAG_BOXED)
+                        .ok_or(NifError::BadArg)?;
+                    let orig_hdr = orig_tail.first().ok_or(NifError::BadArg)?.0;
+                    match orig_hdr & HDR_SUBTAG_MASK {
+                        HDR_REFC_BIN => {
+                            let total = RawWord::header_payload(orig_hdr);
+                            let end = byte_off.checked_add(byte_len).ok_or(NifError::BadArg)?;
+                            if end > total {
+                                return Err(NifError::BadArg);
+                            }
+                            let bin_id = orig_tail.get(1).ok_or(NifError::BadArg)?.0 as u32;
+                            let _ = orig_tail;
+                            let _ = tail;
+                            let full = pin_refc_arc(st.heap.bins, pins, bin_id, total)
+                                .ok_or(NifError::BadArg)?;
+                            full.get(byte_off..end).ok_or(NifError::BadArg)?
+                        }
+                        HDR_HEAP_BIN => {
+                            let total = RawWord::header_payload(orig_hdr);
+                            let end = byte_off.checked_add(byte_len).ok_or(NifError::BadArg)?;
+                            if end > total {
+                                return Err(NifError::BadArg);
+                            }
+                            let words = orig_tail
+                                .get(1..1 + total.div_ceil(8))
+                                .ok_or(NifError::BadArg)?;
+                            if byte_len <= ON_HEAP_BIN_LIMIT {
+                                let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+                                for i in 0..byte_len {
+                                    let abs = byte_off + i;
+                                    let w = words.get(abs >> 3).map_or(0, |rw| rw.0);
+                                    if let Some(slot) = buf.get_mut(i) {
+                                        *slot = ((w >> ((abs & 7) * 8)) & 0xFF) as u8;
+                                    }
+                                }
+                                pins.pin_small(buf.get(..byte_len).unwrap_or(&[]))
+                            } else {
+                                let unpacked = unpack_heap_bin_words(words, byte_off, byte_len)
+                                    .ok_or(NifError::BadArg)?;
+                                let mut tracked: Vec<u8, OriginAlloc<Binary>> =
+                                    Vec::with_capacity_in(unpacked.len(), OriginAlloc::new());
+                                tracked.extend_from_slice(&unpacked);
+                                pins.pin_refc(PinnedRefc::Owned(tracked.into_boxed_slice()))
+                            }
+                        }
+                        _ => return Err(NifError::BadArg),
+                    }
+                } else {
+                    // Byte-multiple unaligned bitstring (`bit_len_rem == 0 && bit_off_rem != 0`).
+                    if byte_len == 0 {
+                        return Ok(Self { bytes: &[], term });
+                    }
+                    let base_bit = byte_off
+                        .checked_mul(8)
+                        .and_then(|b| b.checked_add(bit_off_rem as usize))
+                        .ok_or(NifError::BadArg)?;
+                    let mut out: Vec<u8, OriginAlloc<Binary>> =
+                        Vec::with_capacity_in(byte_len, OriginAlloc::new());
+                    for byte_i in 0..byte_len {
+                        let bit_start = base_bit + byte_i * 8;
+                        let mut acc = 0u8;
+                        for b in 0..8 {
+                            let abs_bit = bit_start + b;
+                            let src_byte = read_root_byte(&st.heap, orig, abs_bit >> 3)
+                                .ok_or(NifError::BadArg)?;
+                            let bit = (src_byte >> (7 - (abs_bit & 7))) & 1;
+                            acc = (acc << 1) | bit;
+                        }
+                        out.push(acc);
+                    }
+                    if out.len() <= ON_HEAP_BIN_LIMIT {
+                        pins.pin_small(&out)
+                    } else {
+                        pins.pin_refc(PinnedRefc::Owned(out.into_boxed_slice()))
+                    }
+                }
+            }
+            _ => return Err(NifError::BadArg),
+        };
+        drop(st);
+        Ok(Self { bytes, term })
+    }
+
+    /// Flattens an iolist or binary into a single `NifBinary<'a>` (`BadArg` on invalid iodata).
+    pub fn from_iolist(term: NifTerm<'a>) -> NifResult<Self> {
+        if term.is_binary() {
+            return Self::from_term(term);
+        }
+        let env = term.env;
+        let mut flat = Vec::new();
+        let mut stack = vec![(term.raw, false)];
+        {
+            let st = env.0.state.borrow();
+            while let Some((cur, is_head)) = stack.pop() {
+                if cur.is_nil() {
+                    continue;
+                }
+                if is_cons_word(cur) {
+                    let pair = st
+                        .heap
+                        .object_tail(cur, TAG_CONS)
+                        .and_then(|s| s.get(..2))
+                        .ok_or(NifError::BadArg)?;
+                    stack.push((pair[1], false));
+                    stack.push((pair[0], true));
+                    continue;
+                }
+                if is_head && let Some(byte_i) = cur.as_small() {
+                    let b = u8::try_from(byte_i).map_err(|_| NifError::BadArg)?;
+                    if flat.len() >= MAX_NIF_BINARY_BYTES {
+                        return Err(NifError::RaiseAtom("system_limit"));
+                    }
+                    flat.push(b);
+                    continue;
+                }
+                drop(st);
+                let bin = Self::from_term(NifTerm { env, raw: cur })?;
+                if flat.len().saturating_add(bin.len()) > MAX_NIF_BINARY_BYTES {
+                    return Err(NifError::RaiseAtom("system_limit"));
+                }
+                flat.extend_from_slice(bin.as_slice());
+                return finish_iolist_flatten(env, flat, stack);
+            }
+        }
+        let raw = alloc_binary_raw(&mut env.0.state.borrow_mut().heap, &flat);
+        Self::from_term(NifTerm { env, raw })
+    }
+
+    /// Allocates a 4-word `HDR_SUB_BIN` slice (`0` byte copies!) over `offset..offset+length`.
+    pub fn make_subbinary(&self, offset: usize, length: usize) -> NifResult<Self> {
+        let end = offset.checked_add(length).ok_or(NifError::BadArg)?;
+        let sub_slice = self.bytes.get(offset..end).ok_or(NifError::BadArg)?;
+        let env = self.term.env;
+        let sub_raw = {
+            let mut st = env.0.state.borrow_mut();
+            sub_binary_slice_raw(&mut st.heap, self.term.raw, offset, length)
+                .map_err(NifError::from_heap_err)?
+        };
+        Ok(Self {
+            bytes: sub_slice,
+            term: NifTerm { env, raw: sub_raw },
+        })
+    }
+}
+
+fn finish_iolist_flatten<'a>(
+    env: Env<'a>,
+    mut flat: Vec<u8>,
+    mut stack: Vec<(RawWord, bool)>,
+) -> NifResult<NifBinary<'a>> {
+    while let Some((cur, is_head)) = stack.pop() {
+        if cur.is_nil() {
+            continue;
+        }
+        let is_cons = is_cons_word(cur);
+        if is_cons {
+            let st = env.0.state.borrow();
+            let pair = st
+                .heap
+                .object_tail(cur, TAG_CONS)
+                .and_then(|s| s.get(..2))
+                .ok_or(NifError::BadArg)?;
+            stack.push((pair[1], false));
+            stack.push((pair[0], true));
+            continue;
+        }
+        if is_head && let Some(byte_i) = cur.as_small() {
+            let b = u8::try_from(byte_i).map_err(|_| NifError::BadArg)?;
+            if flat.len() >= MAX_NIF_BINARY_BYTES {
+                return Err(NifError::RaiseAtom("system_limit"));
+            }
+            flat.push(b);
+            continue;
+        }
+        let bin = NifBinary::from_term(NifTerm { env, raw: cur })?;
+        if flat.len().saturating_add(bin.len()) > MAX_NIF_BINARY_BYTES {
+            return Err(NifError::RaiseAtom("system_limit"));
+        }
+        flat.extend_from_slice(bin.as_slice());
+    }
+    let raw = alloc_binary_raw(&mut env.0.state.borrow_mut().heap, &flat);
+    NifBinary::from_term(NifTerm { env, raw })
+}
+
+/// Bit-level BEAM bitstring view exposing bit-granularity inspection (including `bit_len % 8 != 0`).
+#[derive(Clone, Copy)]
+pub struct NifBitstring<'a> {
+    term: NifTerm<'a>,
+    orig: RawWord,
+    bit_offset: usize,
+    bit_len: usize,
+}
+
+pub type Bitstring<'a> = NifBitstring<'a>;
+
+impl<'a> NifBitstring<'a> {
+    pub fn from_term(term: NifTerm<'a>) -> NifResult<Self> {
+        let st = term.env.0.state.borrow();
+        let tail = st
+            .heap
+            .object_tail(term.raw, TAG_BOXED)
+            .ok_or(NifError::BadArg)?;
+        let hdr = tail.first().ok_or(NifError::BadArg)?.0;
+        match hdr & HDR_SUBTAG_MASK {
+            HDR_HEAP_BIN | HDR_REFC_BIN => {
+                let bytes = RawWord::header_payload(hdr);
+                let bit_len = bytes.checked_mul(8).ok_or(NifError::BadArg)?;
+                Ok(Self {
+                    term,
+                    orig: term.raw,
+                    bit_offset: 0,
+                    bit_len,
+                })
+            }
+            HDR_SUB_BIN => {
+                let sub = tail.get(..4).ok_or(NifError::BadArg)?;
+                let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+                let orig = sub[1];
+                let byte_off = sub[2].0 as usize;
+                let byte_len = sub[3].0 as usize;
+                let bit_offset = byte_off
+                    .checked_mul(8)
+                    .and_then(|b| b.checked_add(bit_off_rem as usize))
+                    .ok_or(NifError::BadArg)?;
+                let bit_len = byte_len
+                    .checked_mul(8)
+                    .and_then(|b| b.checked_add(bit_len_rem as usize))
+                    .ok_or(NifError::BadArg)?;
+                Ok(Self {
+                    term,
+                    orig,
+                    bit_offset,
+                    bit_len,
+                })
+            }
+            _ => Err(NifError::BadArg),
+        }
+    }
+
+    #[inline(always)]
+    pub const fn bit_len(&self) -> usize {
+        self.bit_len
+    }
+
+    #[inline(always)]
+    pub const fn byte_len(&self) -> usize {
+        self.bit_len.div_ceil(8)
+    }
+
+    #[inline(always)]
+    pub const fn is_byte_aligned(&self) -> bool {
+        (self.bit_len & 7) == 0
+    }
+
+    #[inline]
+    pub fn to_term<'b>(&self, env: Env<'b>) -> NifTerm<'b> {
+        self.term.in_env(env)
+    }
+
+    #[inline]
+    pub fn as_binary(&self) -> Option<NifBinary<'a>> {
+        NifBinary::from_term(self.term).ok()
+    }
+
+    pub fn bit_at(&self, rel_bit: usize) -> Option<u8> {
+        if rel_bit >= self.bit_len {
+            return None;
+        }
+        let abs_bit = self.bit_offset.checked_add(rel_bit)?;
+        let st = self.term.env.0.state.borrow();
+        let byte = read_root_byte(&st.heap, self.orig, abs_bit >> 3)?;
+        Some((byte >> (7 - (abs_bit & 7))) & 1)
+    }
+
+    pub fn read_bits_u64(&self, rel_bit: usize, count: usize) -> Option<u64> {
+        if count > 64 || rel_bit.checked_add(count)? > self.bit_len {
+            return None;
+        }
+        let st = self.term.env.0.state.borrow();
+        let mut acc = 0u64;
+        for i in 0..count {
+            let abs_bit = self.bit_offset + rel_bit + i;
+            let byte = read_root_byte(&st.heap, self.orig, abs_bit >> 3)?;
+            let bit = (byte >> (7 - (abs_bit & 7))) & 1;
+            acc = (acc << 1) | (bit as u64);
+        }
+        Some(acc)
+    }
+}
+
+/// Independently owned mutable binary tracked under `OriginAlloc<Binary>`.
+/// `release(env)` transfers `> 64 B` buffers into `OffHeapBinTable` / `HDR_REFC_BIN` with **0 byte copies**.
+pub struct OwnedNifBinary(Vec<u8, OriginAlloc<Binary>>);
+
+impl Deref for OwnedNifBinary {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.0.as_slice()
+    }
+}
+
+impl DerefMut for OwnedNifBinary {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut_slice()
+    }
+}
+
+impl OwnedNifBinary {
+    pub fn new(len: usize) -> Option<Self> {
+        if len > MAX_NIF_BINARY_BYTES {
+            return None;
+        }
+        let mut vec: Vec<u8, OriginAlloc<Binary>> = Vec::new_in(OriginAlloc::new());
+        vec.try_reserve_exact(len).ok()?;
+        vec.resize(len, 0);
+        Some(Self(vec))
+    }
+
+    pub fn from_slice(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > MAX_NIF_BINARY_BYTES {
+            return None;
+        }
+        let mut vec: Vec<u8, OriginAlloc<Binary>> = Vec::new_in(OriginAlloc::new());
+        vec.try_reserve_exact(bytes.len()).ok()?;
+        vec.extend_from_slice(bytes);
+        Some(Self(vec))
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline(always)]
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    #[inline(always)]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+
+    pub fn realloc(&mut self, new_len: usize) -> bool {
+        if new_len > MAX_NIF_BINARY_BYTES {
+            return false;
+        }
+        if new_len > self.0.len() {
+            let add = new_len - self.0.len();
+            if self.0.try_reserve(add).is_err() {
+                return false;
+            }
+            self.0.resize(new_len, 0);
+        } else {
+            self.0.truncate(new_len);
+        }
+        true
+    }
+
+    /// Releases this `OwnedNifBinary` into `env`:
+    /// - `<= 64 B`: writes an inline `HDR_HEAP_BIN` straight into `Young` / `OverflowScratch` and drops `Vec`.
+    /// - `> 64 B`: moves the `OriginAlloc<Binary>` buffer directly into `OffHeapBinTable` / `HDR_REFC_BIN` with **0 byte copies**!
+    pub fn release<'a>(self, env: Env<'a>) -> NifTerm<'a> {
+        let len = self.0.len();
+        let mut st = env.0.state.borrow_mut();
+        if len <= ON_HEAP_BIN_LIMIT {
+            let raw = alloc_binary_raw(&mut st.heap, &self.0);
+            return NifTerm { env, raw };
+        }
+        let boxed: TrackedBinBox = self.0.into_boxed_slice();
+        let shared = Arc::new(boxed);
+        let bin_id = st.heap.bins.alloc_shared_arc(shared);
+        st.heap.note_refc_bin_young(len);
+        let top = st.heap.heap_alloc_refc_header(len, bin_id);
+        NifTerm { env, raw: top }
+    }
+}
+
+trait HeapAllocRefcExt {
+    fn heap_alloc_refc_header(&mut self, byte_len: usize, bin_id: u32) -> RawWord;
+}
+
+impl HeapAllocRefcExt for HeapMut<'_> {
+    fn heap_alloc_refc_header(&mut self, byte_len: usize, bin_id: u32) -> RawWord {
+        let top = self.young_top;
+        if let Some(end) = top.checked_add(2)
+            && let Some(dst) = self.young.get_mut(top..end)
+            && let Some((h, rest)) = dst.split_first_mut()
+            && let Some(id_slot) = rest.first_mut()
+        {
+            *h = RawWord::refc_bin_header(byte_len);
+            *id_slot = RawWord(bin_id as u64);
+            self.young_top = end;
+            return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+        }
+        self.overflow_mut().alloc_refc_bin(byte_len, bin_id)
+    }
+}
+
+/// Mutable call-scoped binary builder backed by inline stack buffer (`<= 64 B`) or `OriginAlloc<Binary>`.
+pub struct NewBinary<'a> {
+    env: Env<'a>,
+    buf: NewBinaryStorage,
+}
+
+enum NewBinaryStorage {
+    Inline {
+        buf: [u8; ON_HEAP_BIN_LIMIT],
+        len: usize,
+    },
+    Owned(OwnedNifBinary),
+}
+
+impl<'a> NewBinary<'a> {
+    pub fn new(env: Env<'a>, size: usize) -> NifResult<Self> {
+        if size <= ON_HEAP_BIN_LIMIT {
+            return Ok(Self {
+                env,
+                buf: NewBinaryStorage::Inline {
+                    buf: [0u8; ON_HEAP_BIN_LIMIT],
+                    len: size,
+                },
+            });
+        }
+        let owned = OwnedNifBinary::new(size).ok_or(NifError::RaiseAtom("system_limit"))?;
+        Ok(Self {
+            env,
+            buf: NewBinaryStorage::Owned(owned),
+        })
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match &self.buf {
+            NewBinaryStorage::Inline { buf, len } => buf.get(..*len).unwrap_or(&[]),
+            NewBinaryStorage::Owned(owned) => owned.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match &mut self.buf {
+            NewBinaryStorage::Inline { buf, len } => buf.get_mut(..*len).unwrap_or(&mut []),
+            NewBinaryStorage::Owned(owned) => owned.as_mut_slice(),
+        }
+    }
+}
+
+impl Deref for NewBinary<'_> {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for NewBinary<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_mut_slice()
+    }
+}
+
+impl<'a> From<NewBinary<'a>> for NifTerm<'a> {
+    fn from(nb: NewBinary<'a>) -> Self {
+        match nb.buf {
+            NewBinaryStorage::Inline { buf, len } => {
+                let raw = alloc_binary_raw(
+                    &mut nb.env.0.state.borrow_mut().heap,
+                    buf.get(..len).unwrap_or(&[]),
+                );
+                NifTerm { env: nb.env, raw }
+            }
+            NewBinaryStorage::Owned(owned) => owned.release(nb.env),
+        }
+    }
+}
+
+// ============================================================================
+// `OwnedEnv` (`DetachedArena`), `SavedTerm`, & `DetachedTermSlab`
+// ============================================================================
+
+/// Opaque handle to a term stored inside an `OwnedEnv`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedTerm {
+    root: RawWord,
+    generation: u64,
+}
+
+impl SavedTerm {
+    #[inline]
+    pub fn load<'a>(&self, env: Env<'a>) -> NifResult<NifTerm<'a>> {
+        env.load(self)
+    }
+}
+
+/// Self-contained `SPACE_DETACHED` (`0b11`) slab ready to drop into an actor's mailbox
+/// or inspect directly via `TurnRead`. Tracks `OriginAlloc<Processes>` and `OriginAlloc<Binary>`.
+pub struct DetachedTermSlab {
+    pub words: ProcWordVec,
+    pub bins: OffHeapBinTable,
+    pub root: RawWord,
+    kept_resources: Vec<Arc<dyn Any + Send + Sync>>,
+}
+
+impl DetachedTermSlab {
+    pub fn with_turn_read<R>(
+        &self,
+        lit: &[RawWord],
+        f: impl for<'turn> FnOnce(&TurnRead<'_, 'turn>, BrandWord<'turn>) -> R,
+    ) -> R {
+        let read = TurnRead::new([&[], &[], lit, &self.words], &self.bins);
+        let root = BrandWord::from_raw_unchecked_brand(self.root);
+        f(&read, root)
+    }
+
+    /// Copies this detached slab into a target `HeapMut` (`SPACE_YOUNG` / `OverflowScratch`),
+    /// sharing off-heap `RefcBin` `Arc<TrackedBinBox>`s zero-copy.
+    pub fn copy_into_heap(&self, dst: &mut HeapMut<'_>) -> NifResult<RawWord> {
+        let mut dummy_kept = HashMap::new();
+        copy_dag_iterative(
+            CopySrc::Slab(self),
+            self.root,
+            CopyDst::Heap(dst, &mut dummy_kept),
+        )
+    }
+}
+
+/// Off-scheduler `Send` NIF environment backed by `OriginAlloc<Processes>` (`DetachedArena`).
+/// Allows OS threads / Tokio tasks without an `Actor` to build arbitrary Erlang terms,
+/// save/load across `run` calls, retain `ResourceArc<T>` keep-refs, and extract a
+/// `SPACE_DETACHED` `DetachedTermSlab` with `0` leaked bytes on `clear` or `Drop`.
+pub struct DetachedArena {
+    words: ProcWordVec,
+    young_top: usize,
+    old: ProcWordVec,
+    lit: Arc<[RawWord]>,
+    bins: OffHeapBinTable,
+    bin_vheap_young: usize,
+    bin_vheap_limit: usize,
+    needs_gc: bool,
+    overflow: Option<OverflowScratch>,
+    atoms: Arc<AtomTable>,
+    resources: Option<Arc<SharedColdResourceTable>>,
+    kept_handles: HashMap<(u32, u32), Arc<dyn Any + Send + Sync>>,
+    generation: u64,
+}
+
+pub type OwnedEnv = DetachedArena;
+
+impl Default for DetachedArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DetachedArena {
+    pub fn new() -> Self {
+        Self::with_atoms(Arc::new(AtomTable::with_bootstrap()))
+    }
+
+    pub fn with_atoms(atoms: Arc<AtomTable>) -> Self {
+        Self {
+            words: Vec::new_in(OriginAlloc::new()),
+            young_top: 0,
+            old: Vec::new_in(OriginAlloc::new()),
+            lit: Arc::from([RawWord::nil()]),
+            bins: OffHeapBinTable::new(),
+            bin_vheap_young: 0,
+            bin_vheap_limit: DEFAULT_BIN_VHEAP_LIMIT,
+            needs_gc: false,
+            overflow: None,
+            atoms,
+            resources: None,
+            kept_handles: HashMap::new(),
+            generation: 1,
+        }
+    }
+
+    pub fn with_atoms_and_resources(
+        atoms: Arc<AtomTable>,
+        resources: Arc<SharedColdResourceTable>,
+    ) -> Self {
+        let mut arena = Self::with_atoms(atoms);
+        arena.resources = Some(resources);
+        arena
+    }
+
+    #[inline(always)]
+    pub fn atoms(&self) -> &Arc<AtomTable> {
+        &self.atoms
+    }
+
+    fn ensure_initial_capacity(&mut self, min_words: usize) {
+        if self.words.len() < min_words {
+            self.words.resize(min_words, RawWord(0));
+        }
+    }
+
+    /// Executes `f(env)` against this off-heap `DetachedArena`, preserving `OriginAlloc` accounting.
+    pub fn run<R>(&mut self, f: impl for<'a> FnOnce(Env<'a>) -> R) -> R {
+        self.ensure_initial_capacity(128);
+        let resources = match &self.resources {
+            Some(shared) => ResourceTableRef::Shared(shared.as_ref()),
+            None => ResourceTableRef::None,
+        };
+        let young_top_slot = &mut self.young_top;
+        let bin_vheap_slot = &mut self.bin_vheap_young;
+        let needs_gc_slot = &mut self.needs_gc;
+        let overflow_slot = &mut self.overflow;
+        let kept_slot = &mut self.kept_handles;
+        let kept_moved = core::mem::take(kept_slot);
+        let heap = HeapMut {
+            young: self.words.as_mut_slice(),
+            young_top: *young_top_slot,
+            old: self.old.as_mut_slice(),
+            lit: &self.lit,
+            bins: &mut self.bins,
+            bin_vheap_young: *bin_vheap_slot,
+            bin_vheap_limit: self.bin_vheap_limit,
+            needs_gc: *needs_gc_slot,
+            overflow: overflow_slot.take(),
+        };
+        let frame = NifEnvFrame {
+            state: RefCell::new(NifCallState {
+                heap,
+                atoms: &self.atoms,
+                resources,
+                byte_pins: BytePinSlab::new(),
+                self_pid: None,
+                badarg_marked: false,
+                owned_generation: Some(self.generation),
+                kept_handles: kept_moved,
+                _brand: PhantomData,
+            }),
+            pins: CallPinArena::new(),
+        };
+        let guard = DropGuard::new(
+            (
+                young_top_slot,
+                bin_vheap_slot,
+                needs_gc_slot,
+                overflow_slot,
+                kept_slot,
+                &frame,
+            ),
+            |(yt, bv, ng, ov, kept_out, frame_ref)| {
+                let mut st = frame_ref.state.borrow_mut();
+                *yt = st.heap.young_top;
+                *bv = st.heap.bin_vheap_young;
+                *ng = st.heap.needs_gc;
+                *ov = st.heap.overflow.take();
+                *kept_out = core::mem::take(&mut st.kept_handles);
+            },
+        );
+        let out = f(Env(&frame));
+        drop(guard);
+        out
+    }
+
+    /// Saves a `NifTerm<'_>` (either from this `OwnedEnv` or from an external `NifEnv`!) into
+    /// this `OwnedEnv`, copying external DAGs iteratively and retaining `ResourceArc` keep-refs.
+    pub fn save(&mut self, term: NifTerm<'_>) -> NifResult<SavedTerm> {
+        self.ensure_initial_capacity(64);
+        let src_st = term.env.0.state.borrow();
+        let generation = self.generation;
+        let young_top_slot = &mut self.young_top;
+        let bin_vheap_slot = &mut self.bin_vheap_young;
+        let needs_gc_slot = &mut self.needs_gc;
+        let overflow_slot = &mut self.overflow;
+        let kept_slot = &mut self.kept_handles;
+        let dst_heap = HeapMut {
+            young: self.words.as_mut_slice(),
+            young_top: *young_top_slot,
+            old: self.old.as_mut_slice(),
+            lit: &self.lit,
+            bins: &mut self.bins,
+            bin_vheap_young: *bin_vheap_slot,
+            bin_vheap_limit: self.bin_vheap_limit,
+            needs_gc: *needs_gc_slot,
+            overflow: overflow_slot.take(),
+        };
+        let mut guard = DropGuard::new(
+            (
+                young_top_slot,
+                bin_vheap_slot,
+                needs_gc_slot,
+                overflow_slot,
+                dst_heap,
+            ),
+            |(yt, bv, ng, ov, mut heap_slot)| {
+                *yt = heap_slot.young_top;
+                *bv = heap_slot.bin_vheap_young;
+                *ng = heap_slot.needs_gc;
+                *ov = heap_slot.overflow.take();
+            },
+        );
+        let root = copy_dag_iterative(
+            CopySrc::State(&src_st.heap, &src_st.kept_handles),
+            term.raw,
+            CopyDst::Heap(&mut guard.4, kept_slot),
+        )?;
+        drop(guard);
+        Ok(SavedTerm { root, generation })
+    }
+
+    /// Loads `saved` into an arbitrary `Env<'a>` (zero-copy rebrand if same generation, else iterative DAG copy).
+    pub fn load<'a>(&self, saved: &SavedTerm, env: Env<'a>) -> NifResult<NifTerm<'a>> {
+        if saved.generation != self.generation {
+            return Err(NifError::BadArg);
+        }
+        let mut dst_st = env.0.state.borrow_mut();
+        if dst_st.owned_generation == Some(self.generation) {
+            return Ok(NifTerm {
+                env,
+                raw: saved.root,
+            });
+        }
+        let NifCallState {
+            ref mut heap,
+            ref mut kept_handles,
+            ..
+        } = *dst_st;
+        let root = copy_dag_iterative(
+            CopySrc::Arena(self),
+            saved.root,
+            CopyDst::Heap(heap, kept_handles),
+        )?;
+        Ok(NifTerm { env, raw: root })
+    }
+
+    /// Extracts `saved` into a self-contained `SPACE_DETACHED` `DetachedTermSlab` and clears this `OwnedEnv`
+    /// (`0` `OriginAlloc<Processes>` / `OriginAlloc<Binary>` bytes retained after `extract_detached`).
+    pub fn extract_detached(&mut self, saved: &SavedTerm) -> NifResult<DetachedTermSlab> {
+        if saved.generation != self.generation {
+            return Err(NifError::BadArg);
+        }
+        let mut slab = DetachedTermSlab {
+            words: Vec::new_in(OriginAlloc::new()),
+            bins: OffHeapBinTable::new(),
+            root: RawWord::nil(),
+            kept_resources: Vec::new(),
+        };
+        let root = copy_dag_iterative(CopySrc::Arena(self), saved.root, CopyDst::Slab(&mut slab))?;
+        slab.root = root;
+        self.clear();
+        Ok(slab)
+    }
+
+    /// Releases all `OriginAlloc<Processes>`, `OriginAlloc<Binary>`, and `ResourceArc` keep-refs immediately.
+    pub fn clear(&mut self) {
+        self.words = Vec::new_in(OriginAlloc::new());
+        self.old = Vec::new_in(OriginAlloc::new());
+        self.bins = OffHeapBinTable::new();
+        self.overflow = None;
+        self.young_top = 0;
+        self.bin_vheap_young = 0;
+        self.needs_gc = false;
+        self.kept_handles.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+// ============================================================================
+// Iterative Zero-Recursion DAG Copier (`HeapMut` / `DetachedArena` / `DetachedTermSlab`)
+// ============================================================================
+
+enum CopySrc<'a, 'h> {
+    State(
+        &'a HeapMut<'h>,
+        &'a HashMap<(u32, u32), Arc<dyn Any + Send + Sync>>,
+    ),
+    Arena(&'a DetachedArena),
+    Slab(&'a DetachedTermSlab),
+}
+
+impl CopySrc<'_, '_> {
+    fn object_tail(&self, raw: RawWord, expected_ptr_tag: u64) -> Option<&[RawWord]> {
+        match self {
+            Self::State(heap, _) => heap.object_tail(raw, expected_ptr_tag),
+            Self::Arena(arena) => {
+                let tag = raw.0 & TAG_MASK;
+                if tag == expected_ptr_tag {
+                    let idx = (raw.0 >> 5) as usize;
+                    let slice = match ((raw.0 >> 3) as usize) & 0b11 {
+                        SPACE_YOUNG => arena.words.get(..arena.young_top)?,
+                        SPACE_OLD => &arena.old,
+                        SPACE_LITERAL => &arena.lit,
+                        _ => return None,
+                    };
+                    slice.get(idx..)
+                } else if let Some((orig, idx)) = raw.as_overflow_ref() {
+                    if orig != expected_ptr_tag {
+                        return None;
+                    }
+                    arena.overflow.as_ref()?.words.get(idx..)
+                } else {
+                    None
+                }
+            }
+            Self::Slab(slab) => {
+                if (raw.0 & TAG_MASK) != expected_ptr_tag {
+                    return None;
+                }
+                if raw.ptr_space() != SPACE_DETACHED {
+                    return None;
+                }
+                slab.words.get(raw.ptr_index()..)
+            }
+        }
+    }
+
+    fn clone_shared_bin(&self, bin_id: u32, byte_len: usize) -> Option<Arc<TrackedBinBox>> {
+        let bins = match self {
+            Self::State(heap, _) => &*heap.bins,
+            Self::Arena(arena) => &arena.bins,
+            Self::Slab(slab) => &slab.bins,
+        };
+        let slot = bins.slots.get(bin_id as usize)?;
+        match slot.backing.as_ref()? {
+            BinBacking::Shared(arc) => {
+                if byte_len == arc.len() {
+                    Some(Arc::clone(arc))
+                } else {
+                    let prefix = arc.get(..byte_len)?;
+                    let mut v: Vec<u8, OriginAlloc<Binary>> =
+                        Vec::with_capacity_in(prefix.len(), OriginAlloc::new());
+                    v.extend_from_slice(prefix);
+                    Some(Arc::new(v.into_boxed_slice()))
+                }
+            }
+            BinBacking::Writable(vec) => {
+                let prefix = vec.get(..byte_len)?;
+                let mut v: Vec<u8, OriginAlloc<Binary>> =
+                    Vec::with_capacity_in(prefix.len(), OriginAlloc::new());
+                v.extend_from_slice(prefix);
+                Some(Arc::new(v.into_boxed_slice()))
+            }
+        }
+    }
+
+    fn kept_handle(&self, slot_idx: u32, generation: u32) -> Option<Arc<dyn Any + Send + Sync>> {
+        match self {
+            Self::State(_, kept) => kept.get(&(slot_idx, generation)).cloned(),
+            Self::Arena(arena) => arena.kept_handles.get(&(slot_idx, generation)).cloned(),
+            Self::Slab(_) => None,
+        }
+    }
+}
+
+enum CopyDst<'a, 'b> {
+    Heap(
+        &'a mut HeapMut<'b>,
+        &'a mut HashMap<(u32, u32), Arc<dyn Any + Send + Sync>>,
+    ),
+    Slab(&'a mut DetachedTermSlab),
+}
+
+impl CopyDst<'_, '_> {
+    fn alloc_cons(&mut self, head: RawWord, tail: RawWord) -> RawWord {
+        match self {
+            Self::Heap(heap, _) => heap.alloc_cons(head, tail),
+            Self::Slab(slab) => {
+                let idx = slab.words.len();
+                slab.words.push(head);
+                slab.words.push(tail);
+                RawWord::direct(TAG_CONS, SPACE_DETACHED, idx)
+            }
+        }
+    }
+
+    fn alloc_refc(&mut self, byte_len: usize, shared: Arc<TrackedBinBox>) -> RawWord {
+        match self {
+            Self::Heap(heap, _) => {
+                let bin_id = heap.bins.alloc_shared_arc(shared);
+                heap.note_refc_bin_young(byte_len);
+                heap.heap_alloc_refc_header(byte_len, bin_id)
+            }
+            Self::Slab(slab) => {
+                let bin_id = slab.bins.alloc_shared_arc(shared);
+                let idx = slab.words.len();
+                slab.words.push(RawWord::refc_bin_header(byte_len));
+                slab.words.push(RawWord(bin_id as u64));
+                RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+            }
+        }
+    }
+
+    fn retain_kept(&mut self, slot_idx: u32, generation: u32, keep: Arc<dyn Any + Send + Sync>) {
+        match self {
+            Self::Heap(_, kept_map) => {
+                kept_map.entry((slot_idx, generation)).or_insert(keep);
+            }
+            Self::Slab(slab) => {
+                slab.kept_resources.push(keep);
+            }
+        }
+    }
+
+    fn alloc_words(&mut self, ptr_tag: u64, words: &[RawWord]) -> RawWord {
+        match self {
+            Self::Heap(heap, _) => {
+                let any_ov = words.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
+                let top = heap.young_top;
+                if !any_ov
+                    && let Some(end) = top.checked_add(words.len())
+                    && let Some(dst) = heap.young.get_mut(top..end)
+                    && dst.len() == words.len()
+                {
+                    for (d, s) in dst.iter_mut().zip(words.iter()) {
+                        *d = *s;
+                    }
+                    heap.young_top = end;
+                    return RawWord::direct(ptr_tag, SPACE_YOUNG, top);
+                }
+                let ov = heap.overflow_mut();
+                let idx = ov.words.len();
+                ov.words.extend_from_slice(words);
+                RawWord::overflow_ref(ptr_tag, idx)
+            }
+            Self::Slab(slab) => {
+                let idx = slab.words.len();
+                slab.words.extend_from_slice(words);
+                RawWord::direct(ptr_tag, SPACE_DETACHED, idx)
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn src_node_key(w: RawWord) -> (u8, usize) {
+    if let Some((orig, idx)) = w.as_overflow_ref() {
+        (0x80 | (orig as u8), idx)
+    } else {
+        (w.ptr_space() as u8, w.ptr_index())
+    }
+}
+
+enum CopyWork {
+    Visit(RawWord),
+    BuildCons((u8, usize)),
+    BuildCompound {
+        ptr_tag: u64,
+        key: (u8, usize),
+        words: Vec<RawWord>,
+        traced_start: usize,
+        traced_end: usize,
+    },
+}
+
+fn copy_dag_iterative(
+    src: CopySrc<'_, '_>,
+    root: RawWord,
+    mut dst: CopyDst<'_, '_>,
+) -> NifResult<RawWord> {
+    if is_immediate_word(root) {
+        return Ok(root);
+    }
+    let mut memo: HashMap<(u8, usize), RawWord> = HashMap::new();
+    let mut work = vec![CopyWork::Visit(root)];
+    let mut results: Vec<RawWord> = Vec::new();
+
+    while let Some(item) = work.pop() {
+        match item {
+            CopyWork::Visit(w) => {
+                if is_immediate_word(w) {
+                    results.push(w);
+                    continue;
+                }
+                let key = src_node_key(w);
+                if let Some(&cached) = memo.get(&key) {
+                    results.push(cached);
+                    continue;
+                }
+                if is_cons_word(w) {
+                    let pair = src
+                        .object_tail(w, TAG_CONS)
+                        .and_then(|s| s.get(..2))
+                        .ok_or(NifError::BadArg)?;
+                    work.push(CopyWork::BuildCons(key));
+                    work.push(CopyWork::Visit(pair[1]));
+                    work.push(CopyWork::Visit(pair[0]));
+                    continue;
+                }
+                let ptr_tag = if is_tuple_word(w) {
+                    TAG_TUPLE
+                } else {
+                    TAG_BOXED
+                };
+                let tail = src.object_tail(w, ptr_tag).ok_or(NifError::BadArg)?;
+                let hdr = tail.first().ok_or(NifError::BadArg)?.0;
+                if (hdr & HDR_SUBTAG_MASK) == HDR_REFC_BIN {
+                    let byte_len = RawWord::header_payload(hdr);
+                    let bin_id = tail.get(1).ok_or(NifError::BadArg)?.0 as u32;
+                    let shared = src
+                        .clone_shared_bin(bin_id, byte_len)
+                        .ok_or(NifError::BadArg)?;
+                    let out = dst.alloc_refc(byte_len, shared);
+                    memo.insert(key, out);
+                    results.push(out);
+                    continue;
+                }
+                let layout = decode_layout_ext(hdr).ok_or(NifError::BadArg)?;
+                let obj_words = tail.get(..layout.total_words).ok_or(NifError::BadArg)?;
+                if (hdr & HDR_SUBTAG_MASK) == HDR_COLD_HANDLE
+                    && let Some(slot_w) = obj_words.get(1)
+                {
+                    let gen_id = RawWord::header_payload(hdr) as u32;
+                    let slot_idx = slot_w.0 as u32;
+                    if let Some(keep) = src.kept_handle(slot_idx, gen_id) {
+                        dst.retain_kept(slot_idx, gen_id, keep);
+                    }
+                }
+                if layout.traced_start == layout.traced_end {
+                    let out = dst.alloc_words(ptr_tag, obj_words);
+                    memo.insert(key, out);
+                    results.push(out);
+                } else {
+                    let words_vec = obj_words.to_vec();
+                    let child_slice = obj_words
+                        .get(layout.traced_start..layout.traced_end)
+                        .ok_or(NifError::BadArg)?;
+                    work.push(CopyWork::BuildCompound {
+                        ptr_tag,
+                        key,
+                        words: words_vec,
+                        traced_start: layout.traced_start,
+                        traced_end: layout.traced_end,
+                    });
+                    for &child in child_slice.iter().rev() {
+                        work.push(CopyWork::Visit(child));
+                    }
+                }
+            }
+            CopyWork::BuildCons(key) => {
+                let tail = results.pop().ok_or(NifError::BadArg)?;
+                let head = results.pop().ok_or(NifError::BadArg)?;
+                if let Some(&cached) = memo.get(&key) {
+                    results.push(cached);
+                } else {
+                    let out = dst.alloc_cons(head, tail);
+                    memo.insert(key, out);
+                    results.push(out);
+                }
+            }
+            CopyWork::BuildCompound {
+                ptr_tag,
+                key,
+                mut words,
+                traced_start,
+                traced_end,
+            } => {
+                let count = traced_end.saturating_sub(traced_start);
+                if results.len() < count {
+                    return Err(NifError::BadArg);
+                }
+                for idx in (traced_start..traced_end).rev() {
+                    let child = results.pop().ok_or(NifError::BadArg)?;
+                    if let Some(slot) = words.get_mut(idx) {
+                        *slot = child;
+                    }
+                }
+                if let Some(&cached) = memo.get(&key) {
+                    results.push(cached);
+                } else {
+                    let out = dst.alloc_words(ptr_tag, &words);
+                    memo.insert(key, out);
+                    results.push(out);
+                }
+            }
+        }
+    }
+    results.pop().ok_or(NifError::BadArg)
+}
+
+// ============================================================================
+// `NifAtom`, `Encoder`, & `Decoder<'a>` Surface
+// ============================================================================
+
+/// Zero-cost interned BEAM atom handle (`u32` `AtomTable` index).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(transparent)]
+pub struct NifAtom(pub u32);
+
+impl NifAtom {
+    #[inline(always)]
+    pub const fn from_raw_id(id: u32) -> Self {
+        Self(id)
+    }
+
+    #[inline(always)]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub const fn to_raw(self) -> RawWord {
+        RawWord::atom(self.0)
+    }
+
+    #[inline(always)]
+    pub const fn ok() -> Self {
+        Self(ATOM_OK)
+    }
+
+    #[inline(always)]
+    pub const fn error() -> Self {
+        Self(ATOM_ERROR)
+    }
+
+    #[inline(always)]
+    pub const fn true_() -> Self {
+        Self(ATOM_TRUE)
+    }
+
+    #[inline(always)]
+    pub const fn false_() -> Self {
+        Self(ATOM_FALSE)
+    }
+
+    #[inline(always)]
+    pub const fn undefined() -> Self {
+        Self(ATOM_UNDEFINED)
+    }
+
+    #[inline(always)]
+    pub const fn badarg() -> Self {
+        Self(ATOM_BADARG)
+    }
+
+    #[inline]
+    pub fn from_str(env: Env<'_>, name: &str) -> NifResult<Self> {
+        env.intern_atom(name)
+    }
+
+    #[inline]
+    pub fn from_term(term: NifTerm<'_>) -> NifResult<Self> {
+        term.raw.as_atom().map(Self).ok_or(NifError::BadArg)
+    }
+
+    #[inline(always)]
+    pub fn to_term<'a>(self, env: Env<'a>) -> NifTerm<'a> {
+        NifTerm {
+            env,
+            raw: RawWord::atom(self.0),
+        }
+    }
+}
+
+/// Rustler `0.37.4` value encoding trait targeting `Env<'a>` directly.
+pub trait Encoder {
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a>;
+}
+
+/// Rustler `0.37.4` call-scoped value decoding trait.
+pub trait Decoder<'a>: Sized + 'a {
+    fn decode(term: NifTerm<'a>) -> NifResult<Self>;
+}
+
+impl Encoder for NifTerm<'_> {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        self.in_env(env)
+    }
+}
+
+impl<'a> Decoder<'a> for NifTerm<'a> {
+    #[inline(always)]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        Ok(term)
+    }
+}
+
+impl<T: Encoder + ?Sized> Encoder for &T {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        <T as Encoder>::encode(self, env)
+    }
+}
+
+impl<T: Encoder + ?Sized> Encoder for Box<T> {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        self.as_ref().encode(env)
+    }
+}
+
+impl<'a, T: Decoder<'a>> Decoder<'a> for Box<T> {
+    #[inline]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        T::decode(term).map(Box::new)
+    }
+}
+
+impl Encoder for () {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        NifTerm {
+            env,
+            raw: RawWord::EMPTY_TUPLE,
+        }
+    }
+}
+
+impl<'a> Decoder<'a> for () {
+    #[inline(always)]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        if term.raw.0 == EMPTY_TUPLE_RAW {
+            Ok(())
+        } else {
+            Err(NifError::BadArg)
+        }
+    }
+}
+
+impl Encoder for bool {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        NifTerm {
+            env,
+            raw: RawWord::atom(if *self { ATOM_TRUE } else { ATOM_FALSE }),
+        }
+    }
+}
+
+impl<'a> Decoder<'a> for bool {
+    #[inline(always)]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        match term.raw.as_atom() {
+            Some(ATOM_TRUE) => Ok(true),
+            Some(ATOM_FALSE) => Ok(false),
+            _ => Err(NifError::BadArg),
+        }
+    }
+}
+
+impl Encoder for NifAtom {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        self.to_term(env)
+    }
+}
+
+impl<'a> Decoder<'a> for NifAtom {
+    #[inline(always)]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        Self::from_term(term)
+    }
+}
+
+#[inline]
+fn to_u64_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<u64> {
+    if let Some(s) = raw.as_small() {
+        return u64::try_from(s).ok();
+    }
+    let tail = heap.object_tail(raw, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
+        return None;
+    }
+    if RawWord::big_int_is_negative(hdr) || RawWord::header_payload(hdr) != 1 {
+        return None;
+    }
+    tail.get(1).map(|w| w.0)
+}
+
+#[inline]
+fn to_u128_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<u128> {
+    if let Some(s) = raw.as_small() {
+        return u128::try_from(s).ok();
+    }
+    let tail = heap.object_tail(raw, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
+        return None;
+    }
+    let len = RawWord::header_payload(hdr);
+    if RawWord::big_int_is_negative(hdr) || len == 0 || len > 2 {
+        return None;
+    }
+    let lo = tail.get(1)?.0 as u128;
+    let hi = if len == 2 {
+        (tail.get(2)?.0 as u128) << 64
+    } else {
+        0
+    };
+    Some(lo | hi)
+}
+
+macro_rules! impl_signed_int_codec {
+    ($ty:ty) => {
+        impl Encoder for $ty {
+            #[inline(always)]
+            fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+                let raw = from_i64(&mut env.0.state.borrow_mut().heap, *self as i64);
+                NifTerm { env, raw }
+            }
+        }
+
+        impl<'a> Decoder<'a> for $ty {
+            #[inline]
+            fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+                if let Some(s) = term.raw.as_small() {
+                    return <$ty>::try_from(s).map_err(|_| NifError::BadArg);
+                }
+                let st = term.env.0.state.borrow();
+                let v = to_i64_in_heap(&st.heap, term.raw).ok_or(NifError::BadArg)?;
+                <$ty>::try_from(v).map_err(|_| NifError::BadArg)
+            }
+        }
+    };
+}
+
+impl_signed_int_codec!(i8);
+impl_signed_int_codec!(i16);
+impl_signed_int_codec!(i32);
+impl_signed_int_codec!(i64);
+impl_signed_int_codec!(isize);
+
+macro_rules! impl_unsigned_int_codec {
+    ($ty:ty) => {
+        impl Encoder for $ty {
+            #[inline(always)]
+            fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+                let raw = from_u64(&mut env.0.state.borrow_mut().heap, *self as u64);
+                NifTerm { env, raw }
+            }
+        }
+
+        impl<'a> Decoder<'a> for $ty {
+            #[inline]
+            fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+                if let Some(s) = term.raw.as_small() {
+                    return <$ty>::try_from(s).map_err(|_| NifError::BadArg);
+                }
+                let st = term.env.0.state.borrow();
+                let v = to_u64_in_heap(&st.heap, term.raw).ok_or(NifError::BadArg)?;
+                <$ty>::try_from(v).map_err(|_| NifError::BadArg)
+            }
+        }
+    };
+}
+
+impl_unsigned_int_codec!(u8);
+impl_unsigned_int_codec!(u16);
+impl_unsigned_int_codec!(u32);
+impl_unsigned_int_codec!(u64);
+impl_unsigned_int_codec!(usize);
+
+impl Encoder for i128 {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        let raw = from_i128(&mut env.0.state.borrow_mut().heap, *self);
+        NifTerm { env, raw }
+    }
+}
+
+impl<'a> Decoder<'a> for i128 {
+    #[inline]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        if let Some(s) = term.raw.as_small() {
+            return Ok(s as i128);
+        }
+        let st = term.env.0.state.borrow();
+        to_i128_in_heap(&st.heap, term.raw).ok_or(NifError::BadArg)
+    }
+}
+
+impl Encoder for u128 {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        let raw = from_u128(&mut env.0.state.borrow_mut().heap, *self);
+        NifTerm { env, raw }
+    }
+}
+
+impl<'a> Decoder<'a> for u128 {
+    #[inline]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        if let Some(s) = term.raw.as_small() {
+            return u128::try_from(s).map_err(|_| NifError::BadArg);
+        }
+        let st = term.env.0.state.borrow();
+        to_u128_in_heap(&st.heap, term.raw).ok_or(NifError::BadArg)
+    }
+}
+
+impl Encoder for f64 {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        if self.is_finite() {
+            let raw = env.0.state.borrow_mut().heap.alloc_float(*self);
+            NifTerm { env, raw }
+        } else {
+            env.make_badarg_term()
+        }
+    }
+}
+
+impl<'a> Decoder<'a> for f64 {
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        if let Some(s) = term.raw.as_small() {
+            return Ok(s as f64);
+        }
+        let st = term.env.0.state.borrow();
+        let tail = st
+            .heap
+            .object_tail(term.raw, TAG_BOXED)
+            .ok_or(NifError::BadArg)?;
+        let &hdr = tail.first().ok_or(NifError::BadArg)?;
+        match hdr.0 & HDR_SUBTAG_MASK {
+            HDR_FLOAT => {
+                let bits = tail.get(1).ok_or(NifError::BadArg)?.0;
+                let v = f64::from_bits(bits);
+                if v.is_finite() {
+                    Ok(v)
+                } else {
+                    Err(NifError::BadArg)
+                }
+            }
+            HDR_BIG_INT => bigint_to_f64_in_heap(&st.heap, term.raw)
+                .ok()
+                .flatten()
+                .filter(|v| v.is_finite())
+                .ok_or(NifError::BadArg),
+            _ => Err(NifError::BadArg),
+        }
+    }
+}
+
+impl Encoder for f32 {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        f64::from(*self).encode(env)
+    }
+}
+
+impl<'a> Decoder<'a> for f32 {
+    #[inline]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        let v = f64::decode(term)? as f32;
+        if v.is_finite() {
+            Ok(v)
+        } else {
+            Err(NifError::BadArg)
+        }
+    }
+}
+
+impl Encoder for str {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        let raw = alloc_binary_raw(&mut env.0.state.borrow_mut().heap, self.as_bytes());
+        NifTerm { env, raw }
+    }
+}
+
+impl Encoder for String {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        self.as_str().encode(env)
+    }
+}
+
+impl<'a> Decoder<'a> for &'a str {
+    #[inline]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        let bin = NifBinary::from_term(term)?;
+        core::str::from_utf8(bin.as_slice()).map_err(|_| NifError::BadArg)
+    }
+}
+
+impl<'a> Decoder<'a> for String {
+    #[inline]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        <&str>::decode(term).map(ToOwned::to_owned)
+    }
+}
+
+impl<'a> Decoder<'a> for &'a [u8] {
+    #[inline]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        NifBinary::from_term(term).map(|b| b.as_slice())
+    }
+}
+
+impl Encoder for NifBinary<'_> {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        self.to_term(env)
+    }
+}
+
+impl<'a> Decoder<'a> for NifBinary<'a> {
+    #[inline(always)]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        NifBinary::from_term(term)
+    }
+}
+
+impl Encoder for NifBitstring<'_> {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        self.to_term(env)
+    }
+}
+
+impl<'a> Decoder<'a> for NifBitstring<'a> {
+    #[inline(always)]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        NifBitstring::from_term(term)
+    }
+}
+
+impl<T: Encoder> Encoder for [T] {
+    /// Iteratively encodes slice into a BEAM proper list (`0` stack recursion for 5,000+ elems!).
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        let mut encoded = Vec::with_capacity(self.len());
+        for item in self {
+            encoded.push(item.encode(env).raw);
+        }
+        let mut st = env.0.state.borrow_mut();
+        let mut acc = RawWord::nil();
+        for w in encoded.into_iter().rev() {
+            acc = st.heap.alloc_cons(w, acc);
+        }
+        NifTerm { env, raw: acc }
+    }
+}
+
+impl<T: Encoder> Encoder for Vec<T> {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        self.as_slice().encode(env)
+    }
+}
+
+impl<'a, T: Decoder<'a>> Decoder<'a> for Vec<T> {
+    /// Iteratively decodes a proper BEAM list (`0` stack recursion, explicit `MAX_NIF_CONTAINER_LEN` cap).
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        let mut iter = term.into_list_iterator()?;
+        let mut out = Vec::new();
+        while let Some(elem) = iter.next_checked()? {
+            if out.len() >= MAX_NIF_CONTAINER_LEN {
+                return Err(NifError::RaiseAtom("system_limit"));
+            }
+            out.push(T::decode(elem)?);
+        }
+        Ok(out)
+    }
+}
+
+macro_rules! impl_nif_tuple {
+    ($len:literal; $($ty:ident $idx:tt),+) => {
+        impl<$($ty: Encoder),+> Encoder for ($($ty,)+) {
+            fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+                let words = [$(self.$idx.encode(env).raw),+];
+                let raw = env.0.state.borrow_mut().heap.alloc_tuple(&words);
+                NifTerm { env, raw }
+            }
+        }
+
+        impl<'a, $($ty: Decoder<'a>),+> Decoder<'a> for ($($ty,)+) {
+            fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+                let elems: [RawWord; $len] = {
+                    let st = term.env.0.state.borrow();
+                    let tail = st.heap.object_tail(term.raw, TAG_TUPLE).ok_or(NifError::BadArg)?;
+                    let &hdr = tail.first().ok_or(NifError::BadArg)?;
+                    if (hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE
+                        || RawWord::header_payload(hdr.0) != $len
+                    {
+                        return Err(NifError::BadArg);
+                    }
+                    let slice = tail.get(1..1 + $len).ok_or(NifError::BadArg)?;
+                    let mut buf = [RawWord::nil(); $len];
+                    for (d, s) in buf.iter_mut().zip(slice.iter()) {
+                        *d = *s;
+                    }
+                    buf
+                };
+                Ok(($($ty::decode(NifTerm { env: term.env, raw: elems[$idx] })?,)+))
+            }
+        }
+    };
+}
+
+impl_nif_tuple!(1; A 0);
+impl_nif_tuple!(2; A 0, B 1);
+impl_nif_tuple!(3; A 0, B 1, C 2);
+impl_nif_tuple!(4; A 0, B 1, C 2, D 3);
+impl_nif_tuple!(5; A 0, B 1, C 2, D 3, E 4);
+impl_nif_tuple!(6; A 0, B 1, C 2, D 3, E 4, F 5);
+
+impl<T: Encoder> Encoder for Option<T> {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        match self {
+            Some(v) => v.encode(env),
+            None => env
+                .intern_atom("nil")
+                .unwrap_or(NifAtom::undefined())
+                .to_term(env),
+        }
+    }
+}
+
+impl<'a, T: Decoder<'a>> Decoder<'a> for Option<T> {
+    #[inline]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        if let Ok(v) = T::decode(term) {
+            return Ok(Some(v));
+        }
+        if let Ok(atom_str) = term.atom_to_string()
+            && atom_str == "nil"
+        {
+            return Ok(None);
+        }
+        Err(NifError::BadArg)
+    }
+}
+
+impl<T: Encoder> Encoder for ErlOption<T> {
+    #[inline]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        match &self.0 {
+            Some(v) => v.encode(env),
+            None => NifAtom::undefined().to_term(env),
+        }
+    }
+}
+
+impl<'a, T: Decoder<'a>> Decoder<'a> for ErlOption<T> {
+    #[inline]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        if let Ok(v) = T::decode(term) {
+            return Ok(ErlOption(Some(v)));
+        }
+        if term.raw.as_atom() == Some(ATOM_UNDEFINED) {
+            return Ok(ErlOption(None));
+        }
+        Err(NifError::BadArg)
+    }
+}
+
+impl<T: Encoder, E: Encoder> Encoder for Result<T, E> {
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        let (tag, payload) = match self {
+            Ok(v) => (RawWord::atom(ATOM_OK), v.encode(env).raw),
+            Err(e) => (RawWord::atom(ATOM_ERROR), e.encode(env).raw),
+        };
+        let raw = env.0.state.borrow_mut().heap.alloc_tuple2(tag, payload);
+        NifTerm { env, raw }
+    }
+}
+
+impl<'a, T: Decoder<'a>, E: Decoder<'a>> Decoder<'a> for Result<T, E> {
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        let (tag, payload): (NifAtom, NifTerm<'a>) = term.decode()?;
+        match tag.0 {
+            ATOM_OK => Ok(Ok(payload.decode()?)),
+            ATOM_ERROR => Ok(Err(payload.decode()?)),
+            _ => Err(NifError::BadArg),
+        }
+    }
+}
+
+impl<K, V, S> Encoder for HashMap<K, V, S>
+where
+    K: Encoder + Eq + Hash,
+    V: Encoder,
+    S: core::hash::BuildHasher,
+{
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        let mut pairs = Vec::with_capacity(self.len());
+        for (k, v) in self {
+            pairs.push((k.encode(env).raw, v.encode(env).raw));
+        }
+        let mut st = env.0.state.borrow_mut();
+        match build_map_from_unique_pairs(&mut st, pairs) {
+            Ok(raw) => NifTerm { env, raw },
+            Err(_) => {
+                drop(st);
+                env.make_badarg_term()
+            }
+        }
+    }
+}
+
+impl<'a, K, V, S> Decoder<'a> for HashMap<K, V, S>
+where
+    K: Decoder<'a> + Eq + Hash,
+    V: Decoder<'a>,
+    S: core::hash::BuildHasher + Default + 'a,
+{
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        let size = term.map_size()?;
+        if size > MAX_NIF_CONTAINER_LEN {
+            return Err(NifError::RaiseAtom("system_limit"));
+        }
+        let iter = MapIterator::new(term).ok_or(NifError::BadArg)?;
+        let mut out = HashMap::with_capacity_and_hasher(size, S::default());
+        for (k, v) in iter {
+            out.insert(K::decode(k)?, V::decode(v)?);
+        }
+        Ok(out)
+    }
+}
+
+impl<T: Any + Send + Sync + 'static> Encoder for ResourceArc<T> {
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        let mut st = env.0.state.borrow_mut();
+        if let Some(id) = self.handle() {
+            st.retain_resource_arc(id, self);
+            let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
+            return NifTerm { env, raw };
+        }
+        if let Some((id, registered)) = st
+            .resources
+            .alloc_resource_arc(Arc::clone(self.as_arc()), None)
+        {
+            st.retain_resource_arc(id, &registered);
+            let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
+            return NifTerm { env, raw };
+        }
+        drop(st);
+        env.make_badarg_term()
+    }
+}
+
+impl<'a, T: Any + Send + Sync + 'static> Decoder<'a> for ResourceArc<T> {
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        let mut st = term.env.0.state.borrow_mut();
+        let id = read_cold_handle_in_heap(&st.heap, term.raw).ok_or(NifError::BadArg)?;
+        if id.kind != ColdKind::Resource {
+            return Err(NifError::BadArg);
+        }
+        if let Some(arc) = st
+            .resources
+            .get_resource_arc::<T>(id.slot_idx, id.generation)
+        {
+            st.retain_resource_arc(id, &arc);
+            return Ok(arc);
+        }
+        if let Some(arc) = st.lookup_kept_resource_arc::<T>(id) {
+            return Ok(arc);
+        }
+        Err(NifError::BadArg)
+    }
+}
+
+impl Encoder for Truthy {
+    #[inline(always)]
+    fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
+        self.0.encode(env)
+    }
+}
+
+impl<'a> Decoder<'a> for Truthy {
+    #[inline]
+    fn decode(term: NifTerm<'a>) -> NifResult<Self> {
+        let is_falsey = match term.atom_to_string() {
+            Ok(s) => matches!(s.as_str(), "false" | "nil"),
+            Err(_) => false,
+        };
+        Ok(Self(!is_falsey))
+    }
+}
+
+// ============================================================================
+// `invoke_rustler_nif` -> `0x7D` `rax` `BifRet<'call>` Bridge & ASM Probe
+// ============================================================================
+
+#[inline]
+const fn map_raise_atom_err(name: &str) -> BifErr {
+    match name.as_bytes() {
+        b"badarg" => BifErr::BadArg,
+        b"badarity" => BifErr::BadArity,
+        b"badmap" => BifErr::BadMap,
+        b"badkey" => BifErr::BadKey,
+        b"system_limit" => BifErr::SystemLimit,
+        _ => BifErr::BadArg,
+    }
+}
+
+/// Adapts a synchronous Rustler NIF function `fn(Env<'a>, &[NifTerm<'a>]) -> NifResult<NifTerm<'a>>`
+/// directly onto `BifCtx<'call>` returning single-register `BifRet<'call>` in `rax` (`0` `sret` spills!).
+#[inline(always)]
+pub fn invoke_rustler_nif<'call>(
+    ctx: &mut BifCtx<'call>,
+    atoms: &AtomTable,
+    resources: ResourceTableRef<'_>,
+    args: &[BifVal<'call>],
+    nif_fn: for<'a> fn(Env<'a>, &[NifTerm<'a>]) -> NifResult<NifTerm<'a>>,
+) -> BifRet<'call> {
+    invoke_rustler_nif_inner(ctx, atoms, resources, None, args, None, nif_fn)
+}
+
+/// Extended adapter also recording custom `RaiseAtom`/`RaiseTerm`/`nif_panicked` exception payloads.
+pub fn invoke_rustler_nif_with_exception<'call>(
+    ctx: &mut BifCtx<'call>,
+    atoms: &AtomTable,
+    resources: ResourceTableRef<'_>,
+    self_pid: Option<RawWord>,
+    args: &[BifVal<'call>],
+    raised_out: &mut Option<RawWord>,
+    nif_fn: for<'a> fn(Env<'a>, &[NifTerm<'a>]) -> NifResult<NifTerm<'a>>,
+) -> BifRet<'call> {
+    *raised_out = None;
+    invoke_rustler_nif_inner(
+        ctx,
+        atoms,
+        resources,
+        self_pid,
+        args,
+        Some(raised_out),
+        nif_fn,
+    )
+}
+
+#[inline(always)]
+fn invoke_rustler_nif_inner<'call>(
+    ctx: &mut BifCtx<'call>,
+    atoms: &AtomTable,
+    resources: ResourceTableRef<'_>,
+    self_pid: Option<RawWord>,
+    args: &[BifVal<'call>],
+    raised_out: Option<&mut Option<RawWord>>,
+    nif_fn: for<'a> fn(Env<'a>, &[NifTerm<'a>]) -> NifResult<NifTerm<'a>>,
+) -> BifRet<'call> {
+    with_nif_env(ctx, atoms, resources, self_pid, |env| {
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            if args.len() <= 8 {
+                let mut stack_terms = [NifTerm {
+                    env,
+                    raw: RawWord::nil(),
+                }; 8];
+                for (dst, src) in stack_terms.iter_mut().zip(args.iter()) {
+                    dst.raw = src.raw();
+                }
+                let arg_slice = stack_terms.get(..args.len()).unwrap_or(&[]);
+                nif_fn(env, arg_slice)
+            } else {
+                let mut heap_terms = Vec::with_capacity(args.len());
+                for src in args {
+                    heap_terms.push(NifTerm {
+                        env,
+                        raw: src.raw(),
+                    });
+                }
+                nif_fn(env, &heap_terms)
+            }
+        }));
+        match res {
+            Ok(Ok(term)) => {
+                if env.is_badarg_marked() {
+                    BifRet::err(BifErr::BadArg)
+                } else {
+                    BifRet::ok(BifVal::from_raw_unchecked_call(term.raw))
+                }
+            }
+            Ok(Err(NifError::BadArg)) => BifRet::err(BifErr::BadArg),
+            Ok(Err(NifError::Atom(name))) => {
+                let id = env.0.state.borrow().atoms.intern(name);
+                BifRet::ok(BifVal::atom(id))
+            }
+            Ok(Err(NifError::Term(enc))) => {
+                let payload = enc.encode(env);
+                let tup = env
+                    .0
+                    .state
+                    .borrow_mut()
+                    .heap
+                    .alloc_tuple2(RawWord::atom(ATOM_ERROR), payload.raw);
+                BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+            }
+            Ok(Err(NifError::RaiseAtom(name))) => {
+                if let Some(out) = raised_out {
+                    let id = env.0.state.borrow().atoms.intern(name);
+                    *out = Some(RawWord::atom(id));
+                }
+                BifRet::err(map_raise_atom_err(name))
+            }
+            Ok(Err(NifError::RaiseTerm(enc))) => {
+                let payload = enc.encode(env);
+                if let Some(out) = raised_out {
+                    *out = Some(payload.raw);
+                }
+                BifRet::err(BifErr::BadArg)
+            }
+            Err(_) => {
+                if let Some(out) = raised_out {
+                    let id = env.0.state.borrow().atoms.intern("nif_panicked");
+                    *out = Some(RawWord::atom(id));
+                }
+                BifRet::err(BifErr::BadArg)
+            }
+        }
+    })
+}
+
+/// Non-generic `--emit=asm` verification probe (`0` `sret` spills, `0` `panic_bounds_check`).
+#[inline(never)]
+pub fn nif_add_i64_probe<'call>(ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {
+    fn add_i64<'a>(env: Env<'a>, args: &[NifTerm<'a>]) -> NifResult<NifTerm<'a>> {
+        let &[a0, a1] = args else {
+            return Err(NifError::BadArg);
+        };
+        let x = i64::decode(a0)?;
+        let y = i64::decode(a1)?;
+        let sum = x.checked_add(y).ok_or(NifError::BadArg)?;
+        Ok(sum.encode(env))
+    }
+    invoke_rustler_nif(
+        ctx,
+        &PROBE_BOOTSTRAP_ATOMS,
+        ResourceTableRef::None,
+        args,
+        add_i64,
+    )
+}
+
+// ============================================================================
+// `erly-term-hash::TermSource` Over `HeapMut` (`NifTerm::hash_phash2`)
+// ============================================================================
+
+struct NifHashSource<'a, 'h> {
+    heap: &'a HeapMut<'h>,
+    atoms: &'a [String],
+    root: RawWord,
+}
+
+impl<'a, 'h> TermSource<'a> for NifHashSource<'a, 'h> {
+    type Node = RawWord;
+
+    fn root(&'a self) -> Self::Node {
+        self.root
+    }
+
+    fn view(&'a self, node: Self::Node) -> Result<TermView<'a, Self::Node>, HashError> {
+        if let Some(i) = node.as_small() {
+            return Ok(TermView::Integer(i));
+        }
+        if node.is_nil() {
+            return Ok(TermView::Nil);
+        }
+        if node.0 == EMPTY_TUPLE_RAW {
+            return Ok(TermView::Tuple { arity: 0 });
+        }
+        if let Some(atom_id) = node.as_atom() {
+            let s = self
+                .atoms
+                .get(atom_id as usize)
+                .ok_or(HashError::InvalidSource {
+                    detail: "unknown atom id",
+                })?;
+            return Ok(TermView::Atom(s.as_bytes()));
+        }
+        if let Some((_, _, local_id)) = node.as_pid() {
+            return Ok(TermView::Pid(local_id));
+        }
+        if let Some((local_id, _)) = node.as_port() {
+            return Ok(TermView::Port(local_id as u64));
+        }
+        if is_cons_word(node) {
+            let pair = self
+                .heap
+                .object_tail(node, TAG_CONS)
+                .and_then(|s| s.get(..2))
+                .ok_or(HashError::InvalidSource { detail: "bad cons" })?;
+            return Ok(TermView::Cons {
+                head: pair[0],
+                tail: pair[1],
+            });
+        }
+        if is_tuple_word(node) {
+            let hdr = self
+                .heap
+                .object_tail(node, TAG_TUPLE)
+                .and_then(|s| s.first())
+                .ok_or(HashError::InvalidSource {
+                    detail: "bad tuple",
+                })?
+                .0;
+            return Ok(TermView::Tuple {
+                arity: RawWord::header_payload(hdr),
+            });
+        }
+        let s = self
+            .heap
+            .object_tail(node, TAG_BOXED)
+            .ok_or(HashError::InvalidSource {
+                detail: "bad boxed",
+            })?;
+        let hdr = s
+            .first()
+            .ok_or(HashError::InvalidSource {
+                detail: "bad boxed",
+            })?
+            .0;
+        match hdr & HDR_SUBTAG_MASK {
+            HDR_BIG_INT => {
+                let len = RawWord::header_payload(hdr);
+                let limbs = s.get(1..1 + len).ok_or(HashError::InvalidSource {
+                    detail: "bad bigint",
+                })?;
+                let mut bytes = Vec::with_capacity(len * 8);
+                for limb in limbs {
+                    bytes.extend_from_slice(&limb.0.to_le_bytes());
+                }
+                while bytes.last() == Some(&0) {
+                    bytes.pop();
+                }
+                Ok(TermView::BigInteger(BigInteger {
+                    negative: RawWord::big_int_is_negative(hdr),
+                    magnitude_le: Cow::Owned(bytes),
+                }))
+            }
+            HDR_FLOAT => {
+                let bits = s
+                    .get(1)
+                    .ok_or(HashError::InvalidSource {
+                        detail: "bad float",
+                    })?
+                    .0;
+                Ok(TermView::Float(f64::from_bits(bits)))
+            }
+            HDR_LOCAL_REF => {
+                let id = s
+                    .get(1)
+                    .ok_or(HashError::InvalidSource { detail: "bad ref" })?
+                    .0;
+                Ok(TermView::Reference(id as u32))
+            }
+            HDR_COLD_HANDLE => {
+                let slot_idx = s
+                    .get(1)
+                    .ok_or(HashError::InvalidSource {
+                        detail: "bad handle",
+                    })?
+                    .0;
+                Ok(TermView::Reference(slot_idx as u32))
+            }
+            HDR_FLATMAP | HDR_HAMT_NODE => {
+                let pairs = collect_map_pairs_in_heap(self.heap, node)
+                    .map_err(|_| HashError::InvalidSource { detail: "bad map" })?;
+                Ok(TermView::Map { size: pairs.len() })
+            }
+            HDR_HEAP_BIN => {
+                let len = RawWord::header_payload(hdr);
+                let words = s
+                    .get(1..1 + len.div_ceil(8))
+                    .ok_or(HashError::InvalidSource {
+                        detail: "bad heapbin",
+                    })?;
+                let bytes =
+                    unpack_heap_bin_words(words, 0, len).ok_or(HashError::InvalidSource {
+                        detail: "bad heapbin",
+                    })?;
+                Ok(TermView::BitString(HashBitString {
+                    bytes: Cow::Owned(bytes),
+                    bit_len: len * 8,
+                }))
+            }
+            HDR_REFC_BIN => {
+                let len = RawWord::header_payload(hdr);
+                let bin_id = s
+                    .get(1)
+                    .ok_or(HashError::InvalidSource {
+                        detail: "bad refcbin",
+                    })?
+                    .0 as u32;
+                let slice =
+                    self.heap
+                        .bins
+                        .get_slice(bin_id, len)
+                        .ok_or(HashError::InvalidSource {
+                            detail: "bad refcbin",
+                        })?;
+                Ok(TermView::Binary(slice))
+            }
+            HDR_SUB_BIN => {
+                let sub = s.get(..4).ok_or(HashError::InvalidSource {
+                    detail: "bad subbin",
+                })?;
+                let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+                let orig = sub[1];
+                let byte_off = sub[2].0 as usize;
+                let byte_len = sub[3].0 as usize;
+                let total_bits = byte_len * 8 + (bit_len_rem as usize);
+                let base_bit = byte_off * 8 + (bit_off_rem as usize);
+                let out_bytes = total_bits.div_ceil(8);
+                let mut packed = Vec::with_capacity(out_bytes);
+                let mut pos = 0usize;
+                while pos < total_bits {
+                    let chunk = (total_bits - pos).min(8);
+                    let mut acc = 0u8;
+                    for b in 0..chunk {
+                        let abs_bit = base_bit + pos + b;
+                        let src_b = read_root_byte(self.heap, orig, abs_bit >> 3).ok_or(
+                            HashError::InvalidSource {
+                                detail: "bad subbin",
+                            },
+                        )?;
+                        let bit = (src_b >> (7 - (abs_bit & 7))) & 1;
+                        acc = (acc << 1) | bit;
+                    }
+                    packed.push(acc << (8 - chunk));
+                    pos += chunk;
+                }
+                Ok(TermView::BitString(HashBitString {
+                    bytes: Cow::Owned(packed),
+                    bit_len: total_bits,
+                }))
+            }
+            HDR_CLOSURE => {
+                let flags = ((hdr >> 7) & 0xFF) as u8;
+                let packed = s.get(1).map(|w| w.0).unwrap_or(0);
+                if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
+                    let m_id = (packed >> 32) as usize;
+                    let f_id = (packed as u32) as usize;
+                    let arity = s.get(2).and_then(|w| w.as_small()).unwrap_or(0) as u32;
+                    let m = self.atoms.get(m_id).map(|s| s.as_bytes()).unwrap_or(b"");
+                    let f = self.atoms.get(f_id).map(|s| s.as_bytes()).unwrap_or(b"");
+                    Ok(TermView::ExternalFun {
+                        module: m,
+                        function: f,
+                        arity,
+                    })
+                } else {
+                    let m_id = (packed as u32) as usize;
+                    let lam_idx = (packed >> 32) as u32;
+                    let m = self.atoms.get(m_id).map(|s| s.as_bytes()).unwrap_or(b"");
+                    Ok(TermView::LocalFun {
+                        module: m,
+                        index: lam_idx,
+                        old_uniq: 0,
+                        env_len: RawWord::header_payload(hdr),
+                    })
+                }
+            }
+            _ => Err(HashError::UnsupportedTerm { kind: "internal" }),
+        }
+    }
+
+    fn tuple_element(&'a self, node: Self::Node, index: usize) -> Option<Self::Node> {
+        let tail = self.heap.object_tail(node, TAG_TUPLE)?;
+        let &hdr = tail.first()?;
+        if (hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
+            return None;
+        }
+        if index >= RawWord::header_payload(hdr.0) {
+            return None;
+        }
+        tail.get(1 + index).copied()
+    }
+
+    fn for_each_map_pair<F>(
+        &'a self,
+        node: Self::Node,
+        _size: usize,
+        mut visit: F,
+    ) -> Result<(), HashError>
+    where
+        F: FnMut(Self::Node, Self::Node),
+    {
+        let pairs = collect_map_pairs_in_heap(self.heap, node)
+            .map_err(|_| HashError::InvalidSource { detail: "bad map" })?;
+        for (k, v) in pairs.into_iter().rev() {
+            visit(k, v);
+        }
+        Ok(())
+    }
+
+    fn fun_environment(&'a self, node: Self::Node, index: usize) -> Option<Self::Node> {
+        let tail = self.heap.object_tail(node, TAG_BOXED)?;
+        tail.get(2 + index).copied()
+    }
+}

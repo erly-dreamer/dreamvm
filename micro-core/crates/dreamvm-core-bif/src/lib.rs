@@ -23,6 +23,8 @@ pub use stdlib_ext::{
     bif_maps_keys, bif_maps_to_list, bif_maps_values, bif_tuple_to_list,
 };
 
+pub mod nif_rustler_bridge;
+
 use dreamvm_core_heap::binary::{
     ON_HEAP_BIN_LIMIT, alloc_binary_raw, binary_byte_size_raw, binary_part_signed_raw,
     bs_append_bytes_raw, sub_binary_slice_raw,
