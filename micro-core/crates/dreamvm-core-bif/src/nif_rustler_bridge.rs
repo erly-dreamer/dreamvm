@@ -19,15 +19,14 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use dreamvm_core_heap::bigint::{
-    bigint_to_f64_in_heap, from_i64, from_i128, from_u64, from_u128, to_i64_in_heap,
-    to_i128_in_heap,
+    from_i64, from_i128, from_u64, from_u128, to_i64_in_heap, to_i128_in_heap,
 };
 use dreamvm_core_heap::binary::{
     ON_HEAP_BIN_LIMIT, alloc_binary_raw, sub_binary_slice_raw, sub_bitstring_slice_raw,
 };
 use dreamvm_core_heap::cold_resources::{
-    BytePinSlab, ColdHandleId, ColdKind, ColdResourceTable, ResourceArc, ResourceDtor,
-    SharedColdResourceTable, alloc_cold_handle_in_heap, read_cold_handle_in_heap,
+    ColdHandleId, ColdKind, ColdResourceTable, ResourceArc, ResourceDtor, SharedColdResourceTable,
+    alloc_cold_handle_in_heap, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::compare::{
     beam_cmp_in_heap_with_atom_table, beam_eq_arith_in_heap, beam_eq_exact_in_heap,
@@ -35,12 +34,11 @@ use dreamvm_core_heap::compare::{
 use dreamvm_core_heap::flatmap::{
     MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, alloc_flatmap_with_descriptor_raw,
 };
-use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw, map_put_raw};
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, map_put_raw};
 use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
 use dreamvm_core_heap::region::{
     BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeaderLayout, HeapErr, HeapMut, OffHeapBinTable,
-    OverflowScratch, ProcWordVec, RegionOwner, TrackedBinBox, TurnRead, compute_key_tuple_flags,
-    decode_header_layout,
+    OverflowScratch, ProcWordVec, RegionOwner, TrackedBinBox, TurnRead, decode_header_layout,
 };
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
@@ -205,20 +203,25 @@ pub struct Truthy(pub bool);
 // `#![forbid(unsafe_code)]` Call-Scoped Pinning Arena (`OriginAlloc<Binary>`)
 // ============================================================================
 
+type KeptHandleMap = HashMap<(u32, u32), Arc<dyn Any + Send + Sync>>;
+
 struct SmallPinPage {
     slots: Box<[OnceLock<[u8; ON_HEAP_BIN_LIMIT]>], OriginAlloc<Binary>>,
-    next: OnceLock<Box<SmallPinPage>>,
+    next: OnceLock<Box<SmallPinPage, OriginAlloc<Binary>>>,
 }
 
 impl SmallPinPage {
-    fn new() -> Box<Self> {
+    fn new() -> Box<Self, OriginAlloc<Binary>> {
         let mut vec: Vec<OnceLock<[u8; ON_HEAP_BIN_LIMIT]>, OriginAlloc<Binary>> =
             Vec::with_capacity_in(SMALL_PIN_PAGE_SLOTS, OriginAlloc::new());
         vec.resize_with(SMALL_PIN_PAGE_SLOTS, OnceLock::new);
-        Box::new(Self {
-            slots: vec.into_boxed_slice(),
-            next: OnceLock::new(),
-        })
+        Box::new_in(
+            Self {
+                slots: vec.into_boxed_slice(),
+                next: OnceLock::new(),
+            },
+            OriginAlloc::new(),
+        )
     }
 }
 
@@ -239,22 +242,25 @@ impl PinnedRefc {
 
 struct RefcPinPage {
     slots: [OnceLock<PinnedRefc>; REFC_PIN_PAGE_SLOTS],
-    next: OnceLock<Box<RefcPinPage>>,
+    next: OnceLock<Box<RefcPinPage, OriginAlloc<Binary>>>,
 }
 
 impl RefcPinPage {
-    fn new() -> Box<Self> {
-        Box::new(Self {
-            slots: core::array::from_fn(|_| OnceLock::new()),
-            next: OnceLock::new(),
-        })
+    fn new() -> Box<Self, OriginAlloc<Binary>> {
+        Box::new_in(
+            Self {
+                slots: core::array::from_fn(|_| OnceLock::new()),
+                next: OnceLock::new(),
+            },
+            OriginAlloc::new(),
+        )
     }
 }
 
 struct CallPinArena {
-    small_head: OnceLock<Box<SmallPinPage>>,
+    small_head: OnceLock<Box<SmallPinPage, OriginAlloc<Binary>>>,
     small_count: Cell<usize>,
-    refc_head: OnceLock<Box<RefcPinPage>>,
+    refc_head: OnceLock<Box<RefcPinPage, OriginAlloc<Binary>>>,
     refc_count: Cell<usize>,
     pinned_bytes: Cell<usize>,
 }
@@ -363,26 +369,21 @@ pub struct NifCallState<'a> {
     pub heap: HeapMut<'a>,
     pub atoms: &'a AtomTable,
     pub resources: ResourceTableRef<'a>,
-    pub byte_pins: BytePinSlab,
     pub self_pid: Option<RawWord>,
     pub badarg_marked: bool,
     owned_generation: Option<u64>,
-    kept_handles: HashMap<(u32, u32), Arc<dyn Any + Send + Sync>>,
+    kept_handles: Option<KeptHandleMap>,
     _brand: PhantomData<fn(&'a ()) -> &'a ()>,
 }
 
 impl<'a> NifCallState<'a> {
-    #[inline]
-    pub fn total_pinned_bytes(&self) -> usize {
-        self.byte_pins.total_pinned_bytes()
-    }
-
     fn retain_resource_arc<T: Any + Send + Sync + 'static>(
         &mut self,
         id: ColdHandleId,
         arc: &ResourceArc<T>,
     ) {
         self.kept_handles
+            .get_or_insert_with(HashMap::new)
             .entry((id.slot_idx, id.generation))
             .or_insert_with(|| Arc::new(arc.clone()));
     }
@@ -392,6 +393,7 @@ impl<'a> NifCallState<'a> {
         id: ColdHandleId,
     ) -> Option<ResourceArc<T>> {
         self.kept_handles
+            .as_ref()?
             .get(&(id.slot_idx, id.generation))
             .and_then(|any_arc| any_arc.downcast_ref::<ResourceArc<T>>())
             .cloned()
@@ -465,7 +467,7 @@ impl<'a> Env<'a> {
         self.0.state.borrow_mut().badarg_marked = true;
         NifTerm {
             env: *self,
-            raw: RawWord::nil(),
+            raw: RawWord::NON_VALUE,
         }
     }
 
@@ -500,7 +502,7 @@ impl<'a> Env<'a> {
 
     #[inline]
     pub fn pinned_bytes(&self) -> usize {
-        self.0.pins.pinned_bytes.get() + self.0.state.borrow().total_pinned_bytes()
+        self.0.pins.pinned_bytes.get()
     }
 
     pub fn alloc_resource<T: Any + Send + Sync + 'static>(
@@ -564,6 +566,10 @@ impl<'a> Env<'a> {
     }
 
     pub fn alloc_ext_fun(&self, module: &str, fun: &str, arity: i64) -> NifTerm<'a> {
+        if module.chars().count() > 255 || fun.chars().count() > 255 || !(0..=255).contains(&arity)
+        {
+            return self.make_badarg_term();
+        }
         let mut st = self.0.state.borrow_mut();
         let mod_id = st.atoms.intern(module) as u64;
         let fun_id = st.atoms.intern(fun) as u64;
@@ -615,11 +621,10 @@ pub fn with_nif_env<'call, R>(
             heap: reborrowed,
             atoms,
             resources,
-            byte_pins: BytePinSlab::new(),
             self_pid,
             badarg_marked: false,
             owned_generation: None,
-            kept_handles: HashMap::new(),
+            kept_handles: None,
             _brand: PhantomData,
         }),
         pins: CallPinArena::new(),
@@ -1144,7 +1149,8 @@ impl<'a> NifTerm<'a> {
     pub fn map_get(self, key: impl Encoder) -> NifResult<NifTerm<'a>> {
         let key_term = key.encode(self.env);
         let st = self.env.0.state.borrow();
-        let val = map_lookup_in_heap(&st.heap, self.raw, key_term.raw)?.ok_or(NifError::BadArg)?;
+        let val = map_lookup_in_state(&st.heap, st.atoms, self.raw, key_term.raw)?
+            .ok_or(NifError::BadArg)?;
         Ok(NifTerm {
             env: self.env,
             raw: val,
@@ -1305,8 +1311,26 @@ fn collect_map_pairs_in_heap(
     }
 }
 
-fn map_lookup_in_heap(
+fn hamt_key_hash_in_state(heap: &HeapMut<'_>, atoms: &AtomTable, key: RawWord) -> NifResult<u32> {
+    if is_immediate_word(key) {
+        return Ok(key.phash2_mix32());
+    }
+    atoms
+        .with_read_slice(|atom_slice| {
+            let src = NifHashSource {
+                heap,
+                atoms: atom_slice,
+                root: key,
+            };
+            make_hash2(&src)
+        })
+        .map(|o| o.hash)
+        .map_err(|_| NifError::BadArg)
+}
+
+fn map_lookup_in_state(
     heap: &HeapMut<'_>,
+    atoms: &AtomTable,
     map: RawWord,
     key: RawWord,
 ) -> NifResult<Option<RawWord>> {
@@ -1335,21 +1359,187 @@ fn map_lookup_in_heap(
             Ok(None)
         }
         HDR_HAMT_NODE => {
-            if is_immediate_word(key)
-                && let Ok(val) = dreamvm_core_heap::hamt::hamt_get_in_heap(heap, map, key)
-            {
-                return Ok(Some(val));
-            }
-            let pairs = collect_map_pairs_in_heap(heap, map)?;
-            for (k, v) in pairs {
-                if beam_eq_exact_in_heap(heap, k, key) {
-                    return Ok(Some(v));
+            let hash = hamt_key_hash_in_state(heap, atoms, key)?;
+            let mut node = map;
+            let mut shift = 0u32;
+            loop {
+                let n_tail = heap.object_tail(node, TAG_BOXED).ok_or(NifError::BadArg)?;
+                let &nhdr_w = n_tail.first().ok_or(NifError::BadArg)?;
+                let nhdr = nhdr_w.0;
+                if (nhdr & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
+                    return Err(NifError::BadArg);
+                }
+                if RawWord::is_hamt_collision(nhdr) {
+                    let len = RawWord::hamt_child_len(nhdr);
+                    let pairs = n_tail.get(1..1 + len).ok_or(NifError::BadArg)?;
+                    for &leaf in pairs {
+                        let kv = heap
+                            .object_tail(leaf, TAG_CONS)
+                            .and_then(|s| s.get(..2))
+                            .ok_or(NifError::BadArg)?;
+                        if beam_eq_exact_in_heap(heap, kv[0], key) {
+                            return Ok(Some(kv[1]));
+                        }
+                    }
+                    return Ok(None);
+                }
+                let bit = 1u32 << (hash.unbounded_shr(shift) & 0x1F);
+                let bitmap = RawWord::hamt_bitmap(nhdr);
+                if (bitmap & bit) == 0 {
+                    return Ok(None);
+                }
+                let slot = (bitmap & (bit - 1)).count_ones() as usize;
+                let &entry = n_tail.get(1 + slot).ok_or(NifError::BadArg)?;
+                if is_cons_word(entry) {
+                    let kv = heap
+                        .object_tail(entry, TAG_CONS)
+                        .and_then(|s| s.get(..2))
+                        .ok_or(NifError::BadArg)?;
+                    return if beam_eq_exact_in_heap(heap, kv[0], key) {
+                        Ok(Some(kv[1]))
+                    } else {
+                        Ok(None)
+                    };
+                }
+                node = entry;
+                shift += 5;
+                if shift > 35 {
+                    return Ok(None);
                 }
             }
-            Ok(None)
         }
         _ => Err(NifError::BadArg),
     }
+}
+
+fn alloc_hamt_bitmap_in_heap(
+    heap: &mut HeapMut<'_>,
+    count_hint: u32,
+    bitmap: u32,
+    slots: &[RawWord],
+) -> RawWord {
+    let any_ov = slots.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
+    let total = 1 + slots.len();
+    let top = heap.young_top;
+    if !any_ov
+        && let Some(end) = top.checked_add(total)
+        && let Some(dst) = heap.young.get_mut(top..end)
+        && let Some((hdr_slot, body_slots)) = dst.split_first_mut()
+        && body_slots.len() == slots.len()
+    {
+        *hdr_slot = RawWord::hamt_bitmap_header(count_hint, bitmap);
+        for (d, s) in body_slots.iter_mut().zip(slots.iter()) {
+            *d = *s;
+        }
+        heap.young_top = end;
+        return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+    }
+    heap.overflow_mut()
+        .alloc_hamt_bitmap(count_hint, bitmap, slots)
+}
+
+fn alloc_hamt_collision_in_heap(heap: &mut HeapMut<'_>, leaves: &[RawWord]) -> RawWord {
+    let any_ov = leaves.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
+    let total = 1 + leaves.len();
+    let top = heap.young_top;
+    if !any_ov
+        && let Some(end) = top.checked_add(total)
+        && let Some(dst) = heap.young.get_mut(top..end)
+        && let Some((hdr_slot, body_slots)) = dst.split_first_mut()
+        && body_slots.len() == leaves.len()
+    {
+        *hdr_slot = RawWord::hamt_collision_header(leaves.len());
+        for (d, s) in body_slots.iter_mut().zip(leaves.iter()) {
+            *d = *s;
+        }
+        heap.young_top = end;
+        return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+    }
+    heap.overflow_mut().alloc_hamt_collision(leaves)
+}
+
+enum HamtBuildWork {
+    Partition {
+        entries: Vec<(RawWord, RawWord, u32)>,
+        shift: u32,
+    },
+    Assemble {
+        count_hint: u32,
+        bitmap: u32,
+        child_count: usize,
+    },
+}
+
+fn build_hamt_from_hashed_entries(
+    heap: &mut HeapMut<'_>,
+    entries: Vec<(RawWord, RawWord, u32)>,
+) -> NifResult<RawWord> {
+    if entries.is_empty() {
+        return Ok(alloc_empty_hamt_raw(heap));
+    }
+    let mut work = vec![HamtBuildWork::Partition { entries, shift: 0 }];
+    let mut built: Vec<RawWord> = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            HamtBuildWork::Partition { entries, shift } => {
+                if shift > 0
+                    && entries.len() == 1
+                    && let Some(&(k, v, _)) = entries.first()
+                {
+                    built.push(heap.alloc_cons(k, v));
+                    continue;
+                }
+                if shift >= 35 {
+                    let mut leaves = Vec::with_capacity(entries.len());
+                    for (k, v, _) in entries {
+                        leaves.push(heap.alloc_cons(k, v));
+                    }
+                    built.push(alloc_hamt_collision_in_heap(heap, &leaves));
+                    continue;
+                }
+                let count_hint = entries.len() as u32;
+                let mut buckets: [Vec<(RawWord, RawWord, u32)>; 32] =
+                    core::array::from_fn(|_| Vec::new());
+                for (k, v, h) in entries {
+                    let b_idx = (h.unbounded_shr(shift) & 0x1F) as usize;
+                    if let Some(b) = buckets.get_mut(b_idx) {
+                        b.push((k, v, h));
+                    }
+                }
+                let mut bitmap = 0u32;
+                let mut non_empty = Vec::new();
+                for (bit_idx, b) in buckets.into_iter().enumerate() {
+                    if !b.is_empty() {
+                        bitmap |= 1u32 << (bit_idx as u32);
+                        non_empty.push(b);
+                    }
+                }
+                work.push(HamtBuildWork::Assemble {
+                    count_hint,
+                    bitmap,
+                    child_count: non_empty.len(),
+                });
+                for b in non_empty.into_iter().rev() {
+                    work.push(HamtBuildWork::Partition {
+                        entries: b,
+                        shift: shift + 5,
+                    });
+                }
+            }
+            HamtBuildWork::Assemble {
+                count_hint,
+                bitmap,
+                child_count,
+            } => {
+                let mut slots = vec![RawWord::nil(); child_count];
+                for slot in slots.iter_mut().rev() {
+                    *slot = built.pop().ok_or(NifError::BadArg)?;
+                }
+                built.push(alloc_hamt_bitmap_in_heap(heap, count_hint, bitmap, &slots));
+            }
+        }
+    }
+    built.pop().ok_or(NifError::BadArg)
 }
 
 fn map_put_in_state(
@@ -1432,7 +1622,7 @@ fn build_map_from_unique_pairs(
         }
         let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
         let vals: Vec<RawWord> = pairs.iter().map(|(_, v)| *v).collect();
-        let flags = compute_key_tuple_flags(&keys);
+        let flags = 0u8;
         let any_ov_k = keys.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
         let total_k = 1 + keys.len();
         let top = st.heap.young_top;
@@ -1455,11 +1645,12 @@ fn build_map_from_unique_pairs(
             .map_err(NifError::from_heap_err);
     }
 
-    let mut acc = alloc_empty_hamt_raw(&mut st.heap);
+    let mut hashed = Vec::with_capacity(pairs.len());
     for (k, v) in pairs {
-        acc = hamt_insert_raw(&mut st.heap, acc, k, v).map_err(NifError::from_heap_err)?;
+        let h = hamt_key_hash_in_state(&st.heap, st.atoms, k)?;
+        hashed.push((k, v, h));
     }
-    Ok(acc)
+    build_hamt_from_hashed_entries(&mut st.heap, hashed)
 }
 
 impl NifError {
@@ -1910,8 +2101,15 @@ impl<'a> NifBinary<'a> {
         let env = self.term.env;
         let sub_raw = {
             let mut st = env.0.state.borrow_mut();
-            sub_binary_slice_raw(&mut st.heap, self.term.raw, offset, length)
-                .map_err(NifError::from_heap_err)?
+            match sub_binary_slice_raw(&mut st.heap, self.term.raw, offset, length) {
+                Ok(raw) => raw,
+                Err(_) => {
+                    let bit_off = offset.checked_mul(8).ok_or(NifError::BadArg)?;
+                    let bit_len = length.checked_mul(8).ok_or(NifError::BadArg)?;
+                    sub_bitstring_slice_raw(&mut st.heap, self.term.raw, bit_off, bit_len)
+                        .map_err(NifError::from_heap_err)?
+                }
+            }
         };
         Ok(Self {
             bytes: sub_slice,
@@ -2286,7 +2484,7 @@ pub struct DetachedTermSlab {
     pub words: ProcWordVec,
     pub bins: OffHeapBinTable,
     pub root: RawWord,
-    kept_resources: Vec<Arc<dyn Any + Send + Sync>>,
+    kept_handles: Option<KeptHandleMap>,
 }
 
 impl DetachedTermSlab {
@@ -2303,12 +2501,29 @@ impl DetachedTermSlab {
     /// Copies this detached slab into a target `HeapMut` (`SPACE_YOUNG` / `OverflowScratch`),
     /// sharing off-heap `RefcBin` `Arc<TrackedBinBox>`s zero-copy.
     pub fn copy_into_heap(&self, dst: &mut HeapMut<'_>) -> NifResult<RawWord> {
-        let mut dummy_kept = HashMap::new();
+        let mut dummy_kept = None;
         copy_dag_iterative(
             CopySrc::Slab(self),
             self.root,
             CopyDst::Heap(dst, &mut dummy_kept),
         )
+    }
+
+    /// Copies this detached slab into a target `Env<'a>`, sharing off-heap `RefcBin` buffers
+    /// zero-copy and transferring all `ResourceArc` keep-ref guards into `env`.
+    pub fn copy_into_env<'a>(&self, env: Env<'a>) -> NifResult<NifTerm<'a>> {
+        let mut dst_st = env.0.state.borrow_mut();
+        let NifCallState {
+            ref mut heap,
+            ref mut kept_handles,
+            ..
+        } = *dst_st;
+        let root = copy_dag_iterative(
+            CopySrc::Slab(self),
+            self.root,
+            CopyDst::Heap(heap, kept_handles),
+        )?;
+        Ok(NifTerm { env, raw: root })
     }
 }
 
@@ -2328,7 +2543,7 @@ pub struct DetachedArena {
     overflow: Option<OverflowScratch>,
     atoms: Arc<AtomTable>,
     resources: Option<Arc<SharedColdResourceTable>>,
-    kept_handles: HashMap<(u32, u32), Arc<dyn Any + Send + Sync>>,
+    kept_handles: Option<KeptHandleMap>,
     generation: u64,
 }
 
@@ -2358,7 +2573,7 @@ impl DetachedArena {
             overflow: None,
             atoms,
             resources: None,
-            kept_handles: HashMap::new(),
+            kept_handles: None,
             generation: 1,
         }
     }
@@ -2395,7 +2610,7 @@ impl DetachedArena {
         let needs_gc_slot = &mut self.needs_gc;
         let overflow_slot = &mut self.overflow;
         let kept_slot = &mut self.kept_handles;
-        let kept_moved = core::mem::take(kept_slot);
+        let kept_moved = kept_slot.take();
         let heap = HeapMut {
             young: self.words.as_mut_slice(),
             young_top: *young_top_slot,
@@ -2412,7 +2627,6 @@ impl DetachedArena {
                 heap,
                 atoms: &self.atoms,
                 resources,
-                byte_pins: BytePinSlab::new(),
                 self_pid: None,
                 badarg_marked: false,
                 owned_generation: Some(self.generation),
@@ -2436,7 +2650,7 @@ impl DetachedArena {
                 *bv = st.heap.bin_vheap_young;
                 *ng = st.heap.needs_gc;
                 *ov = st.heap.overflow.take();
-                *kept_out = core::mem::take(&mut st.kept_handles);
+                *kept_out = st.kept_handles.take();
             },
         );
         let out = f(Env(&frame));
@@ -2482,7 +2696,7 @@ impl DetachedArena {
             },
         );
         let root = copy_dag_iterative(
-            CopySrc::State(&src_st.heap, &src_st.kept_handles),
+            CopySrc::State(&src_st.heap, src_st.kept_handles.as_ref()),
             term.raw,
             CopyDst::Heap(&mut guard.4, kept_slot),
         )?;
@@ -2525,7 +2739,7 @@ impl DetachedArena {
             words: Vec::new_in(OriginAlloc::new()),
             bins: OffHeapBinTable::new(),
             root: RawWord::nil(),
-            kept_resources: Vec::new(),
+            kept_handles: None,
         };
         let root = copy_dag_iterative(CopySrc::Arena(self), saved.root, CopyDst::Slab(&mut slab))?;
         slab.root = root;
@@ -2542,7 +2756,7 @@ impl DetachedArena {
         self.young_top = 0;
         self.bin_vheap_young = 0;
         self.needs_gc = false;
-        self.kept_handles.clear();
+        self.kept_handles = None;
         self.generation = self.generation.wrapping_add(1);
     }
 }
@@ -2552,10 +2766,7 @@ impl DetachedArena {
 // ============================================================================
 
 enum CopySrc<'a, 'h> {
-    State(
-        &'a HeapMut<'h>,
-        &'a HashMap<(u32, u32), Arc<dyn Any + Send + Sync>>,
-    ),
+    State(&'a HeapMut<'h>, Option<&'a KeptHandleMap>),
     Arena(&'a DetachedArena),
     Slab(&'a DetachedTermSlab),
 }
@@ -2627,18 +2838,23 @@ impl CopySrc<'_, '_> {
 
     fn kept_handle(&self, slot_idx: u32, generation: u32) -> Option<Arc<dyn Any + Send + Sync>> {
         match self {
-            Self::State(_, kept) => kept.get(&(slot_idx, generation)).cloned(),
-            Self::Arena(arena) => arena.kept_handles.get(&(slot_idx, generation)).cloned(),
-            Self::Slab(_) => None,
+            Self::State(_, kept) => (*kept)?.get(&(slot_idx, generation)).cloned(),
+            Self::Arena(arena) => arena
+                .kept_handles
+                .as_ref()?
+                .get(&(slot_idx, generation))
+                .cloned(),
+            Self::Slab(slab) => slab
+                .kept_handles
+                .as_ref()?
+                .get(&(slot_idx, generation))
+                .cloned(),
         }
     }
 }
 
 enum CopyDst<'a, 'b> {
-    Heap(
-        &'a mut HeapMut<'b>,
-        &'a mut HashMap<(u32, u32), Arc<dyn Any + Send + Sync>>,
-    ),
+    Heap(&'a mut HeapMut<'b>, &'a mut Option<KeptHandleMap>),
     Slab(&'a mut DetachedTermSlab),
 }
 
@@ -2675,10 +2891,16 @@ impl CopyDst<'_, '_> {
     fn retain_kept(&mut self, slot_idx: u32, generation: u32, keep: Arc<dyn Any + Send + Sync>) {
         match self {
             Self::Heap(_, kept_map) => {
-                kept_map.entry((slot_idx, generation)).or_insert(keep);
+                kept_map
+                    .get_or_insert_with(HashMap::new)
+                    .entry((slot_idx, generation))
+                    .or_insert(keep);
             }
             Self::Slab(slab) => {
-                slab.kept_resources.push(keep);
+                slab.kept_handles
+                    .get_or_insert_with(HashMap::new)
+                    .entry((slot_idx, generation))
+                    .or_insert(keep);
             }
         }
     }
@@ -3204,10 +3426,8 @@ impl<'a> Decoder<'a> for f64 {
                     Err(NifError::BadArg)
                 }
             }
-            HDR_BIG_INT => bigint_to_f64_in_heap(&st.heap, term.raw)
-                .ok()
-                .flatten()
-                .filter(|v| v.is_finite())
+            HDR_BIG_INT => to_i64_in_heap(&st.heap, term.raw)
+                .map(|v| v as f64)
                 .ok_or(NifError::BadArg),
             _ => Err(NifError::BadArg),
         }
@@ -3457,12 +3677,23 @@ where
     S: core::hash::BuildHasher,
 {
     fn encode<'a>(&self, env: Env<'a>) -> NifTerm<'a> {
-        let mut pairs = Vec::with_capacity(self.len());
+        let mut encoded = Vec::with_capacity(self.len());
         for (k, v) in self {
-            pairs.push((k.encode(env).raw, v.encode(env).raw));
+            encoded.push((k.encode(env).raw, v.encode(env).raw));
         }
         let mut st = env.0.state.borrow_mut();
-        match build_map_from_unique_pairs(&mut st, pairs) {
+        let mut unique_pairs: Vec<(RawWord, RawWord)> = Vec::with_capacity(encoded.len());
+        for (k, v) in encoded {
+            if let Some((_, existing_v)) = unique_pairs
+                .iter_mut()
+                .find(|(ek, _)| beam_eq_exact_in_heap(&st.heap, *ek, k))
+            {
+                *existing_v = v;
+            } else {
+                unique_pairs.push((k, v));
+            }
+        }
+        match build_map_from_unique_pairs(&mut st, unique_pairs) {
             Ok(raw) => NifTerm { env, raw },
             Err(_) => {
                 drop(st);
@@ -3646,29 +3877,50 @@ fn invoke_rustler_nif_inner<'call>(
             }
             Ok(Err(NifError::BadArg)) => BifRet::err(BifErr::BadArg),
             Ok(Err(NifError::Atom(name))) => {
-                let id = env.0.state.borrow().atoms.intern(name);
-                BifRet::ok(BifVal::atom(id))
+                if env.is_badarg_marked() {
+                    BifRet::err(BifErr::BadArg)
+                } else {
+                    match env.intern_atom(name) {
+                        Ok(atom) => BifRet::ok(BifVal::atom(atom.0)),
+                        Err(_) => BifRet::err(BifErr::BadArg),
+                    }
+                }
             }
             Ok(Err(NifError::Term(enc))) => {
                 let payload = enc.encode(env);
-                let tup = env
-                    .0
-                    .state
-                    .borrow_mut()
-                    .heap
-                    .alloc_tuple2(RawWord::atom(ATOM_ERROR), payload.raw);
-                BifRet::ok(BifVal::from_raw_unchecked_call(tup))
-            }
-            Ok(Err(NifError::RaiseAtom(name))) => {
-                if let Some(out) = raised_out {
-                    let id = env.0.state.borrow().atoms.intern(name);
-                    *out = Some(RawWord::atom(id));
+                if env.is_badarg_marked() {
+                    BifRet::err(BifErr::BadArg)
+                } else {
+                    let tup = env
+                        .0
+                        .state
+                        .borrow_mut()
+                        .heap
+                        .alloc_tuple2(RawWord::atom(ATOM_ERROR), payload.raw);
+                    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
                 }
-                BifRet::err(map_raise_atom_err(name))
             }
+            Ok(Err(NifError::RaiseAtom(name))) => match env.intern_atom(name) {
+                Ok(atom) => {
+                    if let Some(out) = raised_out {
+                        *out = Some(RawWord::atom(atom.0));
+                    }
+                    BifRet::err(map_raise_atom_err(name))
+                }
+                Err(_) => {
+                    if let Some(out) = raised_out {
+                        *out = Some(RawWord::atom(ATOM_BADARG));
+                    }
+                    BifRet::err(BifErr::BadArg)
+                }
+            },
             Ok(Err(NifError::RaiseTerm(enc))) => {
                 let payload = enc.encode(env);
-                if let Some(out) = raised_out {
+                if env.is_badarg_marked() {
+                    if let Some(out) = raised_out {
+                        *out = Some(RawWord::atom(ATOM_BADARG));
+                    }
+                } else if let Some(out) = raised_out {
                     *out = Some(payload.raw);
                 }
                 BifRet::err(BifErr::BadArg)
@@ -3825,6 +4077,20 @@ impl<'a, 'h> TermSource<'a> for NifHashSource<'a, 'h> {
                     })?
                     .0;
                 Ok(TermView::Reference(slot_idx as u32))
+            }
+            HDR_EXTERNAL_ID => {
+                let id = s
+                    .get(1)
+                    .ok_or(HashError::InvalidSource {
+                        detail: "bad ext id",
+                    })?
+                    .0;
+                match (hdr >> 7) & 0b11 {
+                    0 => Ok(TermView::Pid(id as u32)),
+                    1 => Ok(TermView::Port(id)),
+                    2 => Ok(TermView::Reference(id as u32)),
+                    _ => Err(HashError::UnsupportedTerm { kind: "ext_id" }),
+                }
             }
             HDR_FLATMAP | HDR_HAMT_NODE => {
                 let pairs = collect_map_pairs_in_heap(self.heap, node)

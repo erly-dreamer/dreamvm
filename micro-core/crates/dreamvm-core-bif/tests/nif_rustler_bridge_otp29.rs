@@ -917,3 +917,293 @@ fn otp29_differential_11_term_ranks_reverse_atom_order_and_phash2_dual_arena() {
         verify_arena(terms);
     });
 }
+
+#[test]
+fn adversarial_boxed_hamt_gc_relocation_dedup_utf8_improper_list_and_pin_stability() {
+    let _guard = ORIGIN_LOCK.lock().unwrap();
+    let base_proc = Processes::live_bytes();
+    let base_bin = Binary::live_bytes();
+
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let mut owner = RegionOwner::with_capacity(16, 16);
+
+    // 1. Value-hashed compound-key HAMT (> 32 String & Tuple keys) relocated across TWO Minor GCs
+    // (`OverflowScratch` -> `SPACE_YOUNG` -> `SPACE_OLD`) AND `OwnedEnv` -> `DetachedTermSlab`!
+    let mut expected_compound: HashMap<(i64, String), u128> = HashMap::new();
+    for i in 0..40 {
+        expected_compound.insert(
+            (i, format!("boxed_hamt_key_{i:02}")),
+            (1u128 << 80) + i as u128,
+        );
+    }
+
+    let (mut hamt_raw, ov0) = owner
+        .with_nif_env(&atoms, ResourceTableRef::None, None, |env| {
+            let t = expected_compound.encode(env);
+            assert_eq!(t.get_type(), TermType::Map);
+            assert_eq!(t.map_size().unwrap(), 40);
+            t.raw()
+        })
+        .unwrap();
+    assert!(ov0.is_some());
+    // Minor GC #1: `OverflowScratch` -> `SPACE_YOUNG` (every boxed key pointer address changes!)
+    owner.collect_minor(core::slice::from_mut(&mut hamt_raw), ov0.as_ref());
+    drop(ov0);
+    // Minor GC #2: `SPACE_YOUNG` -> `SPACE_OLD` (every boxed key pointer address changes AGAIN!)
+    owner.collect_minor(core::slice::from_mut(&mut hamt_raw), None);
+
+    let mut owned_env = OwnedEnv::with_atoms(Arc::clone(&atoms));
+    let saved_hamt = owner
+        .with_nif_env(&atoms, ResourceTableRef::None, None, |env| {
+            let t = env.brand_raw(hamt_raw);
+            for i in 0..40 {
+                let probe_key = (i, format!("boxed_hamt_key_{i:02}"));
+                let val: u128 = t.map_get(&probe_key).unwrap().decode().unwrap();
+                assert_eq!(val, (1u128 << 80) + i as u128);
+            }
+            assert!(t.map_get((999i64, "missing_key".to_owned())).is_err());
+            let decoded: HashMap<(i64, String), u128> = t.decode().unwrap();
+            assert_eq!(decoded, expected_compound);
+            owned_env.save(t).unwrap()
+        })
+        .unwrap()
+        .0;
+
+    let slab = owned_env.extract_detached(&saved_hamt).unwrap();
+    let mut recv_owner = RegionOwner::with_capacity(32, 32);
+    recv_owner
+        .with_nif_env(&atoms, ResourceTableRef::None, None, |env| {
+            let t = slab.copy_into_env(env).unwrap();
+            let v17: u128 = t
+                .map_get((17i64, "boxed_hamt_key_17".to_owned()))
+                .unwrap()
+                .decode()
+                .unwrap();
+            assert_eq!(v17, (1u128 << 80) + 17);
+            assert!(t.map_get((17i64, "nope".to_owned())).is_err());
+        })
+        .unwrap();
+    drop(slab);
+    drop(recv_owner);
+
+    // 2. All 13 Rustler `TermType` variants + `HashMap` exact-key dedup + `map_from_arrays` dup rejection
+    owner
+        .with_nif_env(&atoms, ResourceTableRef::None, None, |env| {
+            let nil_atom = env.intern_atom("nil").unwrap();
+            let mut opt_map: HashMap<Option<NifAtom>, i64> = HashMap::new();
+            opt_map.insert(None, 10);
+            opt_map.insert(Some(nil_atom), 20);
+            assert_eq!(opt_map.len(), 2);
+            let opt_map_term = opt_map.encode(env);
+            assert_eq!(
+                opt_map_term.map_size().unwrap(),
+                1,
+                "None and Some(nil) encode to the same Erlang atom `nil` and must deduplicate"
+            );
+
+            let mut erl_opt_map: HashMap<ErlOption<NifAtom>, i64> = HashMap::new();
+            erl_opt_map.insert(ErlOption::none(), 1);
+            erl_opt_map.insert(ErlOption::some(NifAtom::undefined()), 2);
+            assert_eq!(erl_opt_map.encode(env).map_size().unwrap(), 1);
+
+            // `map_from_arrays` must reject duplicate exact keys (including boxed keys!)
+            let k1 = "dup_str".encode(env);
+            let k2 = "dup_str".encode(env);
+            let v1 = 1i64.encode(env);
+            let v2 = 2i64.encode(env);
+            assert!(NifTerm::map_from_arrays(env, &[k1, k2], &[v1, v2]).is_err());
+
+            // Verify all 13 `TermType` variants
+            assert_eq!(NifAtom::ok().to_term(env).get_type(), TermType::Atom);
+            assert_eq!("bin".encode(env).get_type(), TermType::Binary);
+            let root_b = OwnedNifBinary::from_slice(&[0xAB, 0xCD, 0xEF])
+                .unwrap()
+                .release(env);
+            assert_eq!(
+                env.alloc_sub_bitstring(root_b, 1, 5).unwrap().get_type(),
+                TermType::Bitstring
+            );
+            assert_eq!(NifTerm::list_new_empty(env).get_type(), TermType::EmptyList);
+            assert_eq!(vec![1i64].encode(env).get_type(), TermType::List);
+            assert_eq!(1.5f64.encode(env).get_type(), TermType::Float);
+            assert_eq!(
+                env.alloc_ext_fun("erlang", "abs", 1).get_type(),
+                TermType::Fun
+            );
+            assert_eq!(42i64.encode(env).get_type(), TermType::Integer);
+            assert_eq!((1u128 << 80).encode(env).get_type(), TermType::Integer);
+            assert_eq!(NifTerm::map_new(env).get_type(), TermType::Map);
+            assert_eq!(env.brand_raw(hamt_raw).get_type(), TermType::Map);
+            assert_eq!(
+                env.brand_raw(RawWord::local_pid(0, 1, 5)).get_type(),
+                TermType::Pid
+            );
+            assert_eq!(
+                env.brand_raw(RawWord::port(3, 0)).get_type(),
+                TermType::Port
+            );
+            assert_eq!(env.make_ref().get_type(), TermType::Ref);
+            assert_eq!(().encode(env).get_type(), TermType::Tuple);
+            assert_eq!((1i64, 2i64).encode(env).get_type(), TermType::Tuple);
+
+            // 3. `f64::decode` Rustler 0.37.4 contract: `i64` range succeeds, `> i64::MAX` fails!
+            let pos_2p60 = ((SMALL_MAX as u64) + 1).encode(env);
+            assert_eq!(
+                pos_2p60.decode::<f64>().unwrap(),
+                ((SMALL_MAX as u64) + 1) as f64
+            );
+            assert_eq!(
+                i64::MIN.encode(env).decode::<f64>().unwrap(),
+                i64::MIN as f64
+            );
+            assert!(u64::MAX.encode(env).decode::<f64>().is_err());
+            assert!((1u128 << 80).encode(env).decode::<f64>().is_err());
+
+            // 4. Invalid UTF-8 rejected on `&str` / `String`, accepted on `&[u8]` / `NifBinary`
+            let bad_utf8 = OwnedNifBinary::from_slice(&[0xFF, 0xFE, 0x80])
+                .unwrap()
+                .release(env);
+            assert_eq!(bad_utf8.decode::<&[u8]>().unwrap(), &[0xFF, 0xFE, 0x80]);
+            assert!(bad_utf8.decode::<&str>().is_err());
+            assert!(bad_utf8.decode::<String>().is_err());
+
+            // 5. `make_subbinary` on bit-unaligned byte-aligned SubBin (`bit_off_rem != 0`)
+            let unaligned_bytes = env.alloc_sub_bitstring(root_b, 4, 16).unwrap();
+            let nb = NifBinary::from_term(unaligned_bytes).unwrap();
+            assert_eq!(nb.as_slice(), &[0xBC, 0xDE]);
+            let sub_nb = nb.make_subbinary(1, 1).unwrap();
+            assert_eq!(sub_nb.as_slice(), &[0xDE]);
+            assert_eq!(
+                NifBinary::from_term(sub_nb.to_term(env))
+                    .unwrap()
+                    .as_slice(),
+                &[0xDE]
+            );
+            assert!(nb.make_subbinary(usize::MAX, 1).is_err());
+
+            // 6. Multi-page `CallPinArena` `&'a [u8]` stability across 80 `HeapBin` + 24 `RefcBin` pins!
+            let mut held_slices: Vec<(&[u8], Vec<u8>)> = Vec::new();
+            for i in 0..80u8 {
+                let expected = vec![i ^ 0x5A; (i as usize % 40) + 1];
+                let t = OwnedNifBinary::from_slice(&expected).unwrap().release(env);
+                let s: &[u8] = t.decode().unwrap();
+                held_slices.push((s, expected));
+            }
+            for i in 0..24u8 {
+                let expected = vec![i.wrapping_mul(7); 128 + i as usize];
+                let t = OwnedNifBinary::from_slice(&expected).unwrap().release(env);
+                let s: &[u8] = t.decode().unwrap();
+                held_slices.push((s, expected));
+            }
+            for (borrowed, expected) in &held_slices {
+                assert_eq!(*borrowed, expected.as_slice());
+            }
+
+            // 7. `make_badarg_term` returns `NON_VALUE` (never masquerades as `[]`)
+            let nan_t = f64::NAN.encode(env);
+            assert_eq!(nan_t.get_type(), TermType::Unknown);
+            assert!(!nan_t.is_list());
+            assert!(nan_t.decode::<Vec<i64>>().is_err());
+            assert!(f64::INFINITY.encode(env).decode::<f64>().is_err());
+        })
+        .unwrap();
+
+    // 8. Improper list `[1, 2 | 3]` + `serde_badarg_then_raise` + `> 255`-char atom checks + `Slab::copy_into_env` keep-ref
+    owner
+        .with_bif_ctx(|ctx| {
+            let tail = BifVal::small(3);
+            let c2 = ctx.cons(BifVal::small(2), tail);
+            let improper = ctx.cons(BifVal::small(1), c2);
+            with_nif_env(ctx, &atoms, ResourceTableRef::None, None, |env| {
+                let imp_t = env.brand_raw(improper.raw());
+                assert_eq!(imp_t.get_type(), TermType::List);
+                assert!(imp_t.list_length().is_err());
+                assert!(imp_t.list_reverse().is_err());
+                assert!(imp_t.decode::<Vec<i64>>().is_err());
+                let mut it = imp_t.into_list_iterator().unwrap();
+                assert_eq!(
+                    it.next_checked().unwrap().unwrap().decode::<i64>().unwrap(),
+                    1
+                );
+                assert_eq!(
+                    it.next_checked().unwrap().unwrap().decode::<i64>().unwrap(),
+                    2
+                );
+                assert!(it.next_checked().is_err());
+
+                let overlong = "a".repeat(256);
+                assert!(env.intern_atom(&overlong).is_err());
+            });
+
+            fn nif_nan_then_raise<'a>(
+                env: Env<'a>,
+                _args: &[NifTerm<'a>],
+            ) -> NifResult<NifTerm<'a>> {
+                let _ = f32::NAN.encode(env);
+                Err(NifError::RaiseAtom("after_nonfinite"))
+            }
+            fn nif_err_term_nan<'a>(
+                _env: Env<'a>,
+                _args: &[NifTerm<'a>],
+            ) -> NifResult<NifTerm<'a>> {
+                Err(NifError::Term(Box::new(f64::NAN)))
+            }
+            let mut raised = None;
+            let r1 = invoke_rustler_nif_with_exception(
+                ctx,
+                &atoms,
+                ResourceTableRef::None,
+                None,
+                &[],
+                &mut raised,
+                nif_nan_then_raise,
+            );
+            assert!(r1.is_err());
+            assert_eq!(raised, Some(RawWord::atom(atoms.intern("after_nonfinite"))));
+
+            let r2 = invoke_rustler_nif(ctx, &atoms, ResourceTableRef::None, &[], nif_err_term_nan);
+            assert_eq!(r2.into_result(), Err(BifErr::BadArg));
+        })
+        .unwrap();
+
+    // 9. `DetachedTermSlab::copy_into_env` retains `ResourceArc` keep-ref even after `slab` drops!
+    {
+        let dtor_ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&dtor_ran);
+        let shared = Arc::new(SharedColdResourceTable::new());
+        let mut oenv = OwnedEnv::with_atoms_and_resources(Arc::clone(&atoms), Arc::clone(&shared));
+        let saved = oenv.run(|env| {
+            let arc = env
+                .alloc_resource_with_dtor(4242u64, move |_| {
+                    flag.store(true, AtomicOrd::SeqCst);
+                })
+                .unwrap();
+            let hid = arc.handle().unwrap();
+            let t = arc.encode(env);
+            drop(arc);
+            assert!(shared.retire_handle(hid));
+            env.save(t).unwrap()
+        });
+        let slab = oenv.extract_detached(&saved).unwrap();
+        let mut recv = RegionOwner::with_capacity(32, 32);
+        recv.with_nif_env(&atoms, ResourceTableRef::Shared(&shared), None, |env| {
+            let copied_t = slab.copy_into_env(env).unwrap();
+            drop(slab);
+            let _ = shared.drain_finalizers();
+            assert!(
+                !dtor_ran.load(AtomicOrd::SeqCst),
+                "copy_into_env must keep ResourceArc alive after slab drops while receiver Env is open"
+            );
+            let dec: ResourceArc<u64> = copied_t.decode().unwrap();
+            assert_eq!(*dec, 4242);
+        })
+        .unwrap();
+        let _ = shared.drain_finalizers();
+        assert!(dtor_ran.load(AtomicOrd::SeqCst));
+    }
+
+    drop(owned_env);
+    drop(owner);
+    assert_eq!(Processes::live_bytes(), base_proc);
+    assert_eq!(Binary::live_bytes(), base_bin);
+}
