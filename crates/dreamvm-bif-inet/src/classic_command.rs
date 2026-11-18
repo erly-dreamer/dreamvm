@@ -81,7 +81,10 @@ impl PreparedClassicDriverCommand {
     #[must_use]
     pub fn outputv_receive_command(&self) -> Option<(&[u8], &[dreamvm_term::RetainedBinaryRange])> {
         match self {
-            Self::Tcp(command) => Some((&command.command, &command.outputv_windows)),
+            Self::Tcp(command) => command
+                .outputv_windows
+                .as_deref()
+                .map(|windows| (command.command.as_slice(), windows)),
             Self::Udp(_) => None,
         }
     }
@@ -135,6 +138,16 @@ impl PreparedClassicDriverCommand {
             && let Some(sending) = command.sending.as_mut()
         {
             sending.publish_callback_effects();
+        }
+    }
+
+    /// True when callback admission and effect publication already completed
+    /// the entire driver command, reply, and output queue work synchronously.
+    #[must_use]
+    pub fn completed_synchronously(&self) -> bool {
+        match self {
+            Self::Udp(_) => false,
+            Self::Tcp(command) => command.completed_synchronously(),
         }
     }
 
@@ -202,7 +215,7 @@ pub struct PreparedClassicTcpCommand {
     activity: PortActivitySource,
     command: Vec<u8>,
     command_len: usize,
-    outputv_windows: Vec<dreamvm_term::RetainedBinaryRange>,
+    outputv_windows: Option<Vec<dreamvm_term::RetainedBinaryRange>>,
     caller_tag_end: Option<usize>,
     sending: Option<PreparedClassicSocketSend>,
     failure_route: Option<ClassicTcpFailureRoute>,
@@ -333,33 +346,21 @@ impl PreparedClassicTcpCommand {
             emit_closed: false,
         }
     }
+
+    fn completed_synchronously(&self) -> bool {
+        self.caller_tag_end.is_some()
+            && matches!(self.backing, TcpCommandBacking::Connected { .. })
+            && self
+                .sending
+                .as_ref()
+                .is_some_and(PreparedClassicSocketSend::completed_synchronously)
+    }
 }
 
-/// Capture only the exact same backing already borrowed by the canonical table.
-/// No write, stats mutation, registry lookup or caller attribution occurs here.
-///
-/// # Errors
-/// Returns the original byte vector if this is not the qualified classic TCP source.
-#[doc(hidden)]
-#[allow(
-    clippy::result_large_err,
-    reason = "refusal retains original driver bytes"
-)]
-pub fn prepare_classic_tcp_command(
+fn resolve_classic_tcp_source(
     resource: &ResourceRef,
-    command: Vec<u8>,
-    outputv_windows: Vec<dreamvm_term::RetainedBinaryRange>,
-) -> Result<PreparedClassicTcpCommand, (Vec<u8>, Vec<dreamvm_term::RetainedBinaryRange>)> {
-    let length = outputv_windows.iter().try_fold(0usize, |total, range| {
-        if range.bytes().is_empty() || !range.bit_len().is_multiple_of(8) {
-            return None;
-        }
-        total.checked_add(range.bytes().len())
-    });
-    if length != Some(command.len()) {
-        return Err((command, outputv_windows));
-    }
-    let source = if let Ok(socket) =
+) -> Option<(TcpCommandBacking, PortActivitySource)> {
+    if let Ok(socket) =
         dreamvm_resources::Resource::<crate::resource::SocketState>::from_resource_ref(resource)
     {
         socket
@@ -391,8 +392,34 @@ pub fn prepare_classic_tcp_command(
             .flatten()
     } else {
         None
-    };
-    let Some((backing, activity)) = source else {
+    }
+}
+
+/// Capture only the exact same backing already borrowed by the canonical table.
+/// No write, stats mutation, registry lookup or caller attribution occurs here.
+///
+/// # Errors
+/// Returns the original byte vector if this is not the qualified classic TCP source.
+#[doc(hidden)]
+#[allow(
+    clippy::result_large_err,
+    reason = "refusal retains original driver bytes"
+)]
+pub fn prepare_classic_tcp_command(
+    resource: &ResourceRef,
+    command: Vec<u8>,
+    outputv_windows: Vec<dreamvm_term::RetainedBinaryRange>,
+) -> Result<PreparedClassicTcpCommand, (Vec<u8>, Vec<dreamvm_term::RetainedBinaryRange>)> {
+    let length = outputv_windows.iter().try_fold(0usize, |total, range| {
+        if range.bytes().is_empty() || !range.bit_len().is_multiple_of(8) {
+            return None;
+        }
+        total.checked_add(range.bytes().len())
+    });
+    if length != Some(command.len()) {
+        return Err((command, outputv_windows));
+    }
+    let Some((backing, activity)) = resolve_classic_tcp_source(resource) else {
         return Err((command, outputv_windows));
     };
     let caller_tag_end = command.get(..2).and_then(|bytes| {
@@ -405,7 +432,37 @@ pub fn prepare_classic_tcp_command(
         activity,
         command,
         command_len,
-        outputv_windows,
+        outputv_windows: Some(outputv_windows),
+        caller_tag_end,
+        sending: None,
+        failure_route: None,
+    })
+}
+
+/// Capture the same classic TCP source without retaining traced `outputv`
+/// windows when no port-trace session is active.
+///
+/// # Errors
+/// Returns the original byte vector if this is not the qualified classic TCP source.
+#[doc(hidden)]
+pub fn prepare_classic_tcp_command_untraced(
+    resource: &ResourceRef,
+    command: Vec<u8>,
+) -> Result<PreparedClassicTcpCommand, Vec<u8>> {
+    let Some((backing, activity)) = resolve_classic_tcp_source(resource) else {
+        return Err(command);
+    };
+    let caller_tag_end = command.get(..2).and_then(|bytes| {
+        let length = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+        length.checked_add(2).filter(|end| *end <= command.len())
+    });
+    let command_len = command.len();
+    Ok(PreparedClassicTcpCommand {
+        backing,
+        activity,
+        command,
+        command_len,
+        outputv_windows: None,
         caller_tag_end,
         sending: None,
         failure_route: None,

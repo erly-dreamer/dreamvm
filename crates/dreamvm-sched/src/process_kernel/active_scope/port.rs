@@ -2050,6 +2050,98 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         {
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
+        let mut resolved_non_home_command = None;
+        if let ResidentPortCallRecipe::CommandOwned {
+            target_argument,
+            data_argument,
+            options_argument,
+        } = &recipe
+        {
+            let target_argument = *target_argument;
+            let data_argument = *data_argument;
+            let options_argument = *options_argument;
+            // erl_bif_port.c validates the complete options list before
+            // sig_lookup_port, force support, or the iodata traversal.
+            let policy = if task.interp.is_direct_port_nil_argument(
+                pending_request.as_ref(),
+                heap_scope,
+                options_argument,
+            )? {
+                dreamvm_port::ResidentPortCommandPolicy::default()
+            } else {
+                match self.decode_running_selected_port_argument(
+                    task,
+                    heap_scope,
+                    pending_request.as_ref(),
+                    options_argument,
+                    dreamvm_port::decode_owned_port_command_policy,
+                )? {
+                    Ok(policy) => policy,
+                    Err(
+                        ResidentPortCallError::NoProc
+                        | ResidentPortCallError::Badarg
+                        | ResidentPortCallError::Notsup,
+                    ) => {
+                        return self.finish_running_selected_port_error(
+                            task,
+                            heap_scope,
+                            &mut pending_request,
+                            "badopt",
+                        );
+                    }
+                    Err(ResidentPortCallError::SystemLimit) => {
+                        return Err(ResidentStatelessBifFailure::TerminalInstall);
+                    }
+                }
+            };
+            let target = task.interp.classify_direct_port_target_argument(
+                pending_request.as_ref(),
+                heap_scope,
+                target_argument,
+            )?;
+            let port = match target {
+                Some(dreamvm_interp::ResidentPortTarget::Port(port)) => port,
+                Some(dreamvm_interp::ResidentPortTarget::Registered(name)) => {
+                    let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                    let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
+                        return self.finish_running_selected_port_error(
+                            task,
+                            heap_scope,
+                            &mut pending_request,
+                            "badarg",
+                        );
+                    };
+                    port
+                }
+                None => {
+                    return self.finish_running_selected_port_error(
+                        task,
+                        heap_scope,
+                        &mut pending_request,
+                        "badarg",
+                    );
+                }
+            };
+            if let Some(home) = port_table
+                .selected_port_home(&port)
+                .or_else(|error| match error {
+                    dreamvm_port::PortIdentityError::Storage => Err(error),
+                    dreamvm_port::PortIdentityError::NonLocalPort
+                    | dreamvm_port::PortIdentityError::NonLocalPid
+                    | dreamvm_port::PortIdentityError::NonLocalRef => Ok(None),
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+            {
+                recipe = ResidentPortCallRecipe::BoundCommand {
+                    port,
+                    home,
+                    data_argument,
+                    policy,
+                };
+            } else {
+                resolved_non_home_command = Some((port, policy));
+            }
+        }
         // Bind the original table home before any source detachment. Local
         // callers use the same owner FIFO as callers on another scheduler.
         let home_target = match &recipe {
@@ -3134,81 +3226,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 data_argument,
                 options_argument,
             } => {
-                // erl_bif_port.c validates the complete options list before
-                // sig_lookup_port, force support, or the iodata traversal.
-                let policy = match self.decode_running_selected_port_argument(
-                    task,
-                    heap_scope,
-                    pending_request.as_ref(),
-                    options_argument,
-                    dreamvm_port::decode_owned_port_command_policy,
-                )? {
-                    Ok(policy) => policy,
-                    Err(
-                        ResidentPortCallError::NoProc
-                        | ResidentPortCallError::Badarg
-                        | ResidentPortCallError::Notsup,
-                    ) => {
-                        return self.finish_running_selected_port_error(
-                            task,
-                            heap_scope,
-                            &mut pending_request,
-                            "badopt",
-                        );
-                    }
-                    Err(ResidentPortCallError::SystemLimit) => {
-                        return Err(ResidentStatelessBifFailure::TerminalInstall);
-                    }
-                };
-                let target = task.interp.classify_direct_port_target_argument(
-                    pending_request.as_ref(),
-                    heap_scope,
-                    target_argument,
-                )?;
-                let port = match target {
-                    Some(dreamvm_interp::ResidentPortTarget::Port(port)) => port,
-                    Some(dreamvm_interp::ResidentPortTarget::Registered(name)) => {
-                        let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
-                        let Some(RegName::Port(port)) = self.services.whereis_name(&name) else {
-                            return self.finish_running_selected_port_error(
-                                task,
-                                heap_scope,
-                                &mut pending_request,
-                                "badarg",
-                            );
-                        };
-                        port
-                    }
-                    None => {
-                        return self.finish_running_selected_port_error(
-                            task,
-                            heap_scope,
-                            &mut pending_request,
-                            "badarg",
-                        );
-                    }
-                };
-                if let Some(home) = port_table
-                    .selected_port_home(&port)
-                    .or_else(|error| match error {
-                        dreamvm_port::PortIdentityError::Storage => Err(error),
-                        dreamvm_port::PortIdentityError::NonLocalPort
-                        | dreamvm_port::PortIdentityError::NonLocalPid
-                        | dreamvm_port::PortIdentityError::NonLocalRef => Ok(None),
-                    })
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                {
-                    return Ok(RunningSelectedPortSettlement::Retry {
-                        request: pending_request.take().restore_recipe(
-                            ResidentPortCallRecipe::BoundCommand {
-                                port,
-                                home,
-                                data_argument,
-                                policy,
-                            },
-                        ),
-                    });
-                }
+                let (port, policy) = resolved_non_home_command
+                    .expect("non-home command validated options and target before binding");
                 if !port_table.is_port_open(&port).unwrap_or(false) {
                     return self.finish_running_selected_port_error(
                         task,

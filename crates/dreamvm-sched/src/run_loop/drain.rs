@@ -7419,11 +7419,20 @@ impl Scheduler {
                 };
                 match self.io.port_table.classic_driver_delivery_route(port) {
                     Ok(Some(_)) => {
+                        let has_port_trace = self
+                            .env
+                            .vm_registries
+                            .active_port_trace_sessions
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            != 0;
                         let command = match self
                             .io
                             .port_table
-                            .prepare_classic_driver_command_owned(port, data.clone())
-                        {
+                            .prepare_classic_driver_command_owned_with_trace(
+                                port,
+                                data.clone(),
+                                has_port_trace,
+                            ) {
                             Ok(command) => command,
                             Err(Error::SystemLimit) => return Err(restore(data)),
                             Err(_error) if bang => {
@@ -7445,12 +7454,7 @@ impl Scheduler {
                         // its caller envelope, including truncated commands.
                         // Restore this exact prepared source to the Home head
                         // so queued In and input callbacks complete before driver entry.
-                        let needs_input = self
-                            .env
-                            .vm_registries
-                            .active_port_trace_sessions
-                            .load(std::sync::atomic::Ordering::Acquire)
-                            != 0
+                        let needs_input = has_port_trace
                             && (preparation.flat_receive_command_bytes().is_some()
                                 || preparation.outputv_receive_command().is_some())
                             && {
@@ -7537,44 +7541,55 @@ impl Scheduler {
                 }
             };
         }
-        match preparation.advance(64) {
-            Progress::Pending { .. } | Progress::Retry { .. } => return Err(retry!(preparation)),
-            Progress::Effect { .. } => {
-                use dreamvm_etf::{
-                    SelectedEtfDecodeEffect as Effect,
-                    SelectedEtfDecodeEffectResolution as Resolution,
-                };
-                let resolution = match preparation
-                    .effect()
-                    .expect("one original pending decode effect")
-                {
-                    Effect::Atom { atom, .. } => {
-                        if self.atom_table().intern(atom.as_str()).is_err() {
-                            return Err(retry!(preparation));
+        const HOME_CALLER_TAG_STEP_BUDGET: usize = 64;
+        const HOME_CALLER_TAG_BYTE_BUDGET: usize = 4_096;
+        let mut tag_ready = false;
+        for _ in 0..HOME_CALLER_TAG_STEP_BUDGET {
+            match preparation.advance(HOME_CALLER_TAG_BYTE_BUDGET) {
+                Progress::Retry { .. } => return Err(retry!(preparation)),
+                Progress::Pending { .. } => {}
+                Progress::Effect { .. } => {
+                    use dreamvm_etf::{
+                        SelectedEtfDecodeEffect as Effect,
+                        SelectedEtfDecodeEffectResolution as Resolution,
+                    };
+                    let resolution = match preparation
+                        .effect()
+                        .expect("one original pending decode effect")
+                    {
+                        Effect::Atom { atom, .. } => {
+                            if self.atom_table().intern(atom.as_str()).is_err() {
+                                return Err(retry!(preparation));
+                            }
+                            Resolution::Accepted
                         }
-                        Resolution::Accepted
-                    }
-                    Effect::Export {
-                        module,
-                        function,
-                        arity,
-                        ..
-                    } => {
-                        if let Some(exports) = self.kernel.state().export_lookup() {
-                            exports.stage_etf_export_entries(&[(
-                                module.clone(),
-                                function.clone(),
-                                *arity,
-                            )]);
+                        Effect::Export {
+                            module,
+                            function,
+                            arity,
+                            ..
+                        } => {
+                            if let Some(exports) = self.kernel.state().export_lookup() {
+                                exports.stage_etf_export_entries(&[(
+                                    module.clone(),
+                                    function.clone(),
+                                    *arity,
+                                )]);
+                            }
+                            Resolution::Accepted
                         }
-                        Resolution::Accepted
-                    }
-                    Effect::RecoverMagic { .. } => Resolution::Recovered(None),
-                };
-                preparation.resolve_effect(resolution);
-                return Err(retry!(preparation));
+                        Effect::RecoverMagic { .. } => Resolution::Recovered(None),
+                    };
+                    preparation.resolve_effect(resolution);
+                }
+                Progress::Ready { .. } => {
+                    tag_ready = true;
+                    break;
+                }
             }
-            Progress::Ready { .. } => {}
+        }
+        if !tag_ready {
+            return Err(retry!(preparation));
         }
         if preparation.prepare_payload().is_err() {
             return Err(retry!(preparation));

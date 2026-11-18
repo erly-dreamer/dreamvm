@@ -1057,6 +1057,23 @@ impl ProcessImpl {
         })
     }
 
+    /// Check whether a retained direct port argument is the immediate empty
+    /// list (`[]`) without opening a root-inventory detachment pass.
+    #[doc(hidden)]
+    pub fn is_direct_port_nil_argument(
+        &self,
+        request: &ResidentPortSettlementRequest,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        argument: usize,
+    ) -> Result<bool, ResidentStatelessBifFailure> {
+        let word = self.direct_port_argument_word(request, argument)?;
+        scope
+            .with_term_ref(word, |value| {
+                value.class() == Ok(dreamvm_term::LexicalTermClass::Nil)
+            })
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+    }
+
     /// Classify a retained port target after any earlier private BIF checks.
     /// The lexical read returns only a rootless identity, never a term view.
     #[doc(hidden)]

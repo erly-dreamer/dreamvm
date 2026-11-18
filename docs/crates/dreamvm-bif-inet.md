@@ -2370,11 +2370,14 @@ Canonical raw TCP output now retains its current caller notice in the same
 callback owner as the original driver alarm. Valid caller replacement and
 queue/busy admission share the existing history loan. Immediate replies are
 captured there and published after the Home loans end; old notices retire
-without fabricating a reply. Low-water and error callbacks finish the current
-notice, while revoked output workers cannot settle a replacement cohort.
-Payload and writer serialization stay in the original dormant worker.
-Its start message moves the same source and any native/UDP reply together,
-and a publication incident does not abandon already admitted output.
+without fabricating a reply. Uncontended nonblocking full writes and immediate
+preflight or write errors acquire the writer guard directly without boxing a
+waiter future and complete inline without spawning a continuation worker.
+Contended, partial, queued, or busy writes register their FIFO waiter position
+and hand off to the asynchronous continuation worker, where low-water and error
+callbacks finish the current notice while revoked output workers cannot settle
+a replacement cohort. A publication incident does not abandon already admitted
+output.
 The focused socket law qualifies stale reply/Drop across clear and replacement
 with exact new byte order and recipient. Busy callbacks now move their finite
 deadline into that same original multi-timer list. Preparation retains a real

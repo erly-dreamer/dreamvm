@@ -487,6 +487,23 @@ pub struct DecodedPortOutputVector {
 pub fn decode_owned_port_output_vector(
     source: OwnedTerm,
 ) -> Result<DecodedPortOutputVector, ResidentPortCallError> {
+    decode_owned_port_output_vector_inner(source, true)
+}
+
+/// Flatten qualified TCP `outputv` iodata without retaining binary range
+/// windows when no port-trace session is active.
+///
+/// # Errors
+/// Returns `badarg` for invalid iodata or `system_limit` on storage refusal.
+#[doc(hidden)]
+pub fn decode_owned_port_output_bytes(source: OwnedTerm) -> Result<Vec<u8>, ResidentPortCallError> {
+    decode_owned_port_output_vector_inner(source, false).map(|decoded| decoded.bytes)
+}
+
+fn decode_owned_port_output_vector_inner(
+    source: OwnedTerm,
+    retain_windows: bool,
+) -> Result<DecodedPortOutputVector, ResidentPortCallError> {
     use dreamvm_term::{
         OwnedTermBoundedVisitEvent as Event, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
         OwnedTermVisitCursorProgress as Progress, OwnedTermVisitCursorRejection as Rejection,
@@ -501,6 +518,7 @@ pub fn decode_owned_port_output_vector(
         bytes: Vec<u8>,
         windows: Vec<Window>,
         stack: Vec<u8>,
+        retain_windows: bool,
         complete: bool,
     }
     impl Visitor {
@@ -530,6 +548,9 @@ pub fn decode_owned_port_output_vector(
                 .try_reserve(bytes.len())
                 .map_err(|_| ResidentPortCallError::SystemLimit)?;
             self.bytes.extend_from_slice(bytes);
+            if !self.retain_windows {
+                return Ok(());
+            }
             let end = self.bytes.len();
             if retained.is_none()
                 && let Some(last) = self.windows.last_mut()
@@ -562,8 +583,9 @@ pub fn decode_owned_port_output_vector(
             if !self.allowed() || !range.bit_len().is_multiple_of(8) {
                 return Err(ResidentPortCallError::Badarg);
             }
-            let direct = byte_aligned && range.refc_info().is_some();
-            self.append(range.bytes(), direct.then(|| range.clone()))?;
+            let retained = (self.retain_windows && byte_aligned && range.refc_info().is_some())
+                .then(|| range.clone());
+            self.append(range.bytes(), retained)?;
             self.finish_value()?;
             Ok(true)
         }
@@ -600,6 +622,7 @@ pub fn decode_owned_port_output_vector(
         bytes: Vec::new(),
         windows: Vec::new(),
         stack: Vec::new(),
+        retain_windows,
         complete: false,
     };
     let mut cursor = OwnedTermVisitCursor::new(source);
@@ -623,6 +646,12 @@ pub fn decode_owned_port_output_vector(
     }
     if !visitor.complete || !visitor.stack.is_empty() {
         return Err(ResidentPortCallError::Badarg);
+    }
+    if !retain_windows {
+        return Ok(DecodedPortOutputVector {
+            bytes: visitor.bytes,
+            windows: Vec::new(),
+        });
     }
     // OTP's non-debug MAX_SYSIOVEC_IOVLEN uses the sign-bit boundary of
     // SysIOVec.iov_len: size_t on Unix, unsigned long on Windows.

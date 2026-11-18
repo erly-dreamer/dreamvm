@@ -5,18 +5,18 @@ pub(crate) use dreamvm_node_substrate::selected_port_home::{
 };
 use std::sync::Arc;
 
-type ClassicCallbackStart = (
-    dreamvm_bif_inet::PreparedClassicDriverCommand,
-    Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
-);
-
-/// The same dormant worker latch as selected OS port commands. Dropping an
-/// unpublished latch retires its owned source at the existing offlease owner.
-/// A failed start returns that same admitted command for contained retirement.
+/// Deferred classic driver callback latch. Dropping an unpublished latch
+/// retires its owned sources outside resident and heap loans without spawning
+/// a Tokio worker. Uncontended TCP writes complete inline in `commit` without
+/// allocating a channel or spawning an async continuation.
 pub(crate) struct PreparedClassicDatagramCallback {
-    start: Option<tokio::sync::oneshot::Sender<ClassicCallbackStart>>,
     command: Option<dreamvm_bif_inet::PreparedClassicDriverCommand>,
     notice: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    recipe: Option<Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>>,
+    activity: Option<Arc<dreamvm_resources::port_profile::PortActivityToken>>,
+    runtime: Option<tokio::runtime::Handle>,
+    home: Option<dreamvm_node_substrate::HostOpSender>,
+    port: Option<dreamvm_term::Port>,
 }
 
 impl PreparedClassicDatagramCallback {
@@ -24,24 +24,25 @@ impl PreparedClassicDatagramCallback {
     pub(crate) fn commit(mut self) {
         let mut command = self.command.take().expect("one original callback source");
         let mut notice = self.notice.take();
+        let recipe = self.recipe.take();
+        let activity = self.activity.take().expect("one original activity token");
+        let runtime = self.runtime.take().expect("one original runtime handle");
+        let home = self.home.take().expect("one original Home sender");
+        let port = self.port.take().expect("one original Port identity");
+
         command.admit_callback(&mut notice);
         // Admission captures effects without invoking notices. Their original
-        // offloan containment must not prevent the admitted worker starting.
+        // offloan containment must not prevent an async continuation starting.
         let mut first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             command.publish_callback_effects()
         }))
         .err();
-        if let Err((command, notice)) = self
-            .start
-            .take()
-            .expect("one original callback latch")
-            .send((command, notice))
-        {
-            for result in [
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(command))),
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(notice))),
-            ] {
-                if let Err(incident) = result {
+
+        macro_rules! record_incident {
+            ($effect:expr) => {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $effect))
+                {
                     if first.is_none() {
                         first = Some(incident);
                     } else if let Err(secondary) =
@@ -50,35 +51,85 @@ impl PreparedClassicDatagramCallback {
                         std::mem::forget(secondary);
                     }
                 }
-            }
+            };
         }
+
+        if command.completed_synchronously() {
+            record_incident!({
+                let _ = activity.activate();
+            });
+            record_incident!(drop(notice));
+            record_incident!(drop(command));
+            record_incident!(drop(recipe));
+            record_incident!(drop(activity));
+            record_incident!(drop(home));
+            record_incident!(drop(port));
+            record_incident!(drop(runtime));
+            if let Some(incident) = first {
+                std::panic::resume_unwind(incident);
+            }
+            return;
+        }
+
+        spawn_classic_driver_continuation(runtime, command, notice, recipe, activity, home, port);
         if let Some(incident) = first {
             std::panic::resume_unwind(incident);
         }
     }
 }
 
-/// All reply, activity, destination and source admission precedes this
-/// ordinary dormant worker. It never owns a resident or table authority.
-pub(crate) fn prepare_classic_datagram_callback(
-    preparation: ClassicDatagramPreparation,
-    notice: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+impl Drop for PreparedClassicDatagramCallback {
+    fn drop(&mut self) {
+        if self.command.is_none()
+            && self.notice.is_none()
+            && self.recipe.is_none()
+            && self.activity.is_none()
+        {
+            return;
+        }
+        let mut first = None;
+        macro_rules! retire {
+            ($field:expr) => {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop($field.take())))
+                {
+                    if first.is_none() {
+                        first = Some(incident);
+                    } else if let Err(secondary) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+                    {
+                        std::mem::forget(secondary);
+                    }
+                }
+            };
+        }
+        retire!(self.command);
+        retire!(self.notice);
+        retire!(self.recipe);
+        retire!(self.activity);
+        retire!(self.home);
+        retire!(self.port);
+        retire!(self.runtime);
+        if let Some(incident) = first
+            && !std::thread::panicking()
+        {
+            std::panic::resume_unwind(incident);
+        }
+    }
+}
+
+fn spawn_classic_driver_continuation(
+    runtime: tokio::runtime::Handle,
+    command: dreamvm_bif_inet::PreparedClassicDriverCommand,
+    mut notice: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    recipe: Option<Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>>,
     activity: Arc<dreamvm_resources::port_profile::PortActivityToken>,
-    runtime: &tokio::runtime::Handle,
     home: dreamvm_node_substrate::HostOpSender,
     port: dreamvm_term::Port,
-) -> PreparedClassicDatagramCallback {
-    let (command, recipe, publish) = preparation.into_parts();
-    assert_eq!(
-        notice.is_some(),
-        publish,
-        "the original valid tag has its admitted notice"
-    );
-    let (start, ready) = tokio::sync::oneshot::channel::<ClassicCallbackStart>();
+) {
     runtime.spawn(async move {
         use futures_util::FutureExt;
         let mut incident = None;
-        let mut notice = None;
         macro_rules! contained {
             ($effect:expr) => {
                 if let Err(payload) =
@@ -94,76 +145,73 @@ pub(crate) fn prepare_classic_datagram_callback(
                 }
             };
         }
-        if let Ok((command, admitted_notice)) = ready.await {
-            notice = admitted_notice;
-            let future = command.start_after_caller_admission().unwrap_or_else(|_| {
-                panic!("original payload preparation precedes worker admission")
-            });
-            contained!({
-                let _ = activity.activate();
-            });
-            match std::panic::AssertUnwindSafe(future).catch_unwind().await {
-                Ok(dreamvm_bif_inet::ClassicDriverCommandDisposition::Reply {
-                    result,
-                    close,
-                    emit_closed,
-                }) => {
-                    if let Some(notice) = notice.take() {
-                        contained!(notice.commit_inet_reply(result));
-                    }
-                    if close.is_some() || emit_closed {
-                        contained!(
-                            home.send(dreamvm_node_substrate::HostOp::ClassicDriverFailed(
-                                Box::new(dreamvm_node_substrate::ClassicDriverFailedOp {
-                                    port,
-                                    reason: close,
-                                    emit_closed,
-                                    closed_receipt: None,
-                                    closed_notice: None,
-                                })
-                            ))
-                        );
-                    }
+        let future = command
+            .start_after_caller_admission()
+            .unwrap_or_else(|_| panic!("original payload preparation precedes worker admission"));
+        contained!({
+            let _ = activity.activate();
+        });
+        match std::panic::AssertUnwindSafe(future).catch_unwind().await {
+            Ok(dreamvm_bif_inet::ClassicDriverCommandDisposition::Reply {
+                result,
+                close,
+                emit_closed,
+            }) => {
+                if let Some(notice) = notice.take() {
+                    contained!(notice.commit_inet_reply(result));
                 }
-                Ok(dreamvm_bif_inet::ClassicDriverCommandDisposition::ReplyAndContinue {
-                    result,
-                    continuation,
-                }) => {
-                    if let Some(notice) = notice.take() {
-                        contained!(notice.commit_inet_reply(result));
-                    }
-                    if let Err(payload) = std::panic::AssertUnwindSafe(continuation.finish())
-                        .catch_unwind()
-                        .await
-                    {
-                        if incident.is_none() {
-                            incident = Some(payload);
-                        } else {
-                            contained!(drop(payload));
-                        }
-                    }
-                }
-                Ok(dreamvm_bif_inet::ClassicDriverCommandDisposition::Fatal) => {
-                    // The table-home lane remains independent of a caller
-                    // or later controlling-owner replacement.
+                if close.is_some() || emit_closed {
                     contained!(
                         home.send(dreamvm_node_substrate::HostOp::ClassicDriverFailed(
                             Box::new(dreamvm_node_substrate::ClassicDriverFailedOp {
                                 port,
-                                reason: Some(erly_symbols::Atom::known("einval")),
-                                emit_closed: false,
+                                reason: close,
+                                emit_closed,
                                 closed_receipt: None,
                                 closed_notice: None,
                             })
                         ))
                     );
                 }
-                Err(payload) => {
+            }
+            Ok(dreamvm_bif_inet::ClassicDriverCommandDisposition::ReplyAndContinue {
+                result,
+                continuation,
+            }) => {
+                if let Some(notice) = notice.take() {
+                    contained!(notice.commit_inet_reply(result));
+                }
+                if let Err(payload) = std::panic::AssertUnwindSafe(continuation.finish())
+                    .catch_unwind()
+                    .await
+                {
                     if incident.is_none() {
                         incident = Some(payload);
                     } else {
                         contained!(drop(payload));
                     }
+                }
+            }
+            Ok(dreamvm_bif_inet::ClassicDriverCommandDisposition::Fatal) => {
+                // The table-home lane remains independent of a caller
+                // or later controlling-owner replacement.
+                contained!(
+                    home.send(dreamvm_node_substrate::HostOp::ClassicDriverFailed(
+                        Box::new(dreamvm_node_substrate::ClassicDriverFailedOp {
+                            port,
+                            reason: Some(erly_symbols::Atom::known("einval")),
+                            emit_closed: false,
+                            closed_receipt: None,
+                            closed_notice: None,
+                        })
+                    ))
+                );
+            }
+            Err(payload) => {
+                if incident.is_none() {
+                    incident = Some(payload);
+                } else {
+                    contained!(drop(payload));
                 }
             }
         }
@@ -176,10 +224,32 @@ pub(crate) fn prepare_classic_datagram_callback(
             std::panic::resume_unwind(payload);
         }
     });
+}
+
+/// All reply, activity, destination and source admission precedes this
+/// callback handle. It never owns a resident or table authority.
+pub(crate) fn prepare_classic_datagram_callback(
+    preparation: ClassicDatagramPreparation,
+    notice: Option<dreamvm_resources::socket_delivery::PreparedSocketNotice>,
+    activity: Arc<dreamvm_resources::port_profile::PortActivityToken>,
+    runtime: &tokio::runtime::Handle,
+    home: dreamvm_node_substrate::HostOpSender,
+    port: dreamvm_term::Port,
+) -> PreparedClassicDatagramCallback {
+    let (command, recipe, publish) = preparation.into_parts();
+    assert_eq!(
+        notice.is_some(),
+        publish,
+        "the original valid tag has its admitted notice"
+    );
     PreparedClassicDatagramCallback {
-        start: Some(start),
         command: Some(command),
         notice,
+        recipe,
+        activity: Some(activity),
+        runtime: Some(runtime.clone()),
+        home: Some(home),
+        port: Some(port),
     }
 }
 

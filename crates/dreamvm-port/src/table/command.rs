@@ -1084,6 +1084,21 @@ impl PortTable {
         port: &DreamPort,
         data: dreamvm_term::OwnedTerm,
     ) -> Result<dreamvm_bif_inet::PreparedClassicDriverCommand, crate::ResidentPortCallError> {
+        self.prepare_classic_driver_command_owned_with_trace(port, data, true)
+    }
+
+    /// Prepare the same classic driver command, skipping `outputv` window
+    /// retention when no port-trace session is active.
+    ///
+    /// # Errors
+    /// Returns semantic or storage refusal before any callback effect.
+    #[doc(hidden)]
+    pub fn prepare_classic_driver_command_owned_with_trace(
+        &self,
+        port: &DreamPort,
+        data: dreamvm_term::OwnedTerm,
+        retain_windows: bool,
+    ) -> Result<dreamvm_bif_inet::PreparedClassicDriverCommand, crate::ResidentPortCallError> {
         use crate::ResidentPortCallError as Error;
         let id = self.require_local_port(port).map_err(|_| Error::Badarg)?;
         let Some(ClassicPortSeat::Live { resource, .. }) = self.classic_ports.get(&id) else {
@@ -1095,10 +1110,24 @@ impl PortTable {
             dreamvm_bif_inet::prepare_classic_udp_command(resource, bytes)
                 .map(dreamvm_bif_inet::PreparedClassicDriverCommand::from)
                 .map_err(|_| Error::Badarg)
-        } else {
+        } else if retain_windows {
             let vector = crate::decode_owned_port_output_vector(data)?;
             let owner = resource.owner().ok_or(Error::Badarg)?;
             dreamvm_bif_inet::prepare_classic_tcp_command(&source, vector.bytes, vector.windows)
+                .map(|command| {
+                    command.with_driver_home(
+                        resource.delivery_registry(),
+                        owner,
+                        port.clone(),
+                        self.original_home(),
+                    )
+                })
+                .map(dreamvm_bif_inet::PreparedClassicDriverCommand::from)
+                .map_err(|_| Error::Badarg)
+        } else {
+            let bytes = crate::decode_owned_port_output_bytes(data)?;
+            let owner = resource.owner().ok_or(Error::Badarg)?;
+            dreamvm_bif_inet::prepare_classic_tcp_command_untraced(&source, bytes)
                 .map(|command| {
                     command.with_driver_home(
                         resource.delivery_registry(),

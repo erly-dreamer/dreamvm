@@ -97,7 +97,11 @@ impl ClassicDatagramPreparation {
             return Progress::Pending { work_charged: 0 };
         }
         if matches!(self.tag, CallerTagPreparation::Start) {
-            let Some(bytes) = self.command.caller_tag_bytes() else {
+            let Some(bytes) = self
+                .command
+                .caller_tag_bytes()
+                .filter(|bytes| !bytes.is_empty())
+            else {
                 self.tag = CallerTagPreparation::Ready {
                     recipe: None,
                     publish: false,

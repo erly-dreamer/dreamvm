@@ -16,7 +16,7 @@ type WriterLoan =
 pub(crate) struct PreparedClassicSocketSend {
     inner: SocketInner,
     data: Vec<u8>,
-    writer: WriterLoan,
+    writer: Option<WriterLoan>,
     timeout_zero: bool,
     timer: Option<(crate::classic_tcp_callback::PreparedClassicSendTimer, u64)>,
     admitted: Option<ClassicSocketSendAdmission>,
@@ -26,6 +26,7 @@ struct ClassicSocketSendAdmission {
     pending: Option<PendingSocketSend>,
     half: Option<tokio::sync::OwnedMutexGuard<Option<OwnedWriteHalf>>>,
     written: usize,
+    completed_inline: bool,
     error: Option<std::io::Error>,
     wake_terminal: bool,
     drain: PendingOutputDrain,
@@ -33,11 +34,10 @@ struct ClassicSocketSendAdmission {
 
 impl PreparedClassicSocketSend {
     pub(crate) fn prepare(inner: SocketInner, data: Vec<u8>, timeout_zero: bool) -> Self {
-        let writer = Box::pin(Arc::clone(&inner.write_half).lock_owned());
         Self {
             inner,
             data,
-            writer,
+            writer: None,
             timeout_zero,
             timer: None,
             admitted: None,
@@ -74,6 +74,7 @@ impl PreparedClassicSocketSend {
             pending: None,
             half: None,
             written: 0,
+            completed_inline: false,
             error: None,
             wake_terminal: false,
             drain: PendingOutputDrain::default(),
@@ -87,13 +88,28 @@ impl PreparedClassicSocketSend {
                 &mut self.timer,
                 &mut admission.drain,
             )?);
-            // This typed poll only registers the original Tokio FIFO mutex
-            // position. It does not poll an arbitrary callback or reactor.
-            let mut context = Context::from_waker(std::task::Waker::noop());
-            let Poll::Ready(half) = self.writer.as_mut().poll(&mut context) else {
-                return Ok(());
-            };
-            admission.half = Some(half);
+            // Fast-path uncontended FIFO mutex acquisition without boxing a
+            // LockOwned future. Only a contended mutex boxes and polls once to
+            // register the original Tokio FIFO waiter position.
+            match Arc::clone(&self.inner.write_half).try_lock_owned() {
+                Ok(half) => {
+                    admission.half = Some(half);
+                }
+                Err(_) => {
+                    let mut writer: WriterLoan =
+                        Box::pin(Arc::clone(&self.inner.write_half).lock_owned());
+                    let mut context = Context::from_waker(std::task::Waker::noop());
+                    match writer.as_mut().poll(&mut context) {
+                        Poll::Ready(half) => {
+                            admission.half = Some(half);
+                        }
+                        Poll::Pending => {
+                            self.writer = Some(writer);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             let pending = admission.pending.as_mut().expect("same admitted output");
             if pending.had_pending {
                 // tcp_sendv appends to an existing driver queue without a syscall.
@@ -111,6 +127,7 @@ impl PreparedClassicSocketSend {
             match result {
                 Ok(bytes) if bytes != 0 || self.data.is_empty() => {
                     admission.written = bytes;
+                    admission.completed_inline = bytes == self.data.len();
                     let (_, mut drain) = pending.written_deferred(bytes);
                     drain.retired_timer = admission.drain.retired_timer.take();
                     drain.timer_wake = admission.drain.timer_wake.take();
@@ -156,12 +173,27 @@ impl PreparedClassicSocketSend {
             }
         })();
         admission.error = ready.err();
-        if let Some(error) = admission.error.as_ref()
-            && let Some((_, result)) = admission.drain.reply.as_mut()
-        {
-            *result = Err(crate::classic_error::classic_error_atom(error));
+        if let Some(error) = admission.error.as_ref() {
+            if let Some((_, result)) = admission.drain.reply.as_mut() {
+                *result = Err(crate::classic_error::classic_error_atom(error));
+            }
+            if admission
+                .pending
+                .as_ref()
+                .is_none_or(|pending| matches!(pending.reply, ClassicSendReply::Immediate))
+            {
+                admission.completed_inline = true;
+            }
         }
         self.admitted = Some(admission);
+    }
+
+    pub(crate) fn completed_synchronously(&self) -> bool {
+        self.timer.is_none()
+            && self
+                .admitted
+                .as_ref()
+                .is_some_and(|admission| admission.completed_inline && !admission.wake_terminal)
     }
 
     pub(crate) fn publish_callback_effects(&mut self) {
@@ -286,8 +318,12 @@ impl PreparedClassicSocketSend {
             return Ok(false);
         }
         if admission.half.is_none() {
+            let writer = self
+                .writer
+                .as_mut()
+                .expect("contended writer loan registered its FIFO waiter");
             admission.half = Some(tokio::select! {
-                half = self.writer.as_mut() => half,
+                half = writer.as_mut() => half,
                 () = pending.cohort.cancelled() => return Ok(false),
                 () = socket_closed_signal(&self.inner) => return if pending.cohort.is_revoked() { Ok(false) } else { Err(socket_closed_error()) },
             });
@@ -968,5 +1004,85 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&bytes, b"ab");
+    }
+
+    #[tokio::test]
+    async fn uncontended_send_and_closed_error_complete_synchronously_without_writer_future() {
+        let (sender, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let state = socket(sender);
+        let inner = state.clone_inner();
+        let registry = Arc::new(
+            dreamvm_resources::socket_delivery::SocketDeliveryRegistry::new(
+                dreamvm_term::VmIdentityDomain::new(),
+            ),
+        );
+        let owner = registry.identity_domain().mint_pid(1, 0).unwrap();
+        let port = registry.identity_domain().mint_port(1).unwrap();
+
+        let mut command =
+            PreparedClassicSocketSend::prepare(inner.clone(), b"fast-inline".to_vec(), false);
+        assert!(command.writer.is_none());
+        let mut notice = Some(caller_notice(&registry, owner.clone(), port.clone(), 1));
+        command.admit_caller(&mut notice);
+        assert!(notice.is_none());
+        assert!(command.writer.is_none());
+        command.publish_callback_effects();
+        assert!(command.completed_synchronously());
+        drop(command);
+        assert!(inner.write_half.try_lock().is_ok());
+        assert_eq!(inner.stats.pending_output_bytes(), 0);
+        let delivered = registry.drain();
+        assert_eq!(delivered.len(), 1);
+        assert!(matches!(
+            delivered[0].message,
+            dreamvm_resources::socket_delivery::SocketMessage::InetReply { result: Ok(()), .. }
+        ));
+        let mut received = [0; 11];
+        tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&received, b"fast-inline");
+
+        // Contended mutex registers a FIFO waiter and stays asynchronous.
+        let held = Arc::clone(&inner.write_half).lock_owned().await;
+        let mut contended =
+            PreparedClassicSocketSend::prepare(inner.clone(), b"queued".to_vec(), false);
+        let mut notice = Some(caller_notice(&registry, owner.clone(), port.clone(), 2));
+        contended.admit_caller(&mut notice);
+        assert!(contended.writer.is_some());
+        contended.publish_callback_effects();
+        assert!(!contended.completed_synchronously());
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), contended.finish())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut queued = [0; 6];
+        tokio::time::timeout(Duration::from_secs(3), peer.read_exact(&mut queued))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&queued, b"queued");
+        let _ = registry.drain();
+
+        // Closed write half completes inline with immediate error reply.
+        let _ = inner.write_half.lock().await.take();
+        let mut closed =
+            PreparedClassicSocketSend::prepare(inner.clone(), b"after-close".to_vec(), false);
+        let mut notice = Some(caller_notice(&registry, owner, port, 3));
+        closed.admit_caller(&mut notice);
+        closed.publish_callback_effects();
+        assert!(closed.completed_synchronously());
+        drop(closed);
+        let delivered = registry.drain();
+        assert_eq!(delivered.len(), 1);
+        assert!(matches!(
+            delivered[0].message,
+            dreamvm_resources::socket_delivery::SocketMessage::InetReply {
+                result: Err(ref reason),
+                ..
+            } if reason.as_str() == "closed"
+        ));
     }
 }

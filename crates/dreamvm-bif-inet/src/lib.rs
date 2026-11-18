@@ -123,7 +123,7 @@ pub use classic_birth::{
 #[doc(hidden)]
 pub use classic_command::{
     ClassicDriverCommandDisposition, PreparedClassicDriverCommand, PreparedClassicTcpCommand,
-    prepare_classic_tcp_command,
+    prepare_classic_tcp_command, prepare_classic_tcp_command_untraced,
 };
 #[doc(hidden)]
 pub use classic_port::{
