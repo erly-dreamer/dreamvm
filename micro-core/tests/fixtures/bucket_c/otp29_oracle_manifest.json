@@ -1,0 +1,91 @@
+{
+  "otp_release": "29",
+  "erts_version": "17.0.5",
+  "modules": [
+    {
+      "module": "bucket_c_map_collisions",
+      "beam_file": "bucket_c_map_collisions.beam",
+      "beam_sha256": "86db14a2ffb8715202106d0a03ed6fa018ab8c557618ffc3e31ef441209715c0",
+      "results": {
+        "run_all/0": "#{bulk_vs_seq => {true,true,true,33,58,331,error},numeric_exact => {true,2,int_key,float_key,false,true,false,38,37,float_val,error},persistent_overwrite => {24,9999,9999,error,4900,48,48,49},promotion_demotion => {32,33,32,true,66,error}}",
+        "test_bulk_vs_sequential/0": "{true,true,true,33,58,331,error}",
+        "test_numeric_exact_keys/0": "{true,2,int_key,float_key,false,true,false,38,37,float_val,error}",
+        "test_hamt_promotion_and_demotion/0": "{32,33,32,true,66,error}",
+        "test_persistent_overwrite/0": "{24,9999,9999,error,4900,48,48,49}"
+      }
+    },
+    {
+      "module": "bucket_c_bitstring_bignum_cmp",
+      "beam_file": "bucket_c_bitstring_bignum_cmp.beam",
+      "beam_sha256": "b8a69e216fc3755400b8399be22ea31b1d514c71176c62a7d76e2b1c343bc28d",
+      "results": {
+        "run_all/0": "#{bignums => {true,false,true,true,true,3,-3,true,true},bitstrings => {true,false,139,127,120,64,3,true,true,true,false},signed_zero => {true,false,false,false,true,true,true,true,false,pos_zero,error,2}}",
+        "test_unaligned_bitstrings/0": "{true,false,139,127,120,64,3,true,true,true,false}",
+        "test_192bit_bignums/0": "{true,false,true,true,true,3,-3,true,true}",
+        "test_signed_zero/0": "{true,false,false,false,true,true,true,true,false,pos_zero,error,2}"
+      }
+    },
+    {
+      "module": "bucket_c_gc_vheap_hibernate",
+      "beam_file": "bucket_c_gc_vheap_hibernate.beam",
+      "beam_sha256": "99af2f3ce17333bd50ea5cfa68897faa0aca472ec04c818b1b5472dceec261ca",
+      "results": {
+        "run_all/0": "#{hibernate => {{erlang,hibernate,3},true,kept_arg},bin_vheap => true,max_heap => {killed,210,normal}}",
+        "test_max_heap_size/0": "{killed,210,normal}",
+        "test_bin_vheap_churn/0": "true",
+        "test_hibernate_compaction/0": "{{erlang,hibernate,3},true,kept_arg}"
+      }
+    },
+    {
+      "module": "bucket_c_alias_reply_priority",
+      "beam_file": "bucket_c_alias_reply_priority.beam",
+      "beam_sha256": "e2d0c2a69d881a0230332a6af876fa00bf02da07741ae738c0c32431131b6457",
+      "results": {
+        "run_all/0": "#{unalias => {true,false,after_sentinel,timeout},monitor_reply_demonitor => {reply_one,[],noproc},priority_ordering => [prio_msg,normal_1,normal_2],reply_once => {first_reply,sentinel}}",
+        "test_reply_alias_once/0": "{first_reply,sentinel}",
+        "test_priority_alias_ordering/0": "[prio_msg,normal_1,normal_2]",
+        "test_unalias/0": "{true,false,after_sentinel,timeout}",
+        "test_monitor_reply_demonitor/0": "{reply_one,[],noproc}"
+      }
+    },
+    {
+      "module": "bucket_c_signal_noproc_relink",
+      "beam_file": "bucket_c_signal_noproc_relink.beam",
+      "beam_sha256": "cc91d43497394a5aa5776c65e9ea3178a9e3501c96c39cbbd407bbdffe7bf91c",
+      "results": {
+        "run_all/0": "#{dead_link_notrap => noproc_with_stacktrace,dead_link_trap => noproc,dead_monitor => {noproc,true},relink => relink_boom}",
+        "test_dead_pid_monitor/0": "{noproc,true}",
+        "test_dead_pid_link_trapping/0": "noproc",
+        "test_dead_pid_link_untrapped/0": "noproc_with_stacktrace",
+        "test_relink_cancels_unlink/0": "relink_boom"
+      }
+    },
+    {
+      "module": "bucket_c_catch_y_scrub_gc",
+      "beam_file": "bucket_c_catch_y_scrub_gc.beam",
+      "beam_sha256": "64f68aad78417024727ea3c451f308cc4152f367aefc8fc03808fbdacd50ba0d",
+      "results": {
+        "run_all/0": "{true,caught_inner,legacy_caught}"
+      }
+    },
+    {
+      "module": "bucket_c_bs_size_bounds",
+      "beam_file": "bucket_c_bs_size_bounds.beam",
+      "beam_sha256": "ab97399c5a4effa57735862e0fdfda9934a8633c8a06491aebf3837e8b792f49",
+      "results": {
+        "run_all/0": "#{huge_big_bits => {error,system_limit},huge_i60_bin => {error,system_limit},huge_i60_bits => {error,system_limit},neg_bin => {error,badarg},neg_bits => {error,badarg},non_int_bits => {error,badarg},zero_bin => <<>>,zero_bits => <<>>}"
+      }
+    },
+    {
+      "module": "bucket_c_jit_i61_and_effects",
+      "beam_file": "bucket_c_jit_i61_and_effects.beam",
+      "beam_sha256": "c593d4a9a94fdbb3b1ae737560f1516b2aff9766b4c39076e1c50a3bb4c632c6",
+      "results": {
+        "run_all/0": "#{call_ext_once => {[42,21],[20,10],2},i61_promo => {true,true,true,true,true,true,true,true,true,true,true},pdict_send => {undefined,100,200,{pdict_val,200},second_msg,200,undefined}}",
+        "test_i61_promotion/0": "{true,true,true,true,true,true,true,true,true,true,true}",
+        "test_pdict_and_self_send/0": "{undefined,100,200,{pdict_val,200},second_msg,200,undefined}",
+        "test_call_ext_effect_once/0": "{[42,21],[20,10],2}"
+      }
+    }
+  ]
+}
