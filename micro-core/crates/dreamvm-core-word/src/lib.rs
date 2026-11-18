@@ -1,0 +1,654 @@
+#![forbid(unsafe_code)]
+
+//! # `dreamvm-core-word` (Layer 4)
+//!
+//! Canonical 64-bit tagged word (`RawWord`), 2-bit `SpaceId` (`Young`, `Old`, `Literal`,
+//! `Detached`), `HeaderWord` (`HeaderSubtag` `0x0..=0xF`, `ERR_SENTINEL_TAG = 0x7D`),
+//! `TAG_FORWARD` (`0b110`), `TAG_OVERFLOW` (`0b111`), invariant `'turn`-branded `BrandWord`,
+//! remote-node `NodeIdentityTable`, and Rust `1.100.0` Never-type (`!`) infallible helpers.
+
+use core::cmp::Ordering;
+use core::marker::PhantomData;
+use std::collections::HashMap;
+use std::sync::RwLock;
+
+// ============================================================================
+// Primary 3-Bit Tag & 2-Bit SpaceId (`MASTER-BLUEPRINT.md` §3.1–3.2)
+// ============================================================================
+
+pub const TAG_MASK: u64 = 0b111;
+pub const TAG_SMALL: u64 = 0b000;
+pub const TAG_IMM: u64 = 0b001;
+pub const TAG_CONS: u64 = 0b010;
+pub const TAG_TUPLE: u64 = 0b011;
+pub const TAG_BOXED: u64 = 0b100;
+pub const TAG_HEADER: u64 = 0b101;
+pub const TAG_FORWARD: u64 = 0b110;
+pub const TAG_OVERFLOW: u64 = 0b111;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PrimaryTag {
+    Small = 0b000,
+    Imm = 0b001,
+    Cons = 0b010,
+    Tuple = 0b011,
+    Boxed = 0b100,
+    Header = 0b101,
+    Forward = 0b110,
+    Overflow = 0b111,
+}
+
+pub const SPACE_MASK: usize = 0b11;
+pub const SPACE_YOUNG: usize = 0b00;
+pub const SPACE_OLD: usize = 0b01;
+pub const SPACE_LITERAL: usize = 0b10;
+pub const SPACE_DETACHED: usize = 0b11;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SpaceId {
+    Young = 0b00,
+    Old = 0b01,
+    Literal = 0b10,
+    Detached = 0b11,
+}
+
+impl SpaceId {
+    #[inline(always)]
+    pub const fn from_bits(bits: usize) -> Self {
+        match bits & SPACE_MASK {
+            0 => Self::Young,
+            1 => Self::Old,
+            2 => Self::Literal,
+            _ => Self::Detached,
+        }
+    }
+}
+
+// ============================================================================
+// Immediate Subtags (`bits 0..8`, with `bits 0..3 == TAG_IMM = 0b001`)
+// ============================================================================
+
+pub const IMM_BYTE_MASK: u64 = 0xFF;
+pub const IMM_NIL_TAG: u64 = 0x01;
+pub const IMM_EMPTY_TUPLE_TAG: u64 = 0x21;
+pub const IMM_NON_VALUE_TAG: u64 = 0x41;
+pub const IMM_CATCH_VAL_TAG: u64 = 0x61;
+
+pub const IMM_ATOM_TAG: u64 = 0x09;
+pub const IMM_PID_TAG: u64 = 0x11;
+pub const IMM_PORT_TAG: u64 = 0x19;
+
+pub const NIL_RAW: u64 = IMM_NIL_TAG;
+pub const EMPTY_TUPLE_RAW: u64 = IMM_EMPTY_TUPLE_TAG;
+pub const NON_VALUE_RAW: u64 = IMM_NON_VALUE_TAG;
+pub const CATCH_VAL_RAW: u64 = IMM_CATCH_VAL_TAG;
+
+pub const SMALL_MIN: i64 = -(1_i64 << 60);
+pub const SMALL_MAX: i64 = (1_i64 << 60) - 1;
+
+// Well-known bootstrap atom indices.
+pub const ATOM_OK: u32 = 1;
+pub const ATOM_ERROR: u32 = 2;
+pub const ATOM_TRUE: u32 = 3;
+pub const ATOM_FALSE: u32 = 4;
+pub const ATOM_DOWN: u32 = 5;
+pub const ATOM_PROCESS: u32 = 6;
+pub const ATOM_NORMAL: u32 = 7;
+pub const ATOM_TIMEOUT: u32 = 8;
+
+// ============================================================================
+// Canonical `HeaderWord` Subtags (`bits 0..7`, `ERR_SENTINEL_TAG = 0x7D`)
+// ============================================================================
+
+pub const HDR_SUBTAG_MASK: u64 = 0x7F;
+pub const HDR_TUPLE: u64 = TAG_HEADER; // (0x0 << 3) | TAG_HEADER = 0x05
+pub const HDR_KEY_TUPLE: u64 = (0x1 << 3) | TAG_HEADER; // 0x0D
+pub const HDR_FLATMAP: u64 = (0x2 << 3) | TAG_HEADER; // 0x15
+pub const HDR_HAMT_NODE: u64 = (0x3 << 3) | TAG_HEADER; // 0x1D
+pub const HDR_BIG_INT: u64 = (0x4 << 3) | TAG_HEADER; // 0x25
+pub const HDR_FLOAT: u64 = (0x5 << 3) | TAG_HEADER; // 0x2D
+pub const HDR_HEAP_BIN: u64 = (0x6 << 3) | TAG_HEADER; // 0x35
+pub const HDR_SUB_BIN: u64 = (0x7 << 3) | TAG_HEADER; // 0x3D
+pub const HDR_REFC_BIN: u64 = (0x8 << 3) | TAG_HEADER; // 0x45
+pub const HDR_MATCH_CTX: u64 = (0x9 << 3) | TAG_HEADER; // 0x4D
+pub const HDR_CLOSURE: u64 = (0xA << 3) | TAG_HEADER; // 0x55
+pub const HDR_COLD_HANDLE: u64 = (0xB << 3) | TAG_HEADER; // 0x5D
+pub const HDR_NATIVE_REC: u64 = (0xC << 3) | TAG_HEADER; // 0x65
+pub const HDR_LOCAL_REF: u64 = (0xD << 3) | TAG_HEADER; // 0x6D
+pub const HDR_EXTERNAL_ID: u64 = (0xE << 3) | TAG_HEADER; // 0x75
+
+/// Register-only `BifRet<'call>` error sentinel (`0x7D`, `bit 7 = 0`).
+/// Never stored in heap slots; tested via a single `cmp al, 0x7d`.
+pub const ERR_SENTINEL_TAG: u64 = (0xF << 3) | TAG_HEADER; // 0x7D
+
+// KeyTuple / FlatMap flags (`bits 7..15` of `HeaderWord`).
+pub const KEY_TUPLE_FLAG_ALL_ATOMS: u8 = 1 << 0;
+pub const KEY_TUPLE_FLAG_SORTED_CANON: u8 = 1 << 1;
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HeaderSubtag {
+    Tuple = 0x0,
+    KeyTuple = 0x1,
+    FlatMap = 0x2,
+    HamtNode = 0x3,
+    BigInt = 0x4,
+    Float = 0x5,
+    HeapBin = 0x6,
+    SubBin = 0x7,
+    RefcBin = 0x8,
+    MatchCtx = 0x9,
+    Closure = 0xA,
+    ColdHandle = 0xB,
+    NativeRecord = 0xC,
+    LocalRef = 0xD,
+    ExternalId = 0xE,
+    ErrSentinel = 0xF,
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HeaderWord(pub u64);
+
+impl HeaderWord {
+    #[inline(always)]
+    pub const fn new(subtag: HeaderSubtag, flags: u8, payload: u64) -> Self {
+        Self((payload << 15) | ((flags as u64) << 7) | ((subtag as u64) << 3) | TAG_HEADER)
+    }
+
+    #[inline(always)]
+    pub const fn subtag_raw(self) -> u64 {
+        self.0 & HDR_SUBTAG_MASK
+    }
+
+    #[inline(always)]
+    pub const fn flags(self) -> u8 {
+        ((self.0 >> 7) & 0xFF) as u8
+    }
+
+    #[inline(always)]
+    pub const fn payload(self) -> usize {
+        (self.0 >> 15) as usize
+    }
+}
+
+// ============================================================================
+// 64-Bit `RawWord` & `'turn`-Branded `BrandWord`
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(transparent)]
+pub struct RawWord(pub u64);
+
+impl RawWord {
+    pub const NIL: Self = Self(NIL_RAW);
+    pub const EMPTY_TUPLE: Self = Self(EMPTY_TUPLE_RAW);
+    pub const NON_VALUE: Self = Self(NON_VALUE_RAW);
+    pub const CATCH_VAL: Self = Self(CATCH_VAL_RAW);
+
+    #[inline(always)]
+    pub const fn small(val: i64) -> Self {
+        Self(((val as u64) << 3) | TAG_SMALL)
+    }
+
+    #[inline(always)]
+    pub const fn try_from_i64(val: i64) -> Option<Self> {
+        if val >= SMALL_MIN && val <= SMALL_MAX {
+            Some(Self::small(val))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub const fn as_small(self) -> Option<i64> {
+        if (self.0 & TAG_MASK) == TAG_SMALL {
+            Some((self.0 as i64) >> 3)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub const fn atom(index: u32) -> Self {
+        Self(((index as u64) << 8) | IMM_ATOM_TAG)
+    }
+
+    #[inline(always)]
+    pub const fn as_atom(self) -> Option<u32> {
+        if (self.0 & IMM_BYTE_MASK) == IMM_ATOM_TAG {
+            Some((self.0 >> 8) as u32)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_atom(self) -> bool {
+        (self.0 & IMM_BYTE_MASK) == IMM_ATOM_TAG
+    }
+
+    #[inline(always)]
+    pub const fn pid(local_id: u32, generation: u16) -> Self {
+        Self::local_pid(0, generation & 0x3FFF, local_id)
+    }
+
+    #[inline(always)]
+    pub const fn local_pid(sched_home: u16, generation: u16, local_id: u32) -> Self {
+        Self(
+            (((sched_home as u64) & 0x3FF) << 54)
+                | (((generation as u64) & 0x3FFF) << 40)
+                | ((local_id as u64) << 8)
+                | IMM_PID_TAG,
+        )
+    }
+
+    #[inline(always)]
+    pub const fn as_pid(self) -> Option<(u16, u16, u32)> {
+        if (self.0 & IMM_BYTE_MASK) == IMM_PID_TAG {
+            let local_id = ((self.0 >> 8) & 0xFFFF_FFFF) as u32;
+            let generation = ((self.0 >> 40) & 0x3FFF) as u16;
+            let sched_home = ((self.0 >> 54) & 0x3FF) as u16;
+            Some((sched_home, generation, local_id))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub const fn port(local_id: u32, generation: u16) -> Self {
+        Self((((generation as u64) & 0x3FFF) << 40) | ((local_id as u64) << 8) | IMM_PORT_TAG)
+    }
+
+    #[inline(always)]
+    pub const fn as_port(self) -> Option<(u32, u16)> {
+        if (self.0 & IMM_BYTE_MASK) == IMM_PORT_TAG {
+            let local_id = ((self.0 >> 8) & 0xFFFF_FFFF) as u32;
+            let generation = ((self.0 >> 40) & 0x3FFF) as u16;
+            Some((local_id, generation))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub const fn nil() -> Self {
+        Self(NIL_RAW)
+    }
+
+    #[inline(always)]
+    pub const fn is_nil(self) -> bool {
+        self.0 == NIL_RAW
+    }
+
+    #[inline(always)]
+    pub const fn is_non_value(self) -> bool {
+        self.0 == NON_VALUE_RAW
+    }
+
+    #[inline(always)]
+    pub const fn tag(self) -> u64 {
+        self.0 & TAG_MASK
+    }
+
+    #[inline(always)]
+    pub const fn primary_tag(self) -> PrimaryTag {
+        match self.0 & TAG_MASK {
+            0 => PrimaryTag::Small,
+            1 => PrimaryTag::Imm,
+            2 => PrimaryTag::Cons,
+            3 => PrimaryTag::Tuple,
+            4 => PrimaryTag::Boxed,
+            5 => PrimaryTag::Header,
+            6 => PrimaryTag::Forward,
+            _ => PrimaryTag::Overflow,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_direct_ptr(self) -> bool {
+        matches!(self.0 & TAG_MASK, TAG_CONS | TAG_TUPLE | TAG_BOXED)
+    }
+
+    #[inline(always)]
+    pub const fn direct(tag: u64, space: usize, word_idx: usize) -> Self {
+        Self(((word_idx as u64) << 5) | (((space & SPACE_MASK) as u64) << 3) | (tag & TAG_MASK))
+    }
+
+    #[inline(always)]
+    pub const fn ptr_space(self) -> usize {
+        ((self.0 >> 3) as usize) & SPACE_MASK
+    }
+
+    #[inline(always)]
+    pub const fn ptr_space_id(self) -> SpaceId {
+        SpaceId::from_bits(self.ptr_space())
+    }
+
+    #[inline(always)]
+    pub const fn ptr_index(self) -> usize {
+        (self.0 >> 5) as usize
+    }
+
+    /// 1-word GC forwarding pointer (`TAG_FORWARD = 0b110`), checkable in 1 insn `(w & 7) == 6`.
+    #[inline(always)]
+    pub const fn forward(dst_space: usize, dst_word_idx: usize) -> Self {
+        Self(((dst_word_idx as u64) << 5) | (((dst_space & SPACE_MASK) as u64) << 3) | TAG_FORWARD)
+    }
+
+    #[inline(always)]
+    pub const fn as_forward(self) -> Option<(usize, usize)> {
+        if (self.0 & TAG_MASK) == TAG_FORWARD {
+            let space = ((self.0 >> 3) as usize) & SPACE_MASK;
+            let idx = (self.0 >> 5) as usize;
+            Some((space, idx))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub const fn overflow_ref(orig_ptr_tag: u64, overflow_word_idx: usize) -> Self {
+        Self(((overflow_word_idx as u64) << 6) | ((orig_ptr_tag & TAG_MASK) << 3) | TAG_OVERFLOW)
+    }
+
+    #[inline(always)]
+    pub const fn as_overflow_ref(self) -> Option<(u64, usize)> {
+        if (self.0 & TAG_MASK) == TAG_OVERFLOW {
+            let orig_tag = (self.0 >> 3) & TAG_MASK;
+            let idx = (self.0 >> 6) as usize;
+            Some((orig_tag, idx))
+        } else {
+            None
+        }
+    }
+
+    // --- Canonical HeaderWord constructors ---
+
+    #[inline(always)]
+    pub const fn tuple_header(arity: usize) -> Self {
+        Self(HeaderWord::new(HeaderSubtag::Tuple, 0, arity as u64).0)
+    }
+
+    #[inline(always)]
+    pub const fn key_tuple_header(arity: usize, flags: u8) -> Self {
+        Self(HeaderWord::new(HeaderSubtag::KeyTuple, flags, arity as u64).0)
+    }
+
+    #[inline(always)]
+    pub const fn flatmap_header(arity: usize, flags: u8) -> Self {
+        Self(HeaderWord::new(HeaderSubtag::FlatMap, flags, arity as u64).0)
+    }
+
+    #[inline(always)]
+    pub const fn heap_bin_header(byte_len: usize) -> Self {
+        Self(HeaderWord::new(HeaderSubtag::HeapBin, 0, byte_len as u64).0)
+    }
+
+    #[inline(always)]
+    pub const fn refc_bin_header(byte_len: usize) -> Self {
+        Self(HeaderWord::new(HeaderSubtag::RefcBin, 0, byte_len as u64).0)
+    }
+
+    #[inline(always)]
+    pub const fn sub_bin_header(bit_len_rem: u8, bit_off_rem: u8) -> Self {
+        let flags = ((bit_off_rem & 7) << 3) | (bit_len_rem & 7);
+        Self(HeaderWord::new(HeaderSubtag::SubBin, flags, 0).0)
+    }
+
+    #[inline(always)]
+    pub const fn sub_bin_rem_bits(hdr: u64) -> (u8, u8) {
+        let flags = ((hdr >> 7) & 0xFF) as u8;
+        (flags & 7, (flags >> 3) & 7)
+    }
+
+    #[inline(always)]
+    pub const fn float_header() -> Self {
+        Self(HeaderWord::new(HeaderSubtag::Float, 0, 0).0)
+    }
+
+    #[inline(always)]
+    pub const fn match_ctx_header() -> Self {
+        Self(HeaderWord::new(HeaderSubtag::MatchCtx, 0, 0).0)
+    }
+
+    /// 32-way bitmap-compressed HAMT node (`kind = 0` in `bit 7`, `count_hint` in `bits 9..32`,
+    /// `bitmap: u32` in `bits 32..64`).
+    #[inline(always)]
+    pub const fn hamt_bitmap_header(count_hint: u32, bitmap: u32) -> Self {
+        Self(((bitmap as u64) << 32) | (((count_hint as u64) & 0x7F_FFFF) << 9) | HDR_HAMT_NODE)
+    }
+
+    #[inline(always)]
+    pub const fn hamt_collision_header(len: usize) -> Self {
+        Self((((len as u64) & 0x7F_FFFF) << 9) | (1 << 7) | HDR_HAMT_NODE)
+    }
+
+    #[inline(always)]
+    pub const fn is_hamt_collision(hdr: u64) -> bool {
+        (hdr & HDR_SUBTAG_MASK) == HDR_HAMT_NODE && ((hdr >> 7) & 1) == 1
+    }
+
+    #[inline(always)]
+    pub const fn hamt_bitmap(hdr: u64) -> u32 {
+        (hdr >> 32) as u32
+    }
+
+    #[inline(always)]
+    pub const fn hamt_child_len(hdr: u64) -> usize {
+        if ((hdr >> 7) & 1) == 1 {
+            ((hdr >> 9) & 0x7F_FFFF) as usize
+        } else {
+            ((hdr >> 32) as u32).count_ones() as usize
+        }
+    }
+
+    #[inline(always)]
+    pub const fn header_payload(hdr: u64) -> usize {
+        (hdr >> 15) as usize
+    }
+
+    /// Fast deterministic 32-bit `phash2`-style avalanche mix for immediate/small keys.
+    #[inline(always)]
+    pub const fn phash2_mix32(self) -> u32 {
+        let mut z = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (z ^ (z >> 31)) as u32
+    }
+
+    /// Canonical immediate/small key ordering (`Small < Atom < Port < Pid < EmptyTuple < Nil`).
+    /// For two atoms, `(idx << 8) | 0x09` is strictly monotonic in `idx` (`a.0.cmp(&b.0)`).
+    #[inline(always)]
+    pub fn immediate_key_cmp(self, other: Self) -> Ordering {
+        if self.0 == other.0 {
+            return Ordering::Equal;
+        }
+        match (self.as_small(), other.as_small()) {
+            (Some(a), Some(b)) => return a.cmp(&b),
+            (Some(_), None) => return Ordering::Less,
+            (None, Some(_)) => return Ordering::Greater,
+            (None, None) => {}
+        }
+        let rank = |w: u64| -> u8 {
+            match w & IMM_BYTE_MASK {
+                IMM_ATOM_TAG => 1,
+                IMM_PORT_TAG => 2,
+                IMM_PID_TAG => 3,
+                IMM_EMPTY_TUPLE_TAG => 4,
+                IMM_NIL_TAG => 5,
+                _ => 6,
+            }
+        };
+        rank(self.0)
+            .cmp(&rank(other.0))
+            .then_with(|| self.0.cmp(&other.0))
+    }
+}
+
+/// Lifetime-branded word valid within an open `'turn` scope (`TurnRead<'_, 'turn>`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(transparent)]
+pub struct BrandWord<'turn> {
+    raw: RawWord,
+    _brand: PhantomData<fn(&'turn ()) -> &'turn ()>,
+}
+
+impl<'turn> BrandWord<'turn> {
+    #[inline(always)]
+    pub const fn from_raw_unchecked_brand(raw: RawWord) -> Self {
+        Self {
+            raw,
+            _brand: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn raw(self) -> RawWord {
+        self.raw
+    }
+
+    #[inline(always)]
+    pub const fn small(val: i64) -> Self {
+        Self::from_raw_unchecked_brand(RawWord::small(val))
+    }
+
+    #[inline(always)]
+    pub const fn atom(index: u32) -> Self {
+        Self::from_raw_unchecked_brand(RawWord::atom(index))
+    }
+
+    #[inline(always)]
+    pub const fn pid(local_id: u32, generation: u16) -> Self {
+        Self::from_raw_unchecked_brand(RawWord::pid(local_id, generation))
+    }
+
+    #[inline(always)]
+    pub const fn nil() -> Self {
+        Self::from_raw_unchecked_brand(RawWord::nil())
+    }
+
+    #[inline(always)]
+    pub const fn as_small(self) -> Option<i64> {
+        self.raw.as_small()
+    }
+
+    #[inline(always)]
+    pub const fn as_atom(self) -> Option<u32> {
+        self.raw.as_atom()
+    }
+}
+
+// ============================================================================
+// Rust `1.100.0` First-Class Never Type (`!`) Helpers & Remote Node Interning
+// ============================================================================
+
+/// Unwraps an infallible `Result<T, !>` using Rust `1.100.0`'s stabilized `!` coercion.
+#[inline(always)]
+pub fn unwrap_infallible<T>(res: Result<T, !>) -> T {
+    match res {
+        Ok(val) => val,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodeSlot(pub u32);
+
+/// Append-only VM-global intern table mapping remote `(node_name, creation)` pairs
+/// to compact `u32` `NodeSlot`s for `DirectBoxed` `HDR_EXTERNAL_ID` words (`0` `ColdSlot`s).
+#[derive(Default)]
+pub struct NodeIdentityTable {
+    inner: RwLock<NodeTableInner>,
+}
+
+#[derive(Default)]
+struct NodeTableInner {
+    entries: Vec<(String, u32)>,
+    index: HashMap<(String, u32), u32>,
+}
+
+impl NodeIdentityTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn intern(&self, node_name: &str, creation: u32) -> NodeSlot {
+        let key = (node_name.to_owned(), creation);
+        if let Some(&slot) = self.inner.read().unwrap().index.get(&key) {
+            return NodeSlot(slot);
+        }
+        let mut guard = self.inner.write().unwrap();
+        if let Some(&slot) = guard.index.get(&key) {
+            return NodeSlot(slot);
+        }
+        let slot = guard.entries.len() as u32;
+        guard.entries.push(key.clone());
+        guard.index.insert(key, slot);
+        NodeSlot(slot)
+    }
+
+    pub fn resolve(&self, slot: NodeSlot) -> Option<(String, u32)> {
+        self.inner
+            .read()
+            .unwrap()
+            .entries
+            .get(slot.0 as usize)
+            .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_word_space_header_and_never_type_roundtrips() {
+        for v in [0i64, 1, -1, 42, SMALL_MIN, SMALL_MAX] {
+            let w = RawWord::try_from_i64(v).unwrap();
+            assert_eq!(w.as_small(), Some(v));
+            assert_eq!(w.primary_tag(), PrimaryTag::Small);
+        }
+        assert!(RawWord::try_from_i64(SMALL_MAX + 1).is_none());
+
+        let a = RawWord::atom(0xDEAD_BEEF);
+        assert_eq!(a.as_atom(), Some(0xDEAD_BEEF));
+
+        let p = RawWord::local_pid(7, 123, 99_999);
+        assert_eq!(p.as_pid(), Some((7, 123, 99_999)));
+
+        for (space, expected_id) in [
+            (SPACE_YOUNG, SpaceId::Young),
+            (SPACE_OLD, SpaceId::Old),
+            (SPACE_LITERAL, SpaceId::Literal),
+            (SPACE_DETACHED, SpaceId::Detached),
+        ] {
+            let ptr = RawWord::direct(TAG_BOXED, space, 4096);
+            assert!(ptr.is_direct_ptr());
+            assert_eq!(ptr.ptr_space(), space);
+            assert_eq!(ptr.ptr_space_id(), expected_id);
+            assert_eq!(ptr.ptr_index(), 4096);
+        }
+
+        let fwd = RawWord::forward(SPACE_OLD, 16_384);
+        assert_eq!(fwd.as_forward(), Some((SPACE_OLD, 16_384)));
+
+        let ov = RawWord::overflow_ref(TAG_CONS, 77);
+        assert_eq!(ov.as_overflow_ref(), Some((TAG_CONS, 77)));
+
+        let hdr = HeaderWord::new(HeaderSubtag::KeyTuple, KEY_TUPLE_FLAG_ALL_ATOMS, 12);
+        assert_eq!(hdr.subtag_raw(), HDR_KEY_TUPLE);
+        assert_eq!(hdr.flags(), KEY_TUPLE_FLAG_ALL_ATOMS);
+        assert_eq!(hdr.payload(), 12);
+
+        let infallible: Result<RawWord, !> = Ok(RawWord::small(100));
+        assert_eq!(unwrap_infallible(infallible), RawWord::small(100));
+
+        let nodes = NodeIdentityTable::new();
+        let s1 = nodes.intern("peer@host", 3);
+        let s2 = nodes.intern("peer@host", 3);
+        assert_eq!(s1, s2);
+        assert_eq!(nodes.resolve(s1), Some(("peer@host".to_owned(), 3)));
+    }
+}
