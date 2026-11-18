@@ -1,0 +1,24 @@
+[package]
+name = "dreamvm-core-code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "64-bit bytecode instruction stream, inline-cache descriptors, BEAM loader, and transactional code server"
+
+[dependencies]
+dreamvm-core-word = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-bif = { workspace = true }
+erly-symbols = { workspace = true }
+erly-etf = { workspace = true }
+erly-beam-format = { workspace = true }
+erly-beam-disasm = { workspace = true }
+flate2 = { workspace = true }
+
+[dev-dependencies]
+toml = { workspace = true }
+
+[lints]
+workspace = true

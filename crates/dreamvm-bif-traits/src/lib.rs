@@ -19,6 +19,20 @@ mod nif_resource_callback;
 pub mod scheduler_thread;
 mod selected;
 mod term_document;
+#[doc(hidden)]
+pub mod v2_bridge;
+
+/// Hidden Micro-Core v2 BIF ABI re-export for `#[bif]` expansions in crates that
+/// depend on `dreamvm-bif-traits` without naming `dreamvm-core-bif` directly.
+#[doc(hidden)]
+pub use dreamvm_core_bif as core_bif;
+
+/// Hidden lexical v1-over-`BifCtx` compatibility shim re-exports for BIF re-hosting.
+#[doc(hidden)]
+pub mod compat_v1 {
+    pub use dreamvm_core_bif::compat_v1_shim::*;
+    pub use dreamvm_core_word::RawWord;
+}
 
 pub use cost::{
     BIF_COST_LIST_CELL_LIMIT, BifCostMetadata, BifCostPole, BifSchedule, BifVisibility,

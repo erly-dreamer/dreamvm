@@ -136,6 +136,8 @@ jobs:
         run: |
           cargo +nightly-2026-11-09 miri test -p dreamvm-alloc --lib \
             --test origin_allocator_uninstalled
+          cargo +nightly-2026-11-09 miri test -p dreamvm-core-heap --lib \
+            --test origin_accounting --test oom_and_drop_containment
         working-directory: ${{ github.workspace }}
 
   # The safe RegionSet owner retains ADR 0049 holder and semantic contracts.

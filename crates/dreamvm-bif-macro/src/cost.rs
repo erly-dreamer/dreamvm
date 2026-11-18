@@ -105,6 +105,32 @@ impl CostExpr {
         !matches!(self, CostExpr::Literal(_) | CostExpr::Path(_))
     }
 
+    /// Validate that every `len(argN)` leaf falls within `1..=arity`.
+    pub(crate) fn validate_arity_bounds(&self, arity: usize) -> syn::Result<()> {
+        match self {
+            CostExpr::Literal(_) | CostExpr::Path(_) => Ok(()),
+            CostExpr::Len(idx) => {
+                if *idx == 0 || *idx > arity {
+                    Err(syn::Error::new(
+                        Span::call_site(),
+                        format!(
+                            "cost DSL `len(arg{idx})` is out of range: the BIF has {arity} parameter(s) (1-indexed)",
+                        ),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            CostExpr::Add(l, r)
+            | CostExpr::Sub(l, r)
+            | CostExpr::Mul(l, r)
+            | CostExpr::Div(l, r) => {
+                l.validate_arity_bounds(arity)?;
+                r.validate_arity_bounds(arity)
+            }
+        }
+    }
+
     fn lower_selected(&self, arity: usize) -> syn::Result<TokenStream2> {
         match self {
             CostExpr::Literal(n) => {

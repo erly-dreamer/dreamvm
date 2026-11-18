@@ -1302,6 +1302,9 @@ dependencies = [
 name = "dreamvm-bif-traits"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-error",
  "dreamvm-term",
  "dreamvm-trace",
@@ -1460,6 +1463,32 @@ dependencies = [
  "thiserror",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "dreamvm-core-bif"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "erly-term-hash",
+ "flate2",
+ "inventory",
+ "libm",
+]
+
+[[package]]
+name = "dreamvm-core-heap"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-word",
+]
+
+[[package]]
+name = "dreamvm-core-word"
+version = "0.8.0-dev"
+dependencies = [
+ "erly-symbols",
 ]
 
 [[package]]
@@ -4563,6 +4592,7 @@ dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-code-server",
+ "dreamvm-core-bif",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-nif",

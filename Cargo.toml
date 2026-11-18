@@ -108,6 +108,14 @@ members = [
     # Compat crates, exempt from the layer map like the other proc-macro crates.
     "crates/dreamvm-rustler-macros",
     "crates/dreamvm-rustler-shim",
+    # Graduated Next-Gen Micro-Core crates (Layers 4..8).
+    "crates/dreamvm-core-word",
+    "crates/dreamvm-core-heap",
+    "crates/dreamvm-core-bif",
+    "crates/dreamvm-core-code",
+    "crates/dreamvm-core-actor",
+    "crates/dreamvm-core-exec",
+    "crates/dreamvm-core-jit",
     # Runtime, binary, test-infrastructure, and build-time crates live in
     # `crates/`; application examples can be workspace members under
     # `examples/` for test ownership. Each runtime crate must also appear in
@@ -139,6 +147,12 @@ homepage = "https://github.com/dreamvm/dreamvm"
 rust-version = "1.100"
 
 [workspace.dependencies]
+dreamvm-core-word = { path = "crates/dreamvm-core-word", version = "0.8.0-dev" }
+dreamvm-core-heap = { path = "crates/dreamvm-core-heap", version = "0.8.0-dev" }
+dreamvm-core-bif = { path = "crates/dreamvm-core-bif", version = "0.8.0-dev" }
+dreamvm-core-code = { path = "crates/dreamvm-core-code", version = "0.8.0-dev" }
+dreamvm-core-actor = { path = "crates/dreamvm-core-actor", version = "0.8.0-dev" }
+dreamvm-core-exec = { path = "crates/dreamvm-core-exec", version = "0.8.0-dev" }
 # erly foundation crates consumed via path dependency. DREAM v0.1
 # consumes the pre-concurrency foundation tier only; later milestones
 # add the runtime-tier crates per `~/projects/dreamvm-docs/erly-consumption-map/`.

@@ -19,6 +19,7 @@ dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-core-bif = { workspace = true }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 # `init!` registers a module-keyed `ModuleNifInterception` so the wrapper's
@@ -50,6 +51,7 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-nif = { path = "../dreamvm-nif" }
+dreamvm-core-bif = { workspace = true }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-sched = { path = "../dreamvm-sched" }

@@ -455,8 +455,14 @@ fn extract_production_wants_process_bifs(source: &str) -> Result<(MfaSet, MfaSet
     Ok((production, selected))
 }
 
-/// Match the proc macro's selected process-callback classification exactly.
+/// Match the proc macro's selected and v2 process-callback classifications.
 fn has_selected_process_signature(function: &syn::ItemFn) -> bool {
+    has_v1_selected_process_signature(function)
+        || has_v2_compat_process_signature(function)
+        || has_v2_core_env_signature(function)
+}
+
+fn has_v1_selected_process_signature(function: &syn::ItemFn) -> bool {
     let mut inputs = function.sig.inputs.iter();
     let Some(syn::FnArg::Typed(caller)) = inputs.next() else {
         return false;
@@ -502,6 +508,101 @@ fn has_selected_process_signature(function: &syn::ItemFn) -> bool {
         return false;
     };
     type_path_ends_with(output, "NativeOutcome")
+}
+
+fn has_v2_compat_process_signature(function: &syn::ItemFn) -> bool {
+    let mut inputs = function.sig.inputs.iter();
+    let Some(syn::FnArg::Typed(caller)) = inputs.next() else {
+        return false;
+    };
+    let caller_ok = type_path_ends_with(&caller.ty, "RawWord")
+        || matches!(
+            caller.ty.as_ref(),
+            syn::Type::Reference(r)
+                if r.mutability.is_none()
+                    && (type_path_ends_with(&r.elem, "Pid")
+                        || type_path_ends_with(&r.elem, "RawWord"))
+        );
+    if !caller_ok {
+        return false;
+    }
+
+    let Some(syn::FnArg::Typed(call)) = inputs.next() else {
+        return false;
+    };
+    let syn::Type::Reference(call_ref) = call.ty.as_ref() else {
+        return false;
+    };
+    if call_ref.mutability.is_none() || !type_path_ends_with(&call_ref.elem, "CompatNativeCall") {
+        return false;
+    }
+
+    let Some(syn::FnArg::Typed(args)) = inputs.next() else {
+        return false;
+    };
+    if !type_path_ends_with(&args.ty, "CompatBifArgs") {
+        return false;
+    }
+
+    let Some(syn::FnArg::Typed(process)) = inputs.next() else {
+        return false;
+    };
+    let syn::Type::Reference(process_ref) = process.ty.as_ref() else {
+        return false;
+    };
+    if process_ref.mutability.is_none()
+        || !type_path_ends_with(&process_ref.elem, "CompatProcessCtx")
+        || inputs.next().is_some()
+    {
+        return false;
+    }
+
+    let syn::ReturnType::Type(_, output) = &function.sig.output else {
+        return false;
+    };
+    type_path_ends_with(output, "CompatOutcome")
+}
+
+fn has_v2_core_env_signature(function: &syn::ItemFn) -> bool {
+    let mut inputs = function.sig.inputs.iter();
+    let Some(syn::FnArg::Typed(ctx)) = inputs.next() else {
+        return false;
+    };
+    let syn::Type::Reference(ctx_ref) = ctx.ty.as_ref() else {
+        return false;
+    };
+    let ctx_ok = ctx_ref.mutability.is_some()
+        && (type_path_ends_with(&ctx_ref.elem, "CoreBifEnv")
+            || type_path_ends_with(&ctx_ref.elem, "BifCtx")
+            || type_path_ends_with(&ctx_ref.elem, "CompatCallFrame")
+            || type_path_ends_with(&ctx_ref.elem, "ActorCtx"));
+    if !ctx_ok {
+        return false;
+    }
+
+    let Some(syn::FnArg::Typed(args)) = inputs.next() else {
+        return false;
+    };
+    if !is_bif_val_slice(&args.ty) || inputs.next().is_some() {
+        return false;
+    }
+
+    let syn::ReturnType::Type(_, output) = &function.sig.output else {
+        return false;
+    };
+    type_path_ends_with(output, "BifRet")
+}
+
+fn is_bif_val_slice(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Reference(r) if r.mutability.is_none() => match r.elem.as_ref() {
+            syn::Type::Slice(slice) => type_path_ends_with(&slice.elem, "BifVal"),
+            _ => false,
+        },
+        syn::Type::Group(group) => is_bif_val_slice(&group.elem),
+        syn::Type::Paren(paren) => is_bif_val_slice(&paren.elem),
+        _ => false,
+    }
 }
 
 fn type_path_ends_with(ty: &syn::Type, expected: &str) -> bool {

@@ -1528,6 +1528,9 @@ dependencies = [
 name = "dreamvm-bif-traits"
 version = "0.8.0-dev"
 dependencies = [
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
  "dreamvm-error",
  "dreamvm-term",
  "dreamvm-trace",
@@ -1724,6 +1727,92 @@ dependencies = [
  "thiserror",
  "toml 0.8.23",
  "tracing",
+]
+
+[[package]]
+name = "dreamvm-core-actor"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-code",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "dreamvm-test-toolchain",
+]
+
+[[package]]
+name = "dreamvm-core-bif"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "dreamvm-test-toolchain",
+ "erly-term-hash",
+ "flate2",
+ "inventory",
+ "libm",
+]
+
+[[package]]
+name = "dreamvm-core-code"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-bif",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "erly-beam-disasm",
+ "erly-beam-format",
+ "erly-etf",
+ "erly-symbols",
+ "flate2",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "dreamvm-core-exec"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-actor",
+ "dreamvm-core-bif",
+ "dreamvm-core-code",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "dreamvm-test-toolchain",
+]
+
+[[package]]
+name = "dreamvm-core-heap"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-core-word",
+ "dreamvm-test-toolchain",
+]
+
+[[package]]
+name = "dreamvm-core-jit"
+version = "0.8.0-dev"
+dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-native",
+ "dreamvm-core-actor",
+ "dreamvm-core-code",
+ "dreamvm-core-exec",
+ "dreamvm-core-heap",
+ "dreamvm-core-word",
+ "dreamvm-test-toolchain",
+ "erly-etf",
+ "erly-symbols",
+ "memmap2",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "dreamvm-core-word"
+version = "0.8.0-dev"
+dependencies = [
+ "erly-symbols",
 ]
 
 [[package]]
@@ -2085,6 +2174,7 @@ dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-code-server",
+ "dreamvm-core-bif",
  "dreamvm-error",
  "dreamvm-fiber",
  "dreamvm-gc",
@@ -5515,6 +5605,7 @@ dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-code-server",
+ "dreamvm-core-bif",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-host-runtime",

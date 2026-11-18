@@ -185,8 +185,16 @@ pub fn bif_module(item: TokenStream) -> TokenStream {
 /// `proc-macro-crate` also preserves Cargo dependency renames such as
 /// `sdk = { package = "dreamvm-native", ... }`.
 fn rewrite_for_sdk_facade(stream: TokenStream2) -> TokenStream2 {
-    if crate_name("dreamvm-bif-traits").is_ok() {
-        return stream;
+    match crate_name("dreamvm-bif-traits") {
+        Ok(FoundCrate::Itself) => return stream,
+        Ok(FoundCrate::Name(traits_name)) => {
+            if crate_name("dreamvm-core-bif").is_ok() {
+                return stream;
+            }
+            let traits_ident = Ident::new(&traits_name, Span::call_site());
+            return rewrite_core_bif_through_traits(stream, &traits_ident);
+        }
+        Err(_) => {}
     }
 
     // Prefer the `dreamvm-native` SDK facade. Fall back to the `rustler`
@@ -209,6 +217,40 @@ fn rewrite_for_sdk_facade(stream: TokenStream2) -> TokenStream2 {
     }
 
     stream
+}
+
+fn rewrite_core_bif_through_traits(stream: TokenStream2, traits_ident: &Ident) -> TokenStream2 {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let mut rewritten = TokenStream2::new();
+    let mut index = 0;
+
+    while index < tokens.len() {
+        if let Some(TokenTree::Ident(name)) = tokens.get(index + 2)
+            && is_colon(tokens.get(index))
+            && is_colon(tokens.get(index + 1))
+            && name == "dreamvm_core_bif"
+        {
+            let alias = Ident::new("core_bif", name.span());
+            rewritten.extend(quote! { ::#traits_ident::#alias });
+            index += 3;
+            continue;
+        }
+
+        match &tokens[index] {
+            TokenTree::Group(group) => {
+                let mut replacement = Group::new(
+                    group.delimiter(),
+                    rewrite_core_bif_through_traits(group.stream(), traits_ident),
+                );
+                replacement.set_span(group.span());
+                rewritten.extend([TokenTree::Group(replacement)]);
+            }
+            token => rewritten.extend([token.clone()]),
+        }
+        index += 1;
+    }
+
+    rewritten
 }
 
 fn rewrite_runtime_paths(stream: TokenStream2, facade: &Ident) -> TokenStream2 {
@@ -253,6 +295,7 @@ fn facade_alias(crate_name: &str) -> Option<&'static str> {
     match crate_name {
         "dreamvm_bif_erlang" => Some("bif_erlang"),
         "dreamvm_bif_traits" => Some("bif_traits"),
+        "dreamvm_core_bif" => Some("core_bif"),
         "dreamvm_error" => Some("error"),
         "dreamvm_nif" => Some("nif"),
         "dreamvm_process" => Some("process"),
@@ -279,6 +322,7 @@ mod facade_path_tests {
                     ::dreamvm_bif_erlang::BIF_REGISTRY.len(),
                 );
                 ::inventory::submit! { ::dreamvm_bif_traits::BifRegistration }
+                ::inventory::submit! { ::dreamvm_core_bif::CoreBifRegistration }
             }
         };
 
@@ -290,8 +334,22 @@ mod facade_path_tests {
         assert!(output.contains(":: sdk :: __private :: tokio :: runtime"));
         assert!(output.contains(":: sdk :: __private :: inventory :: submit"));
         assert!(output.contains(":: sdk :: __private :: bif_traits :: BifRegistration"));
+        assert!(output.contains(":: sdk :: __private :: core_bif :: CoreBifRegistration"));
         assert!(output.contains(":: sdk :: __private :: bif_erlang :: BIF_REGISTRY"));
         assert!(output.contains(":: std :: time :: Duration"));
+    }
+
+    #[test]
+    fn rewrites_core_bif_through_bif_traits_when_not_direct_dep() {
+        let input = quote! {
+            ::inventory::submit! { ::dreamvm_core_bif::CoreBifRegistration }
+        };
+        let output = rewrite_core_bif_through_traits(
+            input,
+            &Ident::new("dreamvm_bif_traits", Span::call_site()),
+        )
+        .to_string();
+        assert!(output.contains(":: dreamvm_bif_traits :: core_bif :: CoreBifRegistration"));
     }
 }
 
@@ -367,6 +425,71 @@ mod selected_generation_tests {
         assert!(!output.contains(":: dreamvm_error :: BifRegistration"));
         assert!(output.contains(":: dreamvm_bif_traits :: BifRegistration"));
         assert!(!output.contains("args : & [:: dreamvm_term :: Term]"));
+    }
+
+    #[test]
+    fn v2_direct_stateless_and_env_signatures_emit_core_bif_registration() {
+        let stateless = expand(
+            quote! { module = "erlang", name = "hd", arity = 1 },
+            syn::parse_quote! {
+                fn v2_hd<'call>(
+                    _ctx: &mut ::dreamvm_core_bif::BifCtx<'call>,
+                    args: &[::dreamvm_core_bif::BifVal<'call>],
+                ) -> ::dreamvm_core_bif::BifRet<'call> {
+                    ::dreamvm_core_bif::BifRet::ok(args[0])
+                }
+            },
+        );
+        assert!(stateless.contains(":: dreamvm_core_bif :: CoreBifRegistration"));
+        assert!(stateless.contains("v2_hd_inner (env . ctx , args)"));
+
+        let env_aware = expand(
+            quote! { module = "erlang", name = "self", arity = 0, wants_process = true },
+            syn::parse_quote! {
+                fn v2_self<'ctx, 'call, 'vm>(
+                    _env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
+                    _args: &[::dreamvm_core_bif::BifVal<'call>],
+                ) -> ::dreamvm_core_bif::BifRet<'call> {
+                    unreachable!()
+                }
+            },
+        );
+        assert!(env_aware.contains(":: dreamvm_core_bif :: CoreBifRegistration"));
+        assert!(env_aware.contains("wants_process : true"));
+        assert!(env_aware.contains("v2_self_inner (env , args)"));
+    }
+
+    #[test]
+    fn compat_v1_stateless_and_process_signatures_emit_core_bif_registration() {
+        let stateless = expand(
+            quote! { module = "erlang", name = "id", arity = 1 },
+            syn::parse_quote! {
+                fn compat_id<'call>(
+                    call: &mut ::dreamvm_core_bif::compat_v1_shim::CompatNativeCall<'call>,
+                    args: ::dreamvm_core_bif::compat_v1_shim::CompatBifArgs<'call>,
+                ) -> ::dreamvm_core_bif::compat_v1_shim::CompatOutcome<'call> {
+                    call.return_argument(args, 0)
+                }
+            },
+        );
+        assert!(stateless.contains(":: dreamvm_core_bif :: CoreBifRegistration"));
+        assert!(stateless.contains("CompatV1BifKind :: Stateless (compat_id_inner)"));
+
+        let proc_bif = expand(
+            quote! { module = "erlang", name = "node", arity = 0, wants_process = true },
+            syn::parse_quote! {
+                fn compat_node<'call>(
+                    _caller: ::dreamvm_core_word::RawWord,
+                    call: &mut ::dreamvm_core_bif::compat_v1_shim::CompatNativeCall<'call>,
+                    _args: ::dreamvm_core_bif::compat_v1_shim::CompatBifArgs<'call>,
+                    _process: &mut ::dreamvm_core_bif::compat_v1_shim::CompatProcessCtx<'_>,
+                ) -> ::dreamvm_core_bif::compat_v1_shim::CompatOutcome<'call> {
+                    call.ok_nil()
+                }
+            },
+        );
+        assert!(proc_bif.contains(":: dreamvm_core_bif :: CoreBifRegistration"));
+        assert!(proc_bif.contains("CompatV1BifKind :: Process (compat_node_inner)"));
     }
 
     #[test]
@@ -830,18 +953,36 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
 // Macro expansion
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallbackShape {
+    V1Stateless,
+    V1Process,
+    V2Stateless,
+    V2Env,
+    CompatV1Stateless,
+    CompatV1Process,
+}
+
+impl CallbackShape {
+    fn is_core_v2(self) -> bool {
+        matches!(
+            self,
+            Self::V2Stateless | Self::V2Env | Self::CompatV1Stateless | Self::CompatV1Process
+        )
+    }
+}
+
 fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> {
     let args = parse_bif_args(attr)?;
-    let selected_process_signature = args.wants_process && has_selected_process_signature(&user_fn);
-    let selected_native_signature = !args.wants_process && has_selected_native_signature(&user_fn);
-    if !selected_process_signature && !selected_native_signature {
+    let Some(shape) = classify_callback_shape(&user_fn, args.wants_process) else {
         return Err(syn::Error::new_spanned(
             &user_fn.sig,
             "#[bif] requires a lexical NativeCall/BifArgs callback returning NativeOutcome",
         ));
-    }
+    };
     if args.schedule.is_dirty()
-        && !(selected_process_signature && args.authoring_surface == AuthoringSurface::Rustler)
+        && !(shape == CallbackShape::V1Process
+            && args.authoring_surface == AuthoringSurface::Rustler)
     {
         return Err(syn::Error::new_spanned(
             &user_fn.sig,
@@ -868,10 +1009,17 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     let inner_name = format_ident!("{}_inner", orig_name);
     let shim_name = format_ident!("{}_shim", orig_name);
     let inner_fn = build_inner_fn(&user_fn, &inner_name);
-    let shim_fn = if selected_process_signature {
-        build_selected_process_shim_fn(&shim_name, &inner_name, arity)
-    } else {
-        build_selected_shim_fn(&shim_name, &inner_name, arity)
+    let shim_fn = match shape {
+        CallbackShape::V1Process => build_selected_process_shim_fn(&shim_name, &inner_name, arity),
+        CallbackShape::V1Stateless => build_selected_shim_fn(&shim_name, &inner_name, arity),
+        CallbackShape::V2Stateless => build_v2_stateless_shim_fn(&shim_name, &inner_name, arity),
+        CallbackShape::V2Env => build_v2_env_shim_fn(&shim_name, &inner_name, arity),
+        CallbackShape::CompatV1Stateless => {
+            build_compat_v1_stateless_shim_fn(&shim_name, &inner_name, arity)
+        }
+        CallbackShape::CompatV1Process => {
+            build_compat_v1_process_shim_fn(&shim_name, &inner_name, arity)
+        }
     };
     let cost_is_dynamic = args.cost.is_dynamic();
     // Metadata names remain stable for wrapper interception.
@@ -916,6 +1064,44 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             }
         }
     };
+
+    if shape.is_core_v2() {
+        args.cost.validate_arity_bounds(arity as usize)?;
+        let base_cost_token = if cost_is_dynamic {
+            quote! { 1u32 }
+        } else {
+            args.cost.to_static_cost_token()
+        };
+        let capability_token = match &args.capability {
+            Some(tag) => quote! { ::core::option::Option::Some(#tag) },
+            None => quote! { ::core::option::Option::None },
+        };
+        let is_public_lit = matches!(args.visibility, Visibility::Public);
+        let wants_process_lit = args.wants_process;
+        let inventory_submit = quote! {
+            ::inventory::submit! {
+                ::dreamvm_core_bif::CoreBifRegistration {
+                    module: #module_str,
+                    function: #bif_name_str,
+                    arity: #arity_val,
+                    base_cost: #base_cost_token,
+                    capability: #capability_token,
+                    is_public: #is_public_lit,
+                    wants_process: #wants_process_lit,
+                    func: #shim_name,
+                    native_impl: ::core::env!("CARGO_PKG_NAME"),
+                    origin: ::core::module_path!(),
+                }
+            }
+        };
+        return Ok(quote! {
+            #inner_fn
+            #shim_fn
+            #metadata
+            #declaration_submit
+            #inventory_submit
+        });
+    }
 
     let selected_cost_fn_name = format_ident!("{}_selected_cost", orig_name);
     let selected_cost_fn = if cost_is_dynamic {
@@ -1026,7 +1212,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         Visibility::Public => quote! { ::dreamvm_bif_traits::BifVisibility::Public },
         Visibility::PrivateNif => quote! { ::dreamvm_bif_traits::BifVisibility::PrivateNif },
     };
-    let inventory_submit = if selected_process_signature {
+    let inventory_submit = if shape == CallbackShape::V1Process {
         quote! {
             ::dreamvm_process::__dreamvm_selected_process_bif! {
                 ::inventory::submit! {
@@ -1155,6 +1341,126 @@ fn build_selected_process_shim_fn(
     }
 }
 
+fn build_v2_stateless_shim_fn(shim_name: &Ident, inner_name: &Ident, arity: u32) -> TokenStream2 {
+    quote! {
+        /// Direct v2 stateless-BIF shim generated by `#[bif]`.
+        #[doc(hidden)]
+        pub fn #shim_name<'ctx, 'call, 'vm>(
+            env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
+            args: &[::dreamvm_core_bif::BifVal<'call>],
+        ) -> ::dreamvm_core_bif::BifRet<'call> {
+            debug_assert_eq!(
+                args.len(),
+                #arity as usize,
+                "v2 BIF {} called with wrong argument count",
+                stringify!(#shim_name),
+            );
+            #inner_name(env.ctx, args)
+        }
+    }
+}
+
+fn build_v2_env_shim_fn(shim_name: &Ident, inner_name: &Ident, arity: u32) -> TokenStream2 {
+    quote! {
+        /// Direct v2 `CoreBifEnv` shim generated by `#[bif]`.
+        #[doc(hidden)]
+        pub fn #shim_name<'ctx, 'call, 'vm>(
+            env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
+            args: &[::dreamvm_core_bif::BifVal<'call>],
+        ) -> ::dreamvm_core_bif::BifRet<'call> {
+            debug_assert_eq!(
+                args.len(),
+                #arity as usize,
+                "v2 env BIF {} called with wrong argument count",
+                stringify!(#shim_name),
+            );
+            #inner_name(env, args)
+        }
+    }
+}
+
+fn build_compat_v1_stateless_shim_fn(
+    shim_name: &Ident,
+    inner_name: &Ident,
+    arity: u32,
+) -> TokenStream2 {
+    quote! {
+        /// Compat-v1 stateless-BIF shim generated by `#[bif]`.
+        #[doc(hidden)]
+        pub fn #shim_name<'ctx, 'call, 'vm>(
+            env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
+            args: &[::dreamvm_core_bif::BifVal<'call>],
+        ) -> ::dreamvm_core_bif::BifRet<'call> {
+            debug_assert_eq!(
+                args.len(),
+                #arity as usize,
+                "compat-v1 BIF {} called with wrong argument count",
+                stringify!(#shim_name),
+            );
+            ::dreamvm_core_bif::compat_v1_shim::dispatch_v1_as_core_bif(
+                env,
+                args,
+                ::dreamvm_core_bif::compat_v1_shim::CompatV1BifKind::Stateless(#inner_name),
+                ::core::option::Option::None,
+            )
+        }
+    }
+}
+
+fn build_compat_v1_process_shim_fn(
+    shim_name: &Ident,
+    inner_name: &Ident,
+    arity: u32,
+) -> TokenStream2 {
+    quote! {
+        /// Compat-v1 process-BIF shim generated by `#[bif]`.
+        #[doc(hidden)]
+        pub fn #shim_name<'ctx, 'call, 'vm>(
+            env: &mut ::dreamvm_core_bif::CoreBifEnv<'ctx, 'call, 'vm>,
+            args: &[::dreamvm_core_bif::BifVal<'call>],
+        ) -> ::dreamvm_core_bif::BifRet<'call> {
+            debug_assert_eq!(
+                args.len(),
+                #arity as usize,
+                "compat-v1 process BIF {} called with wrong argument count",
+                stringify!(#shim_name),
+            );
+            ::dreamvm_core_bif::compat_v1_shim::dispatch_v1_as_core_bif(
+                env,
+                args,
+                ::dreamvm_core_bif::compat_v1_shim::CompatV1BifKind::Process(#inner_name),
+                ::core::option::Option::None,
+            )
+        }
+    }
+}
+
+fn classify_callback_shape(user_fn: &ItemFn, wants_process: bool) -> Option<CallbackShape> {
+    if has_v2_env_signature(user_fn) {
+        return Some(CallbackShape::V2Env);
+    }
+    if wants_process {
+        if has_selected_process_signature(user_fn) {
+            return Some(CallbackShape::V1Process);
+        }
+        if has_compat_v1_process_signature(user_fn) {
+            return Some(CallbackShape::CompatV1Process);
+        }
+        None
+    } else {
+        if has_selected_native_signature(user_fn) {
+            return Some(CallbackShape::V1Stateless);
+        }
+        if has_v2_stateless_signature(user_fn) {
+            return Some(CallbackShape::V2Stateless);
+        }
+        if has_compat_v1_stateless_signature(user_fn) {
+            return Some(CallbackShape::CompatV1Stateless);
+        }
+        None
+    }
+}
+
 /// Whether a body already uses the selected stateless native callback shape.
 ///
 /// Proc macros see syntax rather than resolved types, so the final path
@@ -1234,6 +1540,147 @@ fn has_selected_process_signature(user_fn: &ItemFn) -> bool {
         return false;
     };
     type_path_ends_with(output, "NativeOutcome")
+}
+
+fn has_v2_stateless_signature(user_fn: &ItemFn) -> bool {
+    let mut inputs = user_fn.sig.inputs.iter();
+    let Some(FnArg::Typed(ctx)) = inputs.next() else {
+        return false;
+    };
+    let Type::Reference(ctx_ref) = ctx.ty.as_ref() else {
+        return false;
+    };
+    if ctx_ref.mutability.is_none() || !type_path_ends_with(&ctx_ref.elem, "BifCtx") {
+        return false;
+    }
+
+    let Some(FnArg::Typed(args)) = inputs.next() else {
+        return false;
+    };
+    let Type::Reference(args_ref) = args.ty.as_ref() else {
+        return false;
+    };
+    if args_ref.mutability.is_some()
+        || !type_slice_elem_ends_with(&args_ref.elem, "BifVal")
+        || inputs.next().is_some()
+    {
+        return false;
+    }
+
+    let ReturnType::Type(_, output) = &user_fn.sig.output else {
+        return false;
+    };
+    type_path_ends_with(output, "BifRet")
+}
+
+fn has_v2_env_signature(user_fn: &ItemFn) -> bool {
+    let mut inputs = user_fn.sig.inputs.iter();
+    let Some(FnArg::Typed(env)) = inputs.next() else {
+        return false;
+    };
+    let Type::Reference(env_ref) = env.ty.as_ref() else {
+        return false;
+    };
+    if env_ref.mutability.is_none() || !type_path_ends_with(&env_ref.elem, "CoreBifEnv") {
+        return false;
+    }
+
+    let Some(FnArg::Typed(args)) = inputs.next() else {
+        return false;
+    };
+    let Type::Reference(args_ref) = args.ty.as_ref() else {
+        return false;
+    };
+    if args_ref.mutability.is_some()
+        || !type_slice_elem_ends_with(&args_ref.elem, "BifVal")
+        || inputs.next().is_some()
+    {
+        return false;
+    }
+
+    let ReturnType::Type(_, output) = &user_fn.sig.output else {
+        return false;
+    };
+    type_path_ends_with(output, "BifRet")
+}
+
+fn has_compat_v1_stateless_signature(user_fn: &ItemFn) -> bool {
+    let mut inputs = user_fn.sig.inputs.iter();
+    let Some(FnArg::Typed(call)) = inputs.next() else {
+        return false;
+    };
+    let Type::Reference(call_ref) = call.ty.as_ref() else {
+        return false;
+    };
+    if call_ref.mutability.is_none() || !type_path_ends_with(&call_ref.elem, "CompatNativeCall") {
+        return false;
+    }
+
+    let Some(FnArg::Typed(args)) = inputs.next() else {
+        return false;
+    };
+    if !type_path_ends_with(&args.ty, "CompatBifArgs") || inputs.next().is_some() {
+        return false;
+    }
+
+    let ReturnType::Type(_, output) = &user_fn.sig.output else {
+        return false;
+    };
+    type_path_ends_with(output, "CompatOutcome")
+}
+
+fn has_compat_v1_process_signature(user_fn: &ItemFn) -> bool {
+    let mut inputs = user_fn.sig.inputs.iter();
+    let Some(FnArg::Typed(caller)) = inputs.next() else {
+        return false;
+    };
+    if !type_path_ends_with(&caller.ty, "RawWord") {
+        return false;
+    }
+
+    let Some(FnArg::Typed(call)) = inputs.next() else {
+        return false;
+    };
+    let Type::Reference(call_ref) = call.ty.as_ref() else {
+        return false;
+    };
+    if call_ref.mutability.is_none() || !type_path_ends_with(&call_ref.elem, "CompatNativeCall") {
+        return false;
+    }
+
+    let Some(FnArg::Typed(args)) = inputs.next() else {
+        return false;
+    };
+    if !type_path_ends_with(&args.ty, "CompatBifArgs") {
+        return false;
+    }
+
+    let Some(FnArg::Typed(process)) = inputs.next() else {
+        return false;
+    };
+    let Type::Reference(process_ref) = process.ty.as_ref() else {
+        return false;
+    };
+    if process_ref.mutability.is_none()
+        || !type_path_ends_with(&process_ref.elem, "CompatProcessCtx")
+        || inputs.next().is_some()
+    {
+        return false;
+    }
+
+    let ReturnType::Type(_, output) = &user_fn.sig.output else {
+        return false;
+    };
+    type_path_ends_with(output, "CompatOutcome")
+}
+
+fn type_slice_elem_ends_with(ty: &Type, expected: &str) -> bool {
+    match ty {
+        Type::Slice(slice) => type_path_ends_with(&slice.elem, expected),
+        Type::Group(group) => type_slice_elem_ends_with(&group.elem, expected),
+        Type::Paren(paren) => type_slice_elem_ends_with(&paren.elem, expected),
+        _ => false,
+    }
 }
 
 fn type_path_ends_with(ty: &Type, expected: &str) -> bool {

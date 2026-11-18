@@ -21,6 +21,8 @@ beam = [
 ]
 
 [dependencies]
+# Micro-Core v2 BIF ABI re-exported through hidden macro glue.
+dreamvm-core-bif = { workspace = true }
 # Canonical owned conversion, typed Encode/Decode derives, and resource APIs.
 dreamvm-nif = { path = "../dreamvm-nif" }
 # Facade-specific macro entry points. They generate paths through

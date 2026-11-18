@@ -40,7 +40,10 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-alloc", 4),
         ("dreamvm-term", 4),
         ("dreamvm-loader", 4),
-        // Layer 5: subsystems built on dreamvm-term.
+        ("dreamvm-core-word", 4),
+        // Layer 5: subsystems built on dreamvm-term / dreamvm-core-word.
+        ("dreamvm-core-heap", 5),
+        ("dreamvm-core-bif", 5),
         ("dreamvm-atom-table", 5),
         ("dreamvm-bif-traits", 5),
         ("dreamvm-error", 5),
@@ -88,6 +91,7 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         // it sits below every trace consumer without a cycle.
         ("dreamvm-trace", 5),
         // Layer 6: IR + BIF surface; v0.2 process model + GC; v0.3 BIF crates.
+        ("dreamvm-core-code", 6),
         ("dreamvm-ir", 6),
         ("dreamvm-bif-erlang", 6),
         ("dreamvm-gc", 6),
@@ -113,6 +117,7 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         // dreamvm-ir (L6) only. Cranelift producers sit above it, while the
         // later scheduler-owned runtime capability consumes its verified data.
         ("dreamvm-native-statepoint", 7),
+        ("dreamvm-core-actor", 7),
         ("dreamvm-interp", 7),
         ("dreamvm", 7),
         ("dreamvm-sched", 7),
@@ -128,6 +133,8 @@ pub(crate) fn layer_map() -> HashMap<&'static str, u32> {
         // dreamvm-distribution is pure protocol; no execution loop.
         // Layer-7 crates can depend on it without upward violations.
         ("dreamvm-distribution", 8),
+        ("dreamvm-core-exec", 8),
+        ("dreamvm-core-jit", 8),
         ("dreamvm-jit-cranelift", 8),
         ("dreamvm-bif-pg", 8),
         // Public application packer shared by Rust build scripts and the CLI.

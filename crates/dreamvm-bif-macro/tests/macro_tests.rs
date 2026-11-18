@@ -54,3 +54,9 @@ fn bif_module_statement_compile_pass() {
     let t = trybuild::TestCases::new();
     t.pass("tests/compile_pass/bif_module_statement.rs");
 }
+
+#[test]
+fn v2_and_compat_v1_compile_pass() {
+    let t = trybuild::TestCases::new();
+    t.pass("tests/compile_pass/v2_and_compat_v1.rs");
+}

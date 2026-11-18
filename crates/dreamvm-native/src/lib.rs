@@ -192,6 +192,7 @@ extern crate self as dreamvm_native;
 #[doc(hidden)]
 pub mod __private {
     pub use dreamvm_bif_traits as bif_traits;
+    pub use dreamvm_core_bif as core_bif;
     pub use dreamvm_error as error;
     pub use dreamvm_host_runtime as host_runtime;
     pub use dreamvm_messaging as messaging;

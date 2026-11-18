@@ -40,6 +40,18 @@ pub mod bif_traits {
     }
 }
 
+/// Exact Micro-Core v2 BIF ABI types emitted by `#[bif]`.
+#[doc(hidden)]
+pub mod core_bif {
+    pub use dreamvm_core_bif::{BifRet, BifVal, CoreBifEnv, CoreBifRegistration};
+
+    /// Compatibility v1-over-`BifCtx` dispatch helpers emitted by `#[bif]`.
+    #[doc(hidden)]
+    pub mod compat_v1_shim {
+        pub use dreamvm_core_bif::compat_v1_shim::{CompatV1BifKind, dispatch_v1_as_core_bif};
+    }
+}
+
 /// Exact load-interception rows emitted by `init!`.
 #[doc(hidden)]
 pub mod code_server {

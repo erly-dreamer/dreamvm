@@ -1,0 +1,900 @@
+#![forbid(unsafe_code)]
+#![allow(missing_docs, clippy::missing_errors_doc, clippy::missing_panics_doc)]
+
+//! # `dreamvm-core-bif` (Layer 5)
+//!
+//! Zero-`dyn`, single-register `BifRet<'call>` (`8 B` in `rax`, `ERR_SENTINEL_TAG = 0x7D`,
+//! zero `sret` stack spills), invariant `'call`-branded `BifVal<'call>` and `BifCtx<'call>`,
+//! zero-copy in-heap `BifCtx::split_young_for_write` (`young.split_at_mut(young_top)`),
+//! Never-type (`!`) infallible BIF adapters, and core BIFs (`hd/1`, `tl/1`,
+//! `element/2`, `map_get/2`, `map_put/3`, `byte_size/1`, `binary_part/3`, `ws_mask_xor4/2`).
+
+use core::hint::cold_path;
+use core::marker::PhantomData;
+
+pub mod oracle_bifs;
+pub mod registry;
+pub mod stdlib_ext;
+pub use registry::{
+    CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifRegistration, CoreBifRegistry,
+};
+pub use stdlib_ext::{
+    EXT_STDLIB_BIF_TABLE, ExtStdlibBifRegistry, bif_binary_to_integer, bif_binary_to_integer_base,
+    bif_binary_to_list, bif_binary_to_list_range, bif_erts_internal_map_next,
+    bif_integer_to_binary, bif_integer_to_binary_10, bif_integer_to_list, bif_integer_to_list_10,
+    bif_iolist_size, bif_list_to_integer, bif_list_to_integer_base, bif_list_to_tuple,
+    bif_lists_append, bif_lists_flatten, bif_lists_seq2, bif_lists_seq3, bif_maps_from_list,
+    bif_maps_keys, bif_maps_to_list, bif_maps_values, bif_tuple_to_list,
+};
+
+#[forbid(unsafe_code)]
+pub mod compat_v1_shim;
+pub mod nif_rustler_bridge;
+
+use dreamvm_core_heap::binary::{
+    ON_HEAP_BIN_LIMIT, alloc_binary_raw, binary_byte_size_raw, binary_part_signed_raw,
+    bs_append_bytes_raw, sub_binary_slice_raw,
+};
+use dreamvm_core_heap::bs_match::{
+    bs_get_binary_bytes_raw, bs_get_u8_raw, bs_get_u16_be_raw, bs_get_u32_be_raw,
+    bs_start_match_raw, bs_test_tail_raw, extract_aligned_bytes_in_heap,
+};
+use dreamvm_core_heap::ets::ShardedEtsSet;
+use dreamvm_core_heap::flatmap::{
+    alloc_flatmap_pairs_raw, flatmap_or_hamt_get_in_heap, update_map_exact_raw,
+};
+use dreamvm_core_heap::hamt::map_put_raw;
+use dreamvm_core_heap::{HeapErr, HeapMut, OffHeapBinTable, OverflowScratch, RegionOwner};
+use dreamvm_core_word::{
+    ERR_SENTINEL_TAG, HDR_HEAP_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_LITERAL, SPACE_OLD,
+    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+};
+
+/// Lifetime-branded value handle valid only within an active `'call` BIF scope.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(transparent)]
+pub struct BifVal<'call> {
+    raw: RawWord,
+    _brand: PhantomData<fn(&'call ()) -> &'call ()>,
+}
+
+impl<'call> BifVal<'call> {
+    #[inline(always)]
+    pub const fn from_raw_unchecked_call(raw: RawWord) -> Self {
+        Self {
+            raw,
+            _brand: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn raw(self) -> RawWord {
+        self.raw
+    }
+
+    #[inline(always)]
+    pub const fn small(val: i64) -> Self {
+        Self::from_raw_unchecked_call(RawWord::small(val))
+    }
+
+    #[inline(always)]
+    pub const fn atom(index: u32) -> Self {
+        Self::from_raw_unchecked_call(RawWord::atom(index))
+    }
+
+    #[inline(always)]
+    pub const fn pid(local_id: u32, generation: u16) -> Self {
+        Self::from_raw_unchecked_call(RawWord::pid(local_id, generation))
+    }
+
+    #[inline(always)]
+    pub const fn nil() -> Self {
+        Self::from_raw_unchecked_call(RawWord::nil())
+    }
+
+    #[inline(always)]
+    pub const fn as_small(self) -> Option<i64> {
+        self.raw.as_small()
+    }
+
+    #[inline(always)]
+    pub const fn as_atom(self) -> Option<u32> {
+        self.raw.as_atom()
+    }
+}
+
+/// Compact BIF error reason encoded in `bits 8..16` of `ERR_SENTINEL_TAG` (`0x7D`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[repr(u8)]
+pub enum BifErr {
+    BadArg = 1,
+    BadArity = 2,
+    BadMap = 3,
+    BadKey = 4,
+    SystemLimit = 5,
+    BadArith = 6,
+}
+
+impl BifErr {
+    #[inline(always)]
+    pub const fn from_code(code: u8) -> Self {
+        match code {
+            2 => Self::BadArity,
+            3 => Self::BadMap,
+            4 => Self::BadKey,
+            5 => Self::SystemLimit,
+            6 => Self::BadArith,
+            _ => Self::BadArg,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn from_heap_err(err: HeapErr) -> Self {
+        match err {
+            HeapErr::BadArg => Self::BadArg,
+            HeapErr::BadArity => Self::BadArity,
+            HeapErr::BadMap => Self::BadMap,
+            HeapErr::BadKey => Self::BadKey,
+            HeapErr::SystemLimit => Self::SystemLimit,
+        }
+    }
+}
+
+/// Single-register (`8 B` in `rax`) BIF return value.
+/// Encodes errors via `ERR_SENTINEL_TAG` (`0x7D`, `cmp al, 0x7d`), completely eliminating
+/// System V `sret` hidden-pointer stack spills across every BIF call boundary.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(transparent)]
+pub struct BifRet<'call> {
+    raw: u64,
+    _brand: PhantomData<fn(&'call ()) -> &'call ()>,
+}
+
+const _: () = assert!(core::mem::size_of::<BifRet<'static>>() == 8);
+
+impl<'call> BifRet<'call> {
+    #[inline(always)]
+    pub const fn ok(val: BifVal<'call>) -> Self {
+        Self {
+            raw: val.raw.0,
+            _brand: PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn err(kind: BifErr) -> Self {
+        Self {
+            raw: ((kind as u64) << 8) | ERR_SENTINEL_TAG,
+            _brand: PhantomData,
+        }
+    }
+
+    /// Converts a Rust `1.100.0` infallible `Result<BifVal<'call>, !>` into `BifRet<'call>`
+    /// with zero error-branch codegen.
+    #[inline(always)]
+    pub fn from_infallible(res: Result<BifVal<'call>, !>) -> Self {
+        match res {
+            Ok(val) => Self::ok(val),
+        }
+    }
+
+    #[inline(always)]
+    pub const fn from_heap_result(res: Result<RawWord, HeapErr>) -> Self {
+        match res {
+            Ok(raw) => Self::ok(BifVal::from_raw_unchecked_call(raw)),
+            Err(e) => Self::err(BifErr::from_heap_err(e)),
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_err(self) -> bool {
+        (self.raw & 0xFF) == ERR_SENTINEL_TAG
+    }
+
+    /// Returns the raw 8-bit error subcode when `self.is_err()`, preserving extended codes
+    /// such as `compat_v1_shim::COLD_ERR_CODE` (`6`) without collapsing them to `BifErr::BadArg`.
+    #[inline(always)]
+    pub const fn err_code(self) -> Option<u8> {
+        if (self.raw & 0xFF) == ERR_SENTINEL_TAG {
+            Some(((self.raw >> 8) & 0xFF) as u8)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when `self` carries the `compat_v1_shim` cold-outcome sentinel (`0x67D`).
+    #[inline(always)]
+    pub const fn is_cold_outcome(self) -> bool {
+        self.raw == ((6_u64 << 8) | ERR_SENTINEL_TAG)
+    }
+
+    #[inline(always)]
+    pub const fn into_result(self) -> Result<BifVal<'call>, BifErr> {
+        if (self.raw & 0xFF) == ERR_SENTINEL_TAG {
+            let code = ((self.raw >> 8) & 0xFF) as u8;
+            Err(BifErr::from_code(code))
+        } else {
+            Ok(BifVal::from_raw_unchecked_call(RawWord(self.raw)))
+        }
+    }
+}
+
+/// Immutable heap-read view yielded simultaneously alongside `&mut young_free` via
+/// `BifCtx::split_young_for_write` (`young.split_at_mut(young_top)`).
+#[derive(Clone, Copy)]
+pub struct SplitBifRead<'a> {
+    pub young_ro: &'a [RawWord],
+    pub old: &'a [RawWord],
+    pub lit: &'a [RawWord],
+    pub bins: &'a OffHeapBinTable,
+}
+
+impl<'a> SplitBifRead<'a> {
+    #[inline(always)]
+    pub fn object_tail(&self, ptr: RawWord, expected_ptr_tag: u64) -> Option<&'a [RawWord]> {
+        if (ptr.0 & TAG_MASK) != expected_ptr_tag {
+            return None;
+        }
+        let slice = match ((ptr.0 >> 3) as usize) & 0b11 {
+            SPACE_YOUNG => self.young_ro,
+            SPACE_OLD => self.old,
+            SPACE_LITERAL => self.lit,
+            _ => return None,
+        };
+        slice.get((ptr.0 >> 5) as usize..)
+    }
+}
+
+/// Pre-sliced BIF execution context wrapping `HeapMut<'call>` with an invariant `'call` brand.
+pub struct BifCtx<'call> {
+    pub heap: HeapMut<'call>,
+    _brand: PhantomData<fn(&'call ()) -> &'call ()>,
+}
+
+/// Extension trait opening a `'call`-branded `BifCtx` on `RegionOwner`.
+pub trait RegionOwnerBifExt {
+    fn with_bif_ctx<R>(
+        &mut self,
+        f: impl for<'call> FnOnce(&mut BifCtx<'call>) -> R,
+    ) -> Option<(R, Option<OverflowScratch>)>;
+}
+
+impl RegionOwnerBifExt for RegionOwner {
+    #[inline(always)]
+    fn with_bif_ctx<R>(
+        &mut self,
+        f: impl for<'call> FnOnce(&mut BifCtx<'call>) -> R,
+    ) -> Option<(R, Option<OverflowScratch>)> {
+        let old = self.old.get_mut(..self.old_top)?;
+        let young_top = self.young_top;
+        if young_top > self.young.len() {
+            return None;
+        }
+        let mut ctx = BifCtx {
+            heap: HeapMut {
+                young: self.young.as_mut_slice(),
+                young_top,
+                old,
+                lit: &self.lit,
+                bins: &mut self.bins,
+                bin_vheap_young: self.bin_vheap_young,
+                bin_vheap_limit: self.bin_vheap_limit,
+                needs_gc: self.needs_gc,
+                overflow: None,
+            },
+            _brand: PhantomData,
+        };
+        let out = f(&mut ctx);
+        self.young_top = ctx.heap.young_top;
+        self.bin_vheap_young = ctx.heap.bin_vheap_young;
+        self.needs_gc = ctx.heap.needs_gc;
+        Some((out, ctx.heap.overflow))
+    }
+}
+
+impl<'call> BifCtx<'call> {
+    #[inline(always)]
+    pub fn brand_raw(&self, raw: RawWord) -> BifVal<'call> {
+        BifVal::from_raw_unchecked_call(raw)
+    }
+
+    #[inline(always)]
+    pub fn has_overflow(&self) -> bool {
+        self.heap.has_overflow()
+    }
+
+    /// Splits `self.heap.young` at `young_top` (`young.split_at_mut(young_top)`), lending
+    /// `SplitBifRead` over `[young_ro, old, lit, bins]` AND `&mut [RawWord]` `young_free`
+    /// simultaneously with **zero temporary `Vec` copies** and **zero `unsafe`**!
+    #[inline(always)]
+    pub fn split_young_for_write(&mut self) -> Option<(SplitBifRead<'_>, &mut [RawWord], usize)> {
+        let top = self.heap.young_top;
+        if top > self.heap.young.len() {
+            return None;
+        }
+        let (young_ro, young_free) = self.heap.young.split_at_mut(top);
+        let read = SplitBifRead {
+            young_ro,
+            old: &*self.heap.old,
+            lit: self.heap.lit,
+            bins: self.heap.bins,
+        };
+        Some((read, young_free, top))
+    }
+
+    #[inline(always)]
+    pub fn advance_young_top(&mut self, new_top: usize) {
+        self.heap.young_top = new_top;
+    }
+
+    #[inline(always)]
+    pub fn as_cons(&self, val: BifVal<'call>) -> Option<(BifVal<'call>, BifVal<'call>)> {
+        let pair = self.heap.object_tail(val.raw, TAG_CONS)?.get(..2)?;
+        Some((
+            BifVal::from_raw_unchecked_call(pair[0]),
+            BifVal::from_raw_unchecked_call(pair[1]),
+        ))
+    }
+
+    #[inline(always)]
+    pub fn cons(&mut self, head: BifVal<'call>, tail: BifVal<'call>) -> BifVal<'call> {
+        BifVal::from_raw_unchecked_call(self.heap.alloc_cons(head.raw, tail.raw))
+    }
+
+    #[inline(always)]
+    pub fn tuple2(&mut self, a: BifVal<'call>, b: BifVal<'call>) -> BifVal<'call> {
+        BifVal::from_raw_unchecked_call(self.heap.alloc_tuple2(a.raw, b.raw))
+    }
+
+    pub fn tuple(&mut self, elems: &[BifVal<'call>]) -> BifVal<'call> {
+        let raw_elems: Vec<RawWord> = elems.iter().map(|e| e.raw).collect();
+        BifVal::from_raw_unchecked_call(self.heap.alloc_tuple(&raw_elems))
+    }
+
+    #[inline(always)]
+    pub fn binary(&mut self, bytes: &[u8]) -> BifVal<'call> {
+        BifVal::from_raw_unchecked_call(alloc_binary_raw(&mut self.heap, bytes))
+    }
+}
+
+// ============================================================================
+// Core Single-Register BIFs (`BifRet<'call>` in `rax`)
+// ============================================================================
+
+/// `erlang:hd/1` — extracts list head in `rax` with zero `sret` spills and zero stack frame on fast path.
+#[inline(always)]
+pub fn bif_hd<'call>(ctx: &BifCtx<'call>, list: BifVal<'call>) -> BifRet<'call> {
+    let w = list.raw.0;
+    if (w & TAG_MASK) == TAG_CONS {
+        let idx = (w >> 5) as usize;
+        let slice_opt: Option<&[RawWord]> = match ((w >> 3) as usize) & 0b11 {
+            SPACE_YOUNG => ctx.heap.young.get(..ctx.heap.young_top),
+            SPACE_OLD => Some(&*ctx.heap.old),
+            SPACE_LITERAL => Some(ctx.heap.lit),
+            _ => None,
+        };
+        if let Some(pair) = slice_opt
+            .and_then(|s| s.get(idx..))
+            .and_then(|s| s.get(..2))
+        {
+            return BifRet::ok(BifVal::from_raw_unchecked_call(pair[0]));
+        }
+        return BifRet::err(BifErr::BadArg);
+    }
+    if (w & TAG_MASK) == TAG_OVERFLOW {
+        return bif_hd_overflow_slow(ctx, list);
+    }
+    BifRet::err(BifErr::BadArg)
+}
+
+#[inline(never)]
+#[cold]
+fn bif_hd_overflow_slow<'call>(ctx: &BifCtx<'call>, list: BifVal<'call>) -> BifRet<'call> {
+    cold_path();
+    match ctx.as_cons(list) {
+        Some((head, _)) => BifRet::ok(head),
+        None => BifRet::err(BifErr::BadArg),
+    }
+}
+
+/// `erlang:tl/1` — extracts list tail in `rax` with zero `sret` spills.
+#[inline(always)]
+pub fn bif_tl<'call>(ctx: &BifCtx<'call>, list: BifVal<'call>) -> BifRet<'call> {
+    let w = list.raw.0;
+    if (w & TAG_MASK) == TAG_CONS {
+        let idx = (w >> 5) as usize;
+        let slice_opt: Option<&[RawWord]> = match ((w >> 3) as usize) & 0b11 {
+            SPACE_YOUNG => ctx.heap.young.get(..ctx.heap.young_top),
+            SPACE_OLD => Some(&*ctx.heap.old),
+            SPACE_LITERAL => Some(ctx.heap.lit),
+            _ => None,
+        };
+        if let Some(pair) = slice_opt
+            .and_then(|s| s.get(idx..))
+            .and_then(|s| s.get(..2))
+        {
+            return BifRet::ok(BifVal::from_raw_unchecked_call(pair[1]));
+        }
+        return BifRet::err(BifErr::BadArg);
+    }
+    if (w & TAG_MASK) == TAG_OVERFLOW {
+        return bif_tl_overflow_slow(ctx, list);
+    }
+    BifRet::err(BifErr::BadArg)
+}
+
+#[inline(never)]
+#[cold]
+fn bif_tl_overflow_slow<'call>(ctx: &BifCtx<'call>, list: BifVal<'call>) -> BifRet<'call> {
+    cold_path();
+    match ctx.as_cons(list) {
+        Some((_, tail)) => BifRet::ok(tail),
+        None => BifRet::err(BifErr::BadArg),
+    }
+}
+
+/// `erlang:element/2` — 1-based tuple indexing returning element in `rax`.
+#[inline(always)]
+pub fn bif_element<'call>(
+    ctx: &BifCtx<'call>,
+    index_1based: BifVal<'call>,
+    tuple: BifVal<'call>,
+) -> BifRet<'call> {
+    let Some(idx_i64) = index_1based.as_small() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if idx_i64 <= 0 {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let elem_idx = idx_i64 as usize;
+    let Some(tail) = ctx.heap.object_tail(tuple.raw, TAG_TUPLE) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(&hdr) = tail.first() else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if (hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let arity = RawWord::header_payload(hdr.0);
+    if elem_idx > arity {
+        return BifRet::err(BifErr::BadArg);
+    }
+    match tail.get(elem_idx) {
+        Some(&word) => BifRet::ok(BifVal::from_raw_unchecked_call(word)),
+        None => BifRet::err(BifErr::BadArg),
+    }
+}
+
+/// `erlang:map_get/2` — looks up `key` in `FlatMap` or `HAMT`, returning `BadMap` / `BadKey` on failure.
+#[inline(always)]
+pub fn bif_map_get<'call>(
+    ctx: &BifCtx<'call>,
+    key: BifVal<'call>,
+    map: BifVal<'call>,
+) -> BifRet<'call> {
+    BifRet::from_heap_result(flatmap_or_hamt_get_in_heap(&ctx.heap, map.raw, key.raw))
+}
+
+/// `maps:put/3` — functional map insert with automatic `FlatMap(32) -> HAMT(33)` promotion.
+#[inline(always)]
+pub fn bif_map_put<'call>(
+    ctx: &mut BifCtx<'call>,
+    key: BifVal<'call>,
+    val: BifVal<'call>,
+    map: BifVal<'call>,
+) -> BifRet<'call> {
+    BifRet::from_heap_result(map_put_raw(&mut ctx.heap, map.raw, key.raw, val.raw))
+}
+
+/// Inline-cached `%{map | key => new_val}` exact update (`4 × movups` XMM copy on fast path).
+#[inline(always)]
+pub fn bif_update_map_exact<'call>(
+    ctx: &mut BifCtx<'call>,
+    map: BifVal<'call>,
+    key_atom_idx: u32,
+    new_val: BifVal<'call>,
+    ic_slot: &mut u32,
+) -> BifRet<'call> {
+    BifRet::from_heap_result(update_map_exact_raw(
+        &mut ctx.heap,
+        map.raw,
+        key_atom_idx,
+        new_val.raw,
+        ic_slot,
+    ))
+}
+
+/// `erlang:byte_size/1` — returns byte size of `HeapBin`, `RefcBin`, or `SubBin`.
+#[inline(always)]
+pub fn bif_byte_size<'call>(ctx: &BifCtx<'call>, bin: BifVal<'call>) -> BifRet<'call> {
+    BifRet::from_heap_result(binary_byte_size_raw(&ctx.heap, bin.raw))
+}
+
+/// `binary:part/3` — allocates a zero-copy 4-word `SubBin` window (supporting negative `len` per OTP).
+#[inline(always)]
+pub fn bif_binary_part<'call>(
+    ctx: &mut BifCtx<'call>,
+    bin: BifVal<'call>,
+    pos: BifVal<'call>,
+    len: BifVal<'call>,
+) -> BifRet<'call> {
+    let (Some(pos_i64), Some(len_i64)) = (pos.as_small(), len.as_small()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    BifRet::from_heap_result(binary_part_signed_raw(
+        &mut ctx.heap,
+        bin.raw,
+        pos_i64,
+        len_i64,
+    ))
+}
+
+/// Zero-copy unsigned `SubBin` slice helper (`<<Header:Pos/binary, Part:Len/binary, _/binary>>`).
+#[inline(always)]
+pub fn bif_sub_binary_slice<'call>(
+    ctx: &mut BifCtx<'call>,
+    bin: BifVal<'call>,
+    byte_offset: usize,
+    byte_len: usize,
+) -> BifRet<'call> {
+    BifRet::from_heap_result(sub_binary_slice_raw(
+        &mut ctx.heap,
+        bin.raw,
+        byte_offset,
+        byte_len,
+    ))
+}
+
+/// Amortized `O(1)` `bs_append` BIF wrapper.
+#[inline(always)]
+pub fn bif_bs_append_bytes<'call>(
+    ctx: &mut BifCtx<'call>,
+    bin: BifVal<'call>,
+    extra: &[u8],
+) -> BifRet<'call> {
+    BifRet::from_heap_result(bs_append_bytes_raw(&mut ctx.heap, bin.raw, extra))
+}
+
+/// Infallible helper building `{ok, payload}` using Rust `1.100.0` `Result<BifVal, !>`.
+#[inline(always)]
+pub fn bif_ok_tuple<'call>(
+    ctx: &mut BifCtx<'call>,
+    ok_atom: BifVal<'call>,
+    payload: BifVal<'call>,
+) -> BifRet<'call> {
+    let infallible: Result<BifVal<'call>, !> = Ok(ctx.tuple2(ok_atom, payload));
+    BifRet::from_infallible(infallible)
+}
+
+/// Allocates a `FlatMap` (`<= 32` entries) from `(key, value)` pairs.
+pub fn bif_alloc_flatmap_pairs<'call>(
+    ctx: &mut BifCtx<'call>,
+    pairs: &[(BifVal<'call>, BifVal<'call>)],
+) -> BifRet<'call> {
+    let raw_pairs: Vec<(RawWord, RawWord)> = pairs.iter().map(|(k, v)| (k.raw, v.raw)).collect();
+    BifRet::from_heap_result(alloc_flatmap_pairs_raw(&mut ctx.heap, &raw_pairs))
+}
+
+// --- Zero-`ColdSlot` `bs_match` BIF/Opcode Wrappers ---
+
+#[inline(always)]
+pub fn bif_bs_start_match<'call>(ctx: &mut BifCtx<'call>, bin: BifVal<'call>) -> BifRet<'call> {
+    BifRet::from_heap_result(bs_start_match_raw(&mut ctx.heap, bin.raw))
+}
+
+#[inline(always)]
+pub fn bif_bs_get_u8<'call>(ctx: &mut BifCtx<'call>, mctx: BifVal<'call>) -> BifRet<'call> {
+    BifRet::from_heap_result(bs_get_u8_raw(&mut ctx.heap, mctx.raw))
+}
+
+#[inline(always)]
+pub fn bif_bs_get_u16_be<'call>(ctx: &mut BifCtx<'call>, mctx: BifVal<'call>) -> BifRet<'call> {
+    BifRet::from_heap_result(bs_get_u16_be_raw(&mut ctx.heap, mctx.raw))
+}
+
+#[inline(always)]
+pub fn bif_bs_get_u32_be<'call>(ctx: &mut BifCtx<'call>, mctx: BifVal<'call>) -> BifRet<'call> {
+    BifRet::from_heap_result(bs_get_u32_be_raw(&mut ctx.heap, mctx.raw))
+}
+
+#[inline(always)]
+pub fn bif_bs_get_binary_bytes<'call>(
+    ctx: &mut BifCtx<'call>,
+    mctx: BifVal<'call>,
+    byte_len: usize,
+) -> BifRet<'call> {
+    BifRet::from_heap_result(bs_get_binary_bytes_raw(&mut ctx.heap, mctx.raw, byte_len))
+}
+
+#[inline(always)]
+pub fn bif_bs_test_tail(
+    ctx: &BifCtx<'_>,
+    mctx: BifVal<'_>,
+    expected_rem_bits: u64,
+) -> Option<bool> {
+    bs_test_tail_raw(&ctx.heap, mctx.raw, expected_rem_bits)
+}
+
+// --- Sharded `SPACE_DETACHED` ETS BIF Wrappers ---
+
+#[inline(always)]
+pub fn bif_ets_lookup<'call>(
+    ets: &ShardedEtsSet,
+    ctx: &mut BifCtx<'call>,
+    key: BifVal<'call>,
+) -> BifRet<'call> {
+    BifRet::ok(BifVal::from_raw_unchecked_call(
+        ets.lookup_raw(&mut ctx.heap, key.raw),
+    ))
+}
+
+#[inline(always)]
+pub fn bif_ets_lookup_element<'call>(
+    ets: &ShardedEtsSet,
+    ctx: &mut BifCtx<'call>,
+    key: BifVal<'call>,
+    pos_1based: usize,
+) -> BifRet<'call> {
+    BifRet::from_heap_result(ets.lookup_element_raw(&mut ctx.heap, key.raw, pos_1based))
+}
+
+/// Bandit WebSocket RFC 6455 4-byte XOR frame masking (`bif_ws_mask_xor4`):
+/// Uses `BifCtx::split_young_for_write` (`young.split_at_mut(young_top)`) to read an input
+/// `HeapBin` from `young[..young_top]` (or `old`/`lit`) while writing the XOR-masked output
+/// `HeapBin` **directly into `young[young_top..]`** (`4x` unrolled `32 B/iter` 64-bit `xor`
+/// loop, **zero `Vec<u8>` heap allocation**, **zero `unsafe`**!).
+#[inline(always)]
+pub fn bif_ws_mask_xor4<'call>(
+    ctx: &mut BifCtx<'call>,
+    payload_bin: BifVal<'call>,
+    mask_u32: u32,
+) -> BifRet<'call> {
+    if let Some((read, young_free, top)) = ctx.split_young_for_write()
+        && let Some(src_tail) = read.object_tail(payload_bin.raw, TAG_BOXED)
+        && let Some(&hdr_w) = src_tail.first()
+    {
+        let hdr = hdr_w.0;
+        if (hdr & HDR_SUBTAG_MASK) == HDR_HEAP_BIN {
+            let byte_len = RawWord::header_payload(hdr);
+            if byte_len <= ON_HEAP_BIN_LIMIT {
+                let data_words = byte_len.div_ceil(8);
+                let total_words = 1 + data_words;
+                if let (Some(src_obj), Some(dst_obj)) = (
+                    src_tail.get(..total_words),
+                    young_free.get_mut(..total_words),
+                ) {
+                    let le_mask = mask_u32.swap_bytes() as u64;
+                    let mask64 = (le_mask << 32) | le_mask;
+                    dst_obj[0] = hdr_w;
+                    if let (Some(dst_payload), Some(src_payload)) =
+                        (dst_obj.get_mut(1..), src_obj.get(1..))
+                    {
+                        for (dst_w, src_w) in dst_payload.iter_mut().zip(src_payload.iter()) {
+                            *dst_w = RawWord(src_w.0 ^ mask64);
+                        }
+                    }
+                    let rem = byte_len & 7;
+                    if rem != 0
+                        && let Some(last) = dst_obj.get_mut(data_words)
+                    {
+                        last.0 &= (1u64 << (rem * 8)) - 1;
+                    }
+                    ctx.advance_young_top(top + total_words);
+                    return BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::direct(
+                        TAG_BOXED,
+                        SPACE_YOUNG,
+                        top,
+                    )));
+                }
+            }
+        }
+    }
+    bif_ws_mask_xor4_slow(ctx, payload_bin, mask_u32)
+}
+
+#[inline(never)]
+#[cold]
+fn bif_ws_mask_xor4_slow<'call>(
+    ctx: &mut BifCtx<'call>,
+    payload_bin: BifVal<'call>,
+    mask_u32: u32,
+) -> BifRet<'call> {
+    cold_path();
+    let Some(bytes) = extract_aligned_bytes_in_heap(&ctx.heap, payload_bin.raw) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let mask_bytes = mask_u32.to_be_bytes();
+    let mut masked = vec![0u8; bytes.len()];
+    for (i, (&b, out)) in bytes.iter().zip(masked.iter_mut()).enumerate() {
+        *out = b ^ mask_bytes[i & 3];
+    }
+    BifRet::ok(ctx.binary(&masked))
+}
+
+// ============================================================================
+// Static Zero-`dyn` BIF Selectors & Direct Function-Pointer `BifTable`
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Bif1Id {
+    Hd = 0,
+    Tl = 1,
+    ByteSize = 2,
+}
+
+impl Bif1Id {
+    #[inline(always)]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Hd),
+            1 => Some(Self::Tl),
+            2 => Some(Self::ByteSize),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Bif2Id {
+    Element = 0,
+    MapGet = 1,
+}
+
+impl Bif2Id {
+    #[inline(always)]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Element),
+            1 => Some(Self::MapGet),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Bif3Id {
+    BinaryPart = 0,
+    MapPut = 1,
+}
+
+impl Bif3Id {
+    #[inline(always)]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::BinaryPart),
+            1 => Some(Self::MapPut),
+            _ => None,
+        }
+    }
+}
+
+pub type Bif1Fn = for<'call> fn(&mut BifCtx<'call>, BifVal<'call>) -> BifRet<'call>;
+pub type Bif2Fn = for<'call> fn(&mut BifCtx<'call>, BifVal<'call>, BifVal<'call>) -> BifRet<'call>;
+pub type Bif3Fn =
+    for<'call> fn(&mut BifCtx<'call>, BifVal<'call>, BifVal<'call>, BifVal<'call>) -> BifRet<'call>;
+
+fn bif_hd_mut<'call>(ctx: &mut BifCtx<'call>, a: BifVal<'call>) -> BifRet<'call> {
+    bif_hd(ctx, a)
+}
+fn bif_tl_mut<'call>(ctx: &mut BifCtx<'call>, a: BifVal<'call>) -> BifRet<'call> {
+    bif_tl(ctx, a)
+}
+fn bif_byte_size_mut<'call>(ctx: &mut BifCtx<'call>, a: BifVal<'call>) -> BifRet<'call> {
+    bif_byte_size(ctx, a)
+}
+fn bif_element_mut<'call>(
+    ctx: &mut BifCtx<'call>,
+    a: BifVal<'call>,
+    b: BifVal<'call>,
+) -> BifRet<'call> {
+    bif_element(ctx, a, b)
+}
+fn bif_map_get_mut<'call>(
+    ctx: &mut BifCtx<'call>,
+    a: BifVal<'call>,
+    b: BifVal<'call>,
+) -> BifRet<'call> {
+    bif_map_get(ctx, a, b)
+}
+
+/// Static function-pointer BIF table (`0` `dyn` trait objects) backing `BifIC` inline caches.
+pub struct BifTable {
+    pub bif1: Vec<Bif1Fn>,
+    pub bif2: Vec<Bif2Fn>,
+    pub bif3: Vec<Bif3Fn>,
+}
+
+impl Default for BifTable {
+    fn default() -> Self {
+        Self::with_core_bifs()
+    }
+}
+
+impl BifTable {
+    pub fn with_core_bifs() -> Self {
+        Self {
+            bif1: vec![bif_hd_mut, bif_tl_mut, bif_byte_size_mut],
+            bif2: vec![bif_element_mut, bif_map_get_mut],
+            bif3: vec![bif_binary_part, bif_map_put],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreamvm_core_heap::binary::read_binary;
+    use dreamvm_core_word::ATOM_OK;
+
+    #[test]
+    fn single_register_bif_ret_and_split_borrow_ws_mask_xor4_roundtrip() {
+        let mut owner = RegionOwner::with_capacity(64, 64);
+        let mask: u32 = 0x37FA_213D;
+        let payload: Vec<u8> = (0..45u8).map(|i| i.wrapping_mul(11) ^ 0xA5).collect();
+
+        let ((unmasked_bin, ok_pair), ov) = owner
+            .with_bif_ctx(|ctx| {
+                let p_bin = ctx.binary(&payload);
+                assert_eq!(
+                    bif_byte_size(ctx, p_bin).into_result().unwrap().as_small(),
+                    Some(45)
+                );
+                let slice_neg = bif_binary_part(ctx, p_bin, BifVal::small(20), BifVal::small(-5))
+                    .into_result()
+                    .unwrap();
+                assert_eq!(
+                    bif_byte_size(ctx, slice_neg)
+                        .into_result()
+                        .unwrap()
+                        .as_small(),
+                    Some(5)
+                );
+
+                // Mask on `Young`, then unmask on `Young` via `split_young_for_write` (`0` Vec copies)!
+                let masked = bif_ws_mask_xor4(ctx, p_bin, mask).into_result().unwrap();
+                let unmasked = bif_ws_mask_xor4(ctx, masked, mask).into_result().unwrap();
+
+                let list = ctx.cons(BifVal::small(77), BifVal::small(88));
+                assert_eq!(
+                    bif_hd(ctx, list).into_result().unwrap().as_small(),
+                    Some(77)
+                );
+                assert_eq!(
+                    bif_tl(ctx, list).into_result().unwrap().as_small(),
+                    Some(88)
+                );
+                assert_eq!(
+                    bif_hd(ctx, BifVal::nil()).into_result(),
+                    Err(BifErr::BadArg)
+                );
+
+                let ok_t = bif_ok_tuple(ctx, BifVal::atom(ATOM_OK), unmasked)
+                    .into_result()
+                    .unwrap();
+                assert_eq!(
+                    bif_element(ctx, BifVal::small(1), ok_t)
+                        .into_result()
+                        .unwrap()
+                        .as_atom(),
+                    Some(ATOM_OK)
+                );
+                (unmasked.raw(), ok_t.raw())
+            })
+            .unwrap();
+        assert!(ov.is_none());
+        let _ = ok_pair;
+
+        owner
+            .with_turn_read(unmasked_bin, |read, bw| {
+                assert_eq!(
+                    read_binary(read, bw).unwrap().as_slice(),
+                    payload.as_slice()
+                );
+            })
+            .unwrap();
+    }
+}

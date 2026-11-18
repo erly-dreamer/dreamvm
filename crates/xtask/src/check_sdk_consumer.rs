@@ -526,6 +526,9 @@ pub(crate) fn cmd_check_sdk_consumer() -> Result<(), String> {
                 "dreamvm-ets",
                 "dreamvm-distribution",
                 "dreamvm-port",
+                "dreamvm-core-code",
+                "dreamvm-core-exec",
+                "dreamvm-core-jit",
             ];
             let forbidden_found = graph
                 .packages

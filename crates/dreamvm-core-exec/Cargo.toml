@@ -1,0 +1,21 @@
+[package]
+name = "dreamvm-core-exec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Single-loop BEAM interpreter and multi-scheduler polyglot actor runtime"
+
+[dependencies]
+dreamvm-core-word = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-bif = { workspace = true }
+dreamvm-core-code = { workspace = true }
+dreamvm-core-actor = { workspace = true, features = ["beam"] }
+
+[dev-dependencies]
+dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+
+[lints]
+workspace = true
