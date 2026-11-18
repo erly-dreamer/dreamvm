@@ -468,10 +468,16 @@ impl CoreBifRegistry {
         {
             return Some(pos);
         }
-        EXT_STDLIB_BIF_TABLE
+        if let Some(pos) = EXT_STDLIB_BIF_TABLE
             .iter()
             .position(|e| e.arity == arity && e.module == module && e.name == name)
-            .map(|pos| CORE_BIF_TABLE.len() + pos)
+        {
+            return Some(CORE_BIF_TABLE.len() + pos);
+        }
+        crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE
+            .iter()
+            .position(|e| e.arity == arity && e.module == module && e.name == name)
+            .map(|pos| CORE_BIF_TABLE.len() + EXT_STDLIB_BIF_TABLE.len() + pos)
     }
 
     pub fn resolve_atoms(
@@ -496,10 +502,15 @@ impl CoreBifRegistry {
         if let Some(entry) = CORE_BIF_TABLE.get(slot) {
             return (entry.func)(env, args);
         }
-        let Some(ext_entry) = EXT_STDLIB_BIF_TABLE.get(slot - CORE_BIF_TABLE.len()) else {
+        let ext_idx = slot - CORE_BIF_TABLE.len();
+        if let Some(ext_entry) = EXT_STDLIB_BIF_TABLE.get(ext_idx) {
+            return (ext_entry.func)(env, args);
+        }
+        let ora_idx = ext_idx - EXT_STDLIB_BIF_TABLE.len();
+        let Some(ora_entry) = crate::oracle_bifs::ORACLE_STDLIB_BIF_TABLE.get(ora_idx) else {
             return BifRet::err(BifErr::BadArg);
         };
-        (ext_entry.func)(env, args)
+        (ora_entry.func)(env, args)
     }
 }
 

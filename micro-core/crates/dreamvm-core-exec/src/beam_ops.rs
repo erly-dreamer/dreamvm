@@ -14,21 +14,20 @@ use dreamvm_core_code::{
     BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsCreateSegOp, BsGeneralOp,
     CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CodeModule, CodeServer,
     ExportLookup, FAULT_BAD_BS_MATCH, FAULT_BAD_INSN, FAULT_MAX_HEAP_KILLED,
-    FAULT_UNCAUGHT_EXCEPTION, Insn, MapOpDesc, NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS, NativeRecordOp,
-    Op16, Opcode, RecordDefDesc, Reg16, TypeTestKind,
+    FAULT_UNCAUGHT_EXCEPTION, Insn, JumpTableDesc, MapOpDesc, NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS,
+    NativeRecordOp, Op16, Opcode, RecordDefDesc, Reg16, TypeTestKind,
 };
 use dreamvm_core_heap::bigint::{
     bigint_abs, bigint_add, bigint_band, bigint_bnot, bigint_bor, bigint_bsl, bigint_bsr,
     bigint_bxor, bigint_div, bigint_mul, bigint_neg, bigint_rem, bigint_sub, bigint_to_f64,
     from_sign_and_limbs, from_u64,
 };
-use dreamvm_core_heap::binary::{alloc_writable_bin_raw, sub_bitstring_slice_raw};
+use dreamvm_core_heap::binary::{alloc_writable_bin_raw, extract_otp_bitstring_raw};
 use dreamvm_core_heap::bs_create::{
     BsCreateErrKind, BsCreateSeg, MAX_BS_CREATE_BYTES, bs_create_bin_ret,
 };
 use dreamvm_core_heap::bs_match::{
-    bs_get_binary_bytes_raw, bs_get_u8_raw, bs_get_u16_be_raw, bs_get_u32_be_raw,
-    bs_start_match_raw,
+    bs_get_u8_raw, bs_get_u16_be_raw, bs_get_u32_be_raw, bs_start_match_raw,
 };
 use dreamvm_core_heap::compare::{beam_cmp_with_atom_table, beam_eq_arith, beam_eq_exact};
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
@@ -699,6 +698,7 @@ pub fn bif_err_to_reason_word(
         BifErr::BadMap => alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADMAP), culprit]),
         BifErr::BadKey => alloc_tuple_gc(env, &[RawWord::atom(ATOM_BADKEY), culprit]),
         BifErr::BadArity => RawWord::atom(ATOM_BADARITY),
+        BifErr::BadArith => RawWord::atom(ATOM_BADARITH),
         BifErr::SystemLimit => {
             let sys_atom = env
                 .atoms
@@ -1115,7 +1115,76 @@ fn eval_erlang_op_bif(
             env.module,
             env.code_server,
         ))),
+        ("++", 2) => {
+            let Some(heads) = unpack_proper_list(env.heap, a0) else {
+                return Err(ATOM_BADARG);
+            };
+            let base = env.saved_words.len();
+            env.saved_words.push(a1);
+            env.saved_words.extend_from_slice(&heads);
+            let need = heads.len() * 2;
+            if need > 0 && env.heap.young_top + need > env.heap.young.len() {
+                gc_turn_roots(env, None, need);
+            }
+            let mut acc = env.saved_words[base];
+            for i in (0..heads.len()).rev() {
+                let h = env.saved_words[base + 1 + i];
+                acc = alloc_cons_gc(env, h, acc);
+            }
+            env.saved_words.truncate(base);
+            Ok(acc)
+        }
+        ("--", 2) => {
+            let (Some(mut lhs), Some(rhs)) = (
+                unpack_proper_list(env.heap, a0),
+                unpack_proper_list(env.heap, a1),
+            ) else {
+                return Err(ATOM_BADARG);
+            };
+            for r in rhs {
+                if let Some(pos) = lhs.iter().position(|&l| eq_exact(env.heap, l, r)) {
+                    lhs.remove(pos);
+                }
+            }
+            let base = env.saved_words.len();
+            env.saved_words.extend_from_slice(&lhs);
+            let need = lhs.len() * 2;
+            if need > 0 && env.heap.young_top + need > env.heap.young.len() {
+                gc_turn_roots(env, None, need);
+            }
+            let mut acc = RawWord::nil();
+            for i in (0..lhs.len()).rev() {
+                let h = env.saved_words[base + i];
+                acc = alloc_cons_gc(env, h, acc);
+            }
+            env.saved_words.truncate(base);
+            Ok(acc)
+        }
         _ => Err(ATOM_UNDEF),
+    }
+}
+
+#[inline]
+pub fn resolve_select_val_jump(
+    env: &InterpTurnEnv<'_, '_>,
+    jt: &JumpTableDesc,
+    val: RawWord,
+) -> u32 {
+    if let JumpTableDesc::LinearLiteral {
+        keys,
+        targets,
+        fail_pc,
+    } = jt
+    {
+        for (&kop, &target) in keys.iter().zip(targets.iter()) {
+            let kw = read_op16(env.regs, env.saved_words, env.module, kop);
+            if eq_exact(env.heap, val, kw) {
+                return target;
+            }
+        }
+        *fail_pc
+    } else {
+        jt.resolve(val)
     }
 }
 
@@ -1398,7 +1467,13 @@ fn raise_caller_error_with_args(
     args_list: RawWord,
     extra_opts: Option<RawWord>,
 ) -> Result<usize, TurnOutcome> {
-    if !eval_type_test(env.heap, TypeTestKind::List, args_list) {
+    let is_none_atom = extra_opts.is_some()
+        && args_list
+            .as_atom()
+            .and_then(|a| env.atoms?.resolve(a))
+            .as_deref()
+            == Some("none");
+    if !is_none_atom && !eval_type_test(env.heap, TypeTestKind::List, args_list) {
         return raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_BADARG));
     }
     if let Some(opts) = extra_opts
@@ -1421,12 +1496,14 @@ fn raise_caller_error_with_args(
             let (h, t) = read.as_cons(bw)?;
             let m = read.tuple_element_1based(h, 1)?.raw();
             let f = read.tuple_element_1based(h, 2)?.raw();
-            Some((m, f, t.raw()))
+            let ar = read.tuple_element_1based(h, 3)?.raw();
+            Some((m, f, ar, t.raw()))
         })
         .flatten();
-    let final_frames = if let Some((m, f, rest)) = split {
+    let final_frames = if let Some((m, f, caller_ar, rest)) = split {
+        let third = if is_none_atom { caller_ar } else { args_reloc };
         env.saved_words.push(rest);
-        let top = alloc_tuple_gc(env, &[m, f, args_reloc, opts_reloc]);
+        let top = alloc_tuple_gc(env, &[m, f, third, opts_reloc]);
         let r = env.saved_words.pop().unwrap_or(RawWord::nil());
         alloc_cons_gc(env, top, r)
     } else {
@@ -1977,7 +2054,14 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         ) {
             *reds = reds.saturating_sub(1);
             return match core_res {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail),
+                Ok(val) => {
+                    if exceeds_max_heap_kill(env) {
+                        *env.pc = pc as u32;
+                        *env.reductions_left = *reds;
+                        return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+                    }
+                    finish_bif_call_return(env, pc, *reds, val, is_tail)
+                }
                 Err((err, culprit)) => {
                     let base = env.saved_words.len();
                     env.saved_words.extend_from_slice(&args_copy[..arity_u]);
@@ -2237,7 +2321,14 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         ) {
             *reds = reds.saturating_sub(1);
             return match core_res {
-                Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail),
+                Ok(val) => {
+                    if exceeds_max_heap_kill(env) {
+                        *env.pc = pc as u32;
+                        *env.reductions_left = *reds;
+                        return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+                    }
+                    finish_bif_call_return(env, pc, *reds, val, is_tail)
+                }
                 Err((err, culprit)) => {
                     let base = env.saved_words.len();
                     env.saved_words.extend_from_slice(&args_copy[..arity_u]);
@@ -2258,6 +2349,52 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     .map(Some)
                 }
             };
+        }
+    }
+
+    let mut args_copy = [RawWord::nil(); NUM_X_REGS];
+    args_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
+
+    // Native `erlang:*` op/guard BIFs take precedence over `otp/erlang.beam` `nif_error` stubs,
+    // while falling through to `CodeServer` on `ATOM_UNDEF` so pure-Erlang wrappers in
+    // `otp/erlang.beam` (e.g. `atom_to_binary/1`, `float_to_binary/1`) run their `.beam` body!
+    if is_erlang {
+        let synth_site = BifSiteDesc {
+            mod_atom,
+            fun_atom,
+            arity,
+            live: arity,
+            dst: Reg16::x(0),
+            fail_pc: NO_FAIL_PC,
+            args: [Op16::x_reg(0), Op16::x_reg(1), Op16::x_reg(2)],
+            bif_ic_idx: u32::MAX,
+        };
+        match eval_bif_site_with_kernel(env, &synth_site, kctx) {
+            Ok(val) => {
+                *reds = reds.saturating_sub(1);
+                if exceeds_max_heap_kill(env) {
+                    *env.pc = pc as u32;
+                    *env.reductions_left = *reds;
+                    return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
+                }
+                return finish_bif_call_return(env, pc, *reds, val, is_tail);
+            }
+            Err(reason_word) if reason_word != RawWord::atom(ATOM_UNDEF) => {
+                *reds = reds.saturating_sub(1);
+                let em = error_info_module_for(env.atoms, mod_atom, reason_word);
+                return raise_bif_error_with_frame(
+                    env,
+                    pc,
+                    *reds,
+                    reason_word,
+                    mod_atom,
+                    fun_atom,
+                    &args_copy[..arity_u],
+                    em,
+                )
+                .map(Some);
+            }
+            Err(_) => {}
         }
     }
 
@@ -2302,51 +2439,22 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
         return Ok(Some(entry_pc as usize));
     }
 
-    let mut args_copy = [RawWord::nil(); NUM_X_REGS];
-    args_copy[..arity_u].copy_from_slice(&env.regs[..arity_u]);
-    if !is_erlang {
-        *reds = reds.saturating_sub(1);
-        return raise_bif_error_with_frame(
-            env,
-            pc,
-            *reds,
-            RawWord::atom(ATOM_UNDEF),
-            mod_atom,
-            fun_atom,
-            &args_copy[..arity_u],
-            None,
-        )
-        .map(Some);
-    }
-
-    let synth_site = BifSiteDesc {
+    *reds = reds.saturating_sub(1);
+    raise_bif_error_with_frame(
+        env,
+        pc,
+        *reds,
+        RawWord::atom(ATOM_UNDEF),
         mod_atom,
         fun_atom,
-        arity,
-        live: arity,
-        dst: Reg16::x(0),
-        fail_pc: NO_FAIL_PC,
-        args: [Op16::x_reg(0), Op16::x_reg(1), Op16::x_reg(2)],
-        bif_ic_idx: u32::MAX,
-    };
-    *reds = reds.saturating_sub(1);
-    match eval_bif_site_with_kernel(env, &synth_site, kctx) {
-        Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail),
-        Err(reason_word) => {
-            let em = error_info_module_for(env.atoms, mod_atom, reason_word);
-            raise_bif_error_with_frame(
-                env,
-                pc,
-                *reds,
-                reason_word,
-                mod_atom,
-                fun_atom,
-                &args_copy[..arity_u],
-                em,
-            )
-            .map(Some)
-        }
-    }
+        &args_copy[..arity_u],
+        if is_erlang {
+            Some("erl_erts_errors")
+        } else {
+            None
+        },
+    )
+    .map(Some)
 }
 
 /// Executes `BPutMapAssoc` (`=>`) and `BPutMapExact` (`:=`), supporting `FlatMap`,
@@ -2832,39 +2940,24 @@ pub fn exec_beam_bs_get_binary(
         bits
     };
 
-    if (bits_needed & 7) == 0 {
-        let byte_len = (bits_needed >> 3) as usize;
-        match env
-            .heap
-            .with_heap_mut(|h| bs_get_binary_bytes_raw(h, mctx, byte_len))
-        {
-            Some((Ok(sub), ov)) => {
-                write_reg16(env.regs, env.saved_words, desc.dst, sub);
-                if ov.is_some() {
-                    gc_turn_roots(env, ov.as_ref(), 8);
-                }
-                Ok(pc + 1)
-            }
-            _ => Ok(desc.fail_pc as usize),
-        }
-    } else {
-        match env.heap.with_heap_mut(|h| {
-            sub_bitstring_slice_raw(h, orig, bit_off as usize, bits_needed as usize)
-        }) {
-            Some((Ok(sub), ov)) => {
+    match env.heap.with_heap_mut(|h| {
+        extract_otp_bitstring_raw(h, orig, bit_off as usize, bits_needed as usize)
+    }) {
+        Some((Ok(sub), ov)) => {
+            if !desc.preserve_pos {
                 let _ = write_mctx_bit_offset(env.heap, mctx, bit_off + bits_needed);
-                write_reg16(env.regs, env.saved_words, desc.dst, sub);
-                if ov.is_some() {
-                    gc_turn_roots(env, ov.as_ref(), 8);
-                }
-                Ok(pc + 1)
             }
-            _ => {
-                if desc.fail_pc != NO_FAIL_PC {
-                    Ok(desc.fail_pc as usize)
-                } else {
-                    Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH))
-                }
+            write_reg16(env.regs, env.saved_words, desc.dst, sub);
+            if ov.is_some() {
+                gc_turn_roots(env, ov.as_ref(), 16);
+            }
+            Ok(pc + 1)
+        }
+        _ => {
+            if desc.fail_pc != NO_FAIL_PC {
+                Ok(desc.fail_pc as usize)
+            } else {
+                Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH))
             }
         }
     }
@@ -3695,7 +3788,7 @@ pub fn execute_beam_mfa(
             };
             let mut regs = [RawWord::nil(); NUM_X_REGS];
             regs[..6].copy_from_slice(&actor.hot.x);
-            regs[6..].copy_from_slice(&actor.exec.x_ext);
+            regs[6..].copy_from_slice(&*actor.exec.x_ext);
 
             let active_mod: &CodeModule = code_server
                 .get_by_id(beam.active_mod_id)

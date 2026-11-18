@@ -137,7 +137,7 @@ pub fn poll_actor_turn_with_code(
         ExecutionHome::Beam(beam) => {
             let mut regs = [RawWord::nil(); NUM_X_REGS];
             regs[..6].copy_from_slice(&actor.hot.x);
-            regs[6..].copy_from_slice(&actor.exec.x_ext);
+            regs[6..].copy_from_slice(&*actor.exec.x_ext);
 
             let active_mod: &CodeModule = code_server
                 .and_then(|cs| cs.get_by_id(beam.active_mod_id))

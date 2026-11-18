@@ -1471,6 +1471,7 @@ fn flush_down_in_turn_env(env: &mut InterpTurnEnv<'_, '_>, mon_ref_id: u64) -> b
 #[derive(Clone, Debug)]
 pub struct CompletedActorRecord {
     pub normal_return: Option<DetachedTerm>,
+    pub uncaught_exception: Option<(u32, DetachedTerm)>,
     pub exit_reason: DetachedTerm,
     pub total_reds: u64,
 }
@@ -1949,7 +1950,7 @@ impl SchedulerShard {
         };
         if ps.is_killed() {
             let killed = DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed));
-            self.terminate_actor(slot_idx, None, killed);
+            self.terminate_actor(slot_idx, None, None, killed);
             return;
         }
         if !ps.has_pending_signals() {
@@ -1977,7 +1978,7 @@ impl SchedulerShard {
             }
         }
         if let Some(reason) = term_reason {
-            self.terminate_actor(slot_idx, None, reason);
+            self.terminate_actor(slot_idx, None, None, reason);
         } else {
             if let Some(Some(actor)) = self.slots.get(slot_idx as usize) {
                 self.sync_pid_slot_telemetry(actor, slot_idx);
@@ -2057,7 +2058,7 @@ impl SchedulerShard {
                     ExecutionHome::Beam(beam) => {
                         let mut regs = [RawWord::nil(); NUM_X_REGS];
                         regs[..6].copy_from_slice(&actor.hot.x);
-                        regs[6..].copy_from_slice(&actor.exec.x_ext);
+                        regs[6..].copy_from_slice(&*actor.exec.x_ext);
 
                         let active_mod: &CodeModule = self
                             .code_server
@@ -2240,6 +2241,7 @@ impl SchedulerShard {
                 self.terminate_actor(
                     slot_idx,
                     normal_ret,
+                    None,
                     DetachedTerm::immediate(RawWord::atom(ATOM_NORMAL)),
                 );
             }
@@ -2270,16 +2272,26 @@ impl SchedulerShard {
                     }
                 }
 
-                let exit_reason = if let Some(explicit) = self_term {
-                    explicit
+                let (uncaught_exc, exit_reason) = if let Some(explicit) = self_term {
+                    (Some((ATOM_EXIT, explicit.clone())), explicit)
                 } else if code == FAULT_MAX_HEAP_KILLED {
-                    DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed))
+                    let k = DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed));
+                    (Some((ATOM_EXIT, k.clone())), k)
                 } else if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
-                    extract_actor_fault_reason(actor, &self.atoms, code)
+                    let uncaught = if code == FAULT_UNCAUGHT_EXCEPTION {
+                        let cls = actor.reg(0).as_atom().unwrap_or(ATOM_ERROR);
+                        let raw_rsn = actor.reg(1);
+                        let rsn = DetachedTerm::from_owner(&mut actor.exec.heap, raw_rsn);
+                        Some((cls, rsn))
+                    } else {
+                        None
+                    };
+                    let er = extract_actor_fault_reason(actor, &self.atoms, code);
+                    (uncaught, er)
                 } else {
-                    DetachedTerm::immediate(RawWord::small(code as i64))
+                    (None, DetachedTerm::immediate(RawWord::small(code as i64)))
                 };
-                self.terminate_actor(slot_idx, None, exit_reason);
+                self.terminate_actor(slot_idx, None, uncaught_exc, exit_reason);
             }
             TurnOutcomeView::Yield => {
                 if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
@@ -2316,11 +2328,12 @@ impl SchedulerShard {
                 if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
                     actor.hot.status = ActorStatus::WaitingRecv;
                     let mut probe_cur = actor.hot.save_cursor;
-                    if actor
-                        .exec
-                        .mailbox
-                        .peek_at_cursor(actor.hot.msg_head, &mut probe_cur)
-                        .is_some()
+                    if !actor.is_clauseless_beam_wait()
+                        && actor
+                            .exec
+                            .mailbox
+                            .peek_at_cursor(actor.hot.msg_head, &mut probe_cur)
+                            .is_some()
                     {
                         actor.hot.status = ActorStatus::Runnable;
                         self.run_queue.push_back(slot_idx);
@@ -2335,11 +2348,12 @@ impl SchedulerShard {
                     actor.hot.active_timer = TimerToken(tok_raw);
                     actor.hot.status = ActorStatus::WaitingTimer;
                     let mut probe_cur = actor.hot.save_cursor;
-                    if actor
-                        .exec
-                        .mailbox
-                        .peek_at_cursor(actor.hot.msg_head, &mut probe_cur)
-                        .is_some()
+                    if !actor.is_clauseless_beam_wait()
+                        && actor
+                            .exec
+                            .mailbox
+                            .peek_at_cursor(actor.hot.msg_head, &mut probe_cur)
+                            .is_some()
                     {
                         let _ = self.timer_wheel.cancel(actor.hot.active_timer);
                         actor.hot.active_timer = TimerToken::NONE;
@@ -2518,6 +2532,7 @@ impl SchedulerShard {
         &mut self,
         slot_idx: u32,
         normal_return: Option<DetachedTerm>,
+        uncaught_exception: Option<(u32, DetachedTerm)>,
         reason: DetachedTerm,
     ) {
         let Some(mut actor) = self.slots.get_mut(slot_idx as usize).and_then(|s| s.take()) else {
@@ -2558,6 +2573,7 @@ impl SchedulerShard {
                 pid.0,
                 CompletedActorRecord {
                     normal_return,
+                    uncaught_exception,
                     exit_reason: reason.clone(),
                     total_reds,
                 },
@@ -3230,6 +3246,7 @@ impl SimCluster {
             for slot_idx in to_kill {
                 shard.terminate_actor(
                     slot_idx,
+                    None,
                     None,
                     DetachedTerm::immediate(RawWord::atom(killed_atom)),
                 );

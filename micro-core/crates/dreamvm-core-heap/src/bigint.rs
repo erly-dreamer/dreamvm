@@ -1262,13 +1262,8 @@ fn any_low_bit_set(limb_at: impl Fn(usize) -> u64, up_to_bit: usize) -> bool {
     false
 }
 
-#[inline]
-fn get_bit(limb_at: impl Fn(usize) -> u64, bit_idx: usize) -> bool {
-    let word_idx = bit_idx / 64;
-    let bit_off = (bit_idx % 64) as u32;
-    ((limb_at(word_idx) >> bit_off) & 1) != 0
-}
-
+/// OTP 29 `big_to_double` (`erts/emulator/beam/big.c`): walks `u64` limbs from MSW to LSW
+/// performing one IEEE-754 rounded multiply-and-add per limb (`d = d * 2^64 + limb`).
 fn int_source_to_f64_inner(
     is_neg: bool,
     len: usize,
@@ -1277,37 +1272,15 @@ fn int_source_to_f64_inner(
     if len == 0 {
         return Some(0.0);
     }
-    let top = limb_at(len - 1);
-    if top == 0 {
-        return Some(0.0);
-    }
-    let bit_len = (len - 1) * 64 + (64 - top.leading_zeros() as usize);
-    if bit_len <= 53 {
-        let mag = limb_at(0) as f64;
-        return Some(if is_neg { -mag } else { mag });
-    }
-    if bit_len > 1024 {
-        return None;
-    }
-    let mut exp = bit_len - 1;
-    let shift = exp - 52;
-    let mut mant = extract_53_bits(&limb_at, len, shift);
-    let half = get_bit(&limb_at, shift - 1);
-    let sticky = any_low_bit_set(&limb_at, shift - 1);
-    if half && (sticky || (mant & 1) == 1) {
-        mant += 1;
-        if mant == (1u64 << 53) {
-            mant = 1u64 << 52;
-            exp += 1;
-            if exp > 1023 {
-                return None;
-            }
+    const BASE_F64: f64 = 18_446_744_073_709_551_616.0; // 2^64
+    let mut d = 0.0_f64;
+    for idx in (0..len).rev() {
+        d = d * BASE_F64 + (limb_at(idx) as f64);
+        if !d.is_finite() {
+            return None;
         }
     }
-    let sign_bit = if is_neg { 1u64 << 63 } else { 0 };
-    let biased_exp = ((exp + 1023) as u64) << 52;
-    let frac = mant & ((1u64 << 52) - 1);
-    Some(f64::from_bits(sign_bit | biased_exp | frac))
+    Some(if is_neg && d != 0.0 { -d } else { d })
 }
 
 fn limbs_to_f64(is_neg: bool, limbs: &[RawWord]) -> Option<f64> {

@@ -11,6 +11,7 @@ dreamvm-core-word = { path = "../dreamvm-core-word" }
 dreamvm-core-heap = { path = "../dreamvm-core-heap" }
 erly-term-hash = { path = "../../../../erly/crates/erly-term-hash" }
 flate2 = "1"
+libm = "0.2"
 
 [lints]
 workspace = true

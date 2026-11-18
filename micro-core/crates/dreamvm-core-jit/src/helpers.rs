@@ -194,6 +194,7 @@ pub struct JitTurnCtx<'turn, 'code> {
     pub y_stack_ptr: *mut RawWord,
     pub y_stack_len: usize,
     pub x_ext_ptr: *mut RawWord,
+    pub fregs_ptr: *mut f64,
     pub ic_table_ptr: *mut u32,
     pub root_lits_ptr: *const RawWord,
     pub export_ics_ptr: *const ExportIC,
@@ -218,6 +219,7 @@ pub struct JitTurnCtx<'turn, 'code> {
     pub cached_refc_ptr: *const u8,
     pub cached_refc_len: usize,
     pub native_ext_calls: u64,
+    max_ic_count: usize,
     mod_views_storage: Vec<JitModView>,
     pub rust_env: JitRustEnv<'turn, 'code>,
 }
@@ -225,11 +227,13 @@ pub struct JitTurnCtx<'turn, 'code> {
 impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
     pub fn new(rust_env: JitRustEnv<'turn, 'code>) -> Self {
         let mut mod_views_storage = Vec::new();
+        let mut max_ic_count = rust_env.module.ic_count.max(1);
         if let Some(cs) = rust_env.code_server {
             let count = cs.module_count_by_id();
             mod_views_storage.reserve(count);
             for id in 0..count {
                 if let Some(m) = cs.get_by_id(id as u32) {
+                    max_ic_count = max_ic_count.max(m.ic_count);
                     mod_views_storage.push(JitModView {
                         root_lits_ptr: m.root_literals.as_ptr(),
                         export_ics_ptr: m.export_ics.as_ptr(),
@@ -249,6 +253,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             y_stack_ptr: core::ptr::null_mut(),
             y_stack_len: 0,
             x_ext_ptr: core::ptr::null_mut(),
+            fregs_ptr: core::ptr::null_mut(),
             ic_table_ptr: core::ptr::null_mut(),
             root_lits_ptr: core::ptr::null(),
             export_ics_ptr: core::ptr::null(),
@@ -273,6 +278,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
             cached_refc_ptr: core::ptr::null(),
             cached_refc_len: 0,
             native_ext_calls: 0,
+            max_ic_count,
             mod_views_storage,
             rust_env,
         };
@@ -328,6 +334,7 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
         let lit_ptr = self.rust_env.exec.heap.lit.as_ptr();
         self.space_ptrs = [young_ptr, old_ptr, lit_ptr, young_ptr];
         self.x_ext_ptr = self.rust_env.exec.x_ext.as_mut_ptr();
+        self.fregs_ptr = self.rust_env.fregs.as_mut_ptr();
         self.root_lits_ptr = self.rust_env.module.root_literals.as_ptr();
         self.export_ics_ptr = self.rust_env.module.export_ics.as_ptr();
 
@@ -378,6 +385,10 @@ impl<'turn, 'code> JitTurnCtx<'turn, 'code> {
                 beam.saved_words.len()
             };
             self.y_stack_ptr = beam.saved_words.as_mut_ptr();
+            let needed_ics = self.max_ic_count.max(self.rust_env.module.ic_count).max(1);
+            if beam.ic_table.len() < needed_ics {
+                beam.ic_table.resize(needed_ics, 0);
+            }
             self.ic_table_ptr = beam.ic_table.as_mut_ptr();
         }
     }
@@ -413,7 +424,7 @@ fn with_synced_env<R>(
 
         let mut regs = [RawWord::nil(); NUM_X_REGS];
         regs[..6].copy_from_slice(&actor.x);
-        regs[6..].copy_from_slice(&ctx.rust_env.exec.x_ext);
+        regs[6..].copy_from_slice(&*ctx.rust_env.exec.x_ext);
 
         let mut active_id = ctx.active_mod_id;
         let mut env = InterpTurnEnv {
@@ -982,7 +993,9 @@ pub extern "C" fn rt_select_jump(
                 None => jt.resolve(RawWord::NON_VALUE),
             })
         } else {
-            Some(jt.resolve(val))
+            Some(dreamvm_core_exec::beam_ops::resolve_select_val_jump(
+                env, jt, val,
+            ))
         }
     });
     match target_opt {
@@ -1354,10 +1367,11 @@ pub extern "C" fn rt_exec_complex(
                 Err(TurnOutcome::WAITING_RECV)
             }
             x if x == Opcode::BWaitTimeout as u8 => {
-                if env
-                    .mailbox
-                    .peek_at_cursor(*env.msg_head, env.save_cursor)
-                    .is_some()
+                if insn.imm_u32() != pc as u32
+                    && env
+                        .mailbox
+                        .peek_at_cursor(*env.msg_head, env.save_cursor)
+                        .is_some()
                 {
                     return Ok(insn.imm_u32() as usize);
                 }

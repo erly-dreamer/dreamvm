@@ -1605,6 +1605,45 @@ pub fn bif_erts_internal_map_next<'call>(
         return BifRet::err(BifErr::BadArg);
     }
 
+    let map = map_val.raw();
+    let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+
+    if is_iter_mode && (pos_val.raw().is_nil() || is_cons_word(pos_val.raw())) {
+        let mut cur = pos_val.raw();
+        let mut chunk_pairs: Vec<(RawWord, RawWord)> = Vec::with_capacity(MAP_NEXT_CHUNK_SIZE);
+        while is_cons_word(cur) && chunk_pairs.len() < MAP_NEXT_CHUNK_SIZE {
+            let Some(cell) = ctx.heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            let key = cell[0];
+            cur = cell[1];
+            if let Some(&(_, v)) = pairs
+                .iter()
+                .find(|&&(k, _)| heap_term_eq_exact(&ctx.heap, k, key))
+            {
+                chunk_pairs.push((key, v));
+            }
+        }
+        // Validate remaining tail if exhausted before hitting chunk limit
+        if !cur.is_nil() && !is_cons_word(cur) {
+            return BifRet::err(BifErr::BadArg);
+        }
+        if chunk_pairs.is_empty() {
+            return BifRet::ok(BifVal::atom(none_atom_id));
+        }
+        let mut acc = if cur.is_nil() {
+            RawWord::atom(none_atom_id)
+        } else {
+            ctx.heap.alloc_cons(cur, map)
+        };
+        for &(k, v) in chunk_pairs.iter().rev() {
+            acc = ctx.heap.alloc_tuple(&[k, v, acc]);
+        }
+        return BifRet::ok(BifVal::from_raw_unchecked_call(acc));
+    }
+
     let Some(pos_i64) = pos_val.as_small() else {
         return BifRet::err(BifErr::BadArg);
     };
@@ -1612,11 +1651,6 @@ pub fn bif_erts_internal_map_next<'call>(
         return BifRet::err(BifErr::BadArg);
     }
     let pos = pos_i64 as usize;
-    let map = map_val.raw();
-
-    let Ok(pairs) = collect_map_pairs_in_heap(&ctx.heap, map) else {
-        return BifRet::err(BifErr::BadArg);
-    };
     let len = pairs.len();
     if pos > len {
         return BifRet::err(BifErr::BadArg);

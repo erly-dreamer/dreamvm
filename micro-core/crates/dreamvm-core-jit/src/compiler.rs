@@ -65,6 +65,7 @@ const OFF_CTX_SPACES: i32 = offset_of!(JitTurnCtx<'static, 'static>, space_ptrs)
 const OFF_CTX_Y_STACK_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, y_stack_ptr) as i32;
 const OFF_CTX_Y_STACK_LEN: i32 = offset_of!(JitTurnCtx<'static, 'static>, y_stack_len) as i32;
 const OFF_CTX_X_EXT_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, x_ext_ptr) as i32;
+const OFF_CTX_FREGS_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, fregs_ptr) as i32;
 const OFF_CTX_IC_TABLE_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, ic_table_ptr) as i32;
 const OFF_CTX_ROOT_LITS_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, root_lits_ptr) as i32;
 const OFF_CTX_EXPORT_ICS_PTR: i32 = offset_of!(JitTurnCtx<'static, 'static>, export_ics_ptr) as i32;
@@ -284,6 +285,9 @@ fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
                 targets, fail_pc, ..
             }
             | JumpTableDesc::TupleArity {
+                targets, fail_pc, ..
+            }
+            | JumpTableDesc::LinearLiteral {
                 targets, fail_pc, ..
             } => {
                 mark_disp(*fail_pc as usize, &mut is_leader, &mut is_dispatch);
@@ -1910,7 +1914,7 @@ impl<'m> LowerState<'m> {
                 bx.ins().jump(self.fault_bad_pc_blk, &[]);
                 return true;
             };
-            if d.unit != 8 {
+            if d.unit != 8 || d.preserve_pos {
                 let a = bx.ins().iconst(types::I64, pc as i64);
                 let b = bx.ins().iconst(types::I64, insn.0 as i64);
                 let r = self.emit_callout(bx, OFF_H_EXEC_COMPLEX, a, b);
@@ -2028,6 +2032,14 @@ impl<'m> LowerState<'m> {
         bx.switch_to_block(alloc_sub_blk);
         let bits_needed = bx.block_params(alloc_sub_blk)[0];
         let end_bit = bx.block_params(alloc_sub_blk)[1];
+        if is_beam {
+            let over_512 = bx
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThan, bits_needed, 512);
+            let fast_sub_blk = bx.create_block();
+            bx.ins().brif(over_512, fast_sub_blk, &[], slow_blk, &[]);
+            bx.switch_to_block(fast_sub_blk);
+        }
         let (slot_ptr, old_top) = self.emit_young_bump_alloc(bx, 4);
         let mc_post = if let Some(d) = beam_desc {
             self.read_op16(bx, d.ctx)
@@ -2275,7 +2287,13 @@ impl<'m> LowerState<'m> {
                         self.val_actor,
                         OFF_ACTOR_YOUNG_LIMIT,
                     );
-                    let h_overflow = bx.ins().icmp(IntCC::UnsignedGreaterThan, next_htop, h_lim);
+                    let h_overflow = if stack_need == 0 && heap_need == 0 {
+                        let ov = bx.ins().icmp(IntCC::UnsignedGreaterThan, next_htop, h_lim);
+                        let lim_zero = bx.ins().icmp_imm(IntCC::Equal, h_lim, 0);
+                        bx.ins().bor(ov, lim_zero)
+                    } else {
+                        bx.ins().icmp(IntCC::UnsignedGreaterThan, next_htop, h_lim)
+                    };
                     let slow = bx.ins().bor(y_overflow, h_overflow);
 
                     let fast_blk = bx.create_block();
@@ -2309,7 +2327,7 @@ impl<'m> LowerState<'m> {
                     bx.ins().jump(cont_blk, &[]);
 
                     bx.switch_to_block(slow_blk);
-                    let packed = (((insn.flags_u8() as u64) + 1) << 32) | (heap_need as u64);
+                    let packed = (((insn.c16() as u64) + 1) << 32) | (heap_need as u64);
                     let sn_v = bx.ins().iconst(types::I64, stack_need as i64);
                     let hn_v = bx.ins().iconst(types::I64, packed as i64);
                     let r = self.emit_callout(bx, OFF_H_ALLOC_STACK_HEAP, sn_v, hn_v);
@@ -2319,7 +2337,7 @@ impl<'m> LowerState<'m> {
                     bx.switch_to_block(cont_blk);
                     false
                 } else {
-                    let packed = (((insn.flags_u8() as u64) + 1) << 32) | (heap_need as u64);
+                    let packed = (((insn.c16() as u64) + 1) << 32) | (heap_need as u64);
                     let sn_v = bx.ins().iconst(types::I64, stack_need as i64);
                     let hn_v = bx.ins().iconst(types::I64, packed as i64);
                     let r = self.emit_callout(bx, OFF_H_ALLOC_STACK_HEAP, sn_v, hn_v);
@@ -3369,6 +3387,19 @@ impl<'m> LowerState<'m> {
                 let b = bx.ins().iconst(types::I64, insn.0 as i64);
                 let r = self.emit_callout(bx, OFF_H_EXEC_COMPLEX, a, b);
                 self.emit_check_sentinel(bx, r, None);
+                let fregs_base = bx.ins().load(
+                    types::I64,
+                    MemFlags::trusted(),
+                    self.val_ctx,
+                    OFF_CTX_FREGS_PTR,
+                );
+                let f_big = bx.ins().load(
+                    types::F64,
+                    MemFlags::trusted(),
+                    fregs_base,
+                    (dst_fr * 8) as i32,
+                );
+                bx.def_var(self.var_fr[dst_fr], f_big);
                 bx.ins().jump(cont_blk, &[]);
 
                 bx.switch_to_block(cont_blk);
@@ -4277,7 +4308,7 @@ impl JitEngine {
                         };
                         let mut regs = [RawWord::nil(); NUM_X_REGS];
                         regs[..6].copy_from_slice(&actor.hot.x);
-                        regs[6..].copy_from_slice(&actor.exec.x_ext);
+                        regs[6..].copy_from_slice(&*actor.exec.x_ext);
                         let mut active_id = beam.active_mod_id;
                         let mut env = InterpTurnEnv {
                             self_pid: actor.hot.pid,

@@ -10,8 +10,8 @@ use core::hint::cold_path;
 use std::sync::Arc;
 
 use dreamvm_core_word::{
-    BrandWord, HDR_HEAP_BIN, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord, SPACE_LITERAL,
-    SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_MASK, TAG_OVERFLOW,
+    BrandWord, HDR_HEAP_BIN, HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, RawWord,
+    SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_MASK, TAG_OVERFLOW,
 };
 
 use crate::origin_alloc::OriginAlloc;
@@ -349,7 +349,149 @@ pub fn alloc_sub_bin_raw(
         .alloc_sub_bin(bit_len_rem, bit_off_rem, orig_bin, byte_offset, byte_len))
 }
 
-/// OTP `binary:part/3` signed-length entry point (negative `len` slices `[pos + len .. pos]`).
+/// Unwraps `(orig_bin, base_bit_offset, avail_bits)` for any `HeapBin`, `RefcBin`, `SubBin`,
+/// or `HDR_MATCH_CTX` (`t_bs_matchable`).
+pub fn unwrap_bit_window_in_heap(
+    heap: &HeapMut<'_>,
+    raw: RawWord,
+) -> Option<(RawWord, usize, usize)> {
+    let tail = heap.object_tail(raw, TAG_BOXED)?;
+    let hdr = tail.first()?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN | HDR_REFC_BIN => {
+            Some((raw, 0, RawWord::header_payload(hdr).saturating_mul(8)))
+        }
+        HDR_SUB_BIN => {
+            let sub = tail.get(..4)?;
+            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+            let base = (sub[2].0 as usize)
+                .saturating_mul(8)
+                .saturating_add(bit_off_rem as usize);
+            let len = (sub[3].0 as usize)
+                .saturating_mul(8)
+                .saturating_add(bit_len_rem as usize);
+            Some((sub[1], base, len))
+        }
+        HDR_MATCH_CTX => {
+            let mc = tail.get(..4)?;
+            let bit_off = mc[2].0 as usize;
+            let bit_lim = mc[3].0 as usize;
+            Some((mc[1], bit_off, bit_lim.saturating_sub(bit_off)))
+        }
+        _ => None,
+    }
+}
+
+/// Extracts `bit_len` bits starting at `bit_offset` within `bin` obeying OTP's exact
+/// `512`-bit (`ON_HEAP_BIN_LIMIT * 8`) ownership boundary:
+/// - `bit_len <= 512`: copies the bits into an independent `HeapBin` (wrapped in a `SubBin`
+///   over that `HeapBin` when `bit_len % 8 != 0`), retaining zero reference to any parent `RefcBin`.
+/// - `bit_len > 512`: allocates a zero-copy `SubBin` retaining `orig_bin`.
+pub fn extract_otp_bitstring_raw(
+    heap: &mut HeapMut<'_>,
+    bin: RawWord,
+    bit_offset: usize,
+    bit_len: usize,
+) -> Result<RawWord, HeapErr> {
+    let Some((orig_bin, base_bit_off, avail_bits)) = unwrap_bit_window_in_heap(heap, bin) else {
+        return Err(HeapErr::BadArg);
+    };
+    let Some(end_bit) = bit_offset.checked_add(bit_len) else {
+        return Err(HeapErr::BadArg);
+    };
+    if end_bit > avail_bits {
+        return Err(HeapErr::BadArg);
+    }
+    if bit_len == 0 {
+        return Ok(alloc_binary_raw(heap, &[]));
+    }
+    let abs_bit_off = base_bit_off.saturating_add(bit_offset);
+    if bit_len <= ON_HEAP_BIN_LIMIT * 8 {
+        let out_bytes = (bit_len + 7) >> 3;
+        let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+        let copied_ok = {
+            let Some(orig_tail) = heap.object_tail(orig_bin, TAG_BOXED) else {
+                return Err(HeapErr::BadArg);
+            };
+            let Some(&orig_hdr_w) = orig_tail.first() else {
+                return Err(HeapErr::BadArg);
+            };
+            let orig_hdr = orig_hdr_w.0;
+            let root_len = RawWord::header_payload(orig_hdr);
+            let Some(root_view) = extract_bytes_from_root_tail(orig_tail, heap.bins, 0, root_len)
+            else {
+                return Err(HeapErr::BadArg);
+            };
+            let src = root_view.as_slice();
+            if (abs_bit_off & 7) == 0 && (bit_len & 7) == 0 {
+                let b_off = abs_bit_off >> 3;
+                if let Some(sub) = src.get(b_off..b_off + out_bytes) {
+                    buf[..out_bytes].copy_from_slice(sub);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                let mut ok = true;
+                for k in 0..bit_len {
+                    let sbit = abs_bit_off + k;
+                    let Some(&sb) = src.get(sbit >> 3) else {
+                        ok = false;
+                        break;
+                    };
+                    let bit = (sb >> (7 - (sbit & 7))) & 1;
+                    buf[k >> 3] |= bit << (7 - (k & 7));
+                }
+                ok
+            }
+        };
+        if !copied_ok {
+            return Err(HeapErr::BadArg);
+        }
+        let hb = alloc_binary_raw(heap, &buf[..out_bytes]);
+        if (bit_len & 7) == 0 {
+            Ok(hb)
+        } else {
+            alloc_sub_bin_raw(heap, (bit_len & 7) as u8, 0, hb, 0, bit_len >> 3)
+        }
+    } else {
+        alloc_sub_bin_raw(
+            heap,
+            (bit_len & 7) as u8,
+            (abs_bit_off & 7) as u8,
+            orig_bin,
+            abs_bit_off >> 3,
+            bit_len >> 3,
+        )
+    }
+}
+
+/// OTP `binary:referenced_byte_size/1` over any bitstring (`HeapBin`, `RefcBin`, `SubBin`, `MatchCtx`):
+/// - For a `RefcBin`-backed window, reports the retained `RefcBin` allocation byte size.
+/// - For an inline `HeapBin`-backed value, reports complete bytes (`bit_len >> 3`, excluding partial tail bits).
+pub fn bitstring_referenced_byte_size_raw(
+    heap: &HeapMut<'_>,
+    bin: RawWord,
+) -> Result<usize, HeapErr> {
+    let Some((orig_bin, _, bit_len)) = unwrap_bit_window_in_heap(heap, bin) else {
+        return Err(HeapErr::BadArg);
+    };
+    let Some(orig_tail) = heap.object_tail(orig_bin, TAG_BOXED) else {
+        return Err(HeapErr::BadArg);
+    };
+    let Some(&orig_hdr_w) = orig_tail.first() else {
+        return Err(HeapErr::BadArg);
+    };
+    let orig_hdr = orig_hdr_w.0;
+    match orig_hdr & HDR_SUBTAG_MASK {
+        HDR_REFC_BIN => Ok(RawWord::header_payload(orig_hdr)),
+        HDR_HEAP_BIN => Ok(bit_len >> 3),
+        _ => Err(HeapErr::BadArg),
+    }
+}
+
+/// OTP `binary:part/3` signed-length entry point (negative `len` slices `[pos + len .. pos]`),
+/// enforcing whole-byte binary subject (`bit_len % 8 == 0`) and OTP's `<= 64`-byte copy threshold.
 #[inline(always)]
 pub fn binary_part_signed_raw(
     heap: &mut HeapMut<'_>,
@@ -360,19 +502,38 @@ pub fn binary_part_signed_raw(
     if pos < 0 {
         return Err(HeapErr::BadArg);
     }
-    if len >= 0 {
-        sub_binary_slice_raw(heap, bin, pos as usize, len as usize)
+    let Some((_, _, avail_bits)) = unwrap_bit_window_in_heap(heap, bin) else {
+        return Err(HeapErr::BadArg);
+    };
+    if (avail_bits & 7) != 0 {
+        return Err(HeapErr::BadArg);
+    }
+    let avail_bytes = avail_bits >> 3;
+    let (start_byte, byte_len) = if len >= 0 {
+        (pos as usize, len as usize)
     } else {
         let abs_len = len.unsigned_abs() as usize;
         let pos_u = pos as usize;
         let Some(start) = pos_u.checked_sub(abs_len) else {
             return Err(HeapErr::BadArg);
         };
-        sub_binary_slice_raw(heap, bin, start, abs_len)
+        (start, abs_len)
+    };
+    let Some(end_byte) = start_byte.checked_add(byte_len) else {
+        return Err(HeapErr::BadArg);
+    };
+    if end_byte > avail_bytes {
+        return Err(HeapErr::BadArg);
     }
+    extract_otp_bitstring_raw(
+        heap,
+        bin,
+        start_byte.saturating_mul(8),
+        byte_len.saturating_mul(8),
+    )
 }
 
-/// OTP `erlang:byte_size/1` implementation (rounds up trailing bits on bitstrings).
+/// OTP `erlang:byte_size/1` implementation (rounds up trailing bits on bitstrings & `HDR_MATCH_CTX`).
 #[inline(always)]
 pub fn binary_byte_size_raw(heap: &HeapMut<'_>, bin: RawWord) -> Result<RawWord, HeapErr> {
     let Some(tail) = heap.object_tail(bin, TAG_BOXED) else {
@@ -390,6 +551,13 @@ pub fn binary_byte_size_raw(heap: &HeapMut<'_>, bin: RawWord) -> Result<RawWord,
             };
             let (bit_len_rem, _) = RawWord::sub_bin_rem_bits(hdr);
             (len_word.0 as usize) + usize::from(bit_len_rem != 0)
+        }
+        HDR_MATCH_CTX => {
+            let Some(mc) = tail.get(..4) else {
+                return Err(HeapErr::BadArg);
+            };
+            let rem_bits = mc[3].0.saturating_sub(mc[2].0);
+            ((rem_bits + 7) >> 3) as usize
         }
         _ => return Err(HeapErr::BadArg),
     };

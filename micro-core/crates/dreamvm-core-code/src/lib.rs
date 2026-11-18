@@ -24,7 +24,7 @@ use dreamvm_core_word::{
     SPACE_LITERAL, TAG_HEADER, TAG_MASK,
 };
 
-pub const NUM_X_REGS: usize = 16;
+pub const NUM_X_REGS: usize = 64;
 pub const NUM_F_REGS: usize = 16;
 pub const WAIT_FOREVER_MS: u32 = u32::MAX;
 pub const NO_FAIL_PC: u32 = u32::MAX;
@@ -803,6 +803,13 @@ pub enum JumpTableDesc {
         targets: Box<[u32], OriginAlloc<Code>>,
         fail_pc: u32,
     },
+    /// Exact-equality (`=:=`) dispatch table when `select_val` contains boxed literal keys
+    /// (e.g. `Float` or `BigInt` literals in `SPACE_LITERAL`).
+    LinearLiteral {
+        keys: Box<[Op16], OriginAlloc<Code>>,
+        targets: Box<[u32], OriginAlloc<Code>>,
+        fail_pc: u32,
+    },
 }
 
 impl JumpTableDesc {
@@ -819,6 +826,16 @@ impl JumpTableDesc {
         let keys: Vec<RawWord> = pairs.iter().map(|(k, _)| *k).collect();
         let targets: Vec<u32> = pairs.iter().map(|(_, t)| *t).collect();
         Self::SortedWord {
+            keys: alloc_code_slice(&keys),
+            targets: alloc_code_slice(&targets),
+            fail_pc,
+        }
+    }
+
+    pub fn linear_literal(pairs: &[(Op16, u32)], fail_pc: u32) -> Self {
+        let keys: Vec<Op16> = pairs.iter().map(|(k, _)| *k).collect();
+        let targets: Vec<u32> = pairs.iter().map(|(_, t)| *t).collect();
+        Self::LinearLiteral {
             keys: alloc_code_slice(&keys),
             targets: alloc_code_slice(&targets),
             fail_pc,
@@ -861,7 +878,7 @@ impl JumpTableDesc {
                 Ok(idx) => targets.get(idx).copied().unwrap_or(*fail_pc),
                 Err(_) => *fail_pc,
             },
-            Self::TupleArity { fail_pc, .. } => *fail_pc,
+            Self::TupleArity { fail_pc, .. } | Self::LinearLiteral { fail_pc, .. } => *fail_pc,
         }
     }
 
@@ -876,7 +893,9 @@ impl JumpTableDesc {
                 Ok(idx) => targets.get(idx).copied().unwrap_or(*fail_pc),
                 Err(_) => *fail_pc,
             },
-            Self::DenseInt { fail_pc, .. } | Self::SortedWord { fail_pc, .. } => *fail_pc,
+            Self::DenseInt { fail_pc, .. }
+            | Self::SortedWord { fail_pc, .. }
+            | Self::LinearLiteral { fail_pc, .. } => *fail_pc,
         }
     }
 }
@@ -1015,6 +1034,7 @@ pub struct BsBinaryDesc {
     pub size: Op16,
     pub unit: u8,
     pub size_all: bool,
+    pub preserve_pos: bool,
     pub dst: Reg16,
 }
 

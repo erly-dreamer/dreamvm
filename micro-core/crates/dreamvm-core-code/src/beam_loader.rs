@@ -1873,6 +1873,7 @@ impl<'a> LowerCtx<'a> {
                     size: Op16::small_imm14(0),
                     unit: 1,
                     size_all: true,
+                    preserve_pos: true,
                     dst,
                 });
                 self.insns
@@ -1972,6 +1973,7 @@ impl<'a> LowerCtx<'a> {
                         size,
                         unit,
                         size_all,
+                        preserve_pos: false,
                         dst,
                     });
                     self.insns
@@ -2406,6 +2408,7 @@ impl<'a> LowerCtx<'a> {
                                 size: Op16::small_imm14(0),
                                 unit,
                                 size_all: true,
+                                preserve_pos: false,
                                 dst,
                             });
                             self.insns.push(Insn::pack_ri32(
@@ -2425,6 +2428,7 @@ impl<'a> LowerCtx<'a> {
                                 size,
                                 unit,
                                 size_all: false,
+                                preserve_pos: false,
                                 dst,
                             });
                             self.insns.push(Insn::pack_ri32(
@@ -2523,6 +2527,7 @@ impl<'a> LowerCtx<'a> {
                         size: Op16::small_imm14(0),
                         unit: 1,
                         size_all: true,
+                        preserve_pos: true,
                         dst,
                     });
                     self.insns
@@ -2748,21 +2753,37 @@ impl<'a> LowerCtx<'a> {
             });
         };
         let mut pairs: Vec<(RawWord, u32)> = Vec::with_capacity(items.len() / 2);
+        let mut all_imm = true;
         let mut all_small = !items.is_empty();
         let mut min_small = i64::MAX;
         let mut max_small = i64::MIN;
 
         for [key_op, lbl_op] in items.as_chunks::<2>().0 {
-            let key_word = self.operand_to_immediate_key(key_op)?;
             let lbl = extract_label(Some(lbl_op), "select_val")?;
             let target_pc = self.resolve_label(lbl)?;
-            if let Some(s) = key_word.as_small() {
-                min_small = min_small.min(s);
-                max_small = max_small.max(s);
+            if let Ok(key_word) = self.operand_to_immediate_key(key_op) {
+                if let Some(s) = key_word.as_small() {
+                    min_small = min_small.min(s);
+                    max_small = max_small.max(s);
+                } else {
+                    all_small = false;
+                }
+                pairs.push((key_word, target_pc));
             } else {
-                all_small = false;
+                all_imm = false;
+                break;
             }
-            pairs.push((key_word, target_pc));
+        }
+
+        if !all_imm {
+            let mut lit_pairs: Vec<(Op16, u32)> = Vec::with_capacity(items.len() / 2);
+            for [key_op, lbl_op] in items.as_chunks::<2>().0 {
+                let op16 = self.lower_operand_ref(key_op, "select_val")?;
+                let lbl = extract_label(Some(lbl_op), "select_val")?;
+                let target_pc = self.resolve_label(lbl)?;
+                lit_pairs.push((op16, target_pc));
+            }
+            return Ok(JumpTableDesc::linear_literal(&lit_pairs, fail_pc));
         }
 
         if all_small

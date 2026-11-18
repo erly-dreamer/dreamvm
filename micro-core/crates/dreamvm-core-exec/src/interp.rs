@@ -229,7 +229,7 @@ pub fn run_turn_with_kernel(
                     *env.pc = pc as u32;
                     return TurnOutcome::fault(FAULT_BAD_JUMP_TABLE);
                 };
-                let target = jt.resolve(val) as usize;
+                let target = crate::beam_ops::resolve_select_val_jump(env, jt, val) as usize;
                 if target <= pc {
                     reds = reds.saturating_sub(1);
                 }
@@ -961,7 +961,7 @@ pub fn run_turn_with_kernel(
                 let Some(jt) = env.module.jump_tables.get(insn.imm_u32() as usize) else {
                     return TurnOutcome::fault(FAULT_BAD_JUMP_TABLE);
                 };
-                let target = jt.resolve(val) as usize;
+                let target = crate::beam_ops::resolve_select_val_jump(env, jt, val) as usize;
                 if target <= pc {
                     reds = reds.saturating_sub(1);
                 }
@@ -1558,10 +1558,11 @@ pub fn run_turn_with_kernel(
                 return TurnOutcome::WAITING_RECV;
             }
             x if x == Opcode::BWaitTimeout as u8 => {
-                if env
-                    .mailbox
-                    .peek_at_cursor(*env.msg_head, env.save_cursor)
-                    .is_some()
+                if insn.imm_u32() != pc as u32
+                    && env
+                        .mailbox
+                        .peek_at_cursor(*env.msg_head, env.save_cursor)
+                        .is_some()
                 {
                     pc = insn.imm_u32() as usize;
                     continue;

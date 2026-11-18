@@ -19,3 +19,10 @@ dreamvm-core-heap = { path = "../dreamvm-core-heap" }
 dreamvm-core-code = { path = "../dreamvm-core-code" }
 dreamvm-core-actor = { path = "../dreamvm-core-actor" }
 dreamvm-core-exec = { path = "../dreamvm-core-exec" }
+
+[dev-dependencies]
+erly-etf = { path = "../../../../erly/crates/erly-etf" }
+erly-symbols = { path = "../../../../erly/crates/erly-symbols" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"

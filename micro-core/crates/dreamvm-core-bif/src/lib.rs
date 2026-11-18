@@ -11,6 +11,7 @@
 use core::hint::cold_path;
 use core::marker::PhantomData;
 
+pub mod oracle_bifs;
 pub mod registry;
 pub mod stdlib_ext;
 pub use registry::{CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifRegistry};
@@ -106,6 +107,7 @@ pub enum BifErr {
     BadMap = 3,
     BadKey = 4,
     SystemLimit = 5,
+    BadArith = 6,
 }
 
 impl BifErr {
@@ -116,6 +118,7 @@ impl BifErr {
             3 => Self::BadMap,
             4 => Self::BadKey,
             5 => Self::SystemLimit,
+            6 => Self::BadArith,
             _ => Self::BadArg,
         }
     }

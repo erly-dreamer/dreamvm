@@ -19,7 +19,7 @@ use core::hint::select_unpredictable;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use dreamvm_core_code::{CallFrame, CatchFrame, CodeModule, NUM_X_REGS};
+use dreamvm_core_code::{CallFrame, CatchFrame, CodeModule, NUM_X_REGS, Opcode};
 use dreamvm_core_heap::{MinorGcStats, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{ATOM_DOWN, ATOM_PROCESS, ERR_SENTINEL_TAG, RawWord};
 
@@ -772,7 +772,7 @@ const _: () = assert!(core::mem::align_of::<ActorHot>() == 64);
 
 /// Companion warm/cold execution state (`<= 512` bytes).
 pub struct ActorColdExec {
-    pub x_ext: [RawWord; NUM_X_REGS - 6],
+    pub x_ext: Box<[RawWord; NUM_X_REGS - 6], OriginAlloc<Processes>>,
     pub heap: RegionOwner,
     pub mailbox: MailboxQueue,
     pub monitors: Vec<MonitorEntry, OriginAlloc<Processes>>,
@@ -831,7 +831,7 @@ impl Actor {
                 run_link_next: u32::MAX,
             },
             exec: ActorColdExec {
-                x_ext: [RawWord::nil(); NUM_X_REGS - 6],
+                x_ext: Box::new_in([RawWord::nil(); NUM_X_REGS - 6], OriginAlloc::new()),
                 heap,
                 mailbox: MailboxQueue::with_capacity(8),
                 monitors: Vec::new_in(OriginAlloc::new()),
@@ -897,7 +897,7 @@ impl Actor {
                 run_link_next: u32::MAX,
             },
             exec: ActorColdExec {
-                x_ext: [RawWord::nil(); NUM_X_REGS - 6],
+                x_ext: Box::new_in([RawWord::nil(); NUM_X_REGS - 6], OriginAlloc::new()),
                 heap: RegionOwner::with_capacity(young_cap, old_cap),
                 mailbox: MailboxQueue::with_capacity(8),
                 monitors: Vec::new_in(OriginAlloc::new()),
@@ -947,7 +947,7 @@ impl Actor {
     pub fn load_reg_file(&self) -> [RawWord; NUM_X_REGS] {
         let mut regs = [RawWord::nil(); NUM_X_REGS];
         regs[..6].copy_from_slice(&self.hot.x);
-        regs[6..].copy_from_slice(&self.exec.x_ext);
+        regs[6..].copy_from_slice(&*self.exec.x_ext);
         regs
     }
 
@@ -981,7 +981,7 @@ impl Actor {
     ) -> MinorGcStats {
         let mut roots: Vec<RawWord> = Vec::with_capacity(NUM_X_REGS + 16);
         roots.extend_from_slice(&self.hot.x);
-        roots.extend_from_slice(&self.exec.x_ext);
+        roots.extend_from_slice(&*self.exec.x_ext);
 
         let mbox_start = roots.len();
         self.exec
@@ -1136,8 +1136,40 @@ impl Actor {
         self.exec.cold_suspended.as_mut()?.exit_term.take()
     }
 
+    /// Returns `true` when a non-hibernated `BeamHome` actor is suspended at a clauseless
+    /// `receive after Ms -> ... end` (`timer:sleep/1`) or `receive after infinity -> ... end`,
+    /// where `erlc` emits `{wait_timeout, {f, SelfPc}, _}` / `{wait, {f, SelfPc}}` with no
+    /// `loop_rec` clauses so incoming mailbox messages must NOT cancel the timer or wake early.
+    #[inline]
+    pub fn is_clauseless_beam_wait(&self) -> bool {
+        if self
+            .exec
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|c| c.hibernated)
+        {
+            return false;
+        }
+        let ExecutionHome::Beam(beam) = &self.exec.home else {
+            return false;
+        };
+        let Some(insn) = beam.module.insns.get(self.hot.pc as usize) else {
+            return false;
+        };
+        let op = insn.op_byte();
+        (op == Opcode::BWait as u8 || op == Opcode::BWaitTimeout as u8)
+            && insn.imm_u32() == self.hot.pc
+    }
+
     #[inline(always)]
     pub fn wake_on_message(&mut self, wheel: &mut LocalTimerWheel) -> bool {
+        if matches!(
+            self.hot.status,
+            ActorStatus::WaitingRecv | ActorStatus::WaitingTimer
+        ) && self.is_clauseless_beam_wait()
+        {
+            return false;
+        }
         if let Some(cold) = self.exec.cold_suspended.as_mut() {
             cold.hibernated = false;
         }
