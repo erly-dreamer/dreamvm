@@ -44,25 +44,24 @@ impl<'scope> ProcessTermContext<'scope> {
     /// Capacity misses retain their plan and require the ordinary stopped path.
     /// # Errors
     /// Returns the original source, callback or tail-install refusal.
-    /// # Panics
-    /// Panics if the backend does not invoke preparation exactly once.
     #[doc(hidden)]
     #[allow(clippy::type_complexity)]
     pub fn try_binary_match_source_tail_build<E>(
         &self,
         lease: &SchedulerTermLease,
         word: ExecutionWord,
-        prepare: impl for<'source> FnOnce(
+        prepare: impl for<'source> FnMut(
             Result<
                 Option<dreamvm_term::ResidentBinaryMatchSource<'source>>,
                 dreamvm_term::RegionSetTermBuildRejection,
             >,
+            bool,
         ) -> Result<
             dreamvm_term::PreparedResidentBinaryMatchCompletion,
             E,
         >,
     ) -> Result<
-        Result<Option<dreamvm_gc::ProcessRegionTermTailBuildAttempt>, E>,
+        Result<Option<dreamvm_gc::ProcessRegionBinaryMatchTailBuild>, E>,
         dreamvm_term::RegionSetTermBuildRejection,
     > {
         self.borrow_mut()

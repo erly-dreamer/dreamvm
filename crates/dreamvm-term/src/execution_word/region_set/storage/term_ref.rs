@@ -3652,7 +3652,13 @@ impl<'owner> RegionSetTermRef<'owner> {
             }
             _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
         };
-        *qualification = Some((binary_word, window, cursor));
+        *qualification = Some(BinaryMatchSourceQualification {
+            binary_word,
+            window,
+            cursor,
+            space,
+            start: object_start,
+        });
         Ok(Some(ResidentBinaryMatchSource {
             root_alias_eligible,
             match_root_eligible,

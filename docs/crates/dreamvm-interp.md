@@ -231,6 +231,9 @@ delegate argument decisions to the subsystem that owns the behavior. Atom admiss
 canonical process providers. Local calls to registered public native entries
 use ordinary tracing, exact generation, arguments and return frames; private
 NIF registrations bind actual `nif_start` instructions.
+Eligible stateless replacements can build fitting results in the active young
+tail. Replay still owns their tail return, including its debit, trace marks
+and GC checks. A provider refusal keeps the original stub successor.
 
 Binding a BIF operand to its activated code literal adds no BEAM reduction
 charge, just as a Move from that literal does not. The original instruction,
@@ -595,8 +598,11 @@ creating an extracted-value vector. Its existing panic containment remains.
 Interpreted scalar command pairs use the same evaluator and stack scratch
 under one current term read loan. Destinations are reserved before evaluation;
 only complete success commits the cursor and then infallible ordered writes.
-A missing context, unsupported command or valid non-Small result leaves the
-original holder path in charge. Broader command lists keep that same path.
+A missing context, unsupported command or valid non-Small result exits that
+scalar path. Broader command lists can publish Small
+values and extracted binary windows together through the young writer when
+the original context has ordinary immutable Direct backing. Capacity refusal
+preserves the cursor and destination words for ordinary build settlement.
 
 Fitting register-backed match start and tail extraction use that scope's young
 writer before preparing an escaping match holder. Capacity misses and unsupported

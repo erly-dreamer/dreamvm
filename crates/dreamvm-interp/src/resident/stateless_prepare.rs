@@ -1353,12 +1353,12 @@ impl ProcessImpl {
             }
         };
         let mut cursor_update = None;
-        let mut scalar_completion = None;
+        let mut cursor_completion = None;
         let attempt = heap
             .try_binary_match_source_tail_build(
                 lease,
                 arguments[0],
-                |source| -> Result<_, ResidentStatelessBifFailure> {
+                |source, cursor_windows| -> Result<_, ResidentStatelessBifFailure> {
                     let source = source.map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
                     let Some(evaluated) = answer.evaluate_from_source(
                         &arguments,
@@ -1391,11 +1391,28 @@ impl ProcessImpl {
                             );
                         }
                         let position = evaluated.source.bit_position();
-                        scalar_completion = Some(words);
+                        cursor_completion = Some(words);
                         return Ok(
                             dreamvm_term::PreparedResidentBinaryMatchCompletion::ScalarCursor(
                                 position,
                             ),
+                        );
+                    }
+                    if cursor_windows
+                        && evaluated.include_context
+                        && evaluated.values.iter().all(|value| {
+                            matches!(
+                                value,
+                                PreparedResidentBinaryMatchValue::Small(_)
+                                    | PreparedResidentBinaryMatchValue::Binary { .. }
+                            )
+                        })
+                    {
+                        return Ok(
+                            dreamvm_term::PreparedResidentBinaryMatchCompletion::CursorWindows {
+                                position: evaluated.source.bit_position(),
+                                values: evaluated.values,
+                            },
                         );
                     }
                     match answer.plan_from_evaluation(evaluated)? {
@@ -1415,7 +1432,15 @@ impl ProcessImpl {
                 },
             )
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
-        if let Some(words) = scalar_completion {
+        let attempt = match attempt {
+            Some(dreamvm_term::ResidentBinaryMatchTailBuild::Cursor(words)) => {
+                cursor_completion = Some(words);
+                None
+            }
+            Some(dreamvm_term::ResidentBinaryMatchTailBuild::Build(attempt)) => Some(attempt),
+            None => None,
+        };
+        if let Some(words) = cursor_completion {
             let mut destinations = prepared_destinations.into_iter();
             *self.prepared_operand_destination_slot(
                 destinations

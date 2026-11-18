@@ -701,6 +701,11 @@ copy through the inline writer; large tails retain the original lease seat and
 generation without another binary owner. Writable, resource and literal backing
 retain their existing admission authority. Collection traces the context source
 edge, while extraction leaves the shared cursor unchanged.
+An extracted window cohort over ordinary immutable Direct backing reuses that
+writer and charges each window as an OTP SubBits object. Inline results copy
+the visible bits, and larger results share the qualified lease generation.
+The original cursor advances after the entire young tail commits. A capacity
+miss rolls back the tail before ordinary preparation resumes.
 
 Opaque match-context aliases share one checked cursor, as OTP requires.
 Ordinary binaries report position zero and are not contexts. Evaluation and

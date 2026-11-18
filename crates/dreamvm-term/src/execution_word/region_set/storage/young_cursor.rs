@@ -1740,8 +1740,19 @@ impl<'seg> YoungCursor<'seg> {
         if next_position < position || next_position > end {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into());
         }
-        let position = next_position;
-        let bits = end - position;
+        self.alloc_binary_match_window(space, start, window, next_position, end - next_position)
+            .map(Some)
+    }
+
+    // The unchanged owner has already qualified the backing and range.
+    pub(super) fn alloc_binary_match_window(
+        &mut self,
+        space: DirectSpace,
+        start: usize,
+        window: ValidatedBinaryWindow,
+        position: u64,
+        bits: u64,
+    ) -> Result<ExecutionWord, YoungAllocError> {
         if bits <= BINARY_INLINE_BITS_LIMIT {
             let mut bytes = [0u8; 64];
             self.with_source(|source| -> Result<(), YoungAllocError> {
@@ -1781,18 +1792,16 @@ impl<'seg> YoungCursor<'seg> {
             } else {
                 ObjectKind::BitBinary
             };
-            return self
-                .alloc_inline_binary_words(kind, bits, ERL_SUB_BITS_WORDS, |index| {
-                    u64::from_be_bytes(
-                        bytes[index * 8..index * 8 + 8]
-                            .try_into()
-                            .expect("fixed inline word"),
-                    )
-                })
-                .map(Some);
+            return self.alloc_inline_binary_words(kind, bits, ERL_SUB_BITS_WORDS, |index| {
+                u64::from_be_bytes(
+                    bytes[index * 8..index * 8 + 8]
+                        .try_into()
+                        .expect("fixed inline word"),
+                )
+            });
         }
         let (Some(lease), Some(base)) = (window.lease, window.bit_start) else {
-            return Ok(None);
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant.into());
         };
         let lease_word = ExecutionWord::external(
             ExternalKind::Boxed,
@@ -1808,7 +1817,6 @@ impl<'seg> YoungCursor<'seg> {
             lease_word,
             lease.slot_generation.get(),
         )
-        .map(Some)
     }
 
     /// Build a byte-aligned subbinary under its original qualified backing.

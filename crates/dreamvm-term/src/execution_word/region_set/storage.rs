@@ -2666,18 +2666,30 @@ pub type PreparedResidentBinaryMatchSource = ResidentBinaryMatchSource<'static>;
 
 /// Completion prepared under one original binary-match source borrow.
 #[doc(hidden)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "the complete build plan moves through lexical preflight without an additional unbudgeted allocation"
-)]
 pub enum PreparedResidentBinaryMatchCompletion {
     /// A mismatch or completed source-free observation, without mutation.
     NoBuild,
     /// Complete scalar outputs are prepared; commit only this source cursor.
     ScalarCursor(u64),
+    /// Extract ordinary immutable binary windows and Small values together.
+    CursorWindows {
+        position: u64,
+        values: smallvec::SmallVec<[PreparedResidentBinaryMatchValue; 4]>,
+    },
     /// Build the ordinary complete result cohort.
     Build(PreparedTermBuildCohortPlan),
 }
+
+/// Completed cursor outputs or the original term-tail build outcome.
+#[doc(hidden)]
+pub enum ResidentBinaryMatchTailBuild<Cursor, Build> {
+    Cursor(Cursor),
+    Build(Build),
+}
+
+/// Extracted words in destination order, excluding the original context.
+#[doc(hidden)]
+pub type ResidentBinaryMatchWords = smallvec::SmallVec<[ExecutionWord; 4]>;
 
 /// Borrowed root validation for one unchanged resident owner.
 ///
@@ -9481,7 +9493,13 @@ struct PreparedTermBuildTailStage {
     match_lease_pins: smallvec::SmallVec<[usize; 1]>,
 }
 
-type BinaryMatchSourceQualification = (ExecutionWord, ValidatedBinaryWindow, Option<(u64, u64)>);
+struct BinaryMatchSourceQualification {
+    binary_word: ExecutionWord,
+    window: ValidatedBinaryWindow,
+    cursor: Option<(u64, u64)>,
+    space: DirectSpace,
+    start: usize,
+}
 
 struct QualifiedBinaryMatchSource<'loan, 'owner> {
     source: &'loan LiveB5Source<'owner>,

@@ -2291,6 +2291,7 @@ impl ProcessImpl {
                 | ResidentStatelessBifSite::CallExt
                 | ResidentStatelessBifSite::CallExtOnly
                 | ResidentStatelessBifSite::TailApply
+                | ResidentStatelessBifSite::NifStartBifIntercept
         ) || table.entry_view(bif).is_none_or(|entry| {
             entry.module == "erlang"
                 && matches!(

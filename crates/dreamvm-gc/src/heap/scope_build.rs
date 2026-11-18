@@ -3946,57 +3946,78 @@ impl ProcessTermScope<'_> {
         &mut self,
         lease: &SchedulerTermLease,
         word: dreamvm_term::ExecutionWord,
-        prepare: impl for<'source> FnOnce(
+        prepare: impl for<'source> FnMut(
             Result<
                 Option<dreamvm_term::ResidentBinaryMatchSource<'source>>,
                 dreamvm_term::RegionSetTermBuildRejection,
             >,
+            bool,
         ) -> Result<
             dreamvm_term::PreparedResidentBinaryMatchCompletion,
             E,
         >,
     ) -> Result<
-        Result<Option<ProcessRegionTermTailBuildAttempt>, E>,
+        Result<Option<ProcessRegionBinaryMatchTailBuild>, E>,
         dreamvm_term::RegionSetTermBuildRejection,
     > {
+        use dreamvm_term::ResidentBinaryMatchTailBuild;
+
         let base = self.policy.region_set_binary_vheap_base();
-        match self
-            .region
-            .owner_mut()
-            .try_binary_match_source_tail_build(lease, word, base, prepare)?
-        {
+        let allow_cursor_windows = !self.is_encode_fenced();
+        match self.region.owner_mut().try_binary_match_source_tail_build(
+            lease,
+            word,
+            base,
+            allow_cursor_windows,
+            prepare,
+        )? {
             Err(error) => Ok(Err(error)),
             Ok(None) => Ok(Ok(None)),
-            Ok(Some(Err((identity, plan, local_roots)))) => {
-                Ok(Ok(Some(ProcessRegionTermTailBuildAttempt::NeedsInventory(
-                    PreparedProcessRegionTermTailBuild {
-                        identity,
-                        local_roots,
-                        plan,
-                    },
+            Ok(Some(ResidentBinaryMatchTailBuild::Cursor((words, report)))) => {
+                self.policy
+                    .account_constructed_words(report.allocation_words);
+                dreamvm_term::commit_young_alloc_words(report.physical_words);
+                Ok(Ok(Some(ResidentBinaryMatchTailBuild::Cursor(words))))
+            }
+            Ok(Some(ResidentBinaryMatchTailBuild::Build(Err((identity, plan, local_roots))))) => {
+                Ok(Ok(Some(ResidentBinaryMatchTailBuild::Build(
+                    ProcessRegionTermTailBuildAttempt::NeedsInventory(
+                        PreparedProcessRegionTermTailBuild {
+                            identity,
+                            local_roots,
+                            plan,
+                        },
+                    ),
                 ))))
             }
-            Ok(Some(Ok(commit))) => {
+            Ok(Some(ResidentBinaryMatchTailBuild::Build(Ok(commit)))) => {
                 self.policy
                     .account_constructed_words(commit.allocation_words);
                 self.policy.settle_region_set_binary_usage(
                     commit.replacement_young_binary_words,
                     commit.replacement_old_binary_words,
                 );
-                Ok(Ok(Some(ProcessRegionTermTailBuildAttempt::Appended(
-                    ProcessBuiltTerm {
+                Ok(Ok(Some(ResidentBinaryMatchTailBuild::Build(
+                    ProcessRegionTermTailBuildAttempt::Appended(ProcessBuiltTerm {
                         fragment_words: 0,
                         fragment_span: None,
                         cohort_outputs: commit.cohort_outputs,
                         literal_area_admissions: None,
                         word: commit.exported_root,
                         _thread_bound: core::marker::PhantomData,
-                    },
+                    }),
                 ))))
             }
         }
     }
 }
+
+/// Result of the running binary match's scoped construction attempt.
+#[doc(hidden)]
+pub type ProcessRegionBinaryMatchTailBuild = dreamvm_term::ResidentBinaryMatchTailBuild<
+    dreamvm_term::ResidentBinaryMatchWords,
+    ProcessRegionTermTailBuildAttempt,
+>;
 
 impl ProcessHeap {
     /// Reserve cursor backing under the original complete root inventory.

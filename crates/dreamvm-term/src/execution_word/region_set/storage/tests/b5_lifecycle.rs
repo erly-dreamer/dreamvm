@@ -4120,15 +4120,24 @@ fn binary_context_cursor_build_reuses_source_view_without_mutating_aliases() {
         young_binary_words: usage.young_words,
         old_binary_words: usage.old_words,
     };
-    let refused =
-        owner.try_binary_match_source_tail_build(&domain.lease, original, base, |source| {
+    let refused = owner.try_binary_match_source_tail_build(
+        &domain.lease,
+        original,
+        base,
+        true,
+        |source, _| {
             assert!(source.unwrap().is_some());
             Err::<PreparedResidentBinaryMatchCompletion, _>(())
-        });
+        },
+    );
     assert!(matches!(refused, Ok(Err(()))));
     assert_eq!(owner_projection_state(&owner), before);
-    let attempt =
-        owner.try_binary_match_source_tail_build(&domain.lease, original, base, |source| {
+    let attempt = owner.try_binary_match_source_tail_build(
+        &domain.lease,
+        original,
+        base,
+        true,
+        |source, _| {
             let mut source = source.unwrap().unwrap().into_owned().unwrap();
             assert!(source.skip(32));
             PreparedTermBuildCohortPlan::build(1, |builder, local| {
@@ -4137,9 +4146,10 @@ fn binary_context_cursor_build_reuses_source_view_without_mutating_aliases() {
                 builder.select_cohort_results(&[context])
             })
             .map(PreparedResidentBinaryMatchCompletion::Build)
-        });
+        },
+    );
     let commit = match attempt {
-        Ok(Ok(Some(Ok(commit)))) => commit,
+        Ok(Ok(Some(ResidentBinaryMatchTailBuild::Build(Ok(commit))))) => commit,
         _ => panic!("the original fitting cursor cohort must append"),
     };
     let after = owner_projection_state(&owner);
@@ -4155,6 +4165,118 @@ fn binary_context_cursor_build_reuses_source_view_without_mutating_aliases() {
         .unwrap();
     assert_eq!(new_position, old_position.map(|position| position + 32));
     owner.close();
+}
+
+#[test]
+fn binary_match_cursor_windows_commit_or_roll_back_together() {
+    let domain = Domain::new();
+    for spare_words in [4, 10] {
+        let fixture = binary_graph_fixture(&domain);
+        let descriptor = LiveB5Source::open(&fixture.owner).unwrap().descriptor;
+        let grown = fixture
+            .owner
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                fixture.roots,
+                B5Growth {
+                    young_capacity: descriptor.young_len + spare_words,
+                    old_capacity: descriptor.old_len + descriptor.young_len + spare_words,
+                    cold_capacity: descriptor.cold_capacity,
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("match fixture growth: {:?}", failure.rejection));
+        let mut owner = grown.owner;
+        let context = grown.roots[2];
+        let before = owner_projection_state(&owner);
+        let usage = owner.scan_binary_vheap(&[context]).unwrap();
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: usage.young_words,
+            old_binary_words: usage.old_words,
+        };
+        let mut used_plan = false;
+        let result = owner
+            .try_binary_match_source_tail_build(
+                &domain.lease,
+                context,
+                base,
+                true,
+                |source, cursor_windows| {
+                    let mut source = source?.unwrap();
+                    assert_eq!(source.bit_position(), 17);
+                    let values = smallvec::smallvec![
+                        source.get_binary(5, true).unwrap(),
+                        source.get_binary(617, true).unwrap(),
+                        PreparedResidentBinaryMatchValue::Small(
+                            source.get_unsigned_small_be(3).unwrap()
+                        ),
+                    ];
+                    if cursor_windows {
+                        return Ok(PreparedResidentBinaryMatchCompletion::CursorWindows {
+                            position: source.bit_position(),
+                            values,
+                        });
+                    }
+                    used_plan = true;
+                    let source = source.into_owned().unwrap();
+                    PreparedTermBuildCohortPlan::build(1, |builder, roots| {
+                        let root = roots.get(0).unwrap();
+                        let outputs = [
+                            builder.existing(root)?,
+                            builder.binary_match_value_from_root(root, &source, &values[0])?,
+                            builder.binary_match_value_from_root(root, &source, &values[1])?,
+                            builder.binary_match_value_from_root(root, &source, &values[2])?,
+                        ];
+                        builder.select_cohort_results(&outputs)
+                    })
+                    .map(PreparedResidentBinaryMatchCompletion::Build)
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match result {
+            ResidentBinaryMatchTailBuild::Build(Err(_)) if spare_words == 4 => {
+                assert!(used_plan);
+                assert_eq!(owner_projection_state(&owner), before);
+                owner
+                    .with_owner_term_ref(context, |term| {
+                        assert_eq!(term.binary_match_position().unwrap(), Some(17));
+                    })
+                    .unwrap();
+            }
+            ResidentBinaryMatchTailBuild::Cursor((words, report)) if spare_words == 10 => {
+                assert!(!used_plan);
+                assert_eq!(report.allocation_words, 2 * ERL_SUB_BITS_WORDS);
+                assert_eq!(report.physical_words, 10);
+                assert_eq!(report.young_binary_words_added, 0);
+                assert_eq!(report.old_binary_words_added, 0);
+                assert_eq!(
+                    owner.scan_binary_vheap(&[context, words[1]]).unwrap(),
+                    usage
+                );
+                owner
+                    .with_owner_term_ref(context, |term| {
+                        assert_eq!(term.binary_match_position().unwrap(), Some(642));
+                    })
+                    .unwrap();
+                for (word, len, prefix_width, prefix) in
+                    [(words[0], 5, 5, 20), (words[1], 617, 7, 90)]
+                {
+                    owner
+                        .with_owner_term_ref(word, |term| {
+                            let mut source = term.prepare_binary_match_source().unwrap().unwrap();
+                            assert_eq!(source.bits_remaining(), len);
+                            assert_eq!(source.get_unsigned_small_be(prefix_width), Some(prefix));
+                        })
+                        .unwrap();
+                }
+                assert_eq!(words[2].decode().unwrap(), DecodedExecutionWord::Small(3));
+            }
+            _ => panic!("unexpected match settlement with {spare_words} spare words"),
+        }
+        owner.close();
+    }
 }
 
 #[test]

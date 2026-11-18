@@ -13306,6 +13306,176 @@ struct DirectProcessCursorProbe {
     cells: usize,
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn private_nif_young_cursor_replays_fits_and_retains_refusals() {
+    use dreamvm_bif_traits::{
+        BifCostMetadata, BifCostModel, BifRegistration, BifVisibility, NativeOutcome,
+    };
+
+    fn probe<'call>(call: &mut NativeCall<'call>, args: BifArgs<'call>) -> NativeOutcome<'call> {
+        assert!(call.supports_young_cursor());
+        match args
+            .with_term_ref(0, |term| term.as_small())
+            .unwrap()
+            .unwrap()
+        {
+            0 => call.return_binary(args, vec![0x12; 128]).unwrap(),
+            1 => call
+                .return_binary_pair(args, vec![0x12; 128], vec![0x34; 9])
+                .unwrap(),
+            _ => NativeOutcome::NotHandled,
+        }
+    }
+
+    // Reuse a real compiler-emitted nif_start with a stub body behind it.
+    let name = "Elixir.PortedNif.Native";
+    let mut bifs = BifTable::new();
+    bifs.extend_entries([BifRegistration {
+        module: name,
+        function: "enabled",
+        arity: 3,
+        cost_model: BifCostModel::Constant(3),
+        func: probe,
+        cost_metadata: BifCostMetadata::legacy(),
+        capability: None,
+        visibility: BifVisibility::PrivateNif,
+        native_impl: "dreamvm-interp",
+        origin: module_path!(),
+    }]);
+    let atoms = Arc::new(make_atom_table());
+    let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+    let domain = activation
+        .server
+        .lock()
+        .unwrap()
+        .vm_identity_domain()
+        .clone();
+    let portable = lower_test_module(dreamvm_test_fixtures::fixture_bytes(name), &bifs);
+    let (ip, bif) = portable
+        .instructions
+        .iter()
+        .enumerate()
+        .find_map(|(ip, instruction)| match instruction {
+            Instruction::NifStartBifIntercept { bif, arity: 3 } => Some((ip, *bif)),
+            _ => None,
+        })
+        .expect("the private registration lowers the real marker");
+    let module = activation.publish(
+        Arc::new(portable),
+        dreamvm_loader::LoadedModuleInfo {
+            name: Atom::known(name),
+            md5: [0; 16],
+            on_load: None,
+        },
+        None,
+    );
+    let providers = ProcessBifTable::new();
+    let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+        Arc::clone(&atoms),
+        Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+        Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+        dreamvm_process::ProcessLimit::DEFAULT,
+        domain.clone(),
+        activation._term_owner.acquire_scheduler_lease().unwrap(),
+    );
+    let services = crate::resident::lexical::TestBifServices::new();
+    for (mode, fit) in [(0, true), (1, true), (0, false), (1, false), (2, true)] {
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&activation.lease).unwrap();
+        if fit {
+            warm_young_cursor_test_heap(&mut heap, &activation.lease);
+        }
+        let mut process = heap.with_term_scope(|scope| {
+            Process::new_in_term_scope(domain.mint_pid(1, 0).unwrap(), scope)
+        });
+        heap.with_term_scope(|mut scope| {
+            process.ip = ip;
+            process.fcalls = 100;
+            process.push_plain_return_frame(0, None);
+            let arg = dreamvm_term::execution_word_proof().small(mode).unwrap();
+            process.x_regs[0] = arg;
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms, &services);
+            context.term_context = Some(&terms);
+            let mut dispatcher = test_dispatcher(&mut process, &module, &bifs, Some(&mut context));
+            let Err(InterpError::StatelessBifDispatchRequested { mut request }) =
+                dispatcher.op_nif_start_bif_intercept(bif, 3)
+            else {
+                panic!("nif_start must prepare a stateless request");
+            };
+            let settlement = dispatcher
+                .try_inline_stateless_bif_request(&mut request, true)
+                .unwrap();
+            assert_eq!(dispatcher.process.fcalls, 97);
+            assert_eq!(dispatcher.process.ip, ip);
+            assert_eq!(dispatcher.process.x_regs[0], arg);
+            match settlement {
+                InlineStatelessBifSettlement::Replay if fit && mode < 2 => {
+                    assert!(matches!(
+                        dispatcher.op_nif_start_bif_intercept(bif, 3),
+                        Ok(DispatchStep::Continue)
+                    ));
+                    assert_eq!(dispatcher.process.ip, 0);
+                    terms
+                        .with_term_ref(dispatcher.process.x_regs[0], &mut |result| {
+                            if mode == 0 {
+                                assert_eq!(
+                                    result.copy_aligned_bitstring_bytes().unwrap().unwrap(),
+                                    vec![0x12; 128]
+                                );
+                            } else {
+                                assert_eq!(result.tuple_arity().unwrap(), Some(2));
+                                for (index, expected) in
+                                    [vec![0x12; 128], vec![0x34; 9]].into_iter().enumerate()
+                                {
+                                    result
+                                        .with_tuple_element(index, |value| {
+                                            assert_eq!(
+                                                value
+                                                    .copy_aligned_bitstring_bytes()
+                                                    .unwrap()
+                                                    .unwrap(),
+                                                expected
+                                            );
+                                        })
+                                        .unwrap()
+                                        .unwrap();
+                                }
+                            }
+                        })
+                        .unwrap();
+                }
+                InlineStatelessBifSettlement::Pending(
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnYoungCursor(writer),
+                        retained_pins,
+                    },
+                ) if !fit => {
+                    assert!(retained_pins.is_empty());
+                    assert!(matches!(
+                        writer.into_fallback(),
+                        dreamvm_bif_traits::NativeYoungCursorFallback::Build(_)
+                    ));
+                    assert_eq!(dispatcher.process.call_stack.len(), 1);
+                }
+                InlineStatelessBifSettlement::Pending(
+                    ResidentStatelessBifInvocation::NotHandled,
+                ) if mode == 2 => {
+                    dispatcher.save_dispatch_module();
+                    dispatcher
+                        .process
+                        .finish_resident_stateless_local_fallback(&request)
+                        .unwrap();
+                    assert_eq!(dispatcher.process.ip, ip + 1);
+                    assert_eq!(dispatcher.process.call_stack.len(), 1);
+                    assert_eq!(dispatcher.process.x_regs[0], arg);
+                }
+                _ => panic!("unexpected private NIF settlement for mode {mode}, fit {fit}"),
+            }
+        });
+    }
+}
+
 impl dreamvm_bif_traits::NativeYoungCursorWriter for DirectProcessCursorProbe {
     fn capacity_hint(&self) -> (usize, usize) {
         (self.cells * 2, 0)

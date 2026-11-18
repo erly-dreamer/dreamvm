@@ -2837,7 +2837,8 @@ impl RegionSetOwner {
     }
 
     /// Prepare and append one binary-match cohort under the original source loan.
-    /// The closure retains no heap access; a miss returns only owned preparation.
+    /// The closure retains no heap access. If a cursor cohort does not fit,
+    /// preparation runs again on the unchanged source with windows disabled.
     ///
     /// # Errors
     /// Rejects source, plan, domain, storage or tail validation before mutation.
@@ -2853,19 +2854,25 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         word: ExecutionWord,
         base: RegionSetFragmentInstallVHeapBase,
-        prepare: impl for<'source> FnOnce(
+        allow_cursor_windows: bool,
+        mut prepare: impl for<'source> FnMut(
             Result<Option<ResidentBinaryMatchSource<'source>>, RegionSetTermBuildRejection>,
-        ) -> Result<PreparedResidentBinaryMatchCompletion, E>,
+            bool,
+        )
+            -> Result<PreparedResidentBinaryMatchCompletion, E>,
     ) -> Result<
         Result<
             Option<
-                Result<
-                    RegionSetTermBuildCommit,
-                    (
-                        RegionRootScanIdentity,
-                        PreparedTermBuild,
-                        RegionSetPinnedRootScratch,
-                    ),
+                ResidentBinaryMatchTailBuild<
+                    (ResidentBinaryMatchWords, YoungCursorCommit),
+                    Result<
+                        RegionSetTermBuildCommit,
+                        (
+                            RegionRootScanIdentity,
+                            PreparedTermBuild,
+                            RegionSetPinnedRootScratch,
+                        ),
+                    >,
                 >,
             >,
             E,
@@ -2889,7 +2896,7 @@ impl RegionSetOwner {
         let source = match projection {
             Ok(source) => source,
             Err(rejection) => {
-                return match prepare(Err(rejection)) {
+                return match prepare(Err(rejection), false) {
                     Err(error) => Ok(Err(error)),
                     Ok(_) => Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
                 };
@@ -2910,7 +2917,16 @@ impl RegionSetOwner {
             .ok()
             .and_then(|source| source.as_ref())
             .and_then(|source| source.original_context_cursor);
-        let portable = match prepare(prepared_source) {
+        let cursor_windows_eligible = allow_cursor_windows
+            && qualification.as_ref().is_some_and(|qualified| {
+                qualified.cursor.is_some()
+                    && prepared_source.as_ref().is_ok_and(|source| {
+                        source.as_ref().is_some_and(|source| {
+                            qualified.window.lease.is_none() || source.root_alias_eligible
+                        })
+                    })
+            });
+        let portable = match prepare(prepared_source, cursor_windows_eligible) {
             Ok(PreparedResidentBinaryMatchCompletion::Build(plan)) => plan.into_transaction_plan(),
             Ok(PreparedResidentBinaryMatchCompletion::NoBuild) => return Ok(Ok(None)),
             Ok(PreparedResidentBinaryMatchCompletion::ScalarCursor(position)) => {
@@ -2932,16 +2948,28 @@ impl RegionSetOwner {
                 context.bit_position.set(position);
                 return Ok(Ok(None));
             }
+            Ok(PreparedResidentBinaryMatchCompletion::CursorWindows { position, values }) => {
+                let Some(qualified) = qualification.filter(|_| cursor_windows_eligible) else {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                };
+                self.root_scan_identity(lease)
+                    .map_err(RegionSetTermBuildRejection::TermDomain)?;
+                if let Some(outputs) =
+                    self.try_binary_match_cursor_windows(word, qualified, position, &values)?
+                {
+                    return Ok(Ok(Some(ResidentBinaryMatchTailBuild::Cursor(outputs))));
+                }
+                return self.try_binary_match_source_tail_build(lease, word, base, false, prepare);
+            }
             Err(error) => return Ok(Err(error)),
         };
-        let qualified =
-            qualification.map(|(binary_word, window, cursor)| QualifiedBinaryMatchSource {
-                source: &source,
-                root: word,
-                binary_word,
-                window,
-                cursor,
-            });
+        let qualified = qualification.map(|qualified| QualifiedBinaryMatchSource {
+            source: &source,
+            root: word,
+            binary_word: qualified.binary_word,
+            window: qualified.window,
+            cursor: qualified.cursor,
+        });
         if let Some(qualified) = qualified.as_ref()
             && let TermBuildPlanRecipe::Graph(graph) = &portable.recipe
             && let Some((record, expected_word, commit)) =
@@ -2965,7 +2993,7 @@ impl RegionSetOwner {
                 .commit()
                 .expect("the match-context record is complete");
             debug_assert_eq!(report.allocation_words, commit.allocation_words);
-            return Ok(Ok(Some(Ok(commit))));
+            return Ok(Ok(Some(ResidentBinaryMatchTailBuild::Build(Ok(commit)))));
         }
         // BsMatch creates no atoms. Reject a foreign recipe rather than run an
         // atom resolver callback while the original source loan is retained.
@@ -3007,9 +3035,9 @@ impl RegionSetOwner {
                 let PreparedTermBuildRecipe::Graph(graph) = &mut plan.recipe else {
                     unreachable!()
                 };
-                Ok(Ok(Some(Ok(
+                Ok(Ok(Some(ResidentBinaryMatchTailBuild::Build(Ok(
                     self.finish_prepared_term_tail_stage(graph, base, stage)
-                ))))
+                )))))
             }
             None => {
                 if let PreparedTermBuildRecipe::Graph(graph) = &mut plan.recipe
@@ -3020,9 +3048,76 @@ impl RegionSetOwner {
                 {
                     words.fill(ExecutionWord::nil());
                 }
-                Ok(Ok(Some(Err((identity, plan, roots)))))
+                Ok(Ok(Some(ResidentBinaryMatchTailBuild::Build(Err((
+                    identity, plan, roots,
+                ))))))
             }
         }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn try_binary_match_cursor_windows(
+        &mut self,
+        word: ExecutionWord,
+        qualification: BinaryMatchSourceQualification,
+        position: u64,
+        values: &[PreparedResidentBinaryMatchValue],
+    ) -> Result<Option<(ResidentBinaryMatchWords, YoungCursorCommit)>, RegionSetTermBuildRejection>
+    {
+        let (entry, end) = qualification
+            .cursor
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let DecodedExecutionWord::External(context) = word
+            .decode()
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+        else {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        };
+        if position < entry || position > end {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let mut words = ResidentBinaryMatchWords::new();
+        words
+            .try_reserve_exact(values.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let mut state = RegionSetSegmentState::default();
+        let mut segment = self.open_segment(&mut state);
+        let Some(((), report)) = segment.with_young_cursor(|cursor| {
+            for value in values {
+                words.push(match *value {
+                    PreparedResidentBinaryMatchValue::Small(value) => cursor.small(value)?,
+                    PreparedResidentBinaryMatchValue::Binary { bit_start, bit_len }
+                        if bit_start
+                            .checked_add(bit_len)
+                            .is_some_and(|end| end <= qualification.window.bit_len) =>
+                    {
+                        cursor.alloc_binary_match_window(
+                            qualification.space,
+                            qualification.start,
+                            qualification.window,
+                            bit_start,
+                            bit_len,
+                        )?
+                    }
+                    _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm.into()),
+                });
+            }
+            Ok(())
+        })?
+        else {
+            return Ok(None);
+        };
+        // The original loan qualified this slot. Appending direct windows
+        // cannot move it or alter the backing or cursor.
+        self.core
+            .as_ref()
+            .expect("qualified match context retains its owner")
+            .cold[context.owner_slot() as usize - 1]
+            .record
+            .match_context()
+            .bit_position
+            .set(position);
+        Ok(Some((words, report)))
     }
 
     /// Try the existing nonmoving tuple, cons, or term-tail writer over qualified
