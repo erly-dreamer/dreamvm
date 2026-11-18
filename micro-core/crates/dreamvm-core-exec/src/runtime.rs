@@ -200,6 +200,7 @@ pub fn poll_actor_turn_with_code(
                 AsyncPoll::Fault(code) => TurnOutcome::fault(code),
             }
         }
+        _ => TurnOutcome::YIELD,
     };
 
     let consumed = reduction_budget.saturating_sub(actor.hot.reds);

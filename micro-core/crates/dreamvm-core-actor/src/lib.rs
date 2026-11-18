@@ -23,7 +23,19 @@ use dreamvm_core_code::{CallFrame, CatchFrame, CodeModule, NUM_X_REGS};
 use dreamvm_core_heap::{MinorGcStats, OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{ATOM_DOWN, ATOM_PROCESS, ERR_SENTINEL_TAG, RawWord};
 
+pub mod homes;
 pub mod kernel;
+pub mod observability;
+
+pub use homes::{
+    ActivePendingCall, AsyncDriverCommand, AsyncFutureHome, AsyncHandle, BeamApplyRequest,
+    BeamDecode, BeamEncode, BoundaryOutcome, CallAction, CastAction, FiberCoroutine, FiberCtx,
+    FiberStep, FlatMapFieldCache, GenCallFrom, MigrationError, PendingRequest, RequestCancelCell,
+    RetiredRequest, ScopedBridge, ScopedHomeHandle, ScopedOutbound, ScopedProcessCtx, ServiceCtx,
+    ServiceHome, ServiceHomeObj, ServiceTurnStep, SuspendedContinuation, ThreadBridge, ThreadCtx,
+    ThreadHomeHandle, ThreadOutboundEffect, ThreadPermit, ThreadTierPool, TypedGenServer,
+    decode_from_owner,
+};
 pub use kernel::{
     ALIAS_ONESHOT_REPLY_FLAG, ALIAS_REF_FLAG, DetachedTerm, PendingSpawn, PidSlot,
     PidSlotDirectory, ProcessSlab, SchedulerDoorbell, SchedulerShardDir, SignalEnvelope,
@@ -31,6 +43,7 @@ pub use kernel::{
     enqueue_down_ref_tuple, enqueue_exit_tuple, flush_monitor_down_from_mailbox,
     fold_signal_into_actor, pack_alias_ref_id, read_local_ref_id, unpack_alias_ref_id,
 };
+pub use observability::{FlightEvent, FlightKind, FlightRing, IncidentSnapshot, gate_bits};
 
 // ============================================================================
 // 16-Byte `(rax, rdx)` `ScalarPair` `TurnOutcome`
@@ -461,6 +474,10 @@ pub enum ActorStatus {
 pub enum HomeTag {
     Beam = 0,
     RustAsync = 1,
+    RustService = 2,
+    RustFiber = 3,
+    RustThread = 4,
+    RustWithProcess = 5,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -483,6 +500,7 @@ pub struct ColdSuspendedState {
     pub outbound_monitors: Vec<(u64, RawWord), OriginAlloc<Processes>>,
     pub flushed_monitors: Vec<u64, OriginAlloc<Processes>>,
     pub active_aliases: Vec<u64, OriginAlloc<Processes>>,
+    pub suspended_continuations: Vec<SuspendedContinuation, OriginAlloc<Processes>>,
     pub exit_term: Option<DetachedTerm>,
 }
 
@@ -496,6 +514,7 @@ impl ColdSuspendedState {
                 outbound_monitors: Vec::new_in(OriginAlloc::new()),
                 flushed_monitors: Vec::new_in(OriginAlloc::new()),
                 active_aliases: Vec::new_in(OriginAlloc::new()),
+                suspended_continuations: Vec::new_in(OriginAlloc::new()),
                 exit_term: None,
             },
             OriginAlloc::new(),
@@ -561,6 +580,11 @@ pub trait AsyncActorBody: Send {
 pub enum ExecutionHome {
     Beam(BeamHome),
     RustAsync(Box<dyn AsyncActorBody>),
+    RustFuture(Box<AsyncFutureHome>),
+    RustService(Box<dyn ServiceHomeObj>),
+    RustFiber(Box<dyn FiberCoroutine>),
+    RustThread(Box<ThreadHomeHandle>),
+    RustScoped(Box<ScopedHomeHandle>),
 }
 
 /// Exact **128-byte** (`2 × 64 B` cache-line-aligned) hot actor prefix (`MASTER-BLUEPRINT.md` §4.1).
@@ -682,11 +706,27 @@ impl Actor {
         young_cap: usize,
         old_cap: usize,
     ) -> Self {
+        Self::new_with_home(
+            pid,
+            HomeTag::RustAsync,
+            ExecutionHome::RustAsync(body),
+            young_cap,
+            old_cap,
+        )
+    }
+
+    pub fn new_with_home(
+        pid: RawWord,
+        home_tag: HomeTag,
+        home: ExecutionHome,
+        young_cap: usize,
+        old_cap: usize,
+    ) -> Self {
         Self {
             hot: ActorHot {
                 pid,
                 status: ActorStatus::Runnable,
-                home_tag: HomeTag::RustAsync,
+                home_tag,
                 cold_flag: 0,
                 trap_exit: false,
                 gates: 0,
@@ -713,10 +753,16 @@ impl Actor {
                 monitors: Vec::new_in(OriginAlloc::new()),
                 links: Vec::new_in(OriginAlloc::new()),
                 cold_suspended: None,
-                home: ExecutionHome::RustAsync(body),
+                home,
                 exit_reason: 0,
             },
         }
+    }
+
+    #[inline(always)]
+    pub fn is_scheduler_pinned(&self) -> bool {
+        matches!(self.hot.home_tag, HomeTag::RustFiber)
+            || matches!(self.exec.home, ExecutionHome::RustFiber(_))
     }
 
     #[inline(always)]
@@ -775,15 +821,16 @@ impl Actor {
         let mbox_end = roots.len();
 
         let home_start = roots.len();
-        match &mut self.exec.home {
-            ExecutionHome::Beam(beam) => {
-                roots.extend_from_slice(&beam.saved_words);
-            }
-            ExecutionHome::RustAsync(body) => {
-                roots.extend_from_slice(body.pinned_roots_mut());
+        push_home_roots(&mut self.exec.home, &mut roots);
+        let home_end = roots.len();
+
+        let cont_start = roots.len();
+        if let Some(cold) = self.exec.cold_suspended.as_mut() {
+            for sc in &mut cold.suspended_continuations {
+                push_home_roots(&mut sc.parked_home, &mut roots);
             }
         }
-        let home_end = roots.len();
+        let cont_end = roots.len();
 
         let stats = self.exec.heap.collect_minor(&mut roots, overflow);
 
@@ -792,14 +839,12 @@ impl Actor {
         self.exec
             .mailbox
             .write_back_live_roots(self.hot.msg_head, &roots[mbox_start..mbox_end]);
-        match &mut self.exec.home {
-            ExecutionHome::Beam(beam) => {
-                beam.saved_words
-                    .copy_from_slice(&roots[home_start..home_end]);
-            }
-            ExecutionHome::RustAsync(body) => {
-                body.pinned_roots_mut()
-                    .copy_from_slice(&roots[home_start..home_end]);
+        let mut cur = home_start;
+        write_back_home_roots(&mut self.exec.home, &roots[..home_end], &mut cur);
+        if let Some(cold) = self.exec.cold_suspended.as_mut() {
+            let mut ccur = cont_start;
+            for sc in &mut cold.suspended_continuations {
+                write_back_home_roots(&mut sc.parked_home, &roots[..cont_end], &mut ccur);
             }
         }
         self.hot.young_top = self.exec.heap.young_used() as u32;
@@ -895,7 +940,9 @@ impl Actor {
                 true
             }
             ActorStatus::WaitingTimer => {
-                if self.hot.active_timer.is_some() {
+                if !matches!(self.exec.home, ExecutionHome::RustFuture(_))
+                    && self.hot.active_timer.is_some()
+                {
                     let _ = wheel.cancel(self.hot.active_timer);
                     self.hot.active_timer = TimerToken::NONE;
                 }
@@ -904,6 +951,50 @@ impl Actor {
             }
             _ => false,
         }
+    }
+}
+
+fn push_home_roots(home: &mut ExecutionHome, roots: &mut Vec<RawWord>) {
+    match home {
+        ExecutionHome::Beam(beam) => roots.extend_from_slice(&beam.saved_words),
+        ExecutionHome::RustAsync(body) => roots.extend_from_slice(body.pinned_roots_mut()),
+        ExecutionHome::RustFuture(fh) => roots.extend_from_slice(&fh.pinned_roots),
+        ExecutionHome::RustFiber(fib) => roots.extend_from_slice(fib.pinned_roots_mut()),
+        ExecutionHome::RustService(_)
+        | ExecutionHome::RustThread(_)
+        | ExecutionHome::RustScoped(_) => {}
+    }
+}
+
+fn write_back_home_roots(home: &mut ExecutionHome, roots: &[RawWord], cursor: &mut usize) {
+    match home {
+        ExecutionHome::Beam(beam) => {
+            let n = beam.saved_words.len();
+            beam.saved_words
+                .copy_from_slice(&roots[*cursor..*cursor + n]);
+            *cursor += n;
+        }
+        ExecutionHome::RustAsync(body) => {
+            let slice = body.pinned_roots_mut();
+            let n = slice.len();
+            slice.copy_from_slice(&roots[*cursor..*cursor + n]);
+            *cursor += n;
+        }
+        ExecutionHome::RustFuture(fh) => {
+            let n = fh.pinned_roots.len();
+            fh.pinned_roots
+                .copy_from_slice(&roots[*cursor..*cursor + n]);
+            *cursor += n;
+        }
+        ExecutionHome::RustFiber(fib) => {
+            let slice = fib.pinned_roots_mut();
+            let n = slice.len();
+            slice.copy_from_slice(&roots[*cursor..*cursor + n]);
+            *cursor += n;
+        }
+        ExecutionHome::RustService(_)
+        | ExecutionHome::RustThread(_)
+        | ExecutionHome::RustScoped(_) => {}
     }
 }
 

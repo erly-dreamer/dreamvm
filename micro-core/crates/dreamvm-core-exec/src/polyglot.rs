@@ -1,0 +1,768 @@
+//! Scheduler execution glue for all 5 DREAM polyglot Rust process homes
+//! (`AsyncFutureHome`, `ServiceHome`, `FiberHome`, `ThreadHome`, and `ScopedHome` /
+//! `with_process`), Drop-safe `PendingRequest` retirement, and same-pid Rust -> BEAM
+//! `SuspendedContinuation` (`apply` / `apply_caught`).
+
+use core::task::Poll;
+use std::sync::Arc;
+
+use dreamvm_core_actor::{
+    ActivePendingCall, Actor, AsyncDriverCommand, BeamHome, BoundaryOutcome, DetachedTerm,
+    ExecutionHome, FiberCtx, FiberStep, FlightKind, FlightRing, HomeTag, LocalTimerWheel,
+    ScopedOutbound, ServiceTurnStep, SuspendedContinuation, ThreadOutboundEffect, TurnOutcome,
+    alloc_local_ref_on_owner, flush_monitor_down_from_mailbox, gate_bits,
+};
+use dreamvm_core_code::{CodeServer, FAULT_UNCAUGHT_EXCEPTION, NUM_X_REGS};
+use dreamvm_core_heap::region::ensure_proc_vec_space;
+use dreamvm_core_heap::{OriginAlloc, Processes};
+use dreamvm_core_word::{
+    ATOM_DOWN, ATOM_ERROR, ATOM_UNDEF, AtomTable, HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE,
+    RawWord, SPACE_YOUNG, TAG_BOXED, TAG_TUPLE,
+};
+
+use crate::cluster::KernelTurnEvent;
+
+/// Drives one scheduler turn for non-BEAM/non-legacy-`RustAsync` polyglot homes.
+#[allow(clippy::too_many_arguments)]
+pub fn poll_polyglot_home_turn(
+    sched_id: u16,
+    actor: &mut Actor,
+    code_server: &CodeServer,
+    atoms: &AtomTable,
+    timer_wheel: &mut LocalTimerWheel,
+    events: &mut Vec<KernelTurnEvent>,
+    flight_ring: &FlightRing,
+    self_term_out: &mut Option<DetachedTerm>,
+) -> TurnOutcome {
+    let pid = actor.hot.pid;
+    let atom_gen_call = atoms.intern("$gen_call");
+    let atom_gen_cast = atoms.intern("$gen_cast");
+
+    // 1. Retire any `Drop`-cancelled `PendingRequest`s BEFORE inspecting `MailboxQueue`!
+    drain_retired_pending_requests(actor, events);
+
+    let mut apply_req: Option<(String, String, Vec<RawWord>, bool)> = None;
+
+    let mut outcome = match &mut actor.exec.home {
+        ExecutionHome::RustFuture(fh) => {
+            // 2. Drain unread mailbox entries into either active `PendingRequest`s or `fh.inbound_msgs`.
+            while let Some(msg) = actor
+                .exec
+                .mailbox
+                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
+            {
+                if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    flight_ring.record(
+                        sched_id,
+                        pid,
+                        actor.hot.home_tag as u8,
+                        FlightKind::Recv,
+                        actor.hot.reds,
+                        msg.0,
+                    );
+                }
+                if try_match_pending_call_msg(
+                    &mut actor.exec.heap,
+                    &mut fh.active_calls,
+                    msg,
+                    events,
+                    &mut actor.exec.cold_suspended,
+                ) {
+                    continue;
+                }
+                let det = DetachedTerm::from_owner(&mut actor.exec.heap, msg);
+                fh.push_inbound_msg(det);
+            }
+
+            // 3. Poll the Rust `Future` and process emitted `AsyncDriverCommand`s!
+            let poll_res = fh.poll_future();
+            let cmds = fh.drain_commands();
+            let mut scheduled_timer: Option<u64> = None;
+            for cmd in cmds {
+                match cmd {
+                    AsyncDriverCommand::Send { target, payload } => {
+                        events.push(KernelTurnEvent::Send { target, payload });
+                    }
+                    AsyncDriverCommand::StartCall {
+                        target,
+                        req_payload,
+                        cell,
+                    } => {
+                        let alias_ref = cell.alias_ref;
+                        let mon_ref = cell.mon_ref;
+                        actor
+                            .exec
+                            .cold_suspended
+                            .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty)
+                            .active_aliases
+                            .push(alias_ref);
+                        actor
+                            .exec
+                            .cold_suspended
+                            .as_mut()
+                            .unwrap()
+                            .outbound_monitors
+                            .push((mon_ref, target));
+                        events.push(KernelTurnEvent::Monitor {
+                            target,
+                            monitor_ref: mon_ref,
+                        });
+                        let req_w = req_payload.materialize_into(&mut actor.exec.heap);
+                        let alias_w = alloc_local_ref_on_owner(&mut actor.exec.heap, alias_ref);
+                        ensure_proc_vec_space(
+                            &mut actor.exec.heap.young,
+                            actor.exec.heap.young_top,
+                            7,
+                        );
+                        let from_idx = actor.exec.heap.young_top;
+                        actor.exec.heap.young[from_idx] = RawWord::tuple_header(2);
+                        actor.exec.heap.young[from_idx + 1] = pid;
+                        actor.exec.heap.young[from_idx + 2] = alias_w;
+                        let from_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, from_idx);
+                        let call_idx = from_idx + 3;
+                        actor.exec.heap.young[call_idx] = RawWord::tuple_header(3);
+                        actor.exec.heap.young[call_idx + 1] = RawWord::atom(atom_gen_call);
+                        actor.exec.heap.young[call_idx + 2] = from_tup;
+                        actor.exec.heap.young[call_idx + 3] = req_w;
+                        actor.exec.heap.young_top = call_idx + 4;
+                        let env_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, call_idx);
+                        let det = DetachedTerm::from_owner(&mut actor.exec.heap, env_tup);
+                        events.push(KernelTurnEvent::Send {
+                            target,
+                            payload: det,
+                        });
+                        fh.active_calls.push(ActivePendingCall {
+                            alias_ref,
+                            mon_ref,
+                            target_pid: target,
+                            cell,
+                        });
+                    }
+                    AsyncDriverCommand::ApplyBeam {
+                        mod_name,
+                        fun_name,
+                        args,
+                        catch_exceptions,
+                    } => {
+                        let mut raw_args = Vec::with_capacity(args.len());
+                        for a in &args {
+                            raw_args.push(a.materialize_into(&mut actor.exec.heap));
+                        }
+                        apply_req = Some((mod_name, fun_name, raw_args, catch_exceptions));
+                    }
+                    AsyncDriverCommand::SleepMs(ms) => {
+                        let tok = timer_wheel.schedule(ms, pid.0);
+                        scheduled_timer = Some(tok.0);
+                    }
+                }
+            }
+
+            match poll_res {
+                Poll::Ready(ret_val) => TurnOutcome::completed(ret_val),
+                Poll::Pending => {
+                    if apply_req.is_some() {
+                        TurnOutcome::YIELD
+                    } else if let Some(tok_raw) = scheduled_timer {
+                        TurnOutcome::waiting_timer(tok_raw)
+                    } else if fh.has_buffered_inbound() {
+                        TurnOutcome::YIELD
+                    } else {
+                        TurnOutcome::WAITING_RECV
+                    }
+                }
+            }
+        }
+        ExecutionHome::RustService(svc) => {
+            let Some(msg) = actor
+                .exec
+                .mailbox
+                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
+            else {
+                return TurnOutcome::WAITING_RECV;
+            };
+            if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                flight_ring.record(
+                    sched_id,
+                    pid,
+                    actor.hot.home_tag as u8,
+                    FlightKind::Recv,
+                    actor.hot.reds,
+                    msg.0,
+                );
+            }
+            let mut outbound = Vec::new();
+            let mut alias_outbound = Vec::new();
+            let step = svc.step_message(
+                pid,
+                msg,
+                atom_gen_call,
+                atom_gen_cast,
+                &mut actor.exec.heap,
+                &mut outbound,
+                &mut alias_outbound,
+            );
+            for (target, payload) in outbound {
+                events.push(KernelTurnEvent::Send { target, payload });
+            }
+            for (alias_ref, payload) in alias_outbound {
+                events.push(KernelTurnEvent::AliasSend { alias_ref, payload });
+            }
+            match step {
+                ServiceTurnStep::WaitForMessage => TurnOutcome::WAITING_RECV,
+                ServiceTurnStep::YieldMore => {
+                    if actor.exec.mailbox.has_unread(actor.hot.msg_head) {
+                        TurnOutcome::YIELD
+                    } else {
+                        TurnOutcome::WAITING_RECV
+                    }
+                }
+                ServiceTurnStep::ApplyBeam {
+                    mod_name,
+                    fun_name,
+                    args,
+                    catch_exceptions,
+                } => {
+                    apply_req = Some((mod_name, fun_name, args, catch_exceptions));
+                    TurnOutcome::YIELD
+                }
+                ServiceTurnStep::Stop { reason_atom } => {
+                    if reason_atom == dreamvm_core_word::ATOM_NORMAL {
+                        TurnOutcome::completed(RawWord::atom(dreamvm_core_word::ATOM_OK))
+                    } else {
+                        *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(reason_atom)));
+                        TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION)
+                    }
+                }
+            }
+        }
+        ExecutionHome::RustFiber(fib) => {
+            let next_msg = actor
+                .exec
+                .mailbox
+                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor);
+            let mut outbound = Vec::new();
+            let step = {
+                let mut fctx = FiberCtx {
+                    self_pid: pid,
+                    heap: &mut actor.exec.heap,
+                    next_message: next_msg,
+                    apply_outcome: None,
+                    outbound: &mut outbound,
+                };
+                fib.resume(&mut fctx)
+            };
+            for (target, payload) in outbound {
+                events.push(KernelTurnEvent::Send { target, payload });
+            }
+            match step {
+                FiberStep::Yield => TurnOutcome::YIELD,
+                FiberStep::WaitRecv => {
+                    if actor.exec.mailbox.has_unread(actor.hot.msg_head) {
+                        TurnOutcome::YIELD
+                    } else {
+                        TurnOutcome::WAITING_RECV
+                    }
+                }
+                FiberStep::ApplyBeam {
+                    mod_name,
+                    fun_name,
+                    args,
+                    catch_exceptions,
+                } => {
+                    apply_req = Some((mod_name, fun_name, args, catch_exceptions));
+                    TurnOutcome::YIELD
+                }
+                FiberStep::Done(val) => TurnOutcome::completed(val),
+            }
+        }
+        ExecutionHome::RustThread(th) => {
+            while let Some(msg) = actor
+                .exec
+                .mailbox
+                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
+            {
+                let det = DetachedTerm::from_owner(&mut actor.exec.heap, msg);
+                th.bridge.push_to_thread(det);
+            }
+            let effects = th.bridge.drain_from_thread();
+            for eff in effects {
+                match eff {
+                    ThreadOutboundEffect::Send { target, payload } => {
+                        events.push(KernelTurnEvent::Send { target, payload });
+                    }
+                    ThreadOutboundEffect::Link { target } => {
+                        if !actor.exec.links.contains(&target) {
+                            actor.exec.links.push(target);
+                        }
+                        events.push(KernelTurnEvent::Link { target });
+                    }
+                    ThreadOutboundEffect::Monitor {
+                        target,
+                        monitor_ref,
+                    } => {
+                        actor
+                            .exec
+                            .cold_suspended
+                            .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty)
+                            .outbound_monitors
+                            .push((monitor_ref, target));
+                        events.push(KernelTurnEvent::Monitor {
+                            target,
+                            monitor_ref,
+                        });
+                    }
+                    ThreadOutboundEffect::FinishedOk(ret_det) => {
+                        let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
+                        return TurnOutcome::completed(ret_w);
+                    }
+                    ThreadOutboundEffect::FinishedExit(reason_det) => {
+                        *self_term_out = Some(reason_det);
+                        return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
+                    }
+                }
+            }
+            TurnOutcome::WAITING_RECV
+        }
+        ExecutionHome::RustScoped(sc) => {
+            while let Some(msg) = actor
+                .exec
+                .mailbox
+                .pop_front(&mut actor.hot.msg_head, &mut actor.hot.save_cursor)
+            {
+                let det = DetachedTerm::from_owner(&mut actor.exec.heap, msg);
+                sc.bridge.push_inbound(det);
+            }
+            let effects = sc.bridge.drain_outbound();
+            for eff in effects {
+                match eff {
+                    ScopedOutbound::Send { target, payload } => {
+                        events.push(KernelTurnEvent::Send { target, payload });
+                    }
+                    ScopedOutbound::AliasSend { alias_ref, payload } => {
+                        events.push(KernelTurnEvent::AliasSend { alias_ref, payload });
+                    }
+                    ScopedOutbound::Link { target } => {
+                        if !actor.exec.links.contains(&target) {
+                            actor.exec.links.push(target);
+                        }
+                        events.push(KernelTurnEvent::Link { target });
+                    }
+                    ScopedOutbound::Monitor {
+                        target,
+                        monitor_ref,
+                    } => {
+                        actor
+                            .exec
+                            .cold_suspended
+                            .get_or_insert_with(dreamvm_core_actor::ColdSuspendedState::new_empty)
+                            .outbound_monitors
+                            .push((monitor_ref, target));
+                        events.push(KernelTurnEvent::Monitor {
+                            target,
+                            monitor_ref,
+                        });
+                    }
+                    ScopedOutbound::CloseNormal(ret_det) => {
+                        let ret_w = ret_det.materialize_into(&mut actor.exec.heap);
+                        return TurnOutcome::completed(ret_w);
+                    }
+                    ScopedOutbound::AbortKilled => {
+                        let killed_atom = atoms.intern("killed");
+                        *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(killed_atom)));
+                        return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
+                    }
+                }
+            }
+            TurnOutcome::WAITING_RECV
+        }
+        ExecutionHome::Beam(_) | ExecutionHome::RustAsync(_) => unreachable!(),
+    };
+
+    // Also retire any `PendingRequest`s dropped synchronously *during* `fh.poll_future()`!
+    drain_retired_pending_requests(actor, events);
+    if matches!(outcome.kind, dreamvm_core_actor::TurnKind::WaitingRecv)
+        && actor.hot.active_timer.is_some()
+        && matches!(actor.exec.home, ExecutionHome::RustFuture(_))
+    {
+        outcome = TurnOutcome::waiting_timer(actor.hot.active_timer.0);
+    }
+
+    if let Some((mod_name, fun_name, args, catch_exceptions)) = apply_req {
+        return enter_same_pid_beam_apply(
+            sched_id,
+            actor,
+            code_server,
+            atoms,
+            &mod_name,
+            &fun_name,
+            &args,
+            catch_exceptions,
+            flight_ring,
+            self_term_out,
+        );
+    }
+
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enter_same_pid_beam_apply(
+    sched_id: u16,
+    actor: &mut Actor,
+    code_server: &CodeServer,
+    atoms: &AtomTable,
+    mod_name: &str,
+    fun_name: &str,
+    args: &[RawWord],
+    catch_exceptions: bool,
+    flight_ring: &FlightRing,
+    self_term_out: &mut Option<DetachedTerm>,
+) -> TurnOutcome {
+    let mod_atom = atoms.intern(mod_name);
+    let fun_atom = atoms.intern(fun_name);
+    let Some((mod_id, entry_pc)) = code_server.resolve_export(mod_atom, fun_atom, args.len() as u8)
+    else {
+        if catch_exceptions {
+            deliver_boundary_to_current_home(
+                actor,
+                BoundaryOutcome::Caught {
+                    class: RawWord::atom(ATOM_ERROR),
+                    reason: RawWord::atom(ATOM_UNDEF),
+                },
+                &mut Vec::new(),
+            );
+            return TurnOutcome::YIELD;
+        }
+        *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)));
+        return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
+    };
+    let Some(mod_arc) = code_server.get_arc_by_id(mod_id) else {
+        *self_term_out = Some(DetachedTerm::immediate(RawWord::atom(ATOM_UNDEF)));
+        return TurnOutcome::fault(FAULT_UNCAUGHT_EXCEPTION);
+    };
+
+    if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+        flight_ring.record(
+            sched_id,
+            actor.hot.pid,
+            actor.hot.home_tag as u8,
+            FlightKind::BoundaryCross,
+            actor.hot.reds,
+            ((mod_atom as u64) << 32) | (fun_atom as u64),
+        );
+    }
+
+    let mut ic_table: Vec<u32, OriginAlloc<Processes>> =
+        Vec::with_capacity_in(mod_arc.ic_count, OriginAlloc::new());
+    ic_table.resize(mod_arc.ic_count, 0u32);
+    let beam_home = BeamHome {
+        module: Arc::clone(mod_arc),
+        active_mod_id: mod_id,
+        ic_table,
+        call_frames: Vec::new_in(OriginAlloc::new()),
+        catch_frames: Vec::new_in(OriginAlloc::new()),
+        saved_words: Vec::new_in(OriginAlloc::new()),
+    };
+
+    actor.exec.heap.lit = code_server.global_literals().clone();
+    for (i, &arg) in args.iter().enumerate().take(NUM_X_REGS) {
+        actor.set_reg(i, arg);
+    }
+    actor.hot.pc = entry_pc;
+
+    let prev_tag = actor.hot.home_tag;
+    actor.hot.home_tag = HomeTag::Beam;
+    actor.hot.gates |= gate_bits::SUSPENDED_CONT;
+    let prev_home = core::mem::replace(&mut actor.exec.home, ExecutionHome::Beam(beam_home));
+    actor
+        .cold_mut()
+        .suspended_continuations
+        .push(SuspendedContinuation {
+            parked_home_tag: prev_tag,
+            parked_home: prev_home,
+            catch_exceptions,
+        });
+
+    TurnOutcome::YIELD
+}
+
+/// Checks if a completed or faulted `BeamHome` turn actually returns into a parked same-pid
+/// Rust `SuspendedContinuation` (`gate_bits::SUSPENDED_CONT`). Returns `true` if resumed!
+pub fn try_resume_suspended_continuation(
+    sched_id: u16,
+    actor: &mut Actor,
+    is_fault: bool,
+    ret_or_fault_code: u64,
+    events: &mut Vec<KernelTurnEvent>,
+    flight_ring: &FlightRing,
+) -> bool {
+    if (actor.hot.gates & gate_bits::SUSPENDED_CONT) == 0 {
+        return false;
+    }
+    let can_catch = actor
+        .exec
+        .cold_suspended
+        .as_ref()
+        .and_then(|c| c.suspended_continuations.last())
+        .is_some_and(|sc| !is_fault || sc.catch_exceptions);
+    if !can_catch {
+        return false;
+    }
+    let Some(sc) = actor
+        .exec
+        .cold_suspended
+        .as_mut()
+        .and_then(|c| c.suspended_continuations.pop())
+    else {
+        return false;
+    };
+    if actor
+        .exec
+        .cold_suspended
+        .as_ref()
+        .is_none_or(|c| c.suspended_continuations.is_empty())
+    {
+        actor.hot.gates &= !gate_bits::SUSPENDED_CONT;
+    }
+
+    let boundary = if !is_fault {
+        BoundaryOutcome::Returned(RawWord(ret_or_fault_code))
+    } else if (ret_or_fault_code as u32) == FAULT_UNCAUGHT_EXCEPTION {
+        BoundaryOutcome::Caught {
+            class: actor.reg(0),
+            reason: actor.reg(1),
+        }
+    } else {
+        BoundaryOutcome::Caught {
+            class: RawWord::atom(ATOM_ERROR),
+            reason: RawWord::small(ret_or_fault_code as i64),
+        }
+    };
+
+    actor.hot.home_tag = sc.parked_home_tag;
+    actor.exec.home = sc.parked_home;
+
+    if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+        flight_ring.record(
+            sched_id,
+            actor.hot.pid,
+            actor.hot.home_tag as u8,
+            FlightKind::BoundaryCross,
+            actor.hot.reds,
+            0,
+        );
+    }
+
+    deliver_boundary_to_current_home(actor, boundary, events);
+    true
+}
+
+fn deliver_boundary_to_current_home(
+    actor: &mut Actor,
+    boundary: BoundaryOutcome,
+    events: &mut Vec<KernelTurnEvent>,
+) {
+    let pid = actor.hot.pid;
+    match &mut actor.exec.home {
+        ExecutionHome::RustFuture(fh) => match boundary {
+            BoundaryOutcome::Returned(w) => {
+                let det = DetachedTerm::from_owner(&mut actor.exec.heap, w);
+                fh.deliver_apply_outcome(Ok(det));
+            }
+            BoundaryOutcome::Caught { class, reason } => {
+                let det = DetachedTerm::from_owner(&mut actor.exec.heap, reason);
+                fh.deliver_apply_outcome(Err((class, det)));
+            }
+        },
+        ExecutionHome::RustService(svc) => {
+            let mut outbound = Vec::new();
+            let mut alias_outbound = Vec::new();
+            let _ = svc.resume_after_apply(
+                pid,
+                boundary,
+                &mut actor.exec.heap,
+                &mut outbound,
+                &mut alias_outbound,
+            );
+            for (target, payload) in outbound {
+                events.push(KernelTurnEvent::Send { target, payload });
+            }
+            for (alias_ref, payload) in alias_outbound {
+                events.push(KernelTurnEvent::AliasSend { alias_ref, payload });
+            }
+        }
+        ExecutionHome::RustFiber(fib) => {
+            let mut outbound = Vec::new();
+            let mut fctx = FiberCtx {
+                self_pid: pid,
+                heap: &mut actor.exec.heap,
+                next_message: None,
+                apply_outcome: Some(boundary),
+                outbound: &mut outbound,
+            };
+            let _ = fib.resume(&mut fctx);
+            for (target, payload) in outbound {
+                events.push(KernelTurnEvent::Send { target, payload });
+            }
+        }
+        _ => {}
+    }
+}
+
+fn try_match_pending_call_msg(
+    heap: &mut dreamvm_core_heap::RegionOwner,
+    active_calls: &mut Vec<ActivePendingCall>,
+    msg: RawWord,
+    events: &mut Vec<KernelTurnEvent>,
+    cold: &mut Option<Box<dreamvm_core_actor::ColdSuspendedState, OriginAlloc<Processes>>>,
+) -> bool {
+    if active_calls.is_empty() || msg.tag() != TAG_TUPLE {
+        return false;
+    }
+
+    enum CallMatch {
+        Reply { call_idx: usize, reply_w: RawWord },
+        Down { call_idx: usize, reason_w: RawWord },
+    }
+
+    let matched = heap
+        .with_turn_read(msg, |read, _| {
+            let s = read.space_slice(msg.0);
+            let idx = msg.ptr_index();
+            let hdr = s.get(idx)?.0;
+            if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+                return None;
+            }
+            let arity = RawWord::header_payload(hdr);
+            if arity == 2 {
+                let tag_w = *s.get(idx + 1)?;
+                if tag_w.tag() != TAG_BOXED {
+                    return None;
+                }
+                let rs = read.space_slice(tag_w.0);
+                let ri = tag_w.ptr_index();
+                if (rs.get(ri)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
+                    return None;
+                }
+                let ref_id = rs.get(ri + 1)?.0;
+                let pos = active_calls.iter().position(|c| c.alias_ref == ref_id)?;
+                return Some(CallMatch::Reply {
+                    call_idx: pos,
+                    reply_w: *s.get(idx + 2)?,
+                });
+            }
+            if arity == 5 && s.get(idx + 1)?.as_atom() == Some(ATOM_DOWN) {
+                let ref_w = *s.get(idx + 2)?;
+                if ref_w.tag() != TAG_BOXED {
+                    return None;
+                }
+                let rs = read.space_slice(ref_w.0);
+                let ri = ref_w.ptr_index();
+                if (rs.get(ri)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
+                    return None;
+                }
+                let ref_id = rs.get(ri + 1)?.0;
+                let pos = active_calls.iter().position(|c| c.mon_ref == ref_id)?;
+                return Some(CallMatch::Down {
+                    call_idx: pos,
+                    reason_w: *s.get(idx + 5)?,
+                });
+            }
+            None
+        })
+        .flatten();
+
+    match matched {
+        Some(CallMatch::Reply { call_idx, reply_w }) => {
+            let call = active_calls.swap_remove(call_idx);
+            let det = DetachedTerm::from_owner(heap, reply_w);
+            let _ = call.cell.complete_ok(det);
+            if let Some(c) = cold.as_mut() {
+                c.outbound_monitors.retain(|&(r, _)| r != call.mon_ref);
+                if !c.flushed_monitors.contains(&call.mon_ref) {
+                    c.flushed_monitors.push(call.mon_ref);
+                }
+            }
+            events.push(KernelTurnEvent::Demonitor {
+                target: call.target_pid,
+                monitor_ref: call.mon_ref,
+            });
+            true
+        }
+        Some(CallMatch::Down { call_idx, reason_w }) => {
+            let call = active_calls.swap_remove(call_idx);
+            let det = DetachedTerm::from_owner(heap, reason_w);
+            let _ = call.cell.complete_down(det);
+            if let Some(c) = cold.as_mut() {
+                c.active_aliases.retain(|&r| r != call.alias_ref);
+                c.outbound_monitors.retain(|&(r, _)| r != call.mon_ref);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+fn flush_alias_reply_from_mailbox(actor: &mut Actor, alias_ref: u64) {
+    let start = actor.hot.msg_head as usize;
+    for abs_idx in start..actor.exec.mailbox.entries.len() {
+        let msg = actor.exec.mailbox.entries[abs_idx];
+        if msg.tag() != TAG_TUPLE {
+            continue;
+        }
+        let is_match = actor
+            .exec
+            .heap
+            .with_turn_read(msg, |read, _| {
+                let s = read.space_slice(msg.0);
+                let idx = msg.ptr_index();
+                let hdr = s.get(idx)?.0;
+                if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 2 {
+                    return Some(false);
+                }
+                let tag_w = *s.get(idx + 1)?;
+                if tag_w.tag() != TAG_BOXED {
+                    return Some(false);
+                }
+                let rs = read.space_slice(tag_w.0);
+                let ri = tag_w.ptr_index();
+                if (rs.get(ri)?.0 & HDR_SUBTAG_MASK) != HDR_LOCAL_REF {
+                    return Some(false);
+                }
+                Some(rs.get(ri + 1)?.0 == alias_ref)
+            })
+            .flatten()
+            .unwrap_or(false);
+        if is_match {
+            let mut cur = (abs_idx - start) as u32;
+            actor
+                .exec
+                .mailbox
+                .remove_at_cursor(&mut actor.hot.msg_head, &mut cur);
+            break;
+        }
+    }
+}
+
+fn drain_retired_pending_requests(actor: &mut Actor, events: &mut Vec<KernelTurnEvent>) {
+    let retired_list = if let ExecutionHome::RustFuture(fh) = &mut actor.exec.home {
+        let list: Vec<_> = fh.retired_sink.lock().unwrap().drain(..).collect();
+        for r in &list {
+            fh.active_calls.retain(|c| c.alias_ref != r.alias_ref);
+        }
+        list
+    } else {
+        Vec::new()
+    };
+    for r in retired_list {
+        let _ = actor.deactivate_alias(r.alias_ref);
+        let _ = actor.remove_outbound_monitor(r.mon_ref);
+        actor.mark_monitor_flushed(r.mon_ref);
+        let _ = flush_monitor_down_from_mailbox(actor, r.mon_ref);
+        flush_alias_reply_from_mailbox(actor, r.alias_ref);
+        events.push(KernelTurnEvent::Demonitor {
+            target: r.target_pid,
+            monitor_ref: r.mon_ref,
+        });
+    }
+}

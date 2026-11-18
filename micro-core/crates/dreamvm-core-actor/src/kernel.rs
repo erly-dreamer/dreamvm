@@ -435,6 +435,7 @@ pub enum SignalEnvelope {
         linked: bool,
         direct_kill: bool,
     },
+    PollHome,
 }
 
 /// Spawn specification pushed into a target scheduler's `spawn_inbox`.
@@ -449,6 +450,11 @@ pub enum SpawnTarget {
         args: Vec<DetachedTerm, OriginAlloc<Processes>>,
     },
     RustHome(Box<dyn AsyncActorBody>),
+    RustFuture(Box<crate::homes::AsyncFutureHome>),
+    RustService(Box<dyn crate::homes::ServiceHomeObj>),
+    RustFiber(Box<dyn crate::homes::FiberCoroutine>),
+    RustThread(Arc<crate::homes::ThreadBridge>),
+    RustScoped(Arc<crate::homes::ScopedBridge>),
 }
 
 pub struct PendingSpawn {
@@ -1065,6 +1071,10 @@ pub fn fold_signal_into_actor(
             } else {
                 SignalFoldResult::Terminate { reason }
             }
+        }
+        SignalEnvelope::PollHome => {
+            let woke = actor.wake_on_message(wheel);
+            SignalFoldResult::KeepRunning { woke }
         }
     }
 }

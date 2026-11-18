@@ -14,6 +14,7 @@
 pub mod beam_ops;
 pub mod cluster;
 pub mod interp;
+pub mod polyglot;
 pub mod programs;
 pub mod runtime;
 

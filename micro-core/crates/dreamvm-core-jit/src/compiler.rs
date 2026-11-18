@@ -2267,7 +2267,7 @@ impl JitEngine {
             let outcome = loop {
                 let active_mod_id = match &actor.exec.home {
                     ExecutionHome::Beam(beam) => beam.active_mod_id,
-                    ExecutionHome::RustAsync(_) => unreachable!(),
+                    _ => unreachable!(),
                 };
                 let compiled = self.get_or_compile(code_server, active_mod_id)?;
                 let active_mod = code_server.get_by_id(active_mod_id).unwrap();

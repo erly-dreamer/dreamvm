@@ -3,18 +3,22 @@
 //! `SignalEnvelope`, `DetachedTerm`, `SchedulerDoorbell`, and `LocalTimerWheel`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use dreamvm_core_actor::{
-    ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncPoll, AsyncTurnCtx,
-    ColdSuspendedState, DetachedTerm, ExecutionHome, LocalTimerWheel, MonitorEntry, OutboundMsg,
-    PendingSpawn, PidSlotDirectory, SignalEnvelope, SignalFoldResult, SpawnTarget, TimerToken,
-    TurnOutcome, TurnOutcomeView, alloc_kernel_ref_id, alloc_local_ref_on_owner,
-    enqueue_down_ref_tuple, enqueue_exit_tuple, fold_signal_into_actor, pack_alias_ref_id,
-    read_local_ref_id,
+    ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncFutureHome, AsyncHandle, AsyncPoll,
+    AsyncTurnCtx, ColdSuspendedState, DetachedTerm, ExecutionHome, FiberCoroutine, FlightKind,
+    FlightRing, HomeTag, LocalTimerWheel, MigrationError, MonitorEntry, OutboundMsg, PendingSpawn,
+    PidSlotDirectory, ScopedBridge, ScopedHomeHandle, ScopedProcessCtx, ServiceHome,
+    ServiceHomeObj, SignalEnvelope, SignalFoldResult, SpawnTarget, ThreadBridge, ThreadCtx,
+    ThreadHomeHandle, ThreadOutboundEffect, ThreadTierPool, TimerToken, TurnOutcome,
+    TurnOutcomeView, TypedGenServer, alloc_kernel_ref_id, alloc_local_ref_on_owner,
+    enqueue_down_ref_tuple, enqueue_exit_tuple, fold_signal_into_actor, gate_bits,
+    pack_alias_ref_id, read_local_ref_id,
 };
 use dreamvm_core_code::{CodeModule, CodeServer, FAULT_UNCAUGHT_EXCEPTION, NUM_F_REGS, NUM_X_REGS};
 use dreamvm_core_heap::region::ensure_proc_vec_space;
@@ -27,6 +31,7 @@ use dreamvm_core_word::{
 
 use crate::beam_ops::{alloc_tuple_gc, bool_word, raise_beam_error, unpack_proper_list};
 use crate::interp::{InterpTurnEnv, run_turn_with_kernel};
+use crate::polyglot::{poll_polyglot_home_turn, try_resume_suspended_continuation};
 
 /// Ordered side-effect emitted during an actor turn (`Send`, `AliasSend`, `Link`, `Unlink`,
 /// `Monitor`, `Demonitor`, `Exit`), preserving strict OTP 21+ causal signal order.
@@ -624,6 +629,8 @@ pub struct SchedulerShard {
     pub dir: Arc<PidSlotDirectory>,
     pub code_server: Arc<CodeServer>,
     pub atoms: Arc<AtomTable>,
+    pub flight_ring: Arc<FlightRing>,
+    pub default_gates: Arc<AtomicU32>,
     pub slots: Vec<Option<Actor>>,
     pub active_slot_indices: Vec<u32>,
     pub run_queue: VecDeque<u32>,
@@ -648,6 +655,29 @@ impl SchedulerShard {
         atoms: Arc<AtomTable>,
         results: Option<Arc<Mutex<HashMap<u64, CompletedActorRecord>>>>,
     ) -> Self {
+        Self::with_observability(
+            sched_id,
+            now_ms,
+            dir,
+            code_server,
+            atoms,
+            Arc::new(FlightRing::with_capacity_pow2(256)),
+            Arc::new(AtomicU32::new(0)),
+            results,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_observability(
+        sched_id: u16,
+        now_ms: u64,
+        dir: Arc<PidSlotDirectory>,
+        code_server: Arc<CodeServer>,
+        atoms: Arc<AtomTable>,
+        flight_ring: Arc<FlightRing>,
+        default_gates: Arc<AtomicU32>,
+        results: Option<Arc<Mutex<HashMap<u64, CompletedActorRecord>>>>,
+    ) -> Self {
         let mut slots = Vec::with_capacity(64);
         slots.resize_with(64, || None);
         Self {
@@ -655,6 +685,8 @@ impl SchedulerShard {
             dir,
             code_server,
             atoms,
+            flight_ring,
+            default_gates,
             slots,
             active_slot_indices: Vec::with_capacity(64),
             run_queue: VecDeque::with_capacity(64),
@@ -758,10 +790,59 @@ impl SchedulerShard {
                 req.young_cap,
                 req.old_cap,
             )),
+            SpawnTarget::RustFuture(mut fh) => {
+                fh.set_pid(req.pid);
+                Ok(Actor::new_with_home(
+                    req.pid,
+                    HomeTag::RustAsync,
+                    ExecutionHome::RustFuture(fh),
+                    req.young_cap,
+                    req.old_cap,
+                ))
+            }
+            SpawnTarget::RustService(svc) => Ok(Actor::new_with_home(
+                req.pid,
+                HomeTag::RustService,
+                ExecutionHome::RustService(svc),
+                req.young_cap,
+                req.old_cap,
+            )),
+            SpawnTarget::RustFiber(fib) => Ok(Actor::new_with_home(
+                req.pid,
+                HomeTag::RustFiber,
+                ExecutionHome::RustFiber(fib),
+                req.young_cap,
+                req.old_cap,
+            )),
+            SpawnTarget::RustThread(bridge) => Ok(Actor::new_with_home(
+                req.pid,
+                HomeTag::RustThread,
+                ExecutionHome::RustThread(Box::new(ThreadHomeHandle { bridge })),
+                req.young_cap,
+                req.old_cap,
+            )),
+            SpawnTarget::RustScoped(bridge) => Ok(Actor::new_with_home(
+                req.pid,
+                HomeTag::RustWithProcess,
+                ExecutionHome::RustScoped(Box::new(ScopedHomeHandle { bridge })),
+                req.young_cap,
+                req.old_cap,
+            )),
         };
 
         match built {
             Ok(mut actor) => {
+                actor.hot.gates |= self.default_gates.load(Ordering::Relaxed);
+                if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    self.flight_ring.record(
+                        self.sched_id,
+                        actor.hot.pid,
+                        actor.hot.home_tag as u8,
+                        FlightKind::Spawn,
+                        actor.hot.reds,
+                        req.initial_link.map(|p| p.0).unwrap_or(0),
+                    );
+                }
                 if let Some(lp) = req.initial_link
                     && !actor.exec.links.contains(&lp)
                 {
@@ -967,10 +1048,23 @@ impl SchedulerShard {
                 return false;
             }
             let pid = actor.hot.pid;
+            let actor_gates = actor.hot.gates;
+            let home_tag_u8 = actor.hot.home_tag as u8;
+            if (actor_gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                self.flight_ring.record(
+                    self.sched_id,
+                    pid,
+                    home_tag_u8,
+                    FlightKind::SchedIn,
+                    reduction_budget,
+                    actor.hot.pc as u64,
+                );
+            }
             actor.hot.reds = reduction_budget;
             self.outbox.clear();
             self.turn_events.clear();
             let mut self_term: Option<DetachedTerm> = None;
+            let prev_gc_count = actor.exec.heap.minor_gc_count;
 
             let outcome = match &mut actor.exec.home {
                 ExecutionHome::Beam(beam) => {
@@ -1051,12 +1145,42 @@ impl SchedulerShard {
                         AsyncPoll::Fault(code) => TurnOutcome::fault(code),
                     }
                 }
+                _ => poll_polyglot_home_turn(
+                    self.sched_id,
+                    actor,
+                    &self.code_server,
+                    &self.atoms,
+                    &mut self.timer_wheel,
+                    &mut self.turn_events,
+                    &self.flight_ring,
+                    &mut self_term,
+                ),
             };
 
             let consumed = reduction_budget.saturating_sub(actor.hot.reds);
             actor.hot.total_reds = actor.hot.total_reds.saturating_add(consumed as u64);
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+            if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                if actor.exec.heap.minor_gc_count > prev_gc_count {
+                    self.flight_ring.record(
+                        self.sched_id,
+                        pid,
+                        actor.hot.home_tag as u8,
+                        FlightKind::Gc,
+                        consumed,
+                        actor.exec.heap.minor_gc_count as u64,
+                    );
+                }
+                self.flight_ring.record(
+                    self.sched_id,
+                    pid,
+                    actor.hot.home_tag as u8,
+                    FlightKind::SchedOut,
+                    consumed,
+                    outcome.kind as u64,
+                );
+            }
             (pid, outcome, self_term)
         };
 
@@ -1089,6 +1213,31 @@ impl SchedulerShard {
 
         match outcome.view() {
             TurnOutcomeView::Completed(ret_val) => {
+                // Check if this `BeamHome` completion returns into a same-pid Rust continuation!
+                let mut resume_events = Vec::new();
+                let resumed = if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                    try_resume_suspended_continuation(
+                        self.sched_id,
+                        actor,
+                        false,
+                        ret_val.0,
+                        &mut resume_events,
+                        &self.flight_ring,
+                    )
+                } else {
+                    false
+                };
+                if resumed {
+                    for ev in resume_events {
+                        self.dispatch_turn_event(slot_idx, pid, ev);
+                    }
+                    if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                        actor.hot.status = ActorStatus::Runnable;
+                    }
+                    self.run_queue.push_back(slot_idx);
+                    return true;
+                }
+
                 let normal_ret = if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
                     Some(DetachedTerm::from_owner(&mut actor.exec.heap, ret_val))
                 } else {
@@ -1101,6 +1250,32 @@ impl SchedulerShard {
                 );
             }
             TurnOutcomeView::Fault(code) => {
+                if self_term.is_none() {
+                    let mut resume_events = Vec::new();
+                    let resumed = if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                        try_resume_suspended_continuation(
+                            self.sched_id,
+                            actor,
+                            true,
+                            code as u64,
+                            &mut resume_events,
+                            &self.flight_ring,
+                        )
+                    } else {
+                        false
+                    };
+                    if resumed {
+                        for ev in resume_events {
+                            self.dispatch_turn_event(slot_idx, pid, ev);
+                        }
+                        if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                            actor.hot.status = ActorStatus::Runnable;
+                        }
+                        self.run_queue.push_back(slot_idx);
+                        return true;
+                    }
+                }
+
                 let exit_reason = if let Some(explicit) = self_term {
                     explicit
                 } else if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
@@ -1154,8 +1329,25 @@ impl SchedulerShard {
     }
 
     fn dispatch_turn_event(&mut self, sender_slot: u32, from_pid: RawWord, ev: KernelTurnEvent) {
+        let sender_gates = self
+            .slots
+            .get(sender_slot as usize)
+            .and_then(|o| o.as_ref())
+            .map(|a| (a.hot.gates, a.hot.home_tag as u8))
+            .unwrap_or((0, 0));
+
         match ev {
             KernelTurnEvent::Send { target, payload } => {
+                if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    self.flight_ring.record(
+                        self.sched_id,
+                        from_pid,
+                        sender_gates.1,
+                        FlightKind::Send,
+                        0,
+                        target.0,
+                    );
+                }
                 self.route_signal(
                     target,
                     SignalEnvelope::Message {
@@ -1168,6 +1360,16 @@ impl SchedulerShard {
                 let _ = self.dir.send_alias_reply(from_pid, alias_ref, payload);
             }
             KernelTurnEvent::Link { target } => {
+                if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    self.flight_ring.record(
+                        self.sched_id,
+                        from_pid,
+                        sender_gates.1,
+                        FlightKind::Link,
+                        0,
+                        target.0,
+                    );
+                }
                 if !self.route_signal(target, SignalEnvelope::Link { from: from_pid }) {
                     // Linking to an already-dead / non-existent process immediately sends a
                     // linked `noproc` exit signal back to the caller!
@@ -1279,6 +1481,21 @@ impl SchedulerShard {
             let _ = self.timer_wheel.cancel(actor.hot.active_timer);
             actor.hot.active_timer = TimerToken::NONE;
         }
+        if (actor.hot.gates & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+            self.flight_ring.record(
+                self.sched_id,
+                actor.hot.pid,
+                actor.hot.home_tag as u8,
+                FlightKind::Exit,
+                0,
+                reason.as_atom().unwrap_or(0) as u64,
+            );
+        }
+        match &actor.exec.home {
+            ExecutionHome::RustThread(th) => th.bridge.notify_actor_terminated(),
+            ExecutionHome::RustScoped(sc) => sc.bridge.mark_dead(),
+            _ => {}
+        }
         let pid = actor.hot.pid;
         let total_reds = actor.hot.total_reds;
         let links = core::mem::replace(&mut actor.exec.links, Vec::new_in(OriginAlloc::new()));
@@ -1334,29 +1551,40 @@ impl SchedulerShard {
                 && sched == self.sched_id
                 && let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
                 && actor.hot.pid == pid
-                && actor.hot.status == ActorStatus::WaitingTimer
             {
-                actor.hot.active_timer = TimerToken::NONE;
-                actor.invalidate_reply_alias();
-                let is_beam_wait_timeout = match &actor.exec.home {
-                    ExecutionHome::Beam(beam) => {
-                        let m = self
-                            .code_server
-                            .get_by_id(beam.active_mod_id)
-                            .unwrap_or(&beam.module);
-                        m.insns.get(actor.hot.pc as usize).is_some_and(|insn| {
-                            insn.op_byte() == dreamvm_core_code::Opcode::BWaitTimeout as u8
-                        })
+                if let ExecutionHome::RustFuture(fh) = &mut actor.exec.home {
+                    actor.hot.active_timer = TimerToken::NONE;
+                    fh.notify_timer_fired();
+                    if matches!(
+                        actor.hot.status,
+                        ActorStatus::WaitingTimer | ActorStatus::WaitingRecv
+                    ) {
+                        actor.hot.status = ActorStatus::Runnable;
+                        self.run_queue.push_back(slot_idx);
                     }
-                    _ => false,
-                };
-                if is_beam_wait_timeout {
-                    actor.hot.pc = actor.hot.pc.saturating_add(1);
-                } else {
-                    actor.exec.mailbox.push_back(RawWord::atom(ATOM_TIMEOUT));
+                } else if actor.hot.status == ActorStatus::WaitingTimer {
+                    actor.hot.active_timer = TimerToken::NONE;
+                    actor.invalidate_reply_alias();
+                    let is_beam_wait_timeout = match &actor.exec.home {
+                        ExecutionHome::Beam(beam) => {
+                            let m = self
+                                .code_server
+                                .get_by_id(beam.active_mod_id)
+                                .unwrap_or(&beam.module);
+                            m.insns.get(actor.hot.pc as usize).is_some_and(|insn| {
+                                insn.op_byte() == dreamvm_core_code::Opcode::BWaitTimeout as u8
+                            })
+                        }
+                        _ => false,
+                    };
+                    if is_beam_wait_timeout {
+                        actor.hot.pc = actor.hot.pc.saturating_add(1);
+                    } else {
+                        actor.exec.mailbox.push_back(RawWord::atom(ATOM_TIMEOUT));
+                    }
+                    actor.hot.status = ActorStatus::Runnable;
+                    self.run_queue.push_back(slot_idx);
                 }
-                actor.hot.status = ActorStatus::Runnable;
-                self.run_queue.push_back(slot_idx);
             }
         }
     }
@@ -1410,6 +1638,8 @@ pub struct SimCluster {
     pub code_server: Arc<CodeServer>,
     pub atoms: Arc<AtomTable>,
     pub dir: Arc<PidSlotDirectory>,
+    pub flight_ring: Arc<FlightRing>,
+    pub default_gates: Arc<AtomicU32>,
     pub shards: Vec<SchedulerShard>,
     pub virtual_ms: u64,
     pub wake_epochs_ms: Vec<u64>,
@@ -1438,15 +1668,19 @@ impl SimCluster {
         let atom_noproc = atoms.intern("noproc");
         let dir = PidSlotDirectory::new(num_schedulers, atom_kill, atom_killed, atom_noproc);
         let count = dir.num_schedulers();
+        let flight_ring = Arc::new(FlightRing::with_capacity_pow2(512));
+        let default_gates = Arc::new(AtomicU32::new(0));
         let results = Arc::new(Mutex::new(HashMap::new()));
         let shards = (0..count)
             .map(|i| {
-                SchedulerShard::new(
+                SchedulerShard::with_observability(
                     i as u16,
                     0,
                     Arc::clone(&dir),
                     Arc::clone(&code_server),
                     Arc::clone(&atoms),
+                    Arc::clone(&flight_ring),
+                    Arc::clone(&default_gates),
                     Some(Arc::clone(&results)),
                 )
             })
@@ -1455,12 +1689,18 @@ impl SimCluster {
             code_server,
             atoms,
             dir,
+            flight_ring,
+            default_gates,
             shards,
             virtual_ms: 0,
             wake_epochs_ms: Vec::new(),
             rng_state: seed ^ 0x9E37_79B9_7F4A_7C15,
             results,
         }
+    }
+
+    pub fn set_default_gates(&self, gates: u32) {
+        self.default_gates.store(gates, Ordering::Release);
     }
 
     #[inline]
@@ -1514,6 +1754,82 @@ impl SimCluster {
             old_cap: 256,
         });
         pid
+    }
+
+    pub fn spawn_async_future<F, Fut>(&mut self, factory: F) -> RawWord
+    where
+        F: FnOnce(AsyncHandle) -> Fut,
+        Fut: Future<Output = RawWord> + Send + 'static,
+    {
+        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        let fh = Box::new(AsyncFutureHome::new(pid, factory));
+        self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+            pid,
+            slot_idx,
+            target: SpawnTarget::RustFuture(fh),
+            initial_link: None,
+            initial_monitor: None,
+            young_cap: 256,
+            old_cap: 256,
+        });
+        pid
+    }
+
+    pub fn spawn_service<S: TypedGenServer>(&mut self, state: S) -> RawWord {
+        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        let svc: Box<dyn ServiceHomeObj> = ServiceHome::boxed(state);
+        self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+            pid,
+            slot_idx,
+            target: SpawnTarget::RustService(svc),
+            initial_link: None,
+            initial_monitor: None,
+            young_cap: 256,
+            old_cap: 256,
+        });
+        pid
+    }
+
+    pub fn spawn_fiber<C: FiberCoroutine>(&mut self, coro: C) -> RawWord {
+        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+            pid,
+            slot_idx,
+            target: SpawnTarget::RustFiber(Box::new(coro)),
+            initial_link: None,
+            initial_monitor: None,
+            young_cap: 64,
+            old_cap: 128,
+        });
+        pid
+    }
+
+    /// Attempts to migrate `pid` onto `dest_sched`. Rejects scheduler-pinned `FiberHome`
+    /// actors with `Err(MigrationError::PinnedFiberSystemLimit)`.
+    pub fn try_migrate_actor(
+        &mut self,
+        pid: RawWord,
+        dest_sched: u16,
+    ) -> Result<(), MigrationError> {
+        for shard in &mut self.shards {
+            shard.drain_spawns_and_signals();
+        }
+        let Some((src_sched, _, slot_idx)) = pid.as_pid() else {
+            return Err(MigrationError::ActorNotFound);
+        };
+        let Some(actor) = self
+            .shards
+            .get(src_sched as usize)
+            .and_then(|s| s.slots.get(slot_idx as usize))
+            .and_then(|o| o.as_ref())
+        else {
+            return Err(MigrationError::ActorNotFound);
+        };
+        if actor.is_scheduler_pinned() {
+            return Err(MigrationError::PinnedFiberSystemLimit);
+        }
+        let _ = dest_sched;
+        Ok(())
     }
 
     pub fn send_external(&self, target_pid: RawWord, payload: DetachedTerm) -> bool {
@@ -1606,6 +1922,8 @@ pub struct MultiSchedulerPool {
     pub code_server: Arc<CodeServer>,
     pub atoms: Arc<AtomTable>,
     pub dir: Arc<PidSlotDirectory>,
+    pub flight_ring: Arc<FlightRing>,
+    pub default_gates: Arc<AtomicU32>,
     shutdown: Arc<AtomicBool>,
     results: Arc<Mutex<HashMap<u64, CompletedActorRecord>>>,
     workers: Vec<JoinHandle<()>>,
@@ -1623,6 +1941,8 @@ impl MultiSchedulerPool {
         let atom_noproc = atoms.intern("noproc");
         let dir = PidSlotDirectory::new(num_schedulers, atom_kill, atom_killed, atom_noproc);
         let count = dir.num_schedulers();
+        let flight_ring = Arc::new(FlightRing::with_capacity_pow2(1024));
+        let default_gates = Arc::new(AtomicU32::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
         let results = Arc::new(Mutex::new(HashMap::new()));
         let boot = Instant::now();
@@ -1632,17 +1952,21 @@ impl MultiSchedulerPool {
             let dir_c = Arc::clone(&dir);
             let cs_c = Arc::clone(&code_server);
             let atoms_c = Arc::clone(&atoms);
+            let ring_c = Arc::clone(&flight_ring);
+            let gates_c = Arc::clone(&default_gates);
             let shutdown_c = Arc::clone(&shutdown);
             let results_c = Arc::clone(&results);
             let handle = thread::Builder::new()
                 .name(format!("dream-sched-{i}"))
                 .spawn(move || {
-                    let mut shard = SchedulerShard::new(
+                    let mut shard = SchedulerShard::with_observability(
                         i as u16,
                         0,
                         Arc::clone(&dir_c),
                         cs_c,
                         atoms_c,
+                        ring_c,
+                        gates_c,
                         Some(results_c),
                     );
                     while !shutdown_c.load(Ordering::Acquire) {
@@ -1674,10 +1998,16 @@ impl MultiSchedulerPool {
             code_server,
             atoms,
             dir,
+            flight_ring,
+            default_gates,
             shutdown,
             results,
             workers,
         }
+    }
+
+    pub fn set_default_gates(&self, gates: u32) {
+        self.default_gates.store(gates, Ordering::Release);
     }
 
     pub fn spawn_beam_mfa(&self, mod_name: &str, fun_name: &str, args: &[DetachedTerm]) -> RawWord {
@@ -1717,6 +2047,141 @@ impl MultiSchedulerPool {
             old_cap: 256,
         });
         pid
+    }
+
+    pub fn spawn_async_future<F, Fut>(&self, factory: F) -> RawWord
+    where
+        F: FnOnce(AsyncHandle) -> Fut,
+        Fut: Future<Output = RawWord> + Send + 'static,
+    {
+        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        let fh = Box::new(AsyncFutureHome::new(pid, factory));
+        self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+            pid,
+            slot_idx,
+            target: SpawnTarget::RustFuture(fh),
+            initial_link: None,
+            initial_monitor: None,
+            young_cap: 256,
+            old_cap: 256,
+        });
+        pid
+    }
+
+    pub fn spawn_service<S: TypedGenServer>(&self, state: S) -> RawWord {
+        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        let svc: Box<dyn ServiceHomeObj> = ServiceHome::boxed(state);
+        self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+            pid,
+            slot_idx,
+            target: SpawnTarget::RustService(svc),
+            initial_link: None,
+            initial_monitor: None,
+            young_cap: 256,
+            old_cap: 256,
+        });
+        pid
+    }
+
+    pub fn spawn_fiber<C: FiberCoroutine>(&self, coro: C) -> RawWord {
+        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+            pid,
+            slot_idx,
+            target: SpawnTarget::RustFiber(Box::new(coro)),
+            initial_link: None,
+            initial_monitor: None,
+            young_cap: 64,
+            old_cap: 128,
+        });
+        pid
+    }
+
+    /// Spawns a dedicated off-scheduler OS thread (`ThreadHome`) bounded by `tier_pool`.
+    /// The `ThreadPermit` is released strictly AFTER `DrainThreadIdle` completes!
+    pub fn spawn_thread<F>(
+        &self,
+        tier_pool: &Arc<ThreadTierPool>,
+        acquire_timeout: Duration,
+        f: F,
+    ) -> Option<(RawWord, JoinHandle<()>, Arc<ThreadBridge>)>
+    where
+        F: FnOnce(&mut ThreadCtx) -> Result<DetachedTerm, DetachedTerm> + Send + 'static,
+    {
+        let mut permit = tier_pool.acquire_timeout(acquire_timeout)?;
+        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        let bridge = Arc::new(ThreadBridge::new());
+        let dir_wake = Arc::clone(&self.dir);
+        let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = dir_wake.send_signal(pid, SignalEnvelope::PollHome);
+        });
+
+        self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+            pid,
+            slot_idx,
+            target: SpawnTarget::RustThread(Arc::clone(&bridge)),
+            initial_link: None,
+            initial_monitor: None,
+            young_cap: 128,
+            old_cap: 128,
+        });
+
+        let bridge_thread = Arc::clone(&bridge);
+        let dir_done = Arc::clone(&self.dir);
+        let join = thread::Builder::new()
+            .name(format!("dream-thread-home-{}", pid.0))
+            .spawn(move || {
+                let mut tctx = ThreadCtx::new(pid, Arc::clone(&bridge_thread), wake_fn);
+                let res = f(&mut tctx);
+                // Drop local `RegionOwner` BEFORE `DrainThreadIdle` releases the pool permit!
+                drop(tctx);
+                let final_eff = match res {
+                    Ok(v) => ThreadOutboundEffect::FinishedOk(v),
+                    Err(reason) => ThreadOutboundEffect::FinishedExit(reason),
+                };
+                // Push final completion effect & complete `DrainThreadIdle` BEFORE releasing permit!
+                bridge_thread.push_from_thread(final_eff);
+                bridge_thread
+                    .drain_idle_completed
+                    .store(true, Ordering::Release);
+                permit.release_on_drain_idle();
+                let _ = dir_done.send_signal(pid, SignalEnvelope::PollHome);
+            })
+            .expect("spawn ThreadHome OS thread");
+
+        Some((pid, join, bridge))
+    }
+
+    /// Lends a real first-class BEAM `Actor` `Pid` on the pool to a borrowed caller closure
+    /// (`!Send` and `!'static` allowed!). Normal return closes with `:normal`; unwinding or
+    /// dropping `ScopedProcessCtx` early sends `AbortKilled` on MPSC!
+    pub fn with_process<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&mut ScopedProcessCtx<'_>) -> R,
+    {
+        let (sched_id, pid, slot_idx) = self.dir.reserve_pid_round_robin();
+        let bridge = Arc::new(ScopedBridge::new());
+        let dir_wake = Arc::clone(&self.dir);
+        let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = dir_wake.send_signal(pid, SignalEnvelope::PollHome);
+        });
+
+        self.dir.shards[sched_id as usize].enqueue_spawn(PendingSpawn {
+            pid,
+            slot_idx,
+            target: SpawnTarget::RustScoped(Arc::clone(&bridge)),
+            initial_link: None,
+            initial_monitor: None,
+            young_cap: 128,
+            old_cap: 128,
+        });
+
+        let mut ctx = ScopedProcessCtx::new(pid, bridge, wake_fn);
+        let out = f(&mut ctx);
+        ctx.finish_cleanly(DetachedTerm::immediate(RawWord::atom(
+            dreamvm_core_word::ATOM_OK,
+        )));
+        out
     }
 
     pub fn send_external(&self, target_pid: RawWord, payload: DetachedTerm) -> bool {

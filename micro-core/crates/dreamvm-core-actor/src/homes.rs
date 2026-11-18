@@ -1,0 +1,1519 @@
+//! All 5 polyglot DREAM Rust process homes sharing the unified `128 B` `ActorHot`, `Pid`,
+//! `MailboxQueue`, links, monitors, and `OriginAlloc<Processes>` arenas (`#![forbid(unsafe_code)]`):
+//!
+//! 1. **`AsyncFutureHome` (`HomeTag::RustAsync`)**: drives `Future<Output = RawWord> + Send`
+//!    tasks with `AsyncHandle`, Drop-safe `PendingRequest` (`monitor` + one-shot `alias`
+//!    retirement before mailbox reuse), and same-pid `.beam` `apply` / `apply_caught`.
+//! 2. **`ServiceHome<S: TypedGenServer>` (`HomeTag::RustService`)**: OTP `$gen_call` /
+//!    `$gen_cast` / `handle_info` callback loop with zero-AST `BeamEncode` / `BeamDecode`
+//!    and `CallAction::Defer` late-reply handles.
+//! 3. **`FiberHome` (`HomeTag::RustFiber`)**: scheduler-pinned (`pinned = true`) yielding
+//!    state-machine coroutine with GC-relocated `pinned_roots_mut` and `system_limit`
+//!    rejection on cross-scheduler migration.
+//! 4. **`ThreadHome` (`HomeTag::RustThread`)**: dedicated off-scheduler OS thread bounded by
+//!    `ThreadTierPool` (releasing permit strictly after `DrainThreadIdle`), communicating via
+//!    `SPACE_DETACHED` `DetachedTerm`s while retaining its `Actor` `Pid`, mailbox, and monitors.
+//! 5. **`ScopedHome` / `with_process` (`HomeTag::RustWithProcess`)**: lends a real `Actor` `Pid`
+//!    to borrowed `!Send` + `!'static` caller closures, sending `kill` on `Drop` if unwound.
+
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::task::{Context, Poll, Waker};
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::Wake;
+use std::time::{Duration, Instant};
+
+use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_heap::region::ensure_proc_vec_space;
+use dreamvm_core_heap::{RegionOwner, TurnRead};
+use dreamvm_core_word::{
+    ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, BrandWord, HDR_FLATMAP, HDR_KEY_TUPLE,
+    HDR_LOCAL_REF, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
+    TAG_TUPLE,
+};
+
+use crate::kernel::{
+    DetachedTerm, alloc_kernel_ref_id, alloc_local_ref_on_owner, pack_alias_ref_id,
+};
+use crate::{ExecutionHome, HomeTag};
+
+// ============================================================================
+// 1. Zero-AST `BeamEncode` & `BeamDecode<'a, 'turn>` + `FlatMapFieldCache`
+// ============================================================================
+
+/// Zero-AST encoder writing Rust values directly onto a process `RegionOwner` (`Young`),
+/// without constructing an intermediate `Term` enum tree.
+pub trait BeamEncode {
+    fn encode_to_owner(&self, owner: &mut RegionOwner) -> RawWord;
+
+    fn encode_detached(&self) -> DetachedTerm {
+        let mut temp = RegionOwner::with_capacity(16, 8);
+        let root = self.encode_to_owner(&mut temp);
+        DetachedTerm::from_owner(&mut temp, root)
+    }
+}
+
+/// Zero-AST decoder reading Rust values directly from a `'turn`-branded `TurnRead`.
+pub trait BeamDecode<'a, 'turn>: Sized {
+    fn decode_from_turn(read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self>;
+}
+
+#[inline]
+pub fn decode_from_owner<T>(owner: &RegionOwner, raw: RawWord) -> Option<T>
+where
+    T: for<'a, 'turn> BeamDecode<'a, 'turn>,
+{
+    owner
+        .with_turn_read(raw, |read, bw| T::decode_from_turn(read, bw))
+        .flatten()
+}
+
+impl BeamEncode for RawWord {
+    #[inline(always)]
+    fn encode_to_owner(&self, _owner: &mut RegionOwner) -> RawWord {
+        *self
+    }
+}
+
+impl<'a, 'turn> BeamDecode<'a, 'turn> for RawWord {
+    #[inline(always)]
+    fn decode_from_turn(_read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
+        Some(word.raw())
+    }
+}
+
+impl BeamEncode for i64 {
+    #[inline(always)]
+    fn encode_to_owner(&self, _owner: &mut RegionOwner) -> RawWord {
+        RawWord::small(*self)
+    }
+}
+
+impl<'a, 'turn> BeamDecode<'a, 'turn> for i64 {
+    #[inline(always)]
+    fn decode_from_turn(_read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
+        word.as_small()
+    }
+}
+
+impl BeamEncode for i32 {
+    #[inline(always)]
+    fn encode_to_owner(&self, _owner: &mut RegionOwner) -> RawWord {
+        RawWord::small(*self as i64)
+    }
+}
+
+impl<'a, 'turn> BeamDecode<'a, 'turn> for i32 {
+    #[inline(always)]
+    fn decode_from_turn(_read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
+        i32::try_from(word.as_small()?).ok()
+    }
+}
+
+impl BeamEncode for bool {
+    #[inline(always)]
+    fn encode_to_owner(&self, _owner: &mut RegionOwner) -> RawWord {
+        RawWord::atom(if *self { ATOM_TRUE } else { ATOM_FALSE })
+    }
+}
+
+impl<'a, 'turn> BeamDecode<'a, 'turn> for bool {
+    #[inline(always)]
+    fn decode_from_turn(_read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
+        match word.as_atom()? {
+            ATOM_TRUE => Some(true),
+            ATOM_FALSE => Some(false),
+            _ => None,
+        }
+    }
+}
+
+impl BeamEncode for f64 {
+    #[inline]
+    fn encode_to_owner(&self, owner: &mut RegionOwner) -> RawWord {
+        ensure_proc_vec_space(&mut owner.young, owner.young_top, 2);
+        let idx = owner.young_top;
+        owner.young[idx] = RawWord::float_header();
+        owner.young[idx + 1] = RawWord(self.to_bits());
+        owner.young_top = idx + 2;
+        RawWord::direct(TAG_BOXED, SPACE_YOUNG, idx)
+    }
+}
+
+impl<'a, 'turn> BeamDecode<'a, 'turn> for f64 {
+    #[inline]
+    fn decode_from_turn(read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
+        read.as_float(word)
+    }
+}
+
+impl BeamEncode for [u8] {
+    fn encode_to_owner(&self, owner: &mut RegionOwner) -> RawWord {
+        let (bin_w, _) = owner
+            .with_heap_mut(|h| alloc_binary_raw(h, self))
+            .expect("valid RegionOwner slice in encode_to_owner");
+        bin_w
+    }
+}
+
+impl BeamEncode for Vec<u8> {
+    fn encode_to_owner(&self, owner: &mut RegionOwner) -> RawWord {
+        self.as_slice().encode_to_owner(owner)
+    }
+}
+
+impl<'a, 'turn> BeamDecode<'a, 'turn> for Vec<u8> {
+    fn decode_from_turn(read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
+        Some(read_binary(read, word)?.as_slice().to_vec())
+    }
+}
+
+impl<A: BeamEncode, B: BeamEncode> BeamEncode for (A, B) {
+    fn encode_to_owner(&self, owner: &mut RegionOwner) -> RawWord {
+        let wa = self.0.encode_to_owner(owner);
+        let wb = self.1.encode_to_owner(owner);
+        ensure_proc_vec_space(&mut owner.young, owner.young_top, 3);
+        let idx = owner.young_top;
+        owner.young[idx] = RawWord::tuple_header(2);
+        owner.young[idx + 1] = wa;
+        owner.young[idx + 2] = wb;
+        owner.young_top = idx + 3;
+        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+    }
+}
+
+impl<'a, 'turn, A: BeamDecode<'a, 'turn>, B: BeamDecode<'a, 'turn>> BeamDecode<'a, 'turn>
+    for (A, B)
+{
+    fn decode_from_turn(read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
+        if word.raw().tag() != TAG_TUPLE {
+            return None;
+        }
+        let s = read.space_slice(word.raw().0);
+        let idx = word.raw().ptr_index();
+        let hdr = s.get(idx)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 2 {
+            return None;
+        }
+        let a = A::decode_from_turn(read, read.tuple_element_1based(word, 1)?)?;
+        let b = B::decode_from_turn(read, read.tuple_element_1based(word, 2)?)?;
+        Some((a, b))
+    }
+}
+
+impl<A: BeamEncode, B: BeamEncode, C: BeamEncode> BeamEncode for (A, B, C) {
+    fn encode_to_owner(&self, owner: &mut RegionOwner) -> RawWord {
+        let wa = self.0.encode_to_owner(owner);
+        let wb = self.1.encode_to_owner(owner);
+        let wc = self.2.encode_to_owner(owner);
+        ensure_proc_vec_space(&mut owner.young, owner.young_top, 4);
+        let idx = owner.young_top;
+        owner.young[idx] = RawWord::tuple_header(3);
+        owner.young[idx + 1] = wa;
+        owner.young[idx + 2] = wb;
+        owner.young[idx + 3] = wc;
+        owner.young_top = idx + 4;
+        RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx)
+    }
+}
+
+impl<'a, 'turn, A, B, C> BeamDecode<'a, 'turn> for (A, B, C)
+where
+    A: BeamDecode<'a, 'turn>,
+    B: BeamDecode<'a, 'turn>,
+    C: BeamDecode<'a, 'turn>,
+{
+    fn decode_from_turn(read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
+        if word.raw().tag() != TAG_TUPLE {
+            return None;
+        }
+        let s = read.space_slice(word.raw().0);
+        let idx = word.raw().ptr_index();
+        let hdr = s.get(idx)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 3 {
+            return None;
+        }
+        let a = A::decode_from_turn(read, read.tuple_element_1based(word, 1)?)?;
+        let b = B::decode_from_turn(read, read.tuple_element_1based(word, 2)?)?;
+        let c = C::decode_from_turn(read, read.tuple_element_1based(word, 3)?)?;
+        Some((a, b, c))
+    }
+}
+
+impl<T: BeamEncode> BeamEncode for Vec<T> {
+    fn encode_to_owner(&self, owner: &mut RegionOwner) -> RawWord {
+        let mut encoded = Vec::with_capacity(self.len());
+        for item in self {
+            encoded.push(item.encode_to_owner(owner));
+        }
+        let mut list = RawWord::nil();
+        ensure_proc_vec_space(&mut owner.young, owner.young_top, encoded.len() * 2);
+        for w in encoded.into_iter().rev() {
+            let idx = owner.young_top;
+            owner.young[idx] = w;
+            owner.young[idx + 1] = list;
+            owner.young_top = idx + 2;
+            list = RawWord::direct(TAG_CONS, SPACE_YOUNG, idx);
+        }
+        list
+    }
+}
+
+impl<'a, 'turn, T: BeamDecode<'a, 'turn>> BeamDecode<'a, 'turn> for Vec<T> {
+    fn decode_from_turn(read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
+        let mut out = Vec::new();
+        let mut cur = word;
+        while cur.raw().tag() == TAG_CONS {
+            let (h, t) = read.as_cons(cur)?;
+            out.push(T::decode_from_turn(read, h)?);
+            cur = t;
+        }
+        if cur.raw().is_nil() { Some(out) } else { None }
+    }
+}
+
+impl<T: BeamEncode, E: BeamEncode> BeamEncode for Result<T, E> {
+    fn encode_to_owner(&self, owner: &mut RegionOwner) -> RawWord {
+        match self {
+            Ok(v) => (RawWord::atom(ATOM_OK), v.encode_to_owner(owner)).encode_to_owner(owner),
+            Err(e) => (RawWord::atom(ATOM_ERROR), e.encode_to_owner(owner)).encode_to_owner(owner),
+        }
+    }
+}
+
+impl<'a, 'turn, T: BeamDecode<'a, 'turn>, E: BeamDecode<'a, 'turn>> BeamDecode<'a, 'turn>
+    for Result<T, E>
+{
+    fn decode_from_turn(read: &'a TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<Self> {
+        let tag_atom = read.tuple_element_1based(word, 1)?.as_atom()?;
+        let payload = read.tuple_element_1based(word, 2)?;
+        match tag_atom {
+            ATOM_OK => Some(Ok(T::decode_from_turn(read, payload)?)),
+            ATOM_ERROR => Some(Err(E::decode_from_turn(read, payload)?)),
+            _ => None,
+        }
+    }
+}
+
+/// Lock-free `O(1)` `KeyTuple` field-offset inline cache for decoding Rust structs from
+/// BEAM `FlatMap`s / Elixir `%Struct{}` maps without hashing (`09` §2.2).
+pub struct FlatMapFieldCache {
+    packed: AtomicU64,
+}
+
+impl Default for FlatMapFieldCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FlatMapFieldCache {
+    pub const fn new() -> Self {
+        Self {
+            packed: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn get_atom_field<'a, 'turn>(
+        &self,
+        read: &'a TurnRead<'a, 'turn>,
+        map_word: BrandWord<'turn>,
+        field_atom: u32,
+    ) -> Option<BrandWord<'turn>> {
+        let raw = map_word.raw();
+        if raw.tag() != TAG_BOXED {
+            return None;
+        }
+        let s = read.space_slice(raw.0);
+        let idx = raw.ptr_index();
+        let hdr = s.get(idx)?.0;
+        if (hdr & HDR_SUBTAG_MASK) != HDR_FLATMAP {
+            return None;
+        }
+        let arity = RawWord::header_payload(hdr);
+        let kt = *s.get(idx + 1)?;
+        let ks = read.space_slice(kt.0);
+        let kt_idx = kt.ptr_index();
+        if (ks.get(kt_idx)?.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
+            return None;
+        }
+        let target_key = RawWord::atom(field_atom);
+
+        let cached = self.packed.load(Ordering::Relaxed);
+        if cached != 0 && (cached >> 16) == (kt.0 & 0xFFFF_FFFF_FFFF) {
+            let slot = (cached & 0xFFFF) as usize;
+            if slot < arity && ks.get(kt_idx + 1 + slot) == Some(&target_key) {
+                return Some(BrandWord::from_raw_unchecked_brand(*s.get(idx + 2 + slot)?));
+            }
+        }
+
+        let keys = ks.get(kt_idx + 1..kt_idx + 1 + arity)?;
+        let slot = keys.iter().position(|&k| k == target_key)?;
+        let new_packed = ((kt.0 & 0xFFFF_FFFF_FFFF) << 16) | ((slot as u64) & 0xFFFF);
+        self.packed.store(new_packed, Ordering::Relaxed);
+        Some(BrandWord::from_raw_unchecked_brand(*s.get(idx + 2 + slot)?))
+    }
+}
+
+// ============================================================================
+// 2. Same-Pid `SuspendedContinuation` (`apply` / `apply_caught`)
+// ============================================================================
+
+/// Result delivered back to a suspended Rust home when its same-pid `.beam` call completes.
+#[derive(Clone, Debug)]
+pub enum BoundaryOutcome {
+    Returned(RawWord),
+    Caught { class: RawWord, reason: RawWord },
+}
+
+/// Request from a Rust home to invoke a `.beam` `M:F(Args)` on the **exact same `Pid`**.
+#[derive(Clone, Debug)]
+pub struct BeamApplyRequest {
+    pub mod_atom: u32,
+    pub fun_atom: u32,
+    pub args: Vec<RawWord>,
+    pub catch_exceptions: bool,
+}
+
+/// Parked Rust home frame stored in `ColdSuspendedState` (`gate_bits::SUSPENDED_CONT`)
+/// while `.beam` frames execute on top of the same `Actor` `Pid`.
+pub struct SuspendedContinuation {
+    pub parked_home_tag: HomeTag,
+    pub parked_home: ExecutionHome,
+    pub catch_exceptions: bool,
+}
+
+// ============================================================================
+// 3. Home 1 — `AsyncFutureHome` + Drop-Safe `PendingRequest` (`RequestCancelCell`)
+// ============================================================================
+
+const REQ_STATE_ACTIVE: u8 = 0;
+const REQ_STATE_COMPLETED: u8 = 1;
+const REQ_STATE_CANCELLED: u8 = 2;
+
+#[derive(Clone, Copy, Debug)]
+pub struct RetiredRequest {
+    pub alias_ref: u64,
+    pub mon_ref: u64,
+    pub target_pid: RawWord,
+}
+
+pub struct RequestCancelCell {
+    state: AtomicU8,
+    pub alias_ref: u64,
+    pub mon_ref: u64,
+    pub target_pid: RawWord,
+    reply_slot: Mutex<Option<Result<DetachedTerm, DetachedTerm>>>,
+    retired_sink: Arc<Mutex<Vec<RetiredRequest>>>,
+}
+
+impl RequestCancelCell {
+    pub fn complete_ok(&self, val: DetachedTerm) -> bool {
+        if self
+            .state
+            .compare_exchange(
+                REQ_STATE_ACTIVE,
+                REQ_STATE_COMPLETED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            *self.reply_slot.lock().unwrap() = Some(Ok(val));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn complete_down(&self, reason: DetachedTerm) -> bool {
+        if self
+            .state
+            .compare_exchange(
+                REQ_STATE_ACTIVE,
+                REQ_STATE_COMPLETED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            *self.reply_slot.lock().unwrap() = Some(Err(reason));
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Drop-safe `$gen_call` future (`03` & `09`): dropping `PendingRequest` before completion
+/// atomically marks `RequestCancelCell` `CANCELLED` and queues `RetiredRequest` so the owning
+/// `Actor` immediately deactivates its alias, demonitors `target_pid`, and flushes any racing
+/// `'DOWN'` / reply BEFORE reusing its `MailboxQueue`!
+pub struct PendingRequest {
+    cell: Arc<RequestCancelCell>,
+}
+
+impl Future for PendingRequest {
+    type Output = Result<DetachedTerm, DetachedTerm>;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Some(res) = self.cell.reply_slot.lock().unwrap().take() {
+            Poll::Ready(res)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        if self
+            .cell
+            .state
+            .compare_exchange(
+                REQ_STATE_ACTIVE,
+                REQ_STATE_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.cell.retired_sink.lock().unwrap().push(RetiredRequest {
+                alias_ref: self.cell.alias_ref,
+                mon_ref: self.cell.mon_ref,
+                target_pid: self.cell.target_pid,
+            });
+        }
+    }
+}
+
+struct AsyncTaskWaker {
+    woken: AtomicBool,
+}
+
+impl Wake for AsyncTaskWaker {
+    fn wake(self: Arc<Self>) {
+        self.woken.store(true, Ordering::Release);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.store(true, Ordering::Release);
+    }
+}
+
+pub enum AsyncDriverCommand {
+    Send {
+        target: RawWord,
+        payload: DetachedTerm,
+    },
+    StartCall {
+        target: RawWord,
+        req_payload: DetachedTerm,
+        cell: Arc<RequestCancelCell>,
+    },
+    ApplyBeam {
+        mod_name: String,
+        fun_name: String,
+        args: Vec<DetachedTerm>,
+        catch_exceptions: bool,
+    },
+    SleepMs(u64),
+}
+
+struct AsyncSharedMailbox {
+    self_pid: RawWord,
+    commands: VecDeque<AsyncDriverCommand>,
+    inbound_msgs: VecDeque<DetachedTerm>,
+    waiting_for_msg: bool,
+    sleep_done: bool,
+    apply_result: Option<Result<DetachedTerm, (RawWord, DetachedTerm)>>,
+}
+
+/// Ergonomic handle lent into `Future`-based `AsyncFutureHome` actors.
+#[derive(Clone)]
+pub struct AsyncHandle {
+    inner: Arc<Mutex<AsyncSharedMailbox>>,
+    retired_sink: Arc<Mutex<Vec<RetiredRequest>>>,
+}
+
+impl AsyncHandle {
+    pub fn self_pid(&self) -> RawWord {
+        self.inner.lock().unwrap().self_pid
+    }
+
+    pub fn send(&self, target: RawWord, payload: DetachedTerm) {
+        self.inner
+            .lock()
+            .unwrap()
+            .commands
+            .push_back(AsyncDriverCommand::Send { target, payload });
+    }
+
+    pub fn recv(&self) -> impl Future<Output = DetachedTerm> + '_ {
+        core::future::poll_fn(|_cx| {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(msg) = g.inbound_msgs.pop_front() {
+                g.waiting_for_msg = false;
+                Poll::Ready(msg)
+            } else {
+                g.waiting_for_msg = true;
+                Poll::Pending
+            }
+        })
+    }
+
+    pub fn sleep_ms(&self, delay_ms: u64) -> impl Future<Output = ()> + '_ {
+        let mut armed = false;
+        core::future::poll_fn(move |_cx| {
+            let mut g = self.inner.lock().unwrap();
+            if !armed {
+                armed = true;
+                g.sleep_done = false;
+                g.commands.push_back(AsyncDriverCommand::SleepMs(delay_ms));
+                Poll::Pending
+            } else if g.sleep_done {
+                g.sleep_done = false;
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+    }
+
+    /// Starts an OTP `$gen_call` (`{'$gen_call', {self(), AliasRef}, req}`) backed by a
+    /// Drop-safe `PendingRequest` (`monitor` + one-shot `alias`).
+    pub fn call_gen_server(&self, target: RawWord, req_payload: DetachedTerm) -> PendingRequest {
+        let mut g = self.inner.lock().unwrap();
+        let (sched_id, _, slot_idx) = g.self_pid.as_pid().unwrap_or((0, 1, 0));
+        let cell = Arc::new(RequestCancelCell {
+            state: AtomicU8::new(REQ_STATE_ACTIVE),
+            alias_ref: pack_alias_ref_id(sched_id, slot_idx, true),
+            mon_ref: alloc_kernel_ref_id(),
+            target_pid: target,
+            reply_slot: Mutex::new(None),
+            retired_sink: Arc::clone(&self.retired_sink),
+        });
+        g.commands.push_back(AsyncDriverCommand::StartCall {
+            target,
+            req_payload,
+            cell: Arc::clone(&cell),
+        });
+        PendingRequest { cell }
+    }
+
+    /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`** via `SuspendedContinuation`!
+    pub fn apply_beam(
+        &self,
+        mod_name: &str,
+        fun_name: &str,
+        args: Vec<DetachedTerm>,
+    ) -> impl Future<Output = DetachedTerm> + '_ {
+        let mod_s = mod_name.to_owned();
+        let fun_s = fun_name.to_owned();
+        let mut started = false;
+        core::future::poll_fn(move |_cx| {
+            let mut g = self.inner.lock().unwrap();
+            if !started {
+                started = true;
+                g.apply_result = None;
+                g.commands.push_back(AsyncDriverCommand::ApplyBeam {
+                    mod_name: mod_s.clone(),
+                    fun_name: fun_s.clone(),
+                    args: args.clone(),
+                    catch_exceptions: false,
+                });
+                Poll::Pending
+            } else if let Some(res) = g.apply_result.take() {
+                match res {
+                    Ok(v) => Poll::Ready(v),
+                    Err((_, reason)) => Poll::Ready(reason),
+                }
+            } else {
+                Poll::Pending
+            }
+        })
+    }
+
+    /// Invokes a `.beam` `M:F(Args)` on the **exact same `Pid`**, catching any BEAM exception.
+    pub fn apply_beam_caught(
+        &self,
+        mod_name: &str,
+        fun_name: &str,
+        args: Vec<DetachedTerm>,
+    ) -> impl Future<Output = Result<DetachedTerm, (RawWord, DetachedTerm)>> + '_ {
+        let mod_s = mod_name.to_owned();
+        let fun_s = fun_name.to_owned();
+        let mut started = false;
+        core::future::poll_fn(move |_cx| {
+            let mut g = self.inner.lock().unwrap();
+            if !started {
+                started = true;
+                g.apply_result = None;
+                g.commands.push_back(AsyncDriverCommand::ApplyBeam {
+                    mod_name: mod_s.clone(),
+                    fun_name: fun_s.clone(),
+                    args: args.clone(),
+                    catch_exceptions: true,
+                });
+                Poll::Pending
+            } else if let Some(res) = g.apply_result.take() {
+                Poll::Ready(res)
+            } else {
+                Poll::Pending
+            }
+        })
+    }
+}
+
+pub struct ActivePendingCall {
+    pub alias_ref: u64,
+    pub mon_ref: u64,
+    pub target_pid: RawWord,
+    pub cell: Arc<RequestCancelCell>,
+}
+
+/// Home 1 (`HomeTag::RustAsync`): standard Rust `Future` state machine executing directly
+/// inside an `Actor` slot.
+pub struct AsyncFutureHome {
+    future: Pin<Box<dyn Future<Output = RawWord> + Send>>,
+    waker_state: Arc<AsyncTaskWaker>,
+    shared: Arc<Mutex<AsyncSharedMailbox>>,
+    pub retired_sink: Arc<Mutex<Vec<RetiredRequest>>>,
+    pub active_calls: Vec<ActivePendingCall>,
+    pub pinned_roots: Vec<RawWord>,
+}
+
+impl AsyncFutureHome {
+    pub fn new<F, Fut>(pid: RawWord, factory: F) -> Self
+    where
+        F: FnOnce(AsyncHandle) -> Fut,
+        Fut: Future<Output = RawWord> + Send + 'static,
+    {
+        let shared = Arc::new(Mutex::new(AsyncSharedMailbox {
+            self_pid: pid,
+            commands: VecDeque::new(),
+            inbound_msgs: VecDeque::new(),
+            waiting_for_msg: false,
+            sleep_done: false,
+            apply_result: None,
+        }));
+        let retired_sink = Arc::new(Mutex::new(Vec::new()));
+        let handle = AsyncHandle {
+            inner: Arc::clone(&shared),
+            retired_sink: Arc::clone(&retired_sink),
+        };
+        let fut = Box::pin(factory(handle));
+        Self {
+            future: fut,
+            waker_state: Arc::new(AsyncTaskWaker {
+                woken: AtomicBool::new(true),
+            }),
+            shared,
+            retired_sink,
+            active_calls: Vec::new(),
+            pinned_roots: Vec::new(),
+        }
+    }
+
+    pub fn set_pid(&mut self, pid: RawWord) {
+        self.shared.lock().unwrap().self_pid = pid;
+    }
+
+    pub fn deliver_apply_outcome(&mut self, res: Result<DetachedTerm, (RawWord, DetachedTerm)>) {
+        self.shared.lock().unwrap().apply_result = Some(res);
+    }
+
+    pub fn notify_timer_fired(&mut self) {
+        self.shared.lock().unwrap().sleep_done = true;
+    }
+
+    pub fn push_inbound_msg(&mut self, msg: DetachedTerm) {
+        self.shared.lock().unwrap().inbound_msgs.push_back(msg);
+    }
+
+    pub fn drain_commands(&mut self) -> Vec<AsyncDriverCommand> {
+        self.shared.lock().unwrap().commands.drain(..).collect()
+    }
+
+    pub fn poll_future(&mut self) -> Poll<RawWord> {
+        let waker = Waker::from(Arc::clone(&self.waker_state));
+        let mut cx = Context::from_waker(&waker);
+        self.future.as_mut().poll(&mut cx)
+    }
+
+    pub fn has_buffered_inbound(&self) -> bool {
+        !self.shared.lock().unwrap().inbound_msgs.is_empty()
+    }
+}
+
+// ============================================================================
+// 4. Home 2 — `ServiceHome<S: TypedGenServer>` (OTP `$gen_call` / `$gen_cast`)
+// ============================================================================
+
+/// Caller reply handle decoded from `{'$gen_call', {ClientPid, TagRef}, Req}`.
+#[derive(Clone, Copy, Debug)]
+pub struct GenCallFrom {
+    pub client_pid: RawWord,
+    pub tag_ref_id: Option<u64>,
+    pub raw_tag: RawWord,
+}
+
+pub enum CallAction<R> {
+    Reply(R),
+    Defer,
+    Stop { reason_atom: u32, reply: Option<R> },
+}
+
+pub enum CastAction {
+    Continue,
+    Stop { reason_atom: u32 },
+}
+
+pub struct ServiceCtx<'a> {
+    pub self_pid: RawWord,
+    pub heap: &'a mut RegionOwner,
+    pub outbound: &'a mut Vec<(RawWord, DetachedTerm)>,
+    pub alias_outbound: &'a mut Vec<(u64, DetachedTerm)>,
+    pub pending_apply: &'a mut Option<(String, String, Vec<RawWord>, bool)>,
+    pub last_apply_outcome: Option<BoundaryOutcome>,
+}
+
+impl<'a> ServiceCtx<'a> {
+    /// Replies to a deferred or active OTP `$gen_call` (`{Tag, Reply}`) via alias or pid!
+    pub fn reply<R: BeamEncode>(&mut self, from: GenCallFrom, reply: &R) {
+        let reply_w = reply.encode_to_owner(self.heap);
+        let tag_w = if let Some(ref_id) = from.tag_ref_id {
+            alloc_local_ref_on_owner(self.heap, ref_id)
+        } else {
+            from.raw_tag
+        };
+        ensure_proc_vec_space(&mut self.heap.young, self.heap.young_top, 3);
+        let idx = self.heap.young_top;
+        self.heap.young[idx] = RawWord::tuple_header(2);
+        self.heap.young[idx + 1] = tag_w;
+        self.heap.young[idx + 2] = reply_w;
+        self.heap.young_top = idx + 3;
+        let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+        let det = DetachedTerm::from_owner(self.heap, tup);
+        if let Some(ref_id) = from.tag_ref_id
+            && (ref_id & crate::ALIAS_REF_FLAG) != 0
+        {
+            self.alias_outbound.push((ref_id, det));
+        } else {
+            self.outbound.push((from.client_pid, det));
+        }
+    }
+
+    pub fn send<M: BeamEncode>(&mut self, target_pid: RawWord, msg: &M) {
+        let w = msg.encode_to_owner(self.heap);
+        let det = DetachedTerm::from_owner(self.heap, w);
+        self.outbound.push((target_pid, det));
+    }
+
+    pub fn request_apply_beam(
+        &mut self,
+        mod_name: &str,
+        fun_name: &str,
+        args: Vec<RawWord>,
+        catch_exceptions: bool,
+    ) {
+        *self.pending_apply = Some((
+            mod_name.to_owned(),
+            fun_name.to_owned(),
+            args,
+            catch_exceptions,
+        ));
+    }
+}
+
+/// Strongly-typed Rust `GenServer` speaking OTP's native `$gen_call` / `$gen_cast` wire format.
+pub trait TypedGenServer: Send + 'static {
+    type CallReq: for<'a, 'turn> BeamDecode<'a, 'turn>;
+    type CallReply: BeamEncode;
+    type CastMsg: for<'a, 'turn> BeamDecode<'a, 'turn>;
+
+    fn handle_call(
+        &mut self,
+        from: GenCallFrom,
+        req: Self::CallReq,
+        ctx: &mut ServiceCtx<'_>,
+    ) -> CallAction<Self::CallReply>;
+
+    fn handle_cast(&mut self, msg: Self::CastMsg, ctx: &mut ServiceCtx<'_>) -> CastAction {
+        let _ = (msg, ctx);
+        CastAction::Continue
+    }
+
+    fn handle_info(&mut self, msg: RawWord, ctx: &mut ServiceCtx<'_>) -> CastAction {
+        let _ = (msg, ctx);
+        CastAction::Continue
+    }
+
+    fn on_apply_complete(&mut self, outcome: BoundaryOutcome, ctx: &mut ServiceCtx<'_>) {
+        let _ = (outcome, ctx);
+    }
+}
+
+pub enum ServiceTurnStep {
+    WaitForMessage,
+    YieldMore,
+    ApplyBeam {
+        mod_name: String,
+        fun_name: String,
+        args: Vec<RawWord>,
+        catch_exceptions: bool,
+    },
+    Stop {
+        reason_atom: u32,
+    },
+}
+
+pub trait ServiceHomeObj: Send {
+    #[allow(clippy::too_many_arguments)]
+    fn step_message(
+        &mut self,
+        self_pid: RawWord,
+        msg: RawWord,
+        atom_gen_call: u32,
+        atom_gen_cast: u32,
+        heap: &mut RegionOwner,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> ServiceTurnStep;
+
+    fn resume_after_apply(
+        &mut self,
+        self_pid: RawWord,
+        outcome: BoundaryOutcome,
+        heap: &mut RegionOwner,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> Option<(String, String, Vec<RawWord>, bool)>;
+}
+
+pub struct ServiceHome<S: TypedGenServer> {
+    pub state: S,
+}
+
+impl<S: TypedGenServer> ServiceHome<S> {
+    pub fn boxed(state: S) -> Box<dyn ServiceHomeObj> {
+        Box::new(Self { state })
+    }
+}
+
+impl<S: TypedGenServer> ServiceHomeObj for ServiceHome<S> {
+    fn step_message(
+        &mut self,
+        self_pid: RawWord,
+        msg: RawWord,
+        atom_gen_call: u32,
+        atom_gen_cast: u32,
+        heap: &mut RegionOwner,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> ServiceTurnStep {
+        // Inspect envelope header (`{'$gen_call', {ClientPid, Tag}, Req}` or `{'$gen_cast', Msg}`).
+        enum ParsedEnvelope<Req, Cast> {
+            Call(GenCallFrom, Req),
+            Cast(Cast),
+            Info,
+        }
+        let parsed: ParsedEnvelope<S::CallReq, S::CastMsg> = heap
+            .with_turn_read(msg, |read, bw| {
+                if msg.tag() != TAG_TUPLE {
+                    return ParsedEnvelope::Info;
+                }
+                let s = read.space_slice(msg.0);
+                let idx = msg.ptr_index();
+                let Some(hdr) = s.get(idx).map(|w| w.0) else {
+                    return ParsedEnvelope::Info;
+                };
+                if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+                    return ParsedEnvelope::Info;
+                }
+                let arity = RawWord::header_payload(hdr);
+                let tag_atom = s.get(idx + 1).and_then(|w| w.as_atom());
+                if arity == 3
+                    && tag_atom == Some(atom_gen_call)
+                    && let Some(from_bw) = read.tuple_element_1based(bw, 2)
+                    && let Some(client_bw) = read.tuple_element_1based(from_bw, 1)
+                    && let Some(tag_bw) = read.tuple_element_1based(from_bw, 2)
+                    && let Some(req_bw) = read.tuple_element_1based(bw, 3)
+                    && let Some(decoded_req) = S::CallReq::decode_from_turn(read, req_bw)
+                {
+                    let ref_id = if tag_bw.raw().tag() == TAG_BOXED {
+                        let rs = read.space_slice(tag_bw.raw().0);
+                        let ri = tag_bw.raw().ptr_index();
+                        if rs
+                            .get(ri)
+                            .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)
+                        {
+                            rs.get(ri + 1).map(|w| w.0)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    return ParsedEnvelope::Call(
+                        GenCallFrom {
+                            client_pid: client_bw.raw(),
+                            tag_ref_id: ref_id,
+                            raw_tag: tag_bw.raw(),
+                        },
+                        decoded_req,
+                    );
+                }
+                if arity == 2
+                    && tag_atom == Some(atom_gen_cast)
+                    && let Some(cast_bw) = read.tuple_element_1based(bw, 2)
+                    && let Some(decoded_cast) = S::CastMsg::decode_from_turn(read, cast_bw)
+                {
+                    return ParsedEnvelope::Cast(decoded_cast);
+                }
+                ParsedEnvelope::Info
+            })
+            .unwrap_or(ParsedEnvelope::Info);
+
+        let mut pending_apply = None;
+        let mut ctx = ServiceCtx {
+            self_pid,
+            heap,
+            outbound,
+            alias_outbound,
+            pending_apply: &mut pending_apply,
+            last_apply_outcome: None,
+        };
+
+        let stop_reason = match parsed {
+            ParsedEnvelope::Call(from, req) => match self.state.handle_call(from, req, &mut ctx) {
+                CallAction::Reply(rep) => {
+                    ctx.reply(from, &rep);
+                    None
+                }
+                CallAction::Defer => None,
+                CallAction::Stop { reason_atom, reply } => {
+                    if let Some(rep) = reply {
+                        ctx.reply(from, &rep);
+                    }
+                    Some(reason_atom)
+                }
+            },
+            ParsedEnvelope::Cast(cmsg) => match self.state.handle_cast(cmsg, &mut ctx) {
+                CastAction::Continue => None,
+                CastAction::Stop { reason_atom } => Some(reason_atom),
+            },
+            ParsedEnvelope::Info => match self.state.handle_info(msg, &mut ctx) {
+                CastAction::Continue => None,
+                CastAction::Stop { reason_atom } => Some(reason_atom),
+            },
+        };
+
+        if let Some(reason_atom) = stop_reason {
+            ServiceTurnStep::Stop { reason_atom }
+        } else if let Some((mod_name, fun_name, args, catch_exceptions)) = pending_apply {
+            ServiceTurnStep::ApplyBeam {
+                mod_name,
+                fun_name,
+                args,
+                catch_exceptions,
+            }
+        } else {
+            ServiceTurnStep::YieldMore
+        }
+    }
+
+    fn resume_after_apply(
+        &mut self,
+        self_pid: RawWord,
+        outcome: BoundaryOutcome,
+        heap: &mut RegionOwner,
+        outbound: &mut Vec<(RawWord, DetachedTerm)>,
+        alias_outbound: &mut Vec<(u64, DetachedTerm)>,
+    ) -> Option<(String, String, Vec<RawWord>, bool)> {
+        let mut pending_apply = None;
+        let mut ctx = ServiceCtx {
+            self_pid,
+            heap,
+            outbound,
+            alias_outbound,
+            pending_apply: &mut pending_apply,
+            last_apply_outcome: Some(outcome.clone()),
+        };
+        self.state.on_apply_complete(outcome, &mut ctx);
+        pending_apply
+    }
+}
+
+// ============================================================================
+// 5. Home 3 — `FiberHome` (Scheduler-Pinned Yielding Coroutine + GC Roots)
+// ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MigrationError {
+    ActorNotFound,
+    /// `FiberHome` coroutines are pinned to their home scheduler (`system_limit`).
+    PinnedFiberSystemLimit,
+}
+
+pub enum FiberStep {
+    Yield,
+    WaitRecv,
+    ApplyBeam {
+        mod_name: String,
+        fun_name: String,
+        args: Vec<RawWord>,
+        catch_exceptions: bool,
+    },
+    Done(RawWord),
+}
+
+pub struct FiberCtx<'a> {
+    pub self_pid: RawWord,
+    pub heap: &'a mut RegionOwner,
+    pub next_message: Option<RawWord>,
+    pub apply_outcome: Option<BoundaryOutcome>,
+    pub outbound: &'a mut Vec<(RawWord, DetachedTerm)>,
+}
+
+impl<'a> FiberCtx<'a> {
+    pub fn send(&mut self, target_pid: RawWord, word: RawWord) {
+        let det = DetachedTerm::from_owner(self.heap, word);
+        self.outbound.push((target_pid, det));
+    }
+}
+
+/// Scheduler-pinned (`pinned = true`) yielding coroutine whose live `RawWord` roots are
+/// traced and rewritten across Minor GC cycles via `pinned_roots_mut`.
+pub trait FiberCoroutine: Send + 'static {
+    fn resume(&mut self, ctx: &mut FiberCtx<'_>) -> FiberStep;
+
+    fn pinned_roots_mut(&mut self) -> &mut [RawWord] {
+        &mut []
+    }
+}
+
+// ============================================================================
+// 6. Home 4 — `ThreadHome` (`ThreadTierPool` Ceiling + `SPACE_DETACHED` Bridge)
+// ============================================================================
+
+/// Bounded OS-thread ceiling pool for `ThreadHome` actors (`09` §3.4).
+/// Releases permits strictly after `DrainThreadIdle` completes!
+pub struct ThreadTierPool {
+    max_threads: usize,
+    active: AtomicUsize,
+    mtx: Mutex<usize>,
+    cvar: Condvar,
+}
+
+impl ThreadTierPool {
+    pub fn new(max_threads: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_threads: max_threads.max(1),
+            active: AtomicUsize::new(0),
+            mtx: Mutex::new(0),
+            cvar: Condvar::new(),
+        })
+    }
+
+    pub fn active_permits(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn try_acquire(self: &Arc<Self>) -> Option<ThreadPermit> {
+        let mut g = self.mtx.lock().unwrap();
+        if *g >= self.max_threads {
+            return None;
+        }
+        *g += 1;
+        self.active.store(*g, Ordering::Release);
+        Some(ThreadPermit {
+            pool: Arc::clone(self),
+            released: false,
+        })
+    }
+
+    pub fn acquire_timeout(self: &Arc<Self>, timeout: Duration) -> Option<ThreadPermit> {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.mtx.lock().unwrap();
+        while *g >= self.max_threads {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            let (ng, _) = self.cvar.wait_timeout(g, rem).unwrap();
+            g = ng;
+        }
+        *g += 1;
+        self.active.store(*g, Ordering::Release);
+        Some(ThreadPermit {
+            pool: Arc::clone(self),
+            released: false,
+        })
+    }
+
+    fn release_after_drain(&self) {
+        let mut g = self.mtx.lock().unwrap();
+        *g = g.saturating_sub(1);
+        self.active.store(*g, Ordering::Release);
+        self.cvar.notify_one();
+    }
+}
+
+pub struct ThreadPermit {
+    pool: Arc<ThreadTierPool>,
+    released: bool,
+}
+
+impl ThreadPermit {
+    /// Explicit `DrainThreadIdle` release step invoked after the thread finishes draining its
+    /// final outbound effects.
+    pub fn release_on_drain_idle(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.pool.release_after_drain();
+        }
+    }
+}
+
+impl Drop for ThreadPermit {
+    fn drop(&mut self) {
+        self.release_on_drain_idle();
+    }
+}
+
+pub enum ThreadOutboundEffect {
+    Send {
+        target: RawWord,
+        payload: DetachedTerm,
+    },
+    Link {
+        target: RawWord,
+    },
+    Monitor {
+        target: RawWord,
+        monitor_ref: u64,
+    },
+    FinishedOk(DetachedTerm),
+    FinishedExit(DetachedTerm),
+}
+
+pub struct ThreadBridge {
+    to_thread: Mutex<VecDeque<DetachedTerm>>,
+    to_thread_cvar: Condvar,
+    from_thread: Mutex<VecDeque<ThreadOutboundEffect>>,
+    actor_killed: AtomicBool,
+    pub drain_idle_completed: AtomicBool,
+}
+
+impl Default for ThreadBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThreadBridge {
+    pub fn new() -> Self {
+        Self {
+            to_thread: Mutex::new(VecDeque::new()),
+            to_thread_cvar: Condvar::new(),
+            from_thread: Mutex::new(VecDeque::new()),
+            actor_killed: AtomicBool::new(false),
+            drain_idle_completed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn push_to_thread(&self, msg: DetachedTerm) {
+        self.to_thread.lock().unwrap().push_back(msg);
+        self.to_thread_cvar.notify_one();
+    }
+
+    pub fn push_from_thread(&self, eff: ThreadOutboundEffect) {
+        self.from_thread.lock().unwrap().push_back(eff);
+    }
+
+    pub fn notify_actor_terminated(&self) {
+        self.actor_killed.store(true, Ordering::Release);
+        self.to_thread_cvar.notify_all();
+    }
+
+    pub fn drain_from_thread(&self) -> Vec<ThreadOutboundEffect> {
+        self.from_thread.lock().unwrap().drain(..).collect()
+    }
+}
+
+/// Dedicated OS-thread execution context (`ThreadHome`) retaining the exact same `Pid`,
+/// mailbox, links, and monitors as a standard BEAM process via `SPACE_DETACHED` slabs!
+pub struct ThreadCtx {
+    pid: RawWord,
+    pub local_heap: RegionOwner,
+    bridge: Arc<ThreadBridge>,
+    wake_sched: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl ThreadCtx {
+    pub fn new(
+        pid: RawWord,
+        bridge: Arc<ThreadBridge>,
+        wake_sched: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            pid,
+            local_heap: RegionOwner::with_capacity(128, 128),
+            bridge,
+            wake_sched,
+        }
+    }
+
+    #[inline(always)]
+    pub fn self_pid(&self) -> RawWord {
+        self.pid
+    }
+
+    pub fn send(&self, target: RawWord, payload: DetachedTerm) {
+        self.bridge
+            .from_thread
+            .lock()
+            .unwrap()
+            .push_back(ThreadOutboundEffect::Send { target, payload });
+        (self.wake_sched)();
+    }
+
+    pub fn send_encoded<T: BeamEncode>(&mut self, target: RawWord, val: &T) {
+        let raw = val.encode_to_owner(&mut self.local_heap);
+        let det = DetachedTerm::from_owner(&mut self.local_heap, raw);
+        self.send(target, det);
+    }
+
+    pub fn link(&self, target: RawWord) {
+        self.bridge
+            .from_thread
+            .lock()
+            .unwrap()
+            .push_back(ThreadOutboundEffect::Link { target });
+        (self.wake_sched)();
+    }
+
+    pub fn monitor(&self, target: RawWord) -> u64 {
+        let mon_ref = alloc_kernel_ref_id();
+        self.bridge
+            .from_thread
+            .lock()
+            .unwrap()
+            .push_back(ThreadOutboundEffect::Monitor {
+                target,
+                monitor_ref: mon_ref,
+            });
+        (self.wake_sched)();
+        mon_ref
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<DetachedTerm> {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.bridge.to_thread.lock().unwrap();
+        loop {
+            if let Some(msg) = g.pop_front() {
+                return Some(msg);
+            }
+            if self.bridge.actor_killed.load(Ordering::Acquire) {
+                return None;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            let (ng, _) = self.bridge.to_thread_cvar.wait_timeout(g, rem).unwrap();
+            g = ng;
+        }
+    }
+}
+
+pub struct ThreadHomeHandle {
+    pub bridge: Arc<ThreadBridge>,
+}
+
+// ============================================================================
+// 7. Home 5 — `ScopedHome` (`Node::with_process` Non-`Send` + Non-`'static` Borrow!)
+// ============================================================================
+
+pub enum ScopedOutbound {
+    Send {
+        target: RawWord,
+        payload: DetachedTerm,
+    },
+    AliasSend {
+        alias_ref: u64,
+        payload: DetachedTerm,
+    },
+    Link {
+        target: RawWord,
+    },
+    Monitor {
+        target: RawWord,
+        monitor_ref: u64,
+    },
+    CloseNormal(DetachedTerm),
+    AbortKilled,
+}
+
+pub struct ScopedBridge {
+    inbound: Mutex<VecDeque<DetachedTerm>>,
+    inbound_cvar: Condvar,
+    outbound: Mutex<VecDeque<ScopedOutbound>>,
+    actor_dead: AtomicBool,
+}
+
+impl Default for ScopedBridge {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScopedBridge {
+    pub fn new() -> Self {
+        Self {
+            inbound: Mutex::new(VecDeque::new()),
+            inbound_cvar: Condvar::new(),
+            outbound: Mutex::new(VecDeque::new()),
+            actor_dead: AtomicBool::new(false),
+        }
+    }
+
+    pub fn push_inbound(&self, msg: DetachedTerm) {
+        self.inbound.lock().unwrap().push_back(msg);
+        self.inbound_cvar.notify_one();
+    }
+
+    pub fn mark_dead(&self) {
+        self.actor_dead.store(true, Ordering::Release);
+        self.inbound_cvar.notify_all();
+    }
+
+    pub fn drain_outbound(&self) -> Vec<ScopedOutbound> {
+        self.outbound.lock().unwrap().drain(..).collect()
+    }
+}
+
+pub struct ScopedHomeHandle {
+    pub bridge: Arc<ScopedBridge>,
+}
+
+/// Caller-thread process context lent to `MultiSchedulerPool::with_process(|ctx| ...)`.
+/// Because `with_process` runs synchronously on the caller's stack frame with an RAII `Drop`
+/// guard, closures passed to `with_process` may freely borrow **non-`Send` (`Rc<RefCell<_>>`)
+/// and non-`'static` (`&mut local`)** state while participating as a first-class BEAM `Pid`!
+pub struct ScopedProcessCtx<'scope> {
+    pid: RawWord,
+    pub heap: RegionOwner,
+    bridge: Arc<ScopedBridge>,
+    wake_sched: Arc<dyn Fn() + Send + Sync>,
+    closed_cleanly: bool,
+    _not_send_marker: core::marker::PhantomData<&'scope mut ()>,
+}
+
+impl<'scope> ScopedProcessCtx<'scope> {
+    pub fn new(
+        pid: RawWord,
+        bridge: Arc<ScopedBridge>,
+        wake_sched: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            pid,
+            heap: RegionOwner::with_capacity(128, 128),
+            bridge,
+            wake_sched,
+            closed_cleanly: false,
+            _not_send_marker: core::marker::PhantomData,
+        }
+    }
+
+    #[inline(always)]
+    pub fn self_pid(&self) -> RawWord {
+        self.pid
+    }
+
+    pub fn send(&self, target: RawWord, payload: DetachedTerm) {
+        self.bridge
+            .outbound
+            .lock()
+            .unwrap()
+            .push_back(ScopedOutbound::Send { target, payload });
+        (self.wake_sched)();
+    }
+
+    pub fn send_encoded<T: BeamEncode>(&mut self, target: RawWord, val: &T) {
+        let w = val.encode_to_owner(&mut self.heap);
+        let det = DetachedTerm::from_owner(&mut self.heap, w);
+        self.send(target, det);
+    }
+
+    pub fn link(&self, target: RawWord) {
+        self.bridge
+            .outbound
+            .lock()
+            .unwrap()
+            .push_back(ScopedOutbound::Link { target });
+        (self.wake_sched)();
+    }
+
+    pub fn monitor(&self, target: RawWord) -> u64 {
+        let mon_ref = alloc_kernel_ref_id();
+        self.bridge
+            .outbound
+            .lock()
+            .unwrap()
+            .push_back(ScopedOutbound::Monitor {
+                target,
+                monitor_ref: mon_ref,
+            });
+        (self.wake_sched)();
+        mon_ref
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<DetachedTerm> {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.bridge.inbound.lock().unwrap();
+        loop {
+            if let Some(msg) = g.pop_front() {
+                return Some(msg);
+            }
+            if self.bridge.actor_dead.load(Ordering::Acquire) {
+                return None;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            let (ng, _) = self.bridge.inbound_cvar.wait_timeout(g, rem).unwrap();
+            g = ng;
+        }
+    }
+
+    pub fn finish_cleanly(&mut self, ret: DetachedTerm) {
+        if !self.closed_cleanly {
+            self.closed_cleanly = true;
+            self.bridge
+                .outbound
+                .lock()
+                .unwrap()
+                .push_back(ScopedOutbound::CloseNormal(ret));
+            (self.wake_sched)();
+        }
+    }
+}
+
+impl Drop for ScopedProcessCtx<'_> {
+    fn drop(&mut self) {
+        if !self.closed_cleanly {
+            self.bridge
+                .outbound
+                .lock()
+                .unwrap()
+                .push_back(ScopedOutbound::AbortKilled);
+            (self.wake_sched)();
+        }
+    }
+}
