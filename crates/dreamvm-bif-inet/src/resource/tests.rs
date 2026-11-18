@@ -3256,3 +3256,86 @@ async fn receive_accounting_keeps_partial_native_http_and_framed_input_uncounted
     assert_eq!(&inner.stats.snapshot()[..2], &[23, 3]);
     socket_close(&inner);
 }
+
+#[tokio::test]
+async fn sync_send_fast_path_preserves_accounting_contention_and_partial_continuation() {
+    use tokio::io::AsyncReadExt;
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let accounting = Arc::new(dreamvm_resources::io_accounting::IoAccounting::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (client_stream, accepted) =
+        tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+    let client_stream = client_stream.unwrap();
+    let (mut peer, _) = accepted.unwrap();
+    crate::resource::socket_set_sndbuf(&client_stream, 4096);
+    let source = dreamvm_resources::port_profile::PortActivitySource::new(
+        domain.mint_port(1).expect("client port"),
+        dreamvm_resources::port_profile::PortProfileJournal::new(Arc::new(
+            tokio::sync::Notify::new(),
+        )),
+    );
+    let inner = SocketState::new(
+        AcceptedStream::Tcp(client_stream),
+        None,
+        Arc::clone(&accounting),
+    )
+    .unwrap()
+    .with_classic_activity(source.clone())
+    .clone_inner();
+
+    // 1. Uncontended send completes synchronously in-slot with exact accounting.
+    let small = vec![0x42_u8; 80];
+    match crate::resource::try_socket_send_port_command_now(&inner, small.clone(), 80 + 28) {
+        crate::resource::SyncSocketSend::Completed(Ok(())) => {}
+        _ => panic!("expected synchronous completion for 80-byte send"),
+    }
+    assert_eq!(source.io_snapshot().output, 108);
+    assert_eq!(inner.stats.pending_output_bytes(), 0);
+    let snap = inner.stats.snapshot();
+    assert_eq!(&snap[5..7], &[80, 1]);
+    let mut rx = vec![0_u8; 80];
+    peer.read_exact(&mut rx).await.unwrap();
+    assert_eq!(rx, small);
+
+    // 2. Contended write half returns Contended without premature accounting.
+    let held_guard = Arc::clone(&inner.write_half).try_lock_owned().unwrap();
+    let contended_payload = vec![0x99_u8; 32];
+    let returned =
+        match crate::resource::try_socket_send_port_command_now(&inner, contended_payload, 32 + 28)
+        {
+            crate::resource::SyncSocketSend::Contended(data) => data,
+            _ => panic!("expected Contended when write_half is locked"),
+        };
+    assert_eq!(returned.len(), 32);
+    assert_eq!(source.io_snapshot().output, 108);
+    assert_eq!(&inner.stats.snapshot()[5..7], &[80, 1]);
+    drop(held_guard);
+
+    // 3. Large buffer hitting WouldBlock hands remainder to async continuation without double-billing.
+    let big = vec![0xab_u8; 2 * 1024 * 1024];
+    let big_cmd = big.len() + 28;
+    let reader = tokio::spawn(async move {
+        let mut received = vec![0_u8; 2 * 1024 * 1024];
+        peer.read_exact(&mut received).await.unwrap();
+        received
+    });
+    match crate::resource::try_socket_send_port_command_now(&inner, big.clone(), big_cmd) {
+        crate::resource::SyncSocketSend::Completed(Ok(())) => {}
+        crate::resource::SyncSocketSend::Pending(sending) => {
+            sending.await.unwrap();
+        }
+        crate::resource::SyncSocketSend::Completed(Err(err)) => {
+            panic!("unexpected error: {err}");
+        }
+        crate::resource::SyncSocketSend::Contended(_) => {
+            panic!("unexpected contention");
+        }
+    }
+    let received = reader.await.unwrap();
+    assert_eq!(received, big);
+    assert_eq!(source.io_snapshot().output, (108 + big_cmd) as u64);
+    assert_eq!(inner.stats.pending_output_bytes(), 0);
+    assert_eq!(&inner.stats.snapshot()[5..7], &[(80 + big.len()) as u64, 2]);
+    socket_close(&inner);
+}

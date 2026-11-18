@@ -523,10 +523,14 @@ resource after the destination accepts `{ok, Socket}`. The default-connect
 environment still needs the same typed admission work for complete parity. The selected `connect/3` also accepts OTP's overloaded sockaddr
 map form, while its address guard distinguishes binary input from `connect/4`.
 The selected `send/2` and `recv/2,3` paths detach iodata or framing state
-before asynchronous host I/O. They retain the typed socket across the trap,
-race close and timeout against the wait, and build data, HTTP, or error results
-under the destination owner. The direct immediate receive branch uses that
-same selected destination builder.
+before asynchronous host I/O. When a connected socket's write half and output
+backlog are uncontended on a scheduler slot, `send/2` attempts the nonblocking
+write directly and installs its terminal in-slot if the buffer drains
+immediately, handing contended or partial `WouldBlock` remainders to the
+asynchronous trap without double-billing output statistics. Trapped operations
+retain the typed socket across the trap, race close and timeout against the
+wait, and build data, HTTP, or error results under the destination owner. The
+direct immediate receive branch uses that same selected destination builder.
 The selected `shutdown/2` and `inet:peername/1`, `sockname/1`,
 `peernames/1`, `socknames/1`, and `port/1` entries query the live typed
 descriptor and build their classic result shapes under the destination owner.

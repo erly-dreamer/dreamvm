@@ -3274,6 +3274,56 @@ fn selected_tcp_send_terminal<'call>(
     }
 }
 
+fn trap_selected_tcp_send<'call, F>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    inner: SocketInner,
+    send_timeout_ms: Option<u64>,
+    send_timeout_close: bool,
+    sending: F,
+) -> dreamvm_bif_traits::NativeOutcome<'call>
+where
+    F: std::future::Future<Output = Result<(), std::io::Error>> + Send + 'static,
+{
+    match trap_io_build(
+        async move {
+            let result = match send_timeout_ms {
+                Some(ms) => {
+                    match tokio::time::timeout(std::time::Duration::from_millis(ms), sending).await
+                    {
+                        Ok(result) => result,
+                        Err(_) => {
+                            if send_timeout_close {
+                                socket_close_discarding(&inner);
+                            }
+                            return TcpTrapReply::Error(atom_timeout());
+                        }
+                    }
+                }
+                None => sending.await,
+            };
+            match result {
+                Ok(()) => TcpTrapReply::Atom(atom_ok()),
+                Err(error) => TcpTrapReply::Error(classic_error_atom(&error)),
+            }
+        },
+        || TcpTrapReply::Error(atom_closed()),
+        |reply| Box::new(SelectedTcpSendResume(reply)),
+        || Box::new(SelectedTcpSendResume(TcpTrapReply::Error(atom_closed()))),
+    ) {
+        Ok(InetTrapAdmission::Immediate(reply)) => selected_tcp_send_terminal(call, args, reply),
+        Ok(InetTrapAdmission::Trap(future)) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
+        }
+        Err(InetTrapAdmissionError::NoRuntime) => {
+            selected_tcp_raise(call, ExceptionSpec::NoRuntime)
+        }
+        Err(InetTrapAdmissionError::Storage) => {
+            selected_tcp_raise(call, ExceptionSpec::SystemLimit)
+        }
+    }
+}
+
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "send", arity = 2, cost = 15)]
 pub fn bif_send_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -3398,44 +3448,49 @@ pub fn bif_send_2_selected<'call>(
         framed.extend_from_slice(body);
         framed
     };
-    let sending = crate::resource::socket_send_port_command(&inner, data, command_bytes);
-    match trap_io_build(
-        async move {
-            let result = match send_timeout_ms {
-                Some(ms) => {
-                    match tokio::time::timeout(std::time::Duration::from_millis(ms), sending).await
-                    {
-                        Ok(result) => result,
-                        Err(_) => {
-                            if send_timeout_close {
-                                socket_close_discarding(&inner);
-                            }
-                            return TcpTrapReply::Error(atom_timeout());
-                        }
-                    }
+    if async_bif::owning_pid_attribution().is_some()
+        && tokio::runtime::Handle::try_current().is_ok()
+    {
+        let data =
+            match crate::resource::try_socket_send_port_command_now(&inner, data, command_bytes) {
+                crate::resource::SyncSocketSend::Completed(result) => {
+                    let reply = match result {
+                        Ok(()) => TcpTrapReply::Atom(atom_ok()),
+                        Err(error) => TcpTrapReply::Error(classic_error_atom(&error)),
+                    };
+                    return selected_tcp_send_terminal(call, args, reply);
                 }
-                None => sending.await,
+                crate::resource::SyncSocketSend::Pending(sending) => {
+                    return trap_selected_tcp_send(
+                        call,
+                        args,
+                        inner,
+                        send_timeout_ms,
+                        send_timeout_close,
+                        sending,
+                    );
+                }
+                crate::resource::SyncSocketSend::Contended(data) => data,
             };
-            match result {
-                Ok(()) => TcpTrapReply::Atom(atom_ok()),
-                Err(error) => TcpTrapReply::Error(classic_error_atom(&error)),
-            }
-        },
-        || TcpTrapReply::Error(atom_closed()),
-        |reply| Box::new(SelectedTcpSendResume(reply)),
-        || Box::new(SelectedTcpSendResume(TcpTrapReply::Error(atom_closed()))),
-    ) {
-        Ok(InetTrapAdmission::Immediate(reply)) => selected_tcp_send_terminal(call, args, reply),
-        Ok(InetTrapAdmission::Trap(future)) => {
-            dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
-        }
-        Err(InetTrapAdmissionError::NoRuntime) => {
-            selected_tcp_raise(call, ExceptionSpec::NoRuntime)
-        }
-        Err(InetTrapAdmissionError::Storage) => {
-            selected_tcp_raise(call, ExceptionSpec::SystemLimit)
-        }
+        let sending = crate::resource::socket_send_port_command(&inner, data, command_bytes);
+        return trap_selected_tcp_send(
+            call,
+            args,
+            inner,
+            send_timeout_ms,
+            send_timeout_close,
+            sending,
+        );
     }
+    let sending = crate::resource::socket_send_port_command(&inner, data, command_bytes);
+    trap_selected_tcp_send(
+        call,
+        args,
+        inner,
+        send_timeout_ms,
+        send_timeout_close,
+        sending,
+    )
 }
 
 // The `{packet, http | http_bin}` term builder lives in

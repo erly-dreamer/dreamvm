@@ -1016,6 +1016,135 @@ pub(crate) fn listener_send_port_command(
     }
 }
 
+/// Outcome of a synchronous nonblocking TCP send attempt on a scheduler slot.
+pub(crate) enum SyncSocketSend<F> {
+    /// Completed synchronously without parking or spawning a task.
+    Completed(Result<(), std::io::Error>),
+    /// Another writer holds the write half or has queued output; defer to the async queue.
+    Contended(Vec<u8>),
+    /// Admitted and partially (or zero-bytes) written before `WouldBlock`; finish asynchronously.
+    Pending(F),
+}
+
+/// Attempt one nonblocking TCP port command send synchronously when uncontended.
+///
+/// If another writer holds `write_half` or has pending output bytes, returns
+/// [`SyncSocketSend::Contended`] before admitting output accounting so FIFO
+/// writer serialization and backpressure remain identical to [`socket_send_port_command`].
+/// If `WouldBlock` occurs mid-buffer, hands the already-admitted remainder to
+/// [`write_committed`] without double-billing driver or socket statistics.
+pub(crate) fn try_socket_send_port_command_now(
+    inner: &SocketInner,
+    data: Vec<u8>,
+    command_bytes: usize,
+) -> SyncSocketSend<
+    impl std::future::Future<Output = Result<(), std::io::Error>> + Send + 'static + use<>,
+> {
+    let Ok(wh) = Arc::clone(&inner.write_half).try_lock_owned() else {
+        return SyncSocketSend::Contended(data);
+    };
+    if inner.stats.pending_output_bytes() != 0 {
+        drop(wh);
+        return SyncSocketSend::Contended(data);
+    }
+    if let Err(error) = inner.preflight_io(IoDirection::Write) {
+        return SyncSocketSend::Completed(Err(error));
+    }
+    if let Some(source) = inner.port_activity.as_ref() {
+        source.record_driver_output(command_bytes);
+    }
+    // tcp_inet_commandv accepts its driver callback but rejects a fresh
+    // non-Connected send before tcp_sendv admits output accounting.
+    if *inner.role.lock().expect("TCP role mutex poisoned") != TcpRole::Connected {
+        return SyncSocketSend::Completed(Err(std::io::Error::from_raw_os_error(libc::ENOTCONN)));
+    }
+    let mut pending = match PendingSocketSend::admit(inner, data.len()) {
+        Ok(pending) => pending,
+        Err(error) => return SyncSocketSend::Completed(Err(error)),
+    };
+    if pending.cohort.is_revoked() {
+        return SyncSocketSend::Completed(Ok(()));
+    }
+    if inner.closed.load(std::sync::atomic::Ordering::Acquire) {
+        return SyncSocketSend::Completed(if pending.cohort.is_revoked() {
+            Ok(())
+        } else {
+            Err(socket_closed_error())
+        });
+    }
+    match pending.preflight(inner) {
+        Ok(true) => {}
+        Ok(false) => return SyncSocketSend::Completed(Ok(())),
+        Err(error) => return SyncSocketSend::Completed(Err(error)),
+    }
+    let Some(half) = wh.as_ref() else {
+        return SyncSocketSend::Completed(Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "socket is closed",
+        )));
+    };
+    let mut written = 0;
+    while written < data.len() {
+        let Some(result) = pending.try_write(half, &data[written..]) else {
+            return SyncSocketSend::Completed(Ok(()));
+        };
+        match result {
+            Ok(0) => {
+                return SyncSocketSend::Completed(pending.failed(
+                    inner,
+                    std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "socket write returned zero",
+                    ),
+                ));
+            }
+            Ok(bytes) => {
+                written += bytes;
+                if !pending.written(bytes) {
+                    return SyncSocketSend::Completed(Ok(()));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => return SyncSocketSend::Completed(pending.failed(inner, error)),
+        }
+    }
+    if written == data.len() {
+        return SyncSocketSend::Completed(Ok(()));
+    }
+    SyncSocketSend::Pending(finish_partial_socket_send(
+        inner.clone(),
+        wh,
+        data,
+        written,
+        pending,
+    ))
+}
+
+fn finish_partial_socket_send(
+    inner: SocketInner,
+    wh: tokio::sync::OwnedMutexGuard<Option<OwnedWriteHalf>>,
+    data: Vec<u8>,
+    written: usize,
+    pending: PendingSocketSend,
+) -> impl std::future::Future<Output = Result<(), std::io::Error>> + Send + 'static + use<> {
+    let policy = dreamvm_resources::native_trap::DetachPolicy::at_admission();
+    let cohort = pending.cohort.clone();
+    let task = policy.start(write_committed(inner.clone(), wh, data, written, pending));
+    async move {
+        tokio::select! {
+            result = task => result.unwrap_or_else(|| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "send task ended",
+                ))
+            }),
+            () = cohort.cancelled() => Ok(()),
+            () = socket_closed_signal(&inner) => if cohort.is_revoked() { Ok(()) } else { Err(socket_closed_error()) },
+        }
+    }
+}
+
 /// Send one selected TCP command with its original, unframed byte envelope.
 /// Accounting commits on first admitted poll, before any host write result.
 pub(crate) fn socket_send_port_command(
