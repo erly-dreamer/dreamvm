@@ -800,26 +800,32 @@ impl SocketOwnerTransferPause {
         if !self.registry.accepts_owner(&new_owner) {
             return Err(SocketOwnerTransferPauseError::Missing);
         }
-        let mut registry = self
-            .registry
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let registration = registry
-            .sockets
-            .get_mut(&self.id)
-            .ok_or(SocketOwnerTransferPauseError::Missing)?;
-        if !registration.socket.same_identity(&self.socket) {
-            return Err(SocketOwnerTransferPauseError::SocketMismatch);
+        let should_wake = {
+            let mut registry = self
+                .registry
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let registration = registry
+                .sockets
+                .get_mut(&self.id)
+                .ok_or(SocketOwnerTransferPauseError::Missing)?;
+            if !registration.socket.same_identity(&self.socket) {
+                return Err(SocketOwnerTransferPauseError::SocketMismatch);
+            }
+            if registration.owner != self.old_owner {
+                return Err(SocketOwnerTransferPauseError::NotOwner);
+            }
+            if !set_provider_owner(&new_owner) {
+                return Err(SocketOwnerTransferPauseError::ProviderClosed);
+            }
+            registration.update_owner(new_owner.clone());
+            registration.active = self.prior_active;
+            self.prior_active.is_active() && !registration.finished
+        };
+        if should_wake {
+            self.registry.wake_owner(&new_owner);
         }
-        if registration.owner != self.old_owner {
-            return Err(SocketOwnerTransferPauseError::NotOwner);
-        }
-        if !set_provider_owner(&new_owner) {
-            return Err(SocketOwnerTransferPauseError::ProviderClosed);
-        }
-        registration.update_owner(new_owner);
-        registration.active = self.prior_active;
         Ok(())
     }
 }
@@ -1517,21 +1523,37 @@ impl SocketDeliveryRegistry {
         if !self.accepts_owner(&owner) {
             return false;
         }
-        let mut reg = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match reg.sockets.get_mut(&id) {
-            Some(s) => {
-                s.active = active.normalized();
-                s.update_owner(owner);
-                if rx.is_some() {
-                    s.rx = rx;
+        let normalized = active.normalized();
+        let rearming_existing_channel = rx.is_none();
+        let (armed, owner_changed, finished) = {
+            let mut reg = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match reg.sockets.get_mut(&id) {
+                Some(s) => {
+                    let owner_changed = s.owner != owner;
+                    let finished = s.finished;
+                    s.active = normalized;
+                    s.update_owner(owner.clone());
+                    if rx.is_some() {
+                        s.rx = rx;
+                    }
+                    (true, owner_changed, finished)
                 }
-                true
+                None => (false, false, false),
             }
-            None => false,
+        };
+        if armed
+            && rearming_existing_channel
+            && !finished
+            && normalized.is_active()
+            && (owner_changed
+                || crate::async_bif::owning_pid_attribution().as_ref() != Some(&owner))
+        {
+            self.wake_owner(&owner);
         }
+        armed
     }
 
     /// Reserve one original Home failure before deferred shutdown admission.
@@ -1851,17 +1873,24 @@ impl SocketDeliveryRegistry {
         if !self.accepts_owner(&owner) {
             return false;
         }
-        let mut reg = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match reg.sockets.get_mut(&id) {
-            Some(s) => {
-                s.update_owner(owner);
-                true
+        let (updated, should_wake) = {
+            let mut reg = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match reg.sockets.get_mut(&id) {
+                Some(s) => {
+                    let should_wake = s.active.is_active() && !s.finished;
+                    s.update_owner(owner.clone());
+                    (true, should_wake)
+                }
+                None => (false, false),
             }
-            None => false,
+        };
+        if should_wake {
+            self.wake_owner(&owner);
         }
+        updated
     }
 
     /// Replace a canonical port's current delivery owner without changing its
@@ -1878,22 +1907,29 @@ impl SocketDeliveryRegistry {
         if port.local_parts(&self.identity_domain).is_none() || !self.accepts_owner(&new_owner) {
             return false;
         }
-        let mut registry = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(row) = registry.sockets.get_mut(&id) else {
-            return false;
+        let should_wake = {
+            let mut registry = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(row) = registry.sockets.get_mut(&id) else {
+                return false;
+            };
+            if !matches!(&row.socket, SocketIdentity::Port(candidate)
+                if candidate.local_parts(&self.identity_domain).is_some() && candidate == port)
+            {
+                return false;
+            }
+            if !update() {
+                return false;
+            }
+            let should_wake = row.active.is_active() && !row.finished;
+            row.update_owner(new_owner.clone());
+            should_wake
         };
-        if !matches!(&row.socket, SocketIdentity::Port(candidate)
-            if candidate.local_parts(&self.identity_domain).is_some() && candidate == port)
-        {
-            return false;
+        if should_wake {
+            self.wake_owner(&new_owner);
         }
-        if !update() {
-            return false;
-        }
-        row.update_owner(new_owner);
         true
     }
 
@@ -5567,5 +5603,112 @@ mod tests {
         }
         reg_waker.wake();
         assert_eq!(boot_wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn active_owner_transfers_and_cross_scheduler_arm_wake_only_target_home() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let domain = VmIdentityDomain::new();
+        let reg = Arc::new(SocketDeliveryRegistry::new(domain.clone()));
+        let wakes: [Arc<AtomicUsize>; 4] = std::array::from_fn(|_| Arc::new(AtomicUsize::new(0)));
+        for (home, counter) in wakes.iter().enumerate() {
+            let counter = Arc::clone(counter);
+            reg.register_home_waker(
+                home,
+                Arc::new(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+        }
+        let resolver_domain = domain.clone();
+        reg.install_home_resolver(std::sync::Arc::new(move |pid| {
+            let (id, _) = pid.local_parts(&resolver_domain)?;
+            Some((id as usize) % 4)
+        }));
+        let snapshot_and_reset =
+            || -> [usize; 4] { std::array::from_fn(|i| wakes[i].swap(0, Ordering::SeqCst)) };
+
+        let owner_0 = domain.mint_pid(4, 0).unwrap(); // home 0
+        let owner_3 = domain.mint_pid(3, 0).unwrap(); // home 3
+        let port = domain.mint_port(7).unwrap();
+
+        let id = reg
+            .register(
+                owner_0.clone(),
+                SocketIdentity::Port(port.clone()),
+                SocketKind::Tcp,
+            )
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        assert!(reg.arm(id, ActiveMode::Once, owner_0.clone(), Some(rx)));
+        assert_eq!(snapshot_and_reset(), [0, 0, 0, 0]);
+
+        // 1. Reader pushes a packet right before `pause_owner_transfer` -> `commit_with_owner`.
+        // Committing the active transfer to `owner_3` wakes ONLY Home 3 (`home_3_wakes == 1`,
+        // `home_0_wakes == 0`), and Home 3 drains the stranded message.
+        tx.send(SocketMessage::Data(b"before-pause".to_vec()))
+            .unwrap();
+        let pause = SocketDeliveryRegistry::pause_owner_transfer(
+            &reg,
+            id,
+            SocketIdentity::Port(port.clone()),
+            &owner_0,
+        )
+        .unwrap();
+        assert_eq!(snapshot_and_reset(), [0, 0, 0, 0]);
+        pause
+            .commit_with_owner(owner_3.clone(), |pid| pid == &owner_3)
+            .unwrap();
+        assert_eq!(snapshot_and_reset(), [0, 0, 0, 1]);
+        assert!(reg.drain_where(|pid| pid == &owner_0).is_empty());
+        let delivered = reg.drain_where(|pid| pid == &owner_3);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].owner, owner_3);
+
+        // 2. Steady-state in-slot `{active, once}` re-arm by `owner_3` itself (`rx == None`,
+        // `owning_pid_attribution() == Some(owner_3)`) triggers ZERO extra wakes, whereas a
+        // cross-scheduler / off-slot `arm` (`owning_pid_attribution() != Some(owner_3)`) wakes
+        // ONLY Home 3 so buffered data/EOF in `s.rx` cannot strand.
+        crate::async_bif::set_current_pid(owner_3.clone());
+        assert!(reg.arm(id, ActiveMode::Once, owner_3.clone(), None));
+        crate::async_bif::clear_current_pid();
+        assert_eq!(snapshot_and_reset(), [0, 0, 0, 0]);
+
+        // Revert to passive via delivering one message, buffer data while passive, then
+        // re-arm cross-scheduler.
+        tx.send(SocketMessage::Data(b"consume-once".to_vec()))
+            .unwrap();
+        assert_eq!(reg.drain_where(|pid| pid == &owner_3).len(), 1);
+        tx.send(SocketMessage::Data(b"buffered-while-passive".to_vec()))
+            .unwrap();
+        crate::async_bif::set_current_pid(owner_0.clone());
+        assert!(reg.arm(id, ActiveMode::Once, owner_3.clone(), None));
+        crate::async_bif::clear_current_pid();
+        assert_eq!(snapshot_and_reset(), [0, 0, 0, 1]);
+        assert_eq!(reg.drain_where(|pid| pid == &owner_3).len(), 1);
+
+        // 3. `set_owner` on an active registration wakes ONLY the new owner's home.
+        crate::async_bif::set_current_pid(owner_0.clone());
+        assert!(reg.arm(id, ActiveMode::True, owner_0.clone(), None));
+        crate::async_bif::clear_current_pid();
+        let _ = snapshot_and_reset();
+        tx.send(SocketMessage::Data(b"race-set-owner".to_vec()))
+            .unwrap();
+        assert!(reg.set_owner(id, owner_3.clone()));
+        assert_eq!(snapshot_and_reset(), [0, 0, 0, 1]);
+        assert_eq!(reg.drain_where(|pid| pid == &owner_3).len(), 1);
+
+        // 4. `connect_owner_with_provider` on an active canonical Port registration wakes
+        // ONLY the new owner's home, and terminal `Closed` suppresses redundant post-close wakes.
+        assert!(reg.set_owner(id, owner_0.clone()));
+        assert_eq!(snapshot_and_reset(), [1, 0, 0, 0]);
+        tx.send(SocketMessage::Closed).unwrap();
+        assert!(reg.connect_owner_with_provider(id, &port, owner_3.clone(), || true));
+        assert_eq!(snapshot_and_reset(), [0, 0, 0, 1]);
+        assert_eq!(reg.drain_where(|pid| pid == &owner_3).len(), 1);
+        assert!(reg.set_owner(id, owner_0));
+        assert_eq!(snapshot_and_reset(), [0, 0, 0, 0]);
     }
 }

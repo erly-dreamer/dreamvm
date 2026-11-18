@@ -4524,7 +4524,7 @@ fn nested_workspace_latch_and_peak_accounting_are_exact() {
     let (cause, returned) = failure.into_parts();
     assert!(matches!(
         &cause,
-        PersistentMapRejection::SemanticWorkspaceLimit { limit }
+        PersistentMapRejection::SemanticWorkspaceLimit { limit: Some(limit) }
             if limit.required_nested_store_slots > 0
                 && limit.required_nested_entry_slots > 0
                 && limit.configured_known_payload_bytes == 0
@@ -4661,7 +4661,7 @@ fn semantic_workspace_limit_precedes_reserve_and_returns_exact_bulk_source() {
     let display = inline_cause.to_string();
     assert!(matches!(
         &inline_cause,
-        PersistentMapRejection::SemanticWorkspaceLimit { limit }
+        PersistentMapRejection::SemanticWorkspaceLimit { limit: Some(limit) }
             if matches!(
                 **limit,
                 PersistentSemanticWorkspaceLimit {
@@ -4697,7 +4697,7 @@ fn semantic_workspace_limit_precedes_reserve_and_returns_exact_bulk_source() {
     assert!(
         matches!(
             &cause,
-            PersistentMapRejection::SemanticWorkspaceLimit { limit }
+            PersistentMapRejection::SemanticWorkspaceLimit { limit: Some(limit) }
                 if matches!(
                     **limit,
                     PersistentSemanticWorkspaceLimit {
@@ -5827,7 +5827,7 @@ fn shared_semantic_kernel_budget_is_typed_lexical_and_reentrant() {
             .unwrap_err(),
         exact_semantic_hash_with_limit(&FixedMapKeyState, &source, 0).unwrap_err(),
     ] {
-        let PersistentMapRejection::SemanticWorkspaceLimit { limit } = error else {
+        let PersistentMapRejection::SemanticWorkspaceLimit { limit: Some(limit) } = error else {
             panic!("tiny semantic scratch cap must return its typed limit")
         };
         assert!(limit.required_known_payload_bytes > 0);
@@ -5881,7 +5881,7 @@ fn shared_semantic_kernel_budget_is_typed_lexical_and_reentrant() {
 #[test]
 fn store_semantic_operation_budget_covers_preparation_planners_and_retry() {
     fn assert_limit(error: PersistentMapRejection, configured: usize) {
-        let PersistentMapRejection::SemanticWorkspaceLimit { limit } = error else {
+        let PersistentMapRejection::SemanticWorkspaceLimit { limit: Some(limit) } = error else {
             panic!("Store semantic operation must return its typed workspace limit")
         };
         assert!(limit.required_known_payload_bytes > configured);
@@ -9921,7 +9921,7 @@ fn prepared_raw_flat_hamt_store_shares_the_operation_payload_budget() {
         .prepare_nested_maps(&[&root], Some(&limited.budget));
     assert!(matches!(
         &error,
-        Err(PersistentMapRejection::SemanticWorkspaceLimit { limit })
+        Err(PersistentMapRejection::SemanticWorkspaceLimit { limit: Some(limit) })
             if limit.required_known_payload_bytes > build_bound
                 && limit.configured_known_payload_bytes == build_bound
     ));
@@ -11103,7 +11103,9 @@ fn point_binary_validation_retains_preparation_budgets_and_fallback_work() {
                         assert!(work.field_visits >= 6);
                     }
                 }
-                Err(PersistentMapRejection::SemanticWorkspaceLimit { limit: rejected }) => {
+                Err(PersistentMapRejection::SemanticWorkspaceLimit {
+                    limit: Some(rejected),
+                }) => {
                     assert_eq!(rejected.configured_known_payload_bytes, limit);
                     assert!(rejected.required_known_payload_bytes > limit);
                     assert_ne!(limit, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES);
@@ -11294,6 +11296,29 @@ fn flat_map_scan_preserves_semantic_order_over_original_physical_pairs() {
 fn lookup_root_checked_immediate_fast_path_and_compact_rejection_layout() {
     assert!(size_of::<PersistentMapRejection>() <= 16);
     assert!(size_of::<Result<u64, PersistentMapRejection>>() <= 16);
+
+    // OOM fallback representations clone, format, and classify without panicking.
+    let oom_limit = PersistentMapRejection::SemanticWorkspaceLimit { limit: None };
+    assert_eq!(oom_limit.clone(), oom_limit);
+    assert!(
+        oom_limit
+            .to_string()
+            .contains("exceeded configured known payload limit")
+    );
+    assert_eq!(
+        crate::ResidentPersistentTermRejection::from(oom_limit),
+        crate::ResidentPersistentTermRejection::SystemLimit
+    );
+    let oom_storage = PersistentMapRejection::Storage {
+        stage: ColdStaticStr(None),
+    };
+    assert_eq!(oom_storage.clone(), oom_storage);
+    assert_eq!(
+        crate::ResidentPersistentTermRejection::from(oom_storage),
+        crate::ResidentPersistentTermRejection::Allocation {
+            stage: "persistent map storage"
+        }
+    );
 
     let domains = TestDomains::new();
     let other_domains = TestDomains::new();

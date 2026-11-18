@@ -129,7 +129,7 @@ struct ColdStaticText(&'static str);
 
 /// Compact cold diagnostic text that keeps [`PersistentMapRejection`] within
 /// two machine words without aborting on allocation refusal.
-#[derive(Clone, Eq)]
+#[derive(Eq)]
 pub(super) struct ColdStaticStr(Option<ControlBox<ColdStaticText>>);
 
 impl ColdStaticStr {
@@ -143,6 +143,19 @@ impl ColdStaticStr {
         self.0
             .as_deref()
             .map_or("persistent map storage", |text| text.0)
+    }
+}
+
+impl Clone for ColdStaticStr {
+    #[cold]
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self(
+            self.0
+                .as_deref()
+                .copied()
+                .and_then(|text| ControlBox::try_new(text).ok()),
+        )
     }
 }
 
@@ -186,7 +199,7 @@ pub(super) struct PersistentSemanticWorkspaceLimit {
 }
 
 /// Exact failure before publication of a new immutable map version.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum PersistentMapRejection {
     ForeignStoreScope,
     ForeignRoot,
@@ -215,7 +228,7 @@ pub(super) enum PersistentMapRejection {
         stage: ColdStaticStr,
     },
     SemanticWorkspaceLimit {
-        limit: Box<PersistentSemanticWorkspaceLimit>,
+        limit: Option<ControlBox<PersistentSemanticWorkspaceLimit>>,
     },
     SemanticContract {
         message: ColdStaticStr,
@@ -231,6 +244,54 @@ pub(super) enum PersistentMapRejection {
 const _: () = assert!(size_of::<PersistentMapRejection>() <= 16);
 const _: () = assert!(size_of::<Result<u64, PersistentMapRejection>>() <= 16);
 
+impl Clone for PersistentMapRejection {
+    #[cold]
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        match self {
+            Self::ForeignStoreScope => Self::ForeignStoreScope,
+            Self::ForeignRoot => Self::ForeignRoot,
+            Self::PublicationClosed => Self::PublicationClosed,
+            Self::ExternalIdentityProvenance => Self::ExternalIdentityProvenance,
+            Self::InvalidFragmentRoot => Self::InvalidFragmentRoot,
+            Self::InvalidFragmentProjection => Self::InvalidFragmentProjection,
+            Self::InvalidFragmentWord => Self::InvalidFragmentWord,
+            Self::NonCanonicalSmallInteger => Self::NonCanonicalSmallInteger,
+            Self::NonCanonicalBoxedInteger => Self::NonCanonicalBoxedInteger,
+            Self::NonFiniteFloat => Self::NonFiniteFloat,
+            Self::UnknownCanonicalAtom { index } => Self::UnknownCanonicalAtom { index: *index },
+            Self::CyclicFragmentGraph => Self::CyclicFragmentGraph,
+            Self::CyclicNestedMapGraph => Self::CyclicNestedMapGraph,
+            Self::SharedFragmentCohort { strong_count } => Self::SharedFragmentCohort {
+                strong_count: *strong_count,
+            },
+            Self::AliasedIndependentCohorts => Self::AliasedIndependentCohorts,
+            Self::DuplicateKey => Self::DuplicateKey,
+            Self::MissingKey => Self::MissingKey,
+            Self::SemanticPlanIdentityMismatch => Self::SemanticPlanIdentityMismatch,
+            Self::SemanticPlanBindingExpired => Self::SemanticPlanBindingExpired,
+            Self::Storage { stage } => Self::Storage {
+                stage: stage.clone(),
+            },
+            Self::SemanticWorkspaceLimit { limit } => Self::SemanticWorkspaceLimit {
+                limit: limit
+                    .as_deref()
+                    .copied()
+                    .and_then(|limit| ControlBox::try_new(limit).ok()),
+            },
+            Self::SemanticContract { message } => Self::SemanticContract {
+                message: message.clone(),
+            },
+            Self::InvalidHamtInvariant { message } => Self::InvalidHamtInvariant {
+                message: message.clone(),
+            },
+            Self::CounterOverflow => Self::CounterOverflow,
+            #[cfg(test)]
+            Self::FaultInjected(stage) => Self::FaultInjected(Box::new(**stage)),
+        }
+    }
+}
+
 impl PersistentMapRejection {
     #[cold]
     #[inline(never)]
@@ -244,7 +305,7 @@ impl PersistentMapRejection {
     #[inline(never)]
     pub(super) fn workspace_limit(limit: PersistentSemanticWorkspaceLimit) -> Self {
         Self::SemanticWorkspaceLimit {
-            limit: Box::new(limit),
+            limit: ControlBox::try_new(limit).ok(),
         }
     }
 
@@ -328,7 +389,7 @@ impl fmt::Display for PersistentMapRejection {
             Self::Storage { stage } => {
                 write!(formatter, "persistent map storage exhausted at {stage}")
             }
-            Self::SemanticWorkspaceLimit { limit } => {
+            Self::SemanticWorkspaceLimit { limit: Some(limit) } => {
                 let PersistentSemanticWorkspaceLimit {
                     required_pair_visits,
                     required_task_slots,
@@ -354,6 +415,9 @@ impl fmt::Display for PersistentMapRejection {
                      {configured_known_payload_bytes}-byte limit"
                 )
             }
+            Self::SemanticWorkspaceLimit { limit: None } => formatter.write_str(
+                "persistent map semantic workspace exceeded configured known payload limit",
+            ),
             Self::SemanticContract { message } => {
                 write!(
                     formatter,
