@@ -11,6 +11,9 @@ description = "Plaintext and TLS Erlang distribution transport for DREAM nodes"
 default = []
 
 [dependencies]
+dreamvm-core-actor  = { workspace = true }
+dreamvm-core-heap   = { workspace = true }
+dreamvm-core-word   = { workspace = true }
 dreamvm-term        = { path = "../dreamvm-term" }
 dreamvm-error       = { path = "../dreamvm-error" }
 dreamvm-etf         = { path = "../dreamvm-etf" }

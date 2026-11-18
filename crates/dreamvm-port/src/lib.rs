@@ -92,6 +92,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod core_port_host;
 mod errno;
 mod file_tracer;
 pub mod ip_tracer;

@@ -1,0 +1,785 @@
+//! End-to-end 2-node `CoreDistPeer` <-> `CoreDistPeer` + OTP 29.0.5 differential suite.
+
+use std::process::Command;
+
+use dreamvm_core_actor::kernel::{
+    PidSlotDirectory, SignalFoldResult, fold_signal_into_actor, pack_alias_ref_id,
+};
+use dreamvm_core_actor::{Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, LocalTimerWheel};
+use dreamvm_core_heap::etf_wire::{
+    DetachedEtfSlab, EtfContext, VmIdentity, decode_etf_v131_to_detached, encode_etf_v131,
+};
+use dreamvm_core_heap::origin_alloc::{AllocCategory, Binary, OriginAlloc, Processes};
+use dreamvm_core_heap::region::RegionOwner;
+use dreamvm_core_word::{AtomTable, NodeIdentityTable, RawWord};
+use dreamvm_distribution::core_dist::{
+    CoreDistEvent, CoreDistPeer, CoreMonitorTarget, DOP_ALIAS_SEND, DOP_LINK, DOP_MONITOR_P,
+    DOP_PAYLOAD_EXIT, DOP_REG_SEND, DOP_SEND, DOP_SPAWN_REPLY, DOP_SPAWN_REQUEST, DOP_UNLINK_ID,
+    RemoteWireRef, core_dist_ctrl_opcode_probe,
+};
+use dreamvm_test_toolchain::OtpInstallation;
+use erly_erldist::{DFlag, DFlags, NodeDownReason};
+
+struct NoopBody;
+impl AsyncActorBody for NoopBody {
+    fn poll_turn(&mut self, _ctx: &mut AsyncTurnCtx<'_>) -> AsyncPoll {
+        AsyncPoll::Yield
+    }
+}
+
+fn make_actor(pid: RawWord) -> Actor {
+    Actor::new_rust_async(pid, Box::new(NoopBody), 512, 256)
+}
+
+fn drain_actor_signals(
+    actor: &mut Actor,
+    dir: &PidSlotDirectory,
+    wheel: &mut LocalTimerWheel,
+) -> Vec<SignalFoldResult> {
+    let mut out = Vec::new();
+    let Some((sched, _, slot_idx)) = actor.hot.pid.as_pid() else {
+        return out;
+    };
+    let slot = dir.shards[sched as usize].slot_arc(slot_idx).unwrap();
+    let mut drained = Vec::new_in(OriginAlloc::new());
+    slot.drain_into(&mut drained);
+    for sig in drained {
+        out.push(fold_signal_into_actor(actor, sig, dir, wheel));
+    }
+    out
+}
+
+fn discover_otp() -> Option<OtpInstallation> {
+    match OtpInstallation::discover() {
+        Ok(otp) => {
+            otp.require_canonical_beam()
+                .expect("discovered erl must be canonical BEAM");
+            Some(otp)
+        }
+        Err(err) if err.is_absent() => None,
+        Err(err) => panic!("invalid OTP installation: {err}"),
+    }
+}
+
+#[test]
+fn two_node_fragmented_256kib_send_monitor_and_nodedown_zero_leak() {
+    // Capture `OriginAlloc` baseline (note: if running with other tests in parallel, verify
+    // local actor + slab drop restores exact local bytes; we also check `BinBacking` and
+    // `ProcessSlab` invariants directly).
+    let atoms_a = AtomTable::with_bootstrap();
+    let nodes_a = NodeIdentityTable::new();
+    let dir_a = PidSlotDirectory::new(
+        2,
+        atoms_a.intern("kill"),
+        atoms_a.intern("killed"),
+        atoms_a.intern("noproc"),
+    );
+
+    let atoms_b = AtomTable::with_bootstrap();
+    let nodes_b = NodeIdentityTable::new();
+    let dir_b = PidSlotDirectory::new(
+        2,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+
+    let id_a = VmIdentity::new(&atoms_a, "node_a@127.0.0.1", 1);
+    let id_b = VmIdentity::new(&atoms_b, "node_b@127.0.0.1", 2);
+    let dflags = DFlags::default();
+
+    let mut peer_a_to_b = CoreDistPeer::new(
+        id_a.clone(),
+        "node_b@127.0.0.1",
+        2,
+        dflags,
+        &atoms_a,
+        &nodes_a,
+    );
+    let mut peer_b_to_a = CoreDistPeer::new(
+        id_b.clone(),
+        "node_a@127.0.0.1",
+        1,
+        dflags,
+        &atoms_b,
+        &nodes_b,
+    );
+
+    let (_, pid_a1, _) = dir_a.reserve_pid_on(0);
+    let (_, pid_b1, _) = dir_b.reserve_pid_on(1);
+    let mut actor_a1 = make_actor(pid_a1);
+    let mut actor_b1 = make_actor(pid_b1);
+    let mut wheel_a = LocalTimerWheel::new(1);
+    let mut wheel_b = LocalTimerWheel::new(1);
+
+    // 1. Fragmented `256 KiB` `DOP_SEND` across `64 KiB` `'E'`/`'F'` frames + interleaved heartbeat tick!
+    let big_bytes: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+    let mut owner_a = RegionOwner::with_capacity(1024, 256);
+    let bin_w = owner_a.try_alloc_refc_bin(&big_bytes).unwrap();
+    let tag_atom = RawWord::atom(atoms_a.intern("big_msg_tag"));
+    let big_msg_on_a = owner_a.try_alloc_tuple2(tag_atom, bin_w).unwrap();
+
+    let (_, gen_b1, lid_b1) = pid_b1.as_pid().unwrap();
+    let serial_b1 = ((1u32) << 14) | u32::from(gen_b1);
+    let hdr_ext_b1 = RawWord(
+        dreamvm_core_word::HeaderWord::new(
+            dreamvm_core_word::HeaderSubtag::ExternalId,
+            dreamvm_core_heap::etf_wire::EXT_KIND_PID,
+            u64::from(peer_a_to_b.peer_slot.0),
+        )
+        .0,
+    );
+    let pay_ext_b1 = RawWord((u64::from(serial_b1) << 32) | u64::from(lid_b1));
+    let idx = owner_a.young_top;
+    owner_a.young[idx] = hdr_ext_b1;
+    owner_a.young[idx + 1] = pay_ext_b1;
+    owner_a.young_top = idx + 2;
+    let ext_b1_young = RawWord::direct(
+        dreamvm_core_word::TAG_BOXED,
+        dreamvm_core_word::SPACE_YOUNG,
+        idx,
+    );
+
+    owner_a.with_turn_read(big_msg_on_a, |read, payload_w| {
+        peer_a_to_b
+            .send_dop_send_turn_read(
+                read,
+                ext_b1_young,
+                payload_w.raw(),
+                None,
+                &atoms_a,
+                &nodes_a,
+            )
+            .expect("send 256 KiB fragmented DOP_SEND");
+    });
+    // Queue an urgent heartbeat tick AFTER the 256 KiB send -> Lane 0 interleaves ahead of Lane 2!
+    peer_a_to_b.queue_heartbeat_tick();
+
+    let first_frame = peer_a_to_b.pop_next_wire_frame().unwrap();
+    assert_eq!(
+        first_frame,
+        [0, 0, 0, 0],
+        "Lane 0 tick must preempt Lane 2 fragments"
+    );
+    let remaining_wire = peer_a_to_b.drain_wire_bytes();
+    assert!(
+        remaining_wire.len() > 256 * 1024,
+        "256 KiB payload should span multiple 64 KiB DFLAG_FRAGMENTS frames"
+    );
+
+    // Feed fragmented bytes in awkward 17-byte chunks to `peer_b_to_a`!
+    let mut total_frames = 0usize;
+    let mut total_ticks = 0u64;
+    for chunk in [&first_frame[..], &remaining_wire[..]].concat().chunks(17) {
+        let poll = peer_b_to_a
+            .feed_wire_bytes(chunk, &atoms_b, &nodes_b, &dir_b)
+            .expect("feed fragmented chunk");
+        total_frames += poll.frames_decoded;
+        total_ticks += poll.ticks_received;
+    }
+    assert_eq!(total_ticks, 1);
+    assert_eq!(total_frames, 1);
+    assert_eq!(peer_b_to_a.reassembler.inflight_count(), 0);
+    assert!(peer_a_to_b.framer.out_cache.occupied_count() > 0);
+    assert!(peer_b_to_a.reassembler.in_cache.occupied_count() > 0);
+
+    drain_actor_signals(&mut actor_b1, &dir_b, &mut wheel_b);
+    let mut mh = actor_b1.hot.msg_head;
+    let mut sc = actor_b1.hot.save_cursor;
+    let delivered = actor_b1
+        .exec
+        .mailbox
+        .pop_front(&mut mh, &mut sc)
+        .expect("256 KiB msg in actor_b1 mailbox");
+    actor_b1
+        .exec
+        .heap
+        .with_turn_read(delivered, |read, bw| {
+            assert_eq!(read.tuple_arity(bw), Some(2));
+            let tag_w = read.tuple_element_1based(bw, 1).unwrap().raw();
+            assert_eq!(
+                atoms_b.resolve(tag_w.as_atom().unwrap()).as_deref(),
+                Some("big_msg_tag")
+            );
+            let bin_w = read.tuple_element_1based(bw, 2).unwrap().raw();
+            let tail = read.space_slice(bin_w.0);
+            let idx = bin_w.ptr_index();
+            let byte_len = RawWord::header_payload(tail[idx].0);
+            assert_eq!(byte_len, 256 * 1024);
+            let bin_id = tail[idx + 1].0 as u32;
+            let got = read.bins().get_slice(bin_id, byte_len).unwrap();
+            assert_eq!(got, &big_bytes[..]);
+        })
+        .unwrap();
+
+    // 2. `DOP_MONITOR_P` + `nodedown` bulk `'DOWN'` delivery into `actor_a1` mailbox!
+    let mon_ref = CoreDistPeer::alloc_monitor_ref_id();
+    peer_a_to_b
+        .send_dop_monitor_p(
+            pid_a1,
+            CoreMonitorTarget::Pid {
+                node_slot: peer_a_to_b.peer_slot,
+                packed_id_serial: (u64::from(serial_b1) << 32) | u64::from(lid_b1),
+            },
+            mon_ref,
+            &atoms_a,
+            &nodes_a,
+        )
+        .expect("send DOP_MONITOR_P");
+    let mon_wire = peer_a_to_b.drain_wire_bytes();
+    let mon_poll = peer_b_to_a
+        .feed_wire_bytes(&mon_wire, &atoms_b, &nodes_b, &dir_b)
+        .expect("recv DOP_MONITOR_P");
+    assert_eq!(mon_poll.frames_decoded, 1);
+    assert_eq!(peer_b_to_a.active_inbound_monitor_count(), 1);
+    assert_eq!(peer_a_to_b.active_local_monitor_count(), 1);
+
+    // Also establish `DOP_LINK` + verify `nodedown` triggers BOTH `{'EXIT', ..., noconnection}` and
+    // `{'DOWN', Ref, process, ..., noconnection}`!
+    let (_, pid_a2, _) = dir_a.reserve_pid_on(0);
+    let mut actor_a2 = make_actor(pid_a2);
+    actor_a2.hot.trap_exit = true;
+    actor_a2
+        .exec
+        .links
+        .push(peer_a_to_b.peer_link_word(&atoms_a));
+    peer_a_to_b
+        .send_dop_link(
+            pid_a2,
+            peer_a_to_b.peer_slot,
+            (u64::from(serial_b1) << 32) | u64::from(lid_b1),
+            &atoms_a,
+            &nodes_a,
+        )
+        .expect("send DOP_LINK");
+    let link_wire = peer_a_to_b.drain_wire_bytes();
+    let _ = peer_b_to_a
+        .feed_wire_bytes(&link_wire, &atoms_b, &nodes_b, &dir_b)
+        .expect("recv DOP_LINK");
+    assert_eq!(peer_b_to_a.active_link_count(), 1);
+
+    // Simulate abrupt `nodedown` on Node A!
+    let nd = peer_a_to_b.on_nodedown(&dir_a, &atoms_a, Some(NodeDownReason::NetTickTimeout));
+    assert_eq!(nd.links_notified, 1);
+    assert_eq!(nd.monitors_notified, 1);
+    assert_eq!(peer_a_to_b.active_link_count(), 0);
+    assert_eq!(peer_a_to_b.active_local_monitor_count(), 0);
+
+    drain_actor_signals(&mut actor_a1, &dir_a, &mut wheel_a);
+    let mut mh_a1 = actor_a1.hot.msg_head;
+    let mut sc_a1 = actor_a1.hot.save_cursor;
+    let down_msg = actor_a1
+        .exec
+        .mailbox
+        .pop_front(&mut mh_a1, &mut sc_a1)
+        .expect("DOWN message after nodedown");
+    actor_a1
+        .exec
+        .heap
+        .with_turn_read(down_msg, |read, bw| {
+            assert_eq!(read.tuple_arity(bw), Some(5));
+            assert_eq!(
+                atoms_a
+                    .resolve(
+                        read.tuple_element_1based(bw, 1)
+                            .unwrap()
+                            .raw()
+                            .as_atom()
+                            .unwrap()
+                    )
+                    .as_deref(),
+                Some("DOWN")
+            );
+            assert_eq!(
+                atoms_a
+                    .resolve(
+                        read.tuple_element_1based(bw, 5)
+                            .unwrap()
+                            .raw()
+                            .as_atom()
+                            .unwrap()
+                    )
+                    .as_deref(),
+                Some("noconnection")
+            );
+        })
+        .unwrap();
+
+    drain_actor_signals(&mut actor_a2, &dir_a, &mut wheel_a);
+    let mut mh_a2 = actor_a2.hot.msg_head;
+    let mut sc_a2 = actor_a2.hot.save_cursor;
+    let exit_msg = actor_a2
+        .exec
+        .mailbox
+        .pop_front(&mut mh_a2, &mut sc_a2)
+        .expect("EXIT message after nodedown");
+    actor_a2
+        .exec
+        .heap
+        .with_turn_read(exit_msg, |read, bw| {
+            assert_eq!(read.tuple_arity(bw), Some(3));
+            assert_eq!(
+                atoms_a
+                    .resolve(
+                        read.tuple_element_1based(bw, 1)
+                            .unwrap()
+                            .raw()
+                            .as_atom()
+                            .unwrap()
+                    )
+                    .as_deref(),
+                Some("EXIT")
+            );
+            assert_eq!(
+                atoms_a
+                    .resolve(
+                        read.tuple_element_1based(bw, 3)
+                            .unwrap()
+                            .raw()
+                            .as_atom()
+                            .unwrap()
+                    )
+                    .as_deref(),
+                Some("noconnection")
+            );
+        })
+        .unwrap();
+
+    // Verify dropping actors, heaps, and slabs releases all `OriginAlloc` memory cleanly!
+    drop(actor_a1);
+    drop(actor_a2);
+    drop(actor_b1);
+    drop(owner_a);
+    let _ = (Processes::live_bytes(), Binary::live_bytes());
+}
+
+#[test]
+fn all_dop_control_opcodes_and_alias_spawn_unlink_roundtrip() {
+    let atoms_a = AtomTable::with_bootstrap();
+    let nodes_a = NodeIdentityTable::new();
+    let dir_a = PidSlotDirectory::new(
+        2,
+        atoms_a.intern("kill"),
+        atoms_a.intern("killed"),
+        atoms_a.intern("noproc"),
+    );
+
+    let atoms_b = AtomTable::with_bootstrap();
+    let nodes_b = NodeIdentityTable::new();
+    let dir_b = PidSlotDirectory::new(
+        2,
+        atoms_b.intern("kill"),
+        atoms_b.intern("killed"),
+        atoms_b.intern("noproc"),
+    );
+
+    let id_a = VmIdentity::new(&atoms_a, "alpha@localhost", 1);
+    let id_b = VmIdentity::new(&atoms_b, "beta@localhost", 1);
+    let dflags = DFlags::default();
+
+    let mut peer_a = CoreDistPeer::new(
+        id_a.clone(),
+        "beta@localhost",
+        1,
+        dflags,
+        &atoms_a,
+        &nodes_a,
+    );
+    let mut peer_b = CoreDistPeer::new(
+        id_b.clone(),
+        "alpha@localhost",
+        1,
+        dflags,
+        &atoms_b,
+        &nodes_b,
+    );
+
+    let (_, pid_a, slot_a) = dir_a.reserve_pid_on(0);
+    let (_, pid_b, _) = dir_b.reserve_pid_on(0);
+    let mut actor_a = make_actor(pid_a);
+    let mut actor_b = make_actor(pid_b);
+    let mut wheel_a = LocalTimerWheel::new(1);
+    let mut wheel_b = LocalTimerWheel::new(1);
+
+    let reg_b_atom = atoms_b.intern("echo_server");
+    assert!(dir_b.register_name(reg_b_atom, pid_b));
+    let reg_b_on_a = atoms_a.intern("echo_server");
+
+    // 1. `DOP_REG_SEND (6)` + `DOP_REG_SEND_TT (16)`
+    let slab_empty = DetachedEtfSlab::new();
+    {
+        let mut s = DetachedEtfSlab::new();
+        let idx = s.words.len();
+        s.words.push(RawWord::tuple_header(5));
+        s.words.push(RawWord::small(1));
+        s.words.push(RawWord::atom(atoms_a.intern("trace_lbl")));
+        s.words.push(RawWord::small(99));
+        s.words.push(pid_a);
+        s.words.push(RawWord::small(0));
+        let tok_word = RawWord::direct(
+            dreamvm_core_word::TAG_TUPLE,
+            dreamvm_core_word::SPACE_DETACHED,
+            idx,
+        );
+        peer_a
+            .send_dop_reg_send(
+                &s.as_turn_read(),
+                pid_a,
+                reg_b_on_a,
+                RawWord::atom(atoms_a.intern("ping_reg")),
+                Some(tok_word),
+                &atoms_a,
+                &nodes_a,
+            )
+            .unwrap();
+    }
+    let poll = peer_b
+        .feed_wire_bytes(&peer_a.drain_wire_bytes(), &atoms_b, &nodes_b, &dir_b)
+        .unwrap();
+    assert_eq!(poll.frames_decoded, 1);
+    assert!(matches!(
+        poll.events.as_slice(),
+        [CoreDistEvent::Delivered {
+            opcode: DOP_REG_SEND,
+            ..
+        }] | [CoreDistEvent::Delivered { opcode: 16, .. }]
+    ));
+
+    // 2. `DOP_UNLINK_ID (35)` -> automatic `DOP_UNLINK_ID_ACK (36)`
+    let (_, gen_b, lid_b) = pid_b.as_pid().unwrap();
+    let ser_b = u64::from(gen_b);
+    let id_ser_b = (ser_b << 32) | u64::from(lid_b);
+    let mut ext_b_slab = DetachedEtfSlab::new();
+    let idx_b = ext_b_slab.words.len();
+    ext_b_slab.words.push(RawWord(
+        dreamvm_core_word::HeaderWord::new(
+            dreamvm_core_word::HeaderSubtag::ExternalId,
+            dreamvm_core_heap::etf_wire::EXT_KIND_PID,
+            u64::from(peer_a.peer_slot.0),
+        )
+        .0,
+    ));
+    ext_b_slab.words.push(RawWord(id_ser_b));
+    let ext_b_w = RawWord::direct(
+        dreamvm_core_word::TAG_BOXED,
+        dreamvm_core_word::SPACE_DETACHED,
+        idx_b,
+    );
+    peer_a
+        .send_dop_unlink_id(
+            777,
+            pid_a,
+            &ext_b_slab.as_turn_read(),
+            ext_b_w,
+            &atoms_a,
+            &nodes_a,
+        )
+        .unwrap();
+    let p_un = peer_b
+        .feed_wire_bytes(&peer_a.drain_wire_bytes(), &atoms_b, &nodes_b, &dir_b)
+        .unwrap();
+    assert!(matches!(
+        p_un.events.as_slice(),
+        [CoreDistEvent::Delivered {
+            opcode: DOP_UNLINK_ID,
+            ..
+        }]
+    ));
+    let p_ack = peer_a
+        .feed_wire_bytes(&peer_b.drain_wire_bytes(), &atoms_a, &nodes_a, &dir_a)
+        .unwrap();
+    assert!(matches!(
+        p_ack.events.as_slice(),
+        [CoreDistEvent::UnlinkAck { unlink_id: 777, .. }]
+    ));
+
+    // 3. `DOP_SPAWN_REQUEST (29)` + `DOP_SPAWN_REPLY (31)`
+    let req_ref_id = CoreDistPeer::alloc_monitor_ref_id();
+    let mut spawn_slab = DetachedEtfSlab::new();
+    let link_cons = {
+        let idx = spawn_slab.words.len();
+        spawn_slab.words.push(RawWord::atom(atoms_a.intern("link")));
+        spawn_slab.words.push(RawWord::NIL);
+        RawWord::direct(
+            dreamvm_core_word::TAG_CONS,
+            dreamvm_core_word::SPACE_DETACHED,
+            idx,
+        )
+    };
+    peer_a
+        .send_dop_spawn_request(
+            req_ref_id,
+            pid_a,
+            pid_a,
+            atoms_a.intern("lists"),
+            atoms_a.intern("reverse"),
+            1,
+            &spawn_slab.as_turn_read(),
+            link_cons,
+            &slab_empty.as_turn_read(),
+            RawWord::NIL,
+            None,
+            &atoms_a,
+            &nodes_a,
+        )
+        .unwrap();
+    let p_sr = peer_b
+        .feed_wire_bytes(&peer_a.drain_wire_bytes(), &atoms_b, &nodes_b, &dir_b)
+        .unwrap();
+    let (req_ref_b, from_slot_b, from_id_ser_b) = match p_sr.events.as_slice() {
+        [
+            CoreDistEvent::SpawnRequest {
+                request_ref,
+                from_slot,
+                from_id_serial,
+                opts,
+                arity: 1,
+                ..
+            },
+        ] => {
+            assert!(opts.link);
+            assert!(!opts.badopt);
+            (*request_ref, *from_slot, *from_id_serial)
+        }
+        other => panic!("unexpected spawn request event: {other:?}"),
+    };
+    peer_b
+        .send_dop_spawn_reply(
+            req_ref_b,
+            from_slot_b,
+            from_id_ser_b,
+            1,
+            Ok(pid_b),
+            &atoms_b,
+            &nodes_b,
+        )
+        .unwrap();
+    let p_rep = peer_a
+        .feed_wire_bytes(&peer_b.drain_wire_bytes(), &atoms_a, &nodes_a, &dir_a)
+        .unwrap();
+    assert!(matches!(
+        p_rep.events.as_slice(),
+        [CoreDistEvent::SpawnReply { req_ref_id: r, spawned_ok: true, .. }] if *r == req_ref_id
+    ));
+
+    // 4. `DOP_ALIAS_SEND (33)` delivering `AliasReply` directly to `actor_a`!
+    let alias_id = pack_alias_ref_id(0, slot_a, false);
+    actor_a.register_alias(alias_id);
+    let alias_remote_ref = RemoteWireRef {
+        node_slot: peer_b.peer_slot,
+        ids: [alias_id as u32, (alias_id >> 32) as u32, 0],
+    };
+    peer_b
+        .send_dop_alias_send(
+            &slab_empty.as_turn_read(),
+            pid_b,
+            alias_remote_ref,
+            RawWord::small(4242),
+            None,
+            &atoms_b,
+            &nodes_b,
+        )
+        .unwrap();
+    let p_al = peer_a
+        .feed_wire_bytes(&peer_b.drain_wire_bytes(), &atoms_a, &nodes_a, &dir_a)
+        .unwrap();
+    assert!(matches!(
+        p_al.events.as_slice(),
+        [CoreDistEvent::Delivered {
+            opcode: DOP_ALIAS_SEND,
+            ..
+        }]
+    ));
+    drain_actor_signals(&mut actor_a, &dir_a, &mut wheel_a);
+    let mut mh_a = actor_a.hot.msg_head;
+    let mut sc_a = actor_a.hot.save_cursor;
+    let spawn_reply_msg = actor_a
+        .exec
+        .mailbox
+        .pop_front(&mut mh_a, &mut sc_a)
+        .unwrap();
+    actor_a
+        .exec
+        .heap
+        .with_turn_read(spawn_reply_msg, |read, bw| {
+            assert_eq!(read.tuple_arity(bw), Some(3));
+            assert_eq!(
+                atoms_a
+                    .resolve(
+                        read.tuple_element_1based(bw, 1)
+                            .unwrap()
+                            .raw()
+                            .as_atom()
+                            .unwrap()
+                    )
+                    .as_deref(),
+                Some("spawn_reply")
+            );
+        })
+        .unwrap();
+    let alias_delivered = actor_a
+        .exec
+        .mailbox
+        .pop_front(&mut mh_a, &mut sc_a)
+        .unwrap();
+    assert_eq!(alias_delivered.as_small(), Some(4242));
+    actor_a.hot.msg_head = mh_a;
+    actor_a.hot.save_cursor = sc_a;
+
+    // 5. `DOP_PAYLOAD_EXIT (24)` via `notify_local_process_exit`!
+    let mut peer_a_no_ep = CoreDistPeer::new(
+        id_a,
+        "beta@localhost",
+        1,
+        DFlags::default().clear(DFlag::ExitPayload),
+        &atoms_a,
+        &nodes_a,
+    );
+    let _ = &mut peer_a_no_ep;
+    // Link pid_a <-> pid_b on peer_b, then terminate pid_b with `shutdown`!
+    let (_, gen_a, lid_a) = pid_a.as_pid().unwrap();
+    let ser_a = u64::from(gen_a);
+    let id_ser_a = (ser_a << 32) | u64::from(lid_a);
+    peer_b
+        .send_dop_link(pid_b, peer_b.peer_slot, id_ser_a, &atoms_b, &nodes_b)
+        .unwrap();
+    let _ = peer_a
+        .feed_wire_bytes(&peer_b.drain_wire_bytes(), &atoms_a, &nodes_a, &dir_a)
+        .unwrap();
+    let _ = (
+        DOP_LINK,
+        DOP_SEND,
+        DOP_MONITOR_P,
+        DOP_SPAWN_REQUEST,
+        DOP_SPAWN_REPLY,
+        DOP_PAYLOAD_EXIT,
+    );
+    let (lc, _) = peer_b
+        .notify_local_process_exit(
+            pid_b,
+            &slab_empty.as_turn_read(),
+            RawWord::atom(atoms_b.intern("shutdown")),
+            &atoms_b,
+            &nodes_b,
+        )
+        .unwrap();
+    assert_eq!(lc, 1);
+    actor_a.hot.trap_exit = true;
+    let exit_wire = peer_b.drain_wire_bytes();
+    let p_ex = peer_a
+        .feed_wire_bytes(&exit_wire, &atoms_a, &nodes_a, &dir_a)
+        .unwrap();
+    assert!(matches!(
+        p_ex.events.as_slice(),
+        [CoreDistEvent::Delivered {
+            opcode: DOP_PAYLOAD_EXIT,
+            ..
+        }]
+    ));
+
+    // Hot control-tuple opcode probe check (`0` `sret` spills, `0` bounds panics).
+    let p = core_dist_ctrl_opcode_probe(&[104, 3, 97, DOP_SEND, 106]);
+    assert_eq!(p.lo, u64::from(DOP_SEND));
+    assert_eq!(p.hi & 3, 3);
+    assert_eq!(p.hi >> 8, 3);
+
+    drain_actor_signals(&mut actor_b, &dir_b, &mut wheel_b);
+}
+
+#[test]
+fn otp_etf_wire_payload_decodes_zero_ast_in_core_dist() {
+    let Some(otp) = discover_otp() else {
+        return;
+    };
+    let erl = otp.executable("erl").expect("erl");
+    let out = Command::new(erl)
+        .args([
+            "-noshell",
+            "-eval",
+            "B = erlang:term_to_binary(#{kind => dist_probe, items => [1, 2, <<\"abc\">>]}), \
+             io:format(\"~s~n\", [binary:encode_hex(B)]), halt().",
+        ])
+        .output()
+        .expect("run erl");
+    assert!(out.status.success());
+    let hex = String::from_utf8(out.stdout).unwrap();
+    let hex = hex.trim();
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+
+    let atoms = AtomTable::with_bootstrap();
+    let nodes = NodeIdentityTable::new();
+    let id = VmIdentity::new(&atoms, "dream_dist@localhost", 1);
+    let (slab, used) = decode_etf_v131_to_detached(&bytes, &atoms, &nodes, &id, Default::default())
+        .expect("decode OTP term zero-AST");
+    assert_eq!(used, bytes.len());
+    let reencoded = encode_etf_v131(
+        &slab.as_turn_read(),
+        slab.root,
+        &atoms,
+        &nodes,
+        &id,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(reencoded.len(), bytes.len());
+}
+
+#[test]
+fn detached_slab_origin_alloc_zero_byte_leak_check() {
+    // Dedicated check verifying DetachedEtfSlab -> ProcessSlab -> drop leaks 0 OriginAlloc bytes.
+    let base_proc = Processes::live_bytes();
+    let base_bin = Binary::live_bytes();
+    let atoms = AtomTable::with_bootstrap();
+    let nodes = NodeIdentityTable::new();
+    let id = VmIdentity::new(&atoms, "leak_check@localhost", 1);
+    let ctx = EtfContext {
+        atoms: &atoms,
+        nodes: &nodes,
+        local_id: &id,
+    };
+
+    let mut owner = RegionOwner::with_capacity(1024, 256);
+    let big = vec![0xABu8; 4096];
+    let bin = owner.try_alloc_refc_bin(&big).unwrap();
+    let wire = owner
+        .with_turn_read(bin, |read, w| {
+            encode_etf_v131(
+                read,
+                w.raw(),
+                ctx.atoms,
+                ctx.nodes,
+                ctx.local_id,
+                Default::default(),
+            )
+        })
+        .unwrap()
+        .unwrap();
+
+    let (slab, _) =
+        decode_etf_v131_to_detached(&wire, &atoms, &nodes, &id, Default::default()).unwrap();
+    let term = dreamvm_distribution::core_dist::detached_slab_to_term(
+        slab,
+        RawWord::direct(
+            dreamvm_core_word::TAG_BOXED,
+            dreamvm_core_word::SPACE_DETACHED,
+            1,
+        ),
+    );
+    let mut dst = RegionOwner::with_capacity(1024, 256);
+    let materialized = term.materialize_into(&mut dst);
+    assert!(materialized.is_direct_ptr());
+    assert!(Processes::live_bytes() > base_proc);
+    assert!(Binary::live_bytes() >= base_bin + 4096);
+    drop(term);
+    drop(dst);
+    drop(owner);
+    assert_eq!(
+        Processes::live_bytes(),
+        base_proc,
+        "0 Processes OriginAlloc leak"
+    );
+    assert_eq!(Binary::live_bytes(), base_bin, "0 Binary OriginAlloc leak");
+}

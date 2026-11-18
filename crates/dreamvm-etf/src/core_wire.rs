@@ -1,0 +1,1305 @@
+//! Zero-AST `term_to_binary/1,2` and `binary_to_term/1,2` directly over
+//! `dreamvm-core-heap::etf_wire` (`TurnRead` / `HeapMut` / `DetachedEtfSlab`).
+//!
+//! Supports OTP `compressed` (`0..=9` zlib tag `80`), `minor_version` (`1 | 2`),
+//! `deterministic`, `local` (`TAG_LOCAL_EXT` `121`), `safe`, `used`, and strict
+//! `MAX_DECOMPRESSED_ETF_BYTES` zip-bomb protection without allocating any
+//! intermediate `erly_etf::Term` AST.
+
+use dreamvm_core_heap::etf_wire::{
+    DetachedEtfSlab, ETF_VERSION_MAGIC, EXT_KIND_PID, EXT_KIND_PORT, EXT_KIND_REF,
+    EXT_REF_NODE_SLOT_MASK, EtfContext, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts,
+    LocalFunWireMeta, MAX_ETF_CONTAINERS, RawWordSource, ResolveLocalFunFn, ScalarPair,
+    TAG_ATOM_EXT, TAG_ATOM_UTF8_EXT, TAG_BINARY_EXT, TAG_BIT_BINARY_EXT, TAG_EXPORT_EXT,
+    TAG_INTEGER_EXT, TAG_LARGE_BIG_EXT, TAG_LARGE_TUPLE_EXT, TAG_LIST_EXT, TAG_MAP_EXT,
+    TAG_NEW_FLOAT_EXT, TAG_NEW_FUN_EXT, TAG_NEW_PID_EXT, TAG_NEWER_REFERENCE_EXT, TAG_NIL_EXT,
+    TAG_RECORD_EXT, TAG_SMALL_ATOM_UTF8_EXT, TAG_SMALL_BIG_EXT, TAG_SMALL_INTEGER_EXT,
+    TAG_SMALL_TUPLE_EXT, TAG_STRING_EXT, TAG_V4_PORT_EXT, collect_map_pairs_iter,
+    decode_etf_fast_probe, decode_etf_v131_to_detached, decode_etf_v131_to_heap,
+    encode_etf_fast_probe, encode_etf_v131_into, etf_map_key_cmp,
+};
+use dreamvm_core_heap::region::{HeapMut, pack_bytes_le_into_proc_vec};
+use dreamvm_core_word::{
+    AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT,
+    HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE,
+    HeaderWord, NIL_RAW, NodeSlot, RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, TAG_BOXED,
+    TAG_CONS, TAG_TUPLE,
+};
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+
+use crate::SelectedBlockHash;
+
+/// ETF zlib-compressed term wrapper tag (`80`).
+pub const TAG_COMPRESSED: u8 = 80;
+
+/// ETF node-local hash wrapper tag (`121`).
+pub const TAG_LOCAL_EXT: u8 = 121;
+
+/// Default zip-bomb cap on declared and actual decompressed ETF payload size (`64 MiB`).
+pub const MAX_DECOMPRESSED_ETF_BYTES: usize = 64 * 1024 * 1024;
+
+/// Supported OTP `term_to_binary/2` minor versions for the next-gen wire encoder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CoreMinorVersion {
+    /// Legacy minor version 1: latin-1 `ATOM_EXT` when representable, IEEE-754 `NEW_FLOAT_EXT`.
+    V1,
+    /// Modern default minor version 2: UTF-8 atoms and `NEW_FLOAT_EXT`.
+    #[default]
+    V2,
+}
+
+/// Options accepted by [`term_to_binary_with_opts`] (`erlang:term_to_binary/2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoreTermToBinaryOpts {
+    /// Optional zlib compression level (`0..=9`); `None` or `Some(0)` skips zlib framing.
+    pub compressed: Option<u8>,
+    /// ETF atom/float encoding minor version (`1` or `2`).
+    pub minor_version: CoreMinorVersion,
+    /// Sort map keys in deterministic BEAM term order.
+    pub deterministic: bool,
+    /// Wrap the encoded body with `TAG_LOCAL_EXT` (`121`) and a 32-bit block hash.
+    pub local: bool,
+    /// Incarnation seed used for `TAG_LOCAL_EXT` hashing when `local` is `true`.
+    pub local_hash_seed: u32,
+}
+
+/// Options accepted by `binary_to_term/2` (`erlang:binary_to_term/2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoreBinaryToTermOpts {
+    /// Reject unknown atoms and remote node identities (`badarg`).
+    pub safe: bool,
+    /// Return `{Term, BytesUsed}` semantics when requested by the caller.
+    pub used: bool,
+    /// Zip-bomb ceiling enforced on both declared and actual inflated byte counts.
+    pub max_decompressed_bytes: usize,
+    /// Maximum nested container count admitted during decode.
+    pub max_containers: usize,
+    /// Incarnation seed required to validate `TAG_LOCAL_EXT` (`121`), or `None` to reject it.
+    pub local_hash_seed: Option<u32>,
+}
+
+impl Default for CoreBinaryToTermOpts {
+    fn default() -> Self {
+        Self {
+            safe: false,
+            used: false,
+            max_decompressed_bytes: MAX_DECOMPRESSED_ETF_BYTES,
+            max_containers: MAX_ETF_CONTAINERS,
+            local_hash_seed: None,
+        }
+    }
+}
+
+/// Decoded heap term root and exact input byte span consumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoreDecodedTerm {
+    /// Decoded root `RawWord` in the target heap or slab.
+    pub root: RawWord,
+    /// Exact number of bytes consumed from the caller's input slice.
+    pub bytes_consumed: usize,
+}
+
+/// Typed failure surface for [`term_to_binary_with_opts`] and `binary_to_term`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreEtfErr {
+    /// Invalid option value or forbidden option combination (e.g. `deterministic` + `local`).
+    BadOption,
+    /// Malformed term, invalid ETF tag, unknown safe atom, or truncated input.
+    BadArg,
+    /// System limit or zip-bomb decompression cap exceeded.
+    SystemLimit,
+    /// Unknown local atom index referenced during encode.
+    UnknownAtom(u32),
+    /// Unknown remote node slot referenced during encode.
+    UnknownNode(u32),
+    /// Term variant is not supported on the wire (e.g. unresolved closure).
+    UnsupportedTerm,
+    /// Zlib compression or decompression failed.
+    ZlibError,
+}
+
+impl core::fmt::Display for CoreEtfErr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::BadOption => f.write_str("invalid term_to_binary/binary_to_term option"),
+            Self::BadArg => f.write_str("invalid ETF term or malformed wire bytes"),
+            Self::SystemLimit => f.write_str("ETF system or decompression size limit exceeded"),
+            Self::UnknownAtom(id) => write!(f, "unknown atom id {id}"),
+            Self::UnknownNode(slot) => write!(f, "unknown node slot {slot}"),
+            Self::UnsupportedTerm => f.write_str("unsupported term shape for ETF encode"),
+            Self::ZlibError => f.write_str("zlib compression or decompression failed"),
+        }
+    }
+}
+
+impl std::error::Error for CoreEtfErr {}
+
+impl From<EtfEncodeErr> for CoreEtfErr {
+    fn from(err: EtfEncodeErr) -> Self {
+        match err {
+            EtfEncodeErr::BadTerm => Self::BadArg,
+            EtfEncodeErr::UnknownAtom(id) => Self::UnknownAtom(id),
+            EtfEncodeErr::UnknownNode(slot) => Self::UnknownNode(slot),
+            EtfEncodeErr::SystemLimit => Self::SystemLimit,
+            EtfEncodeErr::UnsupportedTerm => Self::UnsupportedTerm,
+        }
+    }
+}
+
+impl From<EtfDecodeErr> for CoreEtfErr {
+    fn from(err: EtfDecodeErr) -> Self {
+        match err {
+            EtfDecodeErr::SystemLimit => Self::SystemLimit,
+            EtfDecodeErr::InvalidVersion(_)
+            | EtfDecodeErr::Truncated
+            | EtfDecodeErr::BadArg
+            | EtfDecodeErr::UnsupportedTag(_)
+            | EtfDecodeErr::UnknownCacheSlot(_)
+            | EtfDecodeErr::BadFraming => Self::BadArg,
+        }
+    }
+}
+
+// ============================================================================
+// 0-`sret`, 0-`panic_bounds_check` Hot Probes
+// ============================================================================
+
+/// Zero-`sret`, zero-bounds-panic fast encoder probe for immediate ETF terms (`Small`, `[]`, `{}`).
+///
+/// Returns `ScalarPair { lo: written_len, hi: 1 }` on hit, `{ lo: 0, hi: 0 }` on miss/overflow.
+#[inline(never)]
+pub fn core_term_to_binary_fast_probe(word: RawWord, out: &mut [u8]) -> ScalarPair {
+    encode_etf_fast_probe(word, out)
+}
+
+/// Zero-`sret`, zero-bounds-panic fast decoder probe for immediate ETF terms (`Small`, `[]`, `{}`).
+///
+/// Returns `ScalarPair { lo: raw_word, hi: bytes_consumed }` on hit, `{ lo: 0, hi: 0 }` on miss.
+#[inline(never)]
+pub fn core_binary_to_term_fast_probe(bytes: &[u8]) -> ScalarPair {
+    decode_etf_fast_probe(bytes)
+}
+
+/// Zero-`sret`, zero-bounds-panic probe for compressed `[131, 80, declared_len: u32 BE, ...]` header.
+///
+/// Returns `ScalarPair { lo: declared_len, hi: 1 }` when valid and `<= max_decompressed`,
+/// `ScalarPair { lo: declared_len, hi: 2 }` when `declared_len > max_decompressed`,
+/// or `ScalarPair { lo: 0, hi: 0 }` when not a complete tag-80 header.
+#[inline(never)]
+pub fn core_compressed_header_probe(bytes: &[u8], max_decompressed: usize) -> ScalarPair {
+    let Some((hdr, _)) = bytes.split_first_chunk::<6>() else {
+        return ScalarPair { lo: 0, hi: 0 };
+    };
+    if hdr[0] != ETF_VERSION_MAGIC || hdr[1] != TAG_COMPRESSED {
+        return ScalarPair { lo: 0, hi: 0 };
+    }
+    let declared = u32::from_be_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]) as usize;
+    if declared > max_decompressed {
+        ScalarPair {
+            lo: declared as u64,
+            hi: 2,
+        }
+    } else {
+        ScalarPair {
+            lo: declared as u64,
+            hi: 1,
+        }
+    }
+}
+
+// ============================================================================
+// `term_to_binary/1,2` (Zero-AST over `RawWordSource`)
+// ============================================================================
+
+/// Encodes `root` from `src` (`TurnRead` or `&HeapMut`) using default OTP options (`minor_version: 2`).
+///
+/// # Errors
+/// Returns [`CoreEtfErr`] if `root` contains invalid terms or exceeds encoding limits.
+pub fn term_to_binary(
+    src: &impl RawWordSource,
+    root: RawWord,
+    ctx: EtfContext<'_>,
+) -> Result<Vec<u8>, CoreEtfErr> {
+    term_to_binary_with_opts(src, root, ctx, CoreTermToBinaryOpts::default())
+}
+
+/// Encodes `root` from `src` (`TurnRead` or `&HeapMut`) with OTP `term_to_binary/2` options.
+///
+/// # Errors
+/// Returns [`CoreEtfErr`] if options are invalid or `root` cannot be encoded.
+pub fn term_to_binary_with_opts(
+    src: &impl RawWordSource,
+    root: RawWord,
+    ctx: EtfContext<'_>,
+    opts: CoreTermToBinaryOpts,
+) -> Result<Vec<u8>, CoreEtfErr> {
+    if let Some(level) = opts.compressed
+        && level > 9
+    {
+        return Err(CoreEtfErr::BadOption);
+    }
+    if opts.deterministic && opts.local {
+        return Err(CoreEtfErr::BadOption);
+    }
+
+    // Reserve prefix `[ETF_VERSION_MAGIC]` or `[ETF_VERSION_MAGIC, TAG_LOCAL_EXT, 0, 0, 0, 0]`.
+    let mut out = Vec::with_capacity(64);
+    let body_start = if opts.local {
+        out.extend_from_slice(&[ETF_VERSION_MAGIC, TAG_LOCAL_EXT, 0, 0, 0, 0]);
+        6usize
+    } else {
+        out.push(ETF_VERSION_MAGIC);
+        1usize
+    };
+
+    match opts.minor_version {
+        CoreMinorVersion::V2 => {
+            if opts.local {
+                // `encode_etf_v131_into` pushes `131` first; overwrite or encode into body tail.
+                let mut tmp = Vec::with_capacity(64);
+                encode_etf_v131_into(
+                    src,
+                    root,
+                    ctx.atoms,
+                    ctx.nodes,
+                    ctx.local_id,
+                    EtfEncodeOpts {
+                        deterministic: opts.deterministic,
+                    },
+                    &mut tmp,
+                )?;
+                let encoded_body = tmp.get(1..).ok_or(CoreEtfErr::BadArg)?;
+                out.extend_from_slice(encoded_body);
+            } else {
+                out.clear();
+                encode_etf_v131_into(
+                    src,
+                    root,
+                    ctx.atoms,
+                    ctx.nodes,
+                    ctx.local_id,
+                    EtfEncodeOpts {
+                        deterministic: opts.deterministic,
+                    },
+                    &mut out,
+                )?;
+            }
+        }
+        CoreMinorVersion::V1 => {
+            encode_term_body_v1(
+                src,
+                root,
+                ctx,
+                EtfEncodeOpts {
+                    deterministic: opts.deterministic,
+                },
+                None,
+                &mut out,
+            )?;
+        }
+    }
+
+    if opts.local {
+        let inner_body = out.get(body_start..).ok_or(CoreEtfErr::BadArg)?;
+        let mut hasher = SelectedBlockHash::new(opts.local_hash_seed, inner_body.len());
+        hasher.push(inner_body);
+        let digest = hasher.finish().ok_or(CoreEtfErr::BadArg)?;
+        if let Some(hash_slot) = out.get_mut(2..6) {
+            hash_slot.copy_from_slice(&digest.to_be_bytes());
+        }
+    }
+
+    match opts.compressed {
+        None | Some(0) => Ok(out),
+        Some(level) => {
+            let full_body = out.get(1..).ok_or(CoreEtfErr::BadArg)?;
+            let body_len = full_body.len();
+            if body_len < 5 {
+                return Ok(out);
+            }
+            let declared_len = u32::try_from(body_len).map_err(|_| CoreEtfErr::SystemLimit)?;
+            let max_compressed = body_len.saturating_sub(5);
+            let mut compressed_buf = vec![0u8; max_compressed];
+            let mut compressor = Compress::new(Compression::new(u32::from(level)), true);
+            let status = compressor.compress(full_body, &mut compressed_buf, FlushCompress::Finish);
+            let total_out = usize::try_from(compressor.total_out()).unwrap_or(usize::MAX);
+            if matches!(status, Ok(Status::StreamEnd)) && total_out <= max_compressed {
+                let mut framed = Vec::with_capacity(6 + total_out);
+                framed.push(ETF_VERSION_MAGIC);
+                framed.push(TAG_COMPRESSED);
+                framed.extend_from_slice(&declared_len.to_be_bytes());
+                if let Some(comp_slice) = compressed_buf.get(..total_out) {
+                    framed.extend_from_slice(comp_slice);
+                }
+                Ok(framed)
+            } else {
+                // Keep uncompressed form if zlib fails to shrink below `body_len - 5`.
+                Ok(out)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// `binary_to_term/1,2` (Zero-AST, Zip-Bomb Protected)
+// ============================================================================
+
+/// Decodes ETF bytes (compressed or uncompressed) directly into `heap` (`HeapMut`) with defaults.
+///
+/// # Errors
+/// Returns [`CoreEtfErr`] if the ETF stream is malformed, exceeds decompression caps, or fails decode validation.
+pub fn binary_to_term_to_heap(
+    bytes: &[u8],
+    heap: &mut HeapMut<'_>,
+    ctx: EtfContext<'_>,
+) -> Result<CoreDecodedTerm, CoreEtfErr> {
+    binary_to_term_to_heap_with_opts(bytes, heap, ctx, CoreBinaryToTermOpts::default())
+}
+
+/// Decodes ETF bytes directly into `heap` (`HeapMut`) under OTP `binary_to_term/2` options.
+///
+/// When `opts.used` is `true`, wraps the decoded term as `{Term, BytesUsed}` on `heap`.
+///
+/// # Errors
+/// Returns [`CoreEtfErr`] if the ETF stream is malformed, violates `safe`/`used` rules, or exceeds decompression caps.
+pub fn binary_to_term_to_heap_with_opts(
+    bytes: &[u8],
+    heap: &mut HeapMut<'_>,
+    ctx: EtfContext<'_>,
+    opts: CoreBinaryToTermOpts,
+) -> Result<CoreDecodedTerm, CoreEtfErr> {
+    let decoded = decode_core_dispatch(bytes, opts, |v131_bytes, decode_opts| {
+        let res = decode_etf_v131_to_heap(
+            v131_bytes,
+            heap,
+            ctx.atoms,
+            ctx.nodes,
+            ctx.local_id,
+            decode_opts,
+        )?;
+        Ok(CoreDecodedTerm {
+            root: res.root,
+            bytes_consumed: res.bytes_consumed,
+        })
+    })?;
+
+    if opts.used {
+        let used_i64 =
+            i64::try_from(decoded.bytes_consumed).map_err(|_| CoreEtfErr::SystemLimit)?;
+        let used_word = RawWord::try_from_i64(used_i64).ok_or(CoreEtfErr::SystemLimit)?;
+        let tup = heap.alloc_tuple2(decoded.root, used_word);
+        Ok(CoreDecodedTerm {
+            root: tup,
+            bytes_consumed: decoded.bytes_consumed,
+        })
+    } else {
+        Ok(decoded)
+    }
+}
+
+/// Decodes ETF bytes (compressed or uncompressed) directly into a fresh `DetachedEtfSlab`.
+///
+/// # Errors
+/// Returns [`CoreEtfErr`] if the ETF stream is malformed or exceeds decompression caps.
+pub fn binary_to_term_to_detached(
+    bytes: &[u8],
+    ctx: EtfContext<'_>,
+) -> Result<(DetachedEtfSlab, usize), CoreEtfErr> {
+    binary_to_term_to_detached_with_opts(bytes, ctx, CoreBinaryToTermOpts::default())
+}
+
+/// Decodes ETF bytes directly into a fresh `DetachedEtfSlab` under OTP `binary_to_term/2` options.
+///
+/// When `opts.used` is `true`, sets `slab.root` to `{Term, BytesUsed}`.
+///
+/// # Errors
+/// Returns [`CoreEtfErr`] if the ETF stream is malformed, violates `safe`/`used` rules, or exceeds decompression caps.
+pub fn binary_to_term_to_detached_with_opts(
+    bytes: &[u8],
+    ctx: EtfContext<'_>,
+    opts: CoreBinaryToTermOpts,
+) -> Result<(DetachedEtfSlab, usize), CoreEtfErr> {
+    let mut slab_out: Option<DetachedEtfSlab> = None;
+    let decoded = decode_core_dispatch(bytes, opts, |v131_bytes, decode_opts| {
+        let (slab, used) = decode_etf_v131_to_detached(
+            v131_bytes,
+            ctx.atoms,
+            ctx.nodes,
+            ctx.local_id,
+            decode_opts,
+        )?;
+        let root = slab.root;
+        slab_out = Some(slab);
+        Ok(CoreDecodedTerm {
+            root,
+            bytes_consumed: used,
+        })
+    })?;
+
+    let mut slab = slab_out.ok_or(CoreEtfErr::BadArg)?;
+    if opts.used {
+        let used_i64 =
+            i64::try_from(decoded.bytes_consumed).map_err(|_| CoreEtfErr::SystemLimit)?;
+        let used_word = RawWord::try_from_i64(used_i64).ok_or(CoreEtfErr::SystemLimit)?;
+        let idx = slab.words.len();
+        slab.words.push(RawWord::tuple_header(2));
+        slab.words.push(decoded.root);
+        slab.words.push(used_word);
+        slab.root = RawWord::direct(TAG_TUPLE, SPACE_DETACHED, idx);
+    }
+    Ok((slab, decoded.bytes_consumed))
+}
+
+fn decode_core_dispatch(
+    bytes: &[u8],
+    opts: CoreBinaryToTermOpts,
+    mut decode_v131: impl FnMut(&[u8], EtfDecodeOpts) -> Result<CoreDecodedTerm, CoreEtfErr>,
+) -> Result<CoreDecodedTerm, CoreEtfErr> {
+    let Some((&ver, rest)) = bytes.split_first() else {
+        return Err(CoreEtfErr::BadArg);
+    };
+    if ver != ETF_VERSION_MAGIC {
+        return Err(CoreEtfErr::BadArg);
+    }
+    let Some(&tag) = rest.first() else {
+        return Err(CoreEtfErr::BadArg);
+    };
+
+    let decode_opts = EtfDecodeOpts {
+        safe: opts.safe,
+        used: opts.used,
+        max_bytes: opts.max_decompressed_bytes,
+        max_containers: opts.max_containers,
+    };
+
+    if tag == TAG_COMPRESSED {
+        let Some((len_bytes, zlib_stream)) = rest.get(1..).and_then(|s| s.split_first_chunk::<4>())
+        else {
+            return Err(CoreEtfErr::BadArg);
+        };
+        let declared_len = u32::from_be_bytes(*len_bytes) as usize;
+        if declared_len > opts.max_decompressed_bytes {
+            return Err(CoreEtfErr::SystemLimit);
+        }
+        let (inflated_v131, compressed_used) =
+            decompress_etf_body_bounded(zlib_stream, declared_len, opts.max_decompressed_bytes)?;
+        let total_consumed = 6usize.saturating_add(compressed_used);
+        let body = inflated_v131.get(1..).ok_or(CoreEtfErr::BadArg)?;
+
+        if body.first() == Some(&TAG_LOCAL_EXT) {
+            let decoded =
+                decode_local_ext_body(body, opts.local_hash_seed, decode_opts, &mut decode_v131)?;
+            if decoded.bytes_consumed != body.len() {
+                return Err(CoreEtfErr::BadArg);
+            }
+            return Ok(CoreDecodedTerm {
+                root: decoded.root,
+                bytes_consumed: total_consumed,
+            });
+        }
+
+        let decoded = decode_v131(&inflated_v131, decode_opts)?;
+        if decoded.bytes_consumed != inflated_v131.len() {
+            return Err(CoreEtfErr::BadArg);
+        }
+        return Ok(CoreDecodedTerm {
+            root: decoded.root,
+            bytes_consumed: total_consumed,
+        });
+    }
+
+    if tag == TAG_LOCAL_EXT {
+        let decoded =
+            decode_local_ext_body(rest, opts.local_hash_seed, decode_opts, &mut decode_v131)?;
+        return Ok(CoreDecodedTerm {
+            root: decoded.root,
+            bytes_consumed: 1usize.saturating_add(decoded.bytes_consumed),
+        });
+    }
+
+    decode_v131(bytes, decode_opts)
+}
+
+fn decode_local_ext_body(
+    local_body: &[u8],
+    local_hash_seed: Option<u32>,
+    decode_opts: EtfDecodeOpts,
+    decode_v131: &mut impl FnMut(&[u8], EtfDecodeOpts) -> Result<CoreDecodedTerm, CoreEtfErr>,
+) -> Result<CoreDecodedTerm, CoreEtfErr> {
+    let seed = local_hash_seed.ok_or(CoreEtfErr::BadArg)?;
+    let Some((hdr, inner)) = local_body.split_first_chunk::<5>() else {
+        return Err(CoreEtfErr::BadArg);
+    };
+    if hdr[0] != TAG_LOCAL_EXT {
+        return Err(CoreEtfErr::BadArg);
+    }
+    let expected_hash = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+    let mut wrapped = Vec::with_capacity(1 + inner.len());
+    wrapped.push(ETF_VERSION_MAGIC);
+    wrapped.extend_from_slice(inner);
+    let decoded = decode_v131(&wrapped, decode_opts)?;
+    let used_inner = decoded.bytes_consumed.saturating_sub(1);
+    let actual_slice = inner.get(..used_inner).ok_or(CoreEtfErr::BadArg)?;
+    let mut hasher = SelectedBlockHash::new(seed, actual_slice.len());
+    hasher.push(actual_slice);
+    let actual_hash = hasher.finish().ok_or(CoreEtfErr::BadArg)?;
+    if actual_hash != expected_hash {
+        return Err(CoreEtfErr::BadArg);
+    }
+    Ok(CoreDecodedTerm {
+        root: decoded.root,
+        bytes_consumed: 5usize.saturating_add(used_inner),
+    })
+}
+
+/// Decompresses zlib `stream` into `[ETF_VERSION_MAGIC, body...]` while strictly enforcing
+/// `max_decompressed` and `declared_len` on every inflate step (zip-bomb protection).
+fn decompress_etf_body_bounded(
+    stream: &[u8],
+    declared_len: usize,
+    max_decompressed: usize,
+) -> Result<(Vec<u8>, usize), CoreEtfErr> {
+    if declared_len == 0 || declared_len > max_decompressed {
+        return Err(CoreEtfErr::SystemLimit);
+    }
+    // Prepend `ETF_VERSION_MAGIC` at byte 0 so callers decode zero-copy with `decode_etf_v131_*`.
+    let initial_cap = declared_len.min(64 * 1024).saturating_add(1);
+    let mut out = Vec::with_capacity(initial_cap);
+    out.push(ETF_VERSION_MAGIC);
+
+    let mut inflater = Decompress::new(true);
+    let mut scratch = [0u8; 16 * 1024];
+
+    loop {
+        let in_pos = usize::try_from(inflater.total_in()).map_err(|_| CoreEtfErr::SystemLimit)?;
+        let remaining_in = stream.get(in_pos..).unwrap_or(&[]);
+        let before_in = inflater.total_in();
+        let before_out = inflater.total_out();
+        let status = inflater
+            .decompress(remaining_in, &mut scratch, FlushDecompress::None)
+            .map_err(|_| CoreEtfErr::ZlibError)?;
+        let produced = usize::try_from(inflater.total_out() - before_out)
+            .map_err(|_| CoreEtfErr::SystemLimit)?;
+        let consumed = usize::try_from(inflater.total_in() - before_in)
+            .map_err(|_| CoreEtfErr::SystemLimit)?;
+
+        let total_produced =
+            usize::try_from(inflater.total_out()).map_err(|_| CoreEtfErr::SystemLimit)?;
+        if total_produced > max_decompressed || total_produced > declared_len {
+            return Err(CoreEtfErr::SystemLimit);
+        }
+        if let Some(chunk) = scratch.get(..produced) {
+            out.extend_from_slice(chunk);
+        } else {
+            return Err(CoreEtfErr::ZlibError);
+        }
+
+        if status == Status::StreamEnd {
+            if out.len() != 1 + declared_len {
+                return Err(CoreEtfErr::BadArg);
+            }
+            let total_in =
+                usize::try_from(inflater.total_in()).map_err(|_| CoreEtfErr::SystemLimit)?;
+            return Ok((out, total_in));
+        }
+
+        if consumed == 0 && produced == 0 {
+            return Err(CoreEtfErr::BadArg);
+        }
+    }
+}
+
+// ============================================================================
+// Iterative Zero-AST `minor_version: 1` Encoder (`RawWordSource` -> `Vec<u8>`)
+// ============================================================================
+
+enum V1EncodeWork {
+    Term(RawWord),
+    ListSpine(RawWord),
+    TupleElems {
+        tuple_word: RawWord,
+        next: usize,
+        arity: usize,
+    },
+    MapPairs {
+        pairs: Vec<(RawWord, RawWord)>,
+        next: usize,
+    },
+    PatchNewFunSize {
+        size_offset: usize,
+    },
+}
+
+#[inline]
+fn is_cons_like(w: RawWord) -> bool {
+    w.tag() == TAG_CONS || matches!(w.as_overflow_ref(), Some((TAG_CONS, _)))
+}
+
+#[inline]
+fn is_tuple_like(w: RawWord) -> bool {
+    w.tag() == TAG_TUPLE || matches!(w.as_overflow_ref(), Some((TAG_TUPLE, _)))
+}
+
+#[inline]
+fn is_boxed_like(w: RawWord) -> bool {
+    w.tag() == TAG_BOXED || matches!(w.as_overflow_ref(), Some((TAG_BOXED, _)))
+}
+
+fn encode_term_body_v1(
+    src: &impl RawWordSource,
+    root: RawWord,
+    ctx: EtfContext<'_>,
+    opts: EtfEncodeOpts,
+    resolve_fun: Option<ResolveLocalFunFn<'_>>,
+    out: &mut Vec<u8>,
+) -> Result<(), CoreEtfErr> {
+    let mut stack = vec![V1EncodeWork::Term(root)];
+
+    while let Some(work) = stack.pop() {
+        match work {
+            V1EncodeWork::ListSpine(cur) => {
+                if is_cons_like(cur) {
+                    let pair = src
+                        .read_tail(cur, TAG_CONS)
+                        .and_then(|s| s.get(..2))
+                        .ok_or(CoreEtfErr::BadArg)?;
+                    stack.push(V1EncodeWork::ListSpine(pair[1]));
+                    stack.push(V1EncodeWork::Term(pair[0]));
+                } else if cur.0 == NIL_RAW {
+                    out.push(TAG_NIL_EXT);
+                } else {
+                    stack.push(V1EncodeWork::Term(cur));
+                }
+            }
+            V1EncodeWork::TupleElems {
+                tuple_word,
+                next,
+                arity,
+            } => {
+                let tail = src
+                    .read_tail(tuple_word, TAG_TUPLE)
+                    .ok_or(CoreEtfErr::BadArg)?;
+                let elems = tail.get(1..1 + arity).ok_or(CoreEtfErr::BadArg)?;
+                let elem = *elems.get(next).ok_or(CoreEtfErr::BadArg)?;
+                if next + 1 < arity {
+                    stack.push(V1EncodeWork::TupleElems {
+                        tuple_word,
+                        next: next + 1,
+                        arity,
+                    });
+                }
+                stack.push(V1EncodeWork::Term(elem));
+            }
+            V1EncodeWork::MapPairs { pairs, next } => {
+                let &(k, v) = pairs.get(next).ok_or(CoreEtfErr::BadArg)?;
+                if next + 1 < pairs.len() {
+                    stack.push(V1EncodeWork::MapPairs {
+                        pairs,
+                        next: next + 1,
+                    });
+                }
+                stack.push(V1EncodeWork::Term(v));
+                stack.push(V1EncodeWork::Term(k));
+            }
+            V1EncodeWork::PatchNewFunSize { size_offset } => {
+                let byte_len = out
+                    .len()
+                    .checked_sub(size_offset)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or(CoreEtfErr::SystemLimit)?;
+                let dst = out
+                    .get_mut(size_offset..size_offset + 4)
+                    .ok_or(CoreEtfErr::BadArg)?;
+                dst.copy_from_slice(&byte_len.to_be_bytes());
+            }
+            V1EncodeWork::Term(w) => {
+                if let Some(v) = w.as_small() {
+                    encode_small_i64_v1(v, out);
+                    continue;
+                }
+                if w.0 == NIL_RAW {
+                    out.push(TAG_NIL_EXT);
+                    continue;
+                }
+                if w.0 == EMPTY_TUPLE_RAW {
+                    out.push(TAG_SMALL_TUPLE_EXT);
+                    out.push(0);
+                    continue;
+                }
+                if let Some(atom_id) = w.as_atom() {
+                    encode_atom_v1_id(atom_id, ctx.atoms, out)?;
+                    continue;
+                }
+                if let Some((sched_home, generation, local_pid_id)) = w.as_pid() {
+                    out.push(TAG_NEW_PID_EXT);
+                    encode_atom_v1_str(&ctx.local_id.node_name, out)?;
+                    let serial =
+                        ((u32::from(sched_home) & 0x3FF) << 14) | (u32::from(generation) & 0x3FFF);
+                    out.extend_from_slice(&local_pid_id.to_be_bytes());
+                    out.extend_from_slice(&serial.to_be_bytes());
+                    out.extend_from_slice(&ctx.local_id.creation.to_be_bytes());
+                    continue;
+                }
+                if let Some((local_port_id, generation)) = w.as_port() {
+                    out.push(TAG_V4_PORT_EXT);
+                    encode_atom_v1_str(&ctx.local_id.node_name, out)?;
+                    let port_id_u64 =
+                        (u64::from(generation & 0x3FFF) << 32) | u64::from(local_port_id);
+                    out.extend_from_slice(&port_id_u64.to_be_bytes());
+                    out.extend_from_slice(&ctx.local_id.creation.to_be_bytes());
+                    continue;
+                }
+                if is_cons_like(w) {
+                    if let Some(str_bytes) = try_collect_string_bytes_v1(src, w) {
+                        out.push(TAG_STRING_EXT);
+                        out.extend_from_slice(&(str_bytes.len() as u16).to_be_bytes());
+                        out.extend_from_slice(&str_bytes);
+                        continue;
+                    }
+                    let len = count_cons_len_v1(src, w)?;
+                    out.push(TAG_LIST_EXT);
+                    out.extend_from_slice(&len.to_be_bytes());
+                    stack.push(V1EncodeWork::ListSpine(w));
+                    continue;
+                }
+                if is_tuple_like(w) {
+                    let tail = src.read_tail(w, TAG_TUPLE).ok_or(CoreEtfErr::BadArg)?;
+                    let hdr = tail.first().ok_or(CoreEtfErr::BadArg)?.0;
+                    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+                        return Err(CoreEtfErr::BadArg);
+                    }
+                    let arity = RawWord::header_payload(hdr);
+                    if arity == 0 {
+                        out.push(TAG_SMALL_TUPLE_EXT);
+                        out.push(0);
+                    } else {
+                        if let Ok(a8) = u8::try_from(arity) {
+                            out.push(TAG_SMALL_TUPLE_EXT);
+                            out.push(a8);
+                        } else if let Ok(a32) = u32::try_from(arity) {
+                            out.push(TAG_LARGE_TUPLE_EXT);
+                            out.extend_from_slice(&a32.to_be_bytes());
+                        } else {
+                            return Err(CoreEtfErr::SystemLimit);
+                        }
+                        if tail.get(1..1 + arity).is_none() {
+                            return Err(CoreEtfErr::BadArg);
+                        }
+                        stack.push(V1EncodeWork::TupleElems {
+                            tuple_word: w,
+                            next: 0,
+                            arity,
+                        });
+                    }
+                    continue;
+                }
+                if is_boxed_like(w) {
+                    let tail = src.read_tail(w, TAG_BOXED).ok_or(CoreEtfErr::BadArg)?;
+                    let hdr = tail.first().ok_or(CoreEtfErr::BadArg)?.0;
+                    match hdr & HDR_SUBTAG_MASK {
+                        HDR_FLOAT => {
+                            let bits = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
+                            if !f64::from_bits(bits).is_finite() {
+                                return Err(CoreEtfErr::BadArg);
+                            }
+                            out.push(TAG_NEW_FLOAT_EXT);
+                            out.extend_from_slice(&bits.to_be_bytes());
+                        }
+                        HDR_BIG_INT => {
+                            let limb_count = RawWord::header_payload(hdr);
+                            let is_neg = ((hdr >> 7) & 1) != 0;
+                            let limbs = tail.get(1..1 + limb_count).ok_or(CoreEtfErr::BadArg)?;
+                            encode_bigint_v1(is_neg, limbs, out)?;
+                        }
+                        HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => {
+                            encode_bitstring_v1(src, w, out)?;
+                        }
+                        HDR_FLATMAP | HDR_HAMT_NODE => {
+                            let mut pairs =
+                                collect_map_pairs_iter(src, w).ok_or(CoreEtfErr::BadArg)?;
+                            let len32 =
+                                u32::try_from(pairs.len()).map_err(|_| CoreEtfErr::SystemLimit)?;
+                            if opts.deterministic && pairs.len() > 1 {
+                                pairs.sort_by(|(ka, _), (kb, _)| {
+                                    etf_map_key_cmp(src, Some(ctx.atoms), *ka, *kb)
+                                });
+                            }
+                            out.push(TAG_MAP_EXT);
+                            out.extend_from_slice(&len32.to_be_bytes());
+                            if !pairs.is_empty() {
+                                stack.push(V1EncodeWork::MapPairs { pairs, next: 0 });
+                            }
+                        }
+                        HDR_LOCAL_REF => {
+                            let word1 = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
+                            let id0 = word1 as u32;
+                            let id1 = (word1 >> 32) as u32;
+                            let id2 = RawWord::header_payload(hdr) as u32;
+                            out.push(TAG_NEWER_REFERENCE_EXT);
+                            out.extend_from_slice(&3u16.to_be_bytes());
+                            encode_atom_v1_str(&ctx.local_id.node_name, out)?;
+                            out.extend_from_slice(&ctx.local_id.creation.to_be_bytes());
+                            out.extend_from_slice(&id0.to_be_bytes());
+                            out.extend_from_slice(&id1.to_be_bytes());
+                            out.extend_from_slice(&id2.to_be_bytes());
+                        }
+                        HDR_EXTERNAL_ID => {
+                            let kind = HeaderWord(hdr).flags() & 0b11;
+                            let word1 = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
+                            let payload = RawWord::header_payload(hdr) as u64;
+                            match kind {
+                                EXT_KIND_PID => {
+                                    let slot = NodeSlot(payload as u32);
+                                    let (node_name, creation) = ctx
+                                        .nodes
+                                        .resolve(slot)
+                                        .ok_or(CoreEtfErr::UnknownNode(slot.0))?;
+                                    out.push(TAG_NEW_PID_EXT);
+                                    encode_atom_v1_str(&node_name, out)?;
+                                    out.extend_from_slice(&(word1 as u32).to_be_bytes());
+                                    out.extend_from_slice(&((word1 >> 32) as u32).to_be_bytes());
+                                    out.extend_from_slice(&creation.to_be_bytes());
+                                }
+                                EXT_KIND_PORT => {
+                                    let slot = NodeSlot(payload as u32);
+                                    let (node_name, creation) = ctx
+                                        .nodes
+                                        .resolve(slot)
+                                        .ok_or(CoreEtfErr::UnknownNode(slot.0))?;
+                                    out.push(TAG_V4_PORT_EXT);
+                                    encode_atom_v1_str(&node_name, out)?;
+                                    out.extend_from_slice(&word1.to_be_bytes());
+                                    out.extend_from_slice(&creation.to_be_bytes());
+                                }
+                                EXT_KIND_REF => {
+                                    let slot = NodeSlot((payload & EXT_REF_NODE_SLOT_MASK) as u32);
+                                    let (node_name, creation) = ctx
+                                        .nodes
+                                        .resolve(slot)
+                                        .ok_or(CoreEtfErr::UnknownNode(slot.0))?;
+                                    let id0 = word1 as u32;
+                                    let id1 = (word1 >> 32) as u32;
+                                    let id2 = (payload >> 17) as u32;
+                                    out.push(TAG_NEWER_REFERENCE_EXT);
+                                    out.extend_from_slice(&3u16.to_be_bytes());
+                                    encode_atom_v1_str(&node_name, out)?;
+                                    out.extend_from_slice(&creation.to_be_bytes());
+                                    out.extend_from_slice(&id0.to_be_bytes());
+                                    out.extend_from_slice(&id1.to_be_bytes());
+                                    out.extend_from_slice(&id2.to_be_bytes());
+                                }
+                                _ => return Err(CoreEtfErr::BadArg),
+                            }
+                        }
+                        HDR_CLOSURE => {
+                            let flags = ((hdr >> 7) & 0xFF) as u8;
+                            let payload = RawWord::header_payload(hdr);
+                            let packed = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
+                            if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
+                                let arity_w = tail.get(2).ok_or(CoreEtfErr::BadArg)?;
+                                let arity = arity_w
+                                    .as_small()
+                                    .and_then(|v| u8::try_from(v).ok())
+                                    .ok_or(CoreEtfErr::BadArg)?;
+                                out.push(TAG_EXPORT_EXT);
+                                encode_atom_v1_id((packed >> 32) as u32, ctx.atoms, out)?;
+                                encode_atom_v1_id(packed as u32, ctx.atoms, out)?;
+                                out.push(TAG_SMALL_INTEGER_EXT);
+                                out.push(arity);
+                            } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
+                                if payload < 4 {
+                                    return Err(CoreEtfErr::BadArg);
+                                }
+                                let env_len = payload - 4;
+                                let index = (packed >> 32) as u32;
+                                let m_atom = packed as u32;
+                                let meta0 = tail
+                                    .get(2)
+                                    .and_then(|w| w.as_small())
+                                    .ok_or(CoreEtfErr::BadArg)?;
+                                let arity = ((meta0 >> 32) & 0xFF) as u8;
+                                let old_index = (meta0 as u32) as i32;
+                                let old_uniq = tail
+                                    .get(3)
+                                    .and_then(|w| w.as_small())
+                                    .ok_or(CoreEtfErr::BadArg)?
+                                    as i32;
+                                let uniq_w = *tail.get(4).ok_or(CoreEtfErr::BadArg)?;
+                                let uniq = read_exact_16_bytes(src, uniq_w)?;
+                                let creator_w = *tail.get(5).ok_or(CoreEtfErr::BadArg)?;
+                                let free_vars: Vec<RawWord> =
+                                    tail.get(6..6 + env_len).ok_or(CoreEtfErr::BadArg)?.to_vec();
+                                out.push(TAG_NEW_FUN_EXT);
+                                let size_offset = out.len();
+                                out.extend_from_slice(&[0u8; 4]);
+                                out.push(arity);
+                                out.extend_from_slice(&uniq);
+                                out.extend_from_slice(&index.to_be_bytes());
+                                out.extend_from_slice(&(env_len as u32).to_be_bytes());
+                                encode_atom_v1_id(m_atom, ctx.atoms, out)?;
+                                encode_small_i64_v1(i64::from(old_index), out);
+                                encode_small_i64_v1(i64::from(old_uniq), out);
+                                stack.push(V1EncodeWork::PatchNewFunSize { size_offset });
+                                for &fv in free_vars.iter().rev() {
+                                    stack.push(V1EncodeWork::Term(fv));
+                                }
+                                stack.push(V1EncodeWork::Term(creator_w));
+                            } else {
+                                let meta: LocalFunWireMeta = resolve_fun
+                                    .and_then(|f| f(flags, packed))
+                                    .ok_or(CoreEtfErr::UnsupportedTerm)?;
+                                let free_vars: Vec<RawWord> =
+                                    tail.get(2..2 + payload).ok_or(CoreEtfErr::BadArg)?.to_vec();
+                                out.push(TAG_NEW_FUN_EXT);
+                                let size_offset = out.len();
+                                out.extend_from_slice(&[0u8; 4]);
+                                out.push(meta.arity);
+                                out.extend_from_slice(&meta.uniq);
+                                out.extend_from_slice(&meta.index.to_be_bytes());
+                                out.extend_from_slice(&(free_vars.len() as u32).to_be_bytes());
+                                encode_atom_v1_id(meta.mod_atom, ctx.atoms, out)?;
+                                encode_small_i64_v1(i64::from(meta.old_index), out);
+                                encode_small_i64_v1(i64::from(meta.old_uniq), out);
+                                stack.push(V1EncodeWork::PatchNewFunSize { size_offset });
+                                for &fv in free_vars.iter().rev() {
+                                    stack.push(V1EncodeWork::Term(fv));
+                                }
+                                stack.push(V1EncodeWork::Term(meta.creator_pid));
+                            }
+                        }
+                        HDR_NATIVE_REC => {
+                            let len = RawWord::header_payload(hdr);
+                            let field_count_u32 =
+                                u32::try_from(len).map_err(|_| CoreEtfErr::SystemLimit)?;
+                            let is_exp = RawWord::native_rec_is_exported(hdr);
+                            let packed = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0;
+                            let m_atom = (packed >> 32) as u32;
+                            let n_atom = packed as u32;
+                            let kt_w = *tail.get(2).ok_or(CoreEtfErr::BadArg)?;
+                            let vals: Vec<RawWord> =
+                                tail.get(3..3 + len).ok_or(CoreEtfErr::BadArg)?.to_vec();
+                            let field_atoms: Vec<u32> = if len == 0 {
+                                Vec::new()
+                            } else {
+                                let kt_tail =
+                                    src.read_tail(kt_w, TAG_BOXED).ok_or(CoreEtfErr::BadArg)?;
+                                let raw_keys = kt_tail.get(1..1 + len).ok_or(CoreEtfErr::BadArg)?;
+                                let mut atoms_out = Vec::with_capacity(len);
+                                for kw in raw_keys {
+                                    atoms_out.push(kw.as_atom().ok_or(CoreEtfErr::BadArg)?);
+                                }
+                                atoms_out
+                            };
+                            out.push(TAG_RECORD_EXT);
+                            out.extend_from_slice(&field_count_u32.to_be_bytes());
+                            out.push(u8::from(is_exp));
+                            encode_atom_v1_id(m_atom, ctx.atoms, out)?;
+                            encode_atom_v1_id(n_atom, ctx.atoms, out)?;
+                            for fa in field_atoms {
+                                encode_atom_v1_id(fa, ctx.atoms, out)?;
+                            }
+                            for &v in vals.iter().rev() {
+                                stack.push(V1EncodeWork::Term(v));
+                            }
+                        }
+                        _ => return Err(CoreEtfErr::UnsupportedTerm),
+                    }
+                    continue;
+                }
+                return Err(CoreEtfErr::BadArg);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_atom_v1_id(atom_id: u32, atoms: &AtomTable, out: &mut Vec<u8>) -> Result<(), CoreEtfErr> {
+    let text = atoms
+        .resolve(atom_id)
+        .ok_or(CoreEtfErr::UnknownAtom(atom_id))?;
+    encode_atom_v1_str(&text, out)
+}
+
+fn encode_atom_v1_str(s: &str, out: &mut Vec<u8>) -> Result<(), CoreEtfErr> {
+    let start = out.len();
+    out.push(TAG_ATOM_EXT);
+    out.extend_from_slice(&[0u8, 0u8]);
+    let mut latin1_len = 0u16;
+    for c in s.chars() {
+        if (c as u32) > 0xFF || latin1_len == 255 {
+            out.truncate(start);
+            let bytes = s.as_bytes();
+            if let Ok(len8) = u8::try_from(bytes.len()) {
+                out.push(TAG_SMALL_ATOM_UTF8_EXT);
+                out.push(len8);
+            } else if let Ok(len16) = u16::try_from(bytes.len()) {
+                out.push(TAG_ATOM_UTF8_EXT);
+                out.extend_from_slice(&len16.to_be_bytes());
+            } else {
+                return Err(CoreEtfErr::SystemLimit);
+            }
+            out.extend_from_slice(bytes);
+            return Ok(());
+        }
+        out.push(c as u8);
+        latin1_len += 1;
+    }
+    if let Some(len_slot) = out.get_mut(start + 1..start + 3) {
+        len_slot.copy_from_slice(&latin1_len.to_be_bytes());
+    }
+    Ok(())
+}
+
+#[inline]
+fn encode_small_i64_v1(v: i64, out: &mut Vec<u8>) {
+    if (0..=255).contains(&v) {
+        out.push(TAG_SMALL_INTEGER_EXT);
+        out.push(v as u8);
+    } else if let Ok(v32) = i32::try_from(v) {
+        out.push(TAG_INTEGER_EXT);
+        out.extend_from_slice(&v32.to_be_bytes());
+    } else {
+        let mag = v.unsigned_abs();
+        let le = mag.to_le_bytes();
+        let n_bytes = (8 - (mag.leading_zeros() / 8)) as usize;
+        out.push(TAG_SMALL_BIG_EXT);
+        out.push(n_bytes as u8);
+        out.push(u8::from(v < 0));
+        if let Some(slice) = le.get(..n_bytes) {
+            out.extend_from_slice(slice);
+        }
+    }
+}
+
+fn encode_bigint_v1(is_neg: bool, limbs: &[RawWord], out: &mut Vec<u8>) -> Result<(), CoreEtfErr> {
+    let mut active_len = limbs.len();
+    while active_len > 0 && limbs.get(active_len - 1).is_some_and(|w| w.0 == 0) {
+        active_len -= 1;
+    }
+    let active = limbs.get(..active_len).unwrap_or(&[]);
+    let Some((&top, body)) = active.split_last() else {
+        out.push(TAG_SMALL_INTEGER_EXT);
+        out.push(0);
+        return Ok(());
+    };
+    if body.is_empty() {
+        let mag = top.0;
+        if !is_neg && mag <= i32::MAX as u64 {
+            encode_small_i64_v1(mag as i64, out);
+            return Ok(());
+        }
+        if is_neg && mag <= (i32::MIN as i64).unsigned_abs() {
+            let signed = if mag == (i32::MIN as i64).unsigned_abs() {
+                i64::from(i32::MIN)
+            } else {
+                -(mag as i64)
+            };
+            encode_small_i64_v1(signed, out);
+            return Ok(());
+        }
+    }
+    let top_bytes = (8 - (top.0.leading_zeros() / 8)) as usize;
+    let total_bytes = body
+        .len()
+        .checked_mul(8)
+        .and_then(|b| b.checked_add(top_bytes))
+        .ok_or(CoreEtfErr::SystemLimit)?;
+    if let Ok(n8) = u8::try_from(total_bytes) {
+        out.push(TAG_SMALL_BIG_EXT);
+        out.push(n8);
+    } else if let Ok(n32) = u32::try_from(total_bytes) {
+        out.push(TAG_LARGE_BIG_EXT);
+        out.extend_from_slice(&n32.to_be_bytes());
+    } else {
+        return Err(CoreEtfErr::SystemLimit);
+    }
+    out.push(u8::from(is_neg));
+    for limb in body {
+        out.extend_from_slice(&limb.0.to_le_bytes());
+    }
+    let top_le = top.0.to_le_bytes();
+    if let Some(slice) = top_le.get(..top_bytes) {
+        out.extend_from_slice(slice);
+    }
+    Ok(())
+}
+
+fn unpack_heap_bin_v1(tail: &[RawWord], byte_len: usize) -> Option<Vec<u8>> {
+    let data_words = byte_len.div_ceil(8);
+    let words = tail.get(1..1 + data_words)?;
+    let mut out = Vec::with_capacity(byte_len);
+    let mut rem = byte_len;
+    for w in words {
+        let take = rem.min(8);
+        let le = w.0.to_le_bytes();
+        if let Some(s) = le.get(..take) {
+            out.extend_from_slice(s);
+        }
+        rem -= take;
+    }
+    Some(out)
+}
+
+fn read_exact_16_bytes(src: &impl RawWordSource, w: RawWord) -> Result<[u8; 16], CoreEtfErr> {
+    let tail = src.read_tail(w, TAG_BOXED).ok_or(CoreEtfErr::BadArg)?;
+    let hdr = tail.first().ok_or(CoreEtfErr::BadArg)?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_HEAP_BIN || RawWord::header_payload(hdr) != 16 {
+        return Err(CoreEtfErr::BadArg);
+    }
+    let bytes = unpack_heap_bin_v1(tail, 16).ok_or(CoreEtfErr::BadArg)?;
+    bytes.try_into().map_err(|_| CoreEtfErr::BadArg)
+}
+
+fn encode_bitstring_v1(
+    src: &impl RawWordSource,
+    w: RawWord,
+    out: &mut Vec<u8>,
+) -> Result<(), CoreEtfErr> {
+    let tail = src.read_tail(w, TAG_BOXED).ok_or(CoreEtfErr::BadArg)?;
+    let hdr = tail.first().ok_or(CoreEtfErr::BadArg)?.0;
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_HEAP_BIN => {
+            let byte_len = RawWord::header_payload(hdr);
+            let bytes = unpack_heap_bin_v1(tail, byte_len).ok_or(CoreEtfErr::BadArg)?;
+            let len32 = u32::try_from(byte_len).map_err(|_| CoreEtfErr::SystemLimit)?;
+            out.push(TAG_BINARY_EXT);
+            out.extend_from_slice(&len32.to_be_bytes());
+            out.extend_from_slice(&bytes);
+            Ok(())
+        }
+        HDR_REFC_BIN => {
+            let byte_len = RawWord::header_payload(hdr);
+            let bin_id = tail.get(1).ok_or(CoreEtfErr::BadArg)?.0 as u32;
+            let slice = src
+                .read_bin_slice(bin_id, byte_len)
+                .ok_or(CoreEtfErr::BadArg)?;
+            let len32 = u32::try_from(byte_len).map_err(|_| CoreEtfErr::SystemLimit)?;
+            out.push(TAG_BINARY_EXT);
+            out.extend_from_slice(&len32.to_be_bytes());
+            out.extend_from_slice(slice);
+            Ok(())
+        }
+        HDR_SUB_BIN => {
+            let sub = tail.first_chunk::<4>().ok_or(CoreEtfErr::BadArg)?;
+            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+            let orig = sub[1];
+            let byte_off = sub[2].0 as usize;
+            let byte_len = sub[3].0 as usize;
+            let orig_tail = src.read_tail(orig, TAG_BOXED).ok_or(CoreEtfErr::BadArg)?;
+            let orig_hdr = orig_tail.first().ok_or(CoreEtfErr::BadArg)?.0;
+            let owned_orig: Vec<u8>;
+            let orig_slice: &[u8] = match orig_hdr & HDR_SUBTAG_MASK {
+                HDR_HEAP_BIN => {
+                    let total = RawWord::header_payload(orig_hdr);
+                    owned_orig = unpack_heap_bin_v1(orig_tail, total).ok_or(CoreEtfErr::BadArg)?;
+                    &owned_orig
+                }
+                HDR_REFC_BIN => {
+                    let total = RawWord::header_payload(orig_hdr);
+                    let bin_id = orig_tail.get(1).ok_or(CoreEtfErr::BadArg)?.0 as u32;
+                    src.read_bin_slice(bin_id, total)
+                        .ok_or(CoreEtfErr::BadArg)?
+                }
+                _ => return Err(CoreEtfErr::BadArg),
+            };
+            let total_bits = byte_len
+                .checked_mul(8)
+                .and_then(|b| b.checked_add(usize::from(bit_len_rem)))
+                .ok_or(CoreEtfErr::SystemLimit)?;
+            if bit_off_rem == 0 && bit_len_rem == 0 {
+                let end = byte_off
+                    .checked_add(byte_len)
+                    .ok_or(CoreEtfErr::SystemLimit)?;
+                let sub_slice = orig_slice.get(byte_off..end).ok_or(CoreEtfErr::BadArg)?;
+                let len32 = u32::try_from(byte_len).map_err(|_| CoreEtfErr::SystemLimit)?;
+                out.push(TAG_BINARY_EXT);
+                out.extend_from_slice(&len32.to_be_bytes());
+                out.extend_from_slice(sub_slice);
+                return Ok(());
+            }
+            let out_bytes = total_bits.div_ceil(8);
+            let mut packed = Vec::with_capacity(out_bytes);
+            if bit_off_rem == 0 {
+                let end = byte_off
+                    .checked_add(out_bytes)
+                    .ok_or(CoreEtfErr::SystemLimit)?;
+                let src_sub = orig_slice.get(byte_off..end).ok_or(CoreEtfErr::BadArg)?;
+                packed.extend_from_slice(src_sub);
+            } else {
+                for i in 0..out_bytes {
+                    let idx0 = byte_off + i;
+                    let b0 = orig_slice.get(idx0).copied().unwrap_or(0);
+                    let b1 = orig_slice.get(idx0 + 1).copied().unwrap_or(0);
+                    packed.push((b0 << bit_off_rem) | (b1 >> (8 - bit_off_rem)));
+                }
+            }
+            if total_bits.is_multiple_of(8) {
+                let len32 = u32::try_from(out_bytes).map_err(|_| CoreEtfErr::SystemLimit)?;
+                out.push(TAG_BINARY_EXT);
+                out.extend_from_slice(&len32.to_be_bytes());
+                out.extend_from_slice(&packed);
+            } else {
+                let tail_bits = (total_bits % 8) as u8;
+                if let Some(last) = packed.last_mut() {
+                    *last &= 0xFFu8 << (8 - tail_bits);
+                }
+                let len32 = u32::try_from(out_bytes).map_err(|_| CoreEtfErr::SystemLimit)?;
+                out.push(TAG_BIT_BINARY_EXT);
+                out.extend_from_slice(&len32.to_be_bytes());
+                out.push(tail_bits);
+                out.extend_from_slice(&packed);
+            }
+            Ok(())
+        }
+        _ => Err(CoreEtfErr::BadArg),
+    }
+}
+
+fn try_collect_string_bytes_v1(src: &impl RawWordSource, head_cons: RawWord) -> Option<Vec<u8>> {
+    let mut cur = head_cons;
+    let mut bytes = Vec::new();
+    while is_cons_like(cur) {
+        let pair = src.read_tail(cur, TAG_CONS)?.get(..2)?;
+        let ch = pair[0].as_small()?;
+        if !(0..=255).contains(&ch) || bytes.len() >= u16::MAX as usize {
+            return None;
+        }
+        bytes.push(ch as u8);
+        cur = pair[1];
+    }
+    (cur.0 == NIL_RAW && !bytes.is_empty()).then_some(bytes)
+}
+
+fn count_cons_len_v1(src: &impl RawWordSource, head_cons: RawWord) -> Result<u32, CoreEtfErr> {
+    let mut cur = head_cons;
+    let mut count = 0u32;
+    while is_cons_like(cur) {
+        let pair = src
+            .read_tail(cur, TAG_CONS)
+            .and_then(|s| s.get(..2))
+            .ok_or(CoreEtfErr::BadArg)?;
+        count = count.checked_add(1).ok_or(CoreEtfErr::SystemLimit)?;
+        cur = pair[1];
+    }
+    Ok(count)
+}
+
+/// Allocates a UTF-8 byte slice as a `HeapBin` or `RefcBin` inside `DetachedEtfSlab`.
+pub fn alloc_detached_binary(slab: &mut DetachedEtfSlab, bytes: &[u8]) -> RawWord {
+    if bytes.len() <= 64 {
+        let idx = slab.words.len();
+        slab.words.push(RawWord::heap_bin_header(bytes.len()));
+        pack_bytes_le_into_proc_vec(&mut slab.words, bytes);
+        RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+    } else {
+        let bin_id = slab.bins.alloc_shared_bytes(bytes);
+        let idx = slab.words.len();
+        slab.words.push(RawWord::refc_bin_header(bytes.len()));
+        slab.words.push(RawWord(bin_id as u64));
+        RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+    }
+}
+
+// Unused constants check: make sure SMALL_MIN / SMALL_MAX stay verified against RawWord bounds.
+const _: () = assert!(SMALL_MIN < 0 && SMALL_MAX > 0);
