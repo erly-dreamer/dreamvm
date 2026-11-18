@@ -30,11 +30,11 @@ use erly_etf::{Sign, Term};
 
 use crate::{
     BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsBinaryDesc, BsCreateBinDesc,
-    BsCreateSegOp, BsGeneralDesc, BsGeneralOp, BsTailDesc, CodeModule, ExportIC, ExtCallDesc,
-    FuncJitSlot, FunctionDesc, Insn, JumpTableDesc, LambdaDesc, MakeFunDesc, MapKeyIC, MapOpDesc,
-    NO_FAIL_PC, NO_FAIL_PC24, NUM_F_REGS, NUM_X_REGS, NativeRecordOp, Op16, Opcode, RecordDefDesc,
-    RecvMarkerTable, Reg16, TaggedTupleDesc, TupleBuildDesc, TypeTestKind, UpdateRecordDesc,
-    alloc_code_slice, alloc_code_vec_with,
+    BsCreateSegOp, BsGeneralDesc, BsGeneralOp, BsTailDesc, CodeModule, DisasmFunDesc, ExportIC,
+    ExtCallDesc, FunLabelDesc, FuncJitSlot, FunctionDesc, ImportDesc, Insn, JumpTableDesc,
+    LambdaDesc, MakeFunDesc, MapKeyIC, MapOpDesc, NO_FAIL_PC, NO_FAIL_PC24, NUM_F_REGS, NUM_X_REGS,
+    NativeRecordOp, Op16, Opcode, RecordDefDesc, RecvMarkerTable, Reg16, TaggedTupleDesc,
+    TupleBuildDesc, TypeTestKind, UpdateRecordDesc, alloc_code_slice, alloc_code_vec_with,
 };
 
 const FLATMAP_LITERAL_LIMIT: usize = 32;
@@ -126,7 +126,13 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
         return Err(BeamLoadError::ObsoleteAtomTable);
     }
     let _ = parsed.lines().transpose()?;
+    let md5 = parsed.module_md5();
     let exports_raw = parsed.exports()?;
+    let imports_raw = parsed.imports()?;
+    let locals_raw = parsed.locals().unwrap_or_default();
+    let attributes_etf = parsed.attributes().transpose()?;
+    let compile_info_etf = parsed.compile_info().transpose()?;
+    let lit_terms = parsed.literals().transpose()?.unwrap_or_default();
     let disasm = disassemble(&parsed)?;
 
     let mod_atom = atoms.intern(disasm.module.as_str());
@@ -151,16 +157,42 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
         return Err(BeamLoadError::PcOverflow);
     }
 
-    // Build `exports: HashMap<(fun_atom, arity), entry_pc>`.
+    // Build `exports: HashMap<(fun_atom, arity), entry_pc>` + `exports_table`.
     let mut exports: HashMap<(u32, u8), u32> = HashMap::with_capacity(exports_raw.len());
+    let mut exports_table: Vec<FunLabelDesc> = Vec::with_capacity(exports_raw.len());
     for exp in &exports_raw {
+        let fun_atom = atoms.intern(exp.name.as_str());
+        let entry_pc = *label_to_pc
+            .get(&exp.label)
+            .ok_or(BeamLoadError::LabelNotFound(exp.label))?;
+        exports_table.push(FunLabelDesc {
+            fun_atom,
+            arity: exp.arity,
+            label: exp.label,
+            entry_pc,
+        });
         if let Ok(arity_u8) = u8::try_from(exp.arity) {
-            let fun_atom = atoms.intern(exp.name.as_str());
-            let entry_pc = *label_to_pc
-                .get(&exp.label)
-                .ok_or(BeamLoadError::LabelNotFound(exp.label))?;
             exports.insert((fun_atom, arity_u8), entry_pc);
         }
+    }
+
+    let mut imports_table: Vec<ImportDesc> = Vec::with_capacity(imports_raw.len());
+    for imp in &imports_raw {
+        imports_table.push(ImportDesc {
+            mod_atom: atoms.intern(imp.module.as_str()),
+            fun_atom: atoms.intern(imp.name.as_str()),
+            arity: imp.arity,
+        });
+    }
+
+    let mut locals_table: Vec<FunLabelDesc> = Vec::with_capacity(locals_raw.len());
+    for loc in &locals_raw {
+        locals_table.push(FunLabelDesc {
+            fun_atom: atoms.intern(loc.name.as_str()),
+            arity: loc.arity,
+            label: loc.label,
+            entry_pc: label_to_pc.get(&loc.label).copied().unwrap_or(0),
+        });
     }
 
     // Build `lambdas` table in `FunT` (`old_index`) order.
@@ -182,11 +214,23 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
 
     // Pass 2: Materialize `SPACE_LITERAL` values and lower instructions + side-tables.
     let mut ctx = LowerCtx::new(mod_atom, atoms, &label_to_pc);
+    for t in &lit_terms {
+        let w = ctx.materialize_etf_term(t)?;
+        ctx.lit_table_roots.push(w);
+    }
+    let attributes_lit = match &attributes_etf {
+        Some(t) => ctx.materialize_etf_term(t)?,
+        None => RawWord::nil(),
+    };
+    let compile_info_lit = match &compile_info_etf {
+        Some(t) => ctx.materialize_etf_term(t)?,
+        None => RawWord::nil(),
+    };
     if let Some(recs_chunk) = parsed.chunk(b"Recs") {
-        let lit_terms = parsed.literals().transpose()?.unwrap_or_default();
         ctx.decode_and_intern_recs_chunk(recs_chunk.data, parsed.atoms(), &lit_terms)?;
     }
     let mut functions: Vec<FunctionDesc> = Vec::with_capacity(disasm.functions.len());
+    let mut disasm_functions: Vec<DisasmFunDesc> = Vec::with_capacity(disasm.functions.len());
     let mut on_load_entry_pc: Option<u32> = None;
 
     for func in &disasm.functions {
@@ -208,6 +252,12 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
             func_info_pc,
             entry_pc,
         });
+        disasm_functions.push(DisasmFunDesc {
+            fun_atom,
+            arity: func.arity,
+            entry_label: func.entry,
+            raw_insn_count: func.instructions.len() as u32,
+        });
 
         for insn in &func.instructions {
             let before = ctx.insns.len();
@@ -222,7 +272,21 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
         }
     }
 
-    Ok(ctx.finish(functions, exports, lambdas, on_load_entry_pc))
+    Ok(ctx.finish(
+        functions,
+        exports,
+        lambdas,
+        on_load_entry_pc,
+        BeamLoadedMeta {
+            md5,
+            attributes_lit,
+            compile_info_lit,
+            imports_table,
+            exports_table,
+            locals_table,
+            disasm_functions,
+        },
+    ))
 }
 
 /// Exact number of `Insn` words emitted for a single `erly_beam_disasm::Instruction`.
@@ -259,11 +323,22 @@ fn insn_word_count(insn: &DisasmInsn) -> Result<usize, BeamLoadError> {
     }
 }
 
+struct BeamLoadedMeta {
+    md5: [u8; 16],
+    attributes_lit: RawWord,
+    compile_info_lit: RawWord,
+    imports_table: Vec<ImportDesc>,
+    exports_table: Vec<FunLabelDesc>,
+    locals_table: Vec<FunLabelDesc>,
+    disasm_functions: Vec<DisasmFunDesc>,
+}
+
 struct LowerCtx<'a> {
     mod_atom: u32,
     atoms: &'a AtomTable,
     label_to_pc: &'a HashMap<u32, u32>,
     lit_words: Vec<RawWord>,
+    lit_table_roots: Vec<RawWord>,
     root_literals: Vec<RawWord>,
     lit_chunk_cache: HashMap<u32, Op16>,
     raw_root_cache: HashMap<u64, Op16>,
@@ -295,6 +370,7 @@ impl<'a> LowerCtx<'a> {
             atoms,
             label_to_pc,
             lit_words: vec![RawWord::nil()],
+            lit_table_roots: Vec::new(),
             root_literals: Vec::new(),
             lit_chunk_cache: HashMap::new(),
             raw_root_cache: HashMap::new(),
@@ -326,6 +402,7 @@ impl<'a> LowerCtx<'a> {
         exports: HashMap<(u32, u8), u32>,
         lambdas: Vec<LambdaDesc>,
         on_load_entry_pc: Option<u32>,
+        meta: BeamLoadedMeta,
     ) -> CodeModule {
         let mut jt = Vec::with_capacity_in(self.jump_tables.len(), OriginAlloc::new());
         jt.extend(self.jump_tables);
@@ -394,6 +471,14 @@ impl<'a> LowerCtx<'a> {
             bs_creates: bcr.into_boxed_slice(),
             record_defs: rdefs.into_boxed_slice(),
             native_record_ops: nops.into_boxed_slice(),
+            md5: meta.md5,
+            attributes_lit: meta.attributes_lit,
+            compile_info_lit: meta.compile_info_lit,
+            lit_table_roots: alloc_code_slice(&self.lit_table_roots),
+            imports_table: alloc_code_slice(&meta.imports_table),
+            exports_table: alloc_code_slice(&meta.exports_table),
+            locals_table: alloc_code_slice(&meta.locals_table),
+            disasm_functions: alloc_code_slice(&meta.disasm_functions),
             func_jit_slots,
             module_rx_entry_ptr: core::sync::atomic::AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
@@ -555,7 +640,10 @@ impl<'a> LowerCtx<'a> {
                 if let Some(&cached) = self.lit_chunk_cache.get(&ord) {
                     return Ok(cached);
                 }
-                let word = self.materialize_etf_term(value)?;
+                let word = match self.lit_table_roots.get(ord as usize).copied() {
+                    Some(w) => w,
+                    None => self.materialize_etf_term(value)?,
+                };
                 let idx = u16::try_from(self.root_literals.len())
                     .ok()
                     .filter(|&i| i < 0x4000)

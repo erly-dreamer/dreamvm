@@ -16,5 +16,8 @@ erly-beam-format = { path = "../../../../erly/crates/erly-beam-format" }
 erly-beam-disasm = { path = "../../../../erly/crates/erly-beam-disasm" }
 flate2 = "1"
 
+[dev-dependencies]
+toml = "0.8"
+
 [lints]
 workspace = true

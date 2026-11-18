@@ -921,6 +921,29 @@ pub struct FunctionDesc {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportDesc {
+    pub mod_atom: u32,
+    pub fun_atom: u32,
+    pub arity: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FunLabelDesc {
+    pub fun_atom: u32,
+    pub arity: u32,
+    pub label: u32,
+    pub entry_pc: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisasmFunDesc {
+    pub fun_atom: u32,
+    pub arity: u32,
+    pub entry_label: u32,
+    pub raw_insn_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExtCallDesc {
     pub mod_atom: u32,
     pub fun_atom: u32,
@@ -1348,6 +1371,14 @@ pub struct CodeModule {
     pub bs_creates: Box<[BsCreateBinDesc], OriginAlloc<Code>>,
     pub record_defs: Box<[RecordDefDesc], OriginAlloc<Code>>,
     pub native_record_ops: Box<[NativeRecordOp], OriginAlloc<Code>>,
+    pub md5: [u8; 16],
+    pub attributes_lit: RawWord,
+    pub compile_info_lit: RawWord,
+    pub lit_table_roots: Box<[RawWord], OriginAlloc<Code>>,
+    pub imports_table: Box<[ImportDesc], OriginAlloc<Code>>,
+    pub exports_table: Box<[FunLabelDesc], OriginAlloc<Code>>,
+    pub locals_table: Box<[FunLabelDesc], OriginAlloc<Code>>,
+    pub disasm_functions: Box<[DisasmFunDesc], OriginAlloc<Code>>,
     pub func_jit_slots: Box<[FuncJitSlot], OriginAlloc<Code>>,
     pub module_rx_entry_ptr: AtomicU64,
     pub jit_keepalive: std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
@@ -1419,6 +1450,14 @@ impl CodeModule {
             bs_creates: alloc_code_vec_with(0, |_| unreachable!()),
             record_defs: alloc_code_vec_with(0, |_| unreachable!()),
             native_record_ops: alloc_code_vec_with(0, |_| unreachable!()),
+            md5: [0; 16],
+            attributes_lit: RawWord::nil(),
+            compile_info_lit: RawWord::nil(),
+            lit_table_roots: alloc_code_slice(&[]),
+            imports_table: alloc_code_slice(&[]),
+            exports_table: alloc_code_slice(&[]),
+            locals_table: alloc_code_slice(&[]),
+            disasm_functions: alloc_code_slice(&[]),
             func_jit_slots: alloc_code_vec_with(1, |_| FuncJitSlot::new()),
             module_rx_entry_ptr: AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
@@ -1616,6 +1655,20 @@ impl CodeServer {
     #[inline(always)]
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// Global trace-pattern barrier (`TraceCodeBarrier`): increments the VM-global callable epoch
+    /// and every allocated per-module `ModuleEpoch` + `mod_gen_epochs` slot, invalidating all warm
+    /// `ExportIC`s across both Interpreter and Cranelift JIT without disturbing `curr`/`old` slots.
+    pub fn bump_trace_code_barrier(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+        }
+        for slot in self.slots.values() {
+            slot.epoch.bump();
+            Self::sync_slot_gen_epochs(slot, &self.mod_gen_epochs);
+        }
     }
 
     /// Per-module `ModuleEpoch` value (`0` if `curr` is `None`, e.g. uninstalled or `delete_module`).
@@ -2089,6 +2142,11 @@ impl CodeServer {
         }
         for root in module.root_literals.iter_mut() {
             *root = shift_lit_ptr(*root, delta);
+        }
+        module.attributes_lit = shift_lit_ptr(module.attributes_lit, delta);
+        module.compile_info_lit = shift_lit_ptr(module.compile_info_lit, delta);
+        for lit_root in module.lit_table_roots.iter_mut() {
+            *lit_root = shift_lit_ptr(*lit_root, delta);
         }
         for map_op in module.map_ops.iter_mut() {
             if let Some(kt) = map_op.literal_key_tuple.as_mut() {
