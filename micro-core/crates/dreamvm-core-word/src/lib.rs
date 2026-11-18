@@ -118,6 +118,7 @@ pub const ATOM_BADRECORD: u32 = 26;
 pub const ATOM_UNDEFINED: u32 = 27;
 
 pub const CLOSURE_FLAG_EXT_FUN: u8 = 1 << 0;
+pub const BIG_INT_FLAG_NEGATIVE: u8 = 1 << 0;
 
 // ============================================================================
 // Canonical `HeaderWord` Subtags (`bits 0..7`, `ERR_SENTINEL_TAG = 0x7D`)
@@ -445,6 +446,21 @@ impl RawWord {
         Self(HeaderWord::new(HeaderSubtag::LocalRef, 0, 0).0)
     }
 
+    #[inline(always)]
+    pub const fn big_int_header(is_negative: bool, limb_count: usize) -> Self {
+        let flags = if is_negative {
+            BIG_INT_FLAG_NEGATIVE
+        } else {
+            0
+        };
+        Self(HeaderWord::new(HeaderSubtag::BigInt, flags, limb_count as u64).0)
+    }
+
+    #[inline(always)]
+    pub const fn big_int_is_negative(hdr: u64) -> bool {
+        ((hdr >> 7) & (BIG_INT_FLAG_NEGATIVE as u64)) != 0
+    }
+
     /// 32-way bitmap-compressed HAMT node (`kind = 0` in `bit 7`, `count_hint` in `bits 9..32`,
     /// `bitmap: u32` in `bits 32..64`).
     #[inline(always)]
@@ -762,6 +778,16 @@ mod tests {
         assert_eq!(hdr.subtag_raw(), HDR_KEY_TUPLE);
         assert_eq!(hdr.flags(), KEY_TUPLE_FLAG_ALL_ATOMS);
         assert_eq!(hdr.payload(), 12);
+
+        let bh_pos = RawWord::big_int_header(false, 3);
+        assert_eq!(bh_pos.0 & HDR_SUBTAG_MASK, HDR_BIG_INT);
+        assert!(!RawWord::big_int_is_negative(bh_pos.0));
+        assert_eq!(RawWord::header_payload(bh_pos.0), 3);
+
+        let bh_neg = RawWord::big_int_header(true, 5);
+        assert_eq!(bh_neg.0 & HDR_SUBTAG_MASK, HDR_BIG_INT);
+        assert!(RawWord::big_int_is_negative(bh_neg.0));
+        assert_eq!(RawWord::header_payload(bh_neg.0), 5);
 
         let infallible: Result<RawWord, !> = Ok(RawWord::small(100));
         assert_eq!(unwrap_infallible(infallible), RawWord::small(100));

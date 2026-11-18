@@ -21,9 +21,13 @@
 pub mod origin_alloc;
 
 #[forbid(unsafe_code)]
+pub mod bigint;
+#[forbid(unsafe_code)]
 pub mod binary;
 #[forbid(unsafe_code)]
 pub mod bs_match;
+#[forbid(unsafe_code)]
+pub mod compare;
 #[forbid(unsafe_code)]
 pub mod ets;
 #[forbid(unsafe_code)]

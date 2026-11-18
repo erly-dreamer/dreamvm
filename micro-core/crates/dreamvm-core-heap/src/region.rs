@@ -10,10 +10,10 @@ use std::mem::DropGuard;
 use std::sync::Arc;
 
 use dreamvm_core_word::{
-    BrandWord, HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
-    HDR_TUPLE, KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON, RawWord, SPACE_LITERAL,
-    SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_HEADER, TAG_MASK, TAG_TUPLE,
+    BrandWord, HDR_BIG_INT, HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE,
+    HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUB_BIN,
+    HDR_SUBTAG_MASK, HDR_TUPLE, KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON, RawWord,
+    SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_HEADER, TAG_MASK, TAG_TUPLE,
 };
 
 use crate::origin_alloc::{Binary, OriginAlloc, Processes};
@@ -316,6 +316,19 @@ impl OverflowScratch {
 
     #[inline(never)]
     #[cold]
+    pub fn alloc_big_int(&mut self, is_negative: bool, limbs: &[u64]) -> RawWord {
+        cold_path();
+        let idx = self.words.len();
+        self.words
+            .push(RawWord::big_int_header(is_negative, limbs.len()));
+        for &limb in limbs {
+            self.words.push(RawWord(limb));
+        }
+        RawWord::overflow_ref(TAG_BOXED, idx)
+    }
+
+    #[inline(never)]
+    #[cold]
     pub fn alloc_hamt_bitmap(
         &mut self,
         count_hint: u32,
@@ -478,6 +491,12 @@ pub fn decode_header_layout(hdr: u64) -> Option<HeaderLayout> {
         }),
         HDR_FLOAT | HDR_LOCAL_REF | HDR_EXTERNAL_ID => Some(HeaderLayout {
             total_words: 2,
+            traced_start: 0,
+            traced_end: 0,
+            marks_refc_bin: false,
+        }),
+        HDR_BIG_INT => Some(HeaderLayout {
+            total_words: 1 + payload,
             traced_start: 0,
             traced_end: 0,
             marks_refc_bin: false,

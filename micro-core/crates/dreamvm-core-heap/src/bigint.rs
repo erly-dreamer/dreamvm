@@ -1,0 +1,1235 @@
+//! Inline generational `BigInt` (`HDR_BIG_INT`: `0` `ColdSlot`s) with mandatory OTP
+//! canonical `Small` (`i61`) normalization, base-`2^64` arithmetic, Erlang truncated
+//! `div`/`rem`, infinite sign-extended two's-complement bitwise ops, and exact IEEE-754
+//! `f64` conversion.
+
+use core::cmp::Ordering;
+
+use dreamvm_core_word::{
+    BrandWord, HDR_BIG_INT, HDR_SUBTAG_MASK, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED,
+    TAG_MASK,
+};
+
+use crate::region::{HeapErr, HeapMut, TurnRead};
+
+/// Upper bound on allocated `BigInt` limb count (~128 MiB) matching OTP `system_limit`.
+const MAX_BIGINT_LIMBS: usize = 1 << 24;
+
+/// Zero-copy read view of an `HDR_BIG_INT` object (`[header, limb_0..limb_{n-1}]`).
+#[derive(Clone, Copy, Debug)]
+pub struct BigIntView<'a> {
+    pub is_negative: bool,
+    raw_limbs: &'a [RawWord],
+}
+
+impl<'a> BigIntView<'a> {
+    #[inline(always)]
+    pub fn limb_count(&self) -> usize {
+        self.raw_limbs.len()
+    }
+
+    #[inline(always)]
+    pub fn limb(&self, idx: usize) -> u64 {
+        self.raw_limbs[idx].0
+    }
+
+    #[inline(always)]
+    pub fn raw_limbs(&self) -> &'a [RawWord] {
+        self.raw_limbs
+    }
+
+    #[inline]
+    pub fn limbs(&self) -> impl ExactSizeIterator<Item = u64> + DoubleEndedIterator + 'a {
+        self.raw_limbs.iter().map(|w| w.0)
+    }
+
+    pub fn to_limbs_vec(&self) -> Vec<u64> {
+        self.raw_limbs.iter().map(|w| w.0).collect()
+    }
+
+    #[inline]
+    pub fn bit_len(&self) -> usize {
+        let n = self.raw_limbs.len();
+        if n == 0 {
+            return 0;
+        }
+        (n - 1) * 64 + (64 - self.raw_limbs[n - 1].0.leading_zeros() as usize)
+    }
+}
+
+/// Reads a `BigIntView<'a>` from `TurnRead` if `word` points to a valid `HDR_BIG_INT`.
+#[inline]
+pub fn read_bigint_view<'a, 'turn>(
+    read: &'a TurnRead<'a, 'turn>,
+    word: BrandWord<'turn>,
+) -> Option<BigIntView<'a>> {
+    let w = word.raw().0;
+    if (w & TAG_MASK) != TAG_BOXED {
+        return None;
+    }
+    let idx = (w >> 5) as usize;
+    let tail = read.space_slice(w).get(idx..)?;
+    let hdr = tail.first()?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
+        return None;
+    }
+    let limb_count = RawWord::header_payload(hdr);
+    if limb_count == 0 {
+        return None;
+    }
+    let limbs = tail.get(1..1 + limb_count)?;
+    if limbs.last()?.0 == 0 {
+        return None;
+    }
+    Some(BigIntView {
+        is_negative: RawWord::big_int_is_negative(hdr),
+        raw_limbs: limbs,
+    })
+}
+
+/// Reads `(is_negative, limbs)` from `TurnRead` as an owned `Vec<u64>`.
+pub fn read_bigint_limbs<'turn>(
+    read: &TurnRead<'_, 'turn>,
+    word: BrandWord<'turn>,
+) -> Option<(bool, Vec<u64>)> {
+    let view = read_bigint_view(read, word)?;
+    Some((view.is_negative, view.to_limbs_vec()))
+}
+
+#[derive(Clone, Copy)]
+enum IntSource<'a> {
+    Small { neg: bool, mag: u64 },
+    Big { neg: bool, limbs: &'a [RawWord] },
+}
+
+impl<'a> IntSource<'a> {
+    #[inline(always)]
+    fn is_negative(self) -> bool {
+        match self {
+            Self::Small { neg, .. } | Self::Big { neg, .. } => neg,
+        }
+    }
+
+    #[inline(always)]
+    fn is_zero(self) -> bool {
+        match self {
+            Self::Small { mag, .. } => mag == 0,
+            Self::Big { limbs, .. } => limbs.is_empty(),
+        }
+    }
+
+    #[inline(always)]
+    fn len(self) -> usize {
+        match self {
+            Self::Small { mag, .. } => usize::from(mag != 0),
+            Self::Big { limbs, .. } => limbs.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn limb(self, idx: usize) -> u64 {
+        match self {
+            Self::Small { mag, .. } => {
+                if idx == 0 {
+                    mag
+                } else {
+                    0
+                }
+            }
+            Self::Big { limbs, .. } => limbs.get(idx).map_or(0, |w| w.0),
+        }
+    }
+
+    fn to_vec(self) -> Vec<u64> {
+        match self {
+            Self::Small { mag: 0, .. } => Vec::new(),
+            Self::Small { mag, .. } => vec![mag],
+            Self::Big { limbs, .. } => limbs.iter().map(|w| w.0).collect(),
+        }
+    }
+}
+
+#[inline(always)]
+fn read_int_in_heap<'h>(heap: &'h HeapMut<'_>, raw: RawWord) -> Result<IntSource<'h>, HeapErr> {
+    if let Some(v) = raw.as_small() {
+        return Ok(IntSource::Small {
+            neg: v < 0,
+            mag: v.unsigned_abs(),
+        });
+    }
+    let Some(tail) = heap.object_tail(raw, TAG_BOXED) else {
+        return Err(HeapErr::BadArg);
+    };
+    let Some(&hdr_w) = tail.first() else {
+        return Err(HeapErr::BadArg);
+    };
+    let hdr = hdr_w.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_BIG_INT {
+        return Err(HeapErr::BadArg);
+    }
+    let limb_count = RawWord::header_payload(hdr);
+    if limb_count == 0 {
+        return Err(HeapErr::BadArg);
+    }
+    let Some(limbs) = tail.get(1..1 + limb_count) else {
+        return Err(HeapErr::BadArg);
+    };
+    if limbs.last().is_none_or(|w| w.0 == 0) {
+        return Err(HeapErr::BadArg);
+    }
+    Ok(IntSource::Big {
+        neg: RawWord::big_int_is_negative(hdr),
+        limbs,
+    })
+}
+
+/// Allocates a canonical integer (`RawWord::small` if within `i61`, otherwise `HDR_BIG_INT`).
+#[inline]
+pub fn from_sign_and_limbs(heap: &mut HeapMut<'_>, is_negative: bool, limbs: &[u64]) -> RawWord {
+    let mut len = limbs.len();
+    while len > 0 && limbs[len - 1] == 0 {
+        len -= 1;
+    }
+    if len == 0 {
+        return RawWord::small(0);
+    }
+    let trimmed = &limbs[..len];
+    if len == 1 {
+        let mag = trimmed[0];
+        if !is_negative && mag <= SMALL_MAX as u64 {
+            return RawWord::small(mag as i64);
+        }
+        if is_negative && mag <= (1u64 << 60) {
+            return RawWord::small((mag as i64).wrapping_neg());
+        }
+    }
+    alloc_bigint_raw(heap, is_negative, trimmed)
+}
+
+#[inline(always)]
+fn alloc_bigint_raw(heap: &mut HeapMut<'_>, is_negative: bool, limbs: &[u64]) -> RawWord {
+    let total = 1 + limbs.len();
+    let top = heap.young_top;
+    if let Some(end) = top.checked_add(total)
+        && let Some(dst) = heap.young.get_mut(top..end)
+    {
+        dst[0] = RawWord::big_int_header(is_negative, limbs.len());
+        for (slot, &limb) in dst[1..].iter_mut().zip(limbs.iter()) {
+            *slot = RawWord(limb);
+        }
+        heap.young_top = end;
+        return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+    }
+    heap.overflow_mut().alloc_big_int(is_negative, limbs)
+}
+
+/// Encodes an `i64` into canonical `Small` or 1-limb `HDR_BIG_INT`.
+#[inline]
+pub fn from_i64(heap: &mut HeapMut<'_>, val: i64) -> RawWord {
+    if (SMALL_MIN..=SMALL_MAX).contains(&val) {
+        return RawWord::small(val);
+    }
+    alloc_bigint_raw(heap, val < 0, &[val.unsigned_abs()])
+}
+
+/// Encodes a `u64` into canonical `Small` or 1-limb `HDR_BIG_INT`.
+#[inline]
+pub fn from_u64(heap: &mut HeapMut<'_>, val: u64) -> RawWord {
+    if val <= SMALL_MAX as u64 {
+        return RawWord::small(val as i64);
+    }
+    alloc_bigint_raw(heap, false, &[val])
+}
+
+/// Encodes an `i128` into canonical `Small` or `HDR_BIG_INT`.
+#[inline]
+pub fn from_i128(heap: &mut HeapMut<'_>, val: i128) -> RawWord {
+    if val >= SMALL_MIN as i128 && val <= SMALL_MAX as i128 {
+        return RawWord::small(val as i64);
+    }
+    let mag = val.unsigned_abs();
+    let lo = mag as u64;
+    let hi = (mag >> 64) as u64;
+    if hi == 0 {
+        alloc_bigint_raw(heap, val < 0, &[lo])
+    } else {
+        alloc_bigint_raw(heap, val < 0, &[lo, hi])
+    }
+}
+
+/// Encodes a `u128` into canonical `Small` or `HDR_BIG_INT`.
+#[inline]
+pub fn from_u128(heap: &mut HeapMut<'_>, val: u128) -> RawWord {
+    if val <= SMALL_MAX as u128 {
+        return RawWord::small(val as i64);
+    }
+    let lo = val as u64;
+    let hi = (val >> 64) as u64;
+    if hi == 0 {
+        alloc_bigint_raw(heap, false, &[lo])
+    } else {
+        alloc_bigint_raw(heap, false, &[lo, hi])
+    }
+}
+
+/// Returns `true` if `raw` is a valid `Small` or `HDR_BIG_INT`.
+pub fn is_integer_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> bool {
+    read_int_in_heap(heap, raw).is_ok()
+}
+
+/// Extracts an `i64` from `Small` or 1-limb `BigInt` if it fits in `i64`.
+pub fn to_i64_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<i64> {
+    match read_int_in_heap(heap, raw).ok()? {
+        IntSource::Small { neg, mag } => {
+            if neg {
+                Some((mag as i64).wrapping_neg())
+            } else {
+                Some(mag as i64)
+            }
+        }
+        IntSource::Big { neg, limbs } => {
+            if limbs.len() != 1 {
+                return None;
+            }
+            let mag = limbs[0].0;
+            if neg {
+                if mag <= (i64::MAX as u64) + 1 {
+                    Some((mag as i64).wrapping_neg())
+                } else {
+                    None
+                }
+            } else {
+                i64::try_from(mag).ok()
+            }
+        }
+    }
+}
+
+/// Extracts an `i128` from `Small` or `<= 2`-limb `BigInt` if it fits in `i128`.
+pub fn to_i128_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Option<i128> {
+    match read_int_in_heap(heap, raw).ok()? {
+        IntSource::Small { neg, mag } => {
+            let v = mag as i128;
+            Some(if neg { -v } else { v })
+        }
+        IntSource::Big { neg, limbs } => {
+            if limbs.len() > 2 {
+                return None;
+            }
+            let lo = limbs[0].0 as u128;
+            let hi = limbs.get(1).map_or(0u128, |w| (w.0 as u128) << 64);
+            let mag = lo | hi;
+            if neg {
+                if mag <= (i128::MAX as u128) + 1 {
+                    Some((mag as i128).wrapping_neg())
+                } else {
+                    None
+                }
+            } else {
+                i128::try_from(mag).ok()
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Magnitude Comparison & Addition / Subtraction / Multiplication / Division
+// ============================================================================
+
+/// Compares two unsigned little-endian `u64` limb slices.
+#[inline]
+pub fn cmp_mag_u64(a: &[u64], b: &[u64]) -> Ordering {
+    let mut alen = a.len();
+    while alen > 0 && a[alen - 1] == 0 {
+        alen -= 1;
+    }
+    let mut blen = b.len();
+    while blen > 0 && b[blen - 1] == 0 {
+        blen -= 1;
+    }
+    if alen != blen {
+        return alen.cmp(&blen);
+    }
+    for i in (0..alen).rev() {
+        if a[i] != b[i] {
+            return a[i].cmp(&b[i]);
+        }
+    }
+    Ordering::Equal
+}
+
+#[inline]
+fn cmp_mag_sources(a: IntSource<'_>, b: IntSource<'_>) -> Ordering {
+    let alen = a.len();
+    let blen = b.len();
+    if alen != blen {
+        return alen.cmp(&blen);
+    }
+    for i in (0..alen).rev() {
+        let la = a.limb(i);
+        let lb = b.limb(i);
+        if la != lb {
+            return la.cmp(&lb);
+        }
+    }
+    Ordering::Equal
+}
+
+/// Compares two normalized `HDR_BIG_INT` values represented by `(neg, raw_limbs)`.
+#[inline]
+pub(crate) fn cmp_int_slices(
+    neg_a: bool,
+    limbs_a: &[RawWord],
+    neg_b: bool,
+    limbs_b: &[RawWord],
+) -> Ordering {
+    if neg_a != neg_b {
+        return if neg_a {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let mag_ord = if limbs_a.len() != limbs_b.len() {
+        limbs_a.len().cmp(&limbs_b.len())
+    } else {
+        let mut ord = Ordering::Equal;
+        for i in (0..limbs_a.len()).rev() {
+            if limbs_a[i].0 != limbs_b[i].0 {
+                ord = limbs_a[i].0.cmp(&limbs_b[i].0);
+                break;
+            }
+        }
+        ord
+    };
+    if neg_a { mag_ord.reverse() } else { mag_ord }
+}
+
+fn add_mag_sources(a: IntSource<'_>, b: IntSource<'_>) -> Vec<u64> {
+    let len = a.len().max(b.len());
+    let mut out = Vec::with_capacity(len + 1);
+    let mut carry = 0u64;
+    for i in 0..len {
+        let (s1, c1) = a.limb(i).overflowing_add(b.limb(i));
+        let (s2, c2) = s1.overflowing_add(carry);
+        out.push(s2);
+        carry = u64::from(c1) + u64::from(c2);
+    }
+    if carry != 0 {
+        out.push(carry);
+    }
+    out
+}
+
+/// Precondition: `|a| >= |b|`.
+fn sub_mag_sources(a: IntSource<'_>, b: IntSource<'_>) -> Vec<u64> {
+    let len = a.len();
+    let mut out = Vec::with_capacity(len);
+    let mut borrow = 0u64;
+    for i in 0..len {
+        let (d1, b1) = a.limb(i).overflowing_sub(b.limb(i));
+        let (d2, b2) = d1.overflowing_sub(borrow);
+        out.push(d2);
+        borrow = u64::from(b1) + u64::from(b2);
+    }
+    debug_assert_eq!(borrow, 0);
+    out
+}
+
+fn add_signed_sources(
+    neg_a: bool,
+    a: IntSource<'_>,
+    neg_b: bool,
+    b: IntSource<'_>,
+) -> (bool, Vec<u64>) {
+    if neg_a == neg_b {
+        return (neg_a, add_mag_sources(a, b));
+    }
+    match cmp_mag_sources(a, b) {
+        Ordering::Equal => (false, Vec::new()),
+        Ordering::Greater => (neg_a, sub_mag_sources(a, b)),
+        Ordering::Less => (neg_b, sub_mag_sources(b, a)),
+    }
+}
+
+/// Exact integer addition (`a + b`) with automatic `Small <-> BigInt` normalization.
+#[inline]
+pub fn bigint_add(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
+    if let (Some(va), Some(vb)) = (a.as_small(), b.as_small()) {
+        // `SMALL_MIN..=SMALL_MAX` sum fits comfortably in `i64` (`±2^61`).
+        return Ok(from_i64(heap, va + vb));
+    }
+    let (neg, limbs) = {
+        let sa = read_int_in_heap(heap, a)?;
+        let sb = read_int_in_heap(heap, b)?;
+        add_signed_sources(sa.is_negative(), sa, sb.is_negative(), sb)
+    };
+    Ok(from_sign_and_limbs(heap, neg, &limbs))
+}
+
+/// Exact integer subtraction (`a - b`) with automatic `Small <-> BigInt` normalization.
+#[inline]
+pub fn bigint_sub(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
+    if let (Some(va), Some(vb)) = (a.as_small(), b.as_small()) {
+        return Ok(from_i64(heap, va - vb));
+    }
+    let (neg, limbs) = {
+        let sa = read_int_in_heap(heap, a)?;
+        let sb = read_int_in_heap(heap, b)?;
+        add_signed_sources(sa.is_negative(), sa, !sb.is_negative(), sb)
+    };
+    Ok(from_sign_and_limbs(heap, neg, &limbs))
+}
+
+/// Exact integer negation (`-a`) with automatic `Small <-> BigInt` normalization.
+#[inline]
+pub fn bigint_neg(heap: &mut HeapMut<'_>, a: RawWord) -> Result<RawWord, HeapErr> {
+    if let Some(va) = a.as_small() {
+        return Ok(from_i64(heap, -va));
+    }
+    let sa = read_int_in_heap(heap, a)?;
+    let limbs = sa.to_vec();
+    Ok(from_sign_and_limbs(heap, !sa.is_negative(), &limbs))
+}
+
+/// Exact integer absolute value (`abs(a)`) with automatic `Small <-> BigInt` normalization.
+#[inline]
+pub fn bigint_abs(heap: &mut HeapMut<'_>, a: RawWord) -> Result<RawWord, HeapErr> {
+    if let Some(va) = a.as_small() {
+        return Ok(from_i64(heap, va.abs()));
+    }
+    let sa = read_int_in_heap(heap, a)?;
+    if !sa.is_negative() {
+        return Ok(a);
+    }
+    let limbs = sa.to_vec();
+    Ok(from_sign_and_limbs(heap, false, &limbs))
+}
+
+/// Exact integer multiplication (`a * b`) with automatic `Small <-> BigInt` normalization.
+#[inline]
+pub fn bigint_mul(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
+    if let (Some(va), Some(vb)) = (a.as_small(), b.as_small()) {
+        // `(±2^60) * (±2^60) = ±2^120`, strictly inside `i128`.
+        return Ok(from_i128(heap, (va as i128) * (vb as i128)));
+    }
+    let sa = read_int_in_heap(heap, a)?;
+    let sb = read_int_in_heap(heap, b)?;
+    if sa.is_zero() || sb.is_zero() {
+        return Ok(RawWord::small(0));
+    }
+    let alen = sa.len();
+    let blen = sb.len();
+    if alen.saturating_add(blen) > MAX_BIGINT_LIMBS {
+        return Err(HeapErr::SystemLimit);
+    }
+    let mut prod = vec![0u64; alen + blen];
+    for i in 0..alen {
+        let ai = sa.limb(i) as u128;
+        let mut carry = 0u128;
+        for j in 0..blen {
+            let acc = ai * (sb.limb(j) as u128) + (prod[i + j] as u128) + carry;
+            prod[i + j] = acc as u64;
+            carry = acc >> 64;
+        }
+        prod[i + blen] = carry as u64;
+    }
+    let neg = sa.is_negative() ^ sb.is_negative();
+    Ok(from_sign_and_limbs(heap, neg, &prod))
+}
+
+/// Erlang truncated division (`a div b`, `a rem b`), matching C BEAM semantics.
+#[inline]
+pub fn bigint_div_rem(
+    heap: &mut HeapMut<'_>,
+    a: RawWord,
+    b: RawWord,
+) -> Result<(RawWord, RawWord), HeapErr> {
+    if let (Some(va), Some(vb)) = (a.as_small(), b.as_small()) {
+        if vb == 0 {
+            return Err(HeapErr::BadArg);
+        }
+        // `SMALL_MIN / -1 = +(1 << 60)` overflows `SMALL_MAX`, handled by `from_i64`!
+        let q = va / vb;
+        let r = va % vb;
+        return Ok((from_i64(heap, q), RawWord::small(r)));
+    }
+    let sa = read_int_in_heap(heap, a)?;
+    let sb = read_int_in_heap(heap, b)?;
+    if sb.is_zero() {
+        return Err(HeapErr::BadArg);
+    }
+    if sa.is_zero() {
+        return Ok((RawWord::small(0), RawWord::small(0)));
+    }
+    let neg_a = sa.is_negative();
+    let neg_b = sb.is_negative();
+    match cmp_mag_sources(sa, sb) {
+        Ordering::Less => Ok((RawWord::small(0), a)),
+        Ordering::Equal => {
+            let q = if neg_a ^ neg_b {
+                RawWord::small(-1)
+            } else {
+                RawWord::small(1)
+            };
+            Ok((q, RawWord::small(0)))
+        }
+        Ordering::Greater => {
+            let a_limbs = sa.to_vec();
+            let b_limbs = sb.to_vec();
+            let (q_limbs, r_limbs) = if b_limbs.len() == 1 {
+                div_rem_u64(&a_limbs, b_limbs[0])
+            } else {
+                div_rem_knuth_d(&a_limbs, &b_limbs)
+            };
+            let q = from_sign_and_limbs(heap, neg_a ^ neg_b, &q_limbs);
+            let r = from_sign_and_limbs(heap, neg_a, &r_limbs);
+            Ok((q, r))
+        }
+    }
+}
+
+fn div_rem_u64(u: &[u64], d: u64) -> (Vec<u64>, Vec<u64>) {
+    let mut q = vec![0u64; u.len()];
+    let mut rem = 0u128;
+    let d128 = d as u128;
+    for i in (0..u.len()).rev() {
+        let cur = (rem << 64) | (u[i] as u128);
+        q[i] = (cur / d128) as u64;
+        rem = cur % d128;
+    }
+    let r = if rem == 0 {
+        Vec::new()
+    } else {
+        vec![rem as u64]
+    };
+    (q, r)
+}
+
+/// Knuth Algorithm D (base `2^64`, `v.len() >= 2`, `v[n-1] != 0`, `u >= v`).
+fn div_rem_knuth_d(u: &[u64], v: &[u64]) -> (Vec<u64>, Vec<u64>) {
+    let n = v.len();
+    let m = u.len() - n;
+    let shift = v[n - 1].leading_zeros();
+
+    let mut vn = vec![0u64; n];
+    if shift == 0 {
+        vn.copy_from_slice(v);
+    } else {
+        let mut carry = 0u64;
+        for i in 0..n {
+            vn[i] = (v[i] << shift) | carry;
+            carry = v[i] >> (64 - shift);
+        }
+    }
+
+    let mut un = vec![0u64; u.len() + 1];
+    if shift == 0 {
+        un[..u.len()].copy_from_slice(u);
+    } else {
+        let mut carry = 0u64;
+        for i in 0..u.len() {
+            un[i] = (u[i] << shift) | carry;
+            carry = u[i] >> (64 - shift);
+        }
+        un[u.len()] = carry;
+    }
+
+    let v1 = vn[n - 1] as u128;
+    let v0 = vn[n - 2] as u128;
+    let mut q = vec![0u64; m + 1];
+
+    for j in (0..=m).rev() {
+        let u2 = un[j + n] as u128;
+        let u1 = un[j + n - 1] as u128;
+        let u0 = un[j + n - 2] as u128;
+        let num = (u2 << 64) | u1;
+
+        let (mut q_hat, mut r_hat) = if u2 >= v1 {
+            (u64::MAX as u128, num - (u64::MAX as u128) * v1)
+        } else {
+            (num / v1, num % v1)
+        };
+
+        while r_hat < (1u128 << 64) && q_hat * v0 > ((r_hat << 64) | u0) {
+            q_hat -= 1;
+            r_hat += v1;
+        }
+
+        let mut borrow = 0u128;
+        for i in 0..n {
+            let prod = q_hat * (vn[i] as u128) + borrow;
+            let sub = prod as u64;
+            borrow = prod >> 64;
+            let (res, b1) = un[j + i].overflowing_sub(sub);
+            un[j + i] = res;
+            if b1 {
+                borrow += 1;
+            }
+        }
+        let (res_top, b_top) = un[j + n].overflowing_sub(borrow as u64);
+        un[j + n] = res_top;
+
+        if b_top {
+            q_hat -= 1;
+            let mut carry = 0u64;
+            for i in 0..n {
+                let (s1, c1) = un[j + i].overflowing_add(vn[i]);
+                let (s2, c2) = s1.overflowing_add(carry);
+                un[j + i] = s2;
+                carry = u64::from(c1) + u64::from(c2);
+            }
+            un[j + n] = un[j + n].wrapping_add(carry);
+        }
+
+        q[j] = q_hat as u64;
+    }
+
+    let mut r = vec![0u64; n];
+    if shift == 0 {
+        r.copy_from_slice(&un[..n]);
+    } else {
+        let mut carry = 0u64;
+        for i in (0..n).rev() {
+            r[i] = (un[i] >> shift) | carry;
+            carry = un[i] << (64 - shift);
+        }
+    }
+
+    (q, r)
+}
+
+// ============================================================================
+// Infinite Sign-Extended Two's-Complement Bitwise Operations
+// ============================================================================
+
+#[derive(Clone, Copy)]
+enum BitOp {
+    And,
+    Or,
+    Xor,
+}
+
+impl BitOp {
+    #[inline(always)]
+    fn apply(self, a: u64, b: u64) -> u64 {
+        match self {
+            Self::And => a & b,
+            Self::Or => a | b,
+            Self::Xor => a ^ b,
+        }
+    }
+}
+
+#[inline]
+fn first_nonzero_limb(src: IntSource<'_>) -> usize {
+    for i in 0..src.len() {
+        if src.limb(i) != 0 {
+            return i;
+        }
+    }
+    src.len()
+}
+
+#[inline(always)]
+fn tc_limb(src: IntSource<'_>, first_nz: usize, idx: usize) -> u64 {
+    if !src.is_negative() {
+        return src.limb(idx);
+    }
+    if idx >= src.len() {
+        return u64::MAX;
+    }
+    match idx.cmp(&first_nz) {
+        Ordering::Less => 0,
+        Ordering::Equal => src.limb(idx).wrapping_neg(),
+        Ordering::Greater => !src.limb(idx),
+    }
+}
+
+fn bitwise_binary_op(
+    heap: &mut HeapMut<'_>,
+    a: RawWord,
+    b: RawWord,
+    op: BitOp,
+) -> Result<RawWord, HeapErr> {
+    if let (Some(va), Some(vb)) = (a.as_small(), b.as_small()) {
+        return Ok(from_i64(heap, op.apply(va as u64, vb as u64) as i64));
+    }
+    let sa = read_int_in_heap(heap, a)?;
+    let sb = read_int_in_heap(heap, b)?;
+    let fz_a = first_nonzero_limb(sa);
+    let fz_b = first_nonzero_limb(sb);
+    let sign_a = if sa.is_negative() { u64::MAX } else { 0 };
+    let sign_b = if sb.is_negative() { u64::MAX } else { 0 };
+
+    let len = sa.len().max(sb.len());
+    let mut out = Vec::with_capacity(len + 1);
+    for i in 0..len {
+        out.push(op.apply(tc_limb(sa, fz_a, i), tc_limb(sb, fz_b, i)));
+    }
+    let out_sign = op.apply(sign_a, sign_b);
+    if out_sign == 0 {
+        Ok(from_sign_and_limbs(heap, false, &out))
+    } else {
+        let mut carry = 1u64;
+        for slot in &mut out {
+            let (v, c) = (!*slot).overflowing_add(carry);
+            *slot = v;
+            carry = u64::from(c);
+        }
+        if carry != 0 {
+            out.push(carry);
+        }
+        Ok(from_sign_and_limbs(heap, true, &out))
+    }
+}
+
+/// Erlang bitwise AND (`a band b`) with infinite sign extension for negatives.
+#[inline]
+pub fn bigint_band(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
+    bitwise_binary_op(heap, a, b, BitOp::And)
+}
+
+/// Erlang bitwise OR (`a bor b`) with infinite sign extension for negatives.
+#[inline]
+pub fn bigint_bor(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
+    bitwise_binary_op(heap, a, b, BitOp::Or)
+}
+
+/// Erlang bitwise XOR (`a bxor b`) with infinite sign extension for negatives.
+#[inline]
+pub fn bigint_bxor(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
+    bitwise_binary_op(heap, a, b, BitOp::Xor)
+}
+
+/// Erlang bitwise NOT (`bnot a == -(a + 1)`).
+#[inline]
+pub fn bigint_bnot(heap: &mut HeapMut<'_>, a: RawWord) -> Result<RawWord, HeapErr> {
+    if let Some(va) = a.as_small() {
+        return Ok(from_i64(heap, !va));
+    }
+    let plus_one = bigint_add(heap, a, RawWord::small(1))?;
+    bigint_neg(heap, plus_one)
+}
+
+/// Erlang bitwise left shift (`a bsl shift`), supporting negative shifts as right shifts.
+pub fn bigint_bsl(heap: &mut HeapMut<'_>, a: RawWord, shift: RawWord) -> Result<RawWord, HeapErr> {
+    let res = {
+        let sa = read_int_in_heap(heap, a)?;
+        let ss = read_int_in_heap(heap, shift)?;
+        if ss.is_zero() || sa.is_zero() {
+            return Ok(a);
+        }
+        if ss.is_negative() {
+            shift_right_mag_limbs(sa, ss)?
+        } else {
+            shift_left_mag_limbs(sa, ss)?
+        }
+    };
+    match res {
+        ShiftOut::Immediate(w) => Ok(w),
+        ShiftOut::Limbs(neg, limbs) => Ok(from_sign_and_limbs(heap, neg, &limbs)),
+    }
+}
+
+/// Erlang bitwise right shift (`a bsr shift`), supporting negative shifts as left shifts.
+pub fn bigint_bsr(heap: &mut HeapMut<'_>, a: RawWord, shift: RawWord) -> Result<RawWord, HeapErr> {
+    let res = {
+        let sa = read_int_in_heap(heap, a)?;
+        let ss = read_int_in_heap(heap, shift)?;
+        if ss.is_zero() || sa.is_zero() {
+            return Ok(a);
+        }
+        if ss.is_negative() {
+            shift_left_mag_limbs(sa, ss)?
+        } else {
+            shift_right_mag_limbs(sa, ss)?
+        }
+    };
+    match res {
+        ShiftOut::Immediate(w) => Ok(w),
+        ShiftOut::Limbs(neg, limbs) => Ok(from_sign_and_limbs(heap, neg, &limbs)),
+    }
+}
+
+/// Convenience `a bsl shift` with an `i64` shift amount.
+pub fn bigint_bsl_i64(heap: &mut HeapMut<'_>, a: RawWord, shift: i64) -> Result<RawWord, HeapErr> {
+    let res = {
+        let sa = read_int_in_heap(heap, a)?;
+        if shift == 0 || sa.is_zero() {
+            return Ok(a);
+        }
+        let mag = shift.unsigned_abs();
+        if shift > 0 {
+            shift_left_u64_limbs(sa, mag)?
+        } else {
+            shift_right_u64_limbs(sa, mag)
+        }
+    };
+    match res {
+        ShiftOut::Immediate(w) => Ok(w),
+        ShiftOut::Limbs(neg, limbs) => Ok(from_sign_and_limbs(heap, neg, &limbs)),
+    }
+}
+
+/// Convenience `a bsr shift` with an `i64` shift amount.
+pub fn bigint_bsr_i64(heap: &mut HeapMut<'_>, a: RawWord, shift: i64) -> Result<RawWord, HeapErr> {
+    let res = {
+        let sa = read_int_in_heap(heap, a)?;
+        if shift == 0 || sa.is_zero() {
+            return Ok(a);
+        }
+        let mag = shift.unsigned_abs();
+        if shift > 0 {
+            shift_right_u64_limbs(sa, mag)
+        } else {
+            shift_left_u64_limbs(sa, mag)?
+        }
+    };
+    match res {
+        ShiftOut::Immediate(w) => Ok(w),
+        ShiftOut::Limbs(neg, limbs) => Ok(from_sign_and_limbs(heap, neg, &limbs)),
+    }
+}
+
+enum ShiftOut {
+    Immediate(RawWord),
+    Limbs(bool, Vec<u64>),
+}
+
+fn shift_left_mag_limbs(sa: IntSource<'_>, shift: IntSource<'_>) -> Result<ShiftOut, HeapErr> {
+    if shift.len() > 1 {
+        return Err(HeapErr::SystemLimit);
+    }
+    shift_left_u64_limbs(sa, shift.limb(0))
+}
+
+fn shift_right_mag_limbs(sa: IntSource<'_>, shift: IntSource<'_>) -> Result<ShiftOut, HeapErr> {
+    if shift.len() > 1 {
+        return Ok(ShiftOut::Immediate(if sa.is_negative() {
+            RawWord::small(-1)
+        } else {
+            RawWord::small(0)
+        }));
+    }
+    Ok(shift_right_u64_limbs(sa, shift.limb(0)))
+}
+
+fn shift_left_u64_limbs(sa: IntSource<'_>, shift: u64) -> Result<ShiftOut, HeapErr> {
+    let word_shift_u64 = shift / 64;
+    let bit_shift = (shift % 64) as u32;
+    let Ok(word_shift) = usize::try_from(word_shift_u64) else {
+        return Err(HeapErr::SystemLimit);
+    };
+    let alen = sa.len();
+    let Some(new_len) = alen
+        .checked_add(word_shift)
+        .and_then(|n| n.checked_add(usize::from(bit_shift != 0)))
+    else {
+        return Err(HeapErr::SystemLimit);
+    };
+    if new_len > MAX_BIGINT_LIMBS {
+        return Err(HeapErr::SystemLimit);
+    }
+    let mut out = vec![0u64; new_len];
+    if bit_shift == 0 {
+        for i in 0..alen {
+            out[word_shift + i] = sa.limb(i);
+        }
+    } else {
+        let mut carry = 0u64;
+        for i in 0..alen {
+            let v = sa.limb(i);
+            out[word_shift + i] = (v << bit_shift) | carry;
+            carry = v >> (64 - bit_shift);
+        }
+        out[word_shift + alen] = carry;
+    }
+    Ok(ShiftOut::Limbs(sa.is_negative(), out))
+}
+
+fn shift_right_u64_limbs(sa: IntSource<'_>, shift: u64) -> ShiftOut {
+    let word_shift_u64 = shift / 64;
+    let bit_shift = (shift % 64) as u32;
+    let neg = sa.is_negative();
+    let alen = sa.len();
+
+    let Ok(word_shift) = usize::try_from(word_shift_u64) else {
+        return ShiftOut::Immediate(if neg {
+            RawWord::small(-1)
+        } else {
+            RawWord::small(0)
+        });
+    };
+    if word_shift >= alen {
+        return ShiftOut::Immediate(if neg {
+            RawWord::small(-1)
+        } else {
+            RawWord::small(0)
+        });
+    }
+
+    let out_len = alen - word_shift;
+    let mut out = vec![0u64; out_len];
+    let mut dropped_nonzero = false;
+    if neg {
+        for i in 0..word_shift {
+            if sa.limb(i) != 0 {
+                dropped_nonzero = true;
+                break;
+            }
+        }
+        if bit_shift != 0
+            && !dropped_nonzero
+            && (sa.limb(word_shift) & ((1u64 << bit_shift) - 1)) != 0
+        {
+            dropped_nonzero = true;
+        }
+    }
+
+    if bit_shift == 0 {
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = sa.limb(word_shift + i);
+        }
+    } else {
+        let mut carry = 0u64;
+        for i in (0..out_len).rev() {
+            let v = sa.limb(word_shift + i);
+            out[i] = (v >> bit_shift) | carry;
+            carry = v << (64 - bit_shift);
+        }
+    }
+
+    if neg && dropped_nonzero {
+        let mut carry = 1u64;
+        for slot in &mut out {
+            let (v, c) = (*slot).overflowing_add(carry);
+            *slot = v;
+            carry = u64::from(c);
+            if carry == 0 {
+                break;
+            }
+        }
+        if carry != 0 {
+            out.push(carry);
+        }
+    }
+
+    ShiftOut::Limbs(neg, out)
+}
+
+// ============================================================================
+// Exact IEEE-754 `f64` Conversion & Lossless `BigInt <-> f64` Comparison
+// ============================================================================
+
+/// Extracts a 64-bit window of bits `[shift .. shift + 53]` right-aligned at bit 0 from `limbs`.
+#[inline]
+fn extract_53_bits(limb_at: impl Fn(usize) -> u64, limb_len: usize, shift: usize) -> u64 {
+    let word_idx = shift / 64;
+    let bit_off = (shift % 64) as u32;
+    let lo = if word_idx < limb_len {
+        limb_at(word_idx)
+    } else {
+        0
+    };
+    if bit_off == 0 {
+        lo
+    } else {
+        let hi = if word_idx + 1 < limb_len {
+            limb_at(word_idx + 1)
+        } else {
+            0
+        };
+        (lo >> bit_off) | (hi << (64 - bit_off))
+    }
+}
+
+#[inline]
+fn any_low_bit_set(limb_at: impl Fn(usize) -> u64, up_to_bit: usize) -> bool {
+    let full_words = up_to_bit / 64;
+    let rem_bits = (up_to_bit % 64) as u32;
+    for i in 0..full_words {
+        if limb_at(i) != 0 {
+            return true;
+        }
+    }
+    if rem_bits != 0 {
+        let mask = (1u64 << rem_bits) - 1;
+        if (limb_at(full_words) & mask) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn get_bit(limb_at: impl Fn(usize) -> u64, bit_idx: usize) -> bool {
+    let word_idx = bit_idx / 64;
+    let bit_off = (bit_idx % 64) as u32;
+    ((limb_at(word_idx) >> bit_off) & 1) != 0
+}
+
+fn limbs_to_f64(is_neg: bool, limbs: &[RawWord]) -> Option<f64> {
+    let len = limbs.len();
+    if len == 0 {
+        return Some(0.0);
+    }
+    let top = limbs[len - 1].0;
+    if top == 0 {
+        return Some(0.0);
+    }
+    let bit_len = (len - 1) * 64 + (64 - top.leading_zeros() as usize);
+    if bit_len <= 53 {
+        let mag = limbs[0].0 as f64;
+        return Some(if is_neg { -mag } else { mag });
+    }
+    if bit_len > 1024 {
+        return None;
+    }
+    let mut exp = bit_len - 1;
+    let shift = exp - 52;
+    let limb_at = |i: usize| limbs[i].0;
+    let mut mant = extract_53_bits(limb_at, len, shift);
+    let half = get_bit(limb_at, shift - 1);
+    let sticky = any_low_bit_set(limb_at, shift - 1);
+    if half && (sticky || (mant & 1) == 1) {
+        mant += 1;
+        if mant == (1u64 << 53) {
+            mant = 1u64 << 52;
+            exp += 1;
+            if exp > 1023 {
+                return None;
+            }
+        }
+    }
+    let sign_bit = if is_neg { 1u64 << 63 } else { 0 };
+    let biased_exp = ((exp + 1023) as u64) << 52;
+    let frac = mant & ((1u64 << 52) - 1);
+    Some(f64::from_bits(sign_bit | biased_exp | frac))
+}
+
+/// Converts a `Small` or `HDR_BIG_INT` to `f64`, returning `None` if not an integer
+/// or if `|value|` overflows `f64::MAX` (OTP `badarith`).
+pub fn bigint_to_f64<'a, 'turn>(read: &TurnRead<'a, 'turn>, word: BrandWord<'turn>) -> Option<f64> {
+    if let Some(v) = word.as_small() {
+        return Some(v as f64);
+    }
+    let view = read_bigint_view(read, word)?;
+    limbs_to_f64(view.is_negative, view.raw_limbs)
+}
+
+/// Converts a `Small` or `HDR_BIG_INT` in `HeapMut` to `f64` (`None` on `> f64::MAX` overflow).
+pub fn bigint_to_f64_in_heap(heap: &HeapMut<'_>, raw: RawWord) -> Result<Option<f64>, HeapErr> {
+    match read_int_in_heap(heap, raw)? {
+        IntSource::Small { neg, mag } => {
+            let v = if neg { -(mag as f64) } else { mag as f64 };
+            Ok(Some(v))
+        }
+        IntSource::Big { neg, limbs } => Ok(limbs_to_f64(neg, limbs)),
+    }
+}
+
+/// Lossless comparison of an arbitrary integer `(neg_n, bit_len_n, limb_at, limb_len)` vs finite `f64`.
+#[inline]
+fn cmp_int_parts_with_f64(
+    neg_n: bool,
+    bit_len_n: usize,
+    limb_at: impl Fn(usize) -> u64,
+    limb_len: usize,
+    f: f64,
+) -> Ordering {
+    if f.is_nan() {
+        return Ordering::Less;
+    }
+    if bit_len_n == 0 {
+        return if f == 0.0 {
+            Ordering::Equal
+        } else if f > 0.0 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    if f == 0.0 {
+        return if neg_n {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let bits = f.to_bits();
+    let neg_f = (bits >> 63) != 0;
+    if neg_n != neg_f {
+        return if neg_n {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+
+    let biased_exp = ((bits >> 52) & 0x7FF) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+
+    let mag_ord = if biased_exp == 0x7FF {
+        Ordering::Less
+    } else if biased_exp == 0 {
+        // Subnormal: `0 < |f| < 1 <= |N|`
+        Ordering::Greater
+    } else {
+        let unbiased_exp = biased_exp - 1023;
+        if unbiased_exp < 0 {
+            Ordering::Greater
+        } else {
+            let exp = unbiased_exp as usize;
+            let n_msb = bit_len_n - 1;
+            if n_msb != exp {
+                n_msb.cmp(&exp)
+            } else {
+                let mant = (1u64 << 52) | frac;
+                if exp <= 52 {
+                    let k = 52 - exp;
+                    (limb_at(0) << k).cmp(&mant)
+                } else {
+                    let s = exp - 52;
+                    let top_n = extract_53_bits(&limb_at, limb_len, s);
+                    match top_n.cmp(&mant) {
+                        Ordering::Less => Ordering::Less,
+                        Ordering::Greater => Ordering::Greater,
+                        Ordering::Equal => {
+                            if any_low_bit_set(&limb_at, s) {
+                                Ordering::Greater
+                            } else {
+                                Ordering::Equal
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if neg_n { mag_ord.reverse() } else { mag_ord }
+}
+
+/// Lossless `i64 <-> f64` comparison without `2^53` rounding loss.
+#[inline]
+pub(crate) fn cmp_i64_f64_lossless(i: i64, f: f64) -> Ordering {
+    let mag = i.unsigned_abs();
+    let bit_len = if mag == 0 {
+        0
+    } else {
+        64 - mag.leading_zeros() as usize
+    };
+    cmp_int_parts_with_f64(i < 0, bit_len, |_| mag, usize::from(mag != 0), f)
+}
+
+/// Lossless `BigInt <-> f64` comparison without `2^53` or `> 2^1024` rounding loss.
+#[inline]
+pub(crate) fn cmp_bigint_f64(is_neg: bool, limbs: &[RawWord], f: f64) -> Ordering {
+    let len = limbs.len();
+    if len == 0 {
+        return cmp_i64_f64_lossless(0, f);
+    }
+    let bit_len = (len - 1) * 64 + (64 - limbs[len - 1].0.leading_zeros() as usize);
+    cmp_int_parts_with_f64(is_neg, bit_len, |idx| limbs[idx].0, len, f)
+}
