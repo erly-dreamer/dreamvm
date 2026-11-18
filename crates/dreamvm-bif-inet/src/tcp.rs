@@ -2105,7 +2105,7 @@ impl PreparedSelectedTcpAccept {
                             delivery,
                             crate::resource::ClassicActiveDelivery {
                                 sender: tx,
-                                waker: self.deliveries.waker(),
+                                waker: self.deliveries.waker_for_registration(delivery),
                             },
                         )
                     })
@@ -2118,7 +2118,12 @@ impl PreparedSelectedTcpAccept {
                     wake.wake();
                 }
             } else {
-                spawn_socket_reader(inner, tx, self.deliveries.waker(), &self.handle);
+                spawn_socket_reader(
+                    inner,
+                    tx,
+                    self.deliveries.waker_for_registration(delivery),
+                    &self.handle,
+                );
                 resource
                     .with_value(|state| state.set_delivery_id(delivery))
                     .expect("fresh selected TCP resource is open");
@@ -5235,7 +5240,7 @@ fn register_classic_active_delivery(
                 delivery,
                 crate::resource::ClassicActiveDelivery {
                     sender: tx,
-                    waker: deliveries.waker(),
+                    waker: deliveries.waker_for_registration(delivery),
                 },
             );
             state.inner().arm_budget(mode);
@@ -5346,7 +5351,7 @@ fn tcp_setopt_active_from_original(
                                 delivery,
                                 crate::resource::ClassicActiveDelivery {
                                     sender: tx,
-                                    waker: deliveries.waker(),
+                                    waker: deliveries.waker_for_registration(delivery),
                                 },
                             )
                         })
@@ -5361,7 +5366,7 @@ fn tcp_setopt_active_from_original(
                             deliveries.deregister(delivery);
                             atom_einval()
                         })?;
-                    reader = Some((tx, handle));
+                    reader = Some((tx, handle, delivery));
                 }
             }
             if connected && selection_changed {
@@ -5382,8 +5387,13 @@ fn tcp_setopt_active_from_original(
                     wake.wake();
                 }
             }
-            if let Some((tx, handle)) = reader {
-                spawn_socket_reader(inner.clone(), tx, deliveries.waker(), &handle);
+            if let Some((tx, handle, delivery)) = reader {
+                spawn_socket_reader(
+                    inner.clone(),
+                    tx,
+                    deliveries.waker_for_registration(delivery),
+                    &handle,
+                );
             }
             if notify_passive {
                 if let Some(slot) = passive.as_mut() {
@@ -6042,7 +6052,12 @@ pub fn bif_inet_monitor_1_selected<'call>(
     };
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_))
         && let Some(watcher) = async_bif::owning_pid_attribution()
-        && registry.register_owned(resource.clone(), mref, watcher, socket_delivery::waker())
+        && registry.register_owned(
+            resource.clone(),
+            mref,
+            watcher.clone(),
+            socket_delivery::waker_for_pid(watcher),
+        )
         && !is_live_socket_resource(&resource)
     {
         notify_socket_down_atom(&registry, resource.as_ptr() as usize, "noproc");

@@ -914,8 +914,12 @@ constructs and publishes each bounded slice.
 
 Empty-path costs matter because the scheduler polls several of these queues.
 Channels keep a pending count or equivalent fast check so an empty slot does
-not acquire a mutex. Wake decisions remain outside the queue: delivery and
-scheduling are different responsibilities.
+not acquire a mutex. Multi-scheduler runtimes register indexed home wakers and
+a non-pinning PID-home resolver on `SocketDeliveryRegistry`, so active socket
+readers, owner-addressed notices, select readiness, and attributed native traps
+wake only the owning scheduler home while preserving broadcast fallback when
+home resolution is absent or a process is moving. Wake decisions remain outside
+the queue: delivery and scheduling are different responsibilities.
 
 ## Async ownership attribution
 

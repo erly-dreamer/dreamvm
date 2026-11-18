@@ -474,6 +474,20 @@ impl PidDirectory {
         result
     }
 
+    /// Observe the current home scheduler index of `pid` without acquiring a
+    /// cell lookup pin or mutating route-observation counters.
+    ///
+    /// Returns `Ok(Some(home))` for active or pending-spawn residents, and
+    /// `Ok(None)` when the resident is currently moving so wakeup callers can
+    /// fall back to conservative broadcast.
+    ///
+    /// # Errors
+    /// Returns the original PID-domain, liveness, or directory-state refusal.
+    #[doc(hidden)]
+    pub fn peek_route_home(&self, pid: &Pid) -> Result<Option<usize>, PidMigrationError> {
+        self.live_set.peek_route_home(pid)
+    }
+
     /// Resolve the original route under the exact borrowed runtime lifetime.
     /// The result remains observational and grants no arrival admission.
     /// # Errors

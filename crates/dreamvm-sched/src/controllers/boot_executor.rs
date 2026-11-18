@@ -1251,9 +1251,9 @@ fn drive_until_exit(
     // the scheduler's `block_on`-based I/O park. Register an `unpark` callback
     // with the socket-delivery registry instead. Other idle sources use the
     // polling intervals below as their backstop.
-    scheduler
+    let _boot_socket_waker = scheduler
         .socket_delivery_registry()
-        .register_waker(std::sync::Arc::new({
+        .register_scoped_waker(std::sync::Arc::new({
             let driver = std::thread::current();
             move || driver.unpark()
         }));

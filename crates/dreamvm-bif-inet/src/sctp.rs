@@ -1959,7 +1959,7 @@ fn spawn_sctp_reader(
         let Some(descriptor) = as_sctp(&inner.sock_handle) else {
             return;
         };
-        let waker = registry.waker();
+        let waker = registry.waker_for_registration(delivery_id);
         loop {
             // Arm the close signal before observing the closed flag: the
             // shutdown notification is a `notify_waiters` broadcast now that the

@@ -6324,14 +6324,20 @@ impl Scheduler {
     /// The registry holds the poke type-erased (`Fn()`), so `dreamvm-resources`
     /// (layer 5) never names tokio, matching the other typed ingress lanes.
     fn register_socket_delivery_waker(&self) {
+        let home = (self.id.get() as usize)
+            .checked_sub(1)
+            .expect("scheduler IDs are one-based");
         let notify = Arc::clone(&self.io.socket_delivery_notify);
         let doorbell = Arc::clone(&self.io.doorbell);
         self.env
             .socket_delivery_registry
-            .register_waker(Arc::new(move || {
-                doorbell.ring();
-                notify.notify_one();
-            }));
+            .register_home_waker(
+                home,
+                Arc::new(move || {
+                    doorbell.ring();
+                    notify.notify_one();
+                }),
+            );
     }
 
     /// Wake this scheduler when a final session handle queues retirement.

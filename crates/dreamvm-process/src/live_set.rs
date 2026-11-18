@@ -1140,6 +1140,40 @@ impl ProcessPublication {
         self.resolve_route_key(key)
     }
 
+    fn peek_route_home(&self, pid: &Pid) -> Result<Option<usize>, PidMigrationError> {
+        let key = self.local_key(pid).ok_or(PidMigrationError::ForeignPid)?;
+        if !self.routes_enabled.load(Ordering::Acquire) {
+            return Err(PidMigrationError::RoutesDisabled);
+        }
+        let guard = self.shards[shard_of_key(key)]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cell = guard
+            .entries
+            .get(&key)
+            .and_then(PublicationEntry::live)
+            .ok_or(PidMigrationError::NotLive)?;
+        let decoded = if let Some(fast) = cell.try_decode_fast() {
+            fast
+        } else {
+            let state = cell
+                .state
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cell.decode(&state)
+                .map_err(|_| PidMigrationError::CorruptState)?
+        };
+        match decoded_route_phase(decoded) {
+            Ok(ResolvedRoutePhase::PendingSpawn { home } | ResolvedRoutePhase::Active { home }) => {
+                Ok(Some(usize::from(home)))
+            }
+            #[cfg(test)]
+            Ok(ResolvedRoutePhase::Moving { .. }) => Ok(None),
+            Err(PidMigrationError::NotActive) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     fn resolve_route_in_runtime(
         &self,
         pid: &Pid,
@@ -2617,6 +2651,10 @@ impl LiveSet {
 
     pub(crate) fn resolve_route(&self, pid: &Pid) -> Result<ResolvedRoute, PidMigrationError> {
         self.publication.resolve_route(pid)
+    }
+
+    pub(crate) fn peek_route_home(&self, pid: &Pid) -> Result<Option<usize>, PidMigrationError> {
+        self.publication.peek_route_home(pid)
     }
 
     #[cfg(test)]

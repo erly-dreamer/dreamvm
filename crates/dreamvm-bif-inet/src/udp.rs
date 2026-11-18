@@ -1648,7 +1648,12 @@ impl PreparedSelectedUdpOpen {
                 "a private selected UDP delivery remains registered through publication"
             );
             inner.arm_budget(mode);
-            spawn_udp_reader(inner, tx, self.deliveries.waker(), &self.handle);
+            spawn_udp_reader(
+                inner,
+                tx,
+                self.deliveries.waker_for_registration(delivery),
+                &self.handle,
+            );
             resource
                 .with_value(|state| state.set_delivery_id(delivery))
                 .expect("fresh selected UDP resource is open");
@@ -4836,7 +4841,12 @@ pub(crate) fn apply_original_udp_setopt_with_passive(
                                 deliveries.deregister(delivery);
                                 atom_einval()
                             })?;
-                        spawn_udp_reader(inner, tx, deliveries.waker(), &handle);
+                        spawn_udp_reader(
+                            inner,
+                            tx,
+                            deliveries.waker_for_registration(delivery),
+                            &handle,
+                        );
                     }
                     if notify_passive {
                         if let Some(slot) = passive.as_mut() {

@@ -478,6 +478,13 @@ fn wire_scheduler_refs(
 
         let pid_directory = scheds[0].process_state().pid_directory_handle();
         let inbox_directory = pid_directory.enable_inbox_routes();
+        let socket_pid_directory = Arc::clone(&pid_directory);
+        scheds[0]
+            .arc_environment()
+            .socket_delivery_registry
+            .install_home_resolver(Arc::new(move |pid: &DreamPid| {
+                socket_pid_directory.peek_route_home(pid).ok().flatten()
+            }));
         let dist_routes = Arc::new(dist_routes);
         for (i, sched) in scheds.iter_mut().enumerate() {
             sched.install_dist_inbox_routes(Arc::clone(&dist_routes));

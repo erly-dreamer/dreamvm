@@ -404,7 +404,7 @@ where
     OP: FnOnce(CancelToken, Option<crate::blocking_pool::BlockingAdmission>) -> T + Send + 'static,
 {
     let allocation_context = dreamvm_alloc::capture_context();
-    let wake = socket_delivery::waker();
+    let wake = socket_delivery::waker_for_current_owner();
     let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
     let producer = match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
@@ -601,8 +601,8 @@ where
         }
     };
 
-    if async_bif::owning_pid_attribution().is_some() {
-        let wake = socket_delivery::waker();
+    if let Some(owner) = async_bif::owning_pid_attribution() {
+        let wake = socket_delivery::waker_for_pid(owner);
         let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
         let store = Arc::clone(&slot);
         let (exit, ended) = ProducerExit::new(wake);
@@ -736,15 +736,14 @@ where
     OP: FnOnce(&S, CancelToken) -> T + Send + 'static,
     Build: FnOnce(Option<T>, S) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
 {
-    assert!(
-        async_bif::owning_pid_attribution().is_some(),
-        "yielding-to-trap admission requires one attributed scheduler process"
-    );
+    let Some(owner) = async_bif::owning_pid_attribution() else {
+        panic!("yielding-to-trap admission requires one attributed scheduler process");
+    };
     let allocation_context = dreamvm_alloc::capture_context();
     let accounting = crate::blocking_pool::current();
     let cancel = CancelToken::new();
     let guard = CancelOnDrop::new(cancel.clone());
-    let wake = socket_delivery::waker();
+    let wake = socket_delivery::waker_for_pid(owner);
     let slot = Arc::new(Mutex::new((Some(source), None)));
     let store = Arc::clone(&slot);
     let worker_cancel = cancel.clone();

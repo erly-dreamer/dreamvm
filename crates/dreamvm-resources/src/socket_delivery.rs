@@ -709,6 +709,9 @@ impl ActiveMode {
 struct SocketRegistration {
     /// Controlling process: target of all active-mode messages.
     owner: Pid,
+    /// Optional shared owner cell allocated only when a targeted registration
+    /// waker is minted, updated in lockstep with `owner`.
+    shared_owner: Option<Arc<Mutex<Pid>>>,
     /// The exact canonical socket identity that user code matches on as
     /// the `Socket` element of each message tuple.
     socket: SocketIdentity,
@@ -720,6 +723,24 @@ struct SocketRegistration {
     rx: Option<Receiver<SocketMessage>>,
     /// `true` once a `Closed`/`Error` has been observed; further drains skip it.
     finished: bool,
+}
+
+impl SocketRegistration {
+    fn update_owner(&mut self, new_owner: Pid) {
+        if let Some(shared) = &self.shared_owner {
+            *shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = new_owner.clone();
+        }
+        self.owner = new_owner;
+    }
+
+    fn shared_owner(&mut self) -> Arc<Mutex<Pid>> {
+        Arc::clone(
+            self.shared_owner
+                .get_or_insert_with(|| Arc::new(Mutex::new(self.owner.clone()))),
+        )
+    }
 }
 
 /// Why one selected controlling-process pause rejected before mutation.
@@ -797,7 +818,7 @@ impl SocketOwnerTransferPause {
         if !set_provider_owner(&new_owner) {
             return Err(SocketOwnerTransferPauseError::ProviderClosed);
         }
-        registration.owner = new_owner;
+        registration.update_owner(new_owner);
         registration.active = self.prior_active;
         Ok(())
     }
@@ -844,38 +865,187 @@ pub struct PendingDelivery {
 /// never names tokio.
 pub type SocketDeliveryWakeFn = Arc<dyn Fn() + Send + Sync>;
 
-/// A cheap, `Clone + Send + Sync` fan-out handle a socket reader task fires
-/// after each [`SocketMessage`] push to wake every parked scheduler.
-///
-/// Mirrors the `port_table.data_notify()` clone the port reader holds, but
-/// fans out to *all* registered scheduler wakers (N>1) because the registry is
-/// per-VM (shared across the N scheduler threads) while each scheduler parks on
-/// its own `Notify`. Firing every waker wakes every parked scheduler; each then
-/// drains only the deliveries it owns via [`SocketDeliveryRegistry::drain_where`]
-/// (a spurious wake of a non-owner costs one idle re-poll trip, never a hang --
-/// the same conservative wakeup the cross-scheduler poke documents). The
-/// underlying `Notify` permit coalesces, so overlapping wakes are harmless.
-#[derive(Clone)]
-pub struct SocketDeliveryWaker {
-    wakers: Arc<Mutex<Vec<SocketDeliveryWakeFn>>>,
+/// Thread-safe resolver mapping a VM-owned [`Pid`] to its zero-based scheduler
+/// home index when uniquely resident, or `None` when in transit or unknown.
+#[doc(hidden)]
+pub type SocketDeliveryHomeResolver = std::sync::Arc<dyn Fn(&Pid) -> Option<usize> + Send + Sync>;
+
+#[derive(Default)]
+struct WakerSet {
+    home_wakers: Vec<Option<SocketDeliveryWakeFn>>,
+    untargeted: Vec<SocketDeliveryWakeFn>,
 }
 
-impl SocketDeliveryWaker {
-    /// Fire every registered scheduler wake callback.
-    ///
-    /// Called by the reader task on the tokio reactor thread after a successful
-    /// channel push. Holds the lock only for the duration of the fan-out (a few
-    /// `notify_one` calls); never blocks beyond that. A `None`/empty waker list
-    /// (no scheduler installed one -- bare-unit tests without a tokio idle
-    /// select) is a no-op: the delivery still drains within one bounded park.
-    pub fn wake(&self) {
-        let wakers = self
+#[derive(Clone)]
+struct SharedHomeResolver {
+    #[cfg(not(loom))]
+    inner: Arc<std::sync::OnceLock<SocketDeliveryHomeResolver>>,
+    #[cfg(loom)]
+    inner: Arc<Mutex<Option<SocketDeliveryHomeResolver>>>,
+}
+
+impl SharedHomeResolver {
+    fn new() -> Self {
+        Self {
+            #[cfg(not(loom))]
+            inner: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(loom)]
+            inner: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn install(&self, resolver: SocketDeliveryHomeResolver) {
+        #[cfg(not(loom))]
+        {
+            let _ = self.inner.set(resolver);
+        }
+        #[cfg(loom)]
+        {
+            *self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolver);
+        }
+    }
+
+    fn resolve(&self, pid: &Pid) -> Option<usize> {
+        self.with_resolver(|resolve| resolve(pid))
+    }
+
+    fn with_resolver<R>(
+        &self,
+        f: impl FnOnce(&SocketDeliveryHomeResolver) -> Option<R>,
+    ) -> Option<R> {
+        #[cfg(not(loom))]
+        {
+            self.inner.get().and_then(f)
+        }
+        #[cfg(loom)]
+        {
+            let resolver = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            resolver.as_ref().and_then(f)
+        }
+    }
+}
+
+#[derive(Clone)]
+enum WakeTarget {
+    All,
+    Home(usize),
+    Pid(Pid),
+    SharedOwner(Arc<Mutex<Pid>>),
+}
+
+fn wake_waker_set(wakers: &Mutex<WakerSet>, target_home: Option<usize>) {
+    enum WakePlan {
+        None,
+        One(SocketDeliveryWakeFn),
+        Many(Vec<SocketDeliveryWakeFn>),
+    }
+    let plan = {
+        let set = wakers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(home) = target_home
+            && let Some(Some(home_fn)) = set.home_wakers.get(home)
+        {
+            if set.untargeted.is_empty() {
+                WakePlan::One(Arc::clone(home_fn))
+            } else {
+                let mut list = Vec::with_capacity(1 + set.untargeted.len());
+                list.push(Arc::clone(home_fn));
+                list.extend(set.untargeted.iter().cloned());
+                WakePlan::Many(list)
+            }
+        } else {
+            let home_count = set.home_wakers.iter().flatten().count();
+            let total = home_count + set.untargeted.len();
+            if total == 0 {
+                WakePlan::None
+            } else if total == 1 {
+                let one = set
+                    .home_wakers
+                    .iter()
+                    .flatten()
+                    .next()
+                    .or_else(|| set.untargeted.first())
+                    .cloned()
+                    .expect("single waker present");
+                WakePlan::One(one)
+            } else {
+                let mut list = Vec::with_capacity(total);
+                list.extend(set.home_wakers.iter().flatten().cloned());
+                list.extend(set.untargeted.iter().cloned());
+                WakePlan::Many(list)
+            }
+        }
+    };
+    match plan {
+        WakePlan::None => {}
+        WakePlan::One(wake) => wake(),
+        WakePlan::Many(list) => {
+            for wake in list {
+                wake();
+            }
+        }
+    }
+}
+
+/// Guard removing a temporary untargeted waker on drop (such as a boot driver's
+/// thread `unpark` hook).
+#[doc(hidden)]
+pub struct ScopedSocketWaker {
+    wakers: Arc<Mutex<WakerSet>>,
+    wake: SocketDeliveryWakeFn,
+}
+
+impl Drop for ScopedSocketWaker {
+    fn drop(&mut self) {
+        let mut set = self
             .wakers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for w in wakers.iter() {
-            w();
+        if let Some(pos) = set
+            .untargeted
+            .iter()
+            .position(|candidate| Arc::ptr_eq(candidate, &self.wake))
+        {
+            set.untargeted.swap_remove(pos);
         }
+    }
+}
+
+/// A cheap, `Clone + Send + Sync` handle a socket reader task or async trap
+/// fires after publishing work to wake the owning parked scheduler (or fan out
+/// conservatively when untargeted or in transit).
+#[derive(Clone)]
+pub struct SocketDeliveryWaker {
+    wakers: Arc<Mutex<WakerSet>>,
+    home_resolver: SharedHomeResolver,
+    target: WakeTarget,
+}
+
+impl SocketDeliveryWaker {
+    /// Fire the targeted owning scheduler waker when resolvable, or fan out to
+    /// all registered wakers otherwise.
+    pub fn wake(&self) {
+        let target_home = match &self.target {
+            WakeTarget::All => None,
+            WakeTarget::Home(home) => Some(*home),
+            WakeTarget::Pid(pid) => self.home_resolver.resolve(pid),
+            WakeTarget::SharedOwner(owner) => self.home_resolver.with_resolver(|resolve| {
+                let pid = owner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                resolve(&pid)
+            }),
+        };
+        wake_waker_set(&self.wakers, target_home);
     }
 }
 
@@ -911,8 +1081,9 @@ pub struct SocketDeliveryRegistry {
     /// Scheduler wakeup callbacks fired by a reader task after each push so a
     /// parked scheduler drains the delivery promptly (the active-mode delivery
     /// wakeup seam). Empty until a scheduler installs one via
-    /// [`Self::register_waker`]; the reader fans out via [`Self::waker`].
-    wakers: Arc<Mutex<Vec<SocketDeliveryWakeFn>>>,
+    /// [`Self::register_waker`] or [`Self::register_home_waker`].
+    wakers: Arc<Mutex<WakerSet>>,
+    home_resolver: SharedHomeResolver,
 }
 
 struct RegistryInner {
@@ -1067,7 +1238,11 @@ impl PreparedSocketNotice {
     /// # Panics
     /// Panics if the original notice credit or typed reply is missing.
     pub fn commit(mut self) {
-        {
+        enum NoticeWake {
+            Home(usize),
+            Owner(Pid),
+        }
+        let notice_wake = {
             let mut reg = self
                 .registry
                 .inner
@@ -1082,6 +1257,10 @@ impl PreparedSocketNotice {
                 PreparedSocketNoticeKind::InetReply { result: None, .. }
                     | PreparedSocketNoticeKind::DriverFailure { outcome: None, .. }
             ));
+            let target = match &pending.notice {
+                PreparedSocketNoticeKind::DriverFailure { home, .. } => NoticeWake::Home(*home),
+                _ => NoticeWake::Owner(pending.owner.clone()),
+            };
             assert!(reg.reserved_notices > 0);
             reg.reserved_notices -= 1;
             assert!(reg.pending_passive.len() < reg.pending_passive.capacity());
@@ -1089,8 +1268,12 @@ impl PreparedSocketNotice {
             self.registry
                 .pending_passive_count
                 .store(reg.pending_passive.len(), Ordering::Relaxed);
+            target
+        };
+        match notice_wake {
+            NoticeWake::Home(home) => self.registry.wake_home(home),
+            NoticeWake::Owner(owner) => self.registry.wake_owner(&owner),
         }
-        self.registry.waker().wake();
     }
 }
 impl Drop for PreparedSocketNotice {
@@ -1129,7 +1312,8 @@ impl SocketDeliveryRegistry {
             }),
             registered_count: AtomicUsize::new(0),
             pending_passive_count: AtomicUsize::new(0),
-            wakers: Arc::new(Mutex::new(Vec::new())),
+            wakers: Arc::new(Mutex::new(WakerSet::default())),
+            home_resolver: SharedHomeResolver::new(),
         }
     }
 
@@ -1168,31 +1352,110 @@ impl SocketDeliveryRegistry {
         owner.local_parts(&self.identity_domain).is_some()
     }
 
-    /// Install a scheduler wakeup callback (the active-mode delivery wakeup
-    /// seam).
-    ///
-    /// The scheduler calls this once at construction with a closure that pokes
-    /// its idle-park `Notify`. A reader task that pushes a [`SocketMessage`]
-    /// fires every installed callback via [`Self::waker`], so a parked scheduler
-    /// wakes and drains the delivery within one loop trip instead of waiting out
-    /// its bounded re-poll. See [`SocketDeliveryWaker`].
+    /// Install an untargeted wakeup callback (for single-scheduler tests or
+    /// non-indexed drivers).
     pub fn register_waker(&self, wake: SocketDeliveryWakeFn) {
         self.wakers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .untargeted
             .push(wake);
     }
 
-    /// A cheap, clonable fan-out handle the reader task fires after each push.
-    ///
-    /// Shares the registry's waker list, so a scheduler that installs a callback
-    /// after the reader was armed is still woken by subsequent pushes. The
-    /// handle is `Send + Sync` and carries no socket state, so it travels into a
-    /// spawned tokio reader task unchanged (mirroring the `data_notify` clone the
-    /// port reader holds).
+    /// Install a temporary untargeted wakeup callback that is removed when the
+    /// returned guard drops.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn register_scoped_waker(&self, wake: SocketDeliveryWakeFn) -> ScopedSocketWaker {
+        self.wakers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .untargeted
+            .push(Arc::clone(&wake));
+        ScopedSocketWaker {
+            wakers: Arc::clone(&self.wakers),
+            wake,
+        }
+    }
+
+    /// Install a wakeup callback for zero-based scheduler `home`.
+    #[doc(hidden)]
+    pub fn register_home_waker(&self, home: usize, wake: SocketDeliveryWakeFn) {
+        let mut set = self
+            .wakers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if set.home_wakers.len() <= home {
+            set.home_wakers.resize_with(home + 1, || None);
+        }
+        set.home_wakers[home] = Some(wake);
+    }
+
+    /// Install the VM's thread-safe `Pid -> home` resolver for targeted wakes.
+    #[doc(hidden)]
+    pub fn install_home_resolver(&self, resolver: SocketDeliveryHomeResolver) {
+        self.home_resolver.install(resolver);
+    }
+
+    fn wake_owner(&self, owner: &Pid) {
+        let target_home = self.home_resolver.resolve(owner);
+        wake_waker_set(&self.wakers, target_home);
+    }
+
+    fn wake_home(&self, home: usize) {
+        wake_waker_set(&self.wakers, Some(home));
+    }
+
+    /// A cheap, clonable fan-out handle that wakes every registered scheduler.
     pub fn waker(&self) -> SocketDeliveryWaker {
         SocketDeliveryWaker {
             wakers: Arc::clone(&self.wakers),
+            home_resolver: self.home_resolver.clone(),
+            target: WakeTarget::All,
+        }
+    }
+
+    /// A cheap, clonable handle that wakes only `owner`'s resolved scheduler
+    /// home when available, falling back to fan-out otherwise.
+    #[doc(hidden)]
+    pub fn waker_for_pid(&self, owner: Pid) -> SocketDeliveryWaker {
+        SocketDeliveryWaker {
+            wakers: Arc::clone(&self.wakers),
+            home_resolver: self.home_resolver.clone(),
+            target: WakeTarget::Pid(owner),
+        }
+    }
+
+    /// A cheap, clonable handle that wakes zero-based scheduler `home` when
+    /// registered, falling back to fan-out otherwise.
+    #[doc(hidden)]
+    pub fn waker_for_home(&self, home: usize) -> SocketDeliveryWaker {
+        SocketDeliveryWaker {
+            wakers: Arc::clone(&self.wakers),
+            home_resolver: self.home_resolver.clone(),
+            target: WakeTarget::Home(home),
+        }
+    }
+
+    /// A cheap, clonable handle bound to socket registration `id` that tracks
+    /// `controlling_process/2` owner transfers and wakes only the current
+    /// owner's scheduler home when available.
+    #[doc(hidden)]
+    pub fn waker_for_registration(&self, id: u64) -> SocketDeliveryWaker {
+        let shared = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sockets
+            .get_mut(&id)
+            .map(SocketRegistration::shared_owner);
+        match shared {
+            Some(owner) => SocketDeliveryWaker {
+                wakers: Arc::clone(&self.wakers),
+                home_resolver: self.home_resolver.clone(),
+                target: WakeTarget::SharedOwner(owner),
+            },
+            None => self.waker(),
         }
     }
 
@@ -1222,6 +1485,7 @@ impl SocketDeliveryRegistry {
             id,
             SocketRegistration {
                 owner,
+                shared_owner: None,
                 socket,
                 kind,
                 active: ActiveMode::Passive,
@@ -1260,7 +1524,7 @@ impl SocketDeliveryRegistry {
         match reg.sockets.get_mut(&id) {
             Some(s) => {
                 s.active = active.normalized();
-                s.owner = owner;
+                s.update_owner(owner);
                 if rx.is_some() {
                     s.rx = rx;
                 }
@@ -1485,6 +1749,7 @@ impl SocketDeliveryRegistry {
         if !self.accepts_owner(&owner) || !socket.accepts_domain(&self.identity_domain) {
             return false;
         }
+        let wake_owner = owner.clone();
         {
             let mut reg = self
                 .inner
@@ -1504,7 +1769,7 @@ impl SocketDeliveryRegistry {
             self.pending_passive_count
                 .store(reg.pending_passive.len(), Ordering::Relaxed);
         }
-        self.waker().wake();
+        self.wake_owner(&wake_owner);
         true
     }
 
@@ -1563,7 +1828,7 @@ impl SocketDeliveryRegistry {
             });
             (was_once, passive)
         };
-        let emit_passive = passive.is_some();
+        let passive_owner = passive.as_ref().map(|entry| entry.owner.clone());
         if let Some(passive) = passive {
             let additional = reg
                 .reserved_notices
@@ -1575,8 +1840,8 @@ impl SocketDeliveryRegistry {
                 .store(reg.pending_passive.len(), Ordering::Relaxed);
         }
         drop(reg);
-        if emit_passive {
-            self.waker().wake();
+        if let Some(owner) = passive_owner {
+            self.wake_owner(&owner);
         }
         Some(rearmed_once)
     }
@@ -1592,7 +1857,7 @@ impl SocketDeliveryRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match reg.sockets.get_mut(&id) {
             Some(s) => {
-                s.owner = owner;
+                s.update_owner(owner);
                 true
             }
             None => false,
@@ -1628,7 +1893,7 @@ impl SocketDeliveryRegistry {
         if !update() {
             return false;
         }
-        row.owner = new_owner;
+        row.update_owner(new_owner);
         true
     }
 
@@ -1784,72 +2049,76 @@ impl SocketDeliveryRegistry {
         // gone, and the recovered guard a later caller sees would be silently
         // short. Deciding first keeps the queue intact through a panic, and the
         // partition below is infallible.
-        let selected: Vec<DrainDisposition> = reg
-            .pending_passive
-            .iter()
-            .map(|pending| {
-                #[cfg(feature = "test-observability")]
-                if reg.held_inet_reply_owner.as_ref() == Some(&pending.owner)
-                    && matches!(pending.notice, PreparedSocketNoticeKind::InetReply { .. })
-                {
-                    return DrainDisposition::Leave;
-                }
-                match &pending.notice {
-                    PreparedSocketNoticeKind::DriverFailure { home: original, .. } => {
-                        (home == Some(*original)).into()
-                    }
-                    _ => owner_class(&pending.owner),
-                }
-            })
-            .collect();
         let mut discarded = Vec::new();
-        // Retain the queue allocation promised to accepted subscription credits.
-        // The original population is visited once, preserving kept FIFO order.
-        for disposition in selected {
-            let pending = reg
+        if !reg.pending_passive.is_empty() {
+            let selected: Vec<DrainDisposition> = reg
                 .pending_passive
-                .pop_front()
-                .expect("one decision names one original notice");
-            if disposition == DrainDisposition::Discard {
-                discarded.push(pending);
-            } else if disposition == DrainDisposition::Take {
-                out.push(PendingDelivery {
-                    owner: pending.owner,
-                    socket: pending.socket,
-                    kind: pending.kind,
-                    message: match pending.notice {
-                        PreparedSocketNoticeKind::Passive => SocketMessage::Passive,
-                        PreparedSocketNoticeKind::Error(reason) => SocketMessage::ErrorAtom(reason),
-                        PreparedSocketNoticeKind::DriverFailure { home, outcome } => {
-                            let (error, emit_closed, close_port) =
-                                outcome.expect("completed original driver failure");
-                            SocketMessage::DriverFailure {
-                                home,
-                                error,
-                                emit_closed,
-                                close_port,
+                .iter()
+                .map(|pending| {
+                    #[cfg(feature = "test-observability")]
+                    if reg.held_inet_reply_owner.as_ref() == Some(&pending.owner)
+                        && matches!(pending.notice, PreparedSocketNoticeKind::InetReply { .. })
+                    {
+                        return DrainDisposition::Leave;
+                    }
+                    match &pending.notice {
+                        PreparedSocketNoticeKind::DriverFailure { home: original, .. } => {
+                            (home == Some(*original)).into()
+                        }
+                        _ => owner_class(&pending.owner),
+                    }
+                })
+                .collect();
+            // Retain the queue allocation promised to accepted subscription credits.
+            // The original population is visited once, preserving kept FIFO order.
+            for disposition in selected {
+                let pending = reg
+                    .pending_passive
+                    .pop_front()
+                    .expect("one decision names one original notice");
+                if disposition == DrainDisposition::Discard {
+                    discarded.push(pending);
+                } else if disposition == DrainDisposition::Take {
+                    out.push(PendingDelivery {
+                        owner: pending.owner,
+                        socket: pending.socket,
+                        kind: pending.kind,
+                        message: match pending.notice {
+                            PreparedSocketNoticeKind::Passive => SocketMessage::Passive,
+                            PreparedSocketNoticeKind::Error(reason) => {
+                                SocketMessage::ErrorAtom(reason)
                             }
-                        }
-                        PreparedSocketNoticeKind::Closed { receipt } => {
-                            SocketMessage::ClosedNotice(receipt)
-                        }
-                        PreparedSocketNoticeKind::EmptyOut => SocketMessage::EmptyOutQueue,
-                        PreparedSocketNoticeKind::InetReply { tag, result } => {
-                            SocketMessage::InetReply {
-                                tag,
-                                result: result
-                                    .expect("only a completed command publishes its notice"),
+                            PreparedSocketNoticeKind::DriverFailure { home, outcome } => {
+                                let (error, emit_closed, close_port) =
+                                    outcome.expect("completed original driver failure");
+                                SocketMessage::DriverFailure {
+                                    home,
+                                    error,
+                                    emit_closed,
+                                    close_port,
+                                }
                             }
-                        }
-                    },
-                    emit_passive: false,
-                });
-            } else {
-                reg.pending_passive.push_back(pending);
+                            PreparedSocketNoticeKind::Closed { receipt } => {
+                                SocketMessage::ClosedNotice(receipt)
+                            }
+                            PreparedSocketNoticeKind::EmptyOut => SocketMessage::EmptyOutQueue,
+                            PreparedSocketNoticeKind::InetReply { tag, result } => {
+                                SocketMessage::InetReply {
+                                    tag,
+                                    result: result
+                                        .expect("only a completed command publishes its notice"),
+                                }
+                            }
+                        },
+                        emit_passive: false,
+                    });
+                } else {
+                    reg.pending_passive.push_back(pending);
+                }
             }
+            self.pending_passive_count
+                .store(reg.pending_passive.len(), Ordering::Relaxed);
         }
-        self.pending_passive_count
-            .store(reg.pending_passive.len(), Ordering::Relaxed);
 
         for s in reg.sockets.values_mut() {
             if s.finished {
@@ -2103,6 +2372,24 @@ pub fn waker() -> SocketDeliveryWaker {
     current_or_fallback().waker()
 }
 
+/// A PID-targeted wakeup handle for the currently-installed per-VM registry.
+#[cfg(not(loom))]
+#[doc(hidden)]
+pub fn waker_for_pid(owner: Pid) -> SocketDeliveryWaker {
+    current_or_fallback().waker_for_pid(owner)
+}
+
+/// A wakeup handle targeting the currently-attributed slot owner if present,
+/// or untargeted fan-out otherwise.
+#[cfg(not(loom))]
+#[doc(hidden)]
+pub fn waker_for_current_owner() -> SocketDeliveryWaker {
+    match crate::async_bif::owning_pid_attribution() {
+        Some(owner) => current_or_fallback().waker_for_pid(owner),
+        None => waker(),
+    }
+}
+
 /// Construct an inert off-slot wake handle for loom builds.
 ///
 /// Loom has no slot-scoped or thread-local fallback registry, but modules that
@@ -2113,8 +2400,24 @@ pub fn waker() -> SocketDeliveryWaker {
 #[cfg(loom)]
 pub fn waker() -> SocketDeliveryWaker {
     SocketDeliveryWaker {
-        wakers: Arc::new(Mutex::new(Vec::new())),
+        wakers: Arc::new(Mutex::new(WakerSet::default())),
+        home_resolver: SharedHomeResolver::new(),
+        target: WakeTarget::All,
     }
+}
+
+/// Inert PID-targeted wake handle for loom builds.
+#[cfg(loom)]
+#[doc(hidden)]
+pub fn waker_for_pid(_owner: Pid) -> SocketDeliveryWaker {
+    waker()
+}
+
+/// Inert current-owner wake handle for loom builds.
+#[cfg(loom)]
+#[doc(hidden)]
+pub fn waker_for_current_owner() -> SocketDeliveryWaker {
+    waker()
 }
 
 /// Drain all pending socket messages across every armed registration, applying
@@ -5155,5 +5458,114 @@ mod tests {
                 tuple([atom("sctp_passive"), TestTerm::Resource])
             );
         }
+    }
+
+    #[test]
+    fn targeted_home_wakers_wake_only_owner_home_and_follow_owner_transfer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let domain = VmIdentityDomain::new();
+        let reg = Arc::new(SocketDeliveryRegistry::new(domain.clone()));
+        let wakes: [Arc<AtomicUsize>; 4] = std::array::from_fn(|_| Arc::new(AtomicUsize::new(0)));
+        for (home, counter) in wakes.iter().enumerate() {
+            let counter = Arc::clone(counter);
+            reg.register_home_waker(
+                home,
+                Arc::new(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }),
+            );
+        }
+        let resolver_domain = domain.clone();
+        reg.install_home_resolver(std::sync::Arc::new(move |pid| {
+            let (id, _) = pid.local_parts(&resolver_domain)?;
+            if id == 99 {
+                None
+            } else {
+                Some((id as usize) % 4)
+            }
+        }));
+
+        let owner_1 = domain.mint_pid(1, 0).unwrap(); // home 1
+        let owner_3 = domain.mint_pid(3, 0).unwrap(); // home 3
+        let moving = domain.mint_pid(99, 0).unwrap(); // unresolved -> broadcast
+        let port = domain.mint_port(5).unwrap();
+
+        let id = reg
+            .register(
+                owner_1.clone(),
+                SocketIdentity::Port(port.clone()),
+                SocketKind::Tcp,
+            )
+            .unwrap();
+        let reg_waker = reg.waker_for_registration(id);
+        reg_waker.wake();
+        assert_eq!(
+            wakes
+                .iter()
+                .map(|c| c.load(Ordering::SeqCst))
+                .collect::<Vec<_>>(),
+            vec![0, 1, 0, 0]
+        );
+
+        // Owner transfer updates existing registration waker without re-spawning reader.
+        assert!(reg.set_owner(id, owner_3.clone()));
+        reg_waker.wake();
+        assert_eq!(
+            wakes
+                .iter()
+                .map(|c| c.load(Ordering::SeqCst))
+                .collect::<Vec<_>>(),
+            vec![0, 1, 0, 1]
+        );
+
+        // Passive notice wakes only target owner's home.
+        assert!(reg.notify_passive(
+            owner_1.clone(),
+            SocketIdentity::Port(port.clone()),
+            SocketKind::Tcp
+        ));
+        assert_eq!(
+            wakes
+                .iter()
+                .map(|c| c.load(Ordering::SeqCst))
+                .collect::<Vec<_>>(),
+            vec![0, 2, 0, 1]
+        );
+
+        // DriverFailure targets its explicit Port Home even if owner differs.
+        let driver_notice =
+            SocketDeliveryRegistry::prepare_driver_failure_notice(&reg, owner_1, port, 2).unwrap();
+        driver_notice.commit_driver_failure(None, false, false);
+        assert_eq!(
+            wakes
+                .iter()
+                .map(|c| c.load(Ordering::SeqCst))
+                .collect::<Vec<_>>(),
+            vec![0, 2, 1, 1]
+        );
+
+        // Unresolved / moving PID falls back to conservative broadcast across all homes.
+        reg.waker_for_pid(moving).wake();
+        assert_eq!(
+            wakes
+                .iter()
+                .map(|c| c.load(Ordering::SeqCst))
+                .collect::<Vec<_>>(),
+            vec![1, 3, 2, 2]
+        );
+
+        // Scoped waker fires while held and unregisters on drop.
+        let boot_wakes = Arc::new(AtomicUsize::new(0));
+        {
+            let boot_counter = Arc::clone(&boot_wakes);
+            let _guard = reg.register_scoped_waker(Arc::new(move || {
+                boot_counter.fetch_add(1, Ordering::SeqCst);
+            }));
+            reg_waker.wake();
+            assert_eq!(boot_wakes.load(Ordering::SeqCst), 1);
+        }
+        reg_waker.wake();
+        assert_eq!(boot_wakes.load(Ordering::SeqCst), 1);
     }
 }

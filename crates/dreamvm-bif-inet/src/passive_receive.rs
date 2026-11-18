@@ -134,7 +134,7 @@ where
     Build: FnOnce(T) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
     Dead: FnOnce() -> Box<dyn ResumeRecipe + Send> + Send + 'static,
 {
-    if dreamvm_resources::async_bif::owning_pid_attribution().is_none() {
+    let Some(owner) = dreamvm_resources::async_bif::owning_pid_attribution() else {
         return crate::trap::trap_io(
             async move {
                 let result = io.await;
@@ -145,7 +145,7 @@ where
             build,
             dead,
         );
-    }
+    };
     let handle =
         tokio::runtime::Handle::try_current().map_err(|_| InetTrapAdmissionError::NoRuntime)?;
     let context = dreamvm_alloc::capture_context();
@@ -155,7 +155,7 @@ where
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let completion = ReceiveCompletion {
         sender: Some(sender),
-        wake: dreamvm_resources::socket_delivery::waker(),
+        wake: dreamvm_resources::socket_delivery::waker_for_pid(owner),
     };
     let io = AccountedReceive {
         future: Some(Box::pin(io)),

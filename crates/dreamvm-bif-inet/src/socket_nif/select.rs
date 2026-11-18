@@ -68,11 +68,12 @@ pub(super) fn new_select_registration_ref(
     owner: Pid,
     active: bool,
 ) -> Arc<SelectRegistration> {
+    let wake = socket_delivery::waker_for_pid(owner.clone());
     Arc::new(SelectRegistration {
         handle,
         owner,
         inbox: native_message_inbox::current_or_fallback(),
-        wake: socket_delivery::waker(),
+        wake,
         state: Mutex::new(if active {
             SelectRegistrationState::Armed
         } else {
