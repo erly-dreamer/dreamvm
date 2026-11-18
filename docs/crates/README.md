@@ -40,10 +40,12 @@ own.
 - [`dreamvm-bif-traits`](dreamvm-bif-traits.md) — Shared traits for
   process-aware BIFs, generated environment shims, and higher-order callbacks.
 - [`dreamvm-core-bif`](dreamvm-core-bif.md) — zero-`dyn`, single-register
-  `BifRet<'call>` ABI, `CORE_BIF_TABLE`, and zero-copy Rustler `0.37.4` bridge.
+  `BifRet<'call>` ABI, `CORE_BIF_TABLE` / `EXT_STDLIB_BIF_TABLE`, and zero-copy
+  Rustler `0.37.4` bridge.
 - [`dreamvm-core-heap`](dreamvm-core-heap.md) — generational per-actor
-  `RegionOwner` Cheney GC, `OriginAlloc`, `FlatMap`/`HAMT`, binaries,
-  `BigInt`, OTP 29 term comparison, cold resources, and `SPACE_DETACHED` ETS.
+  `RegionOwner` Cheney GC, `OriginAlloc`, `FlatMap`/`HAMT`, binaries and
+  `BsCreateBin`, `BigInt`, OTP 29 term comparison, cold resources,
+  `SPACE_DETACHED` ETS, and zero-AST `etf_wire`.
 - [`dreamvm-error`](dreamvm-error.md) — the values shared by BEAM exception
   handling and native BIF dispatch.
 - [`dreamvm-etf`](dreamvm-etf.md) — DREAM's boundary for the Erlang external
@@ -90,8 +92,8 @@ own.
 - [`dreamvm-bif-zstd`](dreamvm-bif-zstd.md) — The OTP `zstd` stdlib module,
   answered natively over libzstd.
 - [`dreamvm-core-code`](dreamvm-core-code.md) — OTP 29 `.beam` chunk loader,
-  `BytecodeStream`, `SPACE_LITERAL` materializer, inline-cache descriptors, and
-  transactional `CodeServer`.
+  `BytecodeStream`, `SPACE_LITERAL` materializer, 24-byte `ExportIC`/`MapKeyIC`,
+  and 2-generation `(curr, old, pending)` `CodeServer`.
 - [`dreamvm-gc`](dreamvm-gc.md) — the per-process heap, generational collection
   policy, mutable root contract, resource cleanup hook, and GC accounting.
 - [`dreamvm-ir`](dreamvm-ir.md) — `dreamvm-ir` turns a structurally loaded BEAM
@@ -114,8 +116,9 @@ own.
 - [`dreamvm-config`](dreamvm-config.md) — `dreamvm-config` parses and combines
   configuration used while a VM starts.
 - [`dreamvm-core-actor`](dreamvm-core-actor.md) — 128-byte cache-aligned
-  `ActorHot`, unified BEAM and Rust async homes, `TurnOutcome`, `MailboxQueue`,
-  `LocalTimerWheel`, and safe `ActorTable`.
+  `ActorHot`, generational `PidSlotDirectory`, MPSC `SignalEnvelope` +
+  `SchedulerDoorbell`, `LocalTimerWheel`, `PortTable` + `IoTrapHost`, and
+  `FlightRing`.
 - [`dreamvm-ets`](dreamvm-ets.md) — Erlang Term Storage for a DREAM VM.
 - [`dreamvm-interp`](dreamvm-interp.md) — `dreamvm-interp` executes lowered
   `DreamModule` instructions for one BEAM process at a time.
@@ -143,10 +146,11 @@ own.
   already-compiled OTP application directory for embedding in a Rust
   executable.
 - [`dreamvm-core-exec`](dreamvm-core-exec.md) — single-loop `run_turn`
-  bytecode interpreter and `SchedulerRuntime<D: RuntimeDriver>` with
-  `RealDriver` and deterministic `SimDriver`.
+  bytecode interpreter, `MultiSchedulerPool` / `SimCluster` /
+  `SchedulerRuntime`, and all 5 polyglot Rust process homes.
 - [`dreamvm-core-jit`](dreamvm-core-jit.md) — Cranelift register-pinned JIT
-  compiler, zero-stackmap pre-callout sync, and audited W^X `safe_loader`.
+  compiler, zero-stackmap pre-callout sync, `ExportIC` native calls,
+  `FuncJitSlot` warmup tiering, and audited W^X `safe_loader`.
 - [`dreamvm-distribution`](dreamvm-distribution.md) — DREAM's Erlang
   distribution wire layer.
 - [`dreamvm-host-runtime`](dreamvm-host-runtime.md) — `dreamvm-host-runtime`

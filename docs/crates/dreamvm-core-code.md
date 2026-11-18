@@ -6,8 +6,8 @@ Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif
 
 `dreamvm-core-code` parses compiled OTP 29 `.beam` modules, materializes
 module literals directly into `SPACE_LITERAL` word arenas, lowers BEAM opcodes
-into a dense 64-bit `BytecodeStream`, and manages active and `on_load`-staged
-modules inside `CodeServer`.
+into a dense 64-bit `BytecodeStream`, and manages 2-generation `(curr, old)`
+and `pending` `on_load` module lifecycles inside `CodeServer`.
 
 ## Scope
 
@@ -15,21 +15,23 @@ modules inside `CodeServer`.
   chunks via `erly-beam-format` and `erly-beam-disasm`, lowers instructions
   into 1-word-per-PC `Insn(u64)` sequences, resolves labels and export tables,
   and materializes `LitT` and inline compound literals (`Tuple`, lists,
-  `HeapBin`/`RefcBin`/bitstrings, `Float`, `FlatMap` + canonical `KeyTuple`,
-  `HAMT` for `> 32` keys, and external fun descriptors) directly into
-  `SPACE_LITERAL` with zero per-turn deserialization.
-- **Compact instruction and operand descriptors (`lib.rs`).** Defines `Insn(u64)`,
-  `Opcode`, `Reg16` (`X`/`Y` register tags), `Op16` (`XReg`, `YReg`,
-  `SmallImm14`, `LiteralIdx14`), `JumpTableDesc` (`DenseInt` O(1) dispatch and
-  `SortedWord` binary search), `FunctionDesc`, `BifSiteDesc`, `LambdaDesc`,
-  `MakeFunDesc`, `TupleBuildDesc`, `UpdateRecordDesc`, and inline-cache
-  descriptors (`ExportIC`, `MapKeyIC`, `BifIC`).
-- **Module registry and transactional `on_load` (`CodeServer`).** Indexes
-  modules by `u32` `mod_id` (`O(1)` lookup without `Arc` cloning on `ExportIC`
-  hits), tracks global code `epoch`, relocates per-module literal pools into
-  `CodeServer::global_literals`, and runs `load_with_on_load` with a
-  `std::mem::DropGuard` that rolls back `staged_on_load` and literal-pool
-  growth if an `on_load` hook fails or unwinds.
+  `HeapBin`/`RefcBin`/bitstrings, `BigInt`, `Float`, `FlatMap` + canonical
+  `KeyTuple`, `HAMT` for `> 32` keys, native records, and external fun
+  descriptors) directly into `SPACE_LITERAL` with zero per-turn deserialization.
+- **Compact instruction and inline-cache descriptors (`lib.rs`).** Defines
+  `Insn(u64)`, `Opcode`, `Reg16` (`X`/`Y` register tags), `Op16` (`XReg`,
+  `YReg`, `SmallImm14`, `LiteralIdx14`), `JumpTableDesc` (`DenseInt` O(1)
+  dispatch and `SortedWord` binary search), `FunctionDesc`, `BifSiteDesc`,
+  `LambdaDesc`, `MakeFunDesc`, `TupleBuildDesc`, `UpdateRecordDesc`, 24-byte
+  `ExportIC` and `MapKeyIC` descriptors, 16-byte `BifIC` descriptors, and
+  lock-free `AtomicU8` `FuncJitSlot` warmup tiering slots.
+- **Two-generation `(curr, old, pending)` `CodeServer` with `on_load` isolation and purge.**
+  Indexes modules by `u32` `mod_id` (`O(1)` lookup without `Arc` cloning on
+  `ExportIC` hits), tracks global code `epoch`, isolates `pending` `on_load`
+  candidates from external callers with `std::mem::DropGuard` rollback on
+  failure or unwind, shifts replaced modules from `curr` to `old` on hot
+  reload, and exposes `check_process_code` and lingering-process `purge_module`
+  reclamation.
 - **Category attribution.** Module instruction slices and metadata tables are
   allocated via `OriginAlloc<Code>`.
 
@@ -41,15 +43,14 @@ modules inside `CodeServer`.
   `dreamvm-core-actor` (Layer 7) and `dreamvm-core-exec` (Layer 8).
 - **Cranelift native code compilation and W^X memory sealing.** Owned by
   `dreamvm-core-jit` (Layer 8).
+- **Cluster-wide multi-node 2PC code reload coordination.** Owned by
+  `dreamvm-code-server-cluster` (Layer 9).
 
 ### Deferred (with engineering reason)
 
-- **Two-generation `(current, old)` module retention and lingering-process
-  `check_process_code` / `purge_module` reclamation.** `CodeServer` currently
-  keeps loaded `CodeModule` entries by `mod_id` in `modules_by_id` and updates
-  the `active` map on reload; adding explicit old-generation tracking and
-  process-frame scanning requires integration with the scheduler-wide actor
-  table in `dreamvm-core-exec`.
+- **Pre-lowered boot-image archive serialization.** `CodeModule` currently
+  lowers directly from `.beam` chunks in memory; snapshot serialization awaits
+  re-hosting `dreamvm-boot-image` onto the `BytecodeStream` descriptor format.
 
 ## Runtime stance
 

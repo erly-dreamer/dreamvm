@@ -7,11 +7,12 @@ Layer: 5 (depends on `dreamvm-core-word`).
 `dreamvm-core-heap` owns the generational per-actor memory subsystem and core
 term engines: category-attributed allocation (`OriginAlloc`), 4-phase Cheney
 copying collection (`RegionOwner`, `OverflowScratch`), arbitrary-precision
-integers (`bigint`), flat and HAMT maps (`flatmap`, `hamt`), binaries and
-bit-syntax matching (`binary`, `bs_match`), OTP 29 total and arithmetic term
-comparison (`compare`, `term_cmp`), cold resource custody (`cold_resources`),
-and detached ETS storage with a compiled match-specification engine (`ets`,
-`ets_full`).
+integers (`bigint`), flat and HAMT maps (`flatmap`, `hamt`), binaries,
+multi-segment bit-syntax construction, and bit-syntax matching (`binary`,
+`bs_create`, `bs_match`), OTP 29 total and arithmetic term comparison
+(`compare`, `term_cmp`), cold resource custody (`cold_resources`), detached ETS
+storage with a compiled match-specification engine (`ets`, `ets_full`), and
+zero-AST streaming External Term Format (`etf_wire`) wire encoding and decoding.
 
 ## Scope
 
@@ -32,11 +33,13 @@ and detached ETS storage with a compiled match-specification engine (`ets`,
   `update_map_exact_raw`. Maps exceeding 32 keys promote seamlessly into
   32-way bitmap-compressed `HAMT` nodes (`popcnt`, `u32::lowest_one`,
   `u32::isolate_lowest_one`) with path-copy persistence and collision nodes.
-- **Binaries and bit-syntax matching (`binary`, `bs_match`).** Inline
-  `HeapBin` (`<= 64` bytes), shared `RefcBin` (`Arc<TrackedBinBox>` under
+- **Binaries, `BsCreateBin`, and bit-syntax matching (`binary`, `bs_create`, `bs_match`).**
+  Inline `HeapBin` (`<= 64` bytes), shared `RefcBin` (`Arc<TrackedBinBox>` under
   `OriginAlloc<Binary>`), growable `WritableBin` (`bs_append`), zero-copy
-  `SubBin` windows using `[u8]::subslice_range`, and 4-word inline
-  `HDR_MATCH_CTX` (`bs_start_match_raw`, `bs_get_u8_raw`, `bs_get_u16_be_raw`,
+  `SubBin` windows using `[u8]::subslice_range`, multi-segment `BsCreateBin`
+  construction across integer, float, binary, and UTF-8/16/32 segments with
+  explicit `MAX_BS_CREATE_BYTES` bounds, and 4-word inline `HDR_MATCH_CTX`
+  (`bs_start_match_raw`, `bs_get_u8_raw`, `bs_get_u16_be_raw`,
   `bs_get_u32_be_raw`, `bs_test_tail_raw`).
 - **Inline `BigInt` and OTP 29 comparison (`bigint`, `compare`, `term_cmp`).**
   Normalized inline `HDR_BIG_INT` base-`2^64` arithmetic with canonical `Small`
@@ -45,13 +48,21 @@ and detached ETS storage with a compiled match-specification engine (`ets`,
   stack-bounded OTP 29 exact (`=:=`), arithmetic (`==`), and total term ordering
   (`Number < Atom < Reference < Fun < Port < Pid < Tuple < Map < Nil < List < Bitstring`).
 - **Cold resources and `SPACE_DETACHED` ETS (`cold_resources`, `ets`, `ets_full`).**
-  `ColdResourceTable` manages generational `HDR_COLD_HANDLE` slots for
-  `ResourceArc<T>` and magic-reference payloads, with `catch_unwind`-contained
-  `PendingFinalizerQueue` and call-scoped `BytePinSlab`. `ets` provides a
-  16-shard `ShardedEtsSet`, and `ets_full` implements all four OTP table modes
-  (`Set`, `OrderedSet`, `Bag`, `DuplicateBag`) in `SPACE_DETACHED` `DetachedRow`
-  slabs with `update_element`, `update_counter`, key-bound `OrderedSet`
-  continuations, and the `DirectMatchSpec` bytecode compiler and evaluator.
+  `ColdResourceTable` and `SharedColdResourceTable` manage generational
+  `HDR_COLD_HANDLE` slots for `ResourceArc<T>` (`KeepGuard` deferred
+  finalization), `ResourceMonitor` notifications, and magic-reference payloads,
+  with `catch_unwind`-contained `PendingFinalizerQueue` and call-scoped
+  `BytePinSlab`. `ets` provides a 16-shard `ShardedEtsSet`, and `ets_full`
+  implements all four OTP table modes (`Set`, `OrderedSet`, `Bag`,
+  `DuplicateBag`) in `SPACE_DETACHED` `DetachedRow` slabs with `update_element`,
+  `update_counter`, key-bound `OrderedSet` continuations, and the
+  `DirectMatchSpec` bytecode compiler and evaluator.
+- **Zero-AST streaming ETF and distribution wire engine (`etf_wire`).**
+  Single-pass `v131` External Term Format encoder and decoder operating directly
+  over `TurnRead<'_, '_>`, `&HeapMut<'_>`, and `SPACE_DETACHED`
+  `DetachedEtfSlab`s (`OriginAlloc<Processes>`), including 2048-slot
+  `DIST_HEADER` `OutAtomCache` compression and 64 KiB `DFLAG_FRAGMENTS`
+  streaming reassembly without intermediate `erly_etf::Term` AST allocation.
 
 ## Out of scope
 
@@ -60,21 +71,19 @@ and detached ETS storage with a compiled match-specification engine (`ets`,
 - **BIF dispatch ABI, `.beam` file decoding, process mailboxes, and scheduling.**
   Owned by `dreamvm-core-bif`, `dreamvm-core-code`, `dreamvm-core-actor`, and
   `dreamvm-core-exec`.
+- **Distribution socket handshakes, EPMD registration, and TLS transport.**
+  Owned by the distribution and node crates above the wire term codec.
 - **Global process-wide allocator installation.** Owned by the host binary under
   [ADR 0052](../decisions/0052-observe-vm-allocation-origins.md); this crate
   only attributes its own container allocations via `OriginAlloc<C>`.
 
 ### Deferred (with engineering reason)
 
-- **Multi-word `HDR_EXTERNAL_ID` and `HDR_NATIVE_REC` GC layout entries.**
-  `decode_header_layout` in `region.rs` currently handles 2-word `HDR_EXTERNAL_ID`
-  and `HDR_LOCAL_REF`; extending it to 3- and 4-word 96-bit/5-word reference
-  payloads and variable-length EEP-79 native records depends on wiring the
-  `erly_bridge` remote constructors and ETF wire codec in the next integration
-  step.
-- **Direct ETF wire codec (`etf_wire`) and `BsCreateBin` multi-segment builder.**
-  Waiting on `erly-etf` integration at the distribution/code boundary so a
-  single pass writes directly into `HeapMut` without duplicating ETF tag tables.
+- **Extended 4- and 5-word `DFLAG_V4_NC` reference GC layout entries.**
+  `decode_header_layout` in `region.rs` handles standard 2-word 96-bit
+  `HDR_LOCAL_REF` and `HDR_EXTERNAL_ID` payloads; extending `RegionOwner`
+  collection to wide 3- and 4-word `DFLAG_V4_NC` alias-pid-reference blocks
+  awaits distributed alias-reference routing cutover at the node boundary.
 
 ## Runtime stance
 

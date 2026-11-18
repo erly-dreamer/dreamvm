@@ -25,10 +25,15 @@ pub const EXT_ID_KIND_PID: u8 = 0;
 pub const EXT_ID_KIND_PORT: u8 = 1;
 /// `HeaderWord` flag bits `0..2` discriminant for external (remote) references.
 pub const EXT_ID_KIND_REF: u8 = 2;
+/// 17-bit `NodeSlot` mask inside `HeaderWord::payload` (`bits 15..32`) when a 96-bit
+/// external reference packs `id2` into the upper 32 bits of `payload` (`bits 32..64`),
+/// matching `dreamvm-core-heap::etf_wire` and 2-word `RegionOwner` GC layout.
+pub const EXT_REF_NODE_SLOT_MASK: u64 = (1 << 17) - 1;
 
 const EXT_ID_KIND_MASK: u8 = 0b11;
 const EXT_REF_LEN_SHIFT: u8 = 2;
 const EXT_REF_LEN_MASK: u8 = 0b111;
+const EXT_REF_FLAG_WIDE: u8 = 1 << 5;
 
 const MAX_PACKED_LOCAL_PID_SERIAL: u32 = 0x00FF_FFFF;
 const MAX_PACKED_LOCAL_PORT_ID: u64 = (1_u64 << 46) - 1;
@@ -243,8 +248,9 @@ impl EncodedIdentity {
     /// Returns the active slice of encoded `RawWord`s (`1..=4` words).
     #[inline(always)]
     pub fn as_words(&self) -> &[RawWord] {
-        let n = (self.len as usize).min(4);
-        &self.words[..n]
+        self.words
+            .get(..usize::from(self.len))
+            .unwrap_or(&self.words)
     }
 }
 
@@ -600,27 +606,29 @@ pub fn identity_to_erly_port(
 // ============================================================================
 
 #[inline]
-fn pack_ref_ids(hdr: RawWord, ids: &[u32]) -> Result<EncodedIdentity, BridgeError> {
+fn pack_wide_ref_ids(hdr: RawWord, ids: &[u32]) -> Result<EncodedIdentity, BridgeError> {
     let len = ids.len();
     if len == 0 || len > REF_MAX_IDS {
         return Err(BridgeError::InvalidRefLen);
     }
     let mut padded = [0u32; REF_MAX_IDS];
-    padded[..len].copy_from_slice(ids);
-    let w1 = RawWord(((padded[1] as u64) << 32) | (padded[0] as u64));
+    if let Some(dst) = padded.get_mut(..len) {
+        dst.copy_from_slice(ids);
+    }
+    let w1 = RawWord((u64::from(padded[1]) << 32) | u64::from(padded[0]));
     if len <= 2 {
         return Ok(EncodedIdentity::boxed2(hdr, w1));
     }
-    let w2 = RawWord(((padded[3] as u64) << 32) | (padded[2] as u64));
+    let w2 = RawWord((u64::from(padded[3]) << 32) | u64::from(padded[2]));
     if len <= 4 {
         return Ok(EncodedIdentity::boxed3(hdr, w1, w2));
     }
-    let w3 = RawWord(padded[4] as u64);
+    let w3 = RawWord(u64::from(padded[4]));
     Ok(EncodedIdentity::boxed4(hdr, w1, w2, w3))
 }
 
 #[inline]
-fn unpack_ref_ids(
+fn unpack_wide_ref_ids(
     id_len: usize,
     words: &[RawWord],
     node: Atom,
@@ -642,12 +650,15 @@ fn unpack_ref_ids(
         let w3 = words.get(3).ok_or(BridgeError::TruncatedIdentity)?.0;
         ids[4] = w3 as u32;
     }
-    Ref::new(node, creation, &ids[..id_len]).map_err(|_| BridgeError::InvalidRefLen)
+    let slice = ids.get(..id_len).ok_or(BridgeError::InvalidRefLen)?;
+    Ref::new(node, creation, slice).map_err(|_| BridgeError::InvalidRefLen)
 }
 
 /// Encodes a local or remote [`erly_symbols::Ref`] into boxed `RawWord`s (`HDR_LOCAL_REF` or
-/// `HDR_EXTERNAL_ID`), losslessly preserving full 96-bit `[id0, id1, id2]` and up to 5-word
-/// OTP 26+ `DFLAG_V4_NC` reference payloads plus `creation` and `node`.
+/// `HDR_EXTERNAL_ID`), losslessly preserving full 96-bit `[id0, id1, id2]` references inside
+/// the canonical **2-word** (`16 B`) heap layout (`id2` in `HeaderWord::payload`, `(id1 << 32) | id0`
+/// in `word1`, matching `RegionOwner` Cheney GC and `etf_wire`) as well as up to 5-word OTP 26+
+/// `DFLAG_V4_NC` alias-pid-references, `creation`, and `node`.
 ///
 /// # Errors
 ///
@@ -664,14 +675,26 @@ pub fn erly_ref_to_identity(
         return Err(BridgeError::InvalidRefLen);
     }
     if reference.node().as_str() == local_node && reference.creation() == local_creation {
-        let hdr = RawWord(HeaderWord::new(HeaderSubtag::LocalRef, id_len as u8, 0).0);
-        return pack_ref_ids(hdr, ids);
+        let id0 = ids.first().copied().unwrap_or(0);
+        let id1 = ids.get(1).copied().unwrap_or(0);
+        let id2 = ids.get(2).copied().unwrap_or(0);
+        let hdr = RawWord(HeaderWord::new(HeaderSubtag::LocalRef, id_len as u8, u64::from(id2)).0);
+        let w1 = RawWord((u64::from(id1) << 32) | u64::from(id0));
+        if id_len <= 3 {
+            return Ok(EncodedIdentity::boxed2(hdr, w1));
+        }
+        let id3 = ids.get(3).copied().unwrap_or(0);
+        let id4 = ids.get(4).copied().unwrap_or(0);
+        let w2 = RawWord((u64::from(id4) << 32) | u64::from(id3));
+        return Ok(EncodedIdentity::boxed3(hdr, w1, w2));
     }
     erly_ref_to_external_identity(nodes, reference)
 }
 
 /// Encodes any [`erly_symbols::Ref`] as an `HDR_EXTERNAL_ID` boxed identity in `nodes`,
-/// preserving full 96-bit `[id0, id1, id2]` (and up to 5-word `V4_NC`) words + `creation` + `NodeName`.
+/// preserving full 96-bit `[id0, id1, id2]` references in 2 words (`payload = (id2 << 17) | slot`,
+/// `word1 = (id1 << 32) | id0` when `slot <= EXT_REF_NODE_SLOT_MASK`) and up to 5-word `V4_NC`
+/// or wide-slot references losslessly.
 ///
 /// # Errors
 ///
@@ -686,16 +709,29 @@ pub fn erly_ref_to_external_identity(
         return Err(BridgeError::InvalidRefLen);
     }
     let slot = nodes.intern(reference.node().as_str(), reference.creation());
-    let flags = EXT_ID_KIND_REF | ((id_len as u8) << EXT_REF_LEN_SHIFT);
-    let hdr = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, flags, slot.0 as u64).0);
-    pack_ref_ids(hdr, ids)
+    if id_len <= 3 && u64::from(slot.0) <= EXT_REF_NODE_SLOT_MASK {
+        let id0 = ids.first().copied().unwrap_or(0);
+        let id1 = ids.get(1).copied().unwrap_or(0);
+        let id2 = ids.get(2).copied().unwrap_or(0);
+        let flags = EXT_ID_KIND_REF | ((id_len as u8) << EXT_REF_LEN_SHIFT);
+        let payload = (u64::from(id2) << 17) | u64::from(slot.0);
+        let hdr = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, flags, payload).0);
+        let w1 = RawWord((u64::from(id1) << 32) | u64::from(id0));
+        return Ok(EncodedIdentity::boxed2(hdr, w1));
+    }
+    let flags = EXT_ID_KIND_REF | EXT_REF_FLAG_WIDE | ((id_len as u8) << EXT_REF_LEN_SHIFT);
+    let hdr = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, flags, u64::from(slot.0)).0);
+    pack_wide_ref_ids(hdr, ids)
 }
 
 /// Decodes a `HDR_LOCAL_REF` or `HDR_EXTERNAL_ID` word sequence back into a canonical
 /// [`erly_symbols::Ref`], preserving `[id0, id1, id2]` (or up to 5 words), `creation`, and `node`.
 ///
-/// Also supports legacy 2-word `RawWord::local_ref_header()` (`flags == 0`) values carrying a
-/// 64-bit `u64` identifier by unpacking it into `[id0, id1]` (or `[id0]` when upper 32 bits are zero).
+/// Supports both `erly_bridge`-encoded headers (`flags` carrying `id_len` `1..=5`) and
+/// `dreamvm-core-heap` (`alloc_local_ref` / `etf_wire`) 2-word headers (`flags == 0` on
+/// `HDR_LOCAL_REF` with `id2` in `HeaderWord::payload`, and `flags == EXT_KIND_REF` on
+/// `HDR_EXTERNAL_ID` with `(id2 << 17) | slot` in `HeaderWord::payload`) without truncating
+/// 96-bit references.
 ///
 /// # Errors
 ///
@@ -713,20 +749,43 @@ pub fn identity_to_erly_ref(
     match hdr.subtag_raw() {
         HDR_LOCAL_REF => {
             let flags = hdr.flags();
-            if flags == 0 {
-                // Legacy 2-word `alloc_local_ref(u64)`: unpack 64-bit counter into 1 or 2 `u32` words.
-                let w1 = words.get(1).ok_or(BridgeError::TruncatedIdentity)?.0;
-                let hi = (w1 >> 32) as u32;
-                let lo = w1 as u32;
-                if hi == 0 {
-                    Ref::new(local_node.clone(), local_creation, &[lo])
-                        .map_err(|_| BridgeError::InvalidRefLen)
-                } else {
-                    Ref::new(local_node.clone(), local_creation, &[lo, hi])
+            let w1 = words.get(1).ok_or(BridgeError::TruncatedIdentity)?.0;
+            let id0 = w1 as u32;
+            let id1 = (w1 >> 32) as u32;
+            let id2 = hdr.payload() as u32;
+            match flags {
+                0 => {
+                    if id2 != 0 {
+                        Ref::new(local_node.clone(), local_creation, &[id0, id1, id2])
+                            .map_err(|_| BridgeError::InvalidRefLen)
+                    } else if id1 != 0 {
+                        Ref::new(local_node.clone(), local_creation, &[id0, id1])
+                            .map_err(|_| BridgeError::InvalidRefLen)
+                    } else {
+                        Ref::new(local_node.clone(), local_creation, &[id0])
+                            .map_err(|_| BridgeError::InvalidRefLen)
+                    }
+                }
+                1..=3 => {
+                    let all = [id0, id1, id2];
+                    let slice = all
+                        .get(..usize::from(flags))
+                        .ok_or(BridgeError::InvalidRefLen)?;
+                    Ref::new(local_node.clone(), local_creation, slice)
                         .map_err(|_| BridgeError::InvalidRefLen)
                 }
-            } else {
-                unpack_ref_ids(flags as usize, words, local_node.clone(), local_creation)
+                4..=5 => {
+                    let w2 = words.get(2).ok_or(BridgeError::TruncatedIdentity)?.0;
+                    let id3 = w2 as u32;
+                    let id4 = (w2 >> 32) as u32;
+                    let all = [id0, id1, id2, id3, id4];
+                    let slice = all
+                        .get(..usize::from(flags))
+                        .ok_or(BridgeError::InvalidRefLen)?;
+                    Ref::new(local_node.clone(), local_creation, slice)
+                        .map_err(|_| BridgeError::InvalidRefLen)
+                }
+                _ => Err(BridgeError::InvalidRefLen),
             }
         }
         HDR_EXTERNAL_ID => {
@@ -734,10 +793,25 @@ pub fn identity_to_erly_ref(
             if (flags & EXT_ID_KIND_MASK) != EXT_ID_KIND_REF {
                 return Err(BridgeError::ExpectedRef);
             }
-            let id_len = ((flags >> EXT_REF_LEN_SHIFT) & EXT_REF_LEN_MASK) as usize;
-            let slot = NodeSlot(hdr.payload() as u32);
-            let (node, creation) = resolve_node_atom(nodes, slot)?;
-            unpack_ref_ids(id_len, words, node, creation)
+            if (flags & EXT_REF_FLAG_WIDE) == 0 {
+                let payload = hdr.payload() as u64;
+                let slot = NodeSlot((payload & EXT_REF_NODE_SLOT_MASK) as u32);
+                let (node, creation) = resolve_node_atom(nodes, slot)?;
+                let w1 = words.get(1).ok_or(BridgeError::TruncatedIdentity)?.0;
+                let id0 = w1 as u32;
+                let id1 = (w1 >> 32) as u32;
+                let id2 = (payload >> 17) as u32;
+                let raw_len = ((flags >> EXT_REF_LEN_SHIFT) & EXT_REF_LEN_MASK) as usize;
+                let all = [id0, id1, id2];
+                let effective_len = if raw_len == 0 { 3 } else { raw_len };
+                let slice = all.get(..effective_len).ok_or(BridgeError::InvalidRefLen)?;
+                Ref::new(node, creation, slice).map_err(|_| BridgeError::InvalidRefLen)
+            } else {
+                let id_len = ((flags >> EXT_REF_LEN_SHIFT) & EXT_REF_LEN_MASK) as usize;
+                let slot = NodeSlot(hdr.payload() as u32);
+                let (node, creation) = resolve_node_atom(nodes, slot)?;
+                unpack_wide_ref_ids(id_len, words, node, creation)
+            }
         }
         _ => Err(BridgeError::ExpectedRef),
     }

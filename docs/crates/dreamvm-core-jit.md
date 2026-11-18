@@ -17,8 +17,11 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   `young_top`, `reds`, `X[0..5]`, and XMM `FR[0..15]` in SSA registers, using
   branchless `space_ptrs[(w & 0x18)]` direct loads across `Young`, `Old`, and
   `Literal`, inline `i61` overflow arithmetic, inline `Young` bump allocation
-  for `Cons`/`Tuple`/`Float`, inline `MapKeyIC` field loads, intra-module
-  `BCallOnly` loops, and `DenseInt` `br_table` jumps.
+  for `Cons`/`Tuple`/`Float`, inline `MapKeyIC` field loads, inline `BsMatch`
+  (`BsStartMatch4`, `BsGetInteger2` with native `bswap`, `BsGetBinary2`),
+  closures (`BMakeFun3`, `BCallFun`), `Catch`/`Try` exception landing paths,
+  intra-module `BCallOnly` tail loops, and `DenseInt` `br_table` plus
+  `SortedWord` / `BSelectTupleArity` binary-search jump trees.
 - **Zero-Stackmap Pre-Callout Sync (`helpers`).** Before invoking any
   `extern "C"` helper in `JitHelperTable` (`JIT_HELPERS`), generated code
   flushes pinned `ActorHot` fields so `collect_minor_all` inspects only safe
@@ -31,9 +34,11 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
   external relocations, any hardware traps, and any stackmaps, copies bytes into
   anonymous `MmapMut`, transitions to `PROT_READ | PROT_EXEC` (`make_exec`)
   before any call, and bounds-checks `entry_offset` on `enter_jit_module`.
-- **Multi-module execution (`JitEngine`).** Compiles and caches
-  `SealedNativeArtifact` instances per `mod_id`, driving preemptive reduction
-  slices (`reds`) and cross-module `RAW_KIND_MODULE_SWITCH` transitions.
+- **Cross-module `ExportIC` native calls and lock-free `FuncJitSlot` warmup tiering (`JitEngine`).**
+  Compiles and caches `SealedNativeArtifact` instances per `mod_id`, dispatches
+  cross-module `24`-byte `ExportIC` native calls with `ModuleEpoch` hot-reload
+  invalidation, and promotes hot functions from interpreter execution via
+  lock-free `AtomicU8` `FuncJitSlot` call-count warmup thresholds.
 
 ## Out of scope
 
@@ -46,10 +51,9 @@ strict W^X boundary (`safe_loader`), and executes compiled modules through
 
 ### Deferred (with engineering reason)
 
-- **Lock-free `FuncJitSlot` call-count warmup tiering.** `JitEngine` currently
-  compiles whole modules on demand via `get_or_compile`; per-function warmup
-  thresholds between `run_turn` and JIT depend on adding atomic tiering slots
-  to `CodeServer` and `SchedulerRuntime`.
+- **Ahead-of-time (`--eject`) native object emission.** `JitCompiler` currently
+  targets in-memory `SealedNativeArtifact` execution; emitting linkable static
+  object archives awaits re-hosting `dreamvm-build` onto `dreamvm-core-code`.
 
 ## Runtime stance
 

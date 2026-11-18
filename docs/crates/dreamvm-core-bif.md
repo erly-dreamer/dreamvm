@@ -6,11 +6,12 @@ Layer: 5 (same-layer peer above `dreamvm-core-word` and `dreamvm-core-heap`, plu
 
 `dreamvm-core-bif` provides DREAM's zero-`dyn`, register-returned BEAM BIF
 calling convention (`BifCtx<'call>`, `BifVal<'call>`, `BifRet<'call>`), the
-static core BIF dispatch table (`CORE_BIF_TABLE`), and the zero-copy Rustler
-`0.37.4` NIF compatibility bridge (`nif_rustler_bridge`). It sits between
-`dreamvm-core-heap` and the `.beam` code/execution layers so BIFs and NIFs
-allocate directly into the caller's `Young` heap without intermediate
-`OwnedTerm` staging.
+static core and extended stdlib BIF dispatch tables (`CORE_BIF_TABLE`,
+`EXT_STDLIB_BIF_TABLE`), inline-cached BIF slot identifiers (`Bif1Id`,
+`Bif2Id`, `Bif3Id` backing `BifIC`), and the zero-copy Rustler `0.37.4` NIF
+compatibility bridge (`nif_rustler_bridge`). It sits between `dreamvm-core-heap`
+and the `.beam` code/execution layers so BIFs and NIFs allocate directly into
+the caller's `Young` heap without intermediate `OwnedTerm` staging.
 
 ## Scope
 
@@ -22,16 +23,18 @@ allocate directly into the caller's `Young` heap without intermediate
   (`0x7D`). `BifCtx<'call>` exposes `split_young_for_write` and core fast-path
   primitives (`bif_hd`, `bif_tl`, `bif_ok_tuple`, `bif_update_map_exact`,
   `bif_sub_binary_slice`, `bif_bs_get_u32_be`, `bif_ws_mask_xor4`).
-- **Static BIF dispatch registry (`registry`).** `CORE_BIF_TABLE`,
-  `CoreBifRegistry`, and `Bif1Id`/`Bif2Id`/`Bif3Id` provide zero-`dyn` typed
-  dispatch for core `erlang`, `lists`, `maps`, and `ets` BIFs used by the
-  interpreter and JIT.
+- **Static BIF dispatch registries and `BifIC` targets (`registry`, `stdlib_ext`).**
+  `CORE_BIF_TABLE`, `EXT_STDLIB_BIF_TABLE`, `CoreBifRegistry`,
+  `ExtStdlibBifRegistry`, and `Bif1Id`/`Bif2Id`/`Bif3Id` provide zero-`dyn`
+  typed dispatch for `erlang`, `lists`, `maps`, `binary`, `ets`, and
+  `erts_internal` (`map_next/3`) BIFs invoked by interpreter and JIT `BifIC`
+  sites.
 - **Zero-cost Rustler `0.37.4` bridge (`nif_rustler_bridge`).** Implements
   Rustler-compatible `Env<'a>`, `Term<'a>` (16-byte `Copy`), `OwnedEnv`
   (backed by a `SPACE_DETACHED` `DetachedArena`), `NewBinary`,
   `OwnedNifBinary`, `ResourceArc<T>`, `Encoder`/`Decoder`, `TermType`,
   `NifError`, and `erlang:phash2` via `erly-term-hash` directly over
-  `BifCtx<'call>`, `ColdResourceTable`, and `BytePinSlab`.
+  `BifCtx<'call>`, `ColdResourceTable`, and call-local pin pages.
 
 ## Out of scope
 

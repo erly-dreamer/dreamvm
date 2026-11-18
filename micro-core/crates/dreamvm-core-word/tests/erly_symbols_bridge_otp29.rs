@@ -12,8 +12,8 @@ use dreamvm_core_word::erly_bridge::{
     resolve_erly_node,
 };
 use dreamvm_core_word::{
-    ATOM_ERLANG, ATOM_OK, AtomTable, HDR_EXTERNAL_ID, HDR_LOCAL_REF, HeaderWord, NodeIdentityTable,
-    NodeSlot, RawWord,
+    ATOM_ERLANG, ATOM_OK, AtomTable, HDR_EXTERNAL_ID, HDR_LOCAL_REF, HeaderSubtag, HeaderWord,
+    NodeIdentityTable, NodeSlot, RawWord,
 };
 use erly_symbols::{Atom, Mfa, NodeName, Pid, Port, Ref};
 
@@ -225,7 +225,7 @@ fn reference_96bit_and_v4_nc_local_and_remote_roundtrips_losslessly() {
     let local_node = Atom::known("dream@localhost");
     let local_creation = 9;
 
-    // 1. Full 96-bit local OTP reference [id0, id1, id2].
+    // 1. Full 96-bit local OTP reference [id0, id1, id2] fits in canonical 2-word GC layout!
     let local_ref96 = Ref::new(
         local_node.clone(),
         local_creation,
@@ -234,17 +234,30 @@ fn reference_96bit_and_v4_nc_local_and_remote_roundtrips_losslessly() {
     .unwrap();
     let enc_local96 =
         erly_ref_to_identity(&nodes, local_node.as_str(), local_creation, &local_ref96).unwrap();
-    assert_eq!(enc_local96.as_words().len(), 3);
-    assert_eq!(
-        HeaderWord(enc_local96.as_words()[0].0).subtag_raw(),
-        HDR_LOCAL_REF
-    );
+    assert_eq!(enc_local96.as_words().len(), 2);
+    let local_hdr = HeaderWord(enc_local96.as_words()[0].0);
+    assert_eq!(local_hdr.subtag_raw(), HDR_LOCAL_REF);
+    assert_eq!(local_hdr.payload() as u32, 0x5555_6666);
     let dec_local96 =
         identity_to_erly_ref(&nodes, &local_node, local_creation, enc_local96.as_words()).unwrap();
     assert_eq!(dec_local96, local_ref96);
     assert_eq!(dec_local96.ids(), &[0x1111_2222, 0x3333_4444, 0x5555_6666]);
 
-    // 2. Full 96-bit remote OTP reference [id0, id1, id2] + creation + NodeName.
+    // Trailing-zero 3-word local ref `[42, 0, 0]` preserves exact 3-word length in 2 RawWords.
+    let local_trailing_zero = Ref::new(local_node.clone(), local_creation, &[42, 0, 0]).unwrap();
+    let enc_local_tz = erly_ref_to_identity(
+        &nodes,
+        local_node.as_str(),
+        local_creation,
+        &local_trailing_zero,
+    )
+    .unwrap();
+    assert_eq!(enc_local_tz.as_words().len(), 2);
+    let dec_local_tz =
+        identity_to_erly_ref(&nodes, &local_node, local_creation, enc_local_tz.as_words()).unwrap();
+    assert_eq!(dec_local_tz.ids(), &[42, 0, 0]);
+
+    // 2. Full 96-bit remote OTP reference [id0, id1, id2] + creation + NodeName in 2 RawWords!
     let remote_node = NodeName::parse("beam@node-2.example").unwrap();
     let remote_ref96 = Ref::new(
         remote_node.as_atom().clone(),
@@ -254,7 +267,7 @@ fn reference_96bit_and_v4_nc_local_and_remote_roundtrips_losslessly() {
     .unwrap();
     let enc_remote96 =
         erly_ref_to_identity(&nodes, local_node.as_str(), local_creation, &remote_ref96).unwrap();
-    assert_eq!(enc_remote96.as_words().len(), 3);
+    assert_eq!(enc_remote96.as_words().len(), 2);
     let hdr = HeaderWord(enc_remote96.as_words()[0].0);
     assert_eq!(hdr.subtag_raw(), HDR_EXTERNAL_ID);
     assert_eq!(hdr.flags() & 0b11, EXT_ID_KIND_REF);
@@ -266,7 +279,30 @@ fn reference_96bit_and_v4_nc_local_and_remote_roundtrips_losslessly() {
     assert_eq!(dec_remote96.creation(), 0xCAFE_1234);
     assert_eq!(dec_remote96.ids(), &[0xAAAA_BBBB, 0xCCCC_DDDD, 0xEEEE_FFFF]);
 
-    // 3. OTP 26+ DFLAG_V4_NC 5-word alias-pid-ref (including trailing zero word preservation!).
+    // 3. OTP 26+ DFLAG_V4_NC 5-word local & remote alias-pid-ref (preserving trailing zero word!).
+    let local_alias_ref = Ref::new(
+        local_node.clone(),
+        local_creation,
+        &[0x11, 0x22, 0x33, 0x44, 0],
+    )
+    .unwrap();
+    let enc_local_alias = erly_ref_to_identity(
+        &nodes,
+        local_node.as_str(),
+        local_creation,
+        &local_alias_ref,
+    )
+    .unwrap();
+    assert_eq!(enc_local_alias.as_words().len(), 3);
+    let dec_local_alias = identity_to_erly_ref(
+        &nodes,
+        &local_node,
+        local_creation,
+        enc_local_alias.as_words(),
+    )
+    .unwrap();
+    assert_eq!(dec_local_alias.ids(), &[0x11, 0x22, 0x33, 0x44, 0]);
+
     let remote_alias_ref = Ref::new(
         remote_node.as_atom().clone(),
         42,
@@ -280,7 +316,38 @@ fn reference_96bit_and_v4_nc_local_and_remote_roundtrips_losslessly() {
     assert_eq!(dec_alias, remote_alias_ref);
     assert_eq!(dec_alias.ids(), &[0x10, 0x20, 0x30, 0x40, 0]);
 
-    // 4. Legacy 2-word `RawWord::local_ref_header()` interoperability.
+    // 4. `etf_wire` 2-word `HDR_LOCAL_REF` (`flags == 0`, `payload == id2`) & `HDR_EXTERNAL_ID`
+    // (`flags == EXT_ID_KIND_REF`, `payload == (id2 << 17) | slot`) never truncate 96-bit refs!
+    let etf_local_96 = [
+        RawWord(HeaderWord::new(HeaderSubtag::LocalRef, 0, 0x9988_7766).0),
+        RawWord(0x5544_3322_1100_FFEE_u64),
+    ];
+    let dec_etf_local =
+        identity_to_erly_ref(&nodes, &local_node, local_creation, &etf_local_96).unwrap();
+    assert_eq!(
+        dec_etf_local.ids(),
+        &[0x1100_FFEE, 0x5544_3322, 0x9988_7766]
+    );
+
+    let etf_slot = intern_erly_node(&nodes, &remote_node, 77);
+    let etf_remote_96 = [
+        RawWord(
+            HeaderWord::new(
+                HeaderSubtag::ExternalId,
+                EXT_ID_KIND_REF,
+                (0xDEAD_BEEF_u64 << 17) | u64::from(etf_slot.0),
+            )
+            .0,
+        ),
+        RawWord(0x0000_0004_0000_0003_u64),
+    ];
+    let dec_etf_remote =
+        identity_to_erly_ref(&nodes, &local_node, local_creation, &etf_remote_96).unwrap();
+    assert_eq!(dec_etf_remote.node(), remote_node.as_atom());
+    assert_eq!(dec_etf_remote.creation(), 77);
+    assert_eq!(dec_etf_remote.ids(), &[3, 4, 0xDEAD_BEEF]);
+
+    // 5. Legacy 2-word `RawWord::local_ref_header()` (`flags == 0`, `payload == 0`) interoperability.
     let legacy_words = [
         RawWord::local_ref_header(),
         RawWord(0x0000_0002_0000_0001_u64),

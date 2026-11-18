@@ -5,11 +5,14 @@ Layer: 7 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, and `dreamvm-core
 ## Purpose
 
 `dreamvm-core-actor` owns DREAM's cache-line-split `Actor` record, unified
-BEAM and Rust execution homes (`ExecutionHome`), register-returned turn outcome
-(`TurnOutcome`), selective-receive mailbox (`MailboxQueue`), local timer wheel
-(`LocalTimerWheel`), and single-scheduler `ActorTable`. Both BEAM bytecode
-actors and Rust async actors share one `Pid` representation, one `RegionOwner`
-heap, and one message/monitor/link contract.
+BEAM and polyglot Rust execution homes (`ExecutionHome`), register-returned
+turn outcome (`TurnOutcome`), selective-receive mailbox (`MailboxQueue`),
+generational `PidSlotDirectory` and cross-scheduler MPSC `SignalEnvelope` +
+`SchedulerDoorbell` kernel (`kernel`), local timer wheel (`LocalTimerWheel`),
+generational `PortTable` and nonblocking `IoTrapHost` (`io_port_driver`), and
+lock-free `FlightRing` observability (`observability`). Both BEAM bytecode
+actors and Rust processes share one `Pid` representation, one `RegionOwner`
+heap, and one causal message/monitor/link/alias contract.
 
 ## Scope
 
@@ -24,42 +27,52 @@ heap, and one message/monitor/link contract.
 - **16-byte register-returned `TurnOutcome`.** `#[repr(C)]` `TurnOutcome`
   (`TurnKind` + `u64` payload) fits `ScalarPair(u64, u64)` so turn returns
   stay in `(rax, rdx)` without `sret` spills.
-- **Unified polyglot homes (`ExecutionHome`).** Supports `BeamHome` (active
-  `CodeModule`, `ic_table`, `CallFrame`, `CatchFrame`, and `Y` stack
-  `saved_words`) and `RustAsync(Box<dyn AsyncActorBody>)` (`AsyncTurnCtx`,
-  `AsyncPoll`, and `pinned_roots_mut` GC integration).
-- **Selective-receive mailbox (`MailboxQueue`).** `OriginAlloc<Processes>`
-  queue with `MAILBOX_TOMBSTONE` in-place removal and 4-slot `RecvMarkerSlot`
-  (`recv_mark` / `recv_set`) cursors that skip O(n) rescans.
-- **Local timer wheel (`LocalTimerWheel`).** 4096-slot wheel with 32-byte
-  `TimerEntry` structs, intrusive `free_head` freelists, generational
+- **Unified BEAM and 5 polyglot Rust process homes (`ExecutionHome`, `homes`).**
+  Supports `BeamHome` (active `CodeModule`, `ic_table`, `CallFrame`,
+  `CatchFrame`, and `Y` stack `saved_words`) alongside all five native Rust
+  process homes (`AsyncFutureHome` / `AsyncTurnCtx`, `ThreadCtx` /
+  `ThreadTierPool`, `FiberCoroutine`, `TypedGenServer` / `ServiceHome`, and
+  `ScopedProcessCtx` for `Node::with_process`).
+- **Generational `PidSlotDirectory` and causal MPSC signal kernel (`kernel`).**
+  Resolves `(home_sched, slot_idx, generation)` in `O(1)`, enforces atomic
+  unconditional `exit(Pid, kill)` (`SLOT_KILLED`), transports `<= 4`-word
+  terms inline in `DetachedTerm` (spilling larger DAGs to `ProcessSlab`),
+  parks idle schedulers via `SeqCst` `SchedulerDoorbell`, and folds `Message`,
+  `AliasReply`, `Link`, `Unlink`, `Monitor`, `Demonitor`, `Down`, and `Exit`
+  signals in FIFO causal order (converting exits into `{'EXIT', From, Reason}`
+  tuples when `trap_exit` is enabled).
+- **Selective-receive mailbox and timer wheel (`MailboxQueue`, `LocalTimerWheel`).**
+  `OriginAlloc<Processes>` mailbox queue with `MAILBOX_TOMBSTONE` removal and
+  4-slot `RecvMarkerSlot` (`recv_mark` / `recv_set`) cursors, paired with a
+  4096-slot `LocalTimerWheel` (`32`-byte `TimerEntry`, generational
   `TimerToken` O(1) cancellation, and branchless `select_unpredictable`
-  deadline tracking.
-- **Safe same-scheduler messaging, links, and monitors (`ActorTable`).**
-  Leverages `[Option<Actor>]::get_disjoint_mut` to borrow sender and receiver
-  actors simultaneously without `unsafe`, copying message DAGs directly from
-  sender heap to receiver heap with zero intermediate `RegionSlab` allocation,
-  plus direct `link_direct` and `monitor_direct` (`enqueue_down_tuple`).
+  deadline tracking).
+- **Generational `PortTable` and nonblocking `IoTrapHost` (`io_port_driver`).**
+  Manages Erlang ports (`open_port`, `port_command`, `port_control`,
+  `port_connect`, `port_close`, bidirectional links, and `erlang:monitor(port,
+  Port)` delivering real boxed `HDR_LOCAL_REF` `'DOWN'` tuples) plus readiness
+  token registration and owner-targeted wakeups for nonblocking socket and file
+  I/O traps.
+- **Same-scheduler fast paths and flight recording (`ActorTable`, `observability`).**
+  Uses `[Option<Actor>]::get_disjoint_mut` for zero-slab same-scheduler sends
+  and exposes lock-free `FlightRing` (`FlightKind`) event capture.
 
 ## Out of scope
 
 ### Out of domain
 
-- **Bytecode instruction execution, scheduler run-loop policies, and virtual
-  clock drivers.** Owned by `dreamvm-core-exec` (Layer 8).
+- **Bytecode instruction execution, multi-scheduler worker thread pools, and
+  virtual clock simulation loops.** Owned by `dreamvm-core-exec` (Layer 8).
 - **JIT machine-code emission and W^X loading.** Owned by `dreamvm-core-jit`
   (Layer 8).
 
 ### Deferred (with engineering reason)
 
-- **Multi-scheduler cross-thread signal queues (`SignalEnvelope` + `doorbell`),
-  generational `PidSlotDirectory`, `PortTable` / `IoTrapHost`, and
-  `feature = "beam"` capability split.** Currently `ActorTable` is
-  single-scheduler and unconditionally enables `BeamHome` via
-  `dreamvm-core-code`. Gating `BeamHome` behind `feature = "beam"` (for
-  native-only SDK builds) and adding cross-scheduler MPSC signal queues and
-  nonblocking port I/O hosts are deferred to workspace root graduation and the
-  multi-scheduler runtime assembly.
+- **Cargo `feature = "beam"` capability split for native-only SDK consumers.**
+  `dreamvm-core-actor` currently compiles `BeamHome` unconditionally via
+  `dreamvm-core-code`; gating `dep:dreamvm-core-code` and `BeamHome` behind a
+  default-on `beam` Cargo feature (leaving `native-processes` standalone) is
+  scheduled for root workspace graduation alongside `check-sdk-consumer`.
 
 ## Runtime stance
 

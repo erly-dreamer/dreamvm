@@ -46,10 +46,12 @@ buffers, scheduler, I/O, or bytecode decoder.
   - Provides zero-allocation register-passed local immediate helpers
     (`LocalPidParts`, `LocalPortParts`, `atom_index_to_raw_word`,
     `local_pid_to_raw_word`, `local_port_to_raw_word`,
-    `erly_pid_to_local_raw_word`, `erly_port_to_local_raw_word`) plus boxed
-    `HDR_LOCAL_REF` and `HDR_EXTERNAL_ID` encoding via `EncodedIdentity`,
-    preserving full 96-bit `[id0, id1, id2]` and 5-word `REF_MAX_IDS`
-    references, `creation: u32`, and `NodeName` losslessly.
+    `erly_pid_to_local_raw_word`, `erly_port_to_local_raw_word`) plus 2-word
+    boxed `HDR_LOCAL_REF` and `HDR_EXTERNAL_ID` encoding via `EncodedIdentity`
+    (`id2` packed in `HeaderWord::payload` and `(id1 << 32) | id0` in `word1`,
+    matching `RegionOwner` Cheney GC and `etf_wire`), preserving full 96-bit
+    `[id0, id1, id2]` and up to 5-word `REF_MAX_IDS` `DFLAG_V4_NC` references,
+    `creation: u32`, and `NodeName` losslessly.
 
 ## Out of scope
 
