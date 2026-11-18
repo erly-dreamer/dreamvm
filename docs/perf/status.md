@@ -11,23 +11,26 @@ and settings. Current pinned OTP separately owns semantic correctness.
 ## Peripheral socket, TLS, and dispatch comparison
 
 The [peripheral socket, TLS, and dispatch comparison](runs/peripheral-socket-tls-dispatch-2026-11-18.md)
-adds synchronous uncontended native `gen_tcp:send/2` completion, owner-targeted
-per-scheduler wakers in `SocketDeliveryRegistry` and `native_trap`, pre-expanded
-`ring::aead::LessSafeKey` schedules with single-allocation `seal_in_place_append_tag`
-on stateful `AeadState`, observed-only `long_schedule` native slot timing,
-two-word (`16 B`) fallibly boxed `PersistentMapRejection`, and workspace-free
-immediate-key lookups in `PersistentMapStore::lookup_root_checked`.
+adds synchronous uncontended native `gen_tcp:send/2` completion, synchronous
+linked `tcp_inet` `port_command` completion (eliminating three `1 ms` caller-tag
+decode sleeps plus per-send waiter boxing, oneshot allocation, Tokio task spawn,
+and untraced `outputv` window arenas), owner-targeted per-scheduler wakers in
+`SocketDeliveryRegistry` and `native_trap`, pre-expanded `ring::aead::LessSafeKey`
+schedules with single-allocation `seal_in_place_append_tag` on stateful `AeadState`,
+observed-only `long_schedule` native slot timing, two-word (`16 B`) fallibly boxed
+`PersistentMapRejection`, and workspace-free immediate-key lookups in
+`PersistentMapStore::lookup_root_checked`.
 
-Against the matched structural-recovery parent on a quiet host, `+S32` Phoenix
-LiveView TLS WebSocket throughput rises `+24.8%` on `pingpong` (`761.6 -> 950.5`
-`rt/s`, `p50` `-16.2%`, `p99` `-23.9%`) and `+13.2%` on `saturation`
-(`873.2 -> 988.5 rt/s`, `p50` `-9.8%`, `p99` `-25.8%`), turning `+S4 -> +S32`
-scaling positive (`+32.9%` and `+20.1%` vs `0%` on the parent). Single-scheduler
-bulk subsystem and stateless `1 MiB` NIF rows remain essentially unchanged
-(`socket_recv_binary` `0.87x` OTP instructions, `socket_recv_list` `3.09x`,
-`zstd` `0.72x`), and focused probes isolate `erts_internal:port_command/3` on
-the linked `tcp_inet` Port driver as the remaining pure-BEAM `prim_inet:send`
-bottleneck. Full-basket pre-C1/C3 recovery remains open.
+Against the matched structural-recovery parent on a quiet host, pure-BEAM
+`gen_tcp:send(Sock, <<80 B>>)` latency across `50,000` loopback frames drops
+`84.3%` (`6.38x`, `153.04 -> 23.98 s`, `3,060.8 -> 479.5 us/send`), while `+S32`
+Phoenix LiveView TLS WebSocket throughput rises `+29.7%` on `pingpong`
+(`761.6 -> 987.5 rt/s`, `p50` `-17.5%`, `p99` `-35.0%`) and `+7.1%` on
+`saturation` (`873.2 -> 934.9 rt/s`, `p50` `-5.0%`, `p99` `-12.7%`), turning
+`+S4 -> +S32` scaling positive (`+32.8%` and `+22.8%` vs `0%` on the parent).
+Single-scheduler bulk subsystem and stateless `1 MiB` NIF rows remain within
+noise (`socket_recv_binary` `0.87x` OTP instructions, `socket_recv_list` `3.09x`,
+`zstd` `0.72x`). Full-basket pre-C1/C3 recovery remains open.
 
 ## Integrated structural recovery qualification
 
