@@ -24,6 +24,8 @@ use dreamvm_core_heap::{MinorGcStats, OriginAlloc, OverflowScratch, Processes, R
 use dreamvm_core_word::{ATOM_DOWN, ATOM_PROCESS, ERR_SENTINEL_TAG, RawWord};
 
 pub mod homes;
+#[forbid(unsafe_code)]
+pub mod io_port_driver;
 pub mod kernel;
 pub mod observability;
 
