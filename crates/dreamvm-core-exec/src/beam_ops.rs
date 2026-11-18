@@ -73,7 +73,11 @@ pub fn is_ext_call_native_bif(
         },
         None => false,
     };
-    in_table || atoms.and_then(|a| a.resolve(ext.mod_atom)).as_deref() == Some("erlang")
+    in_table
+        || matches!(
+            atoms.and_then(|a| a.resolve(ext.mod_atom)).as_deref(),
+            Some("erlang" | "erts_internal")
+        )
 }
 
 #[inline(always)]
@@ -1955,11 +1959,18 @@ fn finish_bif_call_return(
     env: &mut InterpTurnEnv<'_, '_>,
     pc: usize,
     reds: u32,
-    val: RawWord,
+    mut val: RawWord,
     is_tail: bool,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
 ) -> Result<Option<usize>, TurnOutcome> {
-    env.regs[0] = val;
     if is_tail {
+        let cur_depth = env.call_frames.len() as u32;
+        if let Some(kc) = kctx
+            && crate::trace_ops::has_pending_return_trace(env, cur_depth)
+        {
+            val = crate::trace_ops::on_return_traced(env, kc, cur_depth, val);
+        }
+        env.regs[0] = val;
         if let Some(frame) = env.call_frames.pop() {
             if frame.caller_mod_id != *env.active_mod_id
                 && let Some(cs) = env.code_server
@@ -1975,6 +1986,7 @@ fn finish_bif_call_return(
             Err(TurnOutcome::completed(val))
         }
     } else {
+        env.regs[0] = val;
         Ok(Some(pc + 1))
     }
 }
@@ -2060,7 +2072,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                         *env.reductions_left = *reds;
                         return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
                     }
-                    finish_bif_call_return(env, pc, *reds, val, is_tail)
+                    finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
                 }
                 Err((err, culprit)) => {
                     let base = env.saved_words.len();
@@ -2215,26 +2227,42 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 );
             }
             ("error", 1) | ("nif_error", 1) => {
-                let reason = env.regs[0];
+                let reason =
+                    crate::trace_ops::unwind_exception_traces(env, kctx, ATOM_ERROR, env.regs[0]);
                 return raise_beam_error(env, pc, *reds, ATOM_ERROR, reason).map(Some);
             }
             ("error", 2) | ("nif_error", 2) => {
-                let reason = env.regs[0];
                 let args_l = env.regs[1];
-                return raise_caller_error_with_args(env, pc, *reds, reason, args_l, None)
+                env.saved_words.push(args_l);
+                let reason =
+                    crate::trace_ops::unwind_exception_traces(env, kctx, ATOM_ERROR, env.regs[0]);
+                let args_reloc = env.saved_words.pop().unwrap_or(args_l);
+                return raise_caller_error_with_args(env, pc, *reds, reason, args_reloc, None)
                     .map(Some);
             }
             ("error", 3) => {
-                let reason = env.regs[0];
                 let args_l = env.regs[1];
                 let opts_l = env.regs[2];
-                return raise_caller_error_with_args(env, pc, *reds, reason, args_l, Some(opts_l))
-                    .map(Some);
+                env.saved_words.push(args_l);
+                env.saved_words.push(opts_l);
+                let reason =
+                    crate::trace_ops::unwind_exception_traces(env, kctx, ATOM_ERROR, env.regs[0]);
+                let opts_reloc = env.saved_words.pop().unwrap_or(opts_l);
+                let args_reloc = env.saved_words.pop().unwrap_or(args_l);
+                return raise_caller_error_with_args(
+                    env,
+                    pc,
+                    *reds,
+                    reason,
+                    args_reloc,
+                    Some(opts_reloc),
+                )
+                .map(Some);
             }
             ("raise", 3) => {
                 let class_w = env.regs[0];
-                let reason = env.regs[1];
-                let stack = env.regs[2];
+                let mut reason = env.regs[1];
+                let mut stack = env.regs[2];
                 let valid_class = class_w
                     .as_atom()
                     .filter(|&a| matches!(a, ATOM_ERROR | ATOM_THROW | ATOM_EXIT));
@@ -2242,54 +2270,76 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 return if let Some(class_atom) = valid_class
                     && eval_type_test(env.heap, TypeTestKind::List, stack)
                 {
+                    env.saved_words.push(stack);
+                    reason =
+                        crate::trace_ops::unwind_exception_traces(env, kctx, class_atom, reason);
+                    stack = env.saved_words.pop().unwrap_or(stack);
                     raise_or_unwind(env, pc, *reds, class_atom, reason, Some(stack)).map(Some)
                 } else {
-                    finish_bif_call_return(env, pc, *reds, RawWord::atom(ATOM_BADARG), is_tail)
+                    finish_bif_call_return(
+                        env,
+                        pc,
+                        *reds,
+                        RawWord::atom(ATOM_BADARG),
+                        is_tail,
+                        kctx,
+                    )
                 };
             }
             ("throw", 1) => {
-                let val = env.regs[0];
+                let val =
+                    crate::trace_ops::unwind_exception_traces(env, kctx, ATOM_THROW, env.regs[0]);
                 return raise_beam_error(env, pc, *reds, ATOM_THROW, val).map(Some);
             }
             ("exit", 1) => {
-                let reason = env.regs[0];
+                let reason =
+                    crate::trace_ops::unwind_exception_traces(env, kctx, ATOM_EXIT, env.regs[0]);
                 return raise_beam_error(env, pc, *reds, ATOM_EXIT, reason).map(Some);
             }
             ("put", 2) => {
                 *reds = reds.saturating_sub(1);
                 let old = pdict_put(env, env.regs[0], env.regs[1]);
-                return finish_bif_call_return(env, pc, *reds, old, is_tail);
+                return finish_bif_call_return(env, pc, *reds, old, is_tail, kctx);
             }
             ("get", 0) => {
                 *reds = reds.saturating_sub(1);
                 let all = pdict_get_all(env);
-                return finish_bif_call_return(env, pc, *reds, all, is_tail);
+                return finish_bif_call_return(env, pc, *reds, all, is_tail, kctx);
             }
             ("get", 1) => {
                 *reds = reds.saturating_sub(1);
                 let v = pdict_get_one(env, env.regs[0]);
-                return finish_bif_call_return(env, pc, *reds, v, is_tail);
+                return finish_bif_call_return(env, pc, *reds, v, is_tail, kctx);
             }
             ("erase", 0) => {
                 *reds = reds.saturating_sub(1);
                 let all = pdict_erase_all(env);
-                return finish_bif_call_return(env, pc, *reds, all, is_tail);
+                return finish_bif_call_return(env, pc, *reds, all, is_tail, kctx);
             }
             ("erase", 1) => {
                 *reds = reds.saturating_sub(1);
                 let v = pdict_erase_one(env, env.regs[0]);
-                return finish_bif_call_return(env, pc, *reds, v, is_tail);
+                return finish_bif_call_return(env, pc, *reds, v, is_tail, kctx);
             }
             ("garbage_collect", 0) | ("garbage_collect", 1) => {
                 *reds = reds.saturating_sub(1);
-                env.regs.fill(RawWord::nil());
-                gc_turn_roots_full(env, 0, true);
+                crate::trace_ops::run_gc_with_trace(env, kctx.as_deref_mut(), true, |e| {
+                    e.regs.fill(RawWord::nil());
+                    gc_turn_roots_full(e, 0, true);
+                });
                 if exceeds_max_heap_kill(env) {
                     *env.pc = pc as u32;
                     *env.reductions_left = *reds;
                     return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
                 }
-                return finish_bif_call_return(env, pc, *reds, RawWord::atom(ATOM_TRUE), is_tail);
+                return finish_bif_call_return(
+                    env,
+                    pc,
+                    *reds,
+                    RawWord::atom(ATOM_TRUE),
+                    is_tail,
+                    kctx,
+                );
             }
             _ => {
                 if let Some(kc) = kctx.as_deref_mut()
@@ -2298,13 +2348,34 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 {
                     *reds = reds.saturating_sub(1);
                     return match kres {
-                        Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail),
+                        Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
                         Err(Ok(handler_pc)) => Ok(Some(handler_pc)),
                         Err(Err(turn_out)) => Err(turn_out),
                     };
                 }
             }
         }
+    }
+
+    if env.atoms.and_then(|t| t.resolve(mod_atom)).as_deref() == Some("erts_internal")
+        && let Some(fname) = env.atoms.and_then(|t| t.resolve(fun_atom))
+        && let Some(kc) = kctx.as_deref_mut()
+        && let Some(kres) = crate::trace_ops::try_eval_trace_or_reg_bif(
+            env,
+            kc,
+            pc,
+            reds,
+            "erts_internal",
+            fname.as_str(),
+            arity,
+        )
+    {
+        *reds = reds.saturating_sub(1);
+        return match kres {
+            Ok(val) => finish_bif_call_return(env, pc, *reds, val, is_tail, kctx),
+            Err(Ok(handler_pc)) => Ok(Some(handler_pc)),
+            Err(Err(turn_out)) => Err(turn_out),
+        };
     }
 
     // Check `CoreBifRegistry` (populates `bif_ic` on first resolution for `O(1)` future hits!).
@@ -2327,7 +2398,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                         *env.reductions_left = *reds;
                         return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
                     }
-                    finish_bif_call_return(env, pc, *reds, val, is_tail)
+                    finish_bif_call_return(env, pc, *reds, val, is_tail, kctx)
                 }
                 Err((err, culprit)) => {
                     let base = env.saved_words.len();
@@ -2369,7 +2440,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
             args: [Op16::x_reg(0), Op16::x_reg(1), Op16::x_reg(2)],
             bif_ic_idx: u32::MAX,
         };
-        match eval_bif_site_with_kernel(env, &synth_site, kctx) {
+        match eval_bif_site_with_kernel(env, &synth_site, kctx.as_deref_mut()) {
             Ok(val) => {
                 *reds = reds.saturating_sub(1);
                 if exceeds_max_heap_kill(env) {
@@ -2377,7 +2448,7 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                     *env.reductions_left = *reds;
                     return Err(TurnOutcome::fault(FAULT_MAX_HEAP_KILLED));
                 }
-                return finish_bif_call_return(env, pc, *reds, val, is_tail);
+                return finish_bif_call_return(env, pc, *reds, val, is_tail, kctx);
             }
             Err(reason_word) if reason_word != RawWord::atom(ATOM_UNDEF) => {
                 *reds = reds.saturating_sub(1);
@@ -2430,6 +2501,12 @@ pub fn dispatch_mfa_with_ic_kernel<'code>(
                 ret_dst: CALL_FRAME_BEAM_MARKER,
                 saved_count: 0,
             });
+        }
+        if let Some(kc) = kctx
+            && (*kc.gates & dreamvm_core_actor::gate_bits::TRACE_CALLS) != 0
+        {
+            let depth = env.call_frames.len() as u32;
+            crate::trace_ops::on_call_traced(env, kc, mod_atom, fun_atom, arity, true, depth);
         }
         if target_mod_id != *env.active_mod_id {
             env.module = target_mod;

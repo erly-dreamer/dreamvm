@@ -1581,6 +1581,11 @@ impl CodeModule {
     }
 
     #[inline]
+    pub fn find_function_by_entry_pc(&self, entry_pc: u32) -> Option<&FunctionDesc> {
+        self.functions.iter().find(|f| f.entry_pc == entry_pc)
+    }
+
+    #[inline]
     pub fn find_record_def(&self, rec_name_atom: u32) -> Option<&RecordDefDesc> {
         self.record_defs
             .iter()
@@ -1600,6 +1605,13 @@ impl CodeModule {
         }
         best
     }
+}
+
+/// Active call-trace pattern entry installed by `erlang:trace_pattern/2,3`.
+#[derive(Clone)]
+pub struct TracePatternEntry {
+    pub spec: Arc<dreamvm_core_heap::ets_full::CompiledTraceMatchSpec>,
+    pub local_scope: bool,
 }
 
 /// 2-generation `(curr, old, pending)` slot for a single module atom.
@@ -1639,6 +1651,8 @@ pub struct CodeServer {
     global_lit_words: Vec<RawWord>,
     global_lit_arc: Arc<[RawWord]>,
     pub ets: dreamvm_core_heap::ets::EtsRegistry,
+    trace_patterns: std::sync::RwLock<HashMap<(u32, u32, u8), TracePatternEntry>>,
+    has_trace_patterns: core::sync::atomic::AtomicBool,
 }
 
 impl Default for CodeServer {
@@ -1660,6 +1674,8 @@ impl CodeServer {
             global_lit_words,
             global_lit_arc,
             ets: dreamvm_core_heap::ets::EtsRegistry::new(),
+            trace_patterns: std::sync::RwLock::new(HashMap::new()),
+            has_trace_patterns: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1686,9 +1702,111 @@ impl CodeServer {
         if self.epoch == 0 {
             self.epoch = 1;
         }
+        self.bump_trace_barrier_shared();
+    }
+
+    /// Shared-reference `TraceCodeBarrier` invoked directly from `erlang:trace_pattern/2,3`
+    /// while worker shards hold `&CodeServer`.
+    pub fn bump_trace_barrier_shared(&self) {
         for slot in self.slots.values() {
             slot.epoch.bump();
             Self::sync_slot_gen_epochs(slot, &self.mod_gen_epochs);
+        }
+    }
+
+    #[inline(always)]
+    pub fn has_any_trace_patterns(&self) -> bool {
+        self.has_trace_patterns.load(Ordering::Acquire)
+    }
+
+    /// Installs or removes a call-trace pattern across all loaded `curr` modules matching
+    /// `(mod_pat, fun_pat, arity_pat)`, returning the number of matched functions.
+    pub fn set_trace_pattern(
+        &self,
+        mod_pat: Option<u32>,
+        fun_pat: Option<u32>,
+        arity_pat: Option<u8>,
+        local_scope: bool,
+        spec: Option<Arc<dreamvm_core_heap::ets_full::CompiledTraceMatchSpec>>,
+    ) -> usize {
+        let mut guard = self.trace_patterns.write().unwrap();
+        let mut matched = 0usize;
+        for (&m_atom, slot) in &self.slots {
+            if mod_pat.is_some_and(|mp| mp != m_atom) {
+                continue;
+            }
+            let Some((_, curr_mod)) = slot.curr.as_ref() else {
+                continue;
+            };
+            for f in &*curr_mod.functions {
+                if !local_scope && !f.is_exported {
+                    continue;
+                }
+                if fun_pat.is_some_and(|fp| fp != f.fun_atom) {
+                    continue;
+                }
+                if arity_pat.is_some_and(|ap| ap != f.arity) {
+                    continue;
+                }
+                matched += 1;
+                let key = (m_atom, f.fun_atom, f.arity);
+                if let Some(s) = spec.as_ref() {
+                    guard.insert(
+                        key,
+                        TracePatternEntry {
+                            spec: Arc::clone(s),
+                            local_scope,
+                        },
+                    );
+                } else {
+                    guard.remove(&key);
+                }
+            }
+        }
+        self.has_trace_patterns
+            .store(!guard.is_empty(), Ordering::Release);
+        drop(guard);
+        self.bump_trace_barrier_shared();
+        matched
+    }
+
+    #[inline]
+    pub fn lookup_trace_pattern(
+        &self,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+        is_external_call: bool,
+    ) -> Option<Arc<dreamvm_core_heap::ets_full::CompiledTraceMatchSpec>> {
+        if !self.has_any_trace_patterns() {
+            return None;
+        }
+        let guard = self.trace_patterns.read().unwrap();
+        let entry = guard.get(&(mod_atom, fun_atom, arity))?;
+        if !entry.local_scope && !is_external_call {
+            return None;
+        }
+        Some(Arc::clone(&entry.spec))
+    }
+
+    /// Queries `(mod_atom, fun_atom, arity)` for `erlang:trace_info/2`:
+    /// returns `None` if the function does not exist in any loaded `curr` module,
+    /// or `Some((traced_kind: Option<bool>, has_match_spec: bool))` (`Some(true)` = `local`,
+    /// `Some(false)` = `global`, `None` = `false`).
+    pub fn trace_pattern_info(
+        &self,
+        mod_atom: u32,
+        fun_atom: u32,
+        arity: u8,
+    ) -> Option<(Option<bool>, bool)> {
+        let slot = self.slots.get(&mod_atom)?;
+        let (_, curr_mod) = slot.curr.as_ref()?;
+        curr_mod.find_function(fun_atom, arity)?;
+        let guard = self.trace_patterns.read().unwrap();
+        if let Some(entry) = guard.get(&(mod_atom, fun_atom, arity)) {
+            Some((Some(entry.local_scope), true))
+        } else {
+            Some((None, false))
         }
     }
 

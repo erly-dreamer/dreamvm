@@ -4371,3 +4371,333 @@ fn binary_byte_size_src<'a, S: TermSource<'a>>(src: S, w: RawWord) -> Option<usi
         _ => None,
     }
 }
+
+// ============================================================================
+// Call-Trace `CompiledTraceMatchSpec` (`erlang:trace_pattern/2,3`)
+// ============================================================================
+
+#[derive(Clone)]
+enum TraceBodyAction {
+    ReturnTrace,
+    ExceptionTrace,
+    Message(CompiledExpr),
+    Caller,
+    Expr(CompiledExpr),
+}
+
+#[derive(Clone)]
+struct CompiledTraceClause {
+    head: CompiledPat,
+    guards: Vec<CompiledExpr>,
+    body: Vec<TraceBodyAction>,
+}
+
+/// Evaluation outcome of a `CompiledTraceMatchSpec` on a traced call's `[Arg0, ...]` list.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TraceMatchOutcome {
+    pub matched: bool,
+    pub suppress_call: bool,
+    pub return_trace: bool,
+    pub exception_trace: bool,
+    pub message: Option<RawWord>,
+}
+
+/// Compiled `erlang:trace_pattern/2,3` match specification reusing `DirectMatchSpec`'s
+/// pattern matcher, guard evaluator, and `SPACE_LITERAL` constant slab.
+pub struct CompiledTraceMatchSpec {
+    clauses: Vec<CompiledTraceClause>,
+    consts: DetachedRow,
+}
+
+impl CompiledTraceMatchSpec {
+    /// Unconditional `[{'_', [], []}]` trace pattern (`MatchSpec = true`).
+    pub fn compile_all_true() -> Self {
+        let mut words: EtsWordVec = Vec::with_capacity_in(1, OriginAlloc::new());
+        words.push(RawWord::nil());
+        Self {
+            clauses: vec![CompiledTraceClause {
+                head: CompiledPat::Wildcard,
+                guards: Vec::new(),
+                body: Vec::new(),
+            }],
+            consts: DetachedRow {
+                words,
+                shared_bins: Vec::new_in(OriginAlloc::new()),
+                root: RawWord::nil(),
+            },
+        }
+    }
+
+    /// Compiles a trace match-spec list `[ {HeadPattern, [Guard...], [ActionOrExpr...]} ]`
+    /// directly from `HeapMut` (permitting empty `[]` body lists and `{return_trace}`,
+    /// `{exception_trace}`, `{message, Expr}`, and `{caller}` actions).
+    pub fn compile_from_heap(
+        heap: &mut HeapMut<'_>,
+        atoms: &AtomTable,
+        ms_word: RawWord,
+    ) -> Result<Self, HeapErr> {
+        let mut const_words: EtsWordVec = Vec::with_capacity_in(16, OriginAlloc::new());
+        const_words.push(RawWord::nil());
+        let mut const_bins: EtsBinVec = Vec::new_in(OriginAlloc::new());
+        let mut const_memo: HashMap<u64, RawWord> = HashMap::new();
+
+        let mut raw_clauses = Vec::new();
+        let mut cur = ms_word;
+        while cur.0 != NIL_RAW {
+            let (hw, tw) = {
+                let Some(pair) = heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
+                    return Err(HeapErr::BadArg);
+                };
+                (pair[0], pair[1])
+            };
+            raw_clauses.push(hw);
+            cur = tw;
+        }
+        if raw_clauses.is_empty() {
+            return Err(HeapErr::BadArg);
+        }
+
+        let mut compiled = Vec::with_capacity(raw_clauses.len());
+        for clause_w in raw_clauses {
+            let (h_w, g_w, b_w) = {
+                let tail = heap
+                    .object_tail(clause_w, TAG_TUPLE)
+                    .ok_or(HeapErr::BadArg)?;
+                let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
+                if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 3 {
+                    return Err(HeapErr::BadArg);
+                }
+                (tail[1], tail[2], tail[3])
+            };
+            let mut bound_mask = [false; MAX_MATCH_VAR + 1];
+            let head = compile_pat_from_heap(
+                heap,
+                atoms,
+                h_w,
+                &mut bound_mask,
+                &mut const_words,
+                &mut const_bins,
+                &mut const_memo,
+            )?;
+
+            let mut guards = Vec::new();
+            let mut g_cur = g_w;
+            while g_cur.0 != NIL_RAW {
+                let (gw, gt) = {
+                    let pair = heap
+                        .object_tail(g_cur, TAG_CONS)
+                        .and_then(|s| s.get(..2))
+                        .ok_or(HeapErr::BadArg)?;
+                    (pair[0], pair[1])
+                };
+                guards.push(compile_expr_from_heap(
+                    heap,
+                    atoms,
+                    gw,
+                    &bound_mask,
+                    &mut const_words,
+                    &mut const_bins,
+                    &mut const_memo,
+                )?);
+                g_cur = gt;
+            }
+
+            let mut body = Vec::new();
+            let mut b_cur = b_w;
+            while b_cur.0 != NIL_RAW {
+                let (bw, bt) = {
+                    let pair = heap
+                        .object_tail(b_cur, TAG_CONS)
+                        .and_then(|s| s.get(..2))
+                        .ok_or(HeapErr::BadArg)?;
+                    (pair[0], pair[1])
+                };
+                b_cur = bt;
+                let action = compile_trace_action_from_heap(
+                    heap,
+                    atoms,
+                    bw,
+                    &bound_mask,
+                    &mut const_words,
+                    &mut const_bins,
+                    &mut const_memo,
+                )?;
+                body.push(action);
+            }
+            compiled.push(CompiledTraceClause { head, guards, body });
+        }
+
+        const_words.shrink_to_fit();
+        const_bins.shrink_to_fit();
+        Ok(Self {
+            clauses: compiled,
+            consts: DetachedRow {
+                words: const_words,
+                shared_bins: const_bins,
+                root: RawWord::nil(),
+            },
+        })
+    }
+
+    /// Evaluates `self` against `args_list_word` (`[Arg0, ..., Arg_{arity-1}]`) on `heap`.
+    pub fn evaluate(
+        &self,
+        args_list_word: RawWord,
+        heap: &mut HeapMut<'_>,
+        atoms: Option<&AtomTable>,
+        caller_word: RawWord,
+    ) -> TraceMatchOutcome {
+        let Ok(row) = DetachedRow::from_heap_mut(heap, args_list_word) else {
+            return TraceMatchOutcome::default();
+        };
+        let mut scratch = EvalScratch::default();
+        for clause in &self.clauses {
+            let mut bindings = [RawWord::NON_VALUE; MAX_MATCH_VAR + 1];
+            if !match_pattern(&clause.head, row.root, &row, &self.consts, &mut bindings) {
+                continue;
+            }
+            scratch.clear();
+            let mut guards_ok = true;
+            for g in &clause.guards {
+                match eval_expr_to_eval_word(
+                    g,
+                    &row,
+                    &self.consts,
+                    &bindings,
+                    &mut scratch,
+                    atoms,
+                    false,
+                ) {
+                    Some(w) if !w.is_direct_ptr() && w == RawWord::atom(ATOM_TRUE) => {}
+                    _ => {
+                        guards_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !guards_ok {
+                continue;
+            }
+
+            let mut out = TraceMatchOutcome {
+                matched: true,
+                suppress_call: false,
+                return_trace: false,
+                exception_trace: false,
+                message: None,
+            };
+            for act in &clause.body {
+                match act {
+                    TraceBodyAction::ReturnTrace => {
+                        out.return_trace = true;
+                    }
+                    TraceBodyAction::ExceptionTrace => {
+                        out.return_trace = true;
+                        out.exception_trace = true;
+                    }
+                    TraceBodyAction::Caller => {
+                        let _ = caller_word;
+                    }
+                    TraceBodyAction::Message(expr) => {
+                        if let Some(ev_w) = eval_expr_to_eval_word(
+                            expr,
+                            &row,
+                            &self.consts,
+                            &bindings,
+                            &mut scratch,
+                            atoms,
+                            true,
+                        ) {
+                            let esrc = EvalSource {
+                                row: &row,
+                                consts: &self.consts,
+                                scratch_words: &scratch.words,
+                            };
+                            let msg_w = copy_term_source_to_heap(esrc, ev_w, heap);
+                            if msg_w == RawWord::atom(ATOM_FALSE) {
+                                out.suppress_call = true;
+                                out.message = None;
+                            } else if msg_w == RawWord::atom(ATOM_TRUE) {
+                                out.suppress_call = false;
+                                out.message = None;
+                            } else {
+                                out.suppress_call = false;
+                                out.message = Some(msg_w);
+                            }
+                        }
+                    }
+                    TraceBodyAction::Expr(expr) => {
+                        let _ = eval_expr_to_eval_word(
+                            expr,
+                            &row,
+                            &self.consts,
+                            &bindings,
+                            &mut scratch,
+                            atoms,
+                            true,
+                        );
+                    }
+                }
+            }
+            return out;
+        }
+        TraceMatchOutcome::default()
+    }
+}
+
+fn compile_trace_action_from_heap(
+    heap: &mut HeapMut<'_>,
+    atoms: &AtomTable,
+    word: RawWord,
+    bound: &[bool; MAX_MATCH_VAR + 1],
+    const_words: &mut EtsWordVec,
+    const_bins: &mut EtsBinVec,
+    const_memo: &mut HashMap<u64, RawWord>,
+) -> Result<TraceBodyAction, HeapErr> {
+    if heap.ptr_tag(word) == Some(TAG_TUPLE) {
+        let tup_elems = {
+            let tail = heap.object_tail(word, TAG_TUPLE).ok_or(HeapErr::BadArg)?;
+            let hdr = tail.first().ok_or(HeapErr::BadArg)?.0;
+            if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE {
+                return Err(HeapErr::BadArg);
+            }
+            let arity = RawWord::header_payload(hdr);
+            tail.get(1..1 + arity).ok_or(HeapErr::BadArg)?.to_vec()
+        };
+        if let Some(tag_name) = tup_elems
+            .first()
+            .and_then(|w| w.as_atom())
+            .and_then(|id| atoms.resolve(id))
+        {
+            match (tag_name.as_str(), tup_elems.len()) {
+                ("return_trace" | "return", 1) => return Ok(TraceBodyAction::ReturnTrace),
+                ("exception_trace", 1) => return Ok(TraceBodyAction::ExceptionTrace),
+                ("caller", 1) => return Ok(TraceBodyAction::Caller),
+                ("silent", 2) => return Ok(TraceBodyAction::Caller),
+                ("message", 2) => {
+                    let expr = compile_expr_from_heap(
+                        heap,
+                        atoms,
+                        tup_elems[1],
+                        bound,
+                        const_words,
+                        const_bins,
+                        const_memo,
+                    )?;
+                    return Ok(TraceBodyAction::Message(expr));
+                }
+                _ => {}
+            }
+        }
+    }
+    let expr = compile_expr_from_heap(
+        heap,
+        atoms,
+        word,
+        bound,
+        const_words,
+        const_bins,
+        const_memo,
+    )?;
+    Ok(TraceBodyAction::Expr(expr))
+}

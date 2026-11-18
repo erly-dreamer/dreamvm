@@ -18,6 +18,7 @@ pub mod interp;
 pub mod polyglot;
 pub mod programs;
 pub mod runtime;
+pub mod trace_ops;
 
 pub use cluster::{
     CodeOnLoadFailure, CompletedActorRecord, KernelTurnCtx, KernelTurnEvent, MultiSchedulerPool,

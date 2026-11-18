@@ -51,10 +51,31 @@ pub enum KernelTurnEvent {
         target: RawWord,
         payload: DetachedTerm,
     },
+    TracedSend {
+        target: RawWord,
+        payload: DetachedTerm,
+        seq_token: dreamvm_core_actor::DetachedSeqTraceToken,
+    },
     AliasSend {
         alias_ref: u64,
         payload: DetachedTerm,
         priority: bool,
+    },
+    TracedAliasSend {
+        alias_ref: u64,
+        payload: DetachedTerm,
+        priority: bool,
+        seq_token: dreamvm_core_actor::DetachedSeqTraceToken,
+    },
+    TraceDeliver {
+        tracer: RawWord,
+        payload: DetachedTerm,
+    },
+    SetTrace {
+        target: RawWord,
+        how: bool,
+        mask: u32,
+        explicit_tracer: Option<RawWord>,
     },
     Link {
         target: RawWord,
@@ -80,6 +101,7 @@ pub enum KernelTurnEvent {
 /// Active multi-scheduler turn hooks threaded into `run_turn_with_kernel`.
 pub struct KernelTurnCtx<'a> {
     pub dir: &'a PidSlotDirectory,
+    pub gates: &'a mut u32,
     pub trap_exit: &'a mut bool,
     pub links: &'a mut Vec<RawWord, OriginAlloc<Processes>>,
     pub events: &'a mut Vec<KernelTurnEvent>,
@@ -120,20 +142,57 @@ pub fn emit_beam_send_ext(
     };
 
     if dst.as_pid().is_some() {
+        let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
         let det = DetachedTerm::from_owner(env.heap, msg);
-        kctx.events.push(KernelTurnEvent::Send {
-            target: dst,
-            payload: det,
+        kctx.events.push(match seq_token {
+            Some(tok) => KernelTurnEvent::TracedSend {
+                target: dst,
+                payload: det,
+                seq_token: tok,
+            },
+            None => KernelTurnEvent::Send {
+                target: dst,
+                payload: det,
+            },
+        });
+        return Ok(());
+    }
+    if let Some(a_id) = dst.as_atom() {
+        let Some(reg_pid) = kctx.dir.whereis_name(a_id) else {
+            return Err(ATOM_BADARG);
+        };
+        let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, reg_pid, msg);
+        let det = DetachedTerm::from_owner(env.heap, msg);
+        kctx.events.push(match seq_token {
+            Some(tok) => KernelTurnEvent::TracedSend {
+                target: reg_pid,
+                payload: det,
+                seq_token: tok,
+            },
+            None => KernelTurnEvent::Send {
+                target: reg_pid,
+                payload: det,
+            },
         });
         return Ok(());
     }
     if let Some(ref_id) = read_local_ref_id(env.heap, dst) {
         if (ref_id & ALIAS_REF_FLAG) != 0 {
+            let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
             let det = DetachedTerm::from_owner(env.heap, msg);
-            kctx.events.push(KernelTurnEvent::AliasSend {
-                alias_ref: ref_id,
-                payload: det,
-                priority: priority || (ref_id & ALIAS_PRIORITY_FLAG) != 0,
+            let prio = priority || (ref_id & ALIAS_PRIORITY_FLAG) != 0;
+            kctx.events.push(match seq_token {
+                Some(tok) => KernelTurnEvent::TracedAliasSend {
+                    alias_ref: ref_id,
+                    payload: det,
+                    priority: prio,
+                    seq_token: tok,
+                },
+                None => KernelTurnEvent::AliasSend {
+                    alias_ref: ref_id,
+                    payload: det,
+                    priority: prio,
+                },
             });
         }
         return Ok(());
@@ -283,6 +342,7 @@ pub fn try_eval_kernel_bif<'code>(
                 if !kctx.links.contains(&target) {
                     kctx.links.push(target);
                 }
+                crate::trace_ops::emit_proc_trace_event(env, kctx, "link", target);
                 kctx.events.push(KernelTurnEvent::Link { target });
             }
             Some(Ok(RawWord::atom(ATOM_TRUE)))
@@ -300,6 +360,7 @@ pub fn try_eval_kernel_bif<'code>(
             }
             if target != env.self_pid {
                 kctx.links.retain(|&p| p != target);
+                crate::trace_ops::emit_proc_trace_event(env, kctx, "unlink", target);
                 kctx.events.push(KernelTurnEvent::Unlink { target });
             }
             Some(Ok(RawWord::atom(ATOM_TRUE)))
@@ -710,7 +771,9 @@ pub fn try_eval_kernel_bif<'code>(
             }
             Some(Ok(bool_word(false)))
         }
-        _ => None,
+        _ => {
+            crate::trace_ops::try_eval_trace_or_reg_bif(env, kctx, pc, reds, "erlang", fname, arity)
+        }
     }
 }
 
@@ -869,6 +932,35 @@ fn spawn_closure_with_opts(
         old_cap: kctx.default_old_cap,
         mem_opts,
     });
+    if let Some(atoms) = env.atoms
+        && ((*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
+            || env
+                .cold_suspended
+                .as_ref()
+                .is_some_and(|c| c.seq_token.is_some()))
+    {
+        let erl_a = atoms.intern("erlang");
+        let app_a = atoms.intern("apply");
+        env.saved_words.push(ret_word);
+        let nil_cons = alloc_cons_gc(env, RawWord::nil(), RawWord::nil());
+        env.saved_words.push(nil_cons);
+        let nc = env.saved_words.pop().unwrap_or(RawWord::nil());
+        let args_list = alloc_cons_gc(env, fun_w, nc);
+        let rw = env.saved_words.pop().unwrap_or(ret_word);
+        env.saved_words.push(rw);
+        crate::trace_ops::emit_spawn_seq_trace(
+            env,
+            kctx,
+            child_pid,
+            erl_a,
+            app_a,
+            2,
+            RawWord::nil(),
+            args_list,
+        );
+        let rw_final = env.saved_words.pop().unwrap_or(rw);
+        return Ok(rw_final);
+    }
     Ok(ret_word)
 }
 
@@ -917,6 +1009,7 @@ fn spawn_mfa_with_opts(
     } else {
         None
     };
+    let arity_u8 = raw_args.len() as u8;
     let mut det_args: Vec<DetachedTerm, OriginAlloc<Processes>> =
         Vec::with_capacity_in(raw_args.len(), OriginAlloc::new());
     for a in raw_args {
@@ -927,8 +1020,10 @@ fn spawn_mfa_with_opts(
         ensure_cold_state(env.cold_suspended)
             .outbound_monitors
             .push((mon_ref_id, child_pid));
+        env.saved_words.push(args_w);
         let ref_w = alloc_local_ref_on_owner(env.heap, mon_ref_id);
         let pair = alloc_tuple_gc(env, &[child_pid, ref_w]);
+        let _ = env.saved_words.pop();
         (
             Some(MonitorEntry {
                 monitor_ref: mon_ref_id,
@@ -953,6 +1048,26 @@ fn spawn_mfa_with_opts(
         old_cap: kctx.default_old_cap,
         mem_opts,
     });
+    if (*kctx.gates & gate_bits::SEQ_CAUSAL) != 0
+        || env
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|c| c.seq_token.is_some())
+    {
+        env.saved_words.push(ret_word);
+        crate::trace_ops::emit_spawn_seq_trace(
+            env,
+            kctx,
+            child_pid,
+            m_atom,
+            f_atom,
+            arity_u8,
+            RawWord::nil(),
+            args_w,
+        );
+        let rw_final = env.saved_words.pop().unwrap_or(ret_word);
+        return Ok(rw_final);
+    }
     Ok(ret_word)
 }
 
@@ -2038,6 +2153,7 @@ impl SchedulerShard {
             }
 
             let outcome = if matches!(actor.exec.home, ExecutionHome::Beam(_))
+                && (actor.hot.gates & gate_bits::JIT_EXCLUDE) == 0
                 && let Some(runner) = custom_beam
             {
                 runner(
@@ -2091,6 +2207,7 @@ impl SchedulerShard {
                         };
                         let mut kctx = KernelTurnCtx {
                             dir: &self.dir,
+                            gates: &mut actor.hot.gates,
                             trap_exit: &mut actor.hot.trap_exit,
                             links: &mut actor.exec.links,
                             events: &mut self.turn_events,
@@ -2397,6 +2514,30 @@ impl SchedulerShard {
                     },
                 );
             }
+            KernelTurnEvent::TracedSend {
+                target,
+                payload,
+                seq_token,
+            } => {
+                if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
+                    self.flight_ring.record(
+                        self.sched_id,
+                        from_pid,
+                        sender_gates.1,
+                        FlightKind::Send,
+                        0,
+                        target.0,
+                    );
+                }
+                self.route_signal(
+                    target,
+                    SignalEnvelope::TracedMessage {
+                        from: from_pid,
+                        payload,
+                        seq_token,
+                    },
+                );
+            }
             KernelTurnEvent::AliasSend {
                 alias_ref,
                 payload,
@@ -2405,6 +2546,45 @@ impl SchedulerShard {
                 let _ = self
                     .dir
                     .send_alias_reply_ext(from_pid, alias_ref, payload, priority);
+            }
+            KernelTurnEvent::TracedAliasSend {
+                alias_ref,
+                payload,
+                priority,
+                seq_token,
+            } => {
+                let _ = self.dir.send_alias_reply_with_seq(
+                    from_pid,
+                    alias_ref,
+                    payload,
+                    priority,
+                    Some(seq_token),
+                );
+            }
+            KernelTurnEvent::TraceDeliver { tracer, payload } => {
+                self.route_signal(
+                    tracer,
+                    SignalEnvelope::Message {
+                        from: from_pid,
+                        payload,
+                    },
+                );
+            }
+            KernelTurnEvent::SetTrace {
+                target,
+                how,
+                mask,
+                explicit_tracer,
+            } => {
+                self.route_signal(
+                    target,
+                    SignalEnvelope::SetTrace {
+                        caller: from_pid,
+                        how,
+                        mask,
+                        explicit_tracer,
+                    },
+                );
             }
             KernelTurnEvent::Link { target } => {
                 if (sender_gates.0 & gate_bits::FLIGHT_ACTIVE_MASK) != 0 {
@@ -2576,6 +2756,30 @@ impl SchedulerShard {
                     uncaught_exception,
                     exit_reason: reason.clone(),
                     total_reds,
+                },
+            );
+        }
+
+        if (actor.hot.gates & gate_bits::TRACE_PROCS) != 0
+            && let Some(cold) = actor.exec.cold_suspended.as_ref()
+            && (cold.trace_flags & dreamvm_core_actor::actor_trace_flags::TF_PROCS) != 0
+            && let Some(tracer) = cold.tracer_pid
+            && tracer != pid
+        {
+            let tflags = cold.trace_flags;
+            let exit_ev = crate::trace_ops::build_exit_trace_detached(
+                &mut actor.exec.heap,
+                &self.atoms,
+                &self.dir,
+                pid,
+                tflags,
+                &reason,
+            );
+            let _ = self.dir.send_signal(
+                tracer,
+                SignalEnvelope::Message {
+                    from: pid,
+                    payload: exit_ev,
                 },
             );
         }

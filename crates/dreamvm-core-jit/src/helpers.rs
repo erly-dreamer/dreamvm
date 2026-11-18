@@ -453,6 +453,7 @@ fn with_synced_env<R>(
         let res = if let Some(kh) = ctx.rust_env.kernel.as_mut() {
             let mut kctx = KernelTurnCtx {
                 dir: kh.dir,
+                gates: &mut actor.gates,
                 trap_exit: &mut actor.trap_exit,
                 links: &mut ctx.rust_env.exec.links,
                 events: kh.events,
@@ -778,7 +779,10 @@ pub extern "C" fn rt_call_ext(
 
     match res {
         Ok(Some(next_pc)) => {
-            if ctx.active_mod_id != entry_mod_id || ctx.call_depth < ctx.native_floor_depth {
+            if (actor.gates & dreamvm_core_actor::gate_bits::JIT_EXCLUDE) != 0 {
+                actor.pc = next_pc as u32;
+                ctx.set_exit_outcome(TurnOutcome::YIELD)
+            } else if ctx.active_mod_id != entry_mod_id || ctx.call_depth < ctx.native_floor_depth {
                 actor.pc = next_pc as u32;
                 ctx.set_exit(RAW_KIND_MODULE_SWITCH, next_pc as u64)
             } else if next_pc == pc + 1 && !is_tail {
@@ -1355,11 +1359,7 @@ pub extern "C" fn rt_exec_complex(
                 Ok(insn.imm_u32() as usize)
             }
             x if x == Opcode::BRemoveMessage as u8 => {
-                env.mailbox.remove_at_cursor_with_prio(
-                    env.msg_head,
-                    env.save_cursor,
-                    env.prio_save_cursor,
-                );
+                dreamvm_core_exec::trace_ops::exec_remove_message_traced(env, kctx);
                 Ok(pc + 1)
             }
             x if x == Opcode::BWait as u8 => {

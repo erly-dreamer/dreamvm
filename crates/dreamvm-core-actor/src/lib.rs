@@ -341,6 +341,7 @@ const _: () = assert!(core::mem::size_of::<RecvMarkerSlot>() == 8);
 pub struct MailboxQueue {
     pub entries: Vec<RawWord, OriginAlloc<Processes>>,
     pub markers: [RecvMarkerSlot; RECV_MARKER_SLOTS],
+    pub seq_tokens: Option<Box<Vec<(u32, DetachedSeqTraceToken)>>>,
 }
 
 impl Default for MailboxQueue {
@@ -354,12 +355,24 @@ impl MailboxQueue {
         Self {
             entries: Vec::with_capacity_in(cap, OriginAlloc::new()),
             markers: [RecvMarkerSlot::default(); RECV_MARKER_SLOTS],
+            seq_tokens: None,
         }
     }
 
     #[inline(always)]
     pub fn push_back(&mut self, msg: RawWord) {
         self.entries.push(msg);
+    }
+
+    #[inline]
+    pub fn push_back_with_seq(&mut self, msg: RawWord, seq_tok: Option<DetachedSeqTraceToken>) {
+        let abs_idx = self.entries.len() as u32;
+        self.entries.push(msg);
+        if let Some(tok) = seq_tok {
+            self.seq_tokens
+                .get_or_insert_with(Default::default)
+                .push((abs_idx, tok));
+        }
     }
 
     /// Inserts a priority message ahead of normal unread messages (`[msg_head .. msg_head + prio_count)`).
@@ -369,6 +382,17 @@ impl MailboxQueue {
         prio_count: &mut u16,
         save_cursor: &mut u32,
         msg: RawWord,
+    ) {
+        self.push_priority_with_seq(msg_head, prio_count, save_cursor, msg, None);
+    }
+
+    pub fn push_priority_with_seq(
+        &mut self,
+        msg_head: u32,
+        prio_count: &mut u16,
+        save_cursor: &mut u32,
+        msg: RawWord,
+        seq_tok: Option<DetachedSeqTraceToken>,
     ) {
         let mut ins_abs = msg_head as usize;
         let mut seen_prio = 0usize;
@@ -380,6 +404,18 @@ impl MailboxQueue {
             ins_abs += 1;
         }
         self.entries.insert(ins_abs, msg);
+        if let Some(vec) = self.seq_tokens.as_mut() {
+            for (idx, _) in vec.iter_mut() {
+                if (*idx as usize) >= ins_abs {
+                    *idx = idx.saturating_add(1);
+                }
+            }
+        }
+        if let Some(tok) = seq_tok {
+            self.seq_tokens
+                .get_or_insert_with(Default::default)
+                .push((ins_abs as u32, tok));
+        }
         *prio_count = prio_count.saturating_add(1);
         for m in &mut self.markers {
             if m.active && (m.abs_idx as usize) >= ins_abs {
@@ -543,7 +579,18 @@ impl MailboxQueue {
         save_cursor: &mut u32,
         prio_count: &mut u16,
     ) {
+        let _ = self.remove_at_cursor_with_prio_and_seq(msg_head, save_cursor, prio_count);
+    }
+
+    #[inline]
+    pub fn remove_at_cursor_with_prio_and_seq(
+        &mut self,
+        msg_head: &mut u32,
+        save_cursor: &mut u32,
+        prio_count: &mut u16,
+    ) -> Option<DetachedSeqTraceToken> {
         let abs = (*msg_head as usize) + (*save_cursor as usize);
+        let arrived_seq = self.take_seq_token_at(abs as u32);
         if *prio_count > 0 {
             let non_tomb_before = self
                 .entries
@@ -565,12 +612,23 @@ impl MailboxQueue {
             self.reclaim_if_drained(msg_head);
         }
         *save_cursor = 0;
+        arrived_seq
+    }
+
+    #[inline]
+    fn take_seq_token_at(&mut self, abs_idx: u32) -> Option<DetachedSeqTraceToken> {
+        let vec = self.seq_tokens.as_mut()?;
+        let pos = vec.iter().position(|(idx, _)| *idx == abs_idx)?;
+        Some(vec.swap_remove(pos).1)
     }
 
     #[inline(always)]
     fn reclaim_if_drained(&mut self, msg_head: &mut u32) {
         if (*msg_head as usize) >= self.entries.len() && self.markers.iter().all(|m| !m.active) {
             self.entries.clear();
+            if let Some(vec) = self.seq_tokens.as_mut() {
+                vec.clear();
+            }
             *msg_head = 0;
         }
     }
@@ -636,6 +694,109 @@ pub struct MonitorEntry {
     pub observer_pid: RawWord,
 }
 
+/// Per-process `erlang:trace/3` flag bits stored in `ColdSuspendedState.trace_flags`.
+pub mod actor_trace_flags {
+    pub const TF_CALL: u32 = 1 << 0;
+    pub const TF_PROCS: u32 = 1 << 1;
+    pub const TF_SEND: u32 = 1 << 2;
+    pub const TF_RECEIVE: u32 = 1 << 3;
+    pub const TF_GARBAGE_COLLECTION: u32 = 1 << 4;
+    pub const TF_RUNNING: u32 = 1 << 5;
+    pub const TF_SET_ON_SPAWN: u32 = 1 << 6;
+    pub const TF_TS_NOW: u32 = 1 << 7;
+    pub const TF_TS_MONO: u32 = 1 << 8;
+    pub const TF_TS_STRICT: u32 = 1 << 9;
+    pub const TF_TS_MASK: u32 = TF_TS_NOW | TF_TS_MONO | TF_TS_STRICT;
+    pub const TF_ACTIVE_MASK: u32 =
+        TF_CALL | TF_PROCS | TF_SEND | TF_RECEIVE | TF_GARBAGE_COLLECTION | TF_RUNNING;
+}
+
+/// OTP `seq_trace` token flag bits (`erlang:seq_trace/2`).
+pub mod seq_trace_flags {
+    pub const SEQ_SEND: u8 = 1;
+    pub const SEQ_RECEIVE: u8 = 2;
+    pub const SEQ_PRINT: u8 = 4;
+    pub const SEQ_TIMESTAMP: u8 = 8;
+    pub const SEQ_STRICT_MON_TS: u8 = 16;
+    pub const SEQ_MON_TS: u8 = 32;
+}
+
+/// Pending `{return_trace}` / `{exception_trace}` activation armed at `call_depth`.
+#[derive(Clone, Copy, Debug)]
+pub struct ReturnTraceHook {
+    pub call_depth: u32,
+    pub mod_atom: u32,
+    pub fun_atom: u32,
+    pub arity: u8,
+    pub exception_trace: bool,
+}
+
+/// Resident `seq_trace` token on an `Actor` (`label` is rooted across minor & major GC).
+#[derive(Clone, Copy, Debug)]
+pub struct ActorSeqToken {
+    pub flags: u8,
+    pub label: RawWord,
+    pub serial: u64,
+    pub sender: RawWord,
+    pub lastcnt: u64,
+}
+
+/// Heap-independent `seq_trace` token carried across MPSC `SignalEnvelope`s and `MailboxQueue`.
+#[derive(Clone, Debug)]
+pub struct DetachedSeqTraceToken {
+    pub flags: u8,
+    pub label: DetachedTerm,
+    pub serial: u64,
+    pub sender: RawWord,
+    pub lastcnt: u64,
+    pub reset_epoch: u64,
+}
+
+/// Updates `(cold.trace_flags, cold.tracer_pid)` and synchronizes `actor.hot.gates`
+/// (`TRACE_CALLS`, `TRACE_PROCS`, `TRACE_SEND_RECV`, and `JIT_EXCLUDE` when `TF_CALL` is armed).
+pub fn apply_trace_flags(
+    gates: &mut u32,
+    cold: &mut ColdSuspendedState,
+    how: bool,
+    mask: u32,
+    explicit_tracer: Option<RawWord>,
+    default_tracer: RawWord,
+) {
+    if how {
+        if (mask & actor_trace_flags::TF_TS_MASK) != 0 {
+            cold.trace_flags &= !actor_trace_flags::TF_TS_MASK;
+        }
+        cold.trace_flags |= mask;
+        if let Some(tr) = explicit_tracer {
+            cold.tracer_pid = Some(tr);
+        } else if cold.tracer_pid.is_none() {
+            cold.tracer_pid = Some(default_tracer);
+        }
+    } else {
+        cold.trace_flags &= !mask;
+        if (cold.trace_flags & actor_trace_flags::TF_ACTIVE_MASK) == 0 {
+            cold.trace_flags = 0;
+            cold.tracer_pid = None;
+        }
+    }
+
+    let mut g = *gates
+        & !(gate_bits::TRACE_CALLS
+            | gate_bits::TRACE_PROCS
+            | gate_bits::TRACE_SEND_RECV
+            | gate_bits::JIT_EXCLUDE);
+    if (cold.trace_flags & actor_trace_flags::TF_CALL) != 0 {
+        g |= gate_bits::TRACE_CALLS | gate_bits::JIT_EXCLUDE;
+    }
+    if (cold.trace_flags & actor_trace_flags::TF_PROCS) != 0 {
+        g |= gate_bits::TRACE_PROCS;
+    }
+    if (cold.trace_flags & (actor_trace_flags::TF_SEND | actor_trace_flags::TF_RECEIVE)) != 0 {
+        g |= gate_bits::TRACE_SEND_RECV;
+    }
+    *gates = g;
+}
+
 pub struct ColdSuspendedState {
     pub wait_reason: u32,
     pub last_fault_pc: u32,
@@ -653,6 +814,13 @@ pub struct ColdSuspendedState {
     pub hibernated: bool,
     pub suspended_continuations: Vec<SuspendedContinuation, OriginAlloc<Processes>>,
     pub exit_term: Option<DetachedTerm>,
+    pub trace_flags: u32,
+    pub tracer_pid: Option<RawWord>,
+    pub return_trace_frames: Vec<ReturnTraceHook, OriginAlloc<Processes>>,
+    pub seq_trace_clock: u64,
+    pub seq_trace_lastcnt: u64,
+    pub seq_reset_epoch: u64,
+    pub seq_token: Option<ActorSeqToken>,
 }
 
 impl ColdSuspendedState {
@@ -675,6 +843,13 @@ impl ColdSuspendedState {
                 hibernated: false,
                 suspended_continuations: Vec::new_in(OriginAlloc::new()),
                 exit_term: None,
+                trace_flags: 0,
+                tracer_pid: None,
+                return_trace_frames: Vec::new_in(OriginAlloc::new()),
+                seq_trace_clock: 0,
+                seq_trace_lastcnt: 0,
+                seq_reset_epoch: 0,
+                seq_token: None,
             },
             OriginAlloc::new(),
         )
@@ -1014,10 +1189,15 @@ impl Actor {
         let cont_end = roots.len();
 
         let dict_start = roots.len();
+        let mut seq_label_slot: Option<usize> = None;
         if let Some(cold) = self.exec.cold_suspended.as_ref() {
             for &(k, v) in &cold.process_dict {
                 roots.push(k);
                 roots.push(v);
+            }
+            if let Some(tok) = cold.seq_token.as_ref() {
+                seq_label_slot = Some(roots.len());
+                roots.push(tok.label);
             }
         }
 
@@ -1046,6 +1226,9 @@ impl Actor {
                 pair.0 = roots[dcur];
                 pair.1 = roots[dcur + 1];
                 dcur += 2;
+            }
+            if let (Some(slot_idx), Some(tok)) = (seq_label_slot, cold.seq_token.as_mut()) {
+                tok.label = roots[slot_idx];
             }
         }
         self.hot.young_top = self.exec.heap.young_used() as u32;

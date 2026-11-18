@@ -748,14 +748,44 @@ pub fn run_turn_with_kernel(
                     ret_dst: CALL_FRAME_BEAM_MARKER,
                     saved_count: 0,
                 });
-                reds = reds.saturating_sub(1);
                 let target_pc = insn.imm_u32();
+                if let Some(kc) = kctx.as_deref_mut()
+                    && (*kc.gates & dreamvm_core_actor::gate_bits::TRACE_CALLS) != 0
+                    && let Some(&f) = env.module.find_function_by_entry_pc(target_pc)
+                {
+                    let depth = env.call_frames.len() as u32;
+                    crate::trace_ops::on_call_traced(
+                        env,
+                        kc,
+                        env.module.name_atom,
+                        f.fun_atom,
+                        f.arity,
+                        false,
+                        depth,
+                    );
+                }
+                reds = reds.saturating_sub(1);
                 let _ = env.module.note_warmup_call(target_pc);
                 pc = target_pc as usize;
             }
             x if x == Opcode::BCallOnly as u8 => {
-                reds = reds.saturating_sub(1);
                 let target_pc = insn.imm_u32();
+                if let Some(kc) = kctx.as_deref_mut()
+                    && (*kc.gates & dreamvm_core_actor::gate_bits::TRACE_CALLS) != 0
+                    && let Some(&f) = env.module.find_function_by_entry_pc(target_pc)
+                {
+                    let depth = env.call_frames.len() as u32;
+                    crate::trace_ops::on_call_traced(
+                        env,
+                        kc,
+                        env.module.name_atom,
+                        f.fun_atom,
+                        f.arity,
+                        false,
+                        depth,
+                    );
+                }
+                reds = reds.saturating_sub(1);
                 let _ = env.module.note_warmup_call(target_pc);
                 pc = target_pc as usize;
             }
@@ -828,6 +858,20 @@ pub fn run_turn_with_kernel(
                             saved_count: 0,
                         });
                     }
+                    if let Some(kc) = kctx.as_deref_mut()
+                        && (*kc.gates & dreamvm_core_actor::gate_bits::TRACE_CALLS) != 0
+                    {
+                        let depth = env.call_frames.len() as u32;
+                        crate::trace_ops::on_call_traced(
+                            env,
+                            kc,
+                            ext.mod_atom,
+                            ext.fun_atom,
+                            ext.arity,
+                            true,
+                            depth,
+                        );
+                    }
                     if target_mod_id != *env.active_mod_id
                         && let Some(cs) = env.code_server
                         && let Some(next_mod) = cs.get_by_id(target_mod_id)
@@ -858,7 +902,14 @@ pub fn run_turn_with_kernel(
                 }
             }
             x if x == Opcode::BReturn as u8 => {
-                let ret_val = env.regs[0];
+                let mut ret_val = env.regs[0];
+                let cur_depth = env.call_frames.len() as u32;
+                if let Some(kc) = kctx.as_deref_mut()
+                    && crate::trace_ops::has_pending_return_trace(env, cur_depth)
+                {
+                    ret_val = crate::trace_ops::on_return_traced(env, kc, cur_depth, ret_val);
+                    env.regs[0] = ret_val;
+                }
                 if let Some(frame) = env.call_frames.pop() {
                     if frame.ret_dst != CALL_FRAME_BEAM_MARKER {
                         let base = frame.saved_base as usize;
@@ -1545,11 +1596,7 @@ pub fn run_turn_with_kernel(
                 pc = insn.imm_u32() as usize;
             }
             x if x == Opcode::BRemoveMessage as u8 => {
-                env.mailbox.remove_at_cursor_with_prio(
-                    env.msg_head,
-                    env.save_cursor,
-                    env.prio_save_cursor,
-                );
+                crate::trace_ops::exec_remove_message_traced(env, kctx.as_deref_mut());
                 pc += 1;
             }
             x if x == Opcode::BWait as u8 => {
@@ -1775,6 +1822,7 @@ fn gc_turn_roots_impl(
     let mb_end = roots.len();
 
     let dict_start = roots.len();
+    let mut seq_label_slot: Option<usize> = None;
     if let Some(cold) = env.cold_suspended.as_ref() {
         for &(k, v) in &cold.process_dict {
             roots.push(k);
@@ -1784,6 +1832,10 @@ fn gc_turn_roots_impl(
             if let ExecutionHome::Beam(beam) = &sc.parked_home {
                 roots.extend_from_slice(&beam.saved_words);
             }
+        }
+        if let Some(tok) = cold.seq_token.as_ref() {
+            seq_label_slot = Some(roots.len());
+            roots.push(tok.label);
         }
     }
 
@@ -1811,6 +1863,9 @@ fn gc_turn_roots_impl(
                 beam.saved_words.copy_from_slice(&roots[cur..cur + n]);
                 cur += n;
             }
+        }
+        if let (Some(slot_idx), Some(tok)) = (seq_label_slot, cold.seq_token.as_mut()) {
+            tok.label = roots[slot_idx];
         }
     }
 

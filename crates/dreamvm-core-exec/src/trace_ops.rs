@@ -1,0 +1,1947 @@
+//! Actor call/procs/GC tracing (`erlang:trace/3`, `erlang:trace_pattern/2,3`, `erlang:trace_info/2`),
+//! process name registry BIFs (`register/2`, `unregister/1`, `whereis/1`, `registered/0`), and
+//! Lamport-clock causal `seq_trace` (`erlang:seq_trace/2`, `seq_trace_info/1`, `seq_trace_print/1,2`).
+
+use std::sync::Arc;
+
+use dreamvm_core_actor::{
+    ActorSeqToken, DetachedSeqTraceToken, DetachedTerm, ReturnTraceHook, SignalEnvelope,
+    TurnOutcome, actor_trace_flags, alloc_kernel_ref_id, alloc_local_ref_on_owner,
+    apply_trace_flags, gate_bits,
+    seq_trace_flags::{
+        SEQ_MON_TS, SEQ_PRINT, SEQ_RECEIVE, SEQ_SEND, SEQ_STRICT_MON_TS, SEQ_TIMESTAMP,
+    },
+    unpack_alias_ref_id,
+};
+use dreamvm_core_heap::RegionOwner;
+use dreamvm_core_heap::ets_full::CompiledTraceMatchSpec;
+use dreamvm_core_heap::region::ensure_proc_vec_space;
+use dreamvm_core_word::{
+    ATOM_BADARG, ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, RawWord,
+    SPACE_YOUNG, TAG_TUPLE,
+};
+
+use crate::beam_ops::{
+    alloc_cons_gc, alloc_tuple_gc, bool_word, ensure_cold_state, eq_exact, raise_beam_error,
+    raise_bif_error_with_frame, unpack_proper_list,
+};
+use crate::cluster::{KernelTurnCtx, KernelTurnEvent};
+use crate::interp::{InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots, gc_turn_roots_full};
+
+fn alloc_ts_on_owner(
+    owner: &mut RegionOwner,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    trace_flags: u32,
+) -> Option<RawWord> {
+    if (trace_flags & actor_trace_flags::TF_TS_MASK) == 0 {
+        return None;
+    }
+    let seq = dir.next_trace_ts_seq();
+    if (trace_flags & actor_trace_flags::TF_TS_NOW) != 0 {
+        ensure_proc_vec_space(&mut owner.young, owner.young_top, 4);
+        let idx = owner.young_top;
+        owner.young[idx] = RawWord::tuple_header(3);
+        owner.young[idx + 1] = RawWord::small(1_700);
+        owner.young[idx + 2] = RawWord::small((seq / 1_000_000) as i64);
+        owner.young[idx + 3] = RawWord::small((seq % 1_000_000) as i64);
+        owner.young_top = idx + 4;
+        Some(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx))
+    } else if (trace_flags & actor_trace_flags::TF_TS_STRICT) != 0 {
+        ensure_proc_vec_space(&mut owner.young, owner.young_top, 3);
+        let idx = owner.young_top;
+        owner.young[idx] = RawWord::tuple_header(2);
+        owner.young[idx + 1] = RawWord::small((seq * 10) as i64);
+        owner.young[idx + 2] = RawWord::small(seq as i64);
+        owner.young_top = idx + 3;
+        Some(RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx))
+    } else {
+        Some(RawWord::small((seq * 10) as i64))
+    }
+}
+
+fn build_trace_detached_on_owner(
+    owner: &mut RegionOwner,
+    atoms: &AtomTable,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    tracee_pid: RawWord,
+    trace_flags: u32,
+    tag_and_rest: &[RawWord],
+) -> DetachedTerm {
+    let ts_opt = alloc_ts_on_owner(owner, dir, trace_flags);
+    let head_atom = if ts_opt.is_some() {
+        atoms.intern("trace_ts")
+    } else {
+        atoms.intern("trace")
+    };
+    let arity = 2 + tag_and_rest.len() + usize::from(ts_opt.is_some());
+    ensure_proc_vec_space(&mut owner.young, owner.young_top, 1 + arity);
+    let idx = owner.young_top;
+    owner.young[idx] = RawWord::tuple_header(arity);
+    owner.young[idx + 1] = RawWord::atom(head_atom);
+    owner.young[idx + 2] = tracee_pid;
+    for (i, &w) in tag_and_rest.iter().enumerate() {
+        owner.young[idx + 3 + i] = w;
+    }
+    if let Some(ts_w) = ts_opt {
+        owner.young[idx + 3 + tag_and_rest.len()] = ts_w;
+    }
+    owner.young_top = idx + 1 + arity;
+    let tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, idx);
+    DetachedTerm::from_owner(owner, tup)
+}
+
+/// Builds `{trace[_ts], Pid, exit, Reason}` during `SchedulerShard::terminate_actor`.
+pub fn build_exit_trace_detached(
+    owner: &mut RegionOwner,
+    atoms: &AtomTable,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+    tracee_pid: RawWord,
+    trace_flags: u32,
+    reason: &DetachedTerm,
+) -> DetachedTerm {
+    let reason_w = reason.materialize_into(owner);
+    let exit_atom = RawWord::atom(atoms.intern("exit"));
+    build_trace_detached_on_owner(
+        owner,
+        atoms,
+        dir,
+        tracee_pid,
+        trace_flags,
+        &[exit_atom, reason_w],
+    )
+}
+
+/// Emits `{trace[_ts], Self, Tag, Data}` when `TF_PROCS` is enabled and `tracer != Self`.
+pub fn emit_proc_trace_event(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    tag_name: &str,
+    data_word: RawWord,
+) {
+    if (*kctx.gates & gate_bits::TRACE_PROCS) == 0 {
+        return;
+    }
+    let Some(atoms) = env.atoms else {
+        return;
+    };
+    let (trace_flags, tracer) = match env.cold_suspended.as_ref() {
+        Some(c) if (c.trace_flags & actor_trace_flags::TF_PROCS) != 0 => {
+            (c.trace_flags, c.tracer_pid)
+        }
+        _ => return,
+    };
+    let Some(tracer_pid) = tracer.filter(|&tr| tr != env.self_pid) else {
+        return;
+    };
+    let tag_w = RawWord::atom(atoms.intern(tag_name));
+    let det = build_trace_detached_on_owner(
+        env.heap,
+        atoms,
+        kctx.dir,
+        env.self_pid,
+        trace_flags,
+        &[tag_w, data_word],
+    );
+    kctx.events.push(KernelTurnEvent::TraceDeliver {
+        tracer: tracer_pid,
+        payload: det,
+    });
+}
+
+/// Runs `gc_fn(env)` wrapped with `gc_minor_start`/`gc_minor_end` (or `gc_major_start`/`gc_major_end`)
+/// trace messages when `TF_GARBAGE_COLLECTION` is active and `tracer != Self`.
+pub fn run_gc_with_trace(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+    is_major: bool,
+    gc_fn: impl FnOnce(&mut InterpTurnEnv<'_, '_>),
+) {
+    let trace_cfg = kctx.as_ref().and_then(|_| {
+        let c = env.cold_suspended.as_ref()?;
+        if (c.trace_flags & actor_trace_flags::TF_GARBAGE_COLLECTION) == 0 {
+            return None;
+        }
+        let tr = c.tracer_pid.filter(|&p| p != env.self_pid)?;
+        Some((c.trace_flags, tr))
+    });
+
+    if let (Some((tflags, tracer_pid)), Some(kc), Some(atoms)) = (trace_cfg, kctx, env.atoms) {
+        let start_tag = RawWord::atom(atoms.intern(if is_major {
+            "gc_major_start"
+        } else {
+            "gc_minor_start"
+        }));
+        let start_det = build_trace_detached_on_owner(
+            env.heap,
+            atoms,
+            kc.dir,
+            env.self_pid,
+            tflags,
+            &[start_tag, RawWord::nil()],
+        );
+        kc.events.push(KernelTurnEvent::TraceDeliver {
+            tracer: tracer_pid,
+            payload: start_det,
+        });
+        gc_fn(env);
+        let end_tag = RawWord::atom(atoms.intern(if is_major {
+            "gc_major_end"
+        } else {
+            "gc_minor_end"
+        }));
+        let end_det = build_trace_detached_on_owner(
+            env.heap,
+            atoms,
+            kc.dir,
+            env.self_pid,
+            tflags,
+            &[end_tag, RawWord::nil()],
+        );
+        kc.events.push(KernelTurnEvent::TraceDeliver {
+            tracer: tracer_pid,
+            payload: end_det,
+        });
+    } else {
+        gc_fn(env);
+    }
+}
+
+/// Evaluates `TRACE_CALLS` match-spec on function entry and arms `ReturnTraceHook` if requested.
+#[cold]
+#[inline(never)]
+pub fn on_call_traced(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+    is_external_call: bool,
+    call_depth_for_return: u32,
+) {
+    let (Some(cs), Some(atoms)) = (env.code_server, env.atoms) else {
+        return;
+    };
+    let Some(spec) = cs.lookup_trace_pattern(mod_atom, fun_atom, arity, is_external_call) else {
+        return;
+    };
+    let (trace_flags, tracer_opt) = match env.cold_suspended.as_ref() {
+        Some(c) if (c.trace_flags & actor_trace_flags::TF_CALL) != 0 => {
+            (c.trace_flags, c.tracer_pid)
+        }
+        _ => return,
+    };
+    let Some(tracer_pid) = tracer_opt.filter(|&p| p != env.self_pid) else {
+        return;
+    };
+
+    let arity_u = (arity as usize).min(env.regs.len());
+    let saved_mark = env.saved_words.len();
+    let mut args_list = RawWord::nil();
+    for i in (0..arity_u).rev() {
+        env.saved_words.push(args_list);
+        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+        let arg_w = env.regs[i];
+        args_list = alloc_cons_gc(env, arg_w, prev);
+    }
+    env.saved_words.push(args_list);
+
+    let outcome = env
+        .heap
+        .with_heap_mut(|h| spec.evaluate(args_list, h, Some(atoms), RawWord::atom(ATOM_UNDEFINED)));
+    let Some((matched_out, ov)) = outcome else {
+        env.saved_words.truncate(saved_mark);
+        return;
+    };
+    let mut msg_extra = matched_out.message;
+    if let Some(ov_ref) = ov {
+        if let Some(mw) = msg_extra {
+            env.saved_words.push(mw);
+        }
+        gc_turn_roots(env, Some(&ov_ref), 8);
+        if msg_extra.is_some() {
+            msg_extra = env.saved_words.pop();
+        }
+    }
+    let args_list_reloc = env.saved_words.pop().unwrap_or(RawWord::nil());
+    debug_assert_eq!(env.saved_words.len(), saved_mark);
+
+    if !matched_out.matched {
+        return;
+    }
+
+    if !matched_out.suppress_call {
+        if let Some(mw) = msg_extra {
+            env.saved_words.push(mw);
+        }
+        let mfa_tup = alloc_tuple_gc(
+            env,
+            &[
+                RawWord::atom(mod_atom),
+                RawWord::atom(fun_atom),
+                args_list_reloc,
+            ],
+        );
+        let msg_reloc = if msg_extra.is_some() {
+            env.saved_words.pop()
+        } else {
+            None
+        };
+        let call_atom = RawWord::atom(atoms.intern("call"));
+        let det = if let Some(extra_w) = msg_reloc {
+            build_trace_detached_on_owner(
+                env.heap,
+                atoms,
+                kctx.dir,
+                env.self_pid,
+                trace_flags,
+                &[call_atom, mfa_tup, extra_w],
+            )
+        } else {
+            build_trace_detached_on_owner(
+                env.heap,
+                atoms,
+                kctx.dir,
+                env.self_pid,
+                trace_flags,
+                &[call_atom, mfa_tup],
+            )
+        };
+        kctx.events.push(KernelTurnEvent::TraceDeliver {
+            tracer: tracer_pid,
+            payload: det,
+        });
+    }
+
+    if matched_out.return_trace {
+        ensure_cold_state(env.cold_suspended)
+            .return_trace_frames
+            .push(ReturnTraceHook {
+                call_depth: call_depth_for_return,
+                mod_atom,
+                fun_atom,
+                arity,
+                exception_trace: matched_out.exception_trace,
+            });
+    }
+}
+
+/// Fires any pending `{return_trace}` hooks armed at `>= current_call_depth`, returning the
+/// potentially GC-relocated `ret_val`.
+#[cold]
+#[inline(never)]
+pub fn on_return_traced(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    current_call_depth: u32,
+    mut ret_val: RawWord,
+) -> RawWord {
+    let Some(atoms) = env.atoms else {
+        return ret_val;
+    };
+    loop {
+        let popped = env.cold_suspended.as_mut().and_then(|c| {
+            let last = c.return_trace_frames.last()?;
+            if last.call_depth >= current_call_depth {
+                let hook = c.return_trace_frames.pop()?;
+                Some((hook, c.trace_flags, c.tracer_pid))
+            } else {
+                None
+            }
+        });
+        let Some((hook, trace_flags, tracer_opt)) = popped else {
+            break;
+        };
+        if (trace_flags & actor_trace_flags::TF_CALL) == 0 {
+            continue;
+        }
+        let Some(tracer_pid) = tracer_opt.filter(|&p| p != env.self_pid) else {
+            continue;
+        };
+        env.saved_words.push(ret_val);
+        let mfa_tup = alloc_tuple_gc(
+            env,
+            &[
+                RawWord::atom(hook.mod_atom),
+                RawWord::atom(hook.fun_atom),
+                RawWord::small(hook.arity as i64),
+            ],
+        );
+        ret_val = env.saved_words.pop().unwrap_or(ret_val);
+        let ret_from_atom = RawWord::atom(atoms.intern("return_from"));
+        let det = build_trace_detached_on_owner(
+            env.heap,
+            atoms,
+            kctx.dir,
+            env.self_pid,
+            trace_flags,
+            &[ret_from_atom, mfa_tup, ret_val],
+        );
+        kctx.events.push(KernelTurnEvent::TraceDeliver {
+            tracer: tracer_pid,
+            payload: det,
+        });
+    }
+    ret_val
+}
+
+#[inline(always)]
+pub fn has_pending_return_trace(env: &InterpTurnEnv<'_, '_>, min_depth: u32) -> bool {
+    env.cold_suspended.as_ref().is_some_and(|c| {
+        c.return_trace_frames
+            .last()
+            .is_some_and(|h| h.call_depth >= min_depth)
+    })
+}
+
+/// Unwinds pending `ReturnTraceHook`s down to the active catch target (or `0` if uncaught),
+/// emitting `{trace[_ts], Pid, exception_from, {M, F, Arity}, {Class, Reason}}` for hooks
+/// armed with `{exception_trace}`.
+pub fn unwind_exception_traces(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+    class_atom: u32,
+    mut reason: RawWord,
+) -> RawWord {
+    let target_depth = env.catch_frames.last().map(|cf| cf.call_depth);
+    let has_any = env.cold_suspended.as_ref().is_some_and(|c| {
+        c.return_trace_frames
+            .last()
+            .is_some_and(|h| target_depth.is_none_or(|d| h.call_depth > d))
+    });
+    if !has_any {
+        return reason;
+    }
+    let (Some(kc), Some(atoms)) = (kctx, env.atoms) else {
+        if let Some(cold) = env.cold_suspended.as_mut() {
+            while cold
+                .return_trace_frames
+                .last()
+                .is_some_and(|h| target_depth.is_none_or(|d| h.call_depth > d))
+            {
+                let _ = cold.return_trace_frames.pop();
+            }
+        }
+        return reason;
+    };
+
+    loop {
+        let popped = env.cold_suspended.as_mut().and_then(|c| {
+            let last = c.return_trace_frames.last()?;
+            if target_depth.is_none_or(|d| last.call_depth > d) {
+                let hook = c.return_trace_frames.pop()?;
+                Some((hook, c.trace_flags, c.tracer_pid))
+            } else {
+                None
+            }
+        });
+        let Some((hook, trace_flags, tracer_opt)) = popped else {
+            break;
+        };
+        if !hook.exception_trace || (trace_flags & actor_trace_flags::TF_CALL) == 0 {
+            continue;
+        }
+        let Some(tracer_pid) = tracer_opt.filter(|&p| p != env.self_pid) else {
+            continue;
+        };
+        env.saved_words.push(reason);
+        let mfa_tup = alloc_tuple_gc(
+            env,
+            &[
+                RawWord::atom(hook.mod_atom),
+                RawWord::atom(hook.fun_atom),
+                RawWord::small(hook.arity as i64),
+            ],
+        );
+        env.saved_words.push(mfa_tup);
+        let r_cur = env.saved_words[env.saved_words.len() - 2];
+        let exc_pair = alloc_tuple_gc(env, &[RawWord::atom(class_atom), r_cur]);
+        let mfa_reloc = env.saved_words.pop().unwrap_or(mfa_tup);
+        reason = env.saved_words.pop().unwrap_or(reason);
+
+        let exc_from_atom = RawWord::atom(atoms.intern("exception_from"));
+        let det = build_trace_detached_on_owner(
+            env.heap,
+            atoms,
+            kc.dir,
+            env.self_pid,
+            trace_flags,
+            &[exc_from_atom, mfa_reloc, exc_pair],
+        );
+        kc.events.push(KernelTurnEvent::TraceDeliver {
+            tracer: tracer_pid,
+            payload: det,
+        });
+    }
+    reason
+}
+
+/// Syncs `cold.seq_reset_epoch` against `dir.seq_reset_epoch()`, clearing process counters
+/// and active `seq_token` if `erlang:system_flag(reset_seq_trace, true)` ran since last turn.
+fn sync_actor_seq_epoch(
+    cold_opt: &mut Option<
+        Box<
+            dreamvm_core_actor::ColdSuspendedState,
+            dreamvm_core_heap::OriginAlloc<dreamvm_core_heap::Processes>,
+        >,
+    >,
+    gates: &mut u32,
+    dir: &dreamvm_core_actor::PidSlotDirectory,
+) -> u64 {
+    let cur_ep = dir.seq_reset_epoch();
+    if let Some(cold) = cold_opt.as_mut()
+        && cold.seq_reset_epoch < cur_ep
+    {
+        cold.seq_reset_epoch = cur_ep;
+        cold.seq_trace_clock = 0;
+        cold.seq_trace_lastcnt = 0;
+        cold.seq_token = None;
+        *gates &= !gate_bits::SEQ_CAUSAL;
+    }
+    cur_ep
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_seq_trace_event_detached(
+    owner: &mut RegionOwner,
+    atoms: &AtomTable,
+    label_w: RawWord,
+    kind_name: &str,
+    lastcnt: u64,
+    serial: u64,
+    sender: RawWord,
+    receiver: RawWord,
+    msg_w: RawWord,
+) -> DetachedTerm {
+    let seq_trace_atom = RawWord::atom(atoms.intern("seq_trace"));
+    let kind_atom = RawWord::atom(atoms.intern(kind_name));
+    ensure_proc_vec_space(&mut owner.young, owner.young_top, 13);
+    let ser_idx = owner.young_top;
+    owner.young[ser_idx] = RawWord::tuple_header(2);
+    owner.young[ser_idx + 1] = RawWord::small(lastcnt as i64);
+    owner.young[ser_idx + 2] = RawWord::small(serial as i64);
+    let ser_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, ser_idx);
+
+    let info_idx = ser_idx + 3;
+    owner.young[info_idx] = RawWord::tuple_header(5);
+    owner.young[info_idx + 1] = kind_atom;
+    owner.young[info_idx + 2] = ser_tup;
+    owner.young[info_idx + 3] = sender;
+    owner.young[info_idx + 4] = receiver;
+    owner.young[info_idx + 5] = msg_w;
+    let info_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, info_idx);
+
+    let outer_idx = info_idx + 6;
+    owner.young[outer_idx] = RawWord::tuple_header(3);
+    owner.young[outer_idx + 1] = seq_trace_atom;
+    owner.young[outer_idx + 2] = label_w;
+    owner.young[outer_idx + 3] = info_tup;
+    owner.young_top = outer_idx + 4;
+    let outer_tup = RawWord::direct(TAG_TUPLE, SPACE_YOUNG, outer_idx);
+    DetachedTerm::from_owner(owner, outer_tup)
+}
+
+/// Advances the sender's Lamport clock on `!` / `erlang:send`, emits `{seq_trace, ..., {send, ...}}`
+/// when `SEQ_SEND` is set, and returns the `DetachedSeqTraceToken` to attach to the message.
+pub fn prepare_seq_send(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    dst_word: RawWord,
+    msg_word: RawWord,
+) -> Option<DetachedSeqTraceToken> {
+    if (*kctx.gates & gate_bits::SEQ_CAUSAL) == 0
+        && env
+            .cold_suspended
+            .as_ref()
+            .is_none_or(|c| c.seq_token.is_none())
+    {
+        return None;
+    }
+    let cur_ep = sync_actor_seq_epoch(env.cold_suspended, kctx.gates, kctx.dir);
+    let cold = env.cold_suspended.as_mut()?;
+    let mut tok = cold.seq_token?;
+    cold.seq_trace_clock = cold.seq_trace_clock.saturating_add(1);
+    tok.serial = cold.seq_trace_clock;
+    tok.lastcnt = cold.seq_trace_lastcnt;
+    tok.sender = env.self_pid;
+    cold.seq_token = Some(tok);
+
+    let det_label = DetachedTerm::from_owner(env.heap, tok.label);
+    if (tok.flags & SEQ_SEND) != 0
+        && let Some(atoms) = env.atoms
+        && let Some(seq_tracer) = kctx
+            .dir
+            .get_system_seq_tracer()
+            .filter(|&tr| tr != env.self_pid)
+    {
+        let recv_id = if dst_word.as_pid().is_some() {
+            dst_word
+        } else if let Some(ref_id) = dreamvm_core_actor::read_local_ref_id(env.heap, dst_word)
+            && let Some((sched_id, slot_idx, _)) = unpack_alias_ref_id(ref_id)
+        {
+            RawWord::local_pid(sched_id, 1, slot_idx)
+        } else {
+            dst_word
+        };
+        let ev_det = build_seq_trace_event_detached(
+            env.heap,
+            atoms,
+            tok.label,
+            "send",
+            tok.lastcnt,
+            tok.serial,
+            env.self_pid,
+            recv_id,
+            msg_word,
+        );
+        kctx.events.push(KernelTurnEvent::TraceDeliver {
+            tracer: seq_tracer,
+            payload: ev_det,
+        });
+    }
+
+    Some(DetachedSeqTraceToken {
+        flags: tok.flags,
+        label: det_label,
+        serial: tok.serial,
+        sender: tok.sender,
+        lastcnt: tok.lastcnt,
+        reset_epoch: cur_ep,
+    })
+}
+
+/// Removes the matched message at `(msg_head, save_cursor)` and updates receiver `seq_trace` state.
+pub fn exec_remove_message_traced(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: Option<&mut KernelTurnCtx<'_>>,
+) {
+    let abs = (*env.msg_head as usize) + (*env.save_cursor as usize);
+    let msg_word = env
+        .mailbox
+        .entries
+        .get(abs)
+        .copied()
+        .unwrap_or(RawWord::nil());
+    let arrived = env.mailbox.remove_at_cursor_with_prio_and_seq(
+        env.msg_head,
+        env.save_cursor,
+        env.prio_save_cursor,
+    );
+
+    let Some(kc) = kctx else {
+        return;
+    };
+    let cur_ep = sync_actor_seq_epoch(env.cold_suspended, kc.gates, kc.dir);
+    if let Some(det_tok) = arrived.filter(|t| t.reset_epoch >= cur_ep) {
+        env.saved_words.push(msg_word);
+        let label_w = det_tok.label.materialize_into(env.heap);
+        let msg_reloc = env.saved_words.pop().unwrap_or(msg_word);
+        *kc.gates |= gate_bits::SEQ_CAUSAL;
+        let cold = ensure_cold_state(env.cold_suspended);
+        cold.seq_reset_epoch = cur_ep;
+        if det_tok.serial > cold.seq_trace_clock {
+            cold.seq_trace_clock = det_tok.serial;
+        }
+        cold.seq_trace_lastcnt = det_tok.serial;
+        cold.seq_token = Some(ActorSeqToken {
+            flags: det_tok.flags,
+            label: label_w,
+            serial: det_tok.serial,
+            sender: det_tok.sender,
+            lastcnt: det_tok.lastcnt,
+        });
+
+        if (det_tok.flags & SEQ_RECEIVE) != 0
+            && let Some(atoms) = env.atoms
+            && let Some(seq_tracer) = kc
+                .dir
+                .get_system_seq_tracer()
+                .filter(|&tr| tr != env.self_pid)
+        {
+            let ev_det = build_seq_trace_event_detached(
+                env.heap,
+                atoms,
+                label_w,
+                "receive",
+                det_tok.lastcnt,
+                det_tok.serial,
+                det_tok.sender,
+                env.self_pid,
+                msg_reloc,
+            );
+            kc.events.push(KernelTurnEvent::TraceDeliver {
+                tracer: seq_tracer,
+                payload: ev_det,
+            });
+        }
+    } else if (*kc.gates & gate_bits::SEQ_CAUSAL) != 0
+        || env
+            .cold_suspended
+            .as_ref()
+            .is_some_and(|c| c.seq_token.is_some())
+    {
+        if let Some(cold) = env.cold_suspended.as_mut() {
+            cold.seq_token = None;
+        }
+        *kc.gates &= !gate_bits::SEQ_CAUSAL;
+    }
+}
+
+/// Executes OTP 29's synthetic `spawn_request` + `spawn_reply` `seq_trace` handshake when a
+/// parent with an active `seq_token` spawns `child_pid`.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_spawn_seq_trace(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    child_pid: RawWord,
+    mod_atom: u32,
+    fun_atom: u32,
+    arity: u8,
+    opts_list_w: RawWord,
+    args_list_w: RawWord,
+) {
+    if (*kctx.gates & gate_bits::SEQ_CAUSAL) == 0
+        && env
+            .cold_suspended
+            .as_ref()
+            .is_none_or(|c| c.seq_token.is_none())
+    {
+        return;
+    }
+    let cur_ep = sync_actor_seq_epoch(env.cold_suspended, kctx.gates, kctx.dir);
+    let Some(parent_tok) = env.cold_suspended.as_ref().and_then(|c| c.seq_token) else {
+        return;
+    };
+    let Some(atoms) = env.atoms else {
+        return;
+    };
+
+    let (l0, s1) = {
+        let cold = env.cold_suspended.as_mut().unwrap();
+        cold.seq_trace_clock = cold.seq_trace_clock.saturating_add(1);
+        (cold.seq_trace_lastcnt, cold.seq_trace_clock)
+    };
+    let s2 = s1.saturating_add(1);
+
+    let req_ref_id = alloc_kernel_ref_id();
+    let saved_mark = env.saved_words.len();
+    env.saved_words.push(parent_tok.label);
+    env.saved_words.push(opts_list_w);
+    env.saved_words.push(args_list_w);
+
+    let req_ref_w = alloc_local_ref_on_owner(env.heap, req_ref_id);
+    env.saved_words.push(req_ref_w);
+    let mfa_tup = alloc_tuple_gc(
+        env,
+        &[
+            RawWord::atom(mod_atom),
+            RawWord::atom(fun_atom),
+            RawWord::small(arity as i64),
+        ],
+    );
+    let req_ref_reloc = env.saved_words[saved_mark + 3];
+    let opts_reloc = env.saved_words[saved_mark + 1];
+    let args_reloc = env.saved_words[saved_mark + 2];
+    let spawn_req_atom = RawWord::atom(atoms.intern("spawn_request"));
+    let spawn_rep_atom = RawWord::atom(atoms.intern("spawn_reply"));
+    let req_tup = alloc_tuple_gc(
+        env,
+        &[
+            spawn_req_atom,
+            req_ref_reloc,
+            env.self_pid,
+            env.self_pid,
+            mfa_tup,
+            opts_reloc,
+            spawn_rep_atom,
+            args_reloc,
+        ],
+    );
+    env.saved_words.push(req_tup);
+    let req_ref_reloc2 = env.saved_words[saved_mark + 3];
+    let reply_tup = alloc_tuple_gc(
+        env,
+        &[
+            spawn_rep_atom,
+            req_ref_reloc2,
+            RawWord::atom(ATOM_OK),
+            child_pid,
+        ],
+    );
+    let req_tup_final = env.saved_words.pop().unwrap_or(req_tup);
+    let _ = env.saved_words.pop();
+    let _ = env.saved_words.pop();
+    let _ = env.saved_words.pop();
+    let label_final = env.saved_words.pop().unwrap_or(parent_tok.label);
+    debug_assert_eq!(env.saved_words.len(), saved_mark);
+
+    let det_label = DetachedTerm::from_owner(env.heap, label_final);
+    let child_init_tok = DetachedSeqTraceToken {
+        flags: parent_tok.flags,
+        label: det_label,
+        serial: s2,
+        sender: child_pid,
+        lastcnt: s1,
+        reset_epoch: cur_ep,
+    };
+    let _ = kctx.dir.send_signal(
+        child_pid,
+        SignalEnvelope::InitSeqToken {
+            clock: s2,
+            lastcnt: s1,
+            token: child_init_tok,
+        },
+    );
+
+    // Update parent's own token & counters after receiving synthetic `spawn_reply`.
+    {
+        let cold = ensure_cold_state(env.cold_suspended);
+        cold.seq_reset_epoch = cur_ep;
+        cold.seq_trace_clock = s2;
+        cold.seq_trace_lastcnt = s2;
+        cold.seq_token = Some(ActorSeqToken {
+            flags: parent_tok.flags,
+            label: label_final,
+            serial: s2,
+            sender: child_pid,
+            lastcnt: s1,
+        });
+    }
+
+    if let Some(seq_tracer) = kctx
+        .dir
+        .get_system_seq_tracer()
+        .filter(|&tr| tr != env.self_pid)
+    {
+        if (parent_tok.flags & SEQ_SEND) != 0 {
+            let ev1 = build_seq_trace_event_detached(
+                env.heap,
+                atoms,
+                label_final,
+                "send",
+                l0,
+                s1,
+                env.self_pid,
+                child_pid,
+                req_tup_final,
+            );
+            kctx.events.push(KernelTurnEvent::TraceDeliver {
+                tracer: seq_tracer,
+                payload: ev1,
+            });
+        }
+        if (parent_tok.flags & SEQ_RECEIVE) != 0 {
+            let ev2 = build_seq_trace_event_detached(
+                env.heap,
+                atoms,
+                label_final,
+                "receive",
+                l0,
+                s1,
+                env.self_pid,
+                child_pid,
+                req_tup_final,
+            );
+            kctx.events.push(KernelTurnEvent::TraceDeliver {
+                tracer: seq_tracer,
+                payload: ev2,
+            });
+        }
+        if (parent_tok.flags & SEQ_SEND) != 0 {
+            let ev3 = build_seq_trace_event_detached(
+                env.heap,
+                atoms,
+                label_final,
+                "send",
+                s1,
+                s2,
+                child_pid,
+                env.self_pid,
+                reply_tup,
+            );
+            kctx.events.push(KernelTurnEvent::TraceDeliver {
+                tracer: seq_tracer,
+                payload: ev3,
+            });
+        }
+        if (parent_tok.flags & SEQ_RECEIVE) != 0 {
+            let ev4 = build_seq_trace_event_detached(
+                env.heap,
+                atoms,
+                label_final,
+                "receive",
+                s1,
+                s2,
+                child_pid,
+                env.self_pid,
+                reply_tup,
+            );
+            kctx.events.push(KernelTurnEvent::TraceDeliver {
+                tracer: seq_tracer,
+                payload: ev4,
+            });
+        }
+    }
+}
+
+/// Evaluates trace, `seq_trace`, `system_flag`, `erts_internal`, and process-registry BIFs.
+pub fn try_eval_trace_or_reg_bif<'code>(
+    env: &mut InterpTurnEnv<'_, 'code>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: &mut u32,
+    mod_name: &str,
+    fname: &str,
+    arity: u8,
+) -> Option<Result<RawWord, Result<usize, TurnOutcome>>> {
+    match (mod_name, fname, arity) {
+        ("erlang", "register", 2) => Some(eval_register(env, kctx, pc, *reds)),
+        ("erlang", "unregister", 1) => Some(eval_unregister(env, kctx, pc, *reds)),
+        ("erlang", "whereis", 1) => Some(eval_whereis(env, kctx, pc, *reds)),
+        ("erlang", "registered", 0) => Some(eval_registered(env, kctx)),
+        ("erlang" | "erts_internal", "trace", 3) => Some(eval_erlang_trace(env, kctx, pc, *reds)),
+        ("erlang", "trace_pattern", 2) => Some(eval_trace_pattern(env, pc, *reds, false)),
+        ("erlang" | "erts_internal", "trace_pattern", 3) => {
+            Some(eval_trace_pattern(env, pc, *reds, true))
+        }
+        ("erlang", "trace_info", 2) => Some(eval_trace_info(env, kctx, pc, *reds)),
+        ("erlang", "seq_trace", 2) => Some(eval_seq_trace(env, kctx, pc, *reds)),
+        ("erlang", "seq_trace_info", 1) => Some(eval_seq_trace_info(env, kctx, pc, *reds)),
+        ("erlang", "seq_trace_print", 1) => Some(eval_seq_trace_print(env, kctx, false)),
+        ("erlang", "seq_trace_print", 2) => Some(eval_seq_trace_print(env, kctx, true)),
+        ("erlang", "system_flag", 2) => Some(eval_system_flag(env, kctx, pc, *reds)),
+        ("erts_internal", "garbage_collect", 1) => {
+            let mode = env.regs[0];
+            let is_major = env
+                .atoms
+                .and_then(|a| mode.as_atom().and_then(|id| a.resolve(id)))
+                .as_deref()
+                != Some("minor");
+            run_gc_with_trace(env, Some(kctx), is_major, |e| {
+                e.regs.fill(RawWord::nil());
+                if is_major {
+                    gc_turn_roots_full(e, 0, true);
+                } else {
+                    gc_turn_roots(e, None, 0);
+                }
+            });
+            if exceeds_max_heap_kill(env) {
+                *env.pc = pc as u32;
+                *env.reductions_left = *reds;
+                return Some(Err(Err(TurnOutcome::fault(
+                    dreamvm_core_code::FAULT_MAX_HEAP_KILLED,
+                ))));
+            }
+            Some(Ok(RawWord::atom(ATOM_TRUE)))
+        }
+        _ => None,
+    }
+}
+
+fn eval_register(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let name_w = env.regs[0];
+    let pid_w = env.regs[1];
+    let Some(name_atom) = name_w.as_atom().filter(|&a| a != ATOM_UNDEFINED) else {
+        return raise_reg_badarg(env, pc, reds, "register", &[name_w, pid_w]);
+    };
+    if pid_w.as_pid().is_none() || !kctx.dir.register_name(name_atom, pid_w) {
+        return raise_reg_badarg(env, pc, reds, "register", &[name_w, pid_w]);
+    }
+    emit_proc_trace_event(env, kctx, "register", name_w);
+    Ok(RawWord::atom(ATOM_TRUE))
+}
+
+fn eval_unregister(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let name_w = env.regs[0];
+    let Some(name_atom) = name_w.as_atom() else {
+        return raise_reg_badarg(env, pc, reds, "unregister", &[name_w]);
+    };
+    if !kctx.dir.unregister_name(name_atom) {
+        return raise_reg_badarg(env, pc, reds, "unregister", &[name_w]);
+    }
+    emit_proc_trace_event(env, kctx, "unregister", name_w);
+    Ok(RawWord::atom(ATOM_TRUE))
+}
+
+fn eval_whereis(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let name_w = env.regs[0];
+    let Some(name_atom) = name_w.as_atom() else {
+        return raise_reg_badarg(env, pc, reds, "whereis", &[name_w]);
+    };
+    Ok(kctx
+        .dir
+        .whereis_name(name_atom)
+        .unwrap_or(RawWord::atom(ATOM_UNDEFINED)))
+}
+
+fn eval_registered(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let names = kctx.dir.registered_names();
+    let mut list = RawWord::nil();
+    for a in names.into_iter().rev() {
+        env.saved_words.push(list);
+        let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
+        list = alloc_cons_gc(env, RawWord::atom(a), prev);
+    }
+    Ok(list)
+}
+
+fn raise_reg_badarg(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    fname: &str,
+    args: &[RawWord],
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let erl_a = env.atoms.map_or(0, |a| a.intern("erlang"));
+    let fn_a = env.atoms.map_or(0, |a| a.intern(fname));
+    Err(raise_bif_error_with_frame(
+        env,
+        pc,
+        reds,
+        RawWord::atom(ATOM_BADARG),
+        erl_a,
+        fn_a,
+        args,
+        Some("erl_erts_errors"),
+    ))
+}
+
+fn eval_erlang_trace(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let target_w = env.regs[0];
+    let how_w = env.regs[1];
+    let flags_w = env.regs[2];
+    let Some(atoms) = env.atoms else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let how = if how_w == RawWord::atom(ATOM_TRUE) {
+        true
+    } else if how_w == RawWord::atom(ATOM_FALSE) {
+        false
+    } else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let Some(flag_items) = unpack_proper_list(env.heap, flags_w) else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+
+    let mut mask: u32 = 0;
+    let mut explicit_tracer: Option<RawWord> = None;
+    for item in flag_items {
+        if let Some(a_id) = item.as_atom() {
+            let Some(name) = atoms.resolve(a_id) else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            match name.as_str() {
+                "call" | "arity" | "return_to" => mask |= actor_trace_flags::TF_CALL,
+                "procs" | "exiting" => mask |= actor_trace_flags::TF_PROCS,
+                "send" => mask |= actor_trace_flags::TF_SEND,
+                "receive" => mask |= actor_trace_flags::TF_RECEIVE,
+                "garbage_collection" => mask |= actor_trace_flags::TF_GARBAGE_COLLECTION,
+                "running" | "running_procs" => mask |= actor_trace_flags::TF_RUNNING,
+                "set_on_spawn" | "set_on_first_spawn" | "set_on_link" | "set_on_first_link" => {
+                    mask |= actor_trace_flags::TF_SET_ON_SPAWN;
+                }
+                "timestamp" => {
+                    mask = (mask & !actor_trace_flags::TF_TS_MASK) | actor_trace_flags::TF_TS_NOW;
+                }
+                "monotonic_timestamp" => {
+                    mask = (mask & !actor_trace_flags::TF_TS_MASK) | actor_trace_flags::TF_TS_MONO;
+                }
+                "strict_monotonic_timestamp" => {
+                    mask =
+                        (mask & !actor_trace_flags::TF_TS_MASK) | actor_trace_flags::TF_TS_STRICT;
+                }
+                "all" => {
+                    mask |= actor_trace_flags::TF_ACTIVE_MASK
+                        | actor_trace_flags::TF_SET_ON_SPAWN
+                        | actor_trace_flags::TF_TS_NOW;
+                }
+                "silent" => {}
+                _ => {
+                    return Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    ));
+                }
+            }
+            continue;
+        }
+        let kv = env
+            .heap
+            .with_turn_read(item, |read, bw| {
+                let ar = read.tuple_arity(bw)?;
+                let k = read.tuple_element_1based(bw, 1)?.as_atom()?;
+                let v = if ar >= 2 {
+                    read.tuple_element_1based(bw, 2)?.raw()
+                } else {
+                    RawWord::nil()
+                };
+                Some((ar, k, v))
+            })
+            .flatten();
+        let Some((ar, k_atom, v_word)) = kv else {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        };
+        match (atoms.resolve(k_atom).as_deref(), ar) {
+            (Some("tracer"), 2) => {
+                if v_word.as_pid().is_none() && v_word.as_port().is_none() {
+                    return Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    ));
+                }
+                explicit_tracer = Some(v_word);
+            }
+            (Some("tracer"), 3) => {
+                if v_word.as_pid().is_some() {
+                    explicit_tracer = Some(v_word);
+                }
+            }
+            _ => {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            }
+        }
+    }
+
+    if let Some(tr) = explicit_tracer
+        && tr.as_pid().is_some()
+        && tr != env.self_pid
+        && !kctx.dir.is_alive(tr)
+    {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    }
+
+    if target_w.as_pid().is_some() {
+        if target_w == env.self_pid {
+            let cold = ensure_cold_state(env.cold_suspended);
+            apply_trace_flags(kctx.gates, cold, how, mask, explicit_tracer, env.self_pid);
+            return Ok(RawWord::small(1));
+        }
+        if !kctx.dir.is_alive(target_w) {
+            return Ok(RawWord::small(0));
+        }
+        kctx.events.push(KernelTurnEvent::SetTrace {
+            target: target_w,
+            how,
+            mask,
+            explicit_tracer,
+        });
+        return Ok(RawWord::small(1));
+    }
+
+    if let Some(spec_name) = target_w.as_atom().and_then(|id| atoms.resolve(id)) {
+        match spec_name.as_str() {
+            "new" | "new_processes" | "new_ports" | "ports" => return Ok(RawWord::small(0)),
+            "processes" | "existing" | "existing_processes" | "all" => {
+                let cold = ensure_cold_state(env.cold_suspended);
+                apply_trace_flags(kctx.gates, cold, how, mask, explicit_tracer, env.self_pid);
+                return Ok(RawWord::small(
+                    kctx.dir
+                        .live_actors
+                        .load(core::sync::atomic::Ordering::Acquire) as i64,
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    Err(raise_beam_error(
+        env,
+        pc,
+        reds,
+        ATOM_ERROR,
+        RawWord::atom(ATOM_BADARG),
+    ))
+}
+
+fn eval_trace_pattern(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    has_flag_list: bool,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let mfa_w = env.regs[0];
+    let ms_w = env.regs[1];
+    let (Some(cs), Some(atoms)) = (env.code_server, env.atoms) else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+
+    let mut local_scope = false;
+    if has_flag_list {
+        let Some(flags) = unpack_proper_list(env.heap, env.regs[2]) else {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        };
+        for fl in flags {
+            let Some(fl_name) = fl.as_atom().and_then(|id| atoms.resolve(id)) else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            match fl_name.as_str() {
+                "local" | "meta" | "call_count" | "call_time" | "call_memory" => {
+                    local_scope = true;
+                }
+                "global" => {
+                    local_scope = false;
+                }
+                _ => {
+                    return Err(raise_beam_error(
+                        env,
+                        pc,
+                        reds,
+                        ATOM_ERROR,
+                        RawWord::atom(ATOM_BADARG),
+                    ));
+                }
+            }
+        }
+    }
+
+    if mfa_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("on_load")
+        || mfa_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("send")
+        || mfa_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("receive")
+    {
+        return Ok(RawWord::small(0));
+    }
+
+    let parsed_mfa = env
+        .heap
+        .with_turn_read(mfa_w, |read, bw| {
+            if read.tuple_arity(bw)? != 3 {
+                return None;
+            }
+            let m_w = read.tuple_element_1based(bw, 1)?.raw();
+            let f_w = read.tuple_element_1based(bw, 2)?.raw();
+            let a_w = read.tuple_element_1based(bw, 3)?.raw();
+            let m_atom = m_w.as_atom()?;
+            let f_atom = f_w.as_atom()?;
+            let mod_pat = if atoms.resolve(m_atom).as_deref() == Some("_") {
+                None
+            } else {
+                Some(m_atom)
+            };
+            let fun_pat = if atoms.resolve(f_atom).as_deref() == Some("_") {
+                None
+            } else {
+                Some(f_atom)
+            };
+            let arity_pat = if let Some(aa) = a_w.as_atom() {
+                if atoms.resolve(aa).as_deref() == Some("_") {
+                    None
+                } else {
+                    return None;
+                }
+            } else {
+                let n = a_w.as_small().filter(|&v| (0..=255).contains(&v))?;
+                Some(n as u8)
+            };
+            Some((mod_pat, fun_pat, arity_pat))
+        })
+        .flatten();
+    let Some((mod_pat, fun_pat, arity_pat)) = parsed_mfa else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+
+    let spec_opt: Option<Arc<CompiledTraceMatchSpec>> = if ms_w == RawWord::atom(ATOM_FALSE) {
+        None
+    } else if ms_w == RawWord::atom(ATOM_TRUE) {
+        Some(Arc::new(CompiledTraceMatchSpec::compile_all_true()))
+    } else if ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("restart")
+        || ms_w.as_atom().and_then(|id| atoms.resolve(id)).as_deref() == Some("pause")
+    {
+        return Ok(RawWord::small(0));
+    } else {
+        let compiled = env
+            .heap
+            .with_heap_mut(|h| CompiledTraceMatchSpec::compile_from_heap(h, atoms, ms_w));
+        match compiled {
+            Some((Ok(spec), ov)) => {
+                if let Some(ov_ref) = ov {
+                    gc_turn_roots(env, Some(&ov_ref), 0);
+                }
+                Some(Arc::new(spec))
+            }
+            _ => {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            }
+        }
+    };
+
+    let matched = cs.set_trace_pattern(mod_pat, fun_pat, arity_pat, local_scope, spec_opt);
+    Ok(RawWord::small(matched as i64))
+}
+
+fn eval_trace_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let subj = env.regs[0];
+    let item = env.regs[1];
+    let Some(atoms) = env.atoms else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let Some(item_atom) = item.as_atom() else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let Some(item_name) = atoms.resolve(item_atom) else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+
+    if subj.as_pid().is_some() {
+        if subj != env.self_pid && !kctx.dir.is_alive(subj) {
+            return Ok(RawWord::atom(ATOM_UNDEFINED));
+        }
+        let (tflags, tracer) = if subj == env.self_pid {
+            env.cold_suspended
+                .as_ref()
+                .map_or((0, None), |c| (c.trace_flags, c.tracer_pid))
+        } else {
+            (0, None)
+        };
+        match item_name.as_str() {
+            "flags" => {
+                let mut list = RawWord::nil();
+                let pairs = [
+                    (actor_trace_flags::TF_CALL, "call"),
+                    (actor_trace_flags::TF_PROCS, "procs"),
+                    (actor_trace_flags::TF_SEND, "send"),
+                    (actor_trace_flags::TF_RECEIVE, "receive"),
+                    (
+                        actor_trace_flags::TF_GARBAGE_COLLECTION,
+                        "garbage_collection",
+                    ),
+                    (actor_trace_flags::TF_RUNNING, "running"),
+                ];
+                for &(bit, fname) in pairs.iter().rev() {
+                    if (tflags & bit) != 0 {
+                        let fa = RawWord::atom(atoms.intern(fname));
+                        list = alloc_cons_gc(env, fa, list);
+                    }
+                }
+                env.saved_words.push(list);
+                let l_reloc = env.saved_words.pop().unwrap_or(list);
+                return Ok(alloc_tuple_gc(env, &[item, l_reloc]));
+            }
+            "tracer" => {
+                let tr_w = tracer.unwrap_or(RawWord::nil());
+                return Ok(alloc_tuple_gc(env, &[item, tr_w]));
+            }
+            _ => {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            }
+        }
+    }
+
+    if let Some(cs) = env.code_server
+        && let Some((m, f, a)) = env
+            .heap
+            .with_turn_read(subj, |read, bw| {
+                if read.tuple_arity(bw)? != 3 {
+                    return None;
+                }
+                Some((
+                    read.tuple_element_1based(bw, 1)?.as_atom()?,
+                    read.tuple_element_1based(bw, 2)?.as_atom()?,
+                    read.tuple_element_1based(bw, 3)?
+                        .as_small()
+                        .filter(|&n| (0..=255).contains(&n))? as u8,
+                ))
+            })
+            .flatten()
+    {
+        let Some((traced_opt, has_ms)) = cs.trace_pattern_info(m, f, a) else {
+            return Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_UNDEFINED)]));
+        };
+        return match item_name.as_str() {
+            "traced" => {
+                let v = match traced_opt {
+                    Some(true) => RawWord::atom(atoms.intern("local")),
+                    Some(false) => RawWord::atom(atoms.intern("global")),
+                    None => RawWord::atom(ATOM_FALSE),
+                };
+                Ok(alloc_tuple_gc(env, &[item, v]))
+            }
+            "match_spec" => {
+                let v = if has_ms {
+                    RawWord::nil()
+                } else {
+                    RawWord::atom(ATOM_FALSE)
+                };
+                Ok(alloc_tuple_gc(env, &[item, v]))
+            }
+            _ => Ok(alloc_tuple_gc(env, &[item, RawWord::atom(ATOM_FALSE)])),
+        };
+    }
+
+    Err(raise_beam_error(
+        env,
+        pc,
+        reds,
+        ATOM_ERROR,
+        RawWord::atom(ATOM_BADARG),
+    ))
+}
+
+fn eval_seq_trace(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let what_w = env.regs[0];
+    let val_w = env.regs[1];
+    let Some(atoms) = env.atoms else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let Some(what_str) = what_w.as_atom().and_then(|id| atoms.resolve(id)) else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let cur_ep = sync_actor_seq_epoch(env.cold_suspended, kctx.gates, kctx.dir);
+
+    if what_str.as_str() == "sequential_trace_token" {
+        let prev_tok = env.cold_suspended.as_ref().and_then(|c| c.seq_token);
+        let prev_word = match prev_tok {
+            None => RawWord::nil(),
+            Some(t) => {
+                env.saved_words.push(val_w);
+                let tup = alloc_tuple_gc(
+                    env,
+                    &[
+                        RawWord::small(t.flags as i64),
+                        t.label,
+                        RawWord::small(t.serial as i64),
+                        t.sender,
+                        RawWord::small(t.lastcnt as i64),
+                    ],
+                );
+                let _ = env.saved_words.pop();
+                tup
+            }
+        };
+        if val_w.is_nil() {
+            if let Some(cold) = env.cold_suspended.as_mut() {
+                cold.seq_token = None;
+            }
+            *kctx.gates &= !gate_bits::SEQ_CAUSAL;
+            return Ok(prev_word);
+        }
+        let parsed = env
+            .heap
+            .with_turn_read(val_w, |read, bw| {
+                if read.tuple_arity(bw)? != 5 {
+                    return None;
+                }
+                let fl = read.tuple_element_1based(bw, 1)?.as_small()? as u8;
+                let lbl = read.tuple_element_1based(bw, 2)?.raw();
+                let ser = read.tuple_element_1based(bw, 3)?.as_small()? as u64;
+                let snd = read.tuple_element_1based(bw, 4)?.raw();
+                let lcnt = read.tuple_element_1based(bw, 5)?.as_small()? as u64;
+                snd.as_pid()?;
+                Some((fl, lbl, ser, snd, lcnt))
+            })
+            .flatten();
+        let Some((fl, lbl, ser, snd, lcnt)) = parsed else {
+            return Err(raise_beam_error(
+                env,
+                pc,
+                reds,
+                ATOM_ERROR,
+                RawWord::atom(ATOM_BADARG),
+            ));
+        };
+        let cold = ensure_cold_state(env.cold_suspended);
+        cold.seq_reset_epoch = cur_ep;
+        cold.seq_trace_clock = ser;
+        cold.seq_trace_lastcnt = lcnt;
+        cold.seq_token = Some(ActorSeqToken {
+            flags: fl,
+            label: lbl,
+            serial: ser,
+            sender: snd,
+            lastcnt: lcnt,
+        });
+        *kctx.gates |= gate_bits::SEQ_CAUSAL;
+        return Ok(prev_word);
+    }
+
+    fn ensure_tok<'a>(
+        cold_opt: &'a mut Option<
+            Box<
+                dreamvm_core_actor::ColdSuspendedState,
+                dreamvm_core_heap::OriginAlloc<dreamvm_core_heap::Processes>,
+            >,
+        >,
+        gates: &mut u32,
+        self_pid: RawWord,
+        cur_ep: u64,
+    ) -> &'a mut dreamvm_core_actor::ColdSuspendedState {
+        let cold = ensure_cold_state(cold_opt);
+        cold.seq_reset_epoch = cur_ep;
+        if cold.seq_token.is_none() {
+            cold.seq_token = Some(ActorSeqToken {
+                flags: 0,
+                label: RawWord::small(0),
+                serial: 0,
+                sender: self_pid,
+                lastcnt: cold.seq_trace_lastcnt,
+            });
+        }
+        *gates |= gate_bits::SEQ_CAUSAL;
+        cold
+    }
+
+    match what_str.as_str() {
+        "label" => {
+            let cold = ensure_tok(env.cold_suspended, kctx.gates, env.self_pid, cur_ep);
+            let tok = cold.seq_token.as_mut().unwrap();
+            let prev = tok.label;
+            tok.label = val_w;
+            Ok(prev)
+        }
+        "serial" => {
+            let parsed = env
+                .heap
+                .with_turn_read(val_w, |read, bw| {
+                    if read.tuple_arity(bw)? != 2 {
+                        return None;
+                    }
+                    let lc = read
+                        .tuple_element_1based(bw, 1)?
+                        .as_small()
+                        .filter(|&n| n >= 0)? as u64;
+                    let sr = read
+                        .tuple_element_1based(bw, 2)?
+                        .as_small()
+                        .filter(|&n| n >= 0)? as u64;
+                    Some((lc, sr))
+                })
+                .flatten();
+            let Some((new_lc, new_sr)) = parsed else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            let (prev_lc, prev_sr) = {
+                let cold = ensure_tok(env.cold_suspended, kctx.gates, env.self_pid, cur_ep);
+                let tok = cold.seq_token.as_mut().unwrap();
+                let p = (tok.lastcnt, tok.serial);
+                tok.lastcnt = new_lc;
+                tok.serial = new_sr;
+                cold.seq_trace_lastcnt = new_lc;
+                cold.seq_trace_clock = new_sr;
+                p
+            };
+            Ok(alloc_tuple_gc(
+                env,
+                &[
+                    RawWord::small(prev_lc as i64),
+                    RawWord::small(prev_sr as i64),
+                ],
+            ))
+        }
+        "send"
+        | "receive"
+        | "print"
+        | "timestamp"
+        | "strict_monotonic_timestamp"
+        | "monotonic_timestamp" => {
+            let bit = match what_str.as_str() {
+                "send" => SEQ_SEND,
+                "receive" => SEQ_RECEIVE,
+                "print" => SEQ_PRINT,
+                "timestamp" => SEQ_TIMESTAMP,
+                "strict_monotonic_timestamp" => SEQ_STRICT_MON_TS,
+                _ => SEQ_MON_TS,
+            };
+            let new_bool = if val_w == RawWord::atom(ATOM_TRUE) {
+                true
+            } else if val_w == RawWord::atom(ATOM_FALSE) {
+                false
+            } else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            let cold = ensure_tok(env.cold_suspended, kctx.gates, env.self_pid, cur_ep);
+            let tok = cold.seq_token.as_mut().unwrap();
+            let prev = (tok.flags & bit) != 0;
+            if new_bool {
+                if matches!(bit, SEQ_TIMESTAMP | SEQ_STRICT_MON_TS | SEQ_MON_TS) {
+                    tok.flags &= !(SEQ_TIMESTAMP | SEQ_STRICT_MON_TS | SEQ_MON_TS);
+                }
+                tok.flags |= bit;
+            } else {
+                tok.flags &= !bit;
+            }
+            Ok(bool_word(prev))
+        }
+        _ => Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        )),
+    }
+}
+
+fn eval_seq_trace_info(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let what_w = env.regs[0];
+    let Some(atoms) = env.atoms else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let Some(what_str) = what_w.as_atom().and_then(|id| atoms.resolve(id)) else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let _ = sync_actor_seq_epoch(env.cold_suspended, kctx.gates, kctx.dir);
+    let tok_opt = env.cold_suspended.as_ref().and_then(|c| c.seq_token);
+
+    match what_str.as_str() {
+        "label" => match tok_opt {
+            None => Ok(RawWord::nil()),
+            Some(tok) => Ok(alloc_tuple_gc(env, &[what_w, tok.label])),
+        },
+        "serial" => match tok_opt {
+            None => Ok(RawWord::nil()),
+            Some(tok) => {
+                let pair = alloc_tuple_gc(
+                    env,
+                    &[
+                        RawWord::small(tok.lastcnt as i64),
+                        RawWord::small(tok.serial as i64),
+                    ],
+                );
+                Ok(alloc_tuple_gc(env, &[what_w, pair]))
+            }
+        },
+        "send"
+        | "receive"
+        | "print"
+        | "timestamp"
+        | "strict_monotonic_timestamp"
+        | "monotonic_timestamp" => {
+            let bit = match what_str.as_str() {
+                "send" => SEQ_SEND,
+                "receive" => SEQ_RECEIVE,
+                "print" => SEQ_PRINT,
+                "timestamp" => SEQ_TIMESTAMP,
+                "strict_monotonic_timestamp" => SEQ_STRICT_MON_TS,
+                _ => SEQ_MON_TS,
+            };
+            let on = tok_opt.is_some_and(|t| (t.flags & bit) != 0);
+            Ok(alloc_tuple_gc(env, &[what_w, bool_word(on)]))
+        }
+        _ => Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        )),
+    }
+}
+
+fn eval_seq_trace_print(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    has_label_arg: bool,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let _ = sync_actor_seq_epoch(env.cold_suspended, kctx.gates, kctx.dir);
+    let Some(tok_snapshot) = env.cold_suspended.as_ref().and_then(|c| c.seq_token) else {
+        return Ok(RawWord::atom(ATOM_FALSE));
+    };
+    if (tok_snapshot.flags & SEQ_PRINT) == 0 {
+        return Ok(RawWord::atom(ATOM_FALSE));
+    }
+    let msg_w = if has_label_arg {
+        let label_arg = env.regs[0];
+        if !eq_exact(env.heap, label_arg, tok_snapshot.label) {
+            return Ok(RawWord::atom(ATOM_FALSE));
+        }
+        env.regs[1]
+    } else {
+        env.regs[0]
+    };
+
+    let (lastcnt, serial, label_w) = {
+        let cold = env.cold_suspended.as_mut().unwrap();
+        cold.seq_trace_clock = cold.seq_trace_clock.saturating_add(1);
+        let tok = cold.seq_token.as_mut().unwrap();
+        tok.serial = cold.seq_trace_clock;
+        tok.lastcnt = cold.seq_trace_lastcnt;
+        tok.sender = env.self_pid;
+        (tok.lastcnt, tok.serial, tok.label)
+    };
+
+    if let Some(atoms) = env.atoms
+        && let Some(seq_tracer) = kctx
+            .dir
+            .get_system_seq_tracer()
+            .filter(|&tr| tr != env.self_pid)
+    {
+        let ev_det = build_seq_trace_event_detached(
+            env.heap,
+            atoms,
+            label_w,
+            "print",
+            lastcnt,
+            serial,
+            env.self_pid,
+            RawWord::nil(),
+            msg_w,
+        );
+        kctx.events.push(KernelTurnEvent::TraceDeliver {
+            tracer: seq_tracer,
+            payload: ev_det,
+        });
+    }
+    Ok(RawWord::atom(ATOM_TRUE))
+}
+
+fn eval_system_flag(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kctx: &mut KernelTurnCtx<'_>,
+    pc: usize,
+    reds: u32,
+) -> Result<RawWord, Result<usize, TurnOutcome>> {
+    let flag_w = env.regs[0];
+    let val_w = env.regs[1];
+    let Some(atoms) = env.atoms else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    let Some(flag_str) = flag_w.as_atom().and_then(|id| atoms.resolve(id)) else {
+        return Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        ));
+    };
+    match flag_str.as_str() {
+        "reset_seq_trace" => {
+            if val_w != RawWord::atom(ATOM_TRUE) {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            }
+            let new_ep = kctx.dir.reset_seq_trace();
+            if let Some(cold) = env.cold_suspended.as_mut() {
+                cold.seq_reset_epoch = new_ep;
+                cold.seq_trace_clock = 0;
+                cold.seq_trace_lastcnt = 0;
+                cold.seq_token = None;
+            }
+            *kctx.gates &= !gate_bits::SEQ_CAUSAL;
+            Ok(RawWord::atom(ATOM_TRUE))
+        }
+        "sequential_tracer" => {
+            let next = if val_w == RawWord::atom(ATOM_FALSE) {
+                None
+            } else if val_w.as_pid().is_some() || val_w.as_port().is_some() {
+                Some(val_w)
+            } else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            let prev = kctx.dir.set_system_seq_tracer(next);
+            Ok(prev.unwrap_or(RawWord::atom(ATOM_FALSE)))
+        }
+        "backtrace_depth" => {
+            let Some(d) = val_w.as_small().filter(|&n| n >= 0) else {
+                return Err(raise_beam_error(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(ATOM_BADARG),
+                ));
+            };
+            let _ = d;
+            Ok(RawWord::small(8))
+        }
+        _ => Err(raise_beam_error(
+            env,
+            pc,
+            reds,
+            ATOM_ERROR,
+            RawWord::atom(ATOM_BADARG),
+        )),
+    }
+}

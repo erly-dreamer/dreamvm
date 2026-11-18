@@ -25,7 +25,10 @@ use dreamvm_core_word::{
     TAG_OVERFLOW, TAG_TUPLE,
 };
 
-use crate::{Actor, ActorStatus, AsyncActorBody, LocalTimerWheel, MonitorEntry};
+use crate::{
+    Actor, ActorSeqToken, ActorStatus, AsyncActorBody, DetachedSeqTraceToken, LocalTimerWheel,
+    MonitorEntry, apply_trace_flags, gate_bits,
+};
 
 /// High-bit marker distinguishing process-alias `HDR_LOCAL_REF` IDs from ordinary `make_ref/0`
 /// and `ETS_TID_REF_FLAG` (`1 << 62`) references.
@@ -418,11 +421,28 @@ pub enum SignalEnvelope {
         from: RawWord,
         payload: DetachedTerm,
     },
+    TracedMessage {
+        from: RawWord,
+        payload: DetachedTerm,
+        seq_token: DetachedSeqTraceToken,
+    },
     AliasReply {
         from: RawWord,
         alias_ref: u64,
         payload: DetachedTerm,
         priority_send: bool,
+        seq_token: Option<DetachedSeqTraceToken>,
+    },
+    SetTrace {
+        caller: RawWord,
+        how: bool,
+        mask: u32,
+        explicit_tracer: Option<RawWord>,
+    },
+    InitSeqToken {
+        clock: u64,
+        lastcnt: u64,
+        token: DetachedSeqTraceToken,
     },
     Link {
         from: RawWord,
@@ -767,6 +787,10 @@ pub struct PidSlotDirectory {
     pub atom_kill: u32,
     pub atom_killed: u32,
     pub atom_noproc: u32,
+    reg_names: Mutex<(HashMap<u32, RawWord>, HashMap<u64, u32>)>,
+    system_seq_tracer: RwLock<Option<RawWord>>,
+    seq_reset_epoch: AtomicU64,
+    trace_ts_counter: AtomicU64,
 }
 
 impl PidSlotDirectory {
@@ -787,6 +811,10 @@ impl PidSlotDirectory {
             atom_kill,
             atom_killed,
             atom_noproc,
+            reg_names: Mutex::new((HashMap::new(), HashMap::new())),
+            system_seq_tracer: RwLock::new(None),
+            seq_reset_epoch: AtomicU64::new(1),
+            trace_ts_counter: AtomicU64::new(1),
         })
     }
 
@@ -808,12 +836,100 @@ impl PidSlotDirectory {
     }
 
     pub fn release_pid(&self, pid: RawWord) {
+        {
+            let mut reg = self.reg_names.lock().unwrap();
+            if let Some(name_atom) = reg.1.remove(&pid.0) {
+                reg.0.remove(&name_atom);
+            }
+        }
         if let Some((sched, _, _)) = pid.as_pid()
             && let Some(shard) = self.shards.get(sched as usize)
         {
             shard.release_slot(pid);
             self.live_actors.fetch_sub(1, Ordering::AcqRel);
         }
+    }
+
+    /// OTP `erlang:register/2`: atomically associates `name_atom` with live `pid`.
+    /// Fails (`false`) if `pid` is dead, `name_atom` is already bound, or `pid` already has a name.
+    pub fn register_name(&self, name_atom: u32, pid: RawWord) -> bool {
+        if !self.is_alive(pid) {
+            return false;
+        }
+        let mut guard = self.reg_names.lock().unwrap();
+        if !self.is_alive(pid) {
+            return false;
+        }
+        if let Some(&existing_pid) = guard.0.get(&name_atom) {
+            if self.is_alive(existing_pid) {
+                return false;
+            }
+            guard.0.remove(&name_atom);
+            guard.1.remove(&existing_pid.0);
+        }
+        if guard.1.contains_key(&pid.0) {
+            return false;
+        }
+        guard.0.insert(name_atom, pid);
+        guard.1.insert(pid.0, name_atom);
+        true
+    }
+
+    /// OTP `erlang:unregister/1`: removes `name_atom`, returning `true` iff it was registered.
+    pub fn unregister_name(&self, name_atom: u32) -> bool {
+        let mut guard = self.reg_names.lock().unwrap();
+        let Some(pid) = guard.0.remove(&name_atom) else {
+            return false;
+        };
+        guard.1.remove(&pid.0);
+        true
+    }
+
+    /// OTP `erlang:whereis/1`: resolves `name_atom` to a live `Pid` if registered.
+    pub fn whereis_name(&self, name_atom: u32) -> Option<RawWord> {
+        let pid = {
+            let guard = self.reg_names.lock().unwrap();
+            *guard.0.get(&name_atom)?
+        };
+        self.is_alive(pid).then_some(pid)
+    }
+
+    pub fn registered_names(&self) -> Vec<u32> {
+        let guard = self.reg_names.lock().unwrap();
+        guard
+            .0
+            .iter()
+            .filter_map(|(&name, &pid)| self.is_alive(pid).then_some(name))
+            .collect()
+    }
+
+    pub fn registered_name_of(&self, pid: RawWord) -> Option<u32> {
+        let guard = self.reg_names.lock().unwrap();
+        guard.1.get(&pid.0).copied()
+    }
+
+    #[inline]
+    pub fn get_system_seq_tracer(&self) -> Option<RawWord> {
+        *self.system_seq_tracer.read().unwrap()
+    }
+
+    pub fn set_system_seq_tracer(&self, next: Option<RawWord>) -> Option<RawWord> {
+        let mut guard = self.system_seq_tracer.write().unwrap();
+        core::mem::replace(&mut *guard, next)
+    }
+
+    #[inline(always)]
+    pub fn seq_reset_epoch(&self) -> u64 {
+        self.seq_reset_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn reset_seq_trace(&self) -> u64 {
+        self.seq_reset_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    #[inline]
+    pub fn next_trace_ts_seq(&self) -> u64 {
+        self.trace_ts_counter.fetch_add(1, Ordering::Relaxed)
     }
 
     #[inline]
@@ -869,6 +985,17 @@ impl PidSlotDirectory {
         payload: DetachedTerm,
         priority_send: bool,
     ) -> bool {
+        self.send_alias_reply_with_seq(from, alias_ref, payload, priority_send, None)
+    }
+
+    pub fn send_alias_reply_with_seq(
+        &self,
+        from: RawWord,
+        alias_ref: u64,
+        payload: DetachedTerm,
+        priority_send: bool,
+        seq_token: Option<DetachedSeqTraceToken>,
+    ) -> bool {
         let Some((sched, slot_idx, _)) = unpack_alias_ref_id(alias_ref) else {
             return false;
         };
@@ -883,6 +1010,7 @@ impl PidSlotDirectory {
             alias_ref,
             payload,
             priority_send,
+            seq_token,
         }) {
             shard.doorbell.notify();
             true
@@ -1034,10 +1162,24 @@ pub fn fold_signal_into_actor(
             let woke = actor.wake_on_message(wheel);
             SignalFoldResult::KeepRunning { woke }
         }
+        SignalEnvelope::TracedMessage {
+            payload, seq_token, ..
+        } => {
+            let msg_word = payload.materialize_into(&mut actor.exec.heap);
+            actor.hot.young_top = actor.exec.heap.young_used() as u32;
+            actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+            actor
+                .exec
+                .mailbox
+                .push_back_with_seq(msg_word, Some(seq_token));
+            let woke = actor.wake_on_message(wheel);
+            SignalFoldResult::KeepRunning { woke }
+        }
         SignalEnvelope::AliasReply {
             alias_ref,
             payload,
             priority_send,
+            seq_token,
             ..
         } => {
             let (accepted, auto_demon_target) = actor.consume_or_check_alias(alias_ref);
@@ -1057,17 +1199,66 @@ pub fn fold_signal_into_actor(
             actor.hot.young_top = actor.exec.heap.young_used() as u32;
             actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
             if priority_send && (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {
-                actor.exec.mailbox.push_priority(
+                actor.exec.mailbox.push_priority_with_seq(
                     actor.hot.msg_head,
                     &mut actor.hot.prio_save_cursor,
                     &mut actor.hot.save_cursor,
                     msg_word,
+                    seq_token,
                 );
             } else {
-                actor.exec.mailbox.push_back(msg_word);
+                actor.exec.mailbox.push_back_with_seq(msg_word, seq_token);
             }
             let woke = actor.wake_on_message(wheel);
             SignalFoldResult::KeepRunning { woke }
+        }
+        SignalEnvelope::SetTrace {
+            caller,
+            how,
+            mask,
+            explicit_tracer,
+        } => {
+            let cold = actor
+                .exec
+                .cold_suspended
+                .get_or_insert_with(crate::ColdSuspendedState::new_empty);
+            apply_trace_flags(
+                &mut actor.hot.gates,
+                cold,
+                how,
+                mask,
+                explicit_tracer,
+                caller,
+            );
+            SignalFoldResult::KeepRunning { woke: false }
+        }
+        SignalEnvelope::InitSeqToken {
+            clock,
+            lastcnt,
+            token,
+        } => {
+            let cur_ep = dir.seq_reset_epoch();
+            if token.reset_epoch >= cur_ep {
+                let label_w = token.label.materialize_into(&mut actor.exec.heap);
+                actor.hot.young_top = actor.exec.heap.young_used() as u32;
+                actor.hot.young_limit = actor.exec.heap.young_capacity() as u32;
+                actor.hot.gates |= gate_bits::SEQ_CAUSAL;
+                let cold = actor
+                    .exec
+                    .cold_suspended
+                    .get_or_insert_with(crate::ColdSuspendedState::new_empty);
+                cold.seq_reset_epoch = cur_ep;
+                cold.seq_trace_clock = clock;
+                cold.seq_trace_lastcnt = lastcnt;
+                cold.seq_token = Some(ActorSeqToken {
+                    flags: token.flags,
+                    label: label_w,
+                    serial: token.serial,
+                    sender: token.sender,
+                    lastcnt: token.lastcnt,
+                });
+            }
+            SignalFoldResult::KeepRunning { woke: false }
         }
         SignalEnvelope::Link { from } => {
             if !actor.exec.links.contains(&from) {
