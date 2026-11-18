@@ -3414,7 +3414,7 @@ fn finalize_decoded_map(
 }
 
 /// Iterative 32-bit structural hash matching `RawWord::phash2_mix32()` on immediates.
-fn etf_term_hash32(src: &impl RawWordSource, root: RawWord) -> u32 {
+pub(crate) fn etf_term_hash32(src: &impl RawWordSource, root: RawWord) -> u32 {
     if is_immediate_word(root) {
         return root.phash2_mix32();
     }

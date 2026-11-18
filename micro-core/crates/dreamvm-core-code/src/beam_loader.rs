@@ -9,29 +9,32 @@
 
 use core::cmp::Ordering;
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::Arc;
 
 use dreamvm_core_heap::OriginAlloc;
 use dreamvm_core_heap::binary::ON_HEAP_BIN_LIMIT;
+use dreamvm_core_heap::bs_create::{BSF_ALIGNED, BSF_EXACT, BSF_LITTLE, BSF_NATIVE, BSF_SIGNED};
+use dreamvm_core_heap::compare::beam_cmp_with_atom_table;
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
 use dreamvm_core_heap::region::{RegionOwner, compute_key_tuple_flags, pack_bytes_le_into_slice};
-use dreamvm_core_heap::term_cmp::term_cmp_erlang;
 use dreamvm_core_word::{
-    AtomTable, CLOSURE_FLAG_EXT_FUN, HDR_FLOAT, HDR_SUBTAG_MASK, RawWord, SMALL_MAX, SMALL_MIN,
-    SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_HEADER, TAG_MASK, TAG_TUPLE,
+    AtomTable, CLOSURE_FLAG_EXT_FUN, RawWord, SMALL_MAX, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG,
+    TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
 use erly_beam_disasm::{
     Alloc, AllocKind, DisasmError, Instruction as DisasmInsn, Operand, disassemble,
 };
-use erly_beam_format::{BeamError, ParsedBeam};
-use erly_etf::{BigInt, Sign, Term};
+use erly_beam_format::{AtomEncoding, BeamError, ParsedBeam};
+use erly_etf::{Sign, Term};
 
 use crate::{
-    BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsBinaryDesc, BsGeneralDesc,
-    BsGeneralOp, BsTailDesc, CodeModule, ExportIC, ExtCallDesc, FuncJitSlot, FunctionDesc, Insn,
-    JumpTableDesc, LambdaDesc, MakeFunDesc, MapKeyIC, MapOpDesc, NO_FAIL_PC, NO_FAIL_PC24,
-    NUM_F_REGS, NUM_X_REGS, Op16, Opcode, RecvMarkerTable, Reg16, TaggedTupleDesc, TupleBuildDesc,
-    TypeTestKind, UpdateRecordDesc, alloc_code_slice, alloc_code_vec_with,
+    BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsBinaryDesc, BsCreateBinDesc,
+    BsCreateSegOp, BsGeneralDesc, BsGeneralOp, BsTailDesc, CodeModule, ExportIC, ExtCallDesc,
+    FuncJitSlot, FunctionDesc, Insn, JumpTableDesc, LambdaDesc, MakeFunDesc, MapKeyIC, MapOpDesc,
+    NO_FAIL_PC, NO_FAIL_PC24, NUM_F_REGS, NUM_X_REGS, Op16, Opcode, RecvMarkerTable, Reg16,
+    TaggedTupleDesc, TupleBuildDesc, TypeTestKind, UpdateRecordDesc, alloc_code_slice,
+    alloc_code_vec_with,
 };
 
 const FLATMAP_LITERAL_LIMIT: usize = 32;
@@ -40,6 +43,9 @@ const FLATMAP_LITERAL_LIMIT: usize = 32;
 pub enum BeamLoadError {
     Format(BeamError),
     Disasm(DisasmError),
+    Gzip(std::io::Error),
+    DecodedCapacity,
+    ObsoleteAtomTable,
     RegOutOfRange {
         kind: &'static str,
         index: u32,
@@ -66,10 +72,58 @@ impl From<DisasmError> for BeamLoadError {
     }
 }
 
+/// Decompresses a compiler-produced gzip `.beam` stream (`0x1f 0x8b`), retaining the declared
+/// `FOR1...BEAM` IFF form and validating all trailing gzip members.
+fn decode_gzip_form(bytes: &[u8]) -> Result<Vec<u8>, BeamLoadError> {
+    let mut decoder = flate2::read::MultiGzDecoder::new(bytes);
+    let mut header = [0u8; 12];
+    decoder
+        .read_exact(&mut header)
+        .map_err(BeamLoadError::Gzip)?;
+    if &header[..4] != b"FOR1" || &header[8..] != b"BEAM" {
+        return Err(BeamError::InvalidMagic.into());
+    }
+    let declared = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    let length = declared
+        .checked_add(8)
+        .filter(|len| *len >= header.len() && declared <= i32::MAX as usize)
+        .ok_or(BeamError::BadFormSize {
+            declared,
+            actual: header.len(),
+        })?;
+    let mut form = Vec::new();
+    form.try_reserve_exact(header.len())
+        .map_err(|_| BeamLoadError::DecodedCapacity)?;
+    form.extend_from_slice(&header);
+    let mut scratch = [0u8; 8192];
+    while form.len() < length {
+        let count = scratch.len().min(length - form.len());
+        decoder
+            .read_exact(&mut scratch[..count])
+            .map_err(BeamLoadError::Gzip)?;
+        form.try_reserve_exact(count)
+            .map_err(|_| BeamLoadError::DecodedCapacity)?;
+        form.extend_from_slice(&scratch[..count]);
+    }
+    while decoder.read(&mut scratch).map_err(BeamLoadError::Gzip)? != 0 {}
+    Ok(form)
+}
+
 /// Parses and lowers a compiled OTP 29 `.beam` binary into an immutable `CodeModule`
 /// accounted under `OriginAlloc<Code>` with `LitT` materialized in `SPACE_LITERAL`.
 pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, BeamLoadError> {
-    let parsed = ParsedBeam::parse(bytes)?;
+    let decoded;
+    let container = if bytes.starts_with(b"\x1f\x8b") {
+        decoded = decode_gzip_form(bytes)?;
+        decoded.as_slice()
+    } else {
+        bytes
+    };
+    let parsed = ParsedBeam::parse(container)?;
+    if parsed.atom_encoding() == AtomEncoding::Latin1Obsolete {
+        return Err(BeamLoadError::ObsoleteAtomTable);
+    }
+    let _ = parsed.lines().transpose()?;
     let exports_raw = parsed.exports()?;
     let disasm = disassemble(&parsed)?;
 
@@ -223,6 +277,7 @@ struct LowerCtx<'a> {
     bs_binaries: Vec<BsBinaryDesc>,
     bs_tails: Vec<BsTailDesc>,
     bs_generals: Vec<BsGeneralDesc>,
+    bs_creates: Vec<BsCreateBinDesc>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -251,6 +306,7 @@ impl<'a> LowerCtx<'a> {
             bs_binaries: Vec::new(),
             bs_tails: Vec::new(),
             bs_generals: Vec::new(),
+            bs_creates: Vec::new(),
         }
     }
 
@@ -278,6 +334,9 @@ impl<'a> LowerCtx<'a> {
 
         let mut bgen = Vec::with_capacity_in(self.bs_generals.len(), OriginAlloc::new());
         bgen.extend(self.bs_generals);
+
+        let mut bcr = Vec::with_capacity_in(self.bs_creates.len(), OriginAlloc::new());
+        bcr.extend(self.bs_creates);
 
         let export_ics = alloc_code_vec_with(self.export_ic_mfas.len(), |i| {
             ExportIC::new(self.export_ic_mfas[i])
@@ -316,6 +375,7 @@ impl<'a> LowerCtx<'a> {
             bs_binaries: alloc_code_slice(&self.bs_binaries),
             bs_tails: alloc_code_slice(&self.bs_tails),
             bs_generals: bgen.into_boxed_slice(),
+            bs_creates: bcr.into_boxed_slice(),
             func_jit_slots,
             module_rx_entry_ptr: core::sync::atomic::AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
@@ -451,19 +511,16 @@ impl<'a> LowerCtx<'a> {
             }
             Operand::TypedReg { reg, .. } => self.lower_operand_ref(reg, op_name),
             Operand::U(u) => {
-                let v = i64::try_from(*u).map_err(|_| BeamLoadError::UnsupportedBigIntLiteral)?;
-                let raw =
-                    RawWord::try_from_i64(v).ok_or(BeamLoadError::UnsupportedBigIntLiteral)?;
+                let raw = self.alloc_lit_u64(*u);
                 self.intern_root_word(raw)
             }
             Operand::Integer(v) => {
-                let raw =
-                    RawWord::try_from_i64(*v).ok_or(BeamLoadError::UnsupportedBigIntLiteral)?;
+                let raw = self.alloc_lit_i64(*v);
                 self.intern_root_word(raw)
             }
-            Operand::BigInteger(big) => {
-                let val = bigint_to_i61(big)?;
-                self.intern_root_word(RawWord::small(val))
+            Operand::BigInteger(big) | Operand::UOverflow(big) => {
+                let raw = self.alloc_lit_bigint(big.sign == Sign::Negative, &big.digits);
+                self.intern_root_word(raw)
             }
             Operand::Char(cp) => self.intern_root_word(RawWord::small(*cp as i64)),
             Operand::Atom(None) => self.intern_root_word(RawWord::nil()),
@@ -505,6 +562,69 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
+    fn alloc_lit_u64(&mut self, val: u64) -> RawWord {
+        if val <= SMALL_MAX as u64 {
+            return RawWord::small(val as i64);
+        }
+        let idx = self.lit_words.len();
+        self.lit_words.push(RawWord::big_int_header(false, 1));
+        self.lit_words.push(RawWord(val));
+        RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx)
+    }
+
+    fn alloc_lit_i64(&mut self, val: i64) -> RawWord {
+        if let Some(sm) = RawWord::try_from_i64(val) {
+            return sm;
+        }
+        let idx = self.lit_words.len();
+        self.lit_words.push(RawWord::big_int_header(val < 0, 1));
+        self.lit_words.push(RawWord(val.unsigned_abs()));
+        RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx)
+    }
+
+    fn alloc_lit_bigint(&mut self, is_negative: bool, digits_le: &[u8]) -> RawWord {
+        let mut active = digits_le.len();
+        while active > 0 && digits_le[active - 1] == 0 {
+            active -= 1;
+        }
+        if active == 0 {
+            return RawWord::small(0);
+        }
+        let trimmed = &digits_le[..active];
+        let (chunks, rem) = trimmed.as_chunks::<8>();
+        let mut limbs: Vec<u64> = Vec::with_capacity(chunks.len() + usize::from(!rem.is_empty()));
+        for c in chunks {
+            limbs.push(u64::from_le_bytes(*c));
+        }
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            limbs.push(u64::from_le_bytes(buf));
+        }
+        while limbs.last().copied() == Some(0) {
+            let _ = limbs.pop();
+        }
+        if limbs.is_empty() {
+            return RawWord::small(0);
+        }
+        if limbs.len() == 1 {
+            let mag = limbs[0];
+            if !is_negative && mag <= SMALL_MAX as u64 {
+                return RawWord::small(mag as i64);
+            }
+            if is_negative && mag <= (1u64 << 60) {
+                return RawWord::small((mag as i64).wrapping_neg());
+            }
+        }
+        let idx = self.lit_words.len();
+        self.lit_words
+            .push(RawWord::big_int_header(is_negative, limbs.len()));
+        for limb in limbs {
+            self.lit_words.push(RawWord(limb));
+        }
+        RawWord::direct(TAG_BOXED, SPACE_LITERAL, idx)
+    }
+
     fn alloc_lit_float(&mut self, val: f64) -> RawWord {
         let idx = self.lit_words.len();
         self.lit_words.push(RawWord::float_header());
@@ -526,8 +646,8 @@ impl<'a> LowerCtx<'a> {
     fn materialize_etf_term(&mut self, term: &Term) -> Result<RawWord, BeamLoadError> {
         match term {
             Term::SmallInteger(u) => Ok(RawWord::small(*u as i64)),
-            Term::Integer(i) => Ok(RawWord::small(*i as i64)),
-            Term::BigInt(b) => Ok(RawWord::small(bigint_to_i61(b)?)),
+            Term::Integer(i) => Ok(self.alloc_lit_i64(*i as i64)),
+            Term::BigInt(b) => Ok(self.alloc_lit_bigint(b.sign == Sign::Negative, &b.digits)),
             Term::Float(ef) => Ok(self.alloc_lit_float(ef.value())),
             Term::Atom(a) => Ok(RawWord::atom(self.atoms.intern(a.as_str()))),
             Term::Nil => Ok(RawWord::nil()),
@@ -1792,6 +1912,36 @@ impl<'a> LowerCtx<'a> {
                 self.lower_bs_match_list(fail_pc, ctx, items)?;
             }
 
+            "bs_create_bin" => {
+                let fail_lbl = extract_label(args.first(), op)?;
+                let fail_pc = self.resolve_label(fail_lbl)?;
+                let alloc_words = extract_alloc_words(args.get(1), op)?;
+                let _live = extract_u32(args.get(2), op, "live")?;
+                let _unit = extract_u32(args.get(3), op, "unit")?;
+                let dst = self.lower_dst_reg(args.get(4), op)?;
+                let Some(Operand::List(items)) = args.get(5) else {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op,
+                        detail: "expected segment list",
+                    });
+                };
+                let segs = self.lower_bs_create_segments(items)?;
+                let desc_idx = self.bs_creates.len() as u32;
+                self.bs_creates.push(BsCreateBinDesc {
+                    fail_pc,
+                    dst,
+                    alloc_words,
+                    segs,
+                });
+                self.insns
+                    .push(Insn::pack_ri32(Opcode::BBsCreateBin, 0, dst.0, desc_idx));
+            }
+
+            "bs_init_writable" => {
+                self.insns
+                    .push(Insn::pack_rrr(Opcode::BBsInitWritable, 0, 0, 0, 0));
+            }
+
             _ => {
                 self.insns.push(Insn::pack_ri32(
                     Opcode::BUnimplemented,
@@ -2082,6 +2232,122 @@ impl<'a> LowerCtx<'a> {
         Ok(())
     }
 
+    fn lower_bs_create_segments(
+        &mut self,
+        items: &[Operand],
+    ) -> Result<Box<[BsCreateSegOp], OriginAlloc<dreamvm_core_heap::Code>>, BeamLoadError> {
+        const GROUP: usize = 6;
+        if !items.len().is_multiple_of(GROUP) {
+            return Err(BeamLoadError::MalformedOperand {
+                op: "bs_create_bin",
+                detail: "segment list length not a multiple of 6",
+            });
+        }
+        let mut out: Vec<BsCreateSegOp, OriginAlloc<dreamvm_core_heap::Code>> =
+            Vec::with_capacity_in(items.len() / GROUP, OriginAlloc::new());
+        let mut base = 0usize;
+        while base + GROUP <= items.len() {
+            let Some(Operand::Atom(Some(type_atom))) = items.get(base) else {
+                return Err(BeamLoadError::MalformedOperand {
+                    op: "bs_create_bin",
+                    detail: "expected atom segment type",
+                });
+            };
+            let seg = extract_u32(items.get(base + 1), "bs_create_bin", "seg")?;
+            let unit = extract_u32(items.get(base + 2), "bs_create_bin", "unit")?
+                .min(u16::MAX as u32) as u16;
+            let flags = parse_bs_flags_bits(items.get(base + 3), "bs_create_bin")?;
+            let seg_op = match type_atom.as_str() {
+                "string" => {
+                    let Some(Operand::String(bytes)) = items.get(base + 4) else {
+                        return Err(BeamLoadError::MalformedOperand {
+                            op: "bs_create_bin",
+                            detail: "expected String for string segment",
+                        });
+                    };
+                    BsCreateSegOp::String {
+                        seg,
+                        bytes: alloc_code_slice(bytes),
+                    }
+                }
+                "integer" => {
+                    let value = self.lower_operand_ref(&items[base + 4], "bs_create_bin")?;
+                    let size = self.lower_operand_ref(&items[base + 5], "bs_create_bin")?;
+                    BsCreateSegOp::Integer {
+                        seg,
+                        flags,
+                        unit,
+                        size,
+                        value,
+                    }
+                }
+                "float" => {
+                    let value = self.lower_operand_ref(&items[base + 4], "bs_create_bin")?;
+                    let size = self.lower_operand_ref(&items[base + 5], "bs_create_bin")?;
+                    BsCreateSegOp::Float {
+                        seg,
+                        flags,
+                        unit,
+                        size,
+                        value,
+                    }
+                }
+                "binary" | "bytes" => {
+                    let value = self.lower_operand_ref(&items[base + 4], "bs_create_bin")?;
+                    let size = match &items[base + 5] {
+                        Operand::Atom(Some(a)) if a.as_str() == "all" => None,
+                        other => Some(self.lower_operand_ref(other, "bs_create_bin")?),
+                    };
+                    BsCreateSegOp::Binary {
+                        seg,
+                        unit,
+                        size,
+                        value,
+                    }
+                }
+                "utf8" => {
+                    let value = self.lower_operand_ref(&items[base + 4], "bs_create_bin")?;
+                    BsCreateSegOp::Utf8 { seg, value }
+                }
+                "utf16" => {
+                    let value = self.lower_operand_ref(&items[base + 4], "bs_create_bin")?;
+                    BsCreateSegOp::Utf16 { seg, flags, value }
+                }
+                "utf32" => {
+                    let value = self.lower_operand_ref(&items[base + 4], "bs_create_bin")?;
+                    BsCreateSegOp::Utf32 { seg, flags, value }
+                }
+                "append" => {
+                    let value = self.lower_operand_ref(&items[base + 4], "bs_create_bin")?;
+                    BsCreateSegOp::Append {
+                        seg,
+                        unit,
+                        private: false,
+                        value,
+                    }
+                }
+                "private_append" => {
+                    let value = self.lower_operand_ref(&items[base + 4], "bs_create_bin")?;
+                    BsCreateSegOp::Append {
+                        seg,
+                        unit,
+                        private: true,
+                        value,
+                    }
+                }
+                _ => {
+                    return Err(BeamLoadError::MalformedOperand {
+                        op: "bs_create_bin",
+                        detail: "unsupported bs_create_bin segment type",
+                    });
+                }
+            };
+            out.push(seg_op);
+            base += GROUP;
+        }
+        Ok(out.into_boxed_slice())
+    }
+
     fn emit_bif1(
         &mut self,
         mod_atom: u32,
@@ -2215,14 +2481,14 @@ impl<'a> LowerCtx<'a> {
             Operand::Integer(v) => {
                 RawWord::try_from_i64(*v).ok_or(BeamLoadError::UnsupportedBigIntLiteral)
             }
-            Operand::BigInteger(b) => Ok(RawWord::small(bigint_to_i61(b)?)),
+            Operand::BigInteger(b) => Ok(RawWord::small(try_bigint_to_i61(b)?)),
             Operand::Char(c) => Ok(RawWord::small(*c as i64)),
             Operand::Atom(None) => Ok(RawWord::nil()),
             Operand::Atom(Some(a)) => Ok(RawWord::atom(self.atoms.intern(a.as_str()))),
             Operand::Literal { value, .. } => match value {
                 Term::SmallInteger(u) => Ok(RawWord::small(*u as i64)),
                 Term::Integer(i) => Ok(RawWord::small(*i as i64)),
-                Term::BigInt(b) => Ok(RawWord::small(bigint_to_i61(b)?)),
+                Term::BigInt(b) => Ok(RawWord::small(try_bigint_to_i61(b)?)),
                 Term::Atom(a) => Ok(RawWord::atom(self.atoms.intern(a.as_str()))),
                 Term::Nil => Ok(RawWord::nil()),
                 Term::Tuple(e) if e.is_empty() => Ok(RawWord::EMPTY_TUPLE),
@@ -2336,34 +2602,10 @@ fn lit_map_key_cmp(
     a: RawWord,
     b: RawWord,
 ) -> Ordering {
-    let a_int = a.as_small();
-    let b_int = b.as_small();
-    let a_flt = is_boxed_float(read, a);
-    let b_flt = is_boxed_float(read, b);
-    match ((a_int, a_flt), (b_int, b_flt)) {
-        ((Some(ia), _), (Some(ib), _)) => ia.cmp(&ib),
-        ((Some(_), _), (None, Some(_))) => Ordering::Less,
-        ((None, Some(_)), (Some(_), _)) => Ordering::Greater,
-        ((None, Some(fa)), (None, Some(fb))) => fa.total_cmp(&fb),
-        _ => term_cmp_erlang(read, Some(atoms), a, b),
-    }
+    beam_cmp_with_atom_table(*read, Some(atoms), a, b, true)
 }
 
-fn is_boxed_float(read: &dreamvm_core_heap::TurnRead<'_, '_>, w: RawWord) -> Option<f64> {
-    if (w.0 & TAG_MASK) != TAG_BOXED {
-        return None;
-    }
-    let s = read.space_slice(w.0);
-    let idx = w.ptr_index();
-    let hdr = s.get(idx)?.0;
-    if (hdr & TAG_MASK) == TAG_HEADER && (hdr & HDR_SUBTAG_MASK) == HDR_FLOAT {
-        Some(f64::from_bits(s.get(idx + 1)?.0))
-    } else {
-        None
-    }
-}
-
-fn bigint_to_i61(big: &BigInt) -> Result<i64, BeamLoadError> {
+fn try_bigint_to_i61(big: &erly_etf::BigInt) -> Result<i64, BeamLoadError> {
     if big.digits.len() > 8 {
         return Err(BeamLoadError::UnsupportedBigIntLiteral);
     }
@@ -2375,7 +2617,7 @@ fn bigint_to_i61(big: &BigInt) -> Result<i64, BeamLoadError> {
         Sign::Positive => mag as i128,
         Sign::Negative => -(mag as i128),
     };
-    if val < (SMALL_MIN as i128) || val > (SMALL_MAX as i128) {
+    if val < (dreamvm_core_word::SMALL_MIN as i128) || val > (SMALL_MAX as i128) {
         return Err(BeamLoadError::UnsupportedBigIntLiteral);
     }
     Ok(val as i64)
@@ -2463,15 +2705,12 @@ fn count_bs_match_commands(items: &[Operand]) -> Result<usize, BeamLoadError> {
     Ok(count)
 }
 
-fn parse_bs_flags(arg: Option<&Operand>, op: &'static str) -> Result<(bool, bool), BeamLoadError> {
-    let mut signed = false;
-    let mut little = false;
+fn parse_bs_flags_bits(arg: Option<&Operand>, op: &'static str) -> Result<u8, BeamLoadError> {
+    let mut bits_out: u8 = 0;
     match arg {
         Some(Operand::Atom(None)) => {}
         Some(Operand::U(bits)) => {
-            // Raw BSF_LITTLE = 2, BSF_SIGNED = 4, BSF_NATIVE = 16
-            little = (bits & 2) != 0 || ((bits & 16) != 0 && cfg!(target_endian = "little"));
-            signed = (bits & 4) != 0;
+            bits_out = (*bits & 0x1F) as u8;
         }
         Some(Operand::Literal {
             value: Term::List { elements, .. },
@@ -2480,9 +2719,11 @@ fn parse_bs_flags(arg: Option<&Operand>, op: &'static str) -> Result<(bool, bool
             for elem in elements {
                 if let Term::Atom(a) = elem {
                     match a.as_str() {
-                        "signed" => signed = true,
-                        "little" => little = true,
-                        "native" if cfg!(target_endian = "little") => little = true,
+                        "aligned" => bits_out |= BSF_ALIGNED,
+                        "little" => bits_out |= BSF_LITTLE,
+                        "signed" => bits_out |= BSF_SIGNED,
+                        "exact" => bits_out |= BSF_EXACT,
+                        "native" => bits_out |= BSF_NATIVE,
                         _ => {}
                     }
                 }
@@ -2496,6 +2737,14 @@ fn parse_bs_flags(arg: Option<&Operand>, op: &'static str) -> Result<(bool, bool
             });
         }
     }
+    Ok(bits_out)
+}
+
+fn parse_bs_flags(arg: Option<&Operand>, op: &'static str) -> Result<(bool, bool), BeamLoadError> {
+    let bits = parse_bs_flags_bits(arg, op)?;
+    let little =
+        (bits & BSF_LITTLE) != 0 || ((bits & BSF_NATIVE) != 0 && cfg!(target_endian = "little"));
+    let signed = (bits & BSF_SIGNED) != 0;
     Ok((signed, little))
 }
 

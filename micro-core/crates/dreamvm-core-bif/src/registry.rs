@@ -4,26 +4,35 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::borrow::Cow;
+use std::io::{Read, Write};
+use std::sync::Arc;
 
+use dreamvm_core_heap::bigint::from_u64;
 use dreamvm_core_heap::binary::{
     BinView, alloc_binary_raw, binary_byte_size_raw, binary_part_signed_raw, read_binary,
     read_bits_be_u64,
 };
+use dreamvm_core_heap::etf_wire::{
+    ETF_VERSION_MAGIC, EtfDecodeErr, EtfDecodeOpts, EtfEncodeErr, EtfEncodeOpts, VmIdentity,
+    decode_etf_v131_to_heap, encode_etf_v131,
+};
 use dreamvm_core_heap::ets::{ETS_TID_REF_FLAG, EtsRegistry};
+use dreamvm_core_heap::ets_full::{CompiledMatchSpec, CounterOp, EtsTableType};
 use dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw;
 use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw, map_put_raw};
-use dreamvm_core_heap::region::{TurnRead, compute_key_tuple_flags};
+use dreamvm_core_heap::region::{HeapErr, TurnRead, compute_key_tuple_flags};
 use dreamvm_core_heap::term_cmp::{
     collect_map_pairs, map_get_general, map_key_cmp, term_eq_arith, term_eq_exact,
 };
 use dreamvm_core_word::{
-    ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, BrandWord, CLOSURE_FLAG_EXT_FUN,
-    EMPTY_TUPLE_RAW, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
-    HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG,
-    TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
+    CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT,
+    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
+    HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
-use erly_term_hash::{BitString, HashError, TermSource, TermView, make_hash2};
+use erly_term_hash::{BigInteger, BitString, HashError, TermSource, TermView, make_hash2};
 
+use crate::stdlib_ext::EXT_STDLIB_BIF_TABLE;
 use crate::{BifCtx, BifErr, BifRet, BifVal, bif_element, bif_hd, bif_tl};
 
 static NEXT_REF_COUNTER: AtomicU64 = AtomicU64::new(10_000);
@@ -172,6 +181,30 @@ pub static CORE_BIF_TABLE: &[CoreBifEntry] = &[
         arity: 3,
         func: cbif_binary_part_3,
     },
+    CoreBifEntry {
+        module: "erlang",
+        name: "term_to_binary",
+        arity: 1,
+        func: cbif_erlang_term_to_binary_1,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "term_to_binary",
+        arity: 2,
+        func: cbif_erlang_term_to_binary_2,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "binary_to_term",
+        arity: 1,
+        func: cbif_erlang_binary_to_term_1,
+    },
+    CoreBifEntry {
+        module: "erlang",
+        name: "binary_to_term",
+        arity: 2,
+        func: cbif_erlang_binary_to_term_2,
+    },
     // --- `lists:*` ---
     CoreBifEntry {
         module: "lists",
@@ -259,7 +292,7 @@ pub static CORE_BIF_TABLE: &[CoreBifEntry] = &[
         arity: 2,
         func: cbif_binary_copy_2,
     },
-    // --- `ets:*` ---
+    // --- `ets:*` (4-mode `ets_full::EtsTable` + `DirectMatchSpec`) ---
     CoreBifEntry {
         module: "ets",
         name: "new",
@@ -274,6 +307,12 @@ pub static CORE_BIF_TABLE: &[CoreBifEntry] = &[
     },
     CoreBifEntry {
         module: "ets",
+        name: "insert_new",
+        arity: 2,
+        func: cbif_ets_insert_new,
+    },
+    CoreBifEntry {
+        module: "ets",
         name: "lookup",
         arity: 2,
         func: cbif_ets_lookup,
@@ -284,6 +323,138 @@ pub static CORE_BIF_TABLE: &[CoreBifEntry] = &[
         arity: 3,
         func: cbif_ets_lookup_element,
     },
+    CoreBifEntry {
+        module: "ets",
+        name: "lookup_element",
+        arity: 4,
+        func: cbif_ets_lookup_element_4,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "delete",
+        arity: 1,
+        func: cbif_ets_delete_1,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "delete",
+        arity: 2,
+        func: cbif_ets_delete_2,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "delete_object",
+        arity: 2,
+        func: cbif_ets_delete_object,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "delete_all_objects",
+        arity: 1,
+        func: cbif_ets_delete_all_objects,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "member",
+        arity: 2,
+        func: cbif_ets_member,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "take",
+        arity: 2,
+        func: cbif_ets_take,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "tab2list",
+        arity: 1,
+        func: cbif_ets_tab2list,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "first",
+        arity: 1,
+        func: cbif_ets_first,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "last",
+        arity: 1,
+        func: cbif_ets_last,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "next",
+        arity: 2,
+        func: cbif_ets_next,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "prev",
+        arity: 2,
+        func: cbif_ets_prev,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "slot",
+        arity: 2,
+        func: cbif_ets_slot,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "update_counter",
+        arity: 3,
+        func: cbif_ets_update_counter_3,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "update_counter",
+        arity: 4,
+        func: cbif_ets_update_counter_4,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "update_element",
+        arity: 3,
+        func: cbif_ets_update_element,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "select",
+        arity: 2,
+        func: cbif_ets_select,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "select_count",
+        arity: 2,
+        func: cbif_ets_select_count,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "select_delete",
+        arity: 2,
+        func: cbif_ets_select_delete,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "match_object",
+        arity: 2,
+        func: cbif_ets_match_object,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "info",
+        arity: 1,
+        func: cbif_ets_info_1,
+    },
+    CoreBifEntry {
+        module: "ets",
+        name: "info",
+        arity: 2,
+        func: cbif_ets_info_2,
+    },
 ];
 
 pub struct CoreBifRegistry;
@@ -291,9 +462,16 @@ pub struct CoreBifRegistry;
 impl CoreBifRegistry {
     #[inline]
     pub fn resolve_by_names(module: &str, name: &str, arity: u8) -> Option<usize> {
-        CORE_BIF_TABLE
+        if let Some(pos) = CORE_BIF_TABLE
             .iter()
             .position(|e| e.arity == arity && e.module == module && e.name == name)
+        {
+            return Some(pos);
+        }
+        EXT_STDLIB_BIF_TABLE
+            .iter()
+            .position(|e| e.arity == arity && e.module == module && e.name == name)
+            .map(|pos| CORE_BIF_TABLE.len() + pos)
     }
 
     pub fn resolve_atoms(
@@ -315,10 +493,13 @@ impl CoreBifRegistry {
         env: &mut CoreBifEnv<'ctx, 'call, 'vm>,
         args: &[BifVal<'call>],
     ) -> BifRet<'call> {
-        let Some(entry) = CORE_BIF_TABLE.get(slot) else {
+        if let Some(entry) = CORE_BIF_TABLE.get(slot) {
+            return (entry.func)(env, args);
+        }
+        let Some(ext_entry) = EXT_STDLIB_BIF_TABLE.get(slot - CORE_BIF_TABLE.len()) else {
             return BifRet::err(BifErr::BadArg);
         };
-        (entry.func)(env, args)
+        (ext_entry.func)(env, args)
     }
 }
 
@@ -1041,7 +1222,242 @@ fn binary_copy_impl<'call>(
 }
 
 // ============================================================================
-// `ets:*` Implementations (`ShardedEtsSet` + `OriginAlloc<Ets>`)
+// `erlang:term_to_binary/1,2` & `erlang:binary_to_term/1,2` (`etf_wire`)
+// ============================================================================
+
+const ETF_TAG_COMPRESSED: u8 = 80;
+
+fn cbif_erlang_term_to_binary_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    term_to_binary_impl(env, args[0].raw(), None)
+}
+
+fn cbif_erlang_term_to_binary_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    term_to_binary_impl(env, args[0].raw(), Some(args[1].raw()))
+}
+
+fn term_to_binary_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    term: RawWord,
+    opts_list: Option<RawWord>,
+) -> BifRet<'call> {
+    let mut enc_opts = EtfEncodeOpts::default();
+    let mut compress_level: Option<u32> = None;
+
+    if let Some(mut cur) = opts_list {
+        while cur.tag() == TAG_CONS {
+            let Some(pair) = env
+                .ctx
+                .heap
+                .object_tail(cur, TAG_CONS)
+                .and_then(|s| s.get(..2))
+            else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            let opt = pair[0];
+            cur = pair[1];
+            if let Some(a_id) = opt.as_atom() {
+                match env.atoms.resolve(a_id).as_deref() {
+                    Some("deterministic") => enc_opts.deterministic = true,
+                    Some("compressed") => compress_level = Some(6),
+                    Some("local") => {}
+                    _ => return BifRet::err(BifErr::BadArg),
+                }
+            } else if let Some(tup) = env.ctx.heap.object_tail(opt, TAG_TUPLE)
+                && tup.first().is_some_and(|h| {
+                    (h.0 & HDR_SUBTAG_MASK) == HDR_TUPLE && RawWord::header_payload(h.0) == 2
+                })
+                && let Some(k_id) = tup.get(1).and_then(|w| w.as_atom())
+                && let Some(val_i) = tup.get(2).and_then(|w| w.as_small())
+            {
+                match env.atoms.resolve(k_id).as_deref() {
+                    Some("compressed") if (0..=9).contains(&val_i) => {
+                        compress_level = Some(val_i as u32);
+                    }
+                    Some("minor_version") if (0..=2).contains(&val_i) => {}
+                    _ => return BifRet::err(BifErr::BadArg),
+                }
+            } else {
+                return BifRet::err(BifErr::BadArg);
+            }
+        }
+        if !cur.is_nil() {
+            return BifRet::err(BifErr::BadArg);
+        }
+    }
+
+    let local_id = VmIdentity::new(env.atoms, "nonode@nohost", 0);
+    let encoded = match encode_etf_v131(
+        &env.ctx.heap,
+        term,
+        env.atoms,
+        &env.ets.nodes,
+        &local_id,
+        enc_opts,
+    ) {
+        Ok(bytes) => bytes,
+        Err(EtfEncodeErr::SystemLimit) => return BifRet::err(BifErr::SystemLimit),
+        Err(_) => return BifRet::err(BifErr::BadArg),
+    };
+
+    let final_bytes = match compress_level {
+        Some(lvl) if lvl > 0 && encoded.len() > 1 => {
+            let body = &encoded[1..];
+            let Ok(uncomp_len32) = u32::try_from(body.len()) else {
+                return BifRet::err(BifErr::SystemLimit);
+            };
+            let mut zenc =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(lvl));
+            if zenc.write_all(body).is_err() {
+                return BifRet::err(BifErr::BadArg);
+            }
+            let Ok(zbytes) = zenc.finish() else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            if 5 + zbytes.len() < body.len() {
+                let mut out = Vec::with_capacity(6 + zbytes.len());
+                out.push(ETF_VERSION_MAGIC);
+                out.push(ETF_TAG_COMPRESSED);
+                out.extend_from_slice(&uncomp_len32.to_be_bytes());
+                out.extend_from_slice(&zbytes);
+                out
+            } else {
+                encoded
+            }
+        }
+        _ => encoded,
+    };
+
+    let bin = alloc_binary_raw(&mut env.ctx.heap, &final_bytes);
+    BifRet::ok(BifVal::from_raw_unchecked_call(bin))
+}
+
+fn cbif_erlang_binary_to_term_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    binary_to_term_impl(env, args[0].raw(), None)
+}
+
+fn cbif_erlang_binary_to_term_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    binary_to_term_impl(env, args[0].raw(), Some(args[1].raw()))
+}
+
+fn binary_to_term_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    bin_word: RawWord,
+    opts_list: Option<RawWord>,
+) -> BifRet<'call> {
+    let mut dec_opts = EtfDecodeOpts::default();
+    if let Some(mut cur) = opts_list {
+        while cur.tag() == TAG_CONS {
+            let Some(pair) = env
+                .ctx
+                .heap
+                .object_tail(cur, TAG_CONS)
+                .and_then(|s| s.get(..2))
+            else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            let opt = pair[0];
+            cur = pair[1];
+            let Some(a_id) = opt.as_atom() else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            match env.atoms.resolve(a_id).as_deref() {
+                Some("safe") => dec_opts.safe = true,
+                Some("used") => dec_opts.used = true,
+                _ => return BifRet::err(BifErr::BadArg),
+            }
+        }
+        if !cur.is_nil() {
+            return BifRet::err(BifErr::BadArg);
+        }
+    }
+
+    let raw_bytes: Option<Vec<u8>> = {
+        let read = env.turn_read();
+        read_binary(&read, read.brand(bin_word)).map(|bv| bv.as_slice().to_vec())
+    };
+    let Some(bytes) = raw_bytes else {
+        return BifRet::err(BifErr::BadArg);
+    };
+
+    let local_id = VmIdentity::new(env.atoms, "nonode@nohost", 0);
+    if bytes.len() >= 6 && bytes[0] == ETF_VERSION_MAGIC && bytes[1] == ETF_TAG_COMPRESSED {
+        let uncomp_len = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]) as usize;
+        if uncomp_len > dec_opts.max_bytes {
+            return BifRet::err(BifErr::BadArg);
+        }
+        let mut zdec = flate2::read::ZlibDecoder::new(&bytes[6..]);
+        let mut inflated = Vec::with_capacity(1 + uncomp_len.min(65_536));
+        inflated.push(ETF_VERSION_MAGIC);
+        if zdec
+            .by_ref()
+            .take((uncomp_len as u64).saturating_add(1))
+            .read_to_end(&mut inflated)
+            .is_err()
+            || inflated.len() != 1 + uncomp_len
+        {
+            return BifRet::err(BifErr::BadArg);
+        }
+        let inner_used = 6 + (zdec.total_in() as usize);
+        let mut inner_opts = dec_opts;
+        inner_opts.used = false;
+        return match decode_etf_v131_to_heap(
+            &inflated,
+            &mut env.ctx.heap,
+            env.atoms,
+            &env.ets.nodes,
+            &local_id,
+            inner_opts,
+        ) {
+            Ok(decoded) if decoded.bytes_consumed == inflated.len() => {
+                if dec_opts.used {
+                    let used_w = from_u64(&mut env.ctx.heap, inner_used as u64);
+                    let tup = env.ctx.heap.alloc_tuple2(decoded.root, used_w);
+                    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+                } else {
+                    BifRet::ok(BifVal::from_raw_unchecked_call(decoded.root))
+                }
+            }
+            Err(EtfDecodeErr::SystemLimit) => BifRet::err(BifErr::SystemLimit),
+            _ => BifRet::err(BifErr::BadArg),
+        };
+    }
+
+    match decode_etf_v131_to_heap(
+        &bytes,
+        &mut env.ctx.heap,
+        env.atoms,
+        &env.ets.nodes,
+        &local_id,
+        dec_opts,
+    ) {
+        Ok(decoded) => {
+            if dec_opts.used {
+                let used_w = from_u64(&mut env.ctx.heap, decoded.bytes_consumed as u64);
+                let tup = env.ctx.heap.alloc_tuple2(decoded.root, used_w);
+                BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+            } else {
+                BifRet::ok(BifVal::from_raw_unchecked_call(decoded.root))
+            }
+        }
+        Err(EtfDecodeErr::SystemLimit) => BifRet::err(BifErr::SystemLimit),
+        Err(_) => BifRet::err(BifErr::BadArg),
+    }
+}
+
+// ============================================================================
+// `ets:*` Implementations (`ets_full::EtsTable` + `DirectMatchSpec` + `OriginAlloc<Ets>`)
 // ============================================================================
 
 fn cbif_ets_new<'call>(
@@ -1051,27 +1467,46 @@ fn cbif_ets_new<'call>(
     let Some(name_atom) = args[0].as_atom() else {
         return BifRet::err(BifErr::BadArg);
     };
-    let named_table_atom = env.atoms.intern("named_table");
-    let keypos_atom = env.atoms.intern("keypos");
     let mut is_named = false;
     let mut keypos: usize = 1;
+    let mut table_type = EtsTableType::Set;
+    let mut protection_atom = env.atoms.intern("protected");
 
-    {
-        let read = env.turn_read();
-        let mut cur = args[1].raw();
-        while cur.tag() == TAG_CONS {
-            let Some((h, t)) = read.as_cons(read.brand(cur)) else {
-                return BifRet::err(BifErr::BadArg);
-            };
-            let opt = h.raw();
-            if opt == RawWord::atom(named_table_atom) {
-                is_named = true;
-            } else if opt.tag() == TAG_TUPLE {
-                if read.tuple_element_1based(h, 1).map(|w| w.raw())
-                    == Some(RawWord::atom(keypos_atom))
-                {
-                    let Some(kp) = read.tuple_element_1based(h, 2).and_then(|w| w.as_small())
-                    else {
+    let mut cur = args[1].raw();
+    while cur.tag() == TAG_CONS {
+        let Some(pair) = env
+            .ctx
+            .heap
+            .object_tail(cur, TAG_CONS)
+            .and_then(|s| s.get(..2))
+        else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let opt = pair[0];
+        cur = pair[1];
+        if let Some(a_id) = opt.as_atom() {
+            match env.atoms.resolve(a_id).as_deref() {
+                Some("set") => table_type = EtsTableType::Set,
+                Some("ordered_set") => table_type = EtsTableType::OrderedSet,
+                Some("bag") => table_type = EtsTableType::Bag,
+                Some("duplicate_bag") => table_type = EtsTableType::DuplicateBag,
+                Some("named_table") => is_named = true,
+                Some("public" | "protected" | "private" | "compressed") => {
+                    if env.atoms.resolve(a_id).as_deref() != Some("compressed") {
+                        protection_atom = a_id;
+                    }
+                }
+                _ => return BifRet::err(BifErr::BadArg),
+            }
+        } else if let Some(tup) = env.ctx.heap.object_tail(opt, TAG_TUPLE)
+            && tup.first().is_some_and(|h| {
+                (h.0 & HDR_SUBTAG_MASK) == HDR_TUPLE && RawWord::header_payload(h.0) == 2
+            })
+            && let Some(k_id) = tup.get(1).and_then(|w| w.as_atom())
+        {
+            match env.atoms.resolve(k_id).as_deref() {
+                Some("keypos") => {
+                    let Some(kp) = tup.get(2).and_then(|w| w.as_small()) else {
                         return BifRet::err(BifErr::BadArg);
                     };
                     if kp < 1 {
@@ -1079,17 +1514,40 @@ fn cbif_ets_new<'call>(
                     }
                     keypos = kp as usize;
                 }
-            } else if !opt.is_atom() {
-                return BifRet::err(BifErr::BadArg);
+                Some(
+                    "read_concurrency" | "write_concurrency" | "decentralized_counters" | "heir",
+                ) => {}
+                _ => return BifRet::err(BifErr::BadArg),
             }
-            cur = t.raw();
-        }
-        if !cur.is_nil() {
+        } else {
             return BifRet::err(BifErr::BadArg);
         }
     }
+    if !cur.is_nil() {
+        return BifRet::err(BifErr::BadArg);
+    }
 
-    match env.ets.create_table(name_atom, is_named, keypos) {
+    let atoms_arc = if table_type == EtsTableType::OrderedSet {
+        let snap = AtomTable::with_bootstrap();
+        env.atoms.with_read_slice(|slice| {
+            for s in slice.iter().skip(1) {
+                let _ = snap.intern(s);
+            }
+        });
+        Some(Arc::new(snap))
+    } else {
+        None
+    };
+
+    match env.ets.create_table_full(
+        name_atom,
+        is_named,
+        table_type,
+        keypos,
+        env.self_pid,
+        protection_atom,
+        atoms_arc,
+    ) {
         Ok(None) => BifRet::ok(BifVal::atom(name_atom)),
         Ok(Some(tid_idx)) => {
             let tid_ref = env
@@ -1100,6 +1558,27 @@ fn cbif_ets_new<'call>(
         }
         Err(e) => BifRet::err(BifErr::from_heap_err(e)),
     }
+}
+
+fn collect_ets_tuple_list(
+    heap: &dreamvm_core_heap::HeapMut<'_>,
+    mut cur: RawWord,
+) -> Result<Vec<RawWord>, HeapErr> {
+    let mut rows = Vec::new();
+    while cur.tag() == TAG_CONS {
+        let Some(pair) = heap.object_tail(cur, TAG_CONS).and_then(|s| s.get(..2)) else {
+            return Err(HeapErr::BadArg);
+        };
+        if pair[0].tag() != TAG_TUPLE {
+            return Err(HeapErr::BadArg);
+        }
+        rows.push(pair[0]);
+        cur = pair[1];
+    }
+    if !cur.is_nil() {
+        return Err(HeapErr::BadArg);
+    }
+    Ok(rows)
 }
 
 fn cbif_ets_insert<'call>(
@@ -1121,25 +1600,61 @@ fn cbif_ets_insert<'call>(
         };
     }
     if obj_or_list.tag() == TAG_CONS {
-        let mut rows = Vec::new();
-        let mut cur = obj_or_list;
-        while cur.tag() == TAG_CONS {
-            let Some(pair) = env
-                .ctx
-                .heap
-                .object_tail(cur, TAG_CONS)
-                .and_then(|s| s.get(..2))
-            else {
+        let Ok(rows) = collect_ets_tuple_list(&env.ctx.heap, obj_or_list) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        for row in rows {
+            if let Err(e) = table.insert_in_heap(&mut env.ctx.heap, row) {
+                return BifRet::err(BifErr::from_heap_err(e));
+            }
+        }
+        return BifRet::ok(BifVal::atom(ATOM_TRUE));
+    }
+    BifRet::err(BifErr::BadArg)
+}
+
+fn cbif_ets_insert_new<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let tab_word = args[0].raw();
+    let obj_or_list = args[1].raw();
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, tab_word) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if obj_or_list.is_nil() {
+        return BifRet::ok(BifVal::atom(ATOM_TRUE));
+    }
+    if obj_or_list.tag() == TAG_TUPLE {
+        return match table.insert_new_in_heap(&mut env.ctx.heap, obj_or_list) {
+            Ok(ok) => BifRet::ok(BifVal::atom(if ok { ATOM_TRUE } else { ATOM_FALSE })),
+            Err(e) => BifRet::err(BifErr::from_heap_err(e)),
+        };
+    }
+    if obj_or_list.tag() == TAG_CONS {
+        let Ok(rows) = collect_ets_tuple_list(&env.ctx.heap, obj_or_list) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        // OTP `ets:insert_new/2` on a list is all-or-nothing: verify none of the keys exist first!
+        for &row in &rows {
+            let Some(tail) = env.ctx.heap.object_tail(row, TAG_TUPLE) else {
                 return BifRet::err(BifErr::BadArg);
             };
-            if pair[0].tag() != TAG_TUPLE {
+            let Some(&hdr) = tail.first() else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            if (hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
                 return BifRet::err(BifErr::BadArg);
             }
-            rows.push(pair[0]);
-            cur = pair[1];
-        }
-        if !cur.is_nil() {
-            return BifRet::err(BifErr::BadArg);
+            let Some(entry) = env.ets.lookup_entry(&env.ctx.heap, tab_word) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            let Some(&key_w) = tail.get(entry.keypos_1based) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            if table.member_in_heap(&env.ctx.heap, key_w) {
+                return BifRet::ok(BifVal::atom(ATOM_FALSE));
+            }
         }
         for row in rows {
             if let Err(e) = table.insert_in_heap(&mut env.ctx.heap, row) {
@@ -1155,12 +1670,10 @@ fn cbif_ets_lookup<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let tab_word = args[0].raw();
-    let key = args[1].raw();
-    let Some(table) = env.ets.lookup_table(&env.ctx.heap, tab_word) else {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
         return BifRet::err(BifErr::BadArg);
     };
-    let res = table.lookup_raw(&mut env.ctx.heap, key);
+    let res = table.lookup_in_heap(&mut env.ctx.heap, args[1].raw());
     BifRet::ok(BifVal::from_raw_unchecked_call(res))
 }
 
@@ -1168,18 +1681,601 @@ fn cbif_ets_lookup_element<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    let tab_word = args[0].raw();
-    let key = args[1].raw();
-    let Some(pos_i64) = args[2].as_small() else {
+    let Some(pos_i64) = args[2].as_small().filter(|&p| p >= 1) else {
         return BifRet::err(BifErr::BadArg);
     };
-    if pos_i64 < 1 {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    BifRet::from_heap_result(table.lookup_element_in_heap(
+        &mut env.ctx.heap,
+        args[1].raw(),
+        pos_i64 as usize,
+    ))
+}
+
+fn cbif_ets_lookup_element_4<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(pos_i64) = args[2].as_small().filter(|&p| p >= 1) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    if !table.member_in_heap(&env.ctx.heap, args[1].raw()) {
+        return BifRet::ok(args[3]);
+    }
+    BifRet::from_heap_result(table.lookup_element_in_heap(
+        &mut env.ctx.heap,
+        args[1].raw(),
+        pos_i64 as usize,
+    ))
+}
+
+fn cbif_ets_delete_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    if env.ets.delete_table(&env.ctx.heap, args[0].raw()) {
+        BifRet::ok(BifVal::atom(ATOM_TRUE))
+    } else {
+        BifRet::err(BifErr::BadArg)
+    }
+}
+
+fn cbif_ets_delete_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let _ = table.delete_key_in_heap(&env.ctx.heap, args[1].raw());
+    BifRet::ok(BifVal::atom(ATOM_TRUE))
+}
+
+fn cbif_ets_delete_object<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    match table.delete_object_in_heap(&env.ctx.heap, args[1].raw()) {
+        Ok(_) => BifRet::ok(BifVal::atom(ATOM_TRUE)),
+        Err(e) => BifRet::err(BifErr::from_heap_err(e)),
+    }
+}
+
+fn cbif_ets_delete_all_objects<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    table.delete_all_objects();
+    BifRet::ok(BifVal::atom(ATOM_TRUE))
+}
+
+fn cbif_ets_member<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let present = table.member_in_heap(&env.ctx.heap, args[1].raw());
+    BifRet::ok(BifVal::atom(if present { ATOM_TRUE } else { ATOM_FALSE }))
+}
+
+fn cbif_ets_take<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let out = table.take_in_heap(&mut env.ctx.heap, args[1].raw());
+    BifRet::ok(BifVal::from_raw_unchecked_call(out))
+}
+
+fn cbif_ets_tab2list<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let out = table.tab2list_in_heap(&mut env.ctx.heap);
+    BifRet::ok(BifVal::from_raw_unchecked_call(out))
+}
+
+fn end_of_table_word(atoms: &AtomTable) -> RawWord {
+    RawWord::atom(atoms.intern("$end_of_table"))
+}
+
+fn cbif_ets_first<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let w = table
+        .first_in_heap(&mut env.ctx.heap)
+        .unwrap_or_else(|| end_of_table_word(env.atoms));
+    BifRet::ok(BifVal::from_raw_unchecked_call(w))
+}
+
+fn cbif_ets_last<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let w = table
+        .last_in_heap(&mut env.ctx.heap)
+        .unwrap_or_else(|| end_of_table_word(env.atoms));
+    BifRet::ok(BifVal::from_raw_unchecked_call(w))
+}
+
+fn cbif_ets_next<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    match table.next_in_heap(&mut env.ctx.heap, args[1].raw()) {
+        Ok(Some(w)) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+        Ok(None) => BifRet::ok(BifVal::from_raw_unchecked_call(end_of_table_word(
+            env.atoms,
+        ))),
+        Err(e) => BifRet::err(BifErr::from_heap_err(e)),
+    }
+}
+
+fn cbif_ets_prev<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    match table.prev_in_heap(&mut env.ctx.heap, args[1].raw()) {
+        Ok(Some(w)) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+        Ok(None) => BifRet::ok(BifVal::from_raw_unchecked_call(end_of_table_word(
+            env.atoms,
+        ))),
+        Err(e) => BifRet::err(BifErr::from_heap_err(e)),
+    }
+}
+
+fn cbif_ets_slot<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(pos) = args[1].as_small().filter(|&p| p >= 0) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let w = table
+        .slot_in_heap(&mut env.ctx.heap, pos as usize)
+        .unwrap_or_else(|| end_of_table_word(env.atoms));
+    BifRet::ok(BifVal::from_raw_unchecked_call(w))
+}
+
+fn parse_one_counter_op(
+    heap: &dreamvm_core_heap::HeapMut<'_>,
+    op_word: RawWord,
+    default_pos: usize,
+) -> Result<CounterOp, HeapErr> {
+    if dreamvm_core_heap::bigint::is_integer_in_heap(heap, op_word) {
+        return Ok(CounterOp::incr(default_pos, op_word));
+    }
+    let Some(tail) = heap.object_tail(op_word, TAG_TUPLE) else {
+        return Err(HeapErr::BadArg);
+    };
+    let Some(&hdr) = tail.first() else {
+        return Err(HeapErr::BadArg);
+    };
+    if (hdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE {
+        return Err(HeapErr::BadArg);
+    }
+    match RawWord::header_payload(hdr.0) {
+        2 => {
+            let pos = tail
+                .get(1)
+                .and_then(|w| w.as_small())
+                .filter(|&p| p >= 1)
+                .ok_or(HeapErr::BadArg)? as usize;
+            let incr = *tail.get(2).ok_or(HeapErr::BadArg)?;
+            Ok(CounterOp::incr(pos, incr))
+        }
+        4 => {
+            let pos = tail
+                .get(1)
+                .and_then(|w| w.as_small())
+                .filter(|&p| p >= 1)
+                .ok_or(HeapErr::BadArg)? as usize;
+            let incr = *tail.get(2).ok_or(HeapErr::BadArg)?;
+            let thresh = *tail.get(3).ok_or(HeapErr::BadArg)?;
+            let set_v = *tail.get(4).ok_or(HeapErr::BadArg)?;
+            Ok(CounterOp::with_threshold(pos, incr, thresh, set_v))
+        }
+        _ => Err(HeapErr::BadArg),
+    }
+}
+
+fn cbif_ets_update_counter_3<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    ets_update_counter_impl(env, args[0].raw(), args[1].raw(), args[2].raw(), None)
+}
+
+fn cbif_ets_update_counter_4<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    ets_update_counter_impl(
+        env,
+        args[0].raw(),
+        args[1].raw(),
+        args[2].raw(),
+        Some(args[3].raw()),
+    )
+}
+
+fn ets_update_counter_impl<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    tab_word: RawWord,
+    key: RawWord,
+    op_arg: RawWord,
+    default_tuple: Option<RawWord>,
+) -> BifRet<'call> {
+    let Some(entry) = env.ets.lookup_entry(&env.ctx.heap, tab_word) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let default_pos = entry.keypos_1based + 1;
+    let (ops, is_list) = if op_arg.tag() == TAG_CONS {
+        let mut list_ops = Vec::new();
+        let mut cur = op_arg;
+        while cur.tag() == TAG_CONS {
+            let Some(pair) = env
+                .ctx
+                .heap
+                .object_tail(cur, TAG_CONS)
+                .and_then(|s| s.get(..2))
+            else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            let Ok(op) = parse_one_counter_op(&env.ctx.heap, pair[0], default_pos) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            list_ops.push(op);
+            cur = pair[1];
+        }
+        if !cur.is_nil() || list_ops.is_empty() {
+            return BifRet::err(BifErr::BadArg);
+        }
+        (list_ops, true)
+    } else {
+        let Ok(op) = parse_one_counter_op(&env.ctx.heap, op_arg, default_pos) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        (vec![op], false)
+    };
+
+    if let Some(def_row) = default_tuple
+        && !entry.table.member_in_heap(&env.ctx.heap, key)
+    {
+        let Some(dtail) = env.ctx.heap.object_tail(def_row, TAG_TUPLE) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let Some(&dhdr) = dtail.first() else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let arity = RawWord::header_payload(dhdr.0);
+        if (dhdr.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || entry.keypos_1based > arity {
+            return BifRet::err(BifErr::BadArg);
+        }
+        let Some(elems) = dtail.get(1..1 + arity) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let mut patched = elems.to_vec();
+        patched[entry.keypos_1based - 1] = key;
+        let top = env.ctx.heap.young_top;
+        let need = 1 + patched.len();
+        let row_w = if let Some(dst) = env.ctx.heap.young.get_mut(top..top + need) {
+            dst[0] = RawWord::tuple_header(patched.len());
+            dst[1..].copy_from_slice(&patched);
+            env.ctx.heap.young_top = top + need;
+            RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top)
+        } else {
+            env.ctx.heap.overflow_mut().alloc_tuple(&patched)
+        };
+        if let Err(e) = entry.table.insert_in_heap(&mut env.ctx.heap, row_w) {
+            return BifRet::err(BifErr::from_heap_err(e));
+        }
+    }
+
+    if is_list {
+        match entry
+            .table
+            .update_counter_many_in_heap(&mut env.ctx.heap, key, &ops)
+        {
+            Ok(vals) => {
+                let mut acc = RawWord::nil();
+                for v in vals.into_iter().rev() {
+                    acc = env.ctx.heap.alloc_cons(v, acc);
+                }
+                BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+            }
+            Err(e) => BifRet::err(BifErr::from_heap_err(e)),
+        }
+    } else {
+        BifRet::from_heap_result(
+            entry
+                .table
+                .update_counter_in_heap(&mut env.ctx.heap, key, ops[0]),
+        )
+    }
+}
+
+fn parse_pos_val_pair(
+    heap: &dreamvm_core_heap::HeapMut<'_>,
+    w: RawWord,
+) -> Option<(usize, RawWord)> {
+    let tail = heap.object_tail(w, TAG_TUPLE)?;
+    let hdr = tail.first()?.0;
+    if (hdr & HDR_SUBTAG_MASK) != HDR_TUPLE || RawWord::header_payload(hdr) != 2 {
+        return None;
+    }
+    let pos = tail.get(1)?.as_small().filter(|&p| p >= 1)? as usize;
+    Some((pos, *tail.get(2)?))
+}
+
+fn cbif_ets_update_element<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let spec = args[2].raw();
+    let updates = if spec.tag() == TAG_TUPLE {
+        let Some(pair) = parse_pos_val_pair(&env.ctx.heap, spec) else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        vec![pair]
+    } else if spec.tag() == TAG_CONS || spec.is_nil() {
+        let mut out = Vec::new();
+        let mut cur = spec;
+        while cur.tag() == TAG_CONS {
+            let Some(c) = env
+                .ctx
+                .heap
+                .object_tail(cur, TAG_CONS)
+                .and_then(|s| s.get(..2))
+            else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            let Some(pair) = parse_pos_val_pair(&env.ctx.heap, c[0]) else {
+                return BifRet::err(BifErr::BadArg);
+            };
+            out.push(pair);
+            cur = c[1];
+        }
+        if !cur.is_nil() {
+            return BifRet::err(BifErr::BadArg);
+        }
+        out
+    } else {
+        return BifRet::err(BifErr::BadArg);
+    };
+
+    match table.update_element_in_heap(&mut env.ctx.heap, args[1].raw(), &updates) {
+        Ok(found) => BifRet::ok(BifVal::atom(if found { ATOM_TRUE } else { ATOM_FALSE })),
+        Err(e) => BifRet::err(BifErr::from_heap_err(e)),
+    }
+}
+
+fn cbif_ets_select<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let ms = match CompiledMatchSpec::compile_from_heap(&mut env.ctx.heap, env.atoms, args[1].raw())
+    {
+        Ok(ms) => ms,
+        Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
+    };
+    let out = table.select_in_heap(&mut env.ctx.heap, &ms);
+    BifRet::ok(BifVal::from_raw_unchecked_call(out))
+}
+
+fn cbif_ets_select_count<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let ms = match CompiledMatchSpec::compile_from_heap(&mut env.ctx.heap, env.atoms, args[1].raw())
+    {
+        Ok(ms) => ms,
+        Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
+    };
+    let count = table.select_count(&ms);
+    let out = from_u64(&mut env.ctx.heap, count as u64);
+    BifRet::ok(BifVal::from_raw_unchecked_call(out))
+}
+
+fn cbif_ets_select_delete<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    let ms = match CompiledMatchSpec::compile_from_heap(&mut env.ctx.heap, env.atoms, args[1].raw())
+    {
+        Ok(ms) => ms,
+        Err(e) => return BifRet::err(BifErr::from_heap_err(e)),
+    };
+    let deleted = table.select_delete(&ms);
+    let out = from_u64(&mut env.ctx.heap, deleted as u64);
+    BifRet::ok(BifVal::from_raw_unchecked_call(out))
+}
+
+fn cbif_ets_match_object<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let Some(table) = env.ets.lookup_table(&env.ctx.heap, args[0].raw()) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    BifRet::from_heap_result(table.match_object_in_heap(
+        &mut env.ctx.heap,
+        env.atoms,
+        args[1].raw(),
+    ))
+}
+
+fn ets_info_item_word(
+    env: &mut CoreBifEnv<'_, '_, '_>,
+    entry: &dreamvm_core_heap::ets::RegisteredEtsTable,
+    item_name: &str,
+) -> Option<RawWord> {
+    match item_name {
+        "size" => Some(from_u64(&mut env.ctx.heap, entry.table.len() as u64)),
+        "keypos" => Some(from_u64(&mut env.ctx.heap, entry.keypos_1based as u64)),
+        "named_table" => Some(RawWord::atom(if entry.named_table {
+            ATOM_TRUE
+        } else {
+            ATOM_FALSE
+        })),
+        "name" => Some(RawWord::atom(entry.name_atom)),
+        "owner" => Some(entry.owner_pid),
+        "protection" => {
+            let p = if entry.protection_atom != 0 {
+                entry.protection_atom
+            } else {
+                env.atoms.intern("protected")
+            };
+            Some(RawWord::atom(p))
+        }
+        "type" => {
+            let t_str = match entry.table_type {
+                EtsTableType::Set => "set",
+                EtsTableType::OrderedSet => "ordered_set",
+                EtsTableType::Bag => "bag",
+                EtsTableType::DuplicateBag => "duplicate_bag",
+            };
+            Some(RawWord::atom(env.atoms.intern(t_str)))
+        }
+        "id" => {
+            let tid_ref = env
+                .ctx
+                .heap
+                .alloc_local_ref(ETS_TID_REF_FLAG | (entry.id as u64));
+            Some(tid_ref)
+        }
+        "memory" => Some(from_u64(
+            &mut env.ctx.heap,
+            (64 + entry.table.len() * 8) as u64,
+        )),
+        "compressed" => Some(RawWord::atom(ATOM_FALSE)),
+        _ => None,
+    }
+}
+
+fn is_potential_ets_tab_ref(heap: &dreamvm_core_heap::HeapMut<'_>, tab: RawWord) -> bool {
+    if tab.is_atom() {
+        return true;
+    }
+    let Some(tail) = heap.object_tail(tab, TAG_BOXED) else {
+        return false;
+    };
+    tail.first()
+        .is_some_and(|h| (h.0 & HDR_SUBTAG_MASK) == HDR_LOCAL_REF)
+}
+
+fn cbif_ets_info_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let tab = args[0].raw();
+    if !is_potential_ets_tab_ref(&env.ctx.heap, tab) {
         return BifRet::err(BifErr::BadArg);
     }
-    let Some(table) = env.ets.lookup_table(&env.ctx.heap, tab_word) else {
+    let Some(entry) = env.ets.lookup_entry(&env.ctx.heap, tab) else {
+        return BifRet::ok(BifVal::atom(ATOM_UNDEFINED));
+    };
+    let keys = [
+        "id",
+        "name",
+        "named_table",
+        "type",
+        "keypos",
+        "protection",
+        "owner",
+        "size",
+        "memory",
+    ];
+    let mut acc = RawWord::nil();
+    for k in keys.iter().rev() {
+        if let Some(val) = ets_info_item_word(env, &entry, k) {
+            let k_atom = RawWord::atom(env.atoms.intern(k));
+            let pair = env.ctx.heap.alloc_tuple2(k_atom, val);
+            acc = env.ctx.heap.alloc_cons(pair, acc);
+        }
+    }
+    BifRet::ok(BifVal::from_raw_unchecked_call(acc))
+}
+
+fn cbif_ets_info_2<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let tab = args[0].raw();
+    let Some(item_atom) = args[1].as_atom() else {
         return BifRet::err(BifErr::BadArg);
     };
-    BifRet::from_heap_result(table.lookup_element_raw(&mut env.ctx.heap, key, pos_i64 as usize))
+    let Some(item_name) = env.atoms.resolve(item_atom) else {
+        return BifRet::err(BifErr::BadArg);
+    };
+    const VALID_ITEMS: &[&str] = &[
+        "id",
+        "name",
+        "named_table",
+        "type",
+        "keypos",
+        "protection",
+        "owner",
+        "size",
+        "memory",
+        "compressed",
+    ];
+    if !VALID_ITEMS.contains(&item_name.as_str()) || !is_potential_ets_tab_ref(&env.ctx.heap, tab) {
+        return BifRet::err(BifErr::BadArg);
+    }
+    let Some(entry) = env.ets.lookup_entry(&env.ctx.heap, tab) else {
+        return BifRet::ok(BifVal::atom(ATOM_UNDEFINED));
+    };
+    match ets_info_item_word(env, &entry, &item_name) {
+        Some(w) => BifRet::ok(BifVal::from_raw_unchecked_call(w)),
+        None => BifRet::err(BifErr::BadArg),
+    }
 }
 
 // ============================================================================
@@ -1265,6 +2361,22 @@ impl<'a, 'turn> TermSource<'a> for MicroCoreHashSource<'a, 'turn> {
                         })?
                         .0;
                     return Ok(TermView::Float(f64::from_bits(bits)));
+                }
+                HDR_BIG_INT => {
+                    let limb_count = RawWord::header_payload(hdr);
+                    let limbs =
+                        s.get(idx + 1..idx + 1 + limb_count)
+                            .ok_or(HashError::InvalidSource {
+                                detail: "bad bigint",
+                            })?;
+                    let mut mag_bytes = Vec::with_capacity(limb_count * 8);
+                    for w in limbs {
+                        mag_bytes.extend_from_slice(&w.0.to_le_bytes());
+                    }
+                    return Ok(TermView::BigInteger(BigInteger {
+                        negative: RawWord::big_int_is_negative(hdr),
+                        magnitude_le: Cow::Owned(mag_bytes),
+                    }));
                 }
                 HDR_LOCAL_REF => {
                     let id = s

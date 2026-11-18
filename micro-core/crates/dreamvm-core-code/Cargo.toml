@@ -14,6 +14,7 @@ erly-symbols = { path = "../../../../erly/crates/erly-symbols" }
 erly-etf = { path = "../../../../erly/crates/erly-etf" }
 erly-beam-format = { path = "../../../../erly/crates/erly-beam-format" }
 erly-beam-disasm = { path = "../../../../erly/crates/erly-beam-disasm" }
+flate2 = "1"
 
 [lints]
 workspace = true

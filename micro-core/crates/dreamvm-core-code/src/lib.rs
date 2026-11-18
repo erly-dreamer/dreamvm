@@ -19,9 +19,9 @@ use std::sync::Arc;
 use dreamvm_core_bif::{Bif1Id, Bif2Id, Bif3Id};
 use dreamvm_core_heap::{Code, OriginAlloc};
 use dreamvm_core_word::{
-    HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF,
-    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_LITERAL, TAG_HEADER,
-    TAG_MASK,
+    HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE,
+    HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_LITERAL,
+    TAG_HEADER, TAG_MASK,
 };
 
 pub const NUM_X_REGS: usize = 16;
@@ -298,7 +298,7 @@ pub enum Opcode {
     BTimeout = 0x90,
     BNop = 0x91,
 
-    // OTP 29 `.beam` zero-`ColdSlot` bit-syntax matching opcodes (`0x92..=0x9A`)
+    // OTP 29 `.beam` zero-`ColdSlot` bit-syntax matching & construction opcodes (`0x92..=0x9C`)
     BBsStartMatch4 = 0x92,
     BBsGetPos = 0x93,
     BBsSetPos = 0x94,
@@ -308,6 +308,8 @@ pub enum Opcode {
     BBsGetBinary = 0x98,
     BBsTestTail = 0x99,
     BBsGeneral = 0x9A,
+    BBsCreateBin = 0x9B,
+    BBsInitWritable = 0x9C,
 
     BUnimplemented = 0x9F,
 }
@@ -1031,6 +1033,61 @@ pub struct BsGeneralDesc {
     pub op: BsGeneralOp,
 }
 
+/// Lowered segment operation for `Opcode::BBsCreateBin`.
+pub enum BsCreateSegOp {
+    Integer {
+        seg: u32,
+        flags: u8,
+        unit: u16,
+        size: Op16,
+        value: Op16,
+    },
+    Float {
+        seg: u32,
+        flags: u8,
+        unit: u16,
+        size: Op16,
+        value: Op16,
+    },
+    Utf8 {
+        seg: u32,
+        value: Op16,
+    },
+    Utf16 {
+        seg: u32,
+        flags: u8,
+        value: Op16,
+    },
+    Utf32 {
+        seg: u32,
+        flags: u8,
+        value: Op16,
+    },
+    Binary {
+        seg: u32,
+        unit: u16,
+        size: Option<Op16>,
+        value: Op16,
+    },
+    String {
+        seg: u32,
+        bytes: Box<[u8], OriginAlloc<Code>>,
+    },
+    Append {
+        seg: u32,
+        unit: u16,
+        private: bool,
+        value: Op16,
+    },
+}
+
+pub struct BsCreateBinDesc {
+    pub fail_pc: u32,
+    pub dst: Reg16,
+    pub alloc_words: u32,
+    pub segs: Box<[BsCreateSegOp], OriginAlloc<Code>>,
+}
+
 pub const JIT_WARMUP_THRESHOLD: u8 = 8;
 pub const JIT_STATE_COMPILING: u8 = 9;
 pub const JIT_STATE_READY: u8 = 10;
@@ -1208,6 +1265,7 @@ pub struct CodeModule {
     pub bs_binaries: Box<[BsBinaryDesc], OriginAlloc<Code>>,
     pub bs_tails: Box<[BsTailDesc], OriginAlloc<Code>>,
     pub bs_generals: Box<[BsGeneralDesc], OriginAlloc<Code>>,
+    pub bs_creates: Box<[BsCreateBinDesc], OriginAlloc<Code>>,
     pub func_jit_slots: Box<[FuncJitSlot], OriginAlloc<Code>>,
     pub module_rx_entry_ptr: AtomicU64,
     pub jit_keepalive: std::sync::OnceLock<Arc<dyn core::any::Any + Send + Sync>>,
@@ -1276,6 +1334,7 @@ impl CodeModule {
             bs_binaries: alloc_code_slice(&[]),
             bs_tails: alloc_code_slice(&[]),
             bs_generals: alloc_code_vec_with(0, |_| unreachable!()),
+            bs_creates: alloc_code_vec_with(0, |_| unreachable!()),
             func_jit_slots: alloc_code_vec_with(1, |_| FuncJitSlot::new()),
             module_rx_entry_ptr: AtomicU64::new(0),
             jit_keepalive: std::sync::OnceLock::new(),
@@ -1915,6 +1974,7 @@ impl CodeServer {
                     HDR_TUPLE | HDR_KEY_TUPLE => (1 + payload, 1, 1 + payload),
                     HDR_FLATMAP => (2 + payload, 1, 2 + payload),
                     HDR_HEAP_BIN => (1 + payload.div_ceil(8), 0, 0),
+                    HDR_BIG_INT => (1 + payload, 0, 0),
                     HDR_REFC_BIN | HDR_FLOAT | HDR_LOCAL_REF => (2, 0, 0),
                     HDR_SUB_BIN => (4, 1, 2),
                     HDR_HAMT_NODE => {

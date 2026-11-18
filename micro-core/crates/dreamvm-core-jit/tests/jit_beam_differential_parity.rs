@@ -528,17 +528,14 @@ sum_tail(0, Acc) -> Acc;
 sum_tail(N, Acc) -> sum_tail(N - 1, Acc + (N * 2)).
 
 overflow_guard_and_body(MaxSmall) ->
-    CaughtAdd = try (MaxSmall + 1) of
+    PromotedAdd = (MaxSmall + 1) - MaxSmall,
+    PromotedMul = (MaxSmall * 4) div MaxSmall,
+    CaughtBad = try (MaxSmall + not_an_int) of
         _ -> 0
     catch
-        error:badarith -> 111
+        error:badarith -> 333
     end,
-    CaughtMul = try (MaxSmall * 4) of
-        _ -> 0
-    catch
-        error:badarith -> 222
-    end,
-    CaughtAdd + CaughtMul.
+    PromotedAdd * 1000 + PromotedMul * 100 + CaughtBad.
 "#;
 
     let erl_path = scratch_dir.join("c10_loop.erl");
@@ -565,16 +562,15 @@ overflow_guard_and_body(MaxSmall) ->
             "-pa",
             scratch_dir.to_str().unwrap(),
             "-eval",
-            "io:format(\"~w~n\", [c10_loop:sum_tail(50000, 0)]), halt(0).",
+            "io:format(\"~w ~w~n\", [c10_loop:sum_tail(50000, 0), c10_loop:overflow_guard_and_body((1 bsl 60) - 1)]), halt(0).",
         ])
         .output()
         .unwrap();
     assert!(otp_out.status.success());
-    let expected_sum: i64 = String::from_utf8(otp_out.stdout)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let stdout_str = String::from_utf8(otp_out.stdout).unwrap();
+    let mut parts = stdout_str.split_whitespace();
+    let expected_sum: i64 = parts.next().unwrap().parse().unwrap();
+    let expected_ovf: i64 = parts.next().unwrap().parse().unwrap();
 
     let atoms = AtomTable::with_bootstrap();
     let mut server = CodeServer::new();
@@ -596,7 +592,7 @@ overflow_guard_and_body(MaxSmall) ->
     );
     assert_eq!(val.as_small(), Some(expected_sum));
 
-    // 2. 61-bit `SMALL_MAX` (`(1 << 60) - 1`) `sadd_overflow` / `smul_overflow` -> `badarith` catch!
+    // 2. 61-bit `SMALL_MAX` (`(1 << 60) - 1`) `sadd_overflow` / `smul_overflow` -> `HDR_BIG_INT` promotion + `badarith` catch!
     let ovf_val = assert_jit_interp_parity(
         &mut jit,
         &server,
@@ -607,7 +603,7 @@ overflow_guard_and_body(MaxSmall) ->
         24,
         64,
     );
-    assert_eq!(ovf_val, RawWord::small(333));
+    assert_eq!(ovf_val, RawWord::small(expected_ovf));
 
     // 3. Verify Cranelift x86-64 `vcode` uses hardware overflow (`seto`/`jo`) & `0x7d` (`ERR_SENTINEL_TAG`)!
     let mod_id = server.active_id_of(atoms.intern("c10_loop")).unwrap();

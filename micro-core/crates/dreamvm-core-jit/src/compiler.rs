@@ -40,9 +40,10 @@ use dreamvm_core_exec::beam_ops::BeamExecResult;
 use dreamvm_core_exec::interp::{InterpTurnEnv, run_turn};
 use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, AtomTable, CATCH_VAL_RAW, EMPTY_TUPLE_RAW, ERR_SENTINEL_TAG,
-    HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF, HDR_MATCH_CTX,
-    HDR_REFC_BIN, HDR_SUBTAG_MASK, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW,
-    NON_VALUE_RAW, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
+    HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
+    HDR_MATCH_CTX, HDR_REFC_BIN, HDR_SUBTAG_MASK, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG,
+    IMM_PORT_TAG, NIL_RAW, NON_VALUE_RAW, RawWord, SPACE_DETACHED, TAG_BOXED, TAG_CONS, TAG_MASK,
+    TAG_SMALL, TAG_TUPLE,
 };
 
 use crate::helpers::{
@@ -434,6 +435,17 @@ fn discover_cfg(module: &CodeModule) -> (Vec<bool>, Vec<bool>) {
                 {
                     mark_disp(d.fail_pc as usize, &mut is_leader, &mut is_dispatch);
                 }
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+            }
+            x if x == Opcode::BBsCreateBin as u8 => {
+                if let Some(d) = module.bs_creates.get(insn.imm_u32() as usize)
+                    && d.fail_pc != NO_FAIL_PC
+                {
+                    mark_disp(d.fail_pc as usize, &mut is_leader, &mut is_dispatch);
+                }
+                mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
+            }
+            x if x == Opcode::BBsInitWritable as u8 => {
                 mark_disp(pc + 1, &mut is_leader, &mut is_dispatch);
             }
             x if x == Opcode::BFadd as u8
@@ -2491,10 +2503,29 @@ impl<'m> LowerState<'m> {
                 };
                 let val = self.read_op16(bx, insn.op_a16());
                 match kind {
-                    TypeTestKind::Integer => {
+                    TypeTestKind::Integer | TypeTestKind::Number => {
                         self.inline_fast_ops += 1;
                         let tag = bx.ins().band_imm(val, TAG_MASK as i64);
-                        let ok = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_SMALL as i64);
+                        let is_sm = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_SMALL as i64);
+                        let box_blk = bx.create_block();
+                        let hdr_blk = bx.create_block();
+                        bx.ins().brif(is_sm, pass_blk, &[], box_blk, &[]);
+
+                        bx.switch_to_block(box_blk);
+                        let is_box = bx.ins().icmp_imm(IntCC::Equal, tag, TAG_BOXED as i64);
+                        bx.ins().brif(is_box, hdr_blk, &[], fail_blk, &[]);
+
+                        bx.switch_to_block(hdr_blk);
+                        let obj_ptr = self.resolve_direct_ptr(bx, val);
+                        let hdr = bx.ins().load(types::I64, MemFlags::trusted(), obj_ptr, 0);
+                        let sub = bx.ins().band_imm(hdr, HDR_SUBTAG_MASK as i64);
+                        let ok = if kind == TypeTestKind::Integer {
+                            bx.ins().icmp_imm(IntCC::Equal, sub, HDR_BIG_INT as i64)
+                        } else {
+                            let m_big = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_BIG_INT as i64);
+                            let m_flt = bx.ins().icmp_imm(IntCC::Equal, sub, HDR_FLOAT as i64);
+                            bx.ins().bor(m_big, m_flt)
+                        };
                         bx.ins().brif(ok, pass_blk, &[], fail_blk, &[]);
                     }
                     TypeTestKind::Atom => {
@@ -3314,11 +3345,9 @@ impl<'m> LowerState<'m> {
                 bx.ins().jump(cont_blk, &[]);
 
                 bx.switch_to_block(err_blk);
-                let packed = bx
-                    .ins()
-                    .iconst(types::I64, ((pc as i64) << 32) | (x as i64));
-                let raw_i = bx.ins().iconst(types::I64, insn.0 as i64);
-                let r = self.emit_callout(bx, OFF_H_RAISE_CLAUSE, packed, raw_i);
+                let a = bx.ins().iconst(types::I64, pc as i64);
+                let b = bx.ins().iconst(types::I64, insn.0 as i64);
+                let r = self.emit_callout(bx, OFF_H_EXEC_COMPLEX, a, b);
                 self.emit_check_sentinel(bx, r, None);
                 bx.ins().jump(cont_blk, &[]);
 

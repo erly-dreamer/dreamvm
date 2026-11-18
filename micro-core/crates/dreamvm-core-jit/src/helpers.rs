@@ -16,11 +16,12 @@ use dreamvm_core_code::{
 use dreamvm_core_exec::beam_ops::{
     alloc_float_gc, alloc_tuple_gc, cmp_terms, dispatch_mfa_dynamic, dispatch_mfa_with_ic,
     eq_arith, eq_exact, eval_bif_site, eval_body_binop, eval_body_unop, eval_is_function2,
-    eval_type_test, exec_beam_bs_general, exec_beam_bs_get_binary, exec_beam_bs_get_fast_int,
-    exec_beam_bs_get_pos, exec_beam_bs_set_pos, exec_beam_bs_start_match, exec_beam_bs_test_tail,
-    exec_call_fun, exec_catch_end, exec_get_map_elements, exec_has_map_fields, exec_make_fun3,
-    exec_put_map, extract_symbolic_trace, extract_trace_class, raise_beam_error, raise_or_unwind,
-    read_exact_f64, read_num_as_f64, read_op16, tuple_arity_of, unpack_proper_list, write_reg16,
+    eval_type_test, exec_beam_bs_create_bin, exec_beam_bs_general, exec_beam_bs_get_binary,
+    exec_beam_bs_get_fast_int, exec_beam_bs_get_pos, exec_beam_bs_init_writable,
+    exec_beam_bs_set_pos, exec_beam_bs_start_match, exec_beam_bs_test_tail, exec_call_fun,
+    exec_catch_end, exec_get_map_elements, exec_has_map_fields, exec_make_fun3, exec_put_map,
+    extract_symbolic_trace, extract_trace_class, raise_beam_error, raise_or_unwind, read_exact_f64,
+    read_num_as_f64, read_op16, tuple_arity_of, unpack_proper_list, write_reg16,
 };
 use dreamvm_core_exec::interp::{InterpTurnEnv, gc_turn_roots};
 use dreamvm_core_heap::bs_match::{
@@ -1385,6 +1386,10 @@ pub extern "C" fn rt_exec_complex(
             x if x == Opcode::BBsGeneral as u8 => {
                 exec_beam_bs_general(env, pc, reds, insn.imm_u32() as usize)
             }
+            x if x == Opcode::BBsCreateBin as u8 => {
+                exec_beam_bs_create_bin(env, pc, reds, insn.imm_u32() as usize)
+            }
+            x if x == Opcode::BBsInitWritable as u8 => exec_beam_bs_init_writable(env, pc),
             x if x == Opcode::BUnimplemented as u8 => {
                 Err(TurnOutcome::fault(FAULT_UNIMPLEMENTED_BEAM_OP))
             }

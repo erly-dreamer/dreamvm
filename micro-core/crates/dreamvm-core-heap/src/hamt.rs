@@ -135,8 +135,17 @@ pub fn hamt_get_in_heap(
     map_raw: RawWord,
     target_key: RawWord,
 ) -> Result<RawWord, HeapErr> {
-    let hash = target_key.phash2_mix32();
+    let hash = crate::etf_wire::etf_term_hash32(heap, target_key);
     hamt_get_in_heap_with_hash(heap, map_raw, target_key, hash)
+}
+
+#[inline(always)]
+fn hamt_keys_eq_in_heap(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool {
+    if ((a.0 | b.0) & 0b110) == 0 {
+        a == b
+    } else {
+        crate::compare::beam_eq_exact_in_heap(heap, a, b)
+    }
 }
 
 pub fn hamt_get_in_heap_with_hash(
@@ -166,7 +175,7 @@ pub fn hamt_get_in_heap_with_hash(
                 let Some(kv) = heap.object_tail(leaf, TAG_CONS).and_then(|s| s.get(..2)) else {
                     return Err(HeapErr::BadMap);
                 };
-                if kv[0] == target_key {
+                if hamt_keys_eq_in_heap(heap, kv[0], target_key) {
                     return Ok(kv[1]);
                 }
             }
@@ -187,7 +196,7 @@ pub fn hamt_get_in_heap_with_hash(
             let Some(kv) = heap.object_tail(entry, TAG_CONS).and_then(|s| s.get(..2)) else {
                 return Err(HeapErr::BadMap);
             };
-            return if kv[0] == target_key {
+            return if hamt_keys_eq_in_heap(heap, kv[0], target_key) {
                 Ok(kv[1])
             } else {
                 Err(HeapErr::BadKey)
@@ -213,7 +222,7 @@ pub fn hamt_insert_raw(
     key: RawWord,
     val: RawWord,
 ) -> Result<RawWord, HeapErr> {
-    let hash = key.phash2_mix32();
+    let hash = crate::etf_wire::etf_term_hash32(heap, key);
     let (new_root, _) = hamt_insert_rec(heap, root, key, val, hash, 0, None)?;
     Ok(new_root)
 }
@@ -277,7 +286,23 @@ pub fn map_put_raw(
                 ks.to_vec()
             };
 
-            match keys_vec.binary_search_by(|probe| probe.immediate_key_cmp(key)) {
+            let all_non_atom_imm = ((key.0) & 0b110) == 0
+                && !key.is_atom()
+                && keys_vec.iter().all(|k| (k.0 & 0b110) == 0 && !k.is_atom());
+            let search = if all_non_atom_imm {
+                keys_vec.binary_search_by(|probe| probe.immediate_key_cmp(key))
+            } else if let Some(idx) = keys_vec
+                .iter()
+                .position(|&probe| hamt_keys_eq_in_heap(heap, probe, key))
+            {
+                Ok(idx)
+            } else {
+                let pos = keys_vec.partition_point(|&probe| {
+                    crate::compare::beam_cmp_in_heap(heap, probe, key, true).is_lt()
+                });
+                Err(pos)
+            };
+            match search {
                 Ok(existing_idx) => {
                     let mut updated_vals = vals_vec;
                     updated_vals[existing_idx] = val;
@@ -342,7 +367,7 @@ fn hamt_insert_rec(
         let mut updated = children;
         for slot in &mut updated {
             let kv = read_leaf_kv(heap, *slot)?;
-            if kv.0 == key {
+            if hamt_keys_eq_in_heap(heap, kv.0, key) {
                 *slot = heap.alloc_cons(key, val);
                 return Ok((alloc_hamt_collision_node(heap, &updated), false));
             }
@@ -375,7 +400,7 @@ fn hamt_insert_rec(
 
     if is_leaf {
         let (old_k, old_v) = read_leaf_kv(heap, existing)?;
-        if old_k == key {
+        if hamt_keys_eq_in_heap(heap, old_k, key) {
             let mut next_children = children;
             next_children[slot] = heap.alloc_cons(key, val);
             return Ok((
@@ -383,7 +408,8 @@ fn hamt_insert_rec(
                 false,
             ));
         }
-        let old_hash = forced_leaf_hash.unwrap_or_else(|| old_k.phash2_mix32());
+        let old_hash =
+            forced_leaf_hash.unwrap_or_else(|| crate::etf_wire::etf_term_hash32(heap, old_k));
         let sub = merge_two_leaves(heap, old_k, old_v, old_hash, key, val, hash, shift + 5);
         let mut next_children = children;
         next_children[slot] = sub;

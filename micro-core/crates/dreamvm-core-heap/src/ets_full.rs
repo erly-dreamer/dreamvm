@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Complete 4-mode `SPACE_DETACHED` (`0b11`) ETS engine (`Set`, `OrderedSet`, `Bag`,
 //! `DuplicateBag`) backed by `OriginAlloc<Ets>`, supporting `TAG_OVERFLOW` mid-BIF inputs,
 //! iterative `O(1)`-stack structural value hashing (`=:=` vs `==`), atomic `update_element` &

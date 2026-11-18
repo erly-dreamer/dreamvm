@@ -266,6 +266,10 @@ fn line_table_versions_and_corrupted_litt_resilience() {
             .expect("Line chunk present")
             .is_err()
     );
+    assert!(matches!(
+        load_beam_module(&bad_line, &atoms),
+        Err(BeamLoadError::Format(_))
+    ));
 
     // Corrupted LitT chunk (truncated / bad zlib / garbage bytes)
     let bad_litt = replace_chunk_payload(&real, b"LitT", &[0, 0, 0, 16, 0xDE, 0xAD, 0xBE, 0xEF]);
@@ -313,7 +317,17 @@ fn gzip_wrapped_and_obsolete_latin1_atom_beam_diagnostics() {
         parsed_obsolete.atom_encoding(),
         erly_beam_format::AtomEncoding::Latin1Obsolete
     );
-    // Note: load_beam_module currently delegates to ParsedBeam::parse without enforcing
-    // AtomEncoding::Latin1Obsolete rejection; we verify it does not panic regardless.
-    let _ = load_beam_module(&obsolete_beam, &atoms);
+    assert!(matches!(
+        load_beam_module(&obsolete_beam, &atoms),
+        Err(BeamLoadError::ObsoleteAtomTable)
+    ));
+
+    // Valid compiler-style gzip-compressed `.beam` loads cleanly via `MultiGzDecoder`.
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&real).unwrap();
+    let valid_gz = enc.finish().unwrap();
+    assert!(
+        load_beam_module(&valid_gz, &atoms).is_ok(),
+        "valid gzip-compressed .beam must load cleanly"
+    );
 }

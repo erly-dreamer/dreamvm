@@ -32,7 +32,8 @@ use crate::beam_ops::{
     alloc_float_gc, alloc_tuple_gc, check_tagged_tuple, cmp_terms,
     dispatch_mfa_dynamic_with_kernel, dispatch_mfa_with_ic_kernel, eq_arith, eq_exact,
     eval_bif_site_with_kernel, eval_body_binop, eval_body_unop, eval_is_function2, eval_type_test,
-    exec_beam_bs_general, exec_beam_bs_get_binary, exec_beam_bs_get_fast_int, exec_beam_bs_get_pos,
+    exec_beam_bs_create_bin, exec_beam_bs_general, exec_beam_bs_get_binary,
+    exec_beam_bs_get_fast_int, exec_beam_bs_get_pos, exec_beam_bs_init_writable,
     exec_beam_bs_set_pos, exec_beam_bs_start_match, exec_beam_bs_test_tail,
     exec_call_fun_with_kernel, exec_catch_end, exec_get_map_elements, exec_has_map_fields,
     exec_make_fun3, exec_put_map, extract_symbolic_trace, extract_trace_class, raise_beam_error,
@@ -1646,6 +1647,16 @@ pub fn run_turn_with_kernel(
                     Err(out) => return out,
                 }
             }
+            x if x == Opcode::BBsCreateBin as u8 => {
+                match exec_beam_bs_create_bin(env, pc, reds, insn.imm_u32() as usize) {
+                    Ok(next_pc) => pc = next_pc,
+                    Err(out) => return out,
+                }
+            }
+            x if x == Opcode::BBsInitWritable as u8 => match exec_beam_bs_init_writable(env, pc) {
+                Ok(next_pc) => pc = next_pc,
+                Err(out) => return out,
+            },
             x if x == Opcode::BUnimplemented as u8 => {
                 *env.pc = pc as u32;
                 *env.reductions_left = reds;

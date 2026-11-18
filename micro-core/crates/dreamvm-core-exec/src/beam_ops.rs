@@ -9,32 +9,39 @@ static NEXT_LOCAL_REF_ID: AtomicU64 = AtomicU64::new(1);
 use dreamvm_core_actor::{Actor, LocalTimerWheel, TurnOutcome, TurnOutcomeView};
 use dreamvm_core_bif::{BifErr, CoreBifEnv, CoreBifRegistry, RegionOwnerBifExt};
 use dreamvm_core_code::{
-    BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsGeneralOp,
+    BS_START_PC24_NO_FAIL, BS_START_PC24_RESUME, BifIC, BifSiteDesc, BsCreateSegOp, BsGeneralOp,
     CALL_FRAME_BEAM_MARKER, CLOSURE_FLAG_HAS_MOD_ID, CallFrame, CodeModule, CodeServer,
     ExportLookup, FAULT_BAD_BS_MATCH, FAULT_BAD_INSN, FAULT_UNCAUGHT_EXCEPTION, MapOpDesc,
     NO_FAIL_PC, NUM_F_REGS, NUM_X_REGS, Op16, Opcode, Reg16, TypeTestKind,
 };
 use dreamvm_core_heap::RegionOwner;
-use dreamvm_core_heap::binary::sub_bitstring_slice_raw;
+use dreamvm_core_heap::bigint::{
+    bigint_abs, bigint_add, bigint_band, bigint_bnot, bigint_bor, bigint_bsl, bigint_bsr,
+    bigint_bxor, bigint_div, bigint_mul, bigint_neg, bigint_rem, bigint_sub, bigint_to_f64,
+    from_sign_and_limbs, from_u64,
+};
+use dreamvm_core_heap::binary::{alloc_writable_bin_raw, sub_bitstring_slice_raw};
+use dreamvm_core_heap::bs_create::{
+    BsCreateErrKind, BsCreateSeg, MAX_BS_CREATE_BYTES, bs_create_bin_ret,
+};
 use dreamvm_core_heap::bs_match::{
     bs_get_binary_bytes_raw, bs_get_u8_raw, bs_get_u16_be_raw, bs_get_u32_be_raw,
     bs_start_match_raw,
 };
+use dreamvm_core_heap::compare::{beam_cmp_with_atom_table, beam_eq_arith, beam_eq_exact};
 use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
 use dreamvm_core_heap::hamt::{
     alloc_empty_hamt_raw, hamt_get_in_heap, hamt_insert_raw, map_put_raw,
 };
 use dreamvm_core_heap::region::{HeapErr, compute_key_tuple_flags};
-use dreamvm_core_heap::term_cmp::{
-    collect_map_pairs, map_get_general, map_key_cmp, term_cmp_erlang, term_eq_arith, term_eq_exact,
-};
+use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general, map_key_cmp, term_eq_exact};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADARITY, ATOM_BADFUN, ATOM_BADKEY, ATOM_BADMAP, ATOM_ERROR,
     ATOM_EXIT, ATOM_EXIT_UPPER, ATOM_FALSE, ATOM_THROW, ATOM_TRUE, ATOM_UNDEF, AtomTable,
-    BrandWord, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
-    TAG_MASK, TAG_SMALL, TAG_TUPLE,
+    BrandWord, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP,
+    HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_REFC_BIN,
+    HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED,
+    TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
 };
 
 use crate::cluster::{KernelTurnCtx, try_eval_kernel_bif};
@@ -103,7 +110,6 @@ pub fn read_reg16(regs: &[RawWord; NUM_X_REGS], saved_words: &[RawWord], reg: Re
 
 pub fn eval_type_test(heap: &RegionOwner, kind: TypeTestKind, val: RawWord) -> bool {
     match kind {
-        TypeTestKind::Integer => val.as_small().is_some(),
         TypeTestKind::Atom => val.is_atom(),
         TypeTestKind::Boolean => {
             val == RawWord::atom(ATOM_TRUE) || val == RawWord::atom(ATOM_FALSE)
@@ -114,14 +120,17 @@ pub fn eval_type_test(heap: &RegionOwner, kind: TypeTestKind, val: RawWord) -> b
         TypeTestKind::List => val.is_nil() || val.tag() == TAG_CONS,
         TypeTestKind::NonemptyList => val.tag() == TAG_CONS,
         TypeTestKind::Tuple => val.0 == EMPTY_TUPLE_RAW || val.tag() == TAG_TUPLE,
-        TypeTestKind::Float
+        TypeTestKind::Integer
+        | TypeTestKind::Float
         | TypeTestKind::Number
         | TypeTestKind::Reference
         | TypeTestKind::Binary
         | TypeTestKind::Bitstr
         | TypeTestKind::Map
         | TypeTestKind::Function => {
-            if kind == TypeTestKind::Number && val.as_small().is_some() {
+            if matches!(kind, TypeTestKind::Integer | TypeTestKind::Number)
+                && val.as_small().is_some()
+            {
                 return true;
             }
             if val.tag() != TAG_BOXED {
@@ -133,7 +142,9 @@ pub fn eval_type_test(heap: &RegionOwner, kind: TypeTestKind, val: RawWord) -> b
                 };
                 let sub = hdr_w.0 & HDR_SUBTAG_MASK;
                 match kind {
-                    TypeTestKind::Float | TypeTestKind::Number => sub == HDR_FLOAT,
+                    TypeTestKind::Integer => sub == HDR_BIG_INT,
+                    TypeTestKind::Float => sub == HDR_FLOAT,
+                    TypeTestKind::Number => sub == HDR_FLOAT || sub == HDR_BIG_INT,
                     TypeTestKind::Reference => sub == HDR_LOCAL_REF,
                     TypeTestKind::Map => sub == HDR_FLATMAP || sub == HDR_HAMT_NODE,
                     TypeTestKind::Function => sub == HDR_CLOSURE,
@@ -297,7 +308,10 @@ pub fn read_num_as_f64(heap: &RegionOwner, w: RawWord) -> Option<f64> {
     if let Some(i) = w.as_small() {
         return Some(i as f64);
     }
-    read_exact_f64(heap, w)
+    heap.with_turn_read(w, |read, bw| {
+        read.as_float(bw).or_else(|| bigint_to_f64(read, bw))
+    })
+    .flatten()
 }
 
 pub fn read_exact_f64(heap: &RegionOwner, w: RawWord) -> Option<f64> {
@@ -307,6 +321,86 @@ pub fn read_exact_f64(heap: &RegionOwner, w: RawWord) -> Option<f64> {
 
 fn read_as_f64(heap: &RegionOwner, w: RawWord) -> Option<f64> {
     read_num_as_f64(heap, w)
+}
+
+#[inline]
+fn is_int_word(heap: &RegionOwner, w: RawWord) -> bool {
+    eval_type_test(heap, TypeTestKind::Integer, w)
+}
+
+#[inline]
+fn system_limit_atom(env: &InterpTurnEnv<'_, '_>) -> u32 {
+    env.atoms
+        .map(|a| a.intern("system_limit"))
+        .unwrap_or(ATOM_BADARG)
+}
+
+fn eval_heap_bigint_op(
+    env: &mut InterpTurnEnv<'_, '_>,
+    f: impl FnOnce(&mut dreamvm_core_heap::HeapMut<'_>) -> Result<RawWord, HeapErr>,
+    bad_atom: u32,
+) -> Result<RawWord, u32> {
+    let sys_lim = system_limit_atom(env);
+    let Some((res, overflow)) = env.heap.with_heap_mut(f) else {
+        return Err(bad_atom);
+    };
+    match res {
+        Ok(mut val) => {
+            if let Some(ov) = overflow {
+                env.saved_words.push(val);
+                gc_turn_roots(env, Some(&ov), 0);
+                val = env.saved_words.pop().unwrap_or(val);
+            }
+            Ok(val)
+        }
+        Err(HeapErr::SystemLimit) => {
+            if let Some(ov) = overflow {
+                gc_turn_roots(env, Some(&ov), 0);
+            }
+            Err(sys_lim)
+        }
+        Err(_) => {
+            if let Some(ov) = overflow {
+                gc_turn_roots(env, Some(&ov), 0);
+            }
+            Err(bad_atom)
+        }
+    }
+}
+
+/// Converts a finite integer-valued IEEE-754 `f64` (`|v| >= 2^60`) into an exact `HDR_BIG_INT`.
+fn alloc_f64_int_bigint(env: &mut InterpTurnEnv<'_, '_>, v: f64) -> Result<RawWord, u32> {
+    if !v.is_finite() {
+        return Err(ATOM_BADARG);
+    }
+    if v == 0.0 {
+        return Ok(RawWord::small(0));
+    }
+    let bits = v.to_bits();
+    let is_neg = (bits >> 63) != 0;
+    let exp = (((bits >> 52) & 0x7FF) as i32) - 1023;
+    if exp < 0 {
+        return Ok(RawWord::small(0));
+    }
+    let mant = (1u64 << 52) | (bits & ((1u64 << 52) - 1));
+    let limbs = if exp <= 52 {
+        vec![mant >> (52 - exp)]
+    } else {
+        let shift = (exp - 52) as usize;
+        let word_off = shift / 64;
+        let bit_off = shift % 64;
+        let mut out = vec![0u64; word_off + 2];
+        out[word_off] = mant << bit_off;
+        if bit_off > 0 {
+            out[word_off + 1] = mant >> (64 - bit_off);
+        }
+        out
+    };
+    eval_heap_bigint_op(
+        env,
+        |h| Ok(from_sign_and_limbs(h, is_neg, &limbs)),
+        ATOM_BADARG,
+    )
 }
 
 /// Evaluates body binary arithmetic (`BAdd`..`BBsr`), returning `Ok(result_word)` or `Err(atom_reason)`.
@@ -319,42 +413,63 @@ pub fn eval_body_binop(
     if ((lhs.0 | rhs.0) & TAG_MASK) == TAG_SMALL {
         let a = lhs.as_small().unwrap_or(0);
         let b = rhs.as_small().unwrap_or(0);
-        return match code {
-            Opcode::BAdd => RawWord::try_from_i64(a.wrapping_add(b)).ok_or(ATOM_BADARITH),
-            Opcode::BSub => RawWord::try_from_i64(a.wrapping_sub(b)).ok_or(ATOM_BADARITH),
+        match code {
+            Opcode::BAdd => {
+                if let Some(w) = RawWord::try_from_i64(a.wrapping_add(b)) {
+                    return Ok(w);
+                }
+            }
+            Opcode::BSub => {
+                if let Some(w) = RawWord::try_from_i64(a.wrapping_sub(b)) {
+                    return Ok(w);
+                }
+            }
             Opcode::BMul => {
                 let prod = (a as i128) * (b as i128);
                 if prod >= (SMALL_MIN as i128) && prod <= (SMALL_MAX as i128) {
-                    Ok(RawWord::small(prod as i64))
-                } else {
-                    Err(ATOM_BADARITH)
+                    return Ok(RawWord::small(prod as i64));
                 }
             }
             Opcode::BDiv => {
                 if b == 0 {
-                    Err(ATOM_BADARITH)
-                } else {
-                    RawWord::try_from_i64(a / b).ok_or(ATOM_BADARITH)
+                    return Err(ATOM_BADARITH);
+                }
+                if let Some(q) = a.checked_div(b).and_then(RawWord::try_from_i64) {
+                    return Ok(q);
                 }
             }
             Opcode::BRem => {
                 if b == 0 {
-                    Err(ATOM_BADARITH)
-                } else {
-                    Ok(RawWord::small(a % b))
+                    return Err(ATOM_BADARITH);
+                }
+                return Ok(RawWord::small(a.wrapping_rem(b)));
+            }
+            Opcode::BBand => return Ok(RawWord(lhs.0 & rhs.0)),
+            Opcode::BBor => return Ok(RawWord(lhs.0 | rhs.0)),
+            Opcode::BBxor => return Ok(RawWord(lhs.0 ^ rhs.0)),
+            Opcode::BBsl => {
+                if let Some(w) = try_eval_small_bsl_fast(a, b) {
+                    return Ok(w);
                 }
             }
-            Opcode::BBand => Ok(RawWord(lhs.0 & rhs.0)),
-            Opcode::BBor => Ok(RawWord(lhs.0 | rhs.0)),
-            Opcode::BBxor => Ok(RawWord(lhs.0 ^ rhs.0)),
-            Opcode::BBsl => eval_small_bsl(a, b),
-            Opcode::BBsr => eval_small_bsr(a, b),
-            _ => Err(ATOM_BADARITH),
-        };
+            Opcode::BBsr => return eval_small_bsr(a, b),
+            _ => return Err(ATOM_BADARITH),
+        }
     }
 
     match code {
         Opcode::BAdd | Opcode::BSub | Opcode::BMul => {
+            if is_int_word(env.heap, lhs) && is_int_word(env.heap, rhs) {
+                return eval_heap_bigint_op(
+                    env,
+                    |h| match code {
+                        Opcode::BAdd => bigint_add(h, lhs, rhs),
+                        Opcode::BSub => bigint_sub(h, lhs, rhs),
+                        _ => bigint_mul(h, lhs, rhs),
+                    },
+                    ATOM_BADARITH,
+                );
+            }
             let (Some(fa), Some(fb)) = (read_as_f64(env.heap, lhs), read_as_f64(env.heap, rhs))
             else {
                 return Err(ATOM_BADARITH);
@@ -369,31 +484,48 @@ pub fn eval_body_binop(
             }
             Ok(alloc_float_gc(env, res))
         }
+        Opcode::BDiv => eval_heap_bigint_op(env, |h| bigint_div(h, lhs, rhs), ATOM_BADARITH),
+        Opcode::BRem => eval_heap_bigint_op(env, |h| bigint_rem(h, lhs, rhs), ATOM_BADARITH),
+        Opcode::BBand => eval_heap_bigint_op(env, |h| bigint_band(h, lhs, rhs), ATOM_BADARITH),
+        Opcode::BBor => eval_heap_bigint_op(env, |h| bigint_bor(h, lhs, rhs), ATOM_BADARITH),
+        Opcode::BBxor => eval_heap_bigint_op(env, |h| bigint_bxor(h, lhs, rhs), ATOM_BADARITH),
+        Opcode::BBsl => eval_heap_bigint_op(env, |h| bigint_bsl(h, lhs, rhs), ATOM_BADARITH),
+        Opcode::BBsr => eval_heap_bigint_op(env, |h| bigint_bsr(h, lhs, rhs), ATOM_BADARITH),
         _ => Err(ATOM_BADARITH),
     }
 }
 
-fn eval_small_bsl(a: i64, shift: i64) -> Result<RawWord, u32> {
-    if shift < 0 {
-        return eval_small_bsr(a, shift.saturating_neg());
-    }
+fn try_eval_small_bsl_fast(a: i64, shift: i64) -> Option<RawWord> {
     if a == 0 || shift == 0 {
-        return Ok(RawWord::small(a));
+        return Some(RawWord::small(a));
+    }
+    if shift < 0 {
+        let rsh = shift.checked_neg()?;
+        if rsh >= 61 {
+            return Some(RawWord::small(if a < 0 { -1 } else { 0 }));
+        }
+        return Some(RawWord::small(a >> (rsh as u32)));
     }
     if shift >= 61 {
-        return Err(ATOM_BADARITH);
+        return None;
     }
     let shifted = (a as i128) << (shift as u32);
     if shifted >= (SMALL_MIN as i128) && shifted <= (SMALL_MAX as i128) {
-        Ok(RawWord::small(shifted as i64))
+        Some(RawWord::small(shifted as i64))
     } else {
-        Err(ATOM_BADARITH)
+        None
     }
 }
 
 fn eval_small_bsr(a: i64, shift: i64) -> Result<RawWord, u32> {
     if shift < 0 {
-        return eval_small_bsl(a, shift.saturating_neg());
+        let Some(lsh) = shift.checked_neg() else {
+            return Err(ATOM_BADARITH);
+        };
+        if let Some(w) = try_eval_small_bsl_fast(a, lsh) {
+            return Ok(w);
+        }
+        return Err(ATOM_BADARITH);
     }
     if shift >= 61 {
         return Ok(RawWord::small(if a < 0 { -1 } else { 0 }));
@@ -408,19 +540,24 @@ pub fn eval_body_unop(
 ) -> Result<RawWord, u32> {
     match code {
         Opcode::BNeg => {
-            if let Some(i) = arg.as_small() {
-                return RawWord::try_from_i64(i.wrapping_neg()).ok_or(ATOM_BADARITH);
+            if let Some(i) = arg.as_small()
+                && let Some(w) = RawWord::try_from_i64(i.wrapping_neg())
+            {
+                return Ok(w);
             }
-            let Some(f) = read_as_f64(env.heap, arg) else {
+            if is_int_word(env.heap, arg) {
+                return eval_heap_bigint_op(env, |h| bigint_neg(h, arg), ATOM_BADARITH);
+            }
+            let Some(f) = read_exact_f64(env.heap, arg) else {
                 return Err(ATOM_BADARITH);
             };
             Ok(alloc_float_gc(env, -f))
         }
         Opcode::BBnot => {
-            let Some(i) = arg.as_small() else {
-                return Err(ATOM_BADARITH);
-            };
-            Ok(RawWord::small(!i))
+            if let Some(i) = arg.as_small() {
+                return Ok(RawWord::small(!i));
+            }
+            eval_heap_bigint_op(env, |h| bigint_bnot(h, arg), ATOM_BADARITH)
         }
         _ => Err(ATOM_BADARITH),
     }
@@ -626,7 +763,7 @@ fn eval_erlang_op_bif(
             Ok(RawWord::direct(TAG_BOXED, SPACE_YOUNG, top))
         }
         ("+", 1) => {
-            if a0.as_small().is_some() || read_as_f64(env.heap, a0).is_some() {
+            if eval_type_test(env.heap, TypeTestKind::Number, a0) {
                 Ok(a0)
             } else {
                 Err(ATOM_BADARITH)
@@ -659,29 +796,33 @@ fn eval_erlang_op_bif(
             Ok(alloc_float_gc(env, q))
         }
         ("abs", 1) => {
-            if let Some(i) = a0.as_small() {
-                return RawWord::try_from_i64(i.wrapping_abs()).ok_or(ATOM_BADARITH);
+            if let Some(i) = a0.as_small()
+                && let Some(w) = RawWord::try_from_i64(i.wrapping_abs())
+            {
+                return Ok(w);
             }
-            let Some(f) = read_as_f64(env.heap, a0) else {
+            if is_int_word(env.heap, a0) {
+                return eval_heap_bigint_op(env, |h| bigint_abs(h, a0), ATOM_BADARG);
+            }
+            let Some(f) = read_exact_f64(env.heap, a0) else {
                 return Err(ATOM_BADARG);
             };
             Ok(alloc_float_gc(env, f.abs()))
         }
         ("float", 1) => {
-            let Some(f) = read_as_f64(env.heap, a0) else {
-                return Err(ATOM_BADARG);
-            };
-            if a0.as_small().is_none() {
-                Ok(a0)
-            } else {
-                Ok(alloc_float_gc(env, f))
-            }
-        }
-        ("trunc", 1) | ("round", 1) | ("floor", 1) | ("ceil", 1) => {
-            if a0.as_small().is_some() {
+            if read_exact_f64(env.heap, a0).is_some() {
                 return Ok(a0);
             }
-            let Some(f) = read_as_f64(env.heap, a0) else {
+            let Some(f) = read_num_as_f64(env.heap, a0) else {
+                return Err(ATOM_BADARG);
+            };
+            Ok(alloc_float_gc(env, f))
+        }
+        ("trunc", 1) | ("round", 1) | ("floor", 1) | ("ceil", 1) => {
+            if is_int_word(env.heap, a0) {
+                return Ok(a0);
+            }
+            let Some(f) = read_exact_f64(env.heap, a0) else {
                 return Err(ATOM_BADARG);
             };
             let v = match f_name {
@@ -697,10 +838,12 @@ fn eval_erlang_op_bif(
                     }
                 }
             };
-            if v < (SMALL_MIN as f64) || v > (SMALL_MAX as f64) {
-                return Err(ATOM_BADARITH);
+            const TWO_POW_60: f64 = 1_152_921_504_606_846_976.0;
+            if v >= (SMALL_MIN as f64) && v < TWO_POW_60 {
+                Ok(RawWord::small(v as i64))
+            } else {
+                alloc_f64_int_bigint(env, v)
             }
-            Ok(RawWord::small(v as i64))
         }
         ("hd", 1) => env
             .heap
@@ -878,7 +1021,7 @@ pub fn eq_exact(heap: &RegionOwner, a: RawWord, b: RawWord) -> bool {
     if !a.is_direct_ptr() || !b.is_direct_ptr() {
         return false;
     }
-    heap.with_turn_read(RawWord::nil(), |read, _| term_eq_exact(read, a, b))
+    heap.with_turn_read(RawWord::nil(), |read, _| beam_eq_exact(*read, a, b))
         .unwrap_or(false)
 }
 
@@ -886,7 +1029,7 @@ pub fn eq_arith(heap: &RegionOwner, a: RawWord, b: RawWord) -> bool {
     if a == b {
         return true;
     }
-    heap.with_turn_read(RawWord::nil(), |read, _| term_eq_arith(read, a, b))
+    heap.with_turn_read(RawWord::nil(), |read, _| beam_eq_arith(*read, a, b))
         .unwrap_or(false)
 }
 
@@ -899,8 +1042,10 @@ pub fn cmp_terms(
     if ((a.0 | b.0) & TAG_MASK) == TAG_SMALL {
         return (a.0 as i64).cmp(&(b.0 as i64));
     }
-    heap.with_turn_read(RawWord::nil(), |read, _| term_cmp_erlang(read, atoms, a, b))
-        .unwrap_or(Ordering::Equal)
+    heap.with_turn_read(RawWord::nil(), |read, _| {
+        beam_cmp_with_atom_table(*read, atoms, a, b, false)
+    })
+    .unwrap_or(Ordering::Equal)
 }
 
 fn eval_list_length(heap: &RegionOwner, list: RawWord) -> Option<RawWord> {
@@ -2296,7 +2441,22 @@ pub fn exec_beam_bs_general(
                 return Ok(pc + 1);
             }
             if nbits > 60 {
-                return Err(TurnOutcome::fault(FAULT_BAD_BS_MATCH));
+                let dst_reg = *dst;
+                let is_signed = *signed;
+                let is_little = *little;
+                let Some(val_w) = extract_wide_int_word(
+                    env,
+                    orig,
+                    bit_off as usize,
+                    nbits as usize,
+                    is_signed,
+                    is_little,
+                ) else {
+                    return Ok(fail_pc as usize);
+                };
+                let _ = write_mctx_bit_offset(env.heap, mctx, bit_off + nbits);
+                write_reg16(env.regs, env.saved_words, dst_reg, val_w);
+                return Ok(pc + 1);
             }
             let Some(raw_bits) = read_n_bits(env.heap, orig, bit_off as usize, nbits as usize)
             else {
@@ -2421,6 +2581,320 @@ fn read_n_bits(heap: &RegionOwner, orig: RawWord, bit_pos: usize, bit_count: usi
         }
     })
     .flatten()
+}
+
+fn extract_wide_int_word(
+    env: &mut InterpTurnEnv<'_, '_>,
+    orig: RawWord,
+    bit_pos: usize,
+    nbits: usize,
+    signed: bool,
+    little: bool,
+) -> Option<RawWord> {
+    let mut raw_bytes = vec![0u8; nbits.div_ceil(8)];
+    let total_bytes = raw_bytes.len();
+    let rem_bits = nbits & 7;
+    if little && rem_bits == 0 {
+        for (i, slot) in raw_bytes.iter_mut().enumerate() {
+            *slot = read_n_bits(env.heap, orig, bit_pos + i * 8, 8)? as u8;
+        }
+    } else if !little {
+        let mut cursor = bit_pos;
+        if rem_bits != 0 {
+            raw_bytes[total_bytes - 1] = read_n_bits(env.heap, orig, cursor, rem_bits)? as u8;
+            cursor += rem_bits;
+            for b_idx in (0..total_bytes - 1).rev() {
+                raw_bytes[b_idx] = read_n_bits(env.heap, orig, cursor, 8)? as u8;
+                cursor += 8;
+            }
+        } else {
+            for b_idx in (0..total_bytes).rev() {
+                raw_bytes[b_idx] = read_n_bits(env.heap, orig, cursor, 8)? as u8;
+                cursor += 8;
+            }
+        }
+    } else {
+        for (i, slot) in raw_bytes.iter_mut().enumerate().take(total_bytes - 1) {
+            *slot = read_n_bits(env.heap, orig, bit_pos + i * 8, 8)? as u8;
+        }
+        raw_bytes[total_bytes - 1] =
+            read_n_bits(env.heap, orig, bit_pos + (total_bytes - 1) * 8, rem_bits)? as u8;
+    }
+
+    let sign_bit_mask = if rem_bits == 0 {
+        0x80u8
+    } else {
+        1u8 << (rem_bits - 1)
+    };
+    let is_neg = signed && (raw_bytes[total_bytes - 1] & sign_bit_mask) != 0;
+    if is_neg {
+        let top_mask = if rem_bits == 0 {
+            0xFFu8
+        } else {
+            (1u8 << rem_bits) - 1
+        };
+        let mut carry = 1u16;
+        for (i, b) in raw_bytes.iter_mut().enumerate() {
+            let inv = if i + 1 == total_bytes {
+                (!*b) & top_mask
+            } else {
+                !*b
+            };
+            let sum = (inv as u16) + carry;
+            *b = sum as u8;
+            carry = sum >> 8;
+        }
+        if carry != 0 {
+            raw_bytes.push(carry as u8);
+        }
+    }
+
+    let (chunks, rem) = raw_bytes.as_chunks::<8>();
+    let mut limbs = Vec::with_capacity(chunks.len() + usize::from(!rem.is_empty()));
+    for c in chunks {
+        limbs.push(u64::from_le_bytes(*c));
+    }
+    if !rem.is_empty() {
+        let mut buf = [0u8; 8];
+        buf[..rem.len()].copy_from_slice(rem);
+        limbs.push(u64::from_le_bytes(buf));
+    }
+    eval_heap_bigint_op(
+        env,
+        |h| Ok(from_sign_and_limbs(h, is_neg, &limbs)),
+        ATOM_BADARG,
+    )
+    .ok()
+}
+
+pub fn exec_beam_bs_init_writable(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+) -> Result<usize, TurnOutcome> {
+    let hint_w = env.regs[0];
+    let cap = match hint_w.as_small() {
+        Some(n) if (0..=MAX_BS_CREATE_BYTES as i64).contains(&n) => (n as usize).max(256),
+        _ => 256,
+    };
+    let Some((mut bin_w, ov)) = env
+        .heap
+        .with_heap_mut(|h| alloc_writable_bin_raw(h, &[], cap))
+    else {
+        return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+    };
+    if let Some(ov_ref) = ov {
+        env.saved_words.push(bin_w);
+        gc_turn_roots(env, Some(&ov_ref), 0);
+        bin_w = env.saved_words.pop().unwrap_or(bin_w);
+    }
+    env.regs[0] = bin_w;
+    Ok(pc + 1)
+}
+
+pub fn exec_beam_bs_create_bin(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    desc_idx: usize,
+) -> Result<usize, TurnOutcome> {
+    let Some(desc) = env.module.bs_creates.get(desc_idx) else {
+        return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+    };
+    let fail_pc = desc.fail_pc;
+    let dst = desc.dst;
+    if desc.alloc_words > 0
+        && env.heap.young_top + (desc.alloc_words as usize) > env.heap.young.len()
+    {
+        gc_turn_roots(env, None, desc.alloc_words as usize);
+        let Some(re_desc) = env.module.bs_creates.get(desc_idx) else {
+            return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+        };
+        return finish_bs_create_bin(env, pc, reds, fail_pc, dst, &re_desc.segs);
+    }
+    finish_bs_create_bin(env, pc, reds, fail_pc, dst, &desc.segs)
+}
+
+fn finish_bs_create_bin(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    reds: u32,
+    fail_pc: u32,
+    dst: Reg16,
+    seg_ops: &[BsCreateSegOp],
+) -> Result<usize, TurnOutcome> {
+    let mut segs: Vec<BsCreateSeg<'_>> = Vec::with_capacity(seg_ops.len());
+    for op in seg_ops {
+        let resolved = match op {
+            BsCreateSegOp::Integer {
+                seg,
+                flags,
+                unit,
+                size,
+                value,
+            } => BsCreateSeg::Integer {
+                seg: *seg,
+                flags: *flags,
+                unit: *unit,
+                size: read_op16(env.regs, env.saved_words, env.module, *size),
+                value: read_op16(env.regs, env.saved_words, env.module, *value),
+            },
+            BsCreateSegOp::Float {
+                seg,
+                flags,
+                unit,
+                size,
+                value,
+            } => BsCreateSeg::Float {
+                seg: *seg,
+                flags: *flags,
+                unit: *unit,
+                size: read_op16(env.regs, env.saved_words, env.module, *size),
+                value: read_op16(env.regs, env.saved_words, env.module, *value),
+            },
+            BsCreateSegOp::Utf8 { seg, value } => BsCreateSeg::Utf8 {
+                seg: *seg,
+                value: read_op16(env.regs, env.saved_words, env.module, *value),
+            },
+            BsCreateSegOp::Utf16 { seg, flags, value } => BsCreateSeg::Utf16 {
+                seg: *seg,
+                flags: *flags,
+                value: read_op16(env.regs, env.saved_words, env.module, *value),
+            },
+            BsCreateSegOp::Utf32 { seg, flags, value } => BsCreateSeg::Utf32 {
+                seg: *seg,
+                flags: *flags,
+                value: read_op16(env.regs, env.saved_words, env.module, *value),
+            },
+            BsCreateSegOp::Binary {
+                seg,
+                unit,
+                size,
+                value,
+            } => BsCreateSeg::Binary {
+                seg: *seg,
+                unit: *unit,
+                size: size.map(|s| read_op16(env.regs, env.saved_words, env.module, s)),
+                value: read_op16(env.regs, env.saved_words, env.module, *value),
+            },
+            BsCreateSegOp::String { seg, bytes } => BsCreateSeg::String {
+                seg: *seg,
+                bytes: bytes.as_ref(),
+            },
+            BsCreateSegOp::Append {
+                seg,
+                unit,
+                private,
+                value,
+            } => BsCreateSeg::Append {
+                seg: *seg,
+                unit: *unit,
+                private: *private,
+                value: read_op16(env.regs, env.saved_words, env.module, *value),
+            },
+        };
+        segs.push(resolved);
+    }
+
+    let Some((ret, ov)) = env.heap.with_heap_mut(|h| bs_create_bin_ret(h, &segs)) else {
+        return Err(TurnOutcome::fault(FAULT_BAD_INSN));
+    };
+    match ret.into_result() {
+        Ok(mut out_bin) => {
+            if let Some(ov_ref) = ov {
+                env.saved_words.push(out_bin);
+                gc_turn_roots(env, Some(&ov_ref), 0);
+                out_bin = env.saved_words.pop().unwrap_or(out_bin);
+            }
+            write_reg16(env.regs, env.saved_words, dst, out_bin);
+            Ok(pc + 1)
+        }
+        Err(bs_err) => {
+            if let Some(ov_ref) = ov {
+                gc_turn_roots(env, Some(&ov_ref), 0);
+            }
+            if fail_pc != NO_FAIL_PC {
+                Ok(fail_pc as usize)
+            } else {
+                let reason_atom = match bs_err.kind {
+                    BsCreateErrKind::SystemLimit => system_limit_atom(env),
+                    BsCreateErrKind::BadArg => ATOM_BADARG,
+                };
+                let trace = build_bs_create_eep54_trace(env, pc, bs_err.segment_1based);
+                raise_or_unwind(
+                    env,
+                    pc,
+                    reds,
+                    ATOM_ERROR,
+                    RawWord::atom(reason_atom),
+                    Some(trace),
+                )
+            }
+        }
+    }
+}
+
+fn build_bs_create_eep54_trace(
+    env: &mut InterpTurnEnv<'_, '_>,
+    pc: usize,
+    segment_1based: u32,
+) -> RawWord {
+    let _ = from_u64;
+    let base_trace = build_raw_trace_tuple(env, pc, ATOM_ERROR);
+    let Some(atoms) = env.atoms else {
+        return base_trace;
+    };
+    let frames = extract_symbolic_trace(env.heap, base_trace);
+    let head_tail = env
+        .heap
+        .with_turn_read(frames, |read, bw| {
+            let (h, t) = read.as_cons(bw)?;
+            let m = read.tuple_element_1based(h, 1)?.raw();
+            let f = read.tuple_element_1based(h, 2)?.raw();
+            let a = read.tuple_element_1based(h, 3)?.raw();
+            Some((m, f, a, t.raw()))
+        })
+        .flatten();
+    let Some((m, f, a, rest_frames)) = head_tail else {
+        return base_trace;
+    };
+
+    let seg_atom = RawWord::atom(atoms.intern("segment"));
+    let cause_atom = RawWord::atom(atoms.intern("cause"));
+    let module_atom = RawWord::atom(atoms.intern("module"));
+    let erts_err_atom = RawWord::atom(atoms.intern("erl_erts_errors"));
+    let error_info_atom = RawWord::atom(atoms.intern("error_info"));
+
+    env.saved_words.push(rest_frames);
+    let cause_tup = alloc_tuple_gc(env, &[seg_atom, RawWord::small(segment_1based as i64)]);
+    env.saved_words.push(cause_tup);
+    let map_opt = env.heap.with_heap_mut(|h| {
+        let c_val = *env.saved_words.last().unwrap();
+        dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw(
+            h,
+            &[(cause_atom, c_val), (module_atom, erts_err_atom)],
+        )
+    });
+    let _ = env.saved_words.pop();
+    let info_map = match map_opt {
+        Some((Ok(mut m_w), ov)) => {
+            if let Some(ov_ref) = ov {
+                env.saved_words.push(m_w);
+                gc_turn_roots(env, Some(&ov_ref), 0);
+                m_w = env.saved_words.pop().unwrap_or(m_w);
+            }
+            m_w
+        }
+        _ => RawWord::nil(),
+    };
+    let info_tup = alloc_tuple_gc(env, &[error_info_atom, info_map]);
+    let info_list = alloc_cons_gc(env, info_tup, RawWord::nil());
+    let top_frame = alloc_tuple_gc(env, &[m, f, a, info_list]);
+    let rest = env.saved_words.pop().unwrap_or(RawWord::nil());
+    let new_frames = alloc_cons_gc(env, top_frame, rest);
+    alloc_tuple_gc(
+        env,
+        &[RawWord::CATCH_VAL, RawWord::atom(ATOM_ERROR), new_frames],
+    )
 }
 
 /// Result of executing an exported `.beam` function to completion on a standalone `Actor`.

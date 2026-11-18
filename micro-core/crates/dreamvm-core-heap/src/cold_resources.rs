@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! Unified `HDR_COLD_HANDLE` (`0x5D`) resource & magic-ref table (`ColdResourceTable`),
 //! `CR-8` deferred `catch_unwind`-contained `PendingFinalizerQueue` drain with external
 //! `ResourceArc<T>` keep-ref lifecycle tracking, and call-scoped `OriginAlloc<Binary>`

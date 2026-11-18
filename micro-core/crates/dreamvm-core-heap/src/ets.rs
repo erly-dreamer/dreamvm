@@ -542,14 +542,29 @@ fn copy_heap_mut_to_slab_rec(
 
 pub const ETS_TID_REF_FLAG: u64 = 1_u64 << 62;
 
+/// Metadata + handle for a live 4-mode `ets_full::EtsTable` inside [`EtsRegistry`].
+#[derive(Clone)]
+pub struct RegisteredEtsTable {
+    pub id: u32,
+    pub name_atom: u32,
+    pub named_table: bool,
+    pub owner_pid: RawWord,
+    pub table_type: crate::ets_full::EtsTableType,
+    pub protection_atom: u32,
+    pub keypos_1based: usize,
+    pub table: Arc<crate::ets_full::EtsTable>,
+}
+
 struct EtsRegistryInner {
-    tables: Vec<Arc<ShardedEtsSet>, OriginAlloc<Ets>>,
+    tables: Vec<Option<RegisteredEtsTable>, OriginAlloc<Ets>>,
     named: HashMap<u32, u32>,
 }
 
-/// VM-owned ETS table registry accounted under `OriginAlloc<Ets>`.
+/// VM-owned 4-mode ETS table registry (`Set`, `OrderedSet`, `Bag`, `DuplicateBag`)
+/// accounted under `OriginAlloc<Ets>`.
 pub struct EtsRegistry {
     inner: RwLock<EtsRegistryInner>,
+    pub nodes: dreamvm_core_word::NodeIdentityTable,
 }
 
 impl Default for EtsRegistry {
@@ -565,29 +580,63 @@ impl EtsRegistry {
                 tables: Vec::new_in(OriginAlloc::new()),
                 named: HashMap::new(),
             }),
+            nodes: dreamvm_core_word::NodeIdentityTable::new(),
         }
     }
 
-    /// Creates a new `ShardedEtsSet(keypos_1based)`. Returns `Ok(Some(tid_idx))` for anonymous
-    /// tables, `Ok(None)` when registered under `name_atom` (`named_table`), or `Err(BadArg)`
-    /// if `named_table` collides with an existing named table.
+    /// Creates a new `EtsTable(Set, keypos_1based)` with default metadata.
     pub fn create_table(
         &self,
         name_atom: u32,
         named_table: bool,
         keypos_1based: usize,
     ) -> Result<Option<u32>, HeapErr> {
+        self.create_table_full(
+            name_atom,
+            named_table,
+            crate::ets_full::EtsTableType::Set,
+            keypos_1based,
+            RawWord::nil(),
+            0,
+            None,
+        )
+    }
+
+    /// Creates a 4-mode `EtsTable` (`Set`, `OrderedSet`, `Bag`, `DuplicateBag`) with optional
+    /// `AtomTable` UTF-8 ordering for `ordered_set`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_table_full(
+        &self,
+        name_atom: u32,
+        named_table: bool,
+        table_type: crate::ets_full::EtsTableType,
+        keypos_1based: usize,
+        owner_pid: RawWord,
+        protection_atom: u32,
+        atoms: Option<Arc<dreamvm_core_word::AtomTable>>,
+    ) -> Result<Option<u32>, HeapErr> {
         if keypos_1based == 0 {
             return Err(HeapErr::BadArg);
         }
+        let table = Arc::new(match atoms {
+            Some(arc) => crate::ets_full::EtsTable::with_atoms(table_type, keypos_1based, arc)?,
+            None => crate::ets_full::EtsTable::new(table_type, keypos_1based)?,
+        });
         let mut guard = self.inner.write().unwrap();
         if named_table && guard.named.contains_key(&name_atom) {
             return Err(HeapErr::BadArg);
         }
         let idx = guard.tables.len() as u32;
-        guard
-            .tables
-            .push(Arc::new(ShardedEtsSet::new(keypos_1based)));
+        guard.tables.push(Some(RegisteredEtsTable {
+            id: idx,
+            name_atom,
+            named_table,
+            owner_pid,
+            table_type,
+            protection_atom,
+            keypos_1based,
+            table,
+        }));
         if named_table {
             guard.named.insert(name_atom, idx);
             Ok(None)
@@ -596,11 +645,10 @@ impl EtsRegistry {
         }
     }
 
-    pub fn lookup_table(&self, heap: &HeapMut<'_>, tab: RawWord) -> Option<Arc<ShardedEtsSet>> {
-        let guard = self.inner.read().unwrap();
+    fn resolve_idx(guard: &EtsRegistryInner, heap: &HeapMut<'_>, tab: RawWord) -> Option<usize> {
         if let Some(atom_id) = tab.as_atom() {
             let &idx = guard.named.get(&atom_id)?;
-            return guard.tables.get(idx as usize).cloned();
+            return Some(idx as usize);
         }
         let tail = heap.object_tail(tab, TAG_BOXED)?;
         let hdr = tail.first()?.0;
@@ -611,8 +659,38 @@ impl EtsRegistry {
         if (ref_id & ETS_TID_REF_FLAG) == 0 {
             return None;
         }
-        let idx = (ref_id & !ETS_TID_REF_FLAG) as usize;
-        guard.tables.get(idx).cloned()
+        Some((ref_id & !ETS_TID_REF_FLAG) as usize)
+    }
+
+    pub fn lookup_entry(&self, heap: &HeapMut<'_>, tab: RawWord) -> Option<RegisteredEtsTable> {
+        let guard = self.inner.read().unwrap();
+        let idx = Self::resolve_idx(&guard, heap, tab)?;
+        guard.tables.get(idx)?.clone()
+    }
+
+    pub fn lookup_table(
+        &self,
+        heap: &HeapMut<'_>,
+        tab: RawWord,
+    ) -> Option<Arc<crate::ets_full::EtsTable>> {
+        self.lookup_entry(heap, tab).map(|e| e.table)
+    }
+
+    pub fn delete_table(&self, heap: &HeapMut<'_>, tab: RawWord) -> bool {
+        let mut guard = self.inner.write().unwrap();
+        let Some(idx) = Self::resolve_idx(&guard, heap, tab) else {
+            return false;
+        };
+        let Some(slot) = guard.tables.get_mut(idx) else {
+            return false;
+        };
+        let Some(removed) = slot.take() else {
+            return false;
+        };
+        if removed.named_table {
+            guard.named.remove(&removed.name_atom);
+        }
+        true
     }
 }
 

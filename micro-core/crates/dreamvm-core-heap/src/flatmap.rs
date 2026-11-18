@@ -8,9 +8,8 @@
 use core::hint::cold_path;
 
 use dreamvm_core_word::{
-    BrandWord, HDR_FLATMAP, HDR_HAMT_NODE, HDR_KEY_TUPLE, HDR_SUBTAG_MASK,
-    KEY_TUPLE_FLAG_ALL_ATOMS, RawWord, SPACE_LITERAL, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_MASK,
-    TAG_OVERFLOW,
+    BrandWord, HDR_FLATMAP, HDR_HAMT_NODE, HDR_KEY_TUPLE, HDR_SUBTAG_MASK, RawWord, SPACE_LITERAL,
+    SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_MASK, TAG_OVERFLOW,
 };
 
 use crate::region::{HeapErr, HeapMut, TurnRead, compute_key_tuple_flags};
@@ -171,13 +170,7 @@ fn map_get_atom_slow<'a, 'turn>(
     }
     let keys = keys_tail.get(1..1 + arity)?;
     let target = RawWord::atom(key_atom_idx);
-    let flags = ((keys_hdr >> 7) & 0xFF) as u8;
-    let val_idx = if (flags & KEY_TUPLE_FLAG_ALL_ATOMS) != 0 {
-        find_atom_key_fast(keys, target)?
-    } else {
-        keys.binary_search_by(|probe| probe.immediate_key_cmp(target))
-            .ok()?
-    };
+    let val_idx = find_atom_key_fast(keys, target)?;
     if let Some(encoded) = try_encode_ic(keys_word, val_idx) {
         *ic_slot = encoded;
     }
@@ -345,12 +338,16 @@ pub fn flatmap_or_hamt_get_in_heap(
     let Some(keys) = keys_tail.get(1..1 + arity) else {
         return Err(HeapErr::BadMap);
     };
-    let flags = ((keys_hdr.0 >> 7) & 0xFF) as u8;
-    let val_idx = if (flags & KEY_TUPLE_FLAG_ALL_ATOMS) != 0 && target_key.is_atom() {
+    let val_idx = if target_key.is_atom() {
         find_atom_key_fast(keys, target_key).ok_or(HeapErr::BadKey)?
+    } else if (target_key.0 & 0b110) == 0 {
+        keys.iter()
+            .position(|&k| k == target_key)
+            .ok_or(HeapErr::BadKey)?
     } else {
-        keys.binary_search_by(|probe| probe.immediate_key_cmp(target_key))
-            .map_err(|_| HeapErr::BadKey)?
+        keys.iter()
+            .position(|&k| crate::compare::beam_eq_exact_in_heap(heap, k, target_key))
+            .ok_or(HeapErr::BadKey)?
     };
     Ok(map_words[2 + val_idx])
 }
@@ -368,11 +365,11 @@ fn inspect_flatmap_lookup(
     };
     if (hdr_word.0 & HDR_SUBTAG_MASK) != HDR_FLATMAP {
         return Err(HeapErr::BadMap);
-    }
+    };
     let arity = RawWord::header_payload(hdr_word.0);
     if arity > MAX_FLATMAP_ARITY {
         return Err(HeapErr::BadMap);
-    }
+    };
     let Some(map_words) = tail.get(..2 + arity) else {
         return Err(HeapErr::BadMap);
     };
@@ -395,11 +392,16 @@ fn inspect_flatmap_lookup(
         return Err(HeapErr::BadMap);
     };
     let flags = ((keys_hdr.0 >> 7) & 0xFF) as u8;
-    let val_idx = if (flags & KEY_TUPLE_FLAG_ALL_ATOMS) != 0 && target_key.is_atom() {
+    let val_idx = if target_key.is_atom() {
         find_atom_key_fast(keys, target_key).ok_or(HeapErr::BadKey)?
+    } else if (target_key.0 & 0b110) == 0 {
+        keys.iter()
+            .position(|&k| k == target_key)
+            .ok_or(HeapErr::BadKey)?
     } else {
-        keys.binary_search_by(|probe| probe.immediate_key_cmp(target_key))
-            .map_err(|_| HeapErr::BadKey)?
+        keys.iter()
+            .position(|&k| crate::compare::beam_eq_exact_in_heap(heap, k, target_key))
+            .ok_or(HeapErr::BadKey)?
     };
     Ok((flags, keys_word, map_words[2..2 + arity].to_vec(), val_idx))
 }
@@ -407,7 +409,11 @@ fn inspect_flatmap_lookup(
 /// Allocates a sorted `KeyTuple` on `Young` (or `OverflowScratch` if full).
 pub fn alloc_key_tuple_raw(heap: &mut HeapMut<'_>, keys: &[RawWord]) -> (u8, RawWord) {
     let mut sorted = keys.to_vec();
-    sorted.sort_by(|a, b| a.immediate_key_cmp(*b));
+    if sorted.iter().all(|k| (k.0 & 0b110) == 0 && !k.is_atom()) {
+        sorted.sort_by(|a, b| a.immediate_key_cmp(*b));
+    } else {
+        sorted.sort_by(|a, b| crate::compare::beam_cmp_in_heap(heap, *a, *b, true));
+    }
     let flags = compute_key_tuple_flags(&sorted);
     let any_overflow = sorted.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
     let total = 1 + sorted.len();
@@ -433,7 +439,11 @@ pub fn alloc_flatmap_pairs_raw(
         return Err(HeapErr::SystemLimit);
     }
     let mut kv = pairs.to_vec();
-    kv.sort_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
+    if kv.iter().all(|(k, _)| (k.0 & 0b110) == 0 && !k.is_atom()) {
+        kv.sort_by(|(ka, _), (kb, _)| ka.immediate_key_cmp(*kb));
+    } else {
+        kv.sort_by(|(ka, _), (kb, _)| crate::compare::beam_cmp_in_heap(heap, *ka, *kb, true));
+    }
     let keys_raw: Vec<RawWord> = kv.iter().map(|(k, _)| *k).collect();
     let (flags, keys_tuple) = alloc_key_tuple_raw(heap, &keys_raw);
     let vals: Vec<RawWord> = kv.iter().map(|(_, v)| *v).collect();
