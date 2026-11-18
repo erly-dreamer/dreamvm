@@ -23,12 +23,19 @@ use std::time::Duration;
 use dreamvm_core_actor::io_port_driver::{
     ActiveMode, DirectoryIoTrapHost, LocalIoTrapHost, LocalPortEvent, MAX_PORT_BUFFER_BYTES,
     MAX_PORTS, PORT_CMD_FLAG_FORCE, PORT_CMD_FLAG_INET_REPLY, PORT_CMD_FLAG_NOSUSPEND, PortAtomIds,
-    PortCmdResult, PortConfig, PortDriverKind, PortError, PortPacketFormat, PortTable,
-    TcpSocketSimDriver, pack_local_port, unpack_local_port,
+    PortCmdResult, PortConfig, PortDriver, PortDriverKind, PortError, PortPacketFormat, PortTable,
+    SyncWriteOutcome, TcpSocketSimDriver, pack_local_port, unpack_local_port,
 };
-use dreamvm_core_actor::{DetachedTerm, PidSlotDirectory, SignalEnvelope};
+use dreamvm_core_actor::{
+    Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, DetachedTerm, LocalTimerWheel,
+    PidSlotDirectory, SignalEnvelope, SignalFoldResult, alloc_kernel_ref_id,
+    alloc_local_ref_on_owner, fold_signal_into_actor, read_local_ref_id,
+};
 use dreamvm_core_heap::OriginAlloc;
-use dreamvm_core_word::{ATOM_NORMAL, ATOM_OK, RawWord};
+use dreamvm_core_word::{
+    ATOM_DOWN, ATOM_EXIT_UPPER, ATOM_NORMAL, ATOM_OK, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
+    TAG_TUPLE,
+};
 
 fn make_port_atoms() -> PortAtomIds {
     PortAtomIds {
@@ -36,10 +43,11 @@ fn make_port_atoms() -> PortAtomIds {
         tcp: 101,
         data: 102,
         port: 103,
-        down: 5,
+        down: ATOM_DOWN,
         noproc: 104,
         normal: ATOM_NORMAL,
         closed: 105,
+        connected: 107,
         busy_resume: 106,
     }
 }
@@ -215,7 +223,7 @@ fn cr5_rapid_spawn_exit_reuse_isolates_stale_pid_and_port_generations() {
     for cycle in 0..17_000u32 {
         let drv = PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new()));
         let port = table
-            .open_port(0, owner, drv, PortConfig::default())
+            .open_port(0, owner, drv, PortConfig::default(), &host)
             .unwrap();
         let (home, generation, local_id) = unpack_local_port(port).unwrap();
         assert_eq!(home, 0);
@@ -232,9 +240,9 @@ fn cr5_rapid_spawn_exit_reuse_isolates_stale_pid_and_port_generations() {
             );
             assert_eq!(
                 table.connect_owner(stale, owner, watcher, &host),
-                Err(PortError::Closed)
+                Err(PortError::BadArg)
             );
-            assert!(!table.monitor_port(stale, watcher, RawWord::small(cycle as i64), &host));
+            assert!(!table.monitor_port(stale, watcher, u64::from(cycle) + 1, &host));
         }
 
         prev_port = Some(port);
@@ -279,10 +287,12 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
             owner_pid,
             PortDriverKind::TcpSocketSim(Arc::clone(&drv)),
             cfg,
+            &host,
         )
         .unwrap();
 
-    // 1. Uncontended sync fast path (`PENDING_OUTPUT == 0`, `Completed`) -> 0 trap tickets + `{inet_reply, Port, ok}`!
+    // 1. Uncontended sync fast path (`PENDING_OUTPUT == 0`, `Completed`) -> 0 trap tickets +
+    //    auto-`Link` from `open_port` + `{inet_reply, Port, ok}`!
     let res = table
         .port_command(port, owner_pid, b"hello", 0, &host)
         .unwrap();
@@ -292,8 +302,9 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
 
     let mut owner_msgs = Vec::new_in(OriginAlloc::new());
     owner_slot.drain_into(&mut owner_msgs);
-    assert_eq!(owner_msgs.len(), 1);
-    match &owner_msgs[0] {
+    assert_eq!(owner_msgs.len(), 2);
+    assert!(matches!(&owner_msgs[0], SignalEnvelope::Link { from } if *from == port));
+    match &owner_msgs[1] {
         SignalEnvelope::Message {
             payload: DetachedTerm::InlineWords { len: 4, words, .. },
             ..
@@ -386,6 +397,7 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
                 owner_pid,
                 PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new())),
                 PortConfig::default(),
+                &host,
             )
             .unwrap();
         extra_ports.push(p);
@@ -396,9 +408,13 @@ fn io_port_driver_sync_fast_path_wouldblock_nosuspend_force_fifo_and_single_home
             owner_pid,
             PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new())),
             PortConfig::default(),
+            &host,
         ),
         Err(PortError::SystemLimit)
     );
+    owner_msgs.clear();
+    owner_slot.drain_into(&mut owner_msgs);
+    assert_eq!(owner_msgs.len(), 3, "3 extra open_port auto-Link signals");
 
     // 8. Clear `would_block`, drain writable -> verifies FIFO order, `{inet_reply, Port, ok}`,
     //    `busy_waiters` resume, and ONLY owner home (2) + waiter home (3) woken (homes 0 & 1 == 0)!
@@ -486,6 +502,7 @@ fn io_port_driver_active_connect_owner_home0_to_home3_zero_stranded_packets_2000
                 packet_format: PortPacketFormat::TcpPacket,
                 ..PortConfig::default()
             },
+            host.as_ref(),
         )
         .unwrap();
     table
@@ -504,10 +521,16 @@ fn io_port_driver_active_connect_owner_home0_to_home3_zero_stranded_packets_2000
     );
     let mut drained_once = Vec::new_in(OriginAlloc::new());
     s3.drain_into(&mut drained_once);
-    assert_eq!(drained_once.len(), 1);
+    assert_eq!(drained_once.len(), 2);
+    assert!(matches!(&drained_once[0], SignalEnvelope::Link { from } if *from == port_once));
+    assert!(matches!(&drained_once[1], SignalEnvelope::Message { .. }));
     table
         .close_port(port_once, atoms.normal, host.as_ref())
         .unwrap();
+    drained_once.clear();
+    s0.drain_into(&mut drained_once);
+    drained_once.clear();
+    s3.drain_into(&mut drained_once);
 
     // Now run 2,000 concurrent `connect_owner` transfers Home 0 <-> Home 3 racing against
     // active packet pushes (`ActiveMode::True`)!
@@ -524,6 +547,7 @@ fn io_port_driver_active_connect_owner_home0_to_home3_zero_stranded_packets_2000
                 packet_format: PortPacketFormat::TcpPacket,
                 ..PortConfig::default()
             },
+            host.as_ref(),
         )
         .unwrap();
 
@@ -541,7 +565,11 @@ fn io_port_driver_active_connect_owner_home0_to_home3_zero_stranded_packets_2000
             buf.clear();
             s0_c.drain_into(&mut buf);
             if !buf.is_empty() {
-                cnt0.fetch_add(buf.len(), Ordering::AcqRel);
+                let msg_cnt = buf
+                    .iter()
+                    .filter(|e| matches!(e, SignalEnvelope::Message { .. }))
+                    .count();
+                cnt0.fetch_add(msg_cnt, Ordering::AcqRel);
                 continue;
             }
             if stop0.load(Ordering::Acquire) && !s0_c.has_pending_signals() {
@@ -563,7 +591,11 @@ fn io_port_driver_active_connect_owner_home0_to_home3_zero_stranded_packets_2000
             buf.clear();
             s3_c.drain_into(&mut buf);
             if !buf.is_empty() {
-                cnt3.fetch_add(buf.len(), Ordering::AcqRel);
+                let msg_cnt = buf
+                    .iter()
+                    .filter(|e| matches!(e, SignalEnvelope::Message { .. }))
+                    .count();
+                cnt3.fetch_add(msg_cnt, Ordering::AcqRel);
                 continue;
             }
             if stop3.load(Ordering::Acquire) && !s3_c.has_pending_signals() {
@@ -708,30 +740,45 @@ fn io_port_driver_differential_otp29_port_monitor_connect_close_nosuspend() {
                 low_watermark: 512,
                 ..PortConfig::default()
             },
+            &host,
         )
         .unwrap();
-    let r1 = RawWord::small(1001);
+    let r1 = 1001_u64;
     assert!(table.monitor_port(port, me, r1, &host));
     assert_eq!(table.port_info(port).unwrap().connected_owner, me);
 
-    table.connect_owner(port, me, p2, &host).unwrap();
+    table
+        .port_connect_msg(port, me, p2, atoms.connected, &host)
+        .unwrap();
     assert_eq!(table.port_info(port).unwrap().connected_owner, p2);
 
-    table.close_port(port, atoms.normal, &host).unwrap();
+    table
+        .port_close_msg(port, p2, atoms.normal, atoms.closed, &host)
+        .unwrap();
     let evs = host.take_events();
+    assert!(evs.contains(&LocalPortEvent::PortStatus {
+        target_pid: me,
+        port_word: port,
+        status_atom: atoms.connected,
+    }));
+    assert!(evs.contains(&LocalPortEvent::PortStatus {
+        target_pid: p2,
+        port_word: port,
+        status_atom: atoms.closed,
+    }));
     assert!(evs.contains(&LocalPortEvent::PortDown {
         watcher_pid: me,
-        ref_raw: r1,
+        mon_ref_id: r1,
         port_word: port,
         reason_atom: atoms.normal,
     }));
 
-    let r2 = RawWord::small(1002);
+    let r2 = 1002_u64;
     assert!(!table.monitor_port(port, me, r2, &host));
     let evs2 = host.take_events();
     assert!(evs2.contains(&LocalPortEvent::PortDown {
         watcher_pid: me,
-        ref_raw: r2,
+        mon_ref_id: r2,
         port_word: port,
         reason_atom: atoms.noproc,
     }));
@@ -753,6 +800,7 @@ fn io_port_driver_differential_otp29_port_monitor_connect_close_nosuspend() {
                 low_watermark: 512,
                 ..PortConfig::default()
             },
+            &host,
         )
         .unwrap();
     let _ = table
@@ -769,4 +817,497 @@ fn io_port_driver_differential_otp29_port_monitor_connect_close_nosuspend() {
     // Ensure `pack_local_port` preserves all 3 bitfields cleanly.
     let packed = pack_local_port(513, 12_345, 0xCAFE_BABE);
     assert_eq!(unpack_local_port(packed), Some((513, 12_345, 0xCAFE_BABE)));
+}
+
+struct IdleBody;
+
+impl AsyncActorBody for IdleBody {
+    fn poll_turn(&mut self, _ctx: &mut AsyncTurnCtx<'_>) -> AsyncPoll {
+        AsyncPoll::WaitRecv
+    }
+}
+
+struct ReentrantControlDriver {
+    table: Arc<PortTable>,
+    port_cell: std::sync::Mutex<Option<RawWord>>,
+}
+
+impl PortDriver for ReentrantControlDriver {
+    fn driver_name(&self) -> &'static str {
+        "reentrant_custom"
+    }
+
+    fn try_write_now(&self, _data: &[u8]) -> SyncWriteOutcome {
+        SyncWriteOutcome::Completed
+    }
+
+    fn control(&self, command: u32, _data: &[u8]) -> Result<Vec<u8>, u32> {
+        let port = self.port_cell.lock().unwrap().unwrap();
+        // Re-enters `PortTable::port_info` while inside `port_control`: would self-deadlock if
+        // `slot.inner` were still held across `Custom` `control`/`call`!
+        let info = self.table.port_info(port).expect("live port_info");
+        Ok(vec![command as u8, info.links.len() as u8])
+    }
+
+    fn call(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.control(command, data)
+    }
+
+    fn close(&self) {}
+}
+
+fn make_test_actor(pid: RawWord, trap_exit: bool) -> Actor {
+    let mut actor = Actor::new_rust_async(pid, Box::new(IdleBody), 256, 64);
+    actor.hot.trap_exit = trap_exit;
+    actor
+}
+
+fn drain_and_fold_signals(
+    actor: &mut Actor,
+    dir: &PidSlotDirectory,
+    wheel: &mut LocalTimerWheel,
+) -> Option<DetachedTerm> {
+    let (sched, _, slot_idx) = actor.hot.pid.as_pid().unwrap();
+    let slot = dir.shards[sched as usize].slot_arc(slot_idx).unwrap();
+    let mut sigs = Vec::new_in(OriginAlloc::new());
+    slot.drain_into(&mut sigs);
+    for sig in sigs {
+        if let SignalFoldResult::Terminate { reason } =
+            fold_signal_into_actor(actor, sig, dir, wheel)
+        {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn read_tuple_words(actor: &Actor, tup: RawWord) -> Vec<RawWord> {
+    assert_eq!(tup.tag(), TAG_TUPLE);
+    actor
+        .exec
+        .heap
+        .with_turn_read(tup, |read, _| {
+            let s = read.space_slice(tup.0);
+            let idx = tup.ptr_index();
+            let hdr = s[idx].0;
+            assert_eq!(hdr & HDR_SUBTAG_MASK, HDR_TUPLE);
+            let arity = RawWord::header_payload(hdr);
+            s[idx + 1..idx + 1 + arity].to_vec()
+        })
+        .expect("valid tuple on actor heap")
+}
+
+#[test]
+fn io_port_driver_end_to_end_actor_signal_fold_down_ref_flush_links_and_exit_otp29() {
+    let atoms = make_port_atoms();
+    let atom_boom = 200_u32;
+    let dir = PidSlotDirectory::new(2, 10, 11, atoms.noproc);
+    let host = DirectoryIoTrapHost::new(Arc::clone(&dir), atoms);
+    let table = Arc::new(PortTable::new(
+        MAX_PORTS,
+        MAX_PORT_BUFFER_BYTES,
+        atoms.noproc,
+        atoms.closed,
+    ));
+    let mut wheel = LocalTimerWheel::new(0);
+
+    // -------------------------------------------------------------------------
+    // 1. Real boxed `HDR_LOCAL_REF` port `'DOWN'` materialization + `open_port`
+    //    auto-link `'EXIT'` folding on `Actor` (`trap_exit = true`).
+    // -------------------------------------------------------------------------
+    let (_, owner_pid, _) = dir.reserve_pid_on(0);
+    let (_, watcher_pid, _) = dir.reserve_pid_on(1);
+    let mut owner_actor = make_test_actor(owner_pid, true);
+    let mut watcher_actor = make_test_actor(watcher_pid, true);
+
+    let p1 = table
+        .open_port(
+            0,
+            owner_pid,
+            PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new())),
+            PortConfig::default(),
+            &host,
+        )
+        .unwrap();
+    assert!(drain_and_fold_signals(&mut owner_actor, &dir, &mut wheel).is_none());
+    assert_eq!(owner_actor.exec.links.as_slice(), &[p1]);
+    assert_eq!(table.port_info(p1).unwrap().links, vec![owner_pid]);
+
+    let mon_id_1 = alloc_kernel_ref_id();
+    let ref_word_1 = alloc_local_ref_on_owner(&mut watcher_actor.exec.heap, mon_id_1);
+    watcher_actor.hot.young_top = watcher_actor.exec.heap.young_used() as u32;
+    assert!(
+        table
+            .monitor_port_ref(p1, &watcher_actor.exec.heap, watcher_pid, ref_word_1, &host)
+            .unwrap()
+    );
+
+    table.close_port(p1, atom_boom, &host).unwrap();
+
+    // Fold watcher's `PidSlot` -> `DetachedTerm::materialize_into` must materialize a valid
+    // `SPACE_YOUNG` `HDR_LOCAL_REF` inside `{'DOWN', Ref, port, Port, boom}` without panicking!
+    assert!(drain_and_fold_signals(&mut watcher_actor, &dir, &mut wheel).is_none());
+    let down_msg = watcher_actor
+        .exec
+        .mailbox
+        .pop_front(
+            &mut watcher_actor.hot.msg_head,
+            &mut watcher_actor.hot.save_cursor,
+        )
+        .expect("expected port DOWN tuple");
+    let down_elems = read_tuple_words(&watcher_actor, down_msg);
+    assert_eq!(down_elems.len(), 5);
+    assert_eq!(down_elems[0], RawWord::atom(ATOM_DOWN));
+    assert_eq!(
+        read_local_ref_id(&watcher_actor.exec.heap, down_elems[1]),
+        Some(mon_id_1)
+    );
+    assert_eq!(down_elems[2], RawWord::atom(atoms.port));
+    assert_eq!(down_elems[3], p1);
+    assert_eq!(down_elems[4], RawWord::atom(atom_boom));
+
+    // Fold owner's `PidSlot` (`trap_exit = true`) -> removes `p1` from `links` and enqueues
+    // `{'EXIT', p1, boom}`!
+    assert!(drain_and_fold_signals(&mut owner_actor, &dir, &mut wheel).is_none());
+    assert!(owner_actor.exec.links.is_empty());
+    let exit_msg = owner_actor
+        .exec
+        .mailbox
+        .pop_front(
+            &mut owner_actor.hot.msg_head,
+            &mut owner_actor.hot.save_cursor,
+        )
+        .expect("expected linked port EXIT tuple");
+    assert_eq!(
+        read_tuple_words(&owner_actor, exit_msg),
+        vec![RawWord::atom(ATOM_EXIT_UPPER), p1, RawWord::atom(atom_boom)]
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. `demonitor(Ref, [flush])` flushes unread port `'DOWN'` from mailbox!
+    // -------------------------------------------------------------------------
+    let p2 = table
+        .open_port(
+            0,
+            owner_pid,
+            PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new())),
+            PortConfig::default(),
+            &host,
+        )
+        .unwrap();
+    let _ = drain_and_fold_signals(&mut owner_actor, &dir, &mut wheel);
+    let mon_id_2 = alloc_kernel_ref_id();
+    let ref_word_2 = alloc_local_ref_on_owner(&mut watcher_actor.exec.heap, mon_id_2);
+    watcher_actor.hot.young_top = watcher_actor.exec.heap.young_used() as u32;
+    assert!(
+        table
+            .monitor_port_ref(p2, &watcher_actor.exec.heap, watcher_pid, ref_word_2, &host)
+            .unwrap()
+    );
+    table.close_port(p2, atoms.normal, &host).unwrap();
+    let _ = drain_and_fold_signals(&mut owner_actor, &dir, &mut wheel);
+    let _ = owner_actor.exec.mailbox.pop_front(
+        &mut owner_actor.hot.msg_head,
+        &mut owner_actor.hot.save_cursor,
+    );
+
+    assert!(drain_and_fold_signals(&mut watcher_actor, &dir, &mut wheel).is_none());
+    assert!(
+        table
+            .demonitor_port_flush(p2, &mut watcher_actor, ref_word_2, true)
+            .unwrap(),
+        "demonitor([flush]) must flush unread port DOWN tuple"
+    );
+    assert!(
+        watcher_actor
+            .exec
+            .mailbox
+            .pop_front(
+                &mut watcher_actor.hot.msg_head,
+                &mut watcher_actor.hot.save_cursor
+            )
+            .is_none(),
+        "unread port DOWN must be gone after demonitor([flush])"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. `trap_exit = false`: normal port close keeps actor alive; abnormal
+    //    close terminates linked actor; `unlink_port` cancels link exit!
+    // -------------------------------------------------------------------------
+    let (_, worker_pid, _) = dir.reserve_pid_on(1);
+    let mut worker_actor = make_test_actor(worker_pid, false);
+    let p3 = table
+        .open_port(
+            1,
+            worker_pid,
+            PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new())),
+            PortConfig::default(),
+            &host,
+        )
+        .unwrap();
+    assert!(drain_and_fold_signals(&mut worker_actor, &dir, &mut wheel).is_none());
+    table.close_port(p3, ATOM_NORMAL, &host).unwrap();
+    assert!(
+        drain_and_fold_signals(&mut worker_actor, &dir, &mut wheel).is_none(),
+        "normal port exit must not terminate trap_exit=false actor"
+    );
+
+    let p4 = table
+        .open_port(
+            1,
+            worker_pid,
+            PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new())),
+            PortConfig::default(),
+            &host,
+        )
+        .unwrap();
+    assert!(drain_and_fold_signals(&mut worker_actor, &dir, &mut wheel).is_none());
+    table.unlink_port(p4, worker_pid, &host).unwrap();
+    assert!(drain_and_fold_signals(&mut worker_actor, &dir, &mut wheel).is_none());
+    assert!(worker_actor.exec.links.is_empty());
+    table.close_port(p4, atom_boom, &host).unwrap();
+    assert!(
+        drain_and_fold_signals(&mut worker_actor, &dir, &mut wheel).is_none(),
+        "unlinked port abnormal exit must not terminate actor"
+    );
+
+    let p5 = table
+        .open_port(
+            1,
+            worker_pid,
+            PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new())),
+            PortConfig::default(),
+            &host,
+        )
+        .unwrap();
+    assert!(drain_and_fold_signals(&mut worker_actor, &dir, &mut wheel).is_none());
+    table.close_port(p5, atom_boom, &host).unwrap();
+    let term_reason = drain_and_fold_signals(&mut worker_actor, &dir, &mut wheel)
+        .expect("linked abnormal port exit must terminate trap_exit=false actor");
+    assert_eq!(term_reason.as_atom(), Some(atom_boom));
+
+    // -------------------------------------------------------------------------
+    // 4. Dead-port `link_port(dead_port, ...)` delivers `{'EXIT', Port, noproc}`
+    //    when `trap_exit = true` and terminates when `trap_exit = false`!
+    // -------------------------------------------------------------------------
+    assert_eq!(
+        table.link_port(p5, owner_pid, &host),
+        Err(PortError::NoProc)
+    );
+    assert!(drain_and_fold_signals(&mut owner_actor, &dir, &mut wheel).is_none());
+    let dead_link_msg = owner_actor
+        .exec
+        .mailbox
+        .pop_front(
+            &mut owner_actor.hot.msg_head,
+            &mut owner_actor.hot.save_cursor,
+        )
+        .expect("expected {'EXIT', DeadPort, noproc}");
+    assert_eq!(
+        read_tuple_words(&owner_actor, dead_link_msg),
+        vec![
+            RawWord::atom(ATOM_EXIT_UPPER),
+            p5,
+            RawWord::atom(atoms.noproc)
+        ]
+    );
+
+    let (_, worker2_pid, _) = dir.reserve_pid_on(1);
+    let mut worker2_actor = make_test_actor(worker2_pid, false);
+    assert_eq!(
+        table.link_port(p5, worker2_pid, &host),
+        Err(PortError::NoProc)
+    );
+    let noproc_term = drain_and_fold_signals(&mut worker2_actor, &dir, &mut wheel)
+        .expect("dead-port link must terminate non-trapping caller with noproc");
+    assert_eq!(noproc_term.as_atom(), Some(atoms.noproc));
+
+    // -------------------------------------------------------------------------
+    // 5. `on_linked_process_exit`: OTP 29 `erts_deliver_port_exit` parity!
+    //    - Non-owner `normal` exit keeps port alive.
+    //    - Non-owner abnormal `boom` exit closes port with `boom`.
+    //    - Linked `connected_owner` `normal` exit closes port with `normal`.
+    // -------------------------------------------------------------------------
+    let (_, peer_norm_pid, _) = dir.reserve_pid_on(1);
+    let (_, peer_boom_pid, _) = dir.reserve_pid_on(1);
+    let p6 = table
+        .open_port(
+            0,
+            owner_pid,
+            PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new())),
+            PortConfig::default(),
+            &host,
+        )
+        .unwrap();
+    let _ = drain_and_fold_signals(&mut owner_actor, &dir, &mut wheel);
+    table.link_port(p6, peer_norm_pid, &host).unwrap();
+    table.link_port(p6, peer_boom_pid, &host).unwrap();
+    let mon_id_6 = alloc_kernel_ref_id();
+    assert!(table.monitor_port(p6, watcher_pid, mon_id_6, &host));
+
+    // Non-owner `normal` exit -> port stays alive!
+    assert_eq!(
+        table.on_linked_process_exit(peer_norm_pid, ATOM_NORMAL, &host),
+        0
+    );
+    assert!(table.lookup_probe(p6).is_alive());
+
+    // Non-owner `boom` exit -> port closes with `boom`, notifying `owner_pid` and `watcher_pid`!
+    assert_eq!(
+        table.on_linked_process_exit(peer_boom_pid, atom_boom, &host),
+        1
+    );
+    assert!(!table.lookup_probe(p6).is_alive());
+    assert!(drain_and_fold_signals(&mut owner_actor, &dir, &mut wheel).is_none());
+    let p6_exit = owner_actor
+        .exec
+        .mailbox
+        .pop_front(
+            &mut owner_actor.hot.msg_head,
+            &mut owner_actor.hot.save_cursor,
+        )
+        .unwrap();
+    assert_eq!(
+        read_tuple_words(&owner_actor, p6_exit),
+        vec![RawWord::atom(ATOM_EXIT_UPPER), p6, RawWord::atom(atom_boom)]
+    );
+    assert!(drain_and_fold_signals(&mut watcher_actor, &dir, &mut wheel).is_none());
+    let p6_down = watcher_actor
+        .exec
+        .mailbox
+        .pop_front(
+            &mut watcher_actor.hot.msg_head,
+            &mut watcher_actor.hot.save_cursor,
+        )
+        .unwrap();
+    assert_eq!(
+        read_tuple_words(&watcher_actor, p6_down)[4],
+        RawWord::atom(atom_boom)
+    );
+
+    // Linked `connected_owner` `normal` exit -> port closes with `normal`!
+    let (_, temp_owner_pid, _) = dir.reserve_pid_on(0);
+    let p7 = table
+        .open_port(
+            0,
+            temp_owner_pid,
+            PortDriverKind::TcpSocketSim(Arc::new(TcpSocketSimDriver::new())),
+            PortConfig::default(),
+            &host,
+        )
+        .unwrap();
+    assert_eq!(
+        table.on_linked_process_exit(temp_owner_pid, ATOM_NORMAL, &host),
+        1
+    );
+    assert!(!table.lookup_probe(p7).is_alive());
+
+    // -------------------------------------------------------------------------
+    // 6. `MINOR-1..3`: `low_watermark == 0` unbusy, re-entrant `Custom` driver
+    //    lock-release safety, and consistent `PortError::BadArg` on dead port!
+    // -------------------------------------------------------------------------
+    let drv_zero = Arc::new(TcpSocketSimDriver::new());
+    drv_zero.set_would_block(true);
+    let p_zero = table
+        .open_port(
+            0,
+            owner_pid,
+            PortDriverKind::TcpSocketSim(Arc::clone(&drv_zero)),
+            PortConfig {
+                high_watermark: 8,
+                low_watermark: 0,
+                ..PortConfig::default()
+            },
+            &host,
+        )
+        .unwrap();
+    let _ = table
+        .port_command(p_zero, owner_pid, &[b'z'; 16], 0, &host)
+        .unwrap();
+    assert!(table.port_info(p_zero).unwrap().busy);
+    assert_eq!(
+        table
+            .port_command(p_zero, watcher_pid, b"w", 0, &host)
+            .unwrap(),
+        PortCmdResult::BusySuspend
+    );
+    drv_zero.set_would_block(false);
+    assert_eq!(table.on_io_writable(p_zero, &host).unwrap(), 16);
+    assert!(
+        !table.port_info(p_zero).unwrap().busy,
+        "low_watermark == 0 must unbusy when pending_output_bytes drains to 0"
+    );
+    table.close_port(p_zero, ATOM_NORMAL, &host).unwrap();
+
+    // Consistent `PortError::BadArg` across all dead-port operations (`MINOR-3`)
+    assert_eq!(
+        table.close_port(p_zero, ATOM_NORMAL, &host),
+        Err(PortError::BadArg)
+    );
+    assert_eq!(
+        table.connect_owner(p_zero, owner_pid, watcher_pid, &host),
+        Err(PortError::BadArg)
+    );
+    assert_eq!(
+        table.set_active_mode(p_zero, owner_pid, ActiveMode::True, &host),
+        Err(PortError::BadArg)
+    );
+    assert_eq!(
+        table.push_inbound_packet(p_zero, b"x", &host),
+        Err(PortError::BadArg)
+    );
+    assert_eq!(
+        table.recv_passive(p_zero, owner_pid),
+        Err(PortError::BadArg)
+    );
+    assert_eq!(table.port_control(p_zero, 1, b""), Err(PortError::BadArg));
+    assert_eq!(table.port_call(p_zero, 1, b""), Err(PortError::BadArg));
+
+    // Re-entrant `Custom` driver calling `table.port_info` inside `control`/`call` (`MINOR-1`)
+    let custom_drv = Arc::new(ReentrantControlDriver {
+        table: Arc::clone(&table),
+        port_cell: std::sync::Mutex::new(None),
+    });
+    struct CustomForward(Arc<ReentrantControlDriver>);
+    impl PortDriver for CustomForward {
+        fn driver_name(&self) -> &'static str {
+            self.0.driver_name()
+        }
+        fn try_write_now(&self, data: &[u8]) -> SyncWriteOutcome {
+            self.0.try_write_now(data)
+        }
+        fn control(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+            self.0.control(command, data)
+        }
+        fn call(&self, command: u32, data: &[u8]) -> Result<Vec<u8>, u32> {
+            self.0.call(command, data)
+        }
+        fn close(&self) {
+            self.0.close();
+        }
+    }
+    let p_custom = table
+        .open_port(
+            0,
+            owner_pid,
+            PortDriverKind::Custom(Box::new(CustomForward(Arc::clone(&custom_drv)))),
+            PortConfig::default(),
+            &host,
+        )
+        .unwrap();
+    *custom_drv.port_cell.lock().unwrap() = Some(p_custom);
+    assert_eq!(
+        table.port_control(p_custom, 42, b"ok").unwrap(),
+        vec![42, 1]
+    );
+    assert_eq!(table.port_call(p_custom, 7, b"ok").unwrap(), vec![7, 1]);
+    table.close_port(p_custom, ATOM_NORMAL, &host).unwrap();
+
+    dir.release_pid(owner_pid);
+    dir.release_pid(watcher_pid);
+    dir.release_pid(worker_pid);
+    dir.release_pid(worker2_pid);
+    dir.release_pid(peer_norm_pid);
+    dir.release_pid(peer_boom_pid);
+    dir.release_pid(temp_owner_pid);
 }
