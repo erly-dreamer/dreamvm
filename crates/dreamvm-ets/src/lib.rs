@@ -25,6 +25,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod core_rehost;
+
 mod selected_ordered_store;
 #[cfg(feature = "ordered-slot-rank")]
 #[doc(hidden)]
