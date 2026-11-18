@@ -5896,3 +5896,64 @@ fn elixir_startup_cohort_exists_in_the_embedded_runtime() {
         );
     }
 }
+
+#[test]
+fn elixir_cli_startup_requires_local_target_and_default_paths() {
+    if [
+        "ELIXIR_ERL_OPTIONS",
+        "ERL_AFLAGS",
+        "ERL_FLAGS",
+        "ERL_ZFLAGS",
+        "ERL_LIBS",
+    ]
+    .into_iter()
+    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        return;
+    }
+    let args = |items: &[&str]| {
+        items
+            .iter()
+            .map(|item| (*item).to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    assert!(super::elixir_cli_startup_eligible(
+        "elixir",
+        &args(&["-e", "1 + 1"])
+    ));
+    assert!(super::elixir_cli_startup_eligible(
+        "elixir",
+        &args(&["script.exs", "-pa", "script_arg_only"])
+    ));
+    assert!(!super::elixir_cli_startup_eligible("elixir", &args(&[])));
+    assert!(!super::elixir_cli_startup_eligible(
+        "elixir",
+        &args(&["--sname", "node", "--no-halt"])
+    ));
+    assert!(!super::elixir_cli_startup_eligible(
+        "elixir",
+        &args(&["--rpc-eval", "node@host", "1 + 1"])
+    ));
+    assert!(!super::elixir_cli_startup_eligible(
+        "elixir",
+        &args(&["-pa", "ebin", "-e", "1 + 1"])
+    ));
+    assert!(super::elixir_cli_startup_eligible("iex", &args(&[])));
+    assert!(!super::elixir_cli_startup_eligible(
+        "iex",
+        &args(&["--remsh", "node@host"])
+    ));
+    assert!(super::elixir_cli_startup_eligible(
+        "elixirc",
+        &args(&["-o", "out", "foo.ex"])
+    ));
+    assert!(!super::elixir_cli_startup_eligible(
+        "elixirc",
+        &args(&["-o", "out", "-pa", "ebin", "foo.ex"])
+    ));
+    assert!(super::elixir_cli_startup_eligible(
+        "mix",
+        &args(&["compile"])
+    ));
+}

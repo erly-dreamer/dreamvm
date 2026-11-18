@@ -1028,16 +1028,19 @@ impl CodePath {
     /// Because `erl_prim_loader` resolves archives transparently, every source
     /// this code path can serve counts: real directories, `.ez` archive
     /// interiors, registered embedded archives, and the escript primary
-    /// archive.
+    /// archive. Registered embedded roots remain virtual namespaces and never
+    /// fall back to host directories under the same prefix.
     pub fn is_valid_path_entry(&self, dir: &Path) -> bool {
-        dir.is_dir()
-            || ez_archive::archive_dir_exists(&self.archives, dir)
-            || self.embedded_archives().any(|archive| {
+        if self.embedded_owns(dir) {
+            return self.embedded_archives().any(|archive| {
                 matches!(
                     archive.metadata(dir),
                     Some(metadata) if metadata.file_type == crate::EmbeddedFileType::Directory
                 )
-            })
+            });
+        }
+        dir.is_dir()
+            || ez_archive::archive_dir_exists(&self.archives, dir)
             || self.primary_archive_dir_exists(dir)
     }
 
@@ -2634,6 +2637,27 @@ mod tests {
         path.add_embedded_archive(embedded);
         assert!(path.is_valid_path_entry(&virtual_ebin));
         assert!(!path.is_valid_path_entry(&PathBuf::from("/embedded/otp/lib/absent")));
+    }
+
+    #[test]
+    fn is_valid_path_entry_keeps_embedded_prefixes_isolated_from_host_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shadowed_root = tmp.path().join("embedded_shadow");
+        let host_only_ebin = shadowed_root.join("lib/absent-1.0/ebin");
+        fs::create_dir_all(&host_only_ebin).unwrap();
+
+        let embedded = crate::EmbeddedArchive::from_zip_bytes(
+            make_zip_with_files(&[("lib/kernel-9.2/ebin/kernel.beam", b"BEAM")]),
+            shadowed_root.to_str().unwrap(),
+        );
+        let mut path = CodePath::new();
+        path.add_embedded_archive(embedded);
+
+        assert!(path.is_valid_path_entry(&shadowed_root.join("lib/kernel-9.2/ebin")));
+        assert!(
+            !path.is_valid_path_entry(&host_only_ebin),
+            "host directories under an owned embedded prefix must not validate as servable entries"
+        );
     }
 
     #[test]

@@ -26,8 +26,11 @@ share the existing bounded batch workers and resolve the current CodePath in
 its exact order. The cohort contains normal startup demands, rather than
 additional library, inspection or compiler-definition modules. The complete
 Elixir-owned loaded-module sets after a minimal evaluation and a hello
-evaluation match pinned OTP. Expression-dependent candidates keep portable
-preparation but activate on demand; later library demands retain lazy loading.
+evaluation match pinned OTP. Sibling-application modules whose code paths are
+installed by `elixir:start/2` and expression-dependent candidates keep portable
+preparation while activating after application path setup or on demand; later
+library demands and non-evaluating CLI invocations such as `--rpc-eval`,
+`--remsh`, or bare `--no-halt` retain lazy loading.
 These are ordinary code loads, so they create no boot-script
 `init:fetch_loaded/0` notices. Customized launch paths retain ordinary lazy activation. This includes
 plain `-pa` and `-pz`, emulator options, environment-supplied options and paths,

@@ -586,24 +586,73 @@ pub(crate) fn run_with_bundle_and_launch_state_and_native_text_plan(
     }
 }
 
-/// Classify user-authored paths before a language launcher adds its prefix.
+/// Classify user-authored paths and local execution targets before a language
+/// launcher adds its standard-library prefix.
 pub(crate) fn elixir_cli_startup_eligible(tool: &str, user_args: &[String]) -> bool {
-    matches!(tool, "elixir" | "elixirc" | "iex" | "mix")
-        && !user_args.iter().any(|flag| {
-            matches!(
-                flag.as_str(),
-                "-pa" | "-pz" | "--erl" | "--vm-args" | "--boot" | "--erl-config"
-            )
-        })
-        && [
-            "ELIXIR_ERL_OPTIONS",
-            "ERL_AFLAGS",
-            "ERL_FLAGS",
-            "ERL_ZFLAGS",
-            "ERL_LIBS",
-        ]
-        .into_iter()
-        .all(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()))
+    if !matches!(tool, "elixir" | "elixirc" | "iex" | "mix") {
+        return false;
+    }
+    if [
+        "ELIXIR_ERL_OPTIONS",
+        "ERL_AFLAGS",
+        "ERL_FLAGS",
+        "ERL_ZFLAGS",
+        "ERL_LIBS",
+    ]
+    .into_iter()
+    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        return false;
+    }
+    if tool == "mix" {
+        return true;
+    }
+    if tool == "elixirc"
+        && user_args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .any(|arg| matches!(arg.as_str(), "-pa" | "-pz"))
+    {
+        return false;
+    }
+
+    let mut has_local_target = matches!(tool, "elixirc" | "iex");
+    let mut i = 0;
+    while i < user_args.len() {
+        let tok = user_args[i].as_str();
+        let Some((_class, arity)) = erlexec::elixir_cli_flag_class(tok) else {
+            if matches!(tok, "--version" | "--help" | "-h") {
+                return false;
+            }
+            if tok == "--" {
+                if user_args.get(i + 1).is_some() {
+                    has_local_target = true;
+                }
+            } else {
+                has_local_target = true;
+            }
+            break;
+        };
+        if matches!(
+            tok,
+            "-pa"
+                | "-pz"
+                | "--erl"
+                | "--vm-args"
+                | "--boot"
+                | "--erl-config"
+                | "--rpc-eval"
+                | "--remsh"
+                | "-v"
+        ) {
+            return false;
+        }
+        if matches!(tok, "+elixirc" | "+iex" | "-e" | "--eval" | "-r" | "-pr") {
+            has_local_target = true;
+        }
+        i += 1 + (arity - 1).min(user_args.len().saturating_sub(i + 1));
+    }
+    has_local_target
 }
 
 /// Prepare daemon arguments and launch state for an `erl` tool or subcommand invocation.

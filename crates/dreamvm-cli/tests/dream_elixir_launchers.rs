@@ -830,3 +830,48 @@ fn elixir_cli_startup_module_availability_matches_otp() {
 fn elixir_cli_minimal_module_availability_matches_otp() {
     compare_elixir_startup_modules(":erlang.display(:lists.sort(:erlang.loaded()))", "");
 }
+
+#[cfg(unix)]
+#[test]
+fn elixir_cli_resolves_logger_and_stdlib_from_dream_elixir_root() {
+    let (Some(otp_root), Some(elixir_root)) = (support::otp_root(), support::elixir_root()) else {
+        return;
+    };
+    let expression =
+        "IO.puts(List.to_string(:code.which(Enum))); IO.puts(List.to_string(:code.which(Logger)))";
+    let mut oracle = std::process::Command::new(elixir_root.join("bin/elixir"));
+    oracle.args(["-e", expression]);
+    let mut candidate = std::process::Command::new(assert_cmd::cargo::cargo_bin("dreamvm"));
+    candidate
+        .args(["elixir", "-e", expression])
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAM_ELIXIR_ROOT", &elixir_root)
+        .env("DREAM_LOG", "warn");
+    for name in [
+        "ELIXIR_ERL_OPTIONS",
+        "ERL_AFLAGS",
+        "ERL_FLAGS",
+        "ERL_ZFLAGS",
+        "ERL_LIBS",
+    ] {
+        candidate.env_remove(name);
+        oracle.env_remove(name);
+    }
+    let oracle = command_output_with_timeout(
+        oracle,
+        std::time::Duration::from_secs(30),
+        "Elixir code.which(Enum/Logger) oracle",
+    );
+    let candidate = command_output_with_timeout(
+        candidate,
+        std::time::Duration::from_secs(45),
+        "Elixir code.which(Enum/Logger) candidate",
+    );
+    assert!(oracle.status.success(), "oracle: {}", oracle.stderr);
+    assert!(
+        candidate.status.success(),
+        "candidate: {}",
+        candidate.stderr
+    );
+    assert_eq!(candidate.stdout, oracle.stdout);
+}

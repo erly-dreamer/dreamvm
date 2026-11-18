@@ -833,12 +833,19 @@ pub(super) fn activate_elixir_cli_cohort(
 
     let modules = dreamvm_sched::ELIXIR_STARTUP_PREWARM_COHORT
         .iter()
-        // These portable candidates depend on the expression. Preparing their
-        // bytes is invisible, but loading them before demand changes loaded/0.
+        // Expression-dependent and sibling-application candidates stay warm in
+        // source-keyed preparation without loading before `elixir:start/2`
+        // installs sibling application paths or the expression demands them.
         .filter(|name| {
             !matches!(
                 **name,
-                "Elixir.IO" | "elixir_aliases" | "elixir_interpolation"
+                "Elixir.IO"
+                    | "Elixir.Logger"
+                    | "Elixir.Logger.App"
+                    | "Elixir.Logger.Formatter"
+                    | "Elixir.Logger.Utils"
+                    | "elixir_aliases"
+                    | "elixir_interpolation"
             )
         })
         .map(|name| Term::Atom(Atom::from_utf8(name.as_bytes()).expect("static module atom")))
