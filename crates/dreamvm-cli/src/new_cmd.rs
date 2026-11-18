@@ -283,7 +283,7 @@ fn cargo_toml(name: &str) -> String {
          name = \"{name}\"\n\
          version = \"0.1.0\"\n\
          edition = \"2024\"\n\
-         rust-version = \"1.85\"\n\
+         rust-version = \"1.100\"\n\
          publish = false\n\
          \n\
          [dependencies]\n\
@@ -404,7 +404,7 @@ fn native_cargo(name: &str) -> String {
          name = \"{name}-native\"\n\
          version = \"0.1.0\"\n\
          edition = \"2024\"\n\
-         rust-version = \"1.85\"\n\
+         rust-version = \"1.100\"\n\
          publish = false\n\
          \n\
          # `dreamvm build` injects a [patch.crates-io] pointing this at the SDK\n\

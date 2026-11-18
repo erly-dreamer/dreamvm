@@ -133,13 +133,10 @@ impl Hasher for MapKeyHasher64 {
 
     fn write(&mut self, bytes: &[u8]) {
         self.bytes = self.bytes.wrapping_add(bytes.len() as u64);
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            self.mix_word(u64::from_le_bytes(
-                chunk.try_into().expect("chunks_exact yields eight bytes"),
-            ));
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix_word(u64::from_le_bytes(chunk));
         }
-        let remainder = chunks.remainder();
         if !remainder.is_empty() {
             let mut tail = [0_u8; 8];
             tail[..remainder.len()].copy_from_slice(remainder);

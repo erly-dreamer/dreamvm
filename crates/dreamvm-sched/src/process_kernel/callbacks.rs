@@ -2895,10 +2895,7 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         let Some(RegName::Pid(target)) = self.state.whereis_name(name) else {
             return false;
         };
-        if Self::monitor(self, observer, &target, monitor_ref, Some(name.clone())).is_none() {
-            return false;
-        }
-        true
+        Self::monitor(self, observer, &target, monitor_ref, Some(name.clone())).is_some()
     }
 }
 

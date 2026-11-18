@@ -574,6 +574,8 @@ impl LocalCluster {
     /// [`LocalClusterMemberError::UnknownMember`] for an unknown name and
     /// [`LocalClusterMemberError::AlreadyDown`] for a member that is not
     /// currently running.
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     pub async fn kill(&mut self, name: &NodeName) -> Result<(), LocalClusterMemberError> {
         let (vm, _control) = self.take_member_vm(name)?;
         let _ = vm.stop().await;
@@ -695,6 +697,8 @@ impl LocalCluster {
     /// [`LocalClusterMemberError::UnknownMember`] / `MemberDown` when an
     /// endpoint is not a running member, and `LinkControl` when the
     /// distribution-control lane times out or has stopped.
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     pub async fn sever(
         &mut self,
         a: &NodeName,
@@ -723,6 +727,8 @@ impl LocalCluster {
     /// # Errors
     ///
     /// As [`Self::sever`], for the first pair that fails.
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     pub async fn partition(
         &mut self,
         group_a: &[NodeName],
@@ -789,6 +795,8 @@ impl LocalCluster {
     ///
     /// [`LocalClusterMemberError::UnknownMember`] / `MemberDown` when `to` is not
     /// running, or `LinkControl` when its control lane fails.
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     pub async fn drop_messages(
         &self,
         from: &NodeName,
@@ -805,6 +813,8 @@ impl LocalCluster {
     /// # Errors
     ///
     /// As [`Self::drop_messages`].
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     pub async fn duplicate_messages(
         &self,
         from: &NodeName,
@@ -828,6 +838,8 @@ impl LocalCluster {
     /// # Errors
     ///
     /// As [`Self::drop_messages`].
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     pub async fn reorder_messages(
         &self,
         from: &NodeName,
@@ -850,6 +862,8 @@ impl LocalCluster {
     /// # Errors
     ///
     /// As [`Self::drop_messages`].
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     pub async fn clear_link_fault(
         &self,
         from: &NodeName,
@@ -858,6 +872,8 @@ impl LocalCluster {
         self.install_link_fault(from, to, None).await
     }
 
+    // Preserve the exact typed boot/source failure without allocating to report it.
+    #[allow(clippy::result_large_err)]
     async fn install_link_fault(
         &self,
         from: &NodeName,
@@ -1104,9 +1120,9 @@ fn restart_member_blocking(
 fn connect_full_mesh(
     members: &[(NodeName, DistributionControl)],
 ) -> Result<(), LocalClusterStartError> {
-    for from in 0..members.len() {
-        for to in (from + 1)..members.len() {
-            connect_edge(&members[from], &members[to].0)?;
+    for (from_idx, from) in members.iter().enumerate() {
+        for (to_name, _) in &members[(from_idx + 1)..] {
+            connect_edge(from, to_name)?;
         }
     }
     Ok(())

@@ -14,5 +14,5 @@ note: method defined here
 help: did you mean
   |
 7 -     let _ = directory.claim_resident_close(pid, generation);
-7 +     let _ = directory.claim_resident_close(/* dreamvm_process::ResidentGenerationClaim */, pid);
+7 +     let _ = directory.claim_resident_close(/* ResidentGenerationClaim */, pid);
   |

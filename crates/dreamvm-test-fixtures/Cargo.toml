@@ -2,6 +2,7 @@
 name = "dreamvm-test-fixtures"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 description = "Committed .beam fixtures and source-of-truth fixture programs for differential testing"

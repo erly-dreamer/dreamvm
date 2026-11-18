@@ -1,8 +1,8 @@
-error[E0599]: no function or associated item named `beam` found for struct `dreamvm_host_runtime::Child` in the current scope
+error[E0599]: no associated function or constant named `beam` found for struct `dreamvm_host_runtime::Child` in the current scope
  --> tests/ui/supervisor_spec/beam_child.rs:9:20
   |
 9 |     let _ = Child::beam(
-  |                    ^^^^ function or associated item not found in `dreamvm_host_runtime::Child`
+  |                    ^^^^ associated function or constant not found in `dreamvm_host_runtime::Child`
   |
 note: if you're trying to build a new `dreamvm_host_runtime::Child` consider using one of the following associated functions:
       dreamvm_host_runtime::Child::service

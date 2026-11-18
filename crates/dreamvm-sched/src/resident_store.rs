@@ -1006,10 +1006,13 @@ impl ResidentExecution {
     /// have no interpreter execution to dispatch and cannot enter a lane.
     fn may_enter_run_lane(&self) -> bool {
         #[cfg(feature = "beam")]
-        if matches!(self, Self::Active(ActiveExecution::Beam(_))) {
-            return true;
+        {
+            matches!(self, Self::Active(ActiveExecution::Beam(_)))
         }
-        false
+        #[cfg(not(feature = "beam"))]
+        {
+            false
+        }
     }
 
     fn priority_value(priority: ProcessPriority) -> QueuePriority {
@@ -1153,11 +1156,7 @@ impl RequiredInboxPrefix {
 
     #[cfg(feature = "beam")]
     pub(crate) fn is_ready(self) -> bool {
-        #[cfg(any(feature = "beam", test))]
-        if matches!(self, Self::Ready(_)) {
-            return true;
-        }
-        false
+        matches!(self, Self::Ready(_))
     }
 
     #[cfg(feature = "beam")]
@@ -5477,10 +5476,7 @@ impl ResidentStore {
         ) else {
             return false;
         };
-        if !seat.install().try_publish(&mut publication) {
-            return false;
-        }
-        true
+        seat.install().try_publish(&mut publication)
     }
 
     fn prepare_seat_inner(

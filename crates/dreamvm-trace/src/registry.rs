@@ -783,12 +783,12 @@ impl SelectedTraceSessionIdentity {
     /// Returns exhaustion when either nonwrapping identity counter is full.
     pub fn mint(name: Atom) -> Result<Self, SelectedTraceSessionIdentityExhausted> {
         let id = NEXT_SELECTED_SESSION_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
             })
             .map_err(|_| SelectedTraceSessionIdentityExhausted)?;
         let weak_id = NEXT_SELECTED_WEAK_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
                 next.checked_add(1)
             })
             .map_err(|_| SelectedTraceSessionIdentityExhausted)?;

@@ -1512,7 +1512,7 @@ fn cbc_enc_with<C: BlockEncrypt + KeyInit>(
 ) -> Result<(), CipherFailure> {
     use aes::cipher::generic_array::GenericArray;
     let cipher = C::new_from_slice(key).map_err(|_| CipherFailure::Badarg)?;
-    for (block_in, block_out) in data.chunks_exact(16).zip(out.chunks_mut(16)) {
+    for (block_in, block_out) in data.as_chunks::<16>().0.iter().zip(out.chunks_mut(16)) {
         let mut xored: [u8; 16] = [0u8; 16];
         for i in 0..16 {
             xored[i] = block_in[i] ^ iv[i];
@@ -1549,8 +1549,8 @@ fn cbc_dec_with<C: BlockDecrypt + KeyInit>(
 ) -> Result<(), CipherFailure> {
     use aes::cipher::generic_array::GenericArray;
     let cipher = C::new_from_slice(key).map_err(|_| CipherFailure::Badarg)?;
-    for (block_in, block_out) in data.chunks_exact(16).zip(out.chunks_mut(16)) {
-        let next_iv: [u8; 16] = block_in.try_into().expect("16-byte chunk");
+    for (block_in, block_out) in data.as_chunks::<16>().0.iter().zip(out.chunks_mut(16)) {
+        let next_iv: [u8; 16] = *block_in;
         let mut ga: GenericArray<u8, <C as aes::cipher::BlockSizeUser>::BlockSize> =
             GenericArray::clone_from_slice(block_in);
         cipher.decrypt_block(&mut ga);
@@ -1584,7 +1584,7 @@ fn ecb_enc_with<C: BlockEncrypt + KeyInit>(
 ) -> Result<(), CipherFailure> {
     use aes::cipher::generic_array::GenericArray;
     let cipher = C::new_from_slice(key).map_err(|_| CipherFailure::Badarg)?;
-    for (block_in, block_out) in data.chunks_exact(16).zip(out.chunks_mut(16)) {
+    for (block_in, block_out) in data.as_chunks::<16>().0.iter().zip(out.chunks_mut(16)) {
         let mut ga: GenericArray<u8, <C as aes::cipher::BlockSizeUser>::BlockSize> =
             GenericArray::clone_from_slice(block_in);
         cipher.encrypt_block(&mut ga);
@@ -1611,7 +1611,7 @@ fn ecb_dec_with<C: BlockDecrypt + KeyInit>(
 ) -> Result<(), CipherFailure> {
     use aes::cipher::generic_array::GenericArray;
     let cipher = C::new_from_slice(key).map_err(|_| CipherFailure::Badarg)?;
-    for (block_in, block_out) in data.chunks_exact(16).zip(out.chunks_mut(16)) {
+    for (block_in, block_out) in data.as_chunks::<16>().0.iter().zip(out.chunks_mut(16)) {
         let mut ga: GenericArray<u8, <C as aes::cipher::BlockSizeUser>::BlockSize> =
             GenericArray::clone_from_slice(block_in);
         cipher.decrypt_block(&mut ga);
@@ -2634,8 +2634,8 @@ where
                     gcm_inc32(&mut self.counter);
                 }
                 backend.proc_par_blocks_inplace(&mut blocks);
-                for (output, key) in chunk.chunks_exact_mut(16).zip(&blocks) {
-                    let word = u128::from_ne_bytes(output.try_into().expect("full block"));
+                for (output, key) in chunk.as_chunks_mut::<16>().0.iter_mut().zip(&blocks) {
+                    let word = u128::from_ne_bytes(*output);
                     let key = u128::from_ne_bytes(key.as_slice().try_into().expect("full block"));
                     output.copy_from_slice(&(word ^ key).to_ne_bytes());
                 }
@@ -3722,7 +3722,9 @@ mod chacha_decrypt_tests {
     fn hex(value: &str) -> Vec<u8> {
         value
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect()
     }

@@ -2507,7 +2507,6 @@ impl RegionSetOwner {
     /// match is known, and the instruction barrier is retired on success.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
-    #[allow(clippy::too_many_arguments)]
     fn finish_routed_get_map_elements_selection(
         &self,
         lease: &SchedulerTermLease,

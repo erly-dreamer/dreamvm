@@ -2,6 +2,7 @@
 name = "dreamvm-nif-derive"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 description = "Derive macros for DREAM's Rust-to-BEAM codec, messaging, resources, imports, and application config"

@@ -74,7 +74,7 @@ fn call_applies_cross_module_closure_capturing_a_map() {
         panic!("Vm::call of foldl_captures_map raised {e:?}; OTP returns {{6, [c, b, a]}}")
     });
     let Term::Tuple(elems) = &term else {
-        panic!("expected a 2-tuple, got {:?}", &term);
+        panic!("expected a 2-tuple, got {term:?}");
     };
     assert_eq!(elems.len(), 2, "foldl_captures_map result is a 2-tuple");
     assert_eq!(elems[0], integer(6_i64), "sum element: DREAM vs OTP 6");

@@ -373,7 +373,7 @@ impl BlockingPoolAccounting {
             .saturating_add(TOKIO_QUEUE_CAPACITY);
         let admitted = self
             .admitted
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < limit).then_some(current + 1)
             });
         match admitted {

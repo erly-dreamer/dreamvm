@@ -88,8 +88,10 @@ impl ChunkMap {
         debug_assert!(
             base.is_multiple_of(CHUNK) && len.is_multiple_of(CHUNK) && self.covers(base, len)
         );
-        for chunk in (base >> CHUNK_SHIFT)..((base + len) >> CHUNK_SHIFT) {
-            self.0[chunk].store(slot, Ordering::Release);
+        let start = base >> CHUNK_SHIFT;
+        let end = (base + len) >> CHUNK_SHIFT;
+        for entry in &self.0[start..end] {
+            entry.store(slot, Ordering::Release);
         }
     }
 }

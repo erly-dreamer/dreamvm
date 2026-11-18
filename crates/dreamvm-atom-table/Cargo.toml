@@ -2,6 +2,7 @@
 name = "dreamvm-atom-table"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 description = "Per-VM atom admission with process-wide packed identities"

@@ -9,3 +9,5 @@ rustler = { path = "../../../crates/dreamvm-rustler-shim" }
 
 [dev-dependencies]
 dreamvm-test = { path = "../../../crates/dreamvm-test" }
+
+[lints]

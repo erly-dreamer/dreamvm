@@ -3645,13 +3645,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             ) => PreparedMapUpdateSemanticTaskTarget::Main,
             None => return false,
         };
-        if !self
-            .semantic_for_target_mut(target)
+        self.semantic_for_target_mut(target)
             .is_some_and(|semantic| semantic.replace_rooted_role(from, to))
-        {
-            return false;
-        }
-        true
     }
 }
 

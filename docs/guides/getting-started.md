@@ -23,7 +23,7 @@ as the message is queued.
 
 ## Prerequisites
 
-- The Rust toolchain pinned in `rust-toolchain.toml` (currently 1.95.0).
+- The Rust toolchain pinned in `rust-toolchain.toml` (currently 1.100.0).
 - A DREAM source checkout. DREAM is not published to crates.io yet, so
   dependencies are path dependencies. See the
   [installation guide](install.md).

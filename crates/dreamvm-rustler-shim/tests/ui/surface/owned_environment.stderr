@@ -2,10 +2,14 @@ error[E0432]: unresolved import `rustler::env::SavedTerm`
  --> tests/ui/surface/owned_environment.rs:1:5
   |
 1 | use rustler::env::SavedTerm;
-  |     ^^^^^^^^^^^^^^^^^^^^^^^ no `SavedTerm` in `env`
+  |     ^^^^^^^^^^^^^^---------
+  |                   |
+  |                   no `SavedTerm` in `env`
 
 error[E0432]: unresolved import `rustler::OwnedEnv`
  --> tests/ui/surface/owned_environment.rs:2:5
   |
 2 | use rustler::OwnedEnv;
-  |     ^^^^^^^^^^^^^^^^^ no `OwnedEnv` in the root
+  |     ^^^^^^^^^--------
+  |              |
+  |              no `OwnedEnv` in the root

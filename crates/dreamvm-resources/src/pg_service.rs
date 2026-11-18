@@ -51,6 +51,14 @@ impl SelectedPgRequestProducer {
 
 impl SelectedPgRequestWait {
     /// Wait for publication after the scheduler commits the selected effect.
+    ///
+    /// # Errors
+    ///
+    /// Returns an opaque refusal if the producer drops before publishing.
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the completion protocol exposes only publication or caller cancellation"
+    )]
     pub async fn wait(self) -> Result<Option<dreamvm_term::OwnedTerm>, ()> {
         self.receiver.await.map_err(|_| ())
     }

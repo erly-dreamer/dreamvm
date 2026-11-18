@@ -2,6 +2,7 @@
 name = "dreamvm-test"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 description = "Test BEAM modules and native services inside an embedded DREAM VM"

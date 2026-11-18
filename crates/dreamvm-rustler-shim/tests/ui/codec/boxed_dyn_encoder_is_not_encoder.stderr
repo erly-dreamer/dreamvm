@@ -5,10 +5,13 @@ error[E0277]: the size for values of type `dyn Encoder` cannot be known at compi
   |                      ^^^^^^^^^^^^^^^^ doesn't have a size known at compile-time
   |
   = help: the trait `Sized` is not implemented for `dyn Encoder`
-help: the trait `Encoder` is implemented for `Box<T>`
+help: the trait `Encoder` is conditionally implemented for `Box<T>`
  --> src/codec.rs
   |
-  | / impl<T> Encoder for Box<T>
+  |   impl<T> Encoder for Box<T>
+  |   ^    - unsatisfied requirement introduced here: `dyn Encoder: Sized`
+  |  _|
+  | |
   | | where
   | |     T: Encoder,
   | |_______________^

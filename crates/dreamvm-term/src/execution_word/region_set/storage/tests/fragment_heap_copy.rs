@@ -5255,7 +5255,7 @@ fn ordinary_owned_inbox_pid_ref_fit_preserves_identity_and_aliases() {
         .shallow_validate_root_word(&scan_identity, retained)
         .unwrap();
     let source = LiveB5Source::open(&owner).unwrap();
-    for graph in exported.chunks_exact(5) {
+    for graph in exported.as_chunks::<5>().0 {
         assert_eq!(graph[0], graph[1]);
         let DecodedExecutionWord::Direct(tuple) = graph[0].decode().unwrap() else {
             panic!("the imported tuple stays direct");
@@ -5392,7 +5392,7 @@ fn fragment_heap_copy_pid_ref_fits_preserve_owner_roots_and_aliases() {
         assert_eq!(owner.requested_bytes().unwrap(), bytes);
         assert_eq!(roots.as_ref(), &[retained]);
         let source = LiveB5Source::open(&owner).unwrap();
-        for graph in exported.chunks_exact(5) {
+        for graph in exported.as_chunks::<5>().0 {
             assert_eq!(graph[0], graph[1]);
             let DecodedExecutionWord::Direct(tuple) = graph[0].decode().unwrap() else {
                 panic!("the imported tuple stays direct");

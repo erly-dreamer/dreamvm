@@ -8,10 +8,14 @@ error[E0432]: unresolved import `rustler::__private::code_server::CodeServer`
  --> tests/ui/surface/private_runtime_crates.rs:2:5
   |
 2 | use rustler::__private::code_server::CodeServer;
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `CodeServer` in `__private::code_server`
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^----------
+  |                                      |
+  |                                      no `CodeServer` in `__private::code_server`
 
 error[E0432]: unresolved import `rustler::__private::term::ResourceRef`
  --> tests/ui/surface/private_runtime_crates.rs:3:5
   |
 3 | use rustler::__private::term::ResourceRef;
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `ResourceRef` in `__private::term`
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^-----------
+  |                               |
+  |                               no `ResourceRef` in `__private::term`

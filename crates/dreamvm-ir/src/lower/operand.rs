@@ -548,7 +548,7 @@ pub(super) fn lower_map_pair_list(
 ) -> Result<Vec<(Operand, Operand)>, IrError> {
     let items = require_pair_list(op, args, pos, "pairs", "map pair list")?;
     let mut pairs = Vec::with_capacity(items.len() / 2);
-    for chunk in items.chunks_exact(2) {
+    for chunk in items.as_chunks::<2>().0 {
         let key = lower_operand_val(op, &chunk[0], "key", atom_table)?;
         let val = lower_operand_val(op, &chunk[1], "val", atom_table)?;
         pairs.push((key, val));
@@ -569,7 +569,7 @@ pub(super) fn lower_select_list(
     let items = require_pair_list(op, args, pos, "cases", "select_val cases")?;
 
     let mut cases = Vec::with_capacity(items.len() / 2);
-    for pair in items.chunks_exact(2) {
+    for pair in items.as_chunks::<2>().0 {
         let val_op = &pair[0];
         let lbl_op = &pair[1];
         let value = lower_to_module_value(op, val_op, "case value", atom_table)?;

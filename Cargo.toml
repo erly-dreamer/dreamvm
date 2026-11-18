@@ -136,7 +136,7 @@ publish = false
 license = "Apache-2.0"
 repository = "https://github.com/dreamvm/dreamvm"
 homepage = "https://github.com/dreamvm/dreamvm"
-rust-version = "1.85"
+rust-version = "1.100"
 
 [workspace.dependencies]
 # erly foundation crates consumed via path dependency. DREAM v0.1
@@ -468,9 +468,8 @@ command-fds = { version = "0.3", features = ["tokio"] }
 # `ncurses-sys` (C linker dep) per the design doc Phase 2 decision.
 terminfo = "0.9"
 # v0.4 C1: Cranelift JIT backend.
-# cranelift-jit requires rust-version 1.94 as of 0.133; the workspace toolchain
-# pin stays at 1.85 for the non-JIT crates but CI/dev environments run >= 1.94
-# in practice (rust-toolchain.toml pins the exact rustc the JIT is tested on).
+# cranelift-jit requires rust-version 1.94 as of 0.133, satisfied by the
+# workspace 1.100 MSRV and rust-toolchain.toml's 1.100.0 pin.
 cranelift-codegen = { version = "0.133", features = ["x86"] }
 cranelift-frontend = "0.133"
 cranelift-module = "0.133"

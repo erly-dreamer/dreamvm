@@ -2044,7 +2044,7 @@ fn collection_duplicate_root_inventory_preserves_modes_and_fault_rollback() {
                 let success = result.ok().expect("duplicate inventory collects");
                 assert_eq!(success.roots.len(), original_roots.len());
                 assert_eq!(success.report.roots_rewritten, original_roots.len());
-                for chunk in success.roots.chunks_exact(4) {
+                for chunk in success.roots.as_chunks::<4>().0 {
                     assert_eq!(
                         chunk,
                         &[
@@ -7023,8 +7023,8 @@ fn check_literal_area_binary_projection_and_active_append(alias_bit_len: u64) {
         proof.fragment_bigint_limb(BINARY_WINDOW_INLINE),
         proof.fragment_bigint_limb(512),
     ];
-    for bytes in inline_bytes.chunks_exact(8) {
-        words.push(proof.fragment_bigint_limb(u64::from_be_bytes(bytes.try_into().unwrap())));
+    for &bytes in inline_bytes.as_chunks::<8>().0 {
+        words.push(proof.fragment_bigint_limb(u64::from_be_bytes(bytes)));
     }
     words.extend([
         proof.fragment_header(ObjectKind::Binary, 2).unwrap(),

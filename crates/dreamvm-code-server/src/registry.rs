@@ -424,7 +424,7 @@ impl CodeServer {
             code_permission: Arc::default(),
             native_resource_domain: Arc::new(dreamvm_resources::NativeResourceDomain::new()),
             code_server_id: NEXT_CODE_SERVER_ID
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                     current.checked_add(1)
                 })
                 .expect("code server identity space exhausted"),

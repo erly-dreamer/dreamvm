@@ -1524,7 +1524,7 @@ fn projected_map_checks_fixed_keys_before_values_and_preserves_refusal_order() {
             _ => panic!("a projected map retains its canonical map node"),
         };
         assert_eq!(children.len(), count * 2);
-        for (pair, stored) in pairs.iter().zip(children.chunks_exact(2)) {
+        for (pair, stored) in pairs.iter().zip(children.as_chunks::<2>().0) {
             let TermBuildValue::Atom(key) = &builder_graph(&builder).values[stored[0]] else {
                 panic!("original fixed atom key");
             };

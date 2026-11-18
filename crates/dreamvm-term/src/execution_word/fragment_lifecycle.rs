@@ -148,7 +148,7 @@ use super::{ObjectKind, SegmentId, WordOffset};
 
 fn increment(counter: &AtomicU64, name: &str) {
     counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             current.checked_add(1)
         })
         .unwrap_or_else(|_| panic!("{name} counter exhausted"));
@@ -156,7 +156,7 @@ fn increment(counter: &AtomicU64, name: &str) {
 
 fn try_add(counter: &AtomicU64, amount: u64) -> bool {
     counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             current.checked_add(amount)
         })
         .is_ok()
@@ -164,7 +164,7 @@ fn try_add(counter: &AtomicU64, amount: u64) -> bool {
 
 fn subtract(counter: &AtomicU64, amount: u64, name: &str) {
     counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             current.checked_sub(amount)
         })
         .unwrap_or_else(|_| panic!("{name} counter underflow"));

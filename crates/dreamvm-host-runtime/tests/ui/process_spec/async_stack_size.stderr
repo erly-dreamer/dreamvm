@@ -4,5 +4,4 @@ error[E0599]: no method named `stack_size` found for struct `ProcessSpec<dreamvm
 7 |     let _ = spec.stack_size(64 * 1024);
   |                  ^^^^^^^^^^ method not found in `ProcessSpec<dreamvm_host_runtime::home::AsyncTask>`
   |
-  = note: the method was found for
-          - `ProcessSpec<dreamvm_host_runtime::home::Fiber>`
+  = note: the method was found for `ProcessSpec<dreamvm_host_runtime::home::Fiber>`

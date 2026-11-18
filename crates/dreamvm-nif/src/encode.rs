@@ -487,7 +487,9 @@ pub(crate) fn encode_nif_call_term<'build>(
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
                     let pairs: Vec<_> = children
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|pair| (pair[0], pair[1]))
                         .collect();
                     context.canonical_map(&pairs, nif_call_map_budget())?
@@ -509,7 +511,9 @@ pub(crate) fn encode_nif_call_term<'build>(
                                 .is_some_and(|count| children.len() == count) =>
                         {
                             let pairs: Vec<_> = children
-                                .chunks_exact(2)
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
                                 .map(|pair| (pair[0], pair[1]))
                                 .collect();
                             context.canonical_map(&pairs, nif_call_map_budget())?

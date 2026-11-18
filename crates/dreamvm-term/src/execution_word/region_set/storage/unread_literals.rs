@@ -479,10 +479,7 @@ impl RegionSetOwner {
         roots: &[ExecutionWord],
         area: &ResidentLiteralArea,
     ) -> Result<bool, RegionSetCollectionRejection> {
-        if self.contains_retired_literal_area_references(lease, roots, area)? {
-            return Ok(true);
-        }
-        Ok(false)
+        self.contains_retired_literal_area_references(lease, roots, area)
     }
 
     fn prepare_unread_literal_area_grafts(

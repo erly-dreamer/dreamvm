@@ -1266,7 +1266,9 @@ impl NativeYoungCursorWriter for JiffyDecodeYoungWriter {
                             .alloc_tuple_list_from_fields(2, &stack[start..])?
                     } else {
                         let mut list = ctx.nil;
-                        for (index, entry) in stack[start..].chunks_exact(2).enumerate().rev() {
+                        for (index, entry) in
+                            stack[start..].as_chunks::<2>().0.iter().enumerate().rev()
+                        {
                             if keep
                                 .as_deref()
                                 .is_none_or(|flags| flags.get(index).copied().unwrap_or(true))
@@ -1369,7 +1371,7 @@ impl NativeYoungCursorWriter for JiffyDecodeYoungWriter {
                         entries
                             .try_reserve_exact(pairs)
                             .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
-                        for entry in stack[start..].chunks_exact(2) {
+                        for entry in stack[start..].as_chunks::<2>().0 {
                             entries.push((entry[0], entry[1]));
                         }
                         // Canonical plans bound comparisons by the product of
@@ -1415,7 +1417,7 @@ impl NativeYoungCursorWriter for JiffyDecodeYoungWriter {
                             .checked_sub(consumed)
                             .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                         let mut list = builder.nil()?;
-                        for entry in stack[start..].chunks_exact(2).rev() {
+                        for entry in stack[start..].as_chunks::<2>().0.iter().rev() {
                             let pair = builder.tuple(&[entry[0], entry[1]])?;
                             list = builder.cons(pair, list)?;
                         }
@@ -1876,7 +1878,9 @@ fn try_fast_decode_return_built<'call>(
                             .checked_sub(consumed)
                             .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                         let mut list = builder.nil()?;
-                        for (index, entry) in stack[start..].chunks_exact(2).enumerate().rev() {
+                        for (index, entry) in
+                            stack[start..].as_chunks::<2>().0.iter().enumerate().rev()
+                        {
                             if keep
                                 .as_deref()
                                 .is_none_or(|flags| flags.get(index).copied().unwrap_or(true))
@@ -3090,7 +3094,8 @@ impl DecodeContinuation {
                         .try_reserve_exact(pairs)
                         .and_then(|()| dropped.try_reserve_exact(consumed))
                         .map_err(|_| YieldingResumeFailure::Allocation)?;
-                    for (index, pair) in self.results[start..].chunks_exact(2).enumerate() {
+                    for (index, pair) in self.results[start..].as_chunks::<2>().0.iter().enumerate()
+                    {
                         if keep.get(index).copied().unwrap_or(true) {
                             members.push((pair[0], pair[1]));
                         } else {
@@ -3106,7 +3111,9 @@ impl DecodeContinuation {
                         .map_err(|_| YieldingResumeFailure::Allocation)?;
                     members.extend(
                         self.results[start..]
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|pair| (pair[0], pair[1])),
                     );
                     (members, None)
@@ -3130,7 +3137,7 @@ impl DecodeContinuation {
                 let mut kept = Vec::new();
                 kept.try_reserve_exact(consumed)
                     .map_err(|_| YieldingResumeFailure::Allocation)?;
-                for (index, pair) in self.results[start..].chunks_exact(2).enumerate() {
+                for (index, pair) in self.results[start..].as_chunks::<2>().0.iter().enumerate() {
                     if keep.get(index).copied().unwrap_or(true) {
                         kept.extend_from_slice(pair);
                     }

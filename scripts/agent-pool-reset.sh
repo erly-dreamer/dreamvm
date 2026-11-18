@@ -161,24 +161,42 @@ fi
 declare -A foreign_build_packages=()
 for profile in debug release; do
     fingerprint_root="$slot_target/$profile/.fingerprint"
-    [[ -d "$fingerprint_root" ]] || continue
-    while IFS= read -r -d '' fingerprint; do
-        if grep -Fq "$repo_root/" "$fingerprint" && ! grep -Fq "$slot_dir/" "$fingerprint"; then
-            fingerprint_dir="${fingerprint%/*}"
-            artifact="${fingerprint_dir##*/}"
-            package="${artifact%-*}"
-            foreign_build_packages["$profile|$package"]=1
-        fi
-    done < <(
-        find "$fingerprint_root" -mindepth 2 -maxdepth 2 \
-            -type f -name run-build-script-build-script-build.json -print0
-    )
+    if [[ -d "$fingerprint_root" ]]; then
+        while IFS= read -r -d '' fingerprint; do
+            if grep -Fq "$repo_root/" "$fingerprint" && ! grep -Fq "$slot_dir/" "$fingerprint"; then
+                fingerprint_dir="${fingerprint%/*}"
+                artifact="${fingerprint_dir##*/}"
+                package="${artifact%-*}"
+                foreign_build_packages["$profile|$package"]=1
+            fi
+        done < <(
+            find "$fingerprint_root" -mindepth 2 -maxdepth 2 \
+                -type f -name run-build-script-build-script-build.json -print0
+        )
+    fi
+
+    build_root="$slot_target/$profile/build"
+    if [[ -d "$build_root" ]]; then
+        while IFS= read -r -d '' fingerprint; do
+            if grep -Fq "$repo_root/" "$fingerprint" && ! grep -Fq "$slot_dir/" "$fingerprint"; then
+                fingerprint_dir="${fingerprint%/*}"
+                unit_dir="${fingerprint_dir%/*}"
+                package_dir="${unit_dir%/*}"
+                package="${package_dir##*/}"
+                foreign_build_packages["$profile|$package"]=1
+            fi
+        done < <(
+            find "$build_root" -mindepth 4 -maxdepth 4 \
+                -type f -path '*/fingerprint/run-build-script-build-script-build.json' -print0
+        )
+    fi
 done
 for key in "${!foreign_build_packages[@]}"; do
     IFS='|' read -r profile package <<<"$key"
     for artifact_dir in \
         "$slot_target/$profile/.fingerprint/$package-"* \
-        "$slot_target/$profile/build/$package-"*
+        "$slot_target/$profile/build/$package-"* \
+        "$slot_target/$profile/build/$package"
     do
         [[ -d "$artifact_dir" ]] || continue
         find "$artifact_dir" -mindepth 1 -delete

@@ -206,23 +206,23 @@ pub(super) fn emit(
     let non_value = builder
         .ins()
         .iconst(I64, non_value.execution_bits(non_value.non_value()) as i64);
-    for index in 0..INTEGER_RUNNING_X_WORDS {
+    for (index, &x_var) in variables.x.iter().enumerate().take(INTEGER_RUNNING_X_WORDS) {
         let word = if index < arity as usize {
-            builder.use_var(variables.x[index])
+            builder.use_var(x_var)
         } else {
             nil
         };
         store(builder, child_x, index * 8, word);
         store(builder, inputs.x, index * 8, nil);
     }
-    for index in 0..INTEGER_CURRENT_Y_WORDS {
+    for (index, &y_var) in variables.y.iter().enumerate().take(INTEGER_CURRENT_Y_WORDS) {
         store(builder, child_y, index * 8, non_value);
         if !successor.initialized.contains(Register::Y(index as u16))
             || index >= successor.y_words as usize
         {
             store(builder, inputs.y, index * 8, nil);
         } else {
-            let value = builder.use_var(variables.y[index]);
+            let value = builder.use_var(y_var);
             store(builder, inputs.y, index * 8, value);
         }
     }

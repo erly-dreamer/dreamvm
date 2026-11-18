@@ -899,7 +899,7 @@ impl PreparedModuleCache {
             // Also bound all short-lived VMs together: cancellation never
             // creates an unbounded tail of still-finishing worker threads.
             if PREWARM_ACTIVE
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                     (active < PREWARM_WORKERS).then_some(active + 1)
                 })
                 .is_err()
@@ -5957,8 +5957,6 @@ impl Scheduler {
         let ActivePhase::AwaitingOnLoadCoordinator {
             runner: Some(_),
             module,
-            continuation: _,
-            reductions: _,
             ..
         } = &active.phase
         else {

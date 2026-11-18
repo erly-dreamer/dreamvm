@@ -3,9 +3,11 @@
 //! Regenerate snapshots after an intentional diagnostic change with
 //! `TRYBUILD=overwrite cargo test -p rustler --test nif_ui`.
 
+mod trybuild_support;
+
 #[test]
 fn nif_options_match_rustler_precedence_and_scheduling() {
-    let tests = trybuild::TestCases::new();
+    let tests = trybuild_support::new_test_cases();
     tests.pass("tests/ui/nif/schedule_precedence.rs");
     tests.pass("tests/ui/nif/name_precedence.rs");
     tests.pass("tests/ui/nif/env_first.rs");

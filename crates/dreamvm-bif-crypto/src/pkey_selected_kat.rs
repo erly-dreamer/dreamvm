@@ -59,7 +59,9 @@ C2D5D0183440571289E1B44C7CBCB43EF09243A919F2328224FEF6163CB67C87F\
 fn unhex(value: &str) -> Vec<u8> {
     value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let pair = std::str::from_utf8(pair).expect("ASCII OTP vector");
             u8::from_str_radix(pair, 16).expect("hex OTP vector")

@@ -2935,8 +2935,8 @@ impl Inbox {
     /// Scan ordinary messages without crossing an unfinished arrival placeholder.
     #[inline]
     fn first_message_index_from(&self, start: usize) -> Option<usize> {
-        for index in start..self.entries.len() {
-            match &self.entries[index] {
+        for (index, entry) in self.entries.iter().enumerate().skip(start) {
+            match entry {
                 InboxEntry::Message { .. } => return Some(index),
                 InboxEntry::Signal(signal)
                     if matches!(signal.as_ref(), Signal::DeferredMessage { .. }) =>
@@ -3752,10 +3752,9 @@ impl Inbox {
         if scan_positions[0] != usize::MAX
             && let Some(cutoff) = frontier[0]
         {
-            for row_index in scan_positions[0].min(self.same_owner_arrivals.len())
-                ..self.same_owner_arrivals.len()
+            let start_row = scan_positions[0].min(self.same_owner_arrivals.len());
+            for (row_index, arrival) in self.same_owner_arrivals.iter().enumerate().skip(start_row)
             {
-                let arrival = &self.same_owner_arrivals[row_index];
                 if arrival.payload.is_none() {
                     continue;
                 }

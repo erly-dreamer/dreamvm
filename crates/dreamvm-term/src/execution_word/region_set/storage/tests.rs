@@ -4357,10 +4357,7 @@ fn append_canonical_map_fields(
     fields: &[ExecutionWord],
 ) -> ExecutionWord {
     assert_eq!(fields.len() % 2, 0);
-    let mut pairs = fields
-        .chunks_exact(2)
-        .map(|pair| [pair[0], pair[1]])
-        .collect::<Vec<_>>();
+    let mut pairs = fields.as_chunks::<2>().0.to_vec();
     pairs.sort_by(|left, right| {
         owner
             .with_owner_term_ref_pair(left[0], right[0], |left, right| {
@@ -4466,7 +4463,7 @@ fn physically_flat_literal_maps(
                     .fragment_header(ObjectKind::Tuple, pairs as u64)
                     .unwrap(),
             );
-            words.extend(fields.chunks_exact(2).map(|pair| scalar(pair[0])));
+            words.extend(fields.as_chunks::<2>().0.iter().map(|pair| scalar(pair[0])));
         }
         let start = words.len();
         starts.push(proof.fragment_object_start(
@@ -4488,7 +4485,7 @@ fn physically_flat_literal_maps(
                 WordOffset::new(keys_start as u64).unwrap(),
             )
         });
-        words.extend(fields.chunks_exact(2).map(|pair| scalar(pair[1])));
+        words.extend(fields.as_chunks::<2>().0.iter().map(|pair| scalar(pair[1])));
         roots.push(proof.fragment_root_location(
             FragmentRootShape::Boxed,
             segment,
@@ -7018,10 +7015,9 @@ fn try_finish_map_update_semantic_pair_for_test(
         }
         match progress {
             PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged: _ } => {}
-            PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
-                work_charged: _,
-                ..
-            } => workspace.try_reserve_pending_pair_capacity().unwrap(),
+            PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. } => {
+                workspace.try_reserve_pending_pair_capacity().unwrap()
+            }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                 work_charged: _,
             } => workspace

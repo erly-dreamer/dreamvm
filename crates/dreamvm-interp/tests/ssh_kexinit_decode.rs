@@ -66,7 +66,7 @@ fn otp_kexinit_decodes_to_otp_shaped_14_tuple() {
         ),
     };
     let Term::Tuple(elems) = &term else {
-        panic!("expected a 14-tuple, got {:?}", &term);
+        panic!("expected a 14-tuple, got {term:?}");
     };
     // tag + cookie + 10 name-lists + bool + uint32.
     assert_eq!(elems.len(), 14, "kexinit tuple arity: DREAM vs OTP 14");

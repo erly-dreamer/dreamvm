@@ -54,7 +54,7 @@ impl CodeServerLinkDirectory {
 
     pub(super) fn suspend_admission(&self) -> CallLinkPublicationGuard {
         self.publications
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |depth| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |depth| {
                 depth.checked_add(1)
             })
             .expect("serialized code publication nesting cannot exhaust usize");

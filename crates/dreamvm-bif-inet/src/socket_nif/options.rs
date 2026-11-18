@@ -2355,7 +2355,12 @@ pub(super) fn selected_ipv6_membership(
             payload[15] = 1;
         }
         Some(LexicalBoundedMapField::SmallTuple(parts)) if parts.len() == 8 => {
-            for (bytes, part) in payload[..16].chunks_exact_mut(2).zip(parts.iter()) {
+            for (bytes, part) in payload[..16]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(parts.iter())
+            {
                 let Ok(part) = u16::try_from(*part) else {
                     return Ok(None);
                 };

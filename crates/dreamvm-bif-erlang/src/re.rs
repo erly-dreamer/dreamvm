@@ -161,7 +161,7 @@
 //! | `{newline, any}`      | `notsup`: no Unicode line-sep mode                    |
 //! | `dupnames`            | honoured: own name table, first participating group |
 //! | `dollar_endonly`      | suppress the default `$` before-final-newline rewrite|
-//! | `bsr_anycrlf`         | rewrite `\R` -> `(?>\r\n|[\r\n])` (CR/LF/CRLF only)  |
+//! | `bsr_anycrlf`         | rewrite `\R` -> `(?>\r\n\|[\r\n])` (CR/LF/CRLF only) |
 //! | `bsr_unicode`         | default -- `\R` = full Unicode newline set (no-op)   |
 //! | `ucp`                 | widen `\w`/`\d`/`\s` to Unicode (else ASCII-only)    |
 //! | `\R` (in pattern)     | native `fancy-regex` any-newline; BSR-mode aware     |

@@ -3,5 +3,3 @@ error: cannot construct `dreamvm_process::ResidentGenerationClaim` with struct l
   |
 4 |     let _claim = ResidentGenerationClaim {};
   |                  ^^^^^^^^^^^^^^^^^^^^^^^
-  |
-  = note: private field `cell` that was not provided

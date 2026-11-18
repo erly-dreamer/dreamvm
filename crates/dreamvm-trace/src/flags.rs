@@ -152,7 +152,7 @@ pub const TRACE_TS_TYPE_MASK: u32 = TRACE_TS_NOW | TRACE_TS_STRICT_MONOTONIC | T
 #[inline]
 pub fn ts_type(flags: u32) -> u32 {
     let bits = flags & TRACE_TS_TYPE_MASK;
-    bits & bits.wrapping_neg()
+    bits.isolate_lowest_one()
 }
 
 /// Bitmask of all tracee-settable flags: the set `erlang:trace(_, _, [all])`
@@ -242,7 +242,6 @@ pub fn flags_to_atoms(flags: u32) -> Vec<&'static str> {
 }
 
 /// Iterate the canonical OTP flag names in their trace-info order.
-#[must_use]
 pub fn flag_atoms(flags: u32) -> impl DoubleEndedIterator<Item = &'static str> {
     [
         (TRACE_TS_NOW, "timestamp"),

@@ -1194,7 +1194,7 @@ impl VmRegistries {
     /// Mint the next VM-local unique integer without wrapping or reuse.
     pub(crate) fn next_unique_integer(&self) -> Option<i64> {
         self.unique_integer_counter
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |next| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |next| {
                 (next <= i64::MAX as u64).then(|| next + 1)
             })
             .ok()

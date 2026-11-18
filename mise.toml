@@ -65,9 +65,7 @@ just = "1.51.0"
 
 # Host Rust toolchain. Pinned here AND in `rust-toolchain.toml`; the two
 # MUST match (see the header note on the RUSTUP_TOOLCHAIN override).
-# The floor is rustc 1.95.0: erly (consumed via path dep) pins the same
-# toolchain, and its erly-gleam-cache `gleam-core` differential
-# dev-dependency (v1.18.1) uses `if let` match guards stabilized in
-# 1.95.0. cranelift-jit (0.133) requires only 1.94, so the gleam floor
-# is the binding one. Bump both files together whenever the floor moves.
-rust = { version = "1.95.0", components = "clippy,rustfmt" }
+# DREAM's workspace MSRV is 1.100, and erly (consumed via path dep) pins the
+# same 1.100.0 dev/CI compiler so a shared checkout resolves one rustc and one
+# consistent set of clippy lints. Bump both files together whenever the pin moves.
+rust = { version = "1.100.0", components = "clippy,rustfmt" }

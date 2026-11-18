@@ -2208,10 +2208,7 @@ impl<'a, 'ctx, 'term_scope> Dispatcher<'a, 'ctx, 'term_scope> {
                     .ok()
                     .flatten()
                     .unwrap_or(false);
-                if control_pair {
-                    return Ok(true);
-                }
-                Ok(false)
+                Ok(control_pair)
             })
             .unwrap_or(false);
 

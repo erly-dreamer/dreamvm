@@ -353,7 +353,9 @@ pub(super) fn run_boot_script(
     // VALUE, VAR, VALUE, ...]` list (`num_args = 2`, `Append`); pair them up.
     let boot_vars: Vec<(String, std::path::PathBuf)> = args
         .boot_var
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| (pair[0].clone(), std::path::PathBuf::from(&pair[1])))
         .collect();
     let result = run_configured_boot_executor(scheduler, &script, boot_distribution, |executor| {

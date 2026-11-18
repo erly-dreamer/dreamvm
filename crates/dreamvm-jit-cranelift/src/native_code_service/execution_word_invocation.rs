@@ -171,10 +171,7 @@ fn integer_entry_candidate_is_eligible(
     let Some(range) = module.function_instruction_range(head) else {
         return false;
     };
-    if integer_entry_is_declined_before_nomination(&module.instructions[range], bifs) {
-        return false;
-    }
-    true
+    !integer_entry_is_declined_before_nomination(&module.instructions[range], bifs)
 }
 
 impl NativeLocalCallEntryProbe for Executor {

@@ -5672,7 +5672,7 @@ fn parse_classic_udp_payload(
     if !ancillary_len.is_multiple_of(5) || ancillary_len / 5 > 2 {
         return reject();
     }
-    for (slot, raw) in controls.iter_mut().zip(ancillary.chunks_exact(5)) {
+    for (slot, raw) in controls.iter_mut().zip(ancillary.as_chunks::<5>().0) {
         let value = i32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]);
         *slot = Some(match raw[0] {
             9 => ClassicUdpControl::Tos(value),

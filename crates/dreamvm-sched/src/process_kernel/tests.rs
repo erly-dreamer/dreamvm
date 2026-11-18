@@ -8852,14 +8852,10 @@ fn message_trace_banks_compare_independently_before_and_after_collection() {
                 .result;
             for (offset, request) in [(0, &send), (2, &receive)] {
                 let bank = process.selected_message_trace_roots_mut(request).unwrap();
-                for index in 0..2 {
+                for (index, argument) in bank.arguments.iter_mut().enumerate().take(2) {
                     assert!(
                         heap_scope
-                            .project_tuple_element_into(
-                                container,
-                                offset + index,
-                                &mut bank.arguments[index]
-                            )
+                            .project_tuple_element_into(container, offset + index, argument)
                             .unwrap()
                     );
                 }

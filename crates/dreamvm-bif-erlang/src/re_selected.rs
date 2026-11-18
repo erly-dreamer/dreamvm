@@ -436,9 +436,9 @@ impl OptionParser {
                 if !(2..=3).contains(&arity) {
                     return Ok(Some(false));
                 }
-                for index in 0..arity {
-                    if self.fields[index].is_none() {
-                        self.fields[index] = Some(context.retain_tuple_element(head, index)?);
+                for (index, slot) in self.fields.iter_mut().enumerate().take(arity) {
+                    if slot.is_none() {
+                        *slot = Some(context.retain_tuple_element(head, index)?);
                     }
                 }
                 let fields = self.fields.map(|field| field);

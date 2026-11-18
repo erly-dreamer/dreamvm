@@ -733,7 +733,7 @@ pub(super) fn lower_instruction_into(
             // arg 2: {list, [field_atom, dst_reg, field_atom, dst_reg, ...]}.
             let items = require_pair_list(op, args, 2, "elements", "get_record_elements")?;
             let mut elements = Vec::with_capacity(items.len() / 2);
-            for chunk in items.chunks_exact(2) {
+            for chunk in items.as_chunks::<2>().0 {
                 let field = match &chunk[0] {
                     DisasmOperand::Atom(Some(field)) => {
                         portable_operand(portable_atom_value(atom_table, field)?)
@@ -864,7 +864,7 @@ pub(super) fn lower_instruction_into(
             // arg 5: {list, [field_atom, val, field_atom, val, ...]}
             let items = require_pair_list(op, args, 5, "updates", "put_record updates")?;
             let mut updates = Vec::with_capacity(items.len() / 2);
-            for chunk in items.chunks_exact(2) {
+            for chunk in items.as_chunks::<2>().0 {
                 let field = lower_operand_val(op, &chunk[0], "field", atom_table)?;
                 let val = lower_operand_val(op, &chunk[1], "val", atom_table)?;
                 updates.push((field, val));
@@ -1091,7 +1091,7 @@ pub(super) fn lower_instruction_into(
             let src = lower_operand(op, args, 1, "src", atom_table)?;
             let items = require_pair_list(op, args, 2, "pairs", "get_map_elements")?;
             let mut pairs = Vec::with_capacity(items.len() / 2);
-            for chunk in items.chunks_exact(2) {
+            for chunk in items.as_chunks::<2>().0 {
                 // Key may be a literal atom/integer or a register (dynamic key).
                 let key = lower_operand_val(op, &chunk[0], "key", atom_table)?;
                 let dst = operand_to_register(op, &chunk[1], "dst")?;
@@ -1215,7 +1215,7 @@ pub(super) fn lower_instruction_into(
             // arg 2 is {list, [arity_u, label, arity_u, label, ...]}
             let items = require_pair_list(op, args, 2, "cases", "select_tuple_arity")?;
             let mut cases = Vec::with_capacity(items.len() / 2);
-            for chunk in items.chunks_exact(2) {
+            for chunk in items.as_chunks::<2>().0 {
                 let arity = match &chunk[0] {
                     DisasmOperand::U(n) => u32::try_from(*n)
                         .map_err(|_| mismatch(op, "arity", "arity value overflows u32"))?,
@@ -1286,7 +1286,7 @@ pub(super) fn lower_instruction_into(
             // arg 4: {list, [offset_u, val, offset_u, val, ...]}
             let items = require_pair_list(op, args, 4, "updates", "update_record updates")?;
             let mut updates = Vec::with_capacity(items.len() / 2);
-            for chunk in items.chunks_exact(2) {
+            for chunk in items.as_chunks::<2>().0 {
                 let offset = match &chunk[0] {
                     DisasmOperand::U(n) => u32::try_from(*n)
                         .map_err(|_| mismatch(op, "offset", "offset overflows u32"))?,

@@ -13,6 +13,7 @@ its evidence limits.
 | --- | --- |
 | [Runtime delivery](runtime-architecture-ceiling-removal.md) | Supported same-pid homes and callbacks are implemented; broader native execution, mixed-language costs, resource/scaling evidence and release acceptance remain |
 | [Performance recovery](otp-performance-gap-closure.md) | Active; slot/call overhead, occupancy and collection, footprint, effects, native coverage, literals and startup need implementation and historical recovery evidence |
+| [Term preparation](term-preparation-and-ownership.md) | Leaf candidates for measured preparation, copying and scratch improvements; independent of further interop implementation |
 | [Conformance coverage](conformance-corpus-breadth.md) | Harness and recording mechanisms exist; refresh current-runtime evidence, resolve partial runs, review classifications and expand useful upstream coverage |
 
 Plans track unfinished outcomes and acceptance, not completed implementation
@@ -21,15 +22,18 @@ guidance; dated measurements and Git history retain evidence and chronology.
 Delete a plan after its remaining outcomes are accepted and references are
 repaired. Passing an endpoint test does not close shared shipping evidence.
 
-## Interop and conditional policy rules
+## Proposed and conditional work
 
-[First-class Rust/BEAM interop](first-class-rust-beam-interop.md) summarizes the
-active v0.8 composition rules for explicit `apply`/`eval`/`call` intent,
-zero-AST typed codecs, and exclusive home contexts.
+[First-class Rust/BEAM interop](first-class-rust-beam-interop.md) guides active
+typed value/call composition alongside proposed serialized async service callbacks,
+native authoring and captured Rust funs. Its API sketches are not current SDK
+capabilities or an additional mandatory shipping sequence.
 
-[Conditional runtime extensions](runtime-architecture-continuation.md) states
-the ADR 0051 entry and completion rules for reversible layout, scheduling, and
-packaging experiments outside the active shipping queue.
+[Conditional runtime extensions](runtime-architecture-continuation.md) keeps
+unselected term layouts, heap/mailbox policies, native-engine and deployment
+candidates. Promote one for a concrete consumer or attributed cost. Literal
+areas, preserving Minor and the remaining S4 native product are already
+selected by the performance plan and are not conditional alternatives.
 
 The [backlog](../process/backlog.md) owns smaller cross-cutting work, later
 product work and triggered follow-ups. Crate scopes own local deferred work.

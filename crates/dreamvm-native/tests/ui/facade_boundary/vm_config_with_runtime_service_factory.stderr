@@ -1,9 +1,6 @@
 error[E0599]: no method named `with_runtime_service_factory` found for struct `VmConfig` in the current scope
  --> tests/ui/facade_boundary/vm_config_with_runtime_service_factory.rs:7:10
   |
-6 |       let _ = VmConfig::new()
-  |  _____________-
-7 | |         .with_runtime_service_factory(|_, _| Ok::<(), Infallible>(()));
-  | |         -^^^^^^^^^^^^^^^^^^^^^^^^^^^^ method not found in `VmConfig`
-  | |_________|
-  |
+6 |     let _ = VmConfig::new()
+7 |         .with_runtime_service_factory(|_, _| Ok::<(), Infallible>(()));
+  |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ method not found in `VmConfig`

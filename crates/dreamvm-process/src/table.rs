@@ -13770,12 +13770,12 @@ impl ProcessState {
         timer_ref: &DreamRef,
         recipient: &Pid,
     ) -> bool {
-        if !self.timers.cancel_receive_timeout(timer_ref, recipient) {
-            return false;
-        }
+        let cancelled = self.timers.cancel_receive_timeout(timer_ref, recipient);
         #[cfg(feature = "test-observability")]
-        self.message_observation.record_receive_timer_cancellation();
-        true
+        if cancelled {
+            self.message_observation.record_receive_timer_cancellation();
+        }
+        cancelled
     }
 
     /// Atomically claim retained cleanup for a late reply.

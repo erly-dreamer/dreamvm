@@ -1156,7 +1156,7 @@ impl Environment {
     /// Retain one fully constructed scheduler owner.
     pub(crate) fn retain_scheduler_owner(&self) {
         self.live_scheduler_owners
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 (current > 0).then(|| current.checked_add(1)).flatten()
             })
             .expect("a scheduler joins one live, bounded VM owner cohort");
@@ -1166,7 +1166,7 @@ impl Environment {
     pub(crate) fn release_scheduler_owner(&self) -> bool {
         let previous = self
             .live_scheduler_owners
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_sub(1)
             })
             .expect("scheduler owner accounting cannot underflow");

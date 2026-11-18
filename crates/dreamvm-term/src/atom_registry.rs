@@ -471,7 +471,7 @@ impl AtomRegistry {
 
         let index_usize = self
             .next_index
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |next| {
                 (next < self.capacity).then_some(next + 1)
             })
             .map_err(|_| AtomRegistryError::CapacityExceeded {

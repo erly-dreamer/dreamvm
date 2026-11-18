@@ -1,8 +1,8 @@
-error[E0599]: no function or associated item named `from_fragment_root` found for struct `dreamvm_term::PersistentRoot` in the current scope
+error[E0599]: no associated function or constant named `from_fragment_root` found for struct `dreamvm_term::PersistentRoot` in the current scope
  --> tests/ui/persistent_root/single_capability_cannot_mint_cohort.rs:4:21
   |
 4 |     PersistentRoot::from_fragment_root(root)
-  |                     ^^^^^^^^^^^^^^^^^^ function or associated item not found in `dreamvm_term::PersistentRoot`
+  |                     ^^^^^^^^^^^^^^^^^^ associated function or constant not found in `dreamvm_term::PersistentRoot`
   |
 note: if you're trying to build a new `dreamvm_term::PersistentRoot` consider using one of the following associated functions:
       dreamvm_term::PersistentRoot::inline

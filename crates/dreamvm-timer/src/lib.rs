@@ -1555,7 +1555,7 @@ impl VirtualClock {
         let delta_ns = i64::try_from(delta_ns).unwrap_or(i64::MAX);
         let _ = self
             .mono_ns
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 Some(current.saturating_add(delta_ns))
             });
     }

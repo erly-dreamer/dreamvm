@@ -843,7 +843,7 @@ fn parse_otp_module_locations(
     }
 
     let mut locations = Vec::with_capacity(modules.len());
-    for (module, fields) in modules.iter().zip(fields.chunks_exact(3)) {
+    for (module, fields) in modules.iter().zip(fields.as_chunks::<3>().0) {
         let returned_module = std::str::from_utf8(fields[0])
             .map_err(|e| format!("code:which/1 returned a non-UTF-8 module name: {e}"))?;
         if returned_module != module {

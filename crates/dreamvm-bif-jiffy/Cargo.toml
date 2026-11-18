@@ -2,6 +2,7 @@
 name = "dreamvm-bif-jiffy"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 description = "Native jiffy-compatible JSON encoding and decoding for DREAM"

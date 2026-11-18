@@ -183,10 +183,7 @@ pub fn autodetect_release_root(start: &Path) -> Option<PathBuf> {
         if candidate.join("releases").is_dir() && candidate.join("lib").is_dir() {
             return Some(candidate);
         }
-        match candidate.parent() {
-            Some(p) => candidate = p.to_path_buf(),
-            None => return None,
-        }
+        candidate = candidate.parent()?.to_path_buf();
     }
 }
 

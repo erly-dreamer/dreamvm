@@ -4971,7 +4971,7 @@ fn run_fragment_head_memo_case(
             )
             .unwrap();
         let mut seen = std::collections::HashSet::new();
-        for pair in installed.exported_roots.chunks_exact(2) {
+        for pair in installed.exported_roots.as_chunks::<2>().0 {
             let child_word = pair[1];
             if nested {
                 assert_eq!(
@@ -5094,7 +5094,7 @@ fn run_fragment_head_memo_bindings(heads: usize, repetitions: usize) -> u64 {
         #[cfg(not(feature = "test-observability"))]
         let _ = comparisons;
         let mut children = std::collections::HashSet::new();
-        for pair in installed.exported_roots.chunks_exact(2) {
+        for pair in installed.exported_roots.as_chunks::<2>().0 {
             assert_eq!(
                 pair[0], pair[1],
                 "one retained binding reuses its original source"

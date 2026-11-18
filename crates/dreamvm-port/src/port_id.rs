@@ -143,7 +143,7 @@ impl PortIdGenerator {
     #[doc(hidden)]
     pub fn try_next(&self) -> Option<u64> {
         self.next_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
                 (id < (1_u64 << 60)).then(|| id + 1)
             })
             .ok()

@@ -13,7 +13,9 @@ note: required because it appears within the type `CallScope<'_, String>`
   --> tests/ui/call_arena/../../../src/call_arena.rs
    |
    | pub(crate) struct CallScope<'call, T> {
-   |                   ^^^^^^^^^
+...
+   |     _not_send_sync: PhantomData<Rc<()>>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this field
 note: required by a bound in `assert_send`
   --> tests/ui/call_arena/scope_is_not_send.rs:6:19
    |
@@ -34,13 +36,16 @@ note: required because it appears within the type `StableRootArena<String>`
   --> tests/ui/call_arena/../../../src/call_arena.rs
    |
    | struct StableRootArena<T> {
-   |        ^^^^^^^^^^^^^^^
+...
+   |     next_root: Cell<usize>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^ required by this field
    = note: required for `&StableRootArena<String>` to implement `Send`
 note: required because it appears within the type `CallScope<'_, String>`
   --> tests/ui/call_arena/../../../src/call_arena.rs
    |
    | pub(crate) struct CallScope<'call, T> {
-   |                   ^^^^^^^^^
+   |     arena: &'call StableRootArena<T>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this field
 note: required by a bound in `assert_send`
   --> tests/ui/call_arena/scope_is_not_send.rs:6:19
    |
@@ -61,13 +66,16 @@ note: required because it appears within the type `StableRootArena<String>`
   --> tests/ui/call_arena/../../../src/call_arena.rs
    |
    | struct StableRootArena<T> {
-   |        ^^^^^^^^^^^^^^^
+...
+   |     badarg: Cell<bool>,
+   |     ^^^^^^^^^^^^^^^^^^ required by this field
    = note: required for `&StableRootArena<String>` to implement `Send`
 note: required because it appears within the type `CallScope<'_, String>`
   --> tests/ui/call_arena/../../../src/call_arena.rs
    |
    | pub(crate) struct CallScope<'call, T> {
-   |                   ^^^^^^^^^
+   |     arena: &'call StableRootArena<T>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this field
 note: required by a bound in `assert_send`
   --> tests/ui/call_arena/scope_is_not_send.rs:6:19
    |
@@ -89,13 +97,16 @@ note: required because it appears within the type `StableRootArena<String>`
   --> tests/ui/call_arena/../../../src/call_arena.rs
    |
    | struct StableRootArena<T> {
-   |        ^^^^^^^^^^^^^^^
+...
+   |     _not_send_sync: PhantomData<Rc<()>>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this field
    = note: required for `&StableRootArena<String>` to implement `Send`
 note: required because it appears within the type `CallScope<'_, String>`
   --> tests/ui/call_arena/../../../src/call_arena.rs
    |
    | pub(crate) struct CallScope<'call, T> {
-   |                   ^^^^^^^^^
+   |     arena: &'call StableRootArena<T>,
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this field
 note: required by a bound in `assert_send`
   --> tests/ui/call_arena/scope_is_not_send.rs:6:19
    |

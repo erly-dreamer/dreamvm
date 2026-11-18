@@ -1,8 +1,10 @@
 //! Compile-time proofs for Rustler's exact codec trait boundaries.
 
+mod trybuild_support;
+
 #[test]
 fn codec_traits_keep_upstream_sized_and_owned_binary_boundaries() {
-    let tests = trybuild::TestCases::new();
+    let tests = trybuild_support::new_test_cases();
     tests.pass("tests/ui/codec/public_topology.rs");
     tests.pass("tests/ui/codec/value_traits.rs");
     tests.pass("tests/ui/codec/new_binary_paths.rs");

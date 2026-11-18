@@ -2,6 +2,7 @@
 name = "dreamvm-ets"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 description = "Erlang Term Storage tables, match specifications, and ownership lifecycle for DREAM"

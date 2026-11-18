@@ -4255,6 +4255,10 @@ pub(crate) async fn flush_dist_relationship_noproc(
 /// A refusal to admit failed-peer bookkeeping happens before the first
 /// connection is touched, and returns the unattempted entry so the ingress can
 /// retry it at the front.
+#[allow(
+    clippy::result_large_err,
+    reason = "refusal returns the unattempted PendingDistLinkExit by value without heap allocation"
+)]
 pub(crate) async fn flush_dist_link_exit(
     node: &mut DreamNode,
     entry: PendingDistLinkExit,

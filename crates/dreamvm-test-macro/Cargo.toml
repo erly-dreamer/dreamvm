@@ -2,6 +2,7 @@
 name = "dreamvm-test-macro"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 description = "Test attribute for running Rust tests inside a fresh DREAM VM"

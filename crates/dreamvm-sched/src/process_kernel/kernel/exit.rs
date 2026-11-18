@@ -3763,15 +3763,7 @@ impl ProcessKernel {
         selected: PreparedSelectedResidentTerminal,
     ) {
         let PreparedSelectedResidentTerminal { mut prepared } = selected;
-        let PreparedSelectedResidentCloseState {
-            closing,
-            #[cfg(feature = "beam")]
-                was_application_controller: _,
-            containment: _,
-            retry,
-            retry_attempt: _,
-            ..
-        } = prepared
+        let PreparedSelectedResidentCloseState { closing, retry, .. } = prepared
             .cleanup
             .close_state
             .take()
@@ -3877,15 +3869,7 @@ impl ProcessKernel {
             return;
         }
         let PreparedSelectedResidentTerminal { mut prepared } = selected;
-        let PreparedSelectedResidentCloseState {
-            closing,
-            #[cfg(feature = "beam")]
-                was_application_controller: _,
-            containment: _,
-            retry,
-            retry_attempt: _,
-            ..
-        } = prepared
+        let PreparedSelectedResidentCloseState { closing, retry, .. } = prepared
             .cleanup
             .close_state
             .take()

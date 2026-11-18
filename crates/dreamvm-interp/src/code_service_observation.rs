@@ -698,7 +698,7 @@ impl CodeServiceObservation {
             return;
         }
         if value
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
                 old.checked_add(amount).or(Some(u64::MAX))
             })
             .is_ok_and(|old| old.checked_add(amount).is_none())

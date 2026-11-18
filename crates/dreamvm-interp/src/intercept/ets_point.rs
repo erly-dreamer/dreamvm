@@ -3034,18 +3034,18 @@ fn try_ets_point_read_in_scope(
                     }
                 })
                 .ok()??
-        } else if let Some(ordered_table) = table.ordered() {
+        } else {
+            let ordered_table = table.ordered()?;
             enum ScalarProbeKey<'atom> {
                 Small(i64),
                 Atom(&'atom erly_symbols::Atom),
             }
             let probe = if let Some(v) = proof.try_small(key_word) {
                 ScalarProbeKey::Small(v)
-            } else if let Some(atom_idx) = proof.try_atom_index(key_word) {
+            } else {
+                let atom_idx = proof.try_atom_index(key_word)?;
                 let entry = dreamvm_term::atom_registry::resolve(atom_idx)?;
                 ScalarProbeKey::Atom(entry.atom_index().atom())
-            } else {
-                return None;
             };
             let fcalls_cell = core::cell::Cell::new(*trial_fcalls);
             let virt_cell = core::cell::Cell::new(*trial_virt);
@@ -3154,8 +3154,6 @@ fn try_ets_point_read_in_scope(
                     _ => return None,
                 },
             }
-        } else {
-            return None;
         }
     };
 

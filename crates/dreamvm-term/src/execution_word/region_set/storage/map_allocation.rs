@@ -740,8 +740,8 @@ impl DirectHamtPairCursor {
 
         loop {
             let mut parent = root;
-            for path_index in 0..self.depth {
-                parent = direct_hamt_child(source, parent, self.path[path_index])?;
+            for &child_slot in &self.path[..self.depth] {
+                parent = direct_hamt_child(source, parent, child_slot)?;
             }
             let child_count = match node_kind(parent) {
                 DirectMapAllocationKind::HamtHead { bitmap, .. }

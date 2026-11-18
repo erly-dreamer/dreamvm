@@ -523,7 +523,7 @@ pub(super) fn collect_command_env_tuples(
         }
 
         let mut occurrence = Vec::new();
-        for pair in flag.args.chunks_exact(2) {
+        for pair in flag.args.as_chunks::<2>().0 {
             let key = parse_command_env_term(app, "key", &pair[0], display)?;
             let value = parse_command_env_term(app, "value", &pair[1], display)?;
             occurrence.push((app.to_owned(), key, value));

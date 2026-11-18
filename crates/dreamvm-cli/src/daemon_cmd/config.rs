@@ -122,7 +122,9 @@ pub(super) fn apply_release_layout_defaults(
 
     let has_release_lib = args
         .boot_var
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .any(|pair| pair[0] == "RELEASE_LIB");
     if !has_release_lib {
         args.boot_var.push("RELEASE_LIB".to_owned());
@@ -585,7 +587,9 @@ pub(super) fn command_logger_level(
         .flags_named("-kernel")
         .filter_map(|flag| {
             flag.args
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .find(|pair| pair[0] == "logger_level")
                 .map(|pair| pair[1].as_str())
         })

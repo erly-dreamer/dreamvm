@@ -4072,7 +4072,7 @@ impl DreamNode {
         #[cfg(test)]
         if self
             .reverse_exit_admission_refusals
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::Relaxed,
                 std::sync::atomic::Ordering::Relaxed,
                 |left| left.checked_sub(1),

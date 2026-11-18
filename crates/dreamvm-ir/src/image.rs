@@ -23,7 +23,7 @@ impl PortableAtomImageId {
 
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let value = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .expect("portable module atom image identity exhausted");
@@ -45,7 +45,7 @@ impl PortableTermImageId {
 
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let value = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .expect("portable module term image identity exhausted");

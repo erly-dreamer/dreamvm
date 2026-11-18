@@ -2330,7 +2330,7 @@ impl SelectedEtfTermBuildRecipe {
                     pairs
                         .try_reserve_exact(*count)
                         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    for pair in values[start..].chunks_exact(2) {
+                    for pair in values[start..].as_chunks::<2>().0 {
                         pairs.push((pair[0], pair[1]));
                     }
                     let map = builder.canonical_map(&pairs, self.map_budget(*count)?)?;

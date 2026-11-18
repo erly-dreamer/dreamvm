@@ -833,7 +833,14 @@ impl dreamvm_nif::Encode for NativeSysStatus {
         context: &mut dreamvm_nif::EncodeContext<'build, '_>,
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         let mut dictionary = context.nil()?;
-        for pair in self.metadata.dictionary_roles.chunks_exact(2).rev() {
+        for pair in self
+            .metadata
+            .dictionary_roles
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .rev()
+        {
             let key = pair[0].encode(context)?;
             let value = pair[1].encode(context)?;
             let pair = context.tuple(&[key, value])?;

@@ -9,8 +9,10 @@ fn scoped_binary_projection_preserves_leased_windows_and_inline_bounds() {
     let inline_one = [0xa5_u8];
     let inline_many = (0_u8..64).collect::<Vec<_>>();
     let inline_many_words = inline_many
-        .chunks_exact(8)
-        .map(|chunk| u64::from_be_bytes(chunk.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&chunk| u64::from_be_bytes(chunk))
         .collect::<Vec<_>>();
     let mut young = FreshDirectInput::empty();
     let leased_index = append_direct_object(

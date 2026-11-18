@@ -4,7 +4,7 @@
 name = "ported-nif-rustler"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.100"
 publish = false
 
 # The stock-BEAM NIF is the retained OTP comparison oracle.

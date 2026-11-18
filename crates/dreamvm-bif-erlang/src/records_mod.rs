@@ -424,11 +424,9 @@ pub fn bif_records_create_selected<'call>(
             }
         }
 
-        for i in 1..pairs.len() {
-            for j in 0..i {
-                if pairs[i].0 == pairs[j].0 {
-                    return Err(selected_failure(call, ExceptionSpec::Badarg));
-                }
+        for (i, (field_atom, _)) in pairs.iter().enumerate().skip(1) {
+            if pairs[..i].iter().any(|(prev, _)| prev == field_atom) {
+                return Err(selected_failure(call, ExceptionSpec::Badarg));
             }
         }
         Ok(pairs)

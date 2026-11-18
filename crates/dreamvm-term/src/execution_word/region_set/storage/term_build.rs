@@ -5898,7 +5898,7 @@ mod tests {
             panic!("map root")
         };
         assert_eq!(*pair_count, 2);
-        for (index, pair) in children.chunks_exact(2).enumerate() {
+        for (index, pair) in children.as_chunks::<2>().0.iter().enumerate() {
             let TermBuildValue::Node(key) = plan.values[pair[0]] else {
                 panic!("tuple key")
             };

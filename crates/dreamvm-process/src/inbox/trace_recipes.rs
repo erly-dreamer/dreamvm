@@ -231,7 +231,6 @@ impl ResidentGcTraceOperation {
         }
     }
 
-    #[must_use]
     pub fn fields(
         self,
         info: ResidentGcTraceInfo,

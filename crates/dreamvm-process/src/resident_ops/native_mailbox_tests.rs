@@ -2629,7 +2629,7 @@ fn native_sys_metadata_refreshes_and_cancels_without_consuming_the_inbox() {
         // The canonical dictionary owner enumerates hashed buckets, so
         // preserve the complete key/value mapping without assuming Vec order.
         let mut seen_keys = [false; 128];
-        for pair in metadata.dictionary_roles.chunks_exact(2) {
+        for pair in metadata.dictionary_roles.as_chunks::<2>().0 {
             let key = pair[0]
                 .as_portable_small()
                 .expect("native dictionary keys are immediate integers");

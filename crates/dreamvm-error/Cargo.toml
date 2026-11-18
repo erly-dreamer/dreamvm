@@ -2,6 +2,7 @@
 name = "dreamvm-error"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 description = "BEAM exceptions and native dispatch control values for DREAM"

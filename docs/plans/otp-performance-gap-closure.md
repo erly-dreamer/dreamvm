@@ -413,7 +413,8 @@ shows those costs. Keep observable kernel I/O processes and make their normal
 execution cheaper. Do not reopen the rejected boot-image path without new
 workload evidence; dormant-carriage cleanup has its own backlog entry.
 
-Additional accounting, reduction and dispatch changes must be
+[Term preparation follow-ups](term-preparation-and-ownership.md) retain leaf
+optimizations. Additional accounting, reduction and dispatch changes must be
 chosen from their current consumers rather than the old tunables list.
 Measure full application/compiler, socket, compression, timer and distribution
 work where the original attribution did not cover it.

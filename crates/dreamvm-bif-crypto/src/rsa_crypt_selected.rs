@@ -957,7 +957,9 @@ E3D1000ACCBF0F7FD7523C0D04959B85FAC86DA465AA6E796E38271C84CD";
     fn unhex(source: &str) -> Vec<u8> {
         source
             .as_bytes()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|digits| {
                 let text = std::str::from_utf8(digits).expect("ASCII hex");
                 u8::from_str_radix(text, 16).expect("valid pinned hex")

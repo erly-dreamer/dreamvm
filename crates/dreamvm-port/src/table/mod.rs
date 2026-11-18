@@ -1327,7 +1327,7 @@ fn subtract_pending_messages(pending_messages: &AtomicUsize, count: usize) {
     if count == 0 {
         return;
     }
-    let _ = pending_messages.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+    let _ = pending_messages.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
         Some(current.saturating_sub(count))
     });
 }

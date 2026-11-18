@@ -456,7 +456,7 @@ static REF_COUNTER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 
 fn try_next_ref_counter(counter: &core::sync::atomic::AtomicU64) -> Option<u64> {
     counter
-        .fetch_update(
+        .try_update(
             core::sync::atomic::Ordering::Relaxed,
             core::sync::atomic::Ordering::Relaxed,
             |last| last.checked_add(1),

@@ -157,12 +157,9 @@ impl ProcessKernel {
             .into_runtime_admission()
             .expect("a store admission rejects a table-bound reservation");
         let Self {
-            state: _,
             residents,
             host_attachments,
             fibers,
-            #[cfg(feature = "beam")]
-                vm_registries: _,
             ..
         } = self;
         let seat = residents

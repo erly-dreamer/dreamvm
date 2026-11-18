@@ -203,7 +203,8 @@ impl PreparedClassicOutputSubscriptions {
                 .reply
                 .get_mut(1..)
                 .unwrap_or_default()
-                .chunks_exact_mut(5)
+                .as_chunks_mut::<5>()
+                .0
             {
                 field[1..].copy_from_slice(&quantity.to_be_bytes());
             }

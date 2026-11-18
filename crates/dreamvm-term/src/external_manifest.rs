@@ -233,7 +233,7 @@ impl DomainCounters {
             );
         });
         let previous = counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_add(amount))
             })
             .expect("saturating counter update always supplies a value");

@@ -2,6 +2,7 @@
 name = "dreamvm-port"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 description = "Erlang ports, external processes, and native port drivers for DREAM"

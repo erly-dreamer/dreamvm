@@ -783,9 +783,9 @@ fn emit_instrs(
         if idx < skip_until {
             continue;
         }
-        let diagnostic_source = (inst_id == 0)
-            .then(|| process_source_ip(source_ips, idx))
-            .and_then(|offset| diagnostics.as_deref().map(|capture| (capture, offset)));
+        let diagnostic_source = diagnostics
+            .as_deref()
+            .zip((inst_id == 0).then(|| process_source_ip(source_ips, idx)));
         if let Some((capture, offset)) = diagnostic_source {
             capture.set_beam_source(builder, offset);
         }

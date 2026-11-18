@@ -58,12 +58,7 @@ mod tests {
     fn accounted_future_restores_ambient_scope_after_pending_and_drop() {
         use dreamvm_alloc::{AllocationCategory, VmAccounting, capture_context};
         use std::sync::Mutex;
-        use std::task::{Wake, Waker};
-
-        struct NoopWake;
-        impl Wake for NoopWake {
-            fn wake(self: Arc<Self>) {}
-        }
+        use std::task::Waker;
 
         struct ScopeProbe(Arc<Mutex<Vec<Option<AllocationCategory>>>>);
         impl Future for ScopeProbe {
@@ -90,8 +85,7 @@ mod tests {
         let selected = owner.context(AllocationCategory::Other);
         let ambient = owner.context(AllocationCategory::Processes);
         let _ambient = ambient.enter();
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
+        let mut cx = Context::from_waker(Waker::noop());
 
         let selected_observations = Arc::new(Mutex::new(Vec::new()));
         let mut selected_future = AccountedFuture::new(

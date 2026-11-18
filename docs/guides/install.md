@@ -15,7 +15,7 @@ first build. A source checkout needs:
   checkout at `../erly/` (erly provides the foundational BEAM primitives that
   DREAM builds on);
 - the Rust toolchain pinned in `mise.toml` and `rust-toolchain.toml` (currently
-  Rust 1.95.0);
+  Rust 1.100.0);
 - `mise` for the Erlang and Elixir versions pinned in `mise.toml`;
 - `just`, the command runner holding the canonical build and test recipes;
 - a C toolchain and the normal native build dependencies used by Cargo crates.

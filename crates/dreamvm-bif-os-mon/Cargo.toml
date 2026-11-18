@@ -2,6 +2,7 @@
 name = "dreamvm-bif-os-mon"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 description = "Native system metrics for Erlang's os_mon applications on DREAM"

@@ -41,7 +41,7 @@ name = "consumer"
 version = "0.0.0"
 edition = "2021"
 
-[dependencies]
+[dev-dependencies]
 path-fixtures = { path = "../path-fixtures" }
 EOF
 cat >"$source_workspace/consumer/src/lib.rs" <<'EOF'
@@ -98,8 +98,8 @@ then
 fi
 
 warm_before="$(
-    find "$relocated_target/debug/deps" \
-        -maxdepth 1 -type f -name 'libwarm_cache-*.rlib' -print -quit
+    find "$relocated_target/debug" \
+        -type f \( -name 'libwarm_cache-*.rlib' -o -name 'libwarm_cache.rlib' \) -print -quit
 )"
 if [[ -z "$warm_before" ]]; then
     echo "FAIL: warm-cache artifact missing before targeted invalidation" >&2

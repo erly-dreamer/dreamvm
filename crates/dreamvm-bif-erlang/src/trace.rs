@@ -90,7 +90,7 @@ pub fn session_pattern_count_delta(delta: i64) {
         // Saturating subtract to avoid underflow on double-remove races.
         let _ = vm
             .sessions_with_patterns
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub((-delta) as u64))
             });
     }
@@ -179,7 +179,7 @@ pub fn drain_selected_trace_session_retirements_on(
 }
 
 fn decrement_session_counter(counter: &AtomicU64) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_sub(1))
     });
 }
@@ -3660,7 +3660,7 @@ pub fn forget_module_breakpoints_on(vm: &crate::vm_registries::VmRegistries, mod
             decrement_session_counter(&vm.sessions_with_call_count);
         }
         if before && !ordinary_patterns_active(registry) {
-            let _ = vm.sessions_with_patterns.fetch_update(
+            let _ = vm.sessions_with_patterns.try_update(
                 Ordering::Relaxed,
                 Ordering::Relaxed,
                 |count| Some(count.saturating_sub(1)),

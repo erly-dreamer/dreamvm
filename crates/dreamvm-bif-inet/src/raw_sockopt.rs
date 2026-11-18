@@ -345,8 +345,11 @@ pub(crate) fn recvmsg_ordinal(
     let mut offset = 0usize;
     while let Some(Ok(header)) = received_control_header(&control, offset) {
         if header.level == libc::SOL_SOCKET && header.kind == libc::SCM_RIGHTS {
-            for bytes in control[header.data].chunks_exact(std::mem::size_of::<i32>()) {
-                let ordinal = i32::from_ne_bytes(bytes.try_into().expect("descriptor width"));
+            for &bytes in control[header.data]
+                .as_chunks::<{ std::mem::size_of::<i32>() }>()
+                .0
+            {
+                let ordinal = i32::from_ne_bytes(bytes);
                 if ordinal >= 0 {
                     // SAFETY: SCM_RIGHTS contains new descriptors installed by
                     // this successful recvmsg. Each is adopted exactly once.
@@ -1178,9 +1181,11 @@ pub(crate) fn recvmmsg_ordinal(
         let mut offset = 0;
         while let Some(Ok(control)) = received_control_header(&message.control, offset) {
             if control.level == libc::SOL_SOCKET && control.kind == libc::SCM_RIGHTS {
-                for bytes in message.control[control.data].chunks_exact(std::mem::size_of::<i32>())
+                for &bytes in message.control[control.data]
+                    .as_chunks::<{ std::mem::size_of::<i32>() }>()
+                    .0
                 {
-                    let ordinal = i32::from_ne_bytes(bytes.try_into().expect("descriptor width"));
+                    let ordinal = i32::from_ne_bytes(bytes);
                     if ordinal >= 0 {
                         // SAFETY: each SCM_RIGHTS ordinal is a newly installed
                         // descriptor from this message, adopted exactly once.

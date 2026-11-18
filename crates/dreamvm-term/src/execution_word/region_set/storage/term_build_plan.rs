@@ -3321,7 +3321,7 @@ pub(super) fn prepare_term_build_hamt_words(
     entries
         .try_reserve_exact(children.len() / 2)
         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    for fields in children.chunks_exact(2) {
+    for fields in children.as_chunks::<2>().0 {
         let mut resolve = |value| {
             resolve_term_build_value(
                 plan,

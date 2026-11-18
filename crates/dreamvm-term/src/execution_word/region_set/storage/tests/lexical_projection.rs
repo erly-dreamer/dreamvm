@@ -797,7 +797,7 @@ fn live_semantic_operation_budget_covers_admitted_resident_families_and_retry() 
     super::map_semantic::append_canonical_direct_map(&mut owner, &domain, &mut roots, &pairs);
     super::map_semantic::append_canonical_direct_map(&mut owner, &domain, &mut roots, &pairs);
 
-    for (left, right) in roots.chunks_exact(2).map(|pair| (pair[0], pair[1])) {
+    for &[left, right] in roots.as_chunks::<2>().0 {
         owner
             .with_owner_term_ref_pair(left, right, |left, right| {
                 assert!(left.exact_equal(&right).unwrap());

@@ -719,7 +719,12 @@ impl<'seg> YoungCursor<'seg> {
         let nil_storage = ObjectStorageWord::execution(ExecutionWord::nil());
         let mut next_raw = root.raw();
         let last_index = length - 1;
-        for (index, cell) in core.young.words[start..end].chunks_exact_mut(2).enumerate() {
+        for (index, cell) in core.young.words[start..end]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
             next_raw += cell_stride;
             cell[0] = nil_storage;
             cell[1] = if index < last_index {
@@ -747,7 +752,7 @@ impl<'seg> YoungCursor<'seg> {
         let (root, start) = self.reserve_list_spine(bytes.len())?;
         let end = start + bytes.len() * 2;
         let words = &mut self.core_mut().young.words[start..end];
-        for (pair, &byte) in words.chunks_exact_mut(2).zip(bytes) {
+        for (pair, &byte) in words.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
             let small = ExecutionWord::small(i64::from(byte))
                 .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
             pair[0] = ObjectStorageWord::execution(small);

@@ -703,7 +703,7 @@ pub(super) fn consume_active_frame_credit(inner: &SocketInner) {
     use std::sync::atomic::Ordering;
     let _ = inner
         .active_budget
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |budget| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |budget| {
             (budget > 0).then_some(budget.saturating_sub(1))
         });
 }

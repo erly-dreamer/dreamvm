@@ -12293,7 +12293,7 @@ impl Process {
     /// cluster when none were ever queued.
     pub fn drain_pending_introspect(&mut self) -> Vec<PendingIntrospect> {
         self.rare_opt_mut()
-            .map_or_else(Vec::new, |r| r.pending_introspect.drain(..).collect())
+            .map_or_else(Vec::new, |r| std::mem::take(&mut r.pending_introspect))
     }
 
     /// Arm an explicit collection. A major request dominates queued minor ones.
@@ -13120,7 +13120,7 @@ impl Process {
     /// Drain system-GC replies after the collection completes.
     pub fn drain_pending_system_gc(&mut self) -> Vec<PendingSystemGc> {
         self.rare_opt_mut()
-            .map_or_else(Vec::new, |r| r.pending_system_gc.drain(..).collect())
+            .map_or_else(Vec::new, |r| std::mem::take(&mut r.pending_system_gc))
     }
 
     /// Snapshot accepted selected collection replies without removing roots.
@@ -13258,7 +13258,7 @@ impl Process {
     /// Drain code checks at the target-owned interpreter serve point.
     pub fn drain_pending_system_code_checks(&mut self) -> Vec<PendingSystemCodeCheck> {
         self.rare_opt_mut().map_or_else(Vec::new, |r| {
-            r.pending_system_code_checks.drain(..).collect()
+            std::mem::take(&mut r.pending_system_code_checks)
         })
     }
 

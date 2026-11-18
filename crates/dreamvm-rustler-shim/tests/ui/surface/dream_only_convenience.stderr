@@ -27,20 +27,20 @@ error[E0277]: can't compare `rustler::Atom` with `dreamvm_term::OwnedTerm`
   |                  ^^ no implementation for `rustler::Atom == dreamvm_term::OwnedTerm`
   |
   = help: the trait `PartialEq<dreamvm_term::OwnedTerm>` is not implemented for `rustler::Atom`
-help: the following other types implement trait `PartialEq<Rhs>`
+help: `rustler::Atom` implements trait `PartialEq<Rhs>`
  --> src/atom.rs
   |
   | #[derive(Clone, PartialEq, Eq, Hash)]
-  |                 ^^^^^^^^^ `rustler::Atom` implements `PartialEq`
+  |                 ^^^^^^^^^ `PartialEq`
 ...
   | impl PartialEq<Term<'_>> for Atom {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `rustler::Atom` implements `PartialEq<rustler::Term<'_>>`
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `PartialEq<rustler::Term<'_>>`
 
-error[E0599]: no function or associated item named `from_vec` found for struct `OwnedBinary` in the current scope
+error[E0599]: no associated function or constant named `from_vec` found for struct `OwnedBinary` in the current scope
   --> tests/ui/surface/dream_only_convenience.rs:13:26
    |
 13 |     let _ = OwnedBinary::from_vec(vec![1, 2, 3]);
-   |                          ^^^^^^^^ function or associated item not found in `OwnedBinary`
+   |                          ^^^^^^^^ associated function or constant not found in `OwnedBinary`
    |
 note: if you're trying to build a new `OwnedBinary` consider using one of the following associated functions:
       OwnedBinary::new
@@ -58,11 +58,11 @@ help: there is an associated function `from` with a similar name
 13 +     let _ = OwnedBinary::from(vec![1, 2, 3]);
    |
 
-error[E0599]: no function or associated item named `from_slice` found for struct `OwnedBinary` in the current scope
+error[E0599]: no associated function or constant named `from_slice` found for struct `OwnedBinary` in the current scope
   --> tests/ui/surface/dream_only_convenience.rs:14:26
    |
 14 |     let _ = OwnedBinary::from_slice(b"not upstream");
-   |                          ^^^^^^^^^^ function or associated item not found in `OwnedBinary`
+   |                          ^^^^^^^^^^ associated function or constant not found in `OwnedBinary`
    |
 note: if you're trying to build a new `OwnedBinary` consider using one of the following associated functions:
       OwnedBinary::new

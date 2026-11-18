@@ -689,7 +689,7 @@ impl PendingSocketSend {
             u64::try_from(bytes).map_err(|_| std::io::Error::other("send backlog overflow"))?;
         let previous = stats
             .pending_send
-            .fetch_update(
+            .try_update(
                 std::sync::atomic::Ordering::SeqCst,
                 std::sync::atomic::Ordering::SeqCst,
                 |pending| pending.checked_add(bytes),

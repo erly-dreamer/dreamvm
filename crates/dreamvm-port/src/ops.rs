@@ -262,7 +262,6 @@ impl PreparedOwnedPortExit<'_> {
     /// The process-side preparation reserves the stable owner route, wake,
     /// staged entry, and cohort storage before cloning the abnormal reason.
     /// Monitor delivery continues to retain this original immutable owner.
-    #[must_use]
     pub fn link_exits(&self) -> impl ExactSizeIterator<Item = PreparedPortLinkExit<'_>> {
         self.close.links().iter().map(|owner| {
             let from = self.close.port();

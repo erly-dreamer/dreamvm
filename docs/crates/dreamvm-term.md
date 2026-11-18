@@ -1184,6 +1184,8 @@ No full-pair cache lives in a freshly opened semantic source. Synchronous full
 map consumers use checked visitation; the bounded resource/buffer magic-field
 probe retains its existing indexed projection.
 
+Physical scaling work and unused preparation machinery belong to
+[term preparation and ownership](../plans/term-preparation-and-ownership.md).
 The Young-only Minor path retains exact generic attribution fallbacks. Complete
 OTP geometry, combined runtime qualification and whole-runtime performance
 recovery remain open.

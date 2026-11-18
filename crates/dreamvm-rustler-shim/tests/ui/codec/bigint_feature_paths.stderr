@@ -2,7 +2,9 @@ error[E0432]: unresolved import `rustler::BigInt`
  --> tests/ui/codec/bigint_feature_paths.rs:1:5
   |
 1 | use rustler::BigInt as RootBigInt;
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `BigInt` in the root
+  |     ^^^^^^^^^------^^^^^^^^^^^^^^
+  |              |
+  |              no `BigInt` in the root
   |
 note: found an item that was configured out
  --> src/lib.rs
@@ -16,7 +18,9 @@ error[E0432]: unresolved import `rustler::types::BigInt`
  --> tests/ui/codec/bigint_feature_paths.rs:2:5
   |
 2 | use rustler::types::BigInt as TypesBigInt;
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `BigInt` in `types`
+  |     ^^^^^^^^^^^^^^^^------^^^^^^^^^^^^^^^
+  |                     |
+  |                     no `BigInt` in `types`
   |
 note: found an item that was configured out
  --> src/types.rs
@@ -30,7 +34,9 @@ error[E0432]: unresolved import `rustler::types::big_int`
  --> tests/ui/codec/bigint_feature_paths.rs:4:5
   |
 4 | use rustler::types::big_int as _;
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `big_int` in `types`
+  |     ^^^^^^^^^^^^^^^^-------^^^^^
+  |                     |
+  |                     no `big_int` in `types`
   |
 note: found an item that was configured out
  --> src/types.rs

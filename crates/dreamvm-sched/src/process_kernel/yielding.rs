@@ -481,7 +481,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
         pairs
             .try_reserve_exact(hashes.len())
             .map_err(|_| Failure::Allocation)?;
-        for pair in ordinals[1..].chunks_exact(2) {
+        for pair in ordinals[1..].as_chunks::<2>().0 {
             pairs.push((
                 root_plan
                     .yielding_bif_complete_ordinal(pair[0])

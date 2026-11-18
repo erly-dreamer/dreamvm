@@ -83,9 +83,9 @@ fn dump_ip_in_function() {
 
     let start = target_ip.saturating_sub(context);
     let end = (target_ip + context + 1).min(m.instructions.len());
-    for ip in start..end {
+    for (ip, instr) in m.instructions.iter().enumerate().take(end).skip(start) {
         let marker = if ip == target_ip { ">>>" } else { "   " };
-        eprintln!("  {marker} ip={ip:5}: {:?}", m.instructions[ip]);
+        eprintln!("  {marker} ip={ip:5}: {instr:?}");
     }
 
     // Dump a specific label's offset.

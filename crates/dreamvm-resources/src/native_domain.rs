@@ -384,7 +384,7 @@ impl NativeResourceDomain {
 
         let monitor = NativeResourceMonitor {
             serial: NEXT_NATIVE_RESOURCE_MONITOR
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                     current.checked_add(1)
                 })
                 .expect("native resource monitor identity exhausted"),

@@ -2,8 +2,9 @@ error[E0432]: unresolved imports `rustler::types::CaughtDispatch`, `rustler::typ
  --> tests/ui/surface/private_dirty_transport.rs:1:22
   |
 1 | use rustler::types::{CaughtDispatch as TypesCaughtDispatch, OwnedTerm as TypesOwnedTerm};
-  |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^^^^^^^^^^^^^ no `OwnedTerm` in `types`
-  |                      |
+  |                      --------------^^^^^^^^^^^^^^^^^^^^^^^  ---------^^^^^^^^^^^^^^^^^^
+  |                      |                                      |
+  |                      |                                      no `OwnedTerm` in `types`
   |                      no `CaughtDispatch` in `types`
 
 error[E0432]: unresolved imports `rustler::CaughtDispatch`, `rustler::OwnedTerm`

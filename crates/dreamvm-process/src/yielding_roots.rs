@@ -217,7 +217,7 @@ impl ResidentYieldingRootSlab {
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
         occupancy_index.extend(slots.iter().map(|slot| usize::from(slot.value.is_some())));
         for index in 1..=slots.len() {
-            if let Some(parent) = index.checked_add(index & index.wrapping_neg())
+            if let Some(parent) = index.checked_add(index.isolate_lowest_one())
                 && parent <= slots.len()
             {
                 let count = occupancy_index[index - 1];
@@ -295,7 +295,7 @@ impl ResidentYieldingRootSlab {
             } else {
                 self.occupancy_index[index - 1] -= 1;
             }
-            let Some(next) = index.checked_add(index & index.wrapping_neg()) else {
+            let Some(next) = index.checked_add(index.isolate_lowest_one()) else {
                 break;
             };
             index = next;
@@ -477,7 +477,7 @@ impl ResidentYieldingRootSlab {
         let end = index
             .checked_add(1)
             .expect("root extent was admitted before publication");
-        let begin = end - (end & end.wrapping_neg());
+        let begin = end - end.isolate_lowest_one();
         let count = self.prefix_occupied(index) - self.prefix_occupied(begin) + 1;
         let generation = core::num::NonZeroU64::MIN;
         self.slots.push(ResidentYieldingRootSlot {

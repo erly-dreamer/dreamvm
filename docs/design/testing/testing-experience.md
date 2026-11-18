@@ -514,10 +514,11 @@ DREAM: boot the application once, snapshot the VM, and start every test from
 a copy-on-write fork of that snapshot. Suite setup cost collapses to
 per-suite instead of per-test, and every test still gets pristine state.
 
-Deferred to a later-wave VM snapshot and restore design. When a production
-snapshot and restore lifecycle is introduced, design its contract with the
-fork-for-tests consumer in mind alongside serverless startup rather than
-building a test-only snapshot format first.
+Blocked on the later-wave
+[checkpoint and restore program](../future/checkpoint-restore.md). If its OS-image
+evidence eventually justifies a VM-native format, design the contract with the
+fork-for-tests consumer in mind, not only the serverless one. Do not build a
+test-only snapshot mechanism first.
 
 ### 9. Cross-boundary hooks
 

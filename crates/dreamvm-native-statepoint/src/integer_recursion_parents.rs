@@ -267,7 +267,9 @@ impl IntegerRecursionParentSchema<'_> {
             return Err(IntegerRecursionParentRejection::Extent);
         }
         for record in words
-            .chunks_exact(RECORD_WORDS)
+            .as_chunks::<RECORD_WORDS>()
+            .0
+            .iter()
             .take(active_records as usize)
         {
             self.action_for_coordinate(record[COORDINATE_WORD])
@@ -315,7 +317,9 @@ impl VerifiedIntegerRecursionParentRecords<'_, '_> {
     /// violation. The borrowed record bank cannot change while this view lives.
     pub fn actions(&self) -> impl Iterator<Item = &ExecutionAction> {
         self.words
-            .chunks_exact(RECORD_WORDS)
+            .as_chunks::<RECORD_WORDS>()
+            .0
+            .iter()
             .take(self.active_records as usize)
             .map(|record| {
                 self.schema

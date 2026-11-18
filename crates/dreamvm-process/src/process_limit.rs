@@ -179,7 +179,7 @@ impl ProcessAdmission {
 
     fn advance_capacity_epoch(&self) {
         self.capacity_epoch
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
                 epoch.checked_add(1)
             })
             .expect("process-capacity release epoch exhausted");
