@@ -18,16 +18,16 @@ use dreamvm_core_heap::binary::{
 };
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::hamt::map_put_raw;
-use dreamvm_core_heap::region::{HeapMut, RegionOwner};
+use dreamvm_core_heap::region::{HeapMut, RegionOwner, compute_key_tuple_flags};
 use dreamvm_core_heap::term_cmp::collect_map_pairs;
 use dreamvm_core_jit::JitEngine;
 use dreamvm_core_word::{
-    ATOM_ERROR, AtomTable, BIG_INT_FLAG_NEGATIVE, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW,
-    HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_LOCAL_REF,
-    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HeaderWord, RawWord, SMALL_MAX, SPACE_YOUNG,
-    TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    ATOM_ERROR, AtomTable, BIG_INT_FLAG_NEGATIVE, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN,
+    EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HeaderWord, RawWord, SMALL_MAX,
+    SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
 };
-use erly_etf::{BigInt, BitBinary, EtfFloat, Export, Sign, Term};
+use erly_etf::{BigInt, BitBinary, EtfFloat, Export, NativeRecord, NewFun, Sign, Term};
 use erly_symbols::{Atom, Pid as EtfPid, Port as EtfPort, Ref as EtfRef};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +42,13 @@ pub fn shared_fixture_bytes(name: &str) -> Vec<u8> {
     let path = base.join(format!("{name}.beam"));
     std::fs::read(&path)
         .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", path.display()))
+}
+
+pub fn interp_local_fixture_bytes(name: &str) -> Vec<u8> {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-interp/tests/fixtures");
+    let path = base.join(format!("{name}.beam"));
+    std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("failed to read interp fixture {}: {e}", path.display()))
 }
 
 pub fn bucket_c_fixture_dir() -> PathBuf {
@@ -69,7 +76,7 @@ impl MicroCoreHarness {
     pub fn new() -> Self {
         let atoms = Arc::new(AtomTable::with_bootstrap());
         let mut cs = CodeServer::new();
-        for baseline in ["otp/erlang", "otp/lists", "otp/maps"] {
+        for baseline in ["otp/erlang", "otp/lists", "otp/maps", "otp/ets"] {
             let bytes = shared_fixture_bytes(baseline);
             let module = load_beam_module(&bytes, &atoms)
                 .unwrap_or_else(|e| panic!("baseline {baseline}.beam must load: {e:?}"));
@@ -85,6 +92,11 @@ impl MicroCoreHarness {
 
     pub fn load_shared_fixture(&mut self, name: &str) {
         let bytes = shared_fixture_bytes(name);
+        self.load_beam_bytes(&bytes, name);
+    }
+
+    pub fn load_interp_local_fixture(&mut self, name: &str) {
+        let bytes = interp_local_fixture_bytes(name);
         self.load_beam_bytes(&bytes, name);
     }
 
@@ -304,7 +316,9 @@ impl MicroCoreHarness {
                 let term = actor
                     .exec
                     .heap
-                    .with_turn_read(value, |read, _| raw_word_to_etf(read, &self.atoms, value))
+                    .with_turn_read(value, |read, _| {
+                        raw_word_to_etf_with_code(read, &self.atoms, Some(&self.code_server), value)
+                    })
                     .expect("TurnRead for return value");
                 DualExecOutcome::Value(term)
             }
@@ -320,7 +334,14 @@ impl MicroCoreHarness {
                 let reason_term = actor
                     .exec
                     .heap
-                    .with_turn_read(reason, |read, _| raw_word_to_etf(read, &self.atoms, reason))
+                    .with_turn_read(reason, |read, _| {
+                        raw_word_to_etf_with_code(
+                            read,
+                            &self.atoms,
+                            Some(&self.code_server),
+                            reason,
+                        )
+                    })
                     .expect("TurnRead for exception reason");
                 DualExecOutcome::Exception {
                     class: class_str,
@@ -343,16 +364,27 @@ impl MicroCoreHarness {
         });
         let lits = self.code_server.global_literals();
         if let Some(ret) = &rec.normal_return {
-            DualExecOutcome::Value(detached_to_etf(ret, &self.atoms, lits))
+            DualExecOutcome::Value(detached_to_etf_with_code(
+                ret,
+                &self.atoms,
+                lits,
+                Some(&self.code_server),
+            ))
         } else if let Some((cls_atom, rsn_det)) = &rec.uncaught_exception {
             let class = self
                 .atoms
                 .resolve(*cls_atom)
                 .unwrap_or_else(|| "error".to_string());
-            let reason = detached_to_etf(rsn_det, &self.atoms, lits);
+            let reason =
+                detached_to_etf_with_code(rsn_det, &self.atoms, lits, Some(&self.code_server));
             DualExecOutcome::Exception { class, reason }
         } else {
-            let reason = detached_to_etf(&rec.exit_reason, &self.atoms, lits);
+            let reason = detached_to_etf_with_code(
+                &rec.exit_reason,
+                &self.atoms,
+                lits,
+                Some(&self.code_server),
+            );
             DualExecOutcome::Exception {
                 class: self
                     .atoms
@@ -393,10 +425,19 @@ pub fn etf_to_detached(atoms: &AtomTable, lit_pool: &Arc<[RawWord]>, term: &Term
 }
 
 pub fn detached_to_etf(det: &DetachedTerm, atoms: &AtomTable, lit_pool: &Arc<[RawWord]>) -> Term {
+    detached_to_etf_with_code(det, atoms, lit_pool, None)
+}
+
+pub fn detached_to_etf_with_code(
+    det: &DetachedTerm,
+    atoms: &AtomTable,
+    lit_pool: &Arc<[RawWord]>,
+    cs: Option<&CodeServer>,
+) -> Term {
     let mut owner = RegionOwner::with_literals(256, 64, Arc::clone(lit_pool));
     let w = det.materialize_into(&mut owner);
     owner
-        .with_turn_read(w, |read, _| raw_word_to_etf(read, atoms, w))
+        .with_turn_read(w, |read, _| raw_word_to_etf_with_code(read, atoms, cs, w))
         .expect("TurnRead over DetachedTerm copy")
 }
 
@@ -508,7 +549,54 @@ fn alloc_etf_in_heap(heap: &mut HeapMut<'_>, atoms: &AtomTable, term: &Term) -> 
                 )
             }
         }
-        other => panic!("unsupported input Term in MicroCoreHarness: {other:?}"),
+        Term::NewFun(nf) => {
+            let m = atoms.intern(nf.module.as_str());
+            let uniq_bin = alloc_binary_raw(heap, &nf.uniq);
+            let cpid = RawWord::local_pid(0, (nf.pid.serial() & 0x3FFF) as u16, nf.pid.id());
+            let mut fvs = Vec::with_capacity(nf.free_vars.len());
+            for fv in &nf.free_vars {
+                fvs.push(alloc_etf_in_heap(heap, atoms, fv));
+            }
+            let packed = (u64::from(nf.index) << 32) | u64::from(m);
+            let meta0 =
+                RawWord::small((i64::from(nf.arity) << 32) | i64::from(nf.old_index as u32));
+            let meta1 = RawWord::small(i64::from(nf.old_uniq));
+            let mut payload = Vec::with_capacity(4 + fvs.len());
+            payload.push(meta0);
+            payload.push(meta1);
+            payload.push(uniq_bin);
+            payload.push(cpid);
+            payload.extend_from_slice(&fvs);
+            heap.alloc_closure(CLOSURE_FLAG_WIRE_FUN, packed, &payload)
+        }
+        Term::NativeRecord(rec) => {
+            let m = atoms.intern(rec.module.as_str());
+            let n = atoms.intern(rec.name.as_str());
+            let keys: Vec<RawWord> = rec
+                .fields
+                .iter()
+                .map(|(k, _)| RawWord::atom(atoms.intern(k.as_str())))
+                .collect();
+            let mut vals = Vec::with_capacity(rec.fields.len());
+            for (_, v) in &rec.fields {
+                vals.push(alloc_etf_in_heap(heap, atoms, v));
+            }
+            let kt_w = if keys.is_empty() {
+                RawWord::EMPTY_TUPLE
+            } else {
+                let flags = compute_key_tuple_flags(&keys);
+                heap.overflow_mut().alloc_key_tuple(flags, &keys)
+            };
+            let packed = (u64::from(m) << 32) | u64::from(n);
+            let ov = heap.overflow_mut();
+            let idx = ov.words.len();
+            ov.words
+                .push(RawWord::native_rec_header(vals.len(), rec.is_exported));
+            ov.words.push(RawWord(packed));
+            ov.words.push(kt_w);
+            ov.words.extend_from_slice(&vals);
+            RawWord::overflow_ref(TAG_BOXED, idx)
+        }
     }
 }
 
@@ -577,6 +665,15 @@ fn alloc_bigint_in_heap(heap: &mut HeapMut<'_>, is_neg: bool, digits_le: &[u8]) 
 }
 
 pub fn raw_word_to_etf(read: &TurnRead<'_, '_>, atoms: &AtomTable, w: RawWord) -> Term {
+    raw_word_to_etf_with_code(read, atoms, None, w)
+}
+
+pub fn raw_word_to_etf_with_code(
+    read: &TurnRead<'_, '_>,
+    atoms: &AtomTable,
+    cs: Option<&CodeServer>,
+    w: RawWord,
+) -> Term {
     if w.is_nil() {
         return Term::Nil;
     }
@@ -612,10 +709,10 @@ pub fn raw_word_to_etf(read: &TurnRead<'_, '_>, atoms: &AtomTable, w: RawWord) -
             let Some((h, t)) = read.as_cons(read.brand(cur)) else {
                 break;
             };
-            elems.push(raw_word_to_etf(read, atoms, h.raw()));
+            elems.push(raw_word_to_etf_with_code(read, atoms, cs, h.raw()));
             cur = t.raw();
         }
-        let tail = raw_word_to_etf(read, atoms, cur);
+        let tail = raw_word_to_etf_with_code(read, atoms, cs, cur);
         return list_term(elems, tail);
     }
     if w.tag() == TAG_TUPLE {
@@ -623,7 +720,7 @@ pub fn raw_word_to_etf(read: &TurnRead<'_, '_>, atoms: &AtomTable, w: RawWord) -
         let idx = w.ptr_index();
         let arity = RawWord::header_payload(s[idx].0);
         let elems = (0..arity)
-            .map(|i| raw_word_to_etf(read, atoms, s[idx + 1 + i]))
+            .map(|i| raw_word_to_etf_with_code(read, atoms, cs, s[idx + 1 + i]))
             .collect();
         return Term::Tuple(elems);
     }
@@ -678,8 +775,8 @@ pub fn raw_word_to_etf(read: &TurnRead<'_, '_>, atoms: &AtomTable, w: RawWord) -
                     .into_iter()
                     .map(|(k, v)| {
                         (
-                            raw_word_to_etf(read, atoms, k),
-                            raw_word_to_etf(read, atoms, v),
+                            raw_word_to_etf_with_code(read, atoms, cs, k),
+                            raw_word_to_etf_with_code(read, atoms, cs, v),
                         )
                     })
                     .collect();
@@ -697,7 +794,8 @@ pub fn raw_word_to_etf(read: &TurnRead<'_, '_>, atoms: &AtomTable, w: RawWord) -
                 );
             }
             HDR_CLOSURE => {
-                if (hdr.flags() & CLOSURE_FLAG_EXT_FUN) != 0 {
+                let flags = hdr.flags();
+                if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
                     let packed = s[idx + 1].0;
                     let m = atoms.resolve((packed >> 32) as u32).unwrap_or_default();
                     let f = atoms.resolve(packed as u32).unwrap_or_default();
@@ -708,16 +806,97 @@ pub fn raw_word_to_etf(read: &TurnRead<'_, '_>, atoms: &AtomTable, w: RawWord) -
                         arity: ar,
                     });
                 }
+                if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
+                    let payload = hdr.payload();
+                    let packed = s[idx + 1].0;
+                    let new_idx = (packed >> 32) as u32;
+                    let m_str = atoms.resolve(packed as u32).unwrap_or_default();
+                    let meta0 = s[idx + 2].as_small().unwrap_or(0);
+                    let arity = ((meta0 >> 32) & 0xFF) as u8;
+                    let old_index = (meta0 as u32) as i32;
+                    let old_uniq = s[idx + 3].as_small().unwrap_or(0) as i32;
+                    let uniq_bv =
+                        read_binary(read, read.brand(s[idx + 4])).expect("wire fun uniq bin");
+                    let uniq: [u8; 16] = uniq_bv.as_slice().try_into().expect("16B uniq");
+                    let cpid = match &raw_word_to_etf_with_code(read, atoms, cs, s[idx + 5]) {
+                        Term::Pid(p) => p.clone(),
+                        _ => EtfPid::new(Atom::known("nonode@nohost"), 0, 0, 0),
+                    };
+                    let env_len = payload.saturating_sub(4);
+                    let free_vars = (0..env_len)
+                        .map(|i| raw_word_to_etf_with_code(read, atoms, cs, s[idx + 6 + i]))
+                        .collect();
+                    return Term::new_fun(NewFun {
+                        size: 0,
+                        arity,
+                        uniq,
+                        index: new_idx,
+                        module: m_str.parse().unwrap(),
+                        old_index,
+                        old_uniq,
+                        pid: cpid,
+                        free_vars,
+                    });
+                }
+                if let Some(cs_ref) = cs {
+                    let payload = hdr.payload();
+                    let packed = s[idx + 1].0;
+                    let lam_idx = (packed >> 32) as usize;
+                    let target_mod = if (flags & dreamvm_core_code::CLOSURE_FLAG_HAS_MOD_ID) != 0 {
+                        cs_ref.get_by_id(packed as u32)
+                    } else {
+                        cs_ref
+                            .active_id_of(packed as u32)
+                            .and_then(|id| cs_ref.get_by_id(id))
+                    };
+                    if let Some(tm) = target_mod
+                        && let Some(lam) = tm.lambdas.get(lam_idx)
+                    {
+                        let m_str = atoms.resolve(tm.name_atom).unwrap_or_default();
+                        let free_vars = (0..payload)
+                            .map(|i| raw_word_to_etf_with_code(read, atoms, cs, s[idx + 2 + i]))
+                            .collect();
+                        return Term::new_fun(NewFun {
+                            size: 0,
+                            arity: lam.arity,
+                            uniq: tm.md5,
+                            index: lam.index,
+                            module: m_str.parse().unwrap(),
+                            old_index: lam.old_index as i32,
+                            old_uniq: lam.old_uniq as i32,
+                            pid: EtfPid::new(Atom::known("nonode@nohost"), 0, 0, 0),
+                            free_vars,
+                        });
+                    }
+                }
                 return Term::Atom("fun".parse().unwrap());
             }
             HDR_NATIVE_REC => {
                 let n_fields = hdr.payload();
-                let mut elems = Vec::with_capacity(n_fields + 1);
-                elems.push(raw_word_to_etf(read, atoms, s[idx + 1]));
+                let is_exported = RawWord::native_rec_is_exported(hdr.0);
+                let packed = s[idx + 1].0;
+                let m_str = atoms.resolve((packed >> 32) as u32).unwrap_or_default();
+                let r_str = atoms.resolve(packed as u32).unwrap_or_default();
+                let kt_w = s[idx + 2];
+                let kt_s = read.space_slice(kt_w.0);
+                let kt_idx = kt_w.ptr_index();
+                let mut fields = Vec::with_capacity(n_fields);
                 for i in 0..n_fields {
-                    elems.push(raw_word_to_etf(read, atoms, s[idx + 3 + i]));
+                    let fa = if n_fields == 0 {
+                        0
+                    } else {
+                        kt_s[kt_idx + 1 + i].as_atom().unwrap_or(0)
+                    };
+                    let fname = atoms.resolve(fa).unwrap_or_default();
+                    let fval = raw_word_to_etf_with_code(read, atoms, cs, s[idx + 3 + i]);
+                    fields.push((fname.parse().unwrap(), fval));
                 }
-                return Term::Tuple(elems);
+                return Term::native_record(NativeRecord {
+                    module: m_str.parse().unwrap(),
+                    name: r_str.parse().unwrap(),
+                    is_exported,
+                    fields,
+                });
             }
             _ => {}
         }

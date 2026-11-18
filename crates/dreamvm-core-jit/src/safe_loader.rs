@@ -14,8 +14,8 @@ use memmap2::{Mmap, MmapMut};
 
 use crate::helpers::{JitTurnCtx, RawOutcomePair};
 
-/// Hard ceiling on single-module native code bytes (`4 MiB`).
-pub const MAX_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
+/// Hard ceiling on single-module native code bytes (`16 MiB`, accommodating large OTP generated tables like `unicode_util`).
+pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum SafeLoaderError {

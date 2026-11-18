@@ -1008,6 +1008,7 @@ pub struct LambdaDesc {
     pub num_free: u16,
     pub entry_pc: u32,
     pub index: u32,
+    pub old_index: u32,
     pub old_uniq: u32,
 }
 

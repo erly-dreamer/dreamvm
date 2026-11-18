@@ -119,6 +119,7 @@ pub const ATOM_BADRECORD: u32 = 26;
 pub const ATOM_UNDEFINED: u32 = 27;
 
 pub const CLOSURE_FLAG_EXT_FUN: u8 = 1 << 0;
+pub const CLOSURE_FLAG_WIRE_FUN: u8 = 1 << 2;
 pub const BIG_INT_FLAG_NEGATIVE: u8 = 1 << 0;
 pub const NATIVE_REC_FLAG_EXPORTED: u8 = 1 << 0;
 

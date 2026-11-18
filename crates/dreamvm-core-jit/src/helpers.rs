@@ -21,12 +21,15 @@ use dreamvm_core_exec::beam_ops::{
     eval_body_unop, eval_is_function2, eval_type_test, exec_beam_bs_create_bin,
     exec_beam_bs_general, exec_beam_bs_get_binary, exec_beam_bs_get_fast_int, exec_beam_bs_get_pos,
     exec_beam_bs_init_writable, exec_beam_bs_set_pos, exec_beam_bs_start_match,
-    exec_beam_bs_test_tail, exec_call_fun_with_kernel, exec_catch_end, exec_get_map_elements,
+    exec_beam_bs_test_tail, exec_call_fun_tail_aware, exec_catch_end, exec_get_map_elements,
     exec_has_map_fields, exec_make_fun3, exec_native_record, exec_put_map, exec_recv_marker,
-    extract_symbolic_trace, extract_trace_class, raise_beam_error, raise_bif_site_error,
-    raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16, tuple_arity_of, write_reg16,
+    extract_symbolic_trace, extract_trace_class, raise_arith_op_error, raise_beam_error,
+    raise_bif_site_error, raise_func_info_clause, raise_or_unwind, read_exact_f64, read_num_as_f64,
+    read_op16, tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
 };
-use dreamvm_core_exec::cluster::{KernelTurnCtx, KernelTurnEvent, emit_beam_send};
+use dreamvm_core_exec::cluster::{
+    KernelTurnCtx, KernelTurnEvent, emit_beam_send, flush_self_turn_signals,
+};
 use dreamvm_core_exec::interp::{InterpTurnEnv, exceeds_max_heap_kill, gc_turn_roots};
 use dreamvm_core_heap::bs_match::{
     bs_get_binary_bytes_raw, bs_get_u8_raw, bs_get_u16_be_raw, bs_get_u32_be_raw,
@@ -34,8 +37,8 @@ use dreamvm_core_heap::bs_match::{
 };
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADMATCH, ATOM_BADRECORD, ATOM_CASE_CLAUSE, ATOM_ERROR,
-    ATOM_EXIT, ATOM_FUNCTION_CLAUSE, ATOM_IF_CLAUSE, ATOM_INFINITY, ATOM_THROW, ATOM_TRY_CLAUSE,
-    AtomTable, ERR_SENTINEL_TAG, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
+    ATOM_EXIT, ATOM_IF_CLAUSE, ATOM_INFINITY, ATOM_THROW, ATOM_TRY_CLAUSE, AtomTable,
+    ERR_SENTINEL_TAG, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord,
 };
 
 /// 16-byte register-returned turn outcome pair (`(rax, rdx)` on x86-64 System V).
@@ -169,6 +172,7 @@ pub struct JitKernelHooks<'turn> {
     pub terminate_self: &'turn mut Option<DetachedTerm>,
     pub default_young_cap: usize,
     pub default_old_cap: usize,
+    pub turn_budget: u32,
 }
 
 pub struct JitRustEnv<'turn, 'code> {
@@ -460,6 +464,8 @@ fn with_synced_env<R>(
                 terminate_self: None,
                 default_young_cap: kh.default_young_cap,
                 default_old_cap: kh.default_old_cap,
+                total_reds_base: actor.total_reds,
+                turn_budget: kh.turn_budget,
             };
             let r = f(&mut env, Some(&mut kctx));
             if let Some(ts) = kctx.terminate_self {
@@ -862,12 +868,13 @@ pub extern "C" fn rt_body_binop(
             Ok(val) => Ok(val),
             Err(reason_atom) => {
                 let reds = *env.reductions_left;
-                Err(raise_beam_error(
+                Err(raise_arith_op_error(
                     env,
                     pc,
                     reds,
-                    ATOM_ERROR,
-                    RawWord::atom(reason_atom),
+                    code,
+                    &[lhs, rhs],
+                    reason_atom,
                 ))
             }
         }
@@ -900,12 +907,13 @@ pub extern "C" fn rt_body_unop(
             Ok(val) => Ok(val),
             Err(reason_atom) => {
                 let reds = *env.reductions_left;
-                Err(raise_beam_error(
+                Err(raise_arith_op_error(
                     env,
                     pc,
                     reds,
-                    ATOM_ERROR,
-                    RawWord::atom(reason_atom),
+                    code,
+                    &[arg],
+                    reason_atom,
                 ))
             }
         }
@@ -1022,7 +1030,9 @@ pub extern "C" fn rt_raise_clause(
     let unwind_res = with_synced_env(actor, ctx, |env, _| {
         let reds = *env.reductions_left;
         let reason = match op_byte {
-            x if x == Opcode::BFuncInfo as u8 => RawWord::atom(ATOM_FUNCTION_CLAUSE),
+            x if x == Opcode::BFuncInfo as u8 => {
+                return raise_func_info_clause(env, pc, reds);
+            }
             x if x == Opcode::BIfEnd as u8 => RawWord::atom(ATOM_IF_CLAUSE),
             x if x == Opcode::BBadmatch as u8
                 || x == Opcode::BCaseEnd as u8
@@ -1126,8 +1136,16 @@ pub extern "C" fn rt_exec_complex(
             x if x == Opcode::BCallFun as u8 => {
                 let call_arity = insn.flags_u8();
                 let fun_w = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
-                let r =
-                    exec_call_fun_with_kernel(env, pc, &mut reds, call_arity, fun_w, false, kctx)?;
+                let tail_dealloc = tail_dealloc_after_call_fun(env.module, pc);
+                let r = exec_call_fun_tail_aware(
+                    env,
+                    pc,
+                    &mut reds,
+                    call_arity,
+                    fun_w,
+                    tail_dealloc,
+                    kctx,
+                )?;
                 *env.reductions_left = reds;
                 Ok(r.unwrap_or(pc + 1))
             }
@@ -1346,7 +1364,14 @@ pub extern "C" fn rt_exec_complex(
                 }
             }
             x if x == Opcode::BLoopRec as u8 => {
-                if let Some(msg) = env.mailbox.peek_at_cursor(*env.msg_head, env.save_cursor) {
+                let mut peeked = env.mailbox.peek_at_cursor(*env.msg_head, env.save_cursor);
+                if peeked.is_none()
+                    && let Some(kc) = kctx
+                {
+                    flush_self_turn_signals(env, kc);
+                    peeked = env.mailbox.peek_at_cursor(*env.msg_head, env.save_cursor);
+                }
+                if let Some(msg) = peeked {
                     write_reg16(env.regs, env.saved_words, insn.reg_a16(), msg);
                     Ok(pc + 1)
                 } else {

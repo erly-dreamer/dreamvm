@@ -158,6 +158,32 @@ pub static ORACLE_STDLIB_BIF_TABLE: &[CoreBifEntry] = &[
         arity: 2,
         func: cbif_erts_internal_list_to_integer_2,
     },
+    // --- `erts_debug:*` ---
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "same",
+        arity: 2,
+        func: cbif_erts_debug_same_2,
+    },
+    CoreBifEntry {
+        module: "erts_debug",
+        name: "flat_size",
+        arity: 1,
+        func: cbif_erts_debug_flat_size_1,
+    },
+    // --- `string:*` (OTP `erts` BIFs in `erl_bif_lists.c`) ---
+    CoreBifEntry {
+        module: "string",
+        name: "list_to_float",
+        arity: 1,
+        func: cbif_string_list_to_float_1,
+    },
+    CoreBifEntry {
+        module: "string",
+        name: "list_to_integer",
+        arity: 1,
+        func: cbif_string_list_to_integer_1,
+    },
     // --- `binary:*` ---
     CoreBifEntry {
         module: "binary",
@@ -828,13 +854,21 @@ fn binary_to_atom_impl<'call>(
                 return BifRet::err(BifErr::BadArg);
             };
             if txt.chars().count() > 255 {
-                return BifRet::err(BifErr::SystemLimit);
+                return BifRet::err(if existing_only {
+                    BifErr::BadArg
+                } else {
+                    BifErr::SystemLimit
+                });
             }
             txt.to_owned()
         }
         AtomEnc::Latin1 => {
             if bytes.len() > 255 {
-                return BifRet::err(BifErr::SystemLimit);
+                return BifRet::err(if existing_only {
+                    BifErr::BadArg
+                } else {
+                    BifErr::SystemLimit
+                });
             }
             bytes.iter().map(|&b| b as char).collect()
         }
@@ -888,21 +922,40 @@ fn list_to_atom_impl<'call>(
     list_w: RawWord,
     existing_only: bool,
 ) -> BifRet<'call> {
-    let Some(items) = read_proper_list_words(&env.ctx.heap, list_w) else {
-        return BifRet::err(BifErr::BadArg);
-    };
-    if items.len() > 255 {
-        return BifRet::err(BifErr::SystemLimit);
-    }
-    let mut s = String::with_capacity(items.len());
-    for w in items {
-        let Some(cp) = w.as_small().and_then(|v| u32::try_from(v).ok()) else {
+    let mut cur = list_w;
+    let mut s = String::new();
+    let mut count = 0usize;
+    while (cur.0 & TAG_MASK) == TAG_CONS
+        || ((cur.0 & TAG_MASK) == TAG_OVERFLOW && ((cur.0 >> 3) & TAG_MASK) == TAG_CONS)
+    {
+        if count >= 255 {
+            return BifRet::err(if existing_only {
+                BifErr::BadArg
+            } else {
+                BifErr::SystemLimit
+            });
+        }
+        let Some(pair) = env
+            .ctx
+            .heap
+            .object_tail(cur, TAG_CONS)
+            .and_then(|t| t.get(..2))
+        else {
+            return BifRet::err(BifErr::BadArg);
+        };
+        let elem = pair[0];
+        cur = pair[1];
+        let Some(cp) = elem.as_small().and_then(|v| u32::try_from(v).ok()) else {
             return BifRet::err(BifErr::BadArg);
         };
         let Some(ch) = char::from_u32(cp) else {
             return BifRet::err(BifErr::BadArg);
         };
         s.push(ch);
+        count += 1;
+    }
+    if !cur.is_nil() {
+        return BifRet::err(BifErr::BadArg);
     }
     if existing_only {
         match lookup_existing_atom(env.atoms, &s) {
@@ -1288,6 +1341,151 @@ fn cbif_erts_internal_list_to_integer_2<'call>(
     }
     let int_w = from_sign_and_limbs(&mut env.ctx.heap, is_neg, &limbs);
     let tup = env.ctx.heap.alloc_tuple2(int_w, cur);
+    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+}
+
+fn cbif_string_list_to_integer_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let err_tup = |env: &mut CoreBifEnv<'_, 'call, '_>, name: &str| {
+        let rsn = RawWord::atom(env.atoms.intern(name));
+        let t = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_ERROR), rsn);
+        BifRet::ok(BifVal::from_raw_unchecked_call(t))
+    };
+    let mut cur = args[0].raw();
+    if cur.is_nil() {
+        return err_tup(env, "no_integer");
+    }
+    if (cur.0 & TAG_MASK) != TAG_CONS {
+        return err_tup(env, "not_a_list");
+    }
+    let mut is_neg = false;
+    if let Some(pair) = env
+        .ctx
+        .heap
+        .object_tail(cur, TAG_CONS)
+        .and_then(|s| s.get(..2))
+    {
+        if pair[0] == RawWord::small(b'-' as i64) {
+            is_neg = true;
+            cur = pair[1];
+        } else if pair[0] == RawWord::small(b'+' as i64) {
+            cur = pair[1];
+        }
+    }
+    let mut limbs: Vec<u64> = Vec::new();
+    let mut digits_seen = 0usize;
+    while (cur.0 & TAG_MASK) == TAG_CONS {
+        let Some(pair) = env
+            .ctx
+            .heap
+            .object_tail(cur, TAG_CONS)
+            .and_then(|s| s.get(..2))
+        else {
+            break;
+        };
+        let Some(ch_i64) = pair[0]
+            .as_small()
+            .filter(|&v| (b'0' as i64..=b'9' as i64).contains(&v))
+        else {
+            break;
+        };
+        mul_add_limbs(&mut limbs, 10, (ch_i64 - b'0' as i64) as u64);
+        digits_seen += 1;
+        cur = pair[1];
+    }
+    if digits_seen == 0 {
+        return err_tup(env, "no_integer");
+    }
+    let int_w = from_sign_and_limbs(&mut env.ctx.heap, is_neg, &limbs);
+    let tup = env.ctx.heap.alloc_tuple2(int_w, cur);
+    BifRet::ok(BifVal::from_raw_unchecked_call(tup))
+}
+
+fn cbif_string_list_to_float_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let err_tup = |env: &mut CoreBifEnv<'_, 'call, '_>, name: &str| {
+        let rsn = RawWord::atom(env.atoms.intern(name));
+        let t = env.ctx.heap.alloc_tuple2(RawWord::atom(ATOM_ERROR), rsn);
+        BifRet::ok(BifVal::from_raw_unchecked_call(t))
+    };
+    let start = args[0].raw();
+    if start.is_nil() {
+        return err_tup(env, "no_float");
+    }
+    if (start.0 & TAG_MASK) != TAG_CONS {
+        return err_tup(env, "not_a_list");
+    }
+
+    let mut ascii: Vec<(u8, RawWord)> = Vec::new();
+    let mut cur = start;
+    while (cur.0 & TAG_MASK) == TAG_CONS && ascii.len() < 1024 {
+        let Some(pair) = env
+            .ctx
+            .heap
+            .object_tail(cur, TAG_CONS)
+            .and_then(|s| s.get(..2))
+        else {
+            break;
+        };
+        let Some(ch) = pair[0].as_small().filter(|&v| (0..=127).contains(&v)) else {
+            break;
+        };
+        ascii.push((ch as u8, pair[1]));
+        cur = pair[1];
+    }
+
+    let mut idx = 0usize;
+    if matches!(ascii.first().map(|x| x.0), Some(b'+' | b'-')) {
+        idx += 1;
+    }
+    let int_start = idx;
+    while idx < ascii.len() && ascii[idx].0.is_ascii_digit() {
+        idx += 1;
+    }
+    if idx == int_start || ascii.get(idx).map(|x| x.0) != Some(b'.') {
+        return err_tup(env, "no_float");
+    }
+    idx += 1;
+    let frac_start = idx;
+    while idx < ascii.len() && ascii[idx].0.is_ascii_digit() {
+        idx += 1;
+    }
+    if idx == frac_start {
+        return err_tup(env, "no_float");
+    }
+
+    let mut end_idx = idx;
+    if matches!(ascii.get(idx).map(|x| x.0), Some(b'e' | b'E')) {
+        let mut exp_i = idx + 1;
+        if matches!(ascii.get(exp_i).map(|x| x.0), Some(b'+' | b'-')) {
+            exp_i += 1;
+        }
+        let exp_digits_start = exp_i;
+        while exp_i < ascii.len() && ascii[exp_i].0.is_ascii_digit() {
+            exp_i += 1;
+        }
+        if exp_i > exp_digits_start {
+            end_idx = exp_i;
+        }
+    }
+
+    let rest_word = ascii[end_idx - 1].1;
+    let bytes: Vec<u8> = ascii[..end_idx].iter().map(|x| x.0).collect();
+    let Ok(s) = core::str::from_utf8(&bytes) else {
+        return err_tup(env, "no_float");
+    };
+    let Ok(f) = s.parse::<f64>() else {
+        return err_tup(env, "no_float");
+    };
+    if !f.is_finite() {
+        return err_tup(env, "no_float");
+    }
+    let fw = alloc_float_in_heap(&mut env.ctx.heap, f);
+    let tup = env.ctx.heap.alloc_tuple2(fw, rest_word);
     BifRet::ok(BifVal::from_raw_unchecked_call(tup))
 }
 
@@ -2571,4 +2769,102 @@ fn cbif_unicode_characters_to_list_2<'call>(
         return BifRet::err(BifErr::BadArg);
     };
     characters_to_list_impl(env, args[0].raw(), in_enc)
+}
+
+fn cbif_erts_debug_same_2<'call>(
+    _env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let same = args[0].raw() == args[1].raw();
+    BifRet::ok(BifVal::atom(if same {
+        dreamvm_core_word::ATOM_TRUE
+    } else {
+        dreamvm_core_word::ATOM_FALSE
+    }))
+}
+
+fn cbif_erts_debug_flat_size_1<'call>(
+    env: &mut CoreBifEnv<'_, 'call, '_>,
+    args: &[BifVal<'call>],
+) -> BifRet<'call> {
+    let mut stack = vec![args[0].raw()];
+    let mut words: usize = 0;
+    while let Some(w) = stack.pop() {
+        if w.is_nil()
+            || w.0 == EMPTY_TUPLE_RAW
+            || w.as_small().is_some()
+            || w.as_atom().is_some()
+            || w.as_pid().is_some()
+            || w.as_port().is_some()
+        {
+            continue;
+        }
+        if (w.0 & TAG_MASK) == TAG_CONS
+            || ((w.0 & TAG_MASK) == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_CONS)
+        {
+            words = words.saturating_add(2);
+            if let Some(pair) = env
+                .ctx
+                .heap
+                .object_tail(w, TAG_CONS)
+                .and_then(|s| s.get(..2))
+            {
+                stack.push(pair[1]);
+                stack.push(pair[0]);
+            }
+            continue;
+        }
+        if (w.0 & TAG_MASK) == TAG_TUPLE
+            || ((w.0 & TAG_MASK) == TAG_OVERFLOW && ((w.0 >> 3) & TAG_MASK) == TAG_TUPLE)
+        {
+            if let Some(tail) = env.ctx.heap.object_tail(w, TAG_TUPLE)
+                && let Some(&hdr) = tail.first()
+            {
+                let arity = RawWord::header_payload(hdr.0);
+                if arity > 0 {
+                    words = words.saturating_add(1 + arity);
+                    if let Some(elems) = tail.get(1..1 + arity) {
+                        stack.extend_from_slice(elems);
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(tail) = env.ctx.heap.object_tail(w, TAG_BOXED)
+            && let Some(&hdr) = tail.first()
+        {
+            let sub = hdr.0 & HDR_SUBTAG_MASK;
+            let payload = RawWord::header_payload(hdr.0);
+            match sub {
+                HDR_FLOAT => words = words.saturating_add(2),
+                HDR_BIG_INT => words = words.saturating_add(1 + payload),
+                dreamvm_core_word::HDR_HEAP_BIN => {
+                    words = words.saturating_add(1 + payload.div_ceil(8));
+                }
+                dreamvm_core_word::HDR_REFC_BIN | dreamvm_core_word::HDR_SUB_BIN => {
+                    words = words.saturating_add(4);
+                }
+                HDR_FLATMAP => {
+                    words = words.saturating_add(3 + payload * 2);
+                    if let Some(&kt) = tail.get(1)
+                        && let Some(kt_tail) = env.ctx.heap.object_tail(kt, TAG_BOXED)
+                        && let Some(keys) = kt_tail.get(1..1 + payload)
+                    {
+                        stack.extend_from_slice(keys);
+                    }
+                    if let Some(vals) = tail.get(2..2 + payload) {
+                        stack.extend_from_slice(vals);
+                    }
+                }
+                dreamvm_core_word::HDR_NATIVE_REC => {
+                    words = words.saturating_add(3 + payload);
+                    if let Some(vals) = tail.get(3..3 + payload) {
+                        stack.extend_from_slice(vals);
+                    }
+                }
+                _ => words = words.saturating_add(2),
+            }
+        }
+    }
+    BifRet::ok(BifVal::small(words as i64))
 }

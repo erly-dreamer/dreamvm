@@ -12,12 +12,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use dreamvm_core_word::{
-    AtomTable, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_EXTERNAL_ID,
-    HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF,
-    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, HeaderSubtag, HeaderWord, IMM_ATOM_TAG,
-    IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, KEY_TUPLE_FLAG_ALL_ATOMS,
-    KEY_TUPLE_FLAG_SORTED_CANON, NIL_RAW, NodeIdentityTable, NodeSlot, RawWord, SMALL_MAX,
-    SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
+    AtomTable, CLOSURE_FLAG_EXT_FUN, CLOSURE_FLAG_WIRE_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT,
+    HDR_CLOSURE, HDR_EXTERNAL_ID, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN,
+    HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK,
+    HDR_TUPLE, HeaderSubtag, HeaderWord, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG,
+    KEY_TUPLE_FLAG_ALL_ATOMS, KEY_TUPLE_FLAG_SORTED_CANON, NIL_RAW, NodeIdentityTable, NodeSlot,
+    RawWord, SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
+    TAG_OVERFLOW, TAG_TUPLE,
 };
 
 use crate::binary::{ON_HEAP_BIN_LIMIT, alloc_sub_bin_raw};
@@ -51,6 +52,7 @@ const EMPTY_ATOM_SLOT: u32 = u32::MAX;
 const UNCLAIMED_TIX: u8 = 0xFF;
 
 // ETF v131 tags
+pub const TAG_RECORD_EXT: u8 = 67;
 pub const TAG_NEW_FLOAT_EXT: u8 = 70;
 pub const TAG_BIT_BINARY_EXT: u8 = 77;
 pub const TAG_ATOM_CACHE_REF: u8 = 82;
@@ -72,6 +74,7 @@ pub const TAG_LIST_EXT: u8 = 108;
 pub const TAG_BINARY_EXT: u8 = 109;
 pub const TAG_SMALL_BIG_EXT: u8 = 110;
 pub const TAG_LARGE_BIG_EXT: u8 = 111;
+pub const TAG_NEW_FUN_EXT: u8 = 112;
 pub const TAG_EXPORT_EXT: u8 = 113;
 pub const TAG_NEW_REFERENCE_EXT: u8 = 114;
 pub const TAG_SMALL_ATOM_EXT: u8 = 115;
@@ -1565,6 +1568,21 @@ fn is_top_level_cmp(stack: &[CmpState]) -> bool {
 // Iterative `term_to_binary` Encoder (`encode_etf_v131`, 0 Rust Recursion!)
 // ============================================================================
 
+/// Metadata resolved from `CodeModule::lambdas` when serializing a local `make_fun3` closure
+/// as `TAG_NEW_FUN_EXT` (`112`).
+#[derive(Clone, Copy, Debug)]
+pub struct LocalFunWireMeta {
+    pub mod_atom: u32,
+    pub arity: u8,
+    pub uniq: [u8; 16],
+    pub index: u32,
+    pub old_index: i32,
+    pub old_uniq: i32,
+    pub creator_pid: RawWord,
+}
+
+pub type ResolveLocalFunFn<'a> = &'a dyn Fn(u8, u64) -> Option<LocalFunWireMeta>;
+
 /// Encodes any `RawWord` graph from `TurnRead<'_, '_>` or `&HeapMut<'_>` (including
 /// `TAG_OVERFLOW`) into ETF v131 bytes using an explicit work-stack (`0` recursion).
 pub fn encode_etf_v131(
@@ -1575,8 +1593,26 @@ pub fn encode_etf_v131(
     local_id: &VmIdentity,
     opts: EtfEncodeOpts,
 ) -> Result<Vec<u8>, EtfEncodeErr> {
+    encode_etf_v131_with_funs(src, root, atoms, nodes, local_id, opts, None)
+}
+
+pub fn encode_etf_v131_with_funs(
+    src: &impl RawWordSource,
+    root: RawWord,
+    atoms: &AtomTable,
+    nodes: &NodeIdentityTable,
+    local_id: &VmIdentity,
+    opts: EtfEncodeOpts,
+    resolve_fun: Option<ResolveLocalFunFn<'_>>,
+) -> Result<Vec<u8>, EtfEncodeErr> {
     let mut out = Vec::with_capacity(64);
-    encode_etf_v131_into(src, root, atoms, nodes, local_id, opts, &mut out)?;
+    out.push(ETF_VERSION_MAGIC);
+    let ctx = EtfContext {
+        atoms,
+        nodes,
+        local_id,
+    };
+    encode_term_body_with_cache(src, root, ctx, opts, None, resolve_fun, &mut out)?;
     Ok(out)
 }
 
@@ -1595,7 +1631,7 @@ pub fn encode_etf_v131_into(
         nodes,
         local_id,
     };
-    encode_term_body_with_cache(src, root, ctx, opts, None, out)
+    encode_term_body_with_cache(src, root, ctx, opts, None, None, out)
 }
 
 enum EncodeWork {
@@ -1609,6 +1645,9 @@ enum EncodeWork {
     MapPairs {
         pairs: Vec<(RawWord, RawWord)>,
         next: usize,
+    },
+    PatchNewFunSize {
+        size_offset: usize,
     },
 }
 
@@ -1624,6 +1663,7 @@ fn encode_term_body_with_cache(
     ctx: EtfContext<'_>,
     opts: EtfEncodeOpts,
     mut dist_cache: Option<DistCacheEncoder<'_>>,
+    resolve_fun: Option<ResolveLocalFunFn<'_>>,
     out: &mut Vec<u8>,
 ) -> Result<(), EtfEncodeErr> {
     let EtfContext {
@@ -1678,6 +1718,17 @@ fn encode_term_body_with_cache(
                 }
                 stack.push(EncodeWork::Term(v));
                 stack.push(EncodeWork::Term(k));
+            }
+            EncodeWork::PatchNewFunSize { size_offset } => {
+                let byte_len = out
+                    .len()
+                    .checked_sub(size_offset)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or(EtfEncodeErr::SystemLimit)?;
+                let dst = out
+                    .get_mut(size_offset..size_offset + 4)
+                    .ok_or(EtfEncodeErr::BadTerm)?;
+                dst.copy_from_slice(&byte_len.to_be_bytes());
             }
             EncodeWork::Term(w) => {
                 if let Some(v) = w.as_small() {
@@ -1905,21 +1956,132 @@ fn encode_term_body_with_cache(
                         }
                         HDR_CLOSURE => {
                             let flags = ((hdr >> 7) & 0xFF) as u8;
-                            if (flags & CLOSURE_FLAG_EXT_FUN) == 0 {
-                                return Err(EtfEncodeErr::UnsupportedTerm);
-                            }
+                            let payload = RawWord::header_payload(hdr);
                             let packed = tail.get(1).ok_or(EtfEncodeErr::BadTerm)?.0;
-                            let arity_w = tail.get(2).ok_or(EtfEncodeErr::BadTerm)?;
-                            let arity_i64 = arity_w.as_small().ok_or(EtfEncodeErr::BadTerm)?;
-                            let arity =
-                                u8::try_from(arity_i64).map_err(|_| EtfEncodeErr::BadTerm)?;
+                            if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
+                                let arity_w = tail.get(2).ok_or(EtfEncodeErr::BadTerm)?;
+                                let arity_i64 = arity_w.as_small().ok_or(EtfEncodeErr::BadTerm)?;
+                                let arity =
+                                    u8::try_from(arity_i64).map_err(|_| EtfEncodeErr::BadTerm)?;
+                                let m_atom = (packed >> 32) as u32;
+                                let f_atom = packed as u32;
+                                out.push(TAG_EXPORT_EXT);
+                                encode_atom_id(m_atom, atoms, dist_cache.as_deref_mut(), out)?;
+                                encode_atom_id(f_atom, atoms, dist_cache.as_deref_mut(), out)?;
+                                out.push(TAG_SMALL_INTEGER_EXT);
+                                out.push(arity);
+                            } else if (flags & CLOSURE_FLAG_WIRE_FUN) != 0 {
+                                if payload < 4 {
+                                    return Err(EtfEncodeErr::BadTerm);
+                                }
+                                let env_len = payload - 4;
+                                let index = (packed >> 32) as u32;
+                                let m_atom = packed as u32;
+                                let meta0 = tail
+                                    .get(2)
+                                    .and_then(|w| w.as_small())
+                                    .ok_or(EtfEncodeErr::BadTerm)?;
+                                let arity = ((meta0 >> 32) & 0xFF) as u8;
+                                let old_index = (meta0 as u32) as i32;
+                                let old_uniq = tail
+                                    .get(3)
+                                    .and_then(|w| w.as_small())
+                                    .ok_or(EtfEncodeErr::BadTerm)?
+                                    as i32;
+                                let uniq_w = *tail.get(4).ok_or(EtfEncodeErr::BadTerm)?;
+                                let uniq_bd = read_bitstring_data(src, uniq_w)
+                                    .ok_or(EtfEncodeErr::BadTerm)?;
+                                let uniq: [u8; 16] = uniq_bd
+                                    .bytes
+                                    .as_slice()
+                                    .try_into()
+                                    .map_err(|_| EtfEncodeErr::BadTerm)?;
+                                let creator_w = *tail.get(5).ok_or(EtfEncodeErr::BadTerm)?;
+                                let free_vars: Vec<RawWord> = tail
+                                    .get(6..6 + env_len)
+                                    .ok_or(EtfEncodeErr::BadTerm)?
+                                    .to_vec();
+                                out.push(TAG_NEW_FUN_EXT);
+                                let size_offset = out.len();
+                                out.extend_from_slice(&[0u8; 4]);
+                                out.push(arity);
+                                out.extend_from_slice(&uniq);
+                                out.extend_from_slice(&index.to_be_bytes());
+                                out.extend_from_slice(&(env_len as u32).to_be_bytes());
+                                encode_atom_id(m_atom, atoms, dist_cache.as_deref_mut(), out)?;
+                                encode_small_i64(i64::from(old_index), out);
+                                encode_small_i64(i64::from(old_uniq), out);
+                                stack.push(EncodeWork::PatchNewFunSize { size_offset });
+                                for &fv in free_vars.iter().rev() {
+                                    stack.push(EncodeWork::Term(fv));
+                                }
+                                stack.push(EncodeWork::Term(creator_w));
+                            } else {
+                                let meta = resolve_fun
+                                    .and_then(|f| f(flags, packed))
+                                    .ok_or(EtfEncodeErr::UnsupportedTerm)?;
+                                let free_vars: Vec<RawWord> = tail
+                                    .get(2..2 + payload)
+                                    .ok_or(EtfEncodeErr::BadTerm)?
+                                    .to_vec();
+                                out.push(TAG_NEW_FUN_EXT);
+                                let size_offset = out.len();
+                                out.extend_from_slice(&[0u8; 4]);
+                                out.push(meta.arity);
+                                out.extend_from_slice(&meta.uniq);
+                                out.extend_from_slice(&meta.index.to_be_bytes());
+                                out.extend_from_slice(&(free_vars.len() as u32).to_be_bytes());
+                                encode_atom_id(
+                                    meta.mod_atom,
+                                    atoms,
+                                    dist_cache.as_deref_mut(),
+                                    out,
+                                )?;
+                                encode_small_i64(i64::from(meta.old_index), out);
+                                encode_small_i64(i64::from(meta.old_uniq), out);
+                                stack.push(EncodeWork::PatchNewFunSize { size_offset });
+                                for &fv in free_vars.iter().rev() {
+                                    stack.push(EncodeWork::Term(fv));
+                                }
+                                stack.push(EncodeWork::Term(meta.creator_pid));
+                            }
+                        }
+                        HDR_NATIVE_REC => {
+                            let len = RawWord::header_payload(hdr);
+                            let field_count_u32 =
+                                u32::try_from(len).map_err(|_| EtfEncodeErr::SystemLimit)?;
+                            let is_exp = RawWord::native_rec_is_exported(hdr);
+                            let packed = tail.get(1).ok_or(EtfEncodeErr::BadTerm)?.0;
                             let m_atom = (packed >> 32) as u32;
-                            let f_atom = packed as u32;
-                            out.push(TAG_EXPORT_EXT);
+                            let n_atom = packed as u32;
+                            let kt_w = *tail.get(2).ok_or(EtfEncodeErr::BadTerm)?;
+                            let vals: Vec<RawWord> =
+                                tail.get(3..3 + len).ok_or(EtfEncodeErr::BadTerm)?.to_vec();
+                            let field_atoms: Vec<u32> = if len == 0 {
+                                Vec::new()
+                            } else {
+                                let kt_tail = src
+                                    .read_tail(kt_w, TAG_BOXED)
+                                    .ok_or(EtfEncodeErr::BadTerm)?;
+                                let raw_keys =
+                                    kt_tail.get(1..1 + len).ok_or(EtfEncodeErr::BadTerm)?;
+                                let mut atoms_out = Vec::with_capacity(len);
+                                for kw in raw_keys {
+                                    atoms_out.push(kw.as_atom().ok_or(EtfEncodeErr::BadTerm)?);
+                                }
+                                atoms_out
+                            };
+                            out.push(TAG_RECORD_EXT);
+                            out.extend_from_slice(&field_count_u32.to_be_bytes());
+                            out.push(u8::from(is_exp));
                             encode_atom_id(m_atom, atoms, dist_cache.as_deref_mut(), out)?;
-                            encode_atom_id(f_atom, atoms, dist_cache.as_deref_mut(), out)?;
-                            out.push(TAG_SMALL_INTEGER_EXT);
-                            out.push(arity);
+                            encode_atom_id(n_atom, atoms, dist_cache.as_deref_mut(), out)?;
+                            for fa in field_atoms {
+                                encode_atom_id(fa, atoms, dist_cache.as_deref_mut(), out)?;
+                            }
+                            for &v in vals.iter().rev() {
+                                stack.push(EncodeWork::Term(v));
+                            }
                         }
                         _ => return Err(EtfEncodeErr::UnsupportedTerm),
                     }
@@ -2337,6 +2499,26 @@ trait DecodeArena: RawWordSource {
     fn alloc_local_ref(&mut self, id0: u32, id1: u32, id2: u32) -> RawWord;
     fn alloc_external_id(&mut self, kind: u8, payload: u64, word1: u64) -> RawWord;
     fn alloc_export_fun(&mut self, m_atom: u32, f_atom: u32, arity: u8) -> RawWord;
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_wire_fun(
+        &mut self,
+        m_atom: u32,
+        index: u32,
+        arity: u8,
+        old_index: i32,
+        old_uniq: u32,
+        uniq: &[u8; 16],
+        creator_pid: RawWord,
+        free_vars: &[RawWord],
+    ) -> RawWord;
+    fn alloc_native_rec(
+        &mut self,
+        m_atom: u32,
+        n_atom: u32,
+        is_exported: bool,
+        field_atoms: &[u32],
+        vals: &[RawWord],
+    ) -> RawWord;
     fn alloc_flatmap(&mut self, pairs: &[(RawWord, RawWord)]) -> Result<RawWord, EtfDecodeErr>;
     fn alloc_hamt_bitmap(&mut self, count_hint: u32, bitmap: u32, slots: &[RawWord]) -> RawWord;
     fn alloc_hamt_collision(&mut self, leaves: &[RawWord]) -> RawWord;
@@ -2480,6 +2662,88 @@ impl DecodeArena for HeapMutArena<'_, '_> {
             packed,
             &[RawWord::small(i64::from(arity))],
         )
+    }
+
+    fn alloc_wire_fun(
+        &mut self,
+        m_atom: u32,
+        index: u32,
+        arity: u8,
+        old_index: i32,
+        old_uniq: u32,
+        uniq: &[u8; 16],
+        creator_pid: RawWord,
+        free_vars: &[RawWord],
+    ) -> RawWord {
+        let uniq_bin = self.alloc_heap_bin(uniq);
+        let packed = (u64::from(index) << 32) | u64::from(m_atom);
+        let meta0 = RawWord::small((i64::from(arity) << 32) | i64::from(old_index as u32));
+        let meta1 = RawWord::small(i64::from(old_uniq as i32));
+        let mut payload = Vec::with_capacity(4 + free_vars.len());
+        payload.push(meta0);
+        payload.push(meta1);
+        payload.push(uniq_bin);
+        payload.push(creator_pid);
+        payload.extend_from_slice(free_vars);
+        self.heap
+            .alloc_closure(CLOSURE_FLAG_WIRE_FUN, packed, &payload)
+    }
+
+    fn alloc_native_rec(
+        &mut self,
+        m_atom: u32,
+        n_atom: u32,
+        is_exported: bool,
+        field_atoms: &[u32],
+        vals: &[RawWord],
+    ) -> RawWord {
+        let kt_word = if field_atoms.is_empty() {
+            RawWord::EMPTY_TUPLE
+        } else {
+            let keys: Vec<RawWord> = field_atoms.iter().map(|&a| RawWord::atom(a)).collect();
+            let flags = compute_key_tuple_flags(&keys);
+            let kt_total = 1 + keys.len();
+            let top = self.heap.young_top;
+            if let Some(end) = top.checked_add(kt_total)
+                && let Some(dst) = self.heap.young.get_mut(top..end)
+            {
+                dst[0] = RawWord::key_tuple_header(keys.len(), flags);
+                if let Some(p) = dst.get_mut(1..) {
+                    p.copy_from_slice(&keys);
+                }
+                self.heap.young_top = end;
+                RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+            } else {
+                self.heap.overflow_mut().alloc_key_tuple(flags, &keys)
+            }
+        };
+        let packed = (u64::from(m_atom) << 32) | u64::from(n_atom);
+        let any_ov = (kt_word.0 & TAG_MASK) == TAG_OVERFLOW
+            || vals.iter().any(|w| (w.0 & TAG_MASK) == TAG_OVERFLOW);
+        let need = 3 + vals.len();
+        let top = self.heap.young_top;
+        if !any_ov
+            && let Some(end) = top.checked_add(need)
+            && let Some(dst) = self.heap.young.get_mut(top..end)
+        {
+            dst[0] = RawWord::native_rec_header(vals.len(), is_exported);
+            dst[1] = RawWord(packed);
+            dst[2] = kt_word;
+            if let Some(p) = dst.get_mut(3..) {
+                p.copy_from_slice(vals);
+            }
+            self.heap.young_top = end;
+            RawWord::direct(TAG_BOXED, SPACE_YOUNG, top)
+        } else {
+            let ov = self.heap.overflow_mut();
+            let idx = ov.words.len();
+            ov.words
+                .push(RawWord::native_rec_header(vals.len(), is_exported));
+            ov.words.push(RawWord(packed));
+            ov.words.push(kt_word);
+            ov.words.extend_from_slice(vals);
+            RawWord::overflow_ref(TAG_BOXED, idx)
+        }
     }
 
     fn alloc_flatmap(&mut self, pairs: &[(RawWord, RawWord)]) -> Result<RawWord, EtfDecodeErr> {
@@ -2670,6 +2934,66 @@ impl DecodeArena for DetachedSlabArena<'_> {
         )
     }
 
+    fn alloc_wire_fun(
+        &mut self,
+        m_atom: u32,
+        index: u32,
+        arity: u8,
+        old_index: i32,
+        old_uniq: u32,
+        uniq: &[u8; 16],
+        creator_pid: RawWord,
+        free_vars: &[RawWord],
+    ) -> RawWord {
+        let uniq_bin = self.alloc_heap_bin(uniq);
+        let packed = (u64::from(index) << 32) | u64::from(m_atom);
+        let meta0 = RawWord::small((i64::from(arity) << 32) | i64::from(old_index as u32));
+        let meta1 = RawWord::small(i64::from(old_uniq as i32));
+        let idx = self.slab.words.len();
+        self.slab.words.push(RawWord::closure_header(
+            4 + free_vars.len(),
+            CLOSURE_FLAG_WIRE_FUN,
+        ));
+        self.slab.words.push(RawWord(packed));
+        self.slab.words.push(meta0);
+        self.slab.words.push(meta1);
+        self.slab.words.push(uniq_bin);
+        self.slab.words.push(creator_pid);
+        self.slab.words.extend_from_slice(free_vars);
+        RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+    }
+
+    fn alloc_native_rec(
+        &mut self,
+        m_atom: u32,
+        n_atom: u32,
+        is_exported: bool,
+        field_atoms: &[u32],
+        vals: &[RawWord],
+    ) -> RawWord {
+        let kt_word = if field_atoms.is_empty() {
+            RawWord::EMPTY_TUPLE
+        } else {
+            let keys: Vec<RawWord> = field_atoms.iter().map(|&a| RawWord::atom(a)).collect();
+            let flags = compute_key_tuple_flags(&keys);
+            let kt_idx = self.slab.words.len();
+            self.slab
+                .words
+                .push(RawWord::key_tuple_header(keys.len(), flags));
+            self.slab.words.extend_from_slice(&keys);
+            RawWord::direct(TAG_BOXED, SPACE_DETACHED, kt_idx)
+        };
+        let packed = (u64::from(m_atom) << 32) | u64::from(n_atom);
+        let idx = self.slab.words.len();
+        self.slab
+            .words
+            .push(RawWord::native_rec_header(vals.len(), is_exported));
+        self.slab.words.push(RawWord(packed));
+        self.slab.words.push(kt_word);
+        self.slab.words.extend_from_slice(vals);
+        RawWord::direct(TAG_BOXED, SPACE_DETACHED, idx)
+    }
+
     fn alloc_flatmap(&mut self, pairs: &[(RawWord, RawWord)]) -> Result<RawWord, EtfDecodeErr> {
         if pairs.is_empty() {
             return Ok(self.slab.alloc_obj(
@@ -2817,6 +3141,25 @@ enum DecodeFrame {
         pairs: Vec<(RawWord, RawWord)>,
         arity: usize,
         pending_key: Option<RawWord>,
+    },
+    NewFun {
+        m_atom: u32,
+        index: u32,
+        arity: u8,
+        old_index: i32,
+        old_uniq: u32,
+        uniq: [u8; 16],
+        creator_pid: Option<RawWord>,
+        free_vars: Vec<RawWord>,
+        num_free: usize,
+    },
+    NativeRec {
+        m_atom: u32,
+        n_atom: u32,
+        is_exported: bool,
+        field_atoms: Vec<u32>,
+        vals: Vec<RawWord>,
+        arity: usize,
     },
 }
 
@@ -3242,6 +3585,94 @@ fn decode_term_body_with_arena(
                     Some(arena.alloc_local_ref(id0, 0, 0))
                 }
             }
+            TAG_NEW_FUN_EXT => {
+                let _size = r.read_u32_be()?;
+                let arity = r.read_u8()?;
+                let uniq: [u8; 16] = r
+                    .read_slice(16)?
+                    .try_into()
+                    .map_err(|_| EtfDecodeErr::Truncated)?;
+                let index = r.read_u32_be()?;
+                let num_free_u32 = r.read_u32_be()?;
+                if num_free_u32 > 255 {
+                    return Err(EtfDecodeErr::BadArg);
+                }
+                let num_free = num_free_u32 as usize;
+                let (m_atom, _) = resolve_wire_atom(&mut r, atoms, attab, opts.safe)?;
+                let old_index: i32 = match r.read_u8()? {
+                    TAG_SMALL_INTEGER_EXT => i32::from(r.read_u8()?),
+                    TAG_INTEGER_EXT => r.read_i32_be()?,
+                    _ => return Err(EtfDecodeErr::BadArg),
+                };
+                let old_uniq: u32 = match r.read_u8()? {
+                    TAG_SMALL_INTEGER_EXT => u32::from(r.read_u8()?),
+                    TAG_INTEGER_EXT => r.read_i32_be()? as u32,
+                    _ => return Err(EtfDecodeErr::BadArg),
+                };
+                if r.remaining() == 0 {
+                    return Err(EtfDecodeErr::Truncated);
+                }
+                let peek_pid_tag = *r.bytes.get(r.pos).ok_or(EtfDecodeErr::Truncated)?;
+                if !matches!(peek_pid_tag, TAG_NEW_PID_EXT | TAG_PID_EXT) {
+                    return Err(EtfDecodeErr::BadArg);
+                }
+                let needed_min = num_free.saturating_add(1);
+                pending_containers = pending_containers
+                    .checked_add(needed_min)
+                    .ok_or(EtfDecodeErr::SystemLimit)?;
+                if pending_containers > opts.max_containers {
+                    return Err(EtfDecodeErr::SystemLimit);
+                }
+                frames.push(DecodeFrame::NewFun {
+                    m_atom,
+                    index,
+                    arity,
+                    old_index,
+                    old_uniq,
+                    uniq,
+                    creator_pid: None,
+                    free_vars: Vec::with_capacity(num_free),
+                    num_free,
+                });
+                None
+            }
+            TAG_RECORD_EXT => {
+                let field_count =
+                    usize::try_from(r.read_u32_be()?).map_err(|_| EtfDecodeErr::SystemLimit)?;
+                let is_exp_b = r.read_u8()?;
+                if is_exp_b > 1 {
+                    return Err(EtfDecodeErr::BadArg);
+                }
+                let (m_atom, _) = resolve_wire_atom(&mut r, atoms, attab, opts.safe)?;
+                let (n_atom, _) = resolve_wire_atom(&mut r, atoms, attab, opts.safe)?;
+                if field_count.saturating_mul(2) > r.remaining() {
+                    return Err(EtfDecodeErr::Truncated);
+                }
+                let mut field_atoms = Vec::with_capacity(field_count.min(256));
+                for _ in 0..field_count {
+                    let (fa, _) = resolve_wire_atom(&mut r, atoms, attab, opts.safe)?;
+                    field_atoms.push(fa);
+                }
+                if field_count == 0 {
+                    Some(arena.alloc_native_rec(m_atom, n_atom, is_exp_b != 0, &[], &[]))
+                } else {
+                    pending_containers = pending_containers
+                        .checked_add(field_count)
+                        .ok_or(EtfDecodeErr::SystemLimit)?;
+                    if pending_containers > opts.max_containers {
+                        return Err(EtfDecodeErr::SystemLimit);
+                    }
+                    frames.push(DecodeFrame::NativeRec {
+                        m_atom,
+                        n_atom,
+                        is_exported: is_exp_b != 0,
+                        field_atoms,
+                        vals: Vec::with_capacity(field_count.min(256)),
+                        arity: field_count,
+                    });
+                    None
+                }
+            }
             TAG_EXPORT_EXT => {
                 let (m_atom, _) = resolve_wire_atom(&mut r, atoms, attab, opts.safe)?;
                 let (f_atom, _) = resolve_wire_atom(&mut r, atoms, attab, opts.safe)?;
@@ -3386,6 +3817,62 @@ fn decode_term_body_with_arena(
                         *pending_key = Some(val);
                         break;
                     }
+                }
+                DecodeFrame::NewFun {
+                    creator_pid,
+                    free_vars,
+                    num_free,
+                    ..
+                } => {
+                    if creator_pid.is_none() {
+                        *creator_pid = Some(val);
+                        if *num_free > 0 {
+                            break;
+                        }
+                    } else {
+                        free_vars.push(val);
+                        if free_vars.len() < *num_free {
+                            break;
+                        }
+                    }
+                    let Some(DecodeFrame::NewFun {
+                        m_atom,
+                        index,
+                        arity,
+                        old_index,
+                        old_uniq,
+                        uniq,
+                        creator_pid,
+                        free_vars,
+                        num_free,
+                    }) = frames.pop()
+                    else {
+                        return Err(EtfDecodeErr::BadArg);
+                    };
+                    let cpid = creator_pid.ok_or(EtfDecodeErr::BadArg)?;
+                    pending_containers = pending_containers.saturating_sub(num_free + 1);
+                    val = arena.alloc_wire_fun(
+                        m_atom, index, arity, old_index, old_uniq, &uniq, cpid, &free_vars,
+                    );
+                }
+                DecodeFrame::NativeRec { vals, arity, .. } => {
+                    vals.push(val);
+                    if vals.len() < *arity {
+                        break;
+                    }
+                    let Some(DecodeFrame::NativeRec {
+                        m_atom,
+                        n_atom,
+                        is_exported,
+                        field_atoms,
+                        vals,
+                        arity,
+                    }) = frames.pop()
+                    else {
+                        return Err(EtfDecodeErr::BadArg);
+                    };
+                    pending_containers = pending_containers.saturating_sub(arity);
+                    val = arena.alloc_native_rec(m_atom, n_atom, is_exported, &field_atoms, &vals);
                 }
             }
         }
@@ -4007,7 +4494,7 @@ impl FragmentFramer {
             scratch: &mut self.scratch,
             max_hdr_cache_bytes,
         };
-        encode_term_body_with_cache(src, ctrl, ctx, opts, Some(dc), &mut body)?;
+        encode_term_body_with_cache(src, ctrl, ctx, opts, Some(dc), None, &mut body)?;
         let ctrl_len = body.len();
         if let Some(pay) = payload {
             let dc2 = DistCacheEncoder {
@@ -4015,7 +4502,7 @@ impl FragmentFramer {
                 scratch: &mut self.scratch,
                 max_hdr_cache_bytes,
             };
-            encode_term_body_with_cache(src, pay, ctx, opts, Some(dc2), &mut body)?;
+            encode_term_body_with_cache(src, pay, ctx, opts, Some(dc2), None, &mut body)?;
         }
 
         let mut cache_hdr = Vec::with_capacity(self.scratch.estimated_cache_hdr_bytes());

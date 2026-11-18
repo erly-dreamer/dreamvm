@@ -25,9 +25,8 @@ use dreamvm_core_heap::flatmap::map_get_atom;
 use dreamvm_core_heap::{OriginAlloc, OverflowScratch, Processes, RegionOwner};
 use dreamvm_core_word::{
     ATOM_BADARG, ATOM_BADARITH, ATOM_BADMATCH, ATOM_BADRECORD, ATOM_CASE_CLAUSE, ATOM_ERROR,
-    ATOM_EXIT, ATOM_FUNCTION_CLAUSE, ATOM_IF_CLAUSE, ATOM_INFINITY, ATOM_THROW, ATOM_TRY_CLAUSE,
-    AtomTable, HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_CONS, TAG_MASK, TAG_SMALL,
-    TAG_TUPLE,
+    ATOM_EXIT, ATOM_IF_CLAUSE, ATOM_INFINITY, ATOM_THROW, ATOM_TRY_CLAUSE, AtomTable,
+    HDR_SUBTAG_MASK, HDR_TUPLE, RawWord, SPACE_YOUNG, TAG_CONS, TAG_MASK, TAG_SMALL, TAG_TUPLE,
 };
 
 use crate::beam_ops::{
@@ -37,12 +36,13 @@ use crate::beam_ops::{
     exec_beam_bs_create_bin, exec_beam_bs_general, exec_beam_bs_get_binary,
     exec_beam_bs_get_fast_int, exec_beam_bs_get_pos, exec_beam_bs_init_writable,
     exec_beam_bs_set_pos, exec_beam_bs_start_match, exec_beam_bs_test_tail,
-    exec_call_fun_with_kernel, exec_catch_end, exec_get_map_elements, exec_has_map_fields,
+    exec_call_fun_tail_aware, exec_catch_end, exec_get_map_elements, exec_has_map_fields,
     exec_make_fun3, exec_native_record, exec_put_map, exec_recv_marker, extract_symbolic_trace,
-    extract_trace_class, raise_beam_error, raise_bif_site_error, raise_or_unwind, read_exact_f64,
-    read_num_as_f64, read_op16, read_reg16, tuple_arity_of, write_reg16,
+    extract_trace_class, raise_arith_op_error, raise_beam_error, raise_bif_site_error,
+    raise_func_info_clause, raise_or_unwind, read_exact_f64, read_num_as_f64, read_op16,
+    read_reg16, tail_dealloc_after_call_fun, tuple_arity_of, write_reg16,
 };
-use crate::cluster::{KernelTurnCtx, emit_beam_send};
+use crate::cluster::{KernelTurnCtx, emit_beam_send, flush_self_turn_signals};
 
 /// Mutable state view passed into `run_turn`.
 pub struct InterpTurnEnv<'a, 'code> {
@@ -1203,13 +1203,7 @@ pub fn run_turn_with_kernel(
                         pc += 1;
                     }
                     Err(reason_atom) => {
-                        match raise_beam_error(
-                            env,
-                            pc,
-                            reds,
-                            ATOM_ERROR,
-                            RawWord::atom(reason_atom),
-                        ) {
+                        match raise_arith_op_error(env, pc, reds, code, &[lhs, rhs], reason_atom) {
                             Ok(next_pc) => pc = next_pc,
                             Err(out) => return out,
                         }
@@ -1230,13 +1224,7 @@ pub fn run_turn_with_kernel(
                         pc += 1;
                     }
                     Err(reason_atom) => {
-                        match raise_beam_error(
-                            env,
-                            pc,
-                            reds,
-                            ATOM_ERROR,
-                            RawWord::atom(reason_atom),
-                        ) {
+                        match raise_arith_op_error(env, pc, reds, code, &[arg], reason_atom) {
                             Ok(next_pc) => pc = next_pc,
                             Err(out) => return out,
                         }
@@ -1264,18 +1252,10 @@ pub fn run_turn_with_kernel(
                     }
                 }
             }
-            x if x == Opcode::BFuncInfo as u8 => {
-                match raise_beam_error(
-                    env,
-                    pc,
-                    reds,
-                    ATOM_ERROR,
-                    RawWord::atom(ATOM_FUNCTION_CLAUSE),
-                ) {
-                    Ok(next_pc) => pc = next_pc,
-                    Err(out) => return out,
-                }
-            }
+            x if x == Opcode::BFuncInfo as u8 => match raise_func_info_clause(env, pc, reds) {
+                Ok(next_pc) => pc = next_pc,
+                Err(out) => return out,
+            },
             x if x == Opcode::BIfEnd as u8 => {
                 match raise_beam_error(env, pc, reds, ATOM_ERROR, RawWord::atom(ATOM_IF_CLAUSE)) {
                     Ok(next_pc) => pc = next_pc,
@@ -1313,13 +1293,14 @@ pub fn run_turn_with_kernel(
             x if x == Opcode::BCallFun as u8 => {
                 let arity = insn.flags_u8();
                 let fun_word = read_op16(env.regs, env.saved_words, env.module, insn.op_a16());
-                match exec_call_fun_with_kernel(
+                let tail_dealloc = tail_dealloc_after_call_fun(env.module, pc);
+                match exec_call_fun_tail_aware(
                     env,
                     pc,
                     &mut reds,
                     arity,
                     fun_word,
-                    false,
+                    tail_dealloc,
                     kctx.as_deref_mut(),
                 ) {
                     Ok(Some(next_pc)) => pc = next_pc,
@@ -1583,7 +1564,14 @@ pub fn run_turn_with_kernel(
                 }
             }
             x if x == Opcode::BLoopRec as u8 => {
-                if let Some(msg) = env.mailbox.peek_at_cursor(*env.msg_head, env.save_cursor) {
+                let mut peeked = env.mailbox.peek_at_cursor(*env.msg_head, env.save_cursor);
+                if peeked.is_none()
+                    && let Some(kc) = kctx.as_deref_mut()
+                {
+                    flush_self_turn_signals(env, kc);
+                    peeked = env.mailbox.peek_at_cursor(*env.msg_head, env.save_cursor);
+                }
+                if let Some(msg) = peeked {
                     write_reg16(env.regs, env.saved_words, insn.reg_a16(), msg);
                     pc += 1;
                 } else {

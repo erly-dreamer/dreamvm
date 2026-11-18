@@ -17,6 +17,7 @@ pub mod registry;
 pub mod stdlib_ext;
 pub use registry::{
     CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifRegistration, CoreBifRegistry,
+    term_to_binary_with_fun_resolver,
 };
 pub use stdlib_ext::{
     EXT_STDLIB_BIF_TABLE, ExtStdlibBifRegistry, bif_binary_to_integer, bif_binary_to_integer_base,

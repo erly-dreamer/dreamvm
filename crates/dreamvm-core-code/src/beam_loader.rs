@@ -195,20 +195,51 @@ pub fn load_beam_module(bytes: &[u8], atoms: &AtomTable) -> Result<CodeModule, B
         });
     }
 
-    // Build `lambdas` table in `FunT` (`old_index`) order.
-    let mut lambdas: Vec<LambdaDesc> = Vec::with_capacity(disasm.lambdas.len());
-    for lam in &disasm.lambdas {
+    // Build `lambdas` table in `FunT` (`old_index`) order, folding duplicate `(index, callable_arity)`
+    // declarations identically to OTP's `erts_put_fun_entry2`: the first matching declaration
+    // establishes `(old_index, old_uniq)` and the last matching declaration supplies `(fun_atom, entry_pc)`.
+    let mut raw_lambdas: Vec<(u32, u8, u16, u32, u32, u32, u32)> =
+        Vec::with_capacity(disasm.lambdas.len());
+    for (ordinal, lam) in disasm.lambdas.iter().enumerate() {
         let entry_pc = *label_to_pc
             .get(&lam.label)
             .ok_or(BeamLoadError::LabelNotFound(lam.label))?;
         let callable_arity = lam.arity.saturating_sub(lam.num_free);
-        lambdas.push(LambdaDesc {
-            fun_atom: atoms.intern(lam.function.as_str()),
-            arity: u8::try_from(callable_arity).unwrap_or(u8::MAX),
-            num_free: u16::try_from(lam.num_free).unwrap_or(u16::MAX),
+        raw_lambdas.push((
+            atoms.intern(lam.function.as_str()),
+            u8::try_from(callable_arity).unwrap_or(u8::MAX),
+            u16::try_from(lam.num_free).unwrap_or(u16::MAX),
             entry_pc,
-            index: lam.index,
-            old_uniq: lam.old_uniq,
+            lam.index,
+            ordinal as u32,
+            lam.old_uniq,
+        ));
+    }
+    let mut lambdas: Vec<LambdaDesc> = Vec::with_capacity(raw_lambdas.len());
+    for &(fun_atom, arity, num_free, entry_pc, index, old_index, old_uniq) in &raw_lambdas {
+        let first = raw_lambdas
+            .iter()
+            .find(|r| r.4 == index && r.1 == arity)
+            .copied()
+            .unwrap_or((
+                fun_atom, arity, num_free, entry_pc, index, old_index, old_uniq,
+            ));
+        let last = raw_lambdas
+            .iter()
+            .rev()
+            .find(|r| r.4 == index && r.1 == arity)
+            .copied()
+            .unwrap_or((
+                fun_atom, arity, num_free, entry_pc, index, old_index, old_uniq,
+            ));
+        lambdas.push(LambdaDesc {
+            fun_atom: last.0,
+            arity,
+            num_free,
+            entry_pc: last.3,
+            index,
+            old_index: first.5,
+            old_uniq: first.6,
         });
     }
 

@@ -3615,7 +3615,11 @@ impl<'m> LowerState<'m> {
                     .map(|(idx, l)| (idx, l.num_free, l.entry_pc))
                     .collect();
 
-                if !matching_lams.is_empty() && matching_lams.len() <= 12 {
+                if !matching_lams.is_empty()
+                    && matching_lams.len() <= 12
+                    && dreamvm_core_exec::beam_ops::tail_dealloc_after_call_fun(self.module, pc)
+                        .is_none()
+                {
                     self.inline_fast_ops += 1;
                     let fun_w = self.read_op16(bx, insn.op_a16());
                     let slow_blk = bx.create_block();
@@ -4521,6 +4525,7 @@ impl JitEngine {
                                 terminate_self,
                                 default_young_cap,
                                 default_old_cap,
+                                turn_budget: reduction_budget,
                             }),
                             callout_count: 0,
                         });

@@ -108,6 +108,8 @@ pub struct KernelTurnCtx<'a> {
     pub terminate_self: Option<DetachedTerm>,
     pub default_young_cap: usize,
     pub default_old_cap: usize,
+    pub total_reds_base: u64,
+    pub turn_budget: u32,
 }
 
 /// Emits a BEAM `!` / `erlang:send/2` message in exact causal order when running inside an
@@ -180,7 +182,7 @@ pub fn emit_beam_send_ext(
         if (ref_id & ALIAS_REF_FLAG) != 0 {
             let seq_token = crate::trace_ops::prepare_seq_send(env, kctx, dst, msg);
             let det = DetachedTerm::from_owner(env.heap, msg);
-            let prio = priority || (ref_id & ALIAS_PRIORITY_FLAG) != 0;
+            let prio = priority && (ref_id & ALIAS_PRIORITY_FLAG) != 0;
             kctx.events.push(match seq_token {
                 Some(tok) => KernelTurnEvent::TracedAliasSend {
                     alias_ref: ref_id,
@@ -201,6 +203,109 @@ pub fn emit_beam_send_ext(
         return Ok(());
     }
     Err(ATOM_BADARG)
+}
+
+/// Folds any pending self-targeted `Send` / `AliasSend` signals emitted earlier in the current
+/// turn into `env.mailbox` (`erts_proc_sig_fetch` equivalent for `BLoopRec` inner-queue misses
+/// and `process_info(self(), messages | message_queue_len)`).
+pub fn flush_self_turn_signals(env: &mut InterpTurnEnv<'_, '_>, kctx: &mut KernelTurnCtx<'_>) {
+    if kctx.events.is_empty() {
+        return;
+    }
+    let self_pid = env.self_pid;
+    let self_slot = self_pid.as_pid().map(|(sc, _, sl)| (sc, sl));
+    let old_events = core::mem::take(kctx.events);
+    let mut kept = Vec::with_capacity(old_events.len());
+    for ev in old_events {
+        match ev {
+            KernelTurnEvent::Send { target, payload } if target == self_pid => {
+                let msg_w = payload.materialize_into(env.heap);
+                env.mailbox.push_back(msg_w);
+            }
+            KernelTurnEvent::TracedSend {
+                target,
+                payload,
+                seq_token,
+            } if target == self_pid => {
+                let msg_w = payload.materialize_into(env.heap);
+                env.mailbox.push_back_with_seq(msg_w, Some(seq_token));
+            }
+            KernelTurnEvent::AliasSend {
+                alias_ref,
+                payload,
+                priority,
+            } if dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
+                .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot) =>
+            {
+                fold_self_alias_signal(env, &mut kept, alias_ref, payload, priority, None);
+            }
+            KernelTurnEvent::TracedAliasSend {
+                alias_ref,
+                payload,
+                priority,
+                seq_token,
+            } if dreamvm_core_actor::unpack_alias_ref_id(alias_ref)
+                .is_some_and(|(sc, sl, _)| Some((sc, sl)) == self_slot) =>
+            {
+                fold_self_alias_signal(
+                    env,
+                    &mut kept,
+                    alias_ref,
+                    payload,
+                    priority,
+                    Some(seq_token),
+                );
+            }
+            other => kept.push(other),
+        }
+    }
+    *kctx.events = kept;
+}
+
+fn fold_self_alias_signal(
+    env: &mut InterpTurnEnv<'_, '_>,
+    kept: &mut Vec<KernelTurnEvent>,
+    alias_ref: u64,
+    payload: DetachedTerm,
+    priority: bool,
+    seq_token: Option<dreamvm_core_actor::DetachedSeqTraceToken>,
+) {
+    let accepted = if let Some(cold) = env.cold_suspended.as_mut()
+        && let Some(pos) = cold.active_aliases.iter().position(|&r| r == alias_ref)
+    {
+        if (alias_ref & dreamvm_core_actor::ALIAS_ONESHOT_REPLY_FLAG) != 0 {
+            cold.active_aliases.swap_remove(pos);
+            if let Some(mpos) = cold
+                .monitor_reply_demonitor
+                .iter()
+                .position(|&(r, _)| r == alias_ref)
+            {
+                let (_, target_pid) = cold.monitor_reply_demonitor.swap_remove(mpos);
+                kept.push(KernelTurnEvent::Demonitor {
+                    target: target_pid,
+                    monitor_ref: alias_ref,
+                });
+            }
+        }
+        true
+    } else {
+        false
+    };
+    if !accepted {
+        return;
+    }
+    let msg_w = payload.materialize_into(env.heap);
+    if priority && (alias_ref & ALIAS_PRIORITY_FLAG) != 0 {
+        env.mailbox.push_priority_with_seq(
+            *env.msg_head,
+            env.prio_save_cursor,
+            env.save_cursor,
+            msg_w,
+            seq_token,
+        );
+    } else {
+        env.mailbox.push_back_with_seq(msg_w, seq_token);
+    }
 }
 
 /// Evaluates `erlang:*` concurrency/signal BIFs when `KernelTurnCtx` is present.
@@ -1240,7 +1345,9 @@ fn eval_process_info(
         let mut list = RawWord::nil();
         for &k in keys.iter().rev() {
             let k_atom = atoms.intern(k);
-            if let Some(pair) = eval_one_process_info_item(env, kctx, pc, target, k_atom, k) {
+            if let Some(pair) =
+                eval_one_process_info_item(env, kctx, pc, reds, target, k_atom, k, true)
+            {
                 env.saved_words.push(list);
                 let prev = env.saved_words.pop().unwrap_or(RawWord::nil());
                 list = alloc_cons_gc(env, pair, prev);
@@ -1252,14 +1359,29 @@ fn eval_process_info(
     let item_w = env.regs[1];
     if let Some(item_atom) = item_w.as_atom()
         && let Some(item_str) = atoms.resolve(item_atom)
-        && let Some(pair) =
-            eval_one_process_info_item(env, kctx, pc, target, item_atom, item_str.as_str())
+        && let Some(pair) = eval_one_process_info_item(
+            env,
+            kctx,
+            pc,
+            reds,
+            target,
+            item_atom,
+            item_str.as_str(),
+            false,
+        )
     {
         return Ok(pair);
+    }
+    if let Some(dict_pair) = eval_dict_tuple_process_info_item(env, atoms, target, item_w) {
+        return Ok(dict_pair);
     }
     if let Some(item_list) = unpack_proper_list(env.heap, item_w) {
         let mut out = Vec::with_capacity(item_list.len());
         for kw in item_list {
+            if let Some(dp) = eval_dict_tuple_process_info_item(env, atoms, target, kw) {
+                out.push(dp);
+                continue;
+            }
             let Some(ka) = kw.as_atom() else {
                 return Err(raise_beam_error(
                     env,
@@ -1278,7 +1400,9 @@ fn eval_process_info(
                     RawWord::atom(ATOM_BADARG),
                 ));
             };
-            let Some(p) = eval_one_process_info_item(env, kctx, pc, target, ka, ks.as_str()) else {
+            let Some(p) =
+                eval_one_process_info_item(env, kctx, pc, reds, target, ka, ks.as_str(), true)
+            else {
                 return Err(raise_beam_error(
                     env,
                     pc,
@@ -1310,17 +1434,75 @@ fn eval_process_info(
     ))
 }
 
+fn eval_dict_tuple_process_info_item(
+    env: &mut InterpTurnEnv<'_, '_>,
+    atoms: &AtomTable,
+    target: RawWord,
+    item_w: RawWord,
+) -> Option<RawWord> {
+    if item_w.tag() != dreamvm_core_word::TAG_TUPLE {
+        return None;
+    }
+    let dict_key = env
+        .heap
+        .with_turn_read(item_w, |read, bw| {
+            if read.tuple_arity(bw)? != 2 {
+                return None;
+            }
+            let tag_a = read.tuple_element_1based(bw, 1)?.as_atom()?;
+            if atoms.resolve(tag_a)?.as_str() != "dictionary" {
+                return None;
+            }
+            Some(read.tuple_element_1based(bw, 2)?.raw())
+        })
+        .flatten()?;
+    let val = if target == env.self_pid {
+        crate::beam_ops::pdict_get_one(env, dict_key)
+    } else {
+        RawWord::atom(dreamvm_core_word::ATOM_UNDEFINED)
+    };
+    env.saved_words.push(val);
+    env.saved_words.push(dict_key);
+    let dk = env.saved_words.pop().unwrap_or(dict_key);
+    let dict_atom = RawWord::atom(atoms.intern("dictionary"));
+    let key_tup = alloc_tuple_gc(env, &[dict_atom, dk]);
+    let v_reloc = env.saved_words.pop().unwrap_or(val);
+    Some(alloc_tuple_gc(env, &[key_tup, v_reloc]))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn eval_one_process_info_item(
     env: &mut InterpTurnEnv<'_, '_>,
-    kctx: &KernelTurnCtx<'_>,
+    kctx: &mut KernelTurnCtx<'_>,
     pc: usize,
+    reds: u32,
     target: RawWord,
     key_atom: u32,
     key_str: &str,
+    in_list: bool,
 ) -> Option<RawWord> {
     let atoms = env.atoms?;
+    if key_str == "registered_name" {
+        let reg_opt = kctx.dir.registered_name_of(target);
+        return match reg_opt {
+            Some(na) => Some(alloc_tuple_gc(
+                env,
+                &[RawWord::atom(key_atom), RawWord::atom(na)],
+            )),
+            None if in_list => Some(alloc_tuple_gc(
+                env,
+                &[RawWord::atom(key_atom), RawWord::nil()],
+            )),
+            None => Some(RawWord::nil()),
+        };
+    }
     let val_w = if target == env.self_pid {
         match key_str {
+            "dictionary" => crate::beam_ops::pdict_get_all(env),
+            "reductions" => {
+                let spent = kctx.turn_budget.saturating_sub(reds) as u64;
+                RawWord::small(kctx.total_reds_base.saturating_add(spent) as i64)
+            }
             "heap_size" => RawWord::small(env.heap.young.len() as i64),
             "total_heap_size" => {
                 let stack_w = env.saved_words.len() + env.call_frames.len();
@@ -1386,8 +1568,12 @@ fn eval_one_process_info_item(
                     RawWord::atom(ATOM_UNDEFINED)
                 }
             }
-            "message_queue_len" => RawWord::small(env.mailbox.unread_len(*env.msg_head) as i64),
+            "message_queue_len" => {
+                flush_self_turn_signals(env, kctx);
+                RawWord::small(env.mailbox.unread_len(*env.msg_head) as i64)
+            }
             "messages" => {
+                flush_self_turn_signals(env, kctx);
                 let mut msgs = Vec::new();
                 let mut cur = 0u32;
                 while let Some(m) = env.mailbox.peek_at_cursor(*env.msg_head, &mut cur) {
@@ -1414,6 +1600,7 @@ fn eval_one_process_info_item(
                 }
                 list
             }
+            "current_stacktrace" => crate::beam_ops::build_current_stacktrace(env, pc),
             "status" => RawWord::atom(atoms.intern("running")),
             _ => return None,
         }
@@ -1456,6 +1643,9 @@ fn eval_one_process_info_item(
                 let waiting = (slot.proc_flags_bits.load(Ordering::Acquire) & 2) != 0;
                 RawWord::atom(atoms.intern(if waiting { "waiting" } else { "runnable" }))
             }
+            "dictionary" => RawWord::nil(),
+            "current_stacktrace" => RawWord::nil(),
+            "reductions" => RawWord::small(0),
             _ => return None,
         }
     };
@@ -1688,10 +1878,8 @@ impl SchedulerShard {
     }
 
     #[inline]
-    pub fn has_work(&self) -> bool {
-        if !self.run_queue.is_empty()
-            || self.dir.shards[self.sched_id as usize].has_pending_spawns()
-        {
+    pub fn has_pending_inbox_work(&self) -> bool {
+        if self.dir.shards[self.sched_id as usize].has_pending_spawns() {
             return true;
         }
         let shard_dir = &self.dir.shards[self.sched_id as usize];
@@ -1703,6 +1891,11 @@ impl SchedulerShard {
             }
         }
         false
+    }
+
+    #[inline]
+    pub fn has_work(&self) -> bool {
+        !self.run_queue.is_empty() || self.has_pending_inbox_work()
     }
 
     pub fn drain_spawns_and_signals(&mut self) {
@@ -2063,34 +2256,36 @@ impl SchedulerShard {
         let Some(ps) = self.dir.shards[self.sched_id as usize].slot_arc(slot_idx) else {
             return;
         };
-        if ps.is_killed() {
-            let killed = DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed));
-            self.terminate_actor(slot_idx, None, None, killed);
+        let has_sigs = ps.has_pending_signals();
+        let killed_flag = ps.is_killed();
+        if !has_sigs && !killed_flag {
             return;
         }
-        if !ps.has_pending_signals() {
-            return;
-        }
-        self.drain_signals.clear();
-        ps.drain_into(&mut self.drain_signals);
-        let mut batch: Vec<SignalEnvelope, OriginAlloc<Processes>> =
-            Vec::new_in(OriginAlloc::new());
-        core::mem::swap(&mut self.drain_signals, &mut batch);
-
         let mut term_reason: Option<DetachedTerm> = None;
         let mut any_woke = false;
-        if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
-            for sig in batch {
-                match fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel) {
-                    SignalFoldResult::KeepRunning { woke } => {
-                        any_woke |= woke;
-                    }
-                    SignalFoldResult::Terminate { reason } => {
-                        term_reason = Some(reason);
-                        break;
+        if has_sigs {
+            self.drain_signals.clear();
+            ps.drain_into(&mut self.drain_signals);
+            let mut batch: Vec<SignalEnvelope, OriginAlloc<Processes>> =
+                Vec::new_in(OriginAlloc::new());
+            core::mem::swap(&mut self.drain_signals, &mut batch);
+
+            if let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize) {
+                for sig in batch {
+                    match fold_signal_into_actor(actor, sig, &self.dir, &mut self.timer_wheel) {
+                        SignalFoldResult::KeepRunning { woke } => {
+                            any_woke |= woke;
+                        }
+                        SignalFoldResult::Terminate { reason } => {
+                            term_reason = Some(reason);
+                            break;
+                        }
                     }
                 }
             }
+        }
+        if term_reason.is_none() && (killed_flag || ps.is_killed()) {
+            term_reason = Some(DetachedTerm::immediate(RawWord::atom(self.dir.atom_killed)));
         }
         if let Some(reason) = term_reason {
             self.terminate_actor(slot_idx, None, None, reason);
@@ -2214,6 +2409,8 @@ impl SchedulerShard {
                             terminate_self: None,
                             default_young_cap: self.default_young_cap,
                             default_old_cap: self.default_old_cap,
+                            total_reds_base: actor.hot.total_reds,
+                            turn_budget: reduction_budget,
                         };
                         let out = run_turn_with_kernel(&mut env, Some(&mut kctx));
                         self_term = kctx.terminate_self;
@@ -3154,8 +3351,17 @@ impl SimCluster {
         let mut ready_scheds: Vec<usize> = Vec::with_capacity(self.shards.len());
 
         while turns < max_turns {
-            for shard in &mut self.shards {
-                shard.drain_spawns_and_signals();
+            loop {
+                for shard in &mut self.shards {
+                    shard.drain_spawns_and_signals();
+                }
+                if !self
+                    .shards
+                    .iter()
+                    .any(SchedulerShard::has_pending_inbox_work)
+                {
+                    break;
+                }
             }
 
             ready_scheds.clear();
@@ -3200,8 +3406,17 @@ impl SimCluster {
     /// Executes a single simulated cluster step (advancing virtual timers if needed), returning
     /// `true` iff a turn executed or timers advanced.
     pub fn step_one_cluster_turn(&mut self, reduction_budget: u32) -> bool {
-        for shard in &mut self.shards {
-            shard.drain_spawns_and_signals();
+        loop {
+            for shard in &mut self.shards {
+                shard.drain_spawns_and_signals();
+            }
+            if !self
+                .shards
+                .iter()
+                .any(SchedulerShard::has_pending_inbox_work)
+            {
+                break;
+            }
         }
         let mut ready_scheds: Vec<usize> = Vec::with_capacity(self.shards.len());
         for (idx, shard) in self.shards.iter().enumerate() {

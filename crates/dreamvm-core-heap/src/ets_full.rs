@@ -1366,6 +1366,7 @@ pub struct EtsTable {
     table_type: EtsTableType,
     keypos_1based: usize,
     atoms: Option<Arc<AtomTable>>,
+    fix_count: core::sync::atomic::AtomicUsize,
     storage: EtsStorage,
 }
 
@@ -1416,8 +1417,66 @@ impl EtsTable {
             table_type,
             keypos_1based,
             atoms,
+            fix_count: core::sync::atomic::AtomicUsize::new(0),
             storage,
         })
+    }
+
+    pub fn set_fixed(&self, fix: bool) {
+        use core::sync::atomic::Ordering as AOrd;
+        if fix {
+            self.fix_count.fetch_add(1, AOrd::Relaxed);
+        } else {
+            let _ = self
+                .fix_count
+                .try_update(AOrd::Relaxed, AOrd::Relaxed, |n| Some(n.saturating_sub(1)));
+        }
+    }
+
+    #[inline]
+    pub fn is_fixed(&self) -> bool {
+        self.fix_count.load(core::sync::atomic::Ordering::Relaxed) > 0
+    }
+
+    pub fn binary_infos(&self) -> Vec<(u64, usize, usize)> {
+        let mut out = Vec::new();
+        let mut record_row = |row: &DetachedRow| {
+            for b in &row.shared_bins {
+                let addr = (Arc::as_ptr(b) as *const u8 as usize) as u64;
+                out.push((addr, b.len(), Arc::strong_count(b)));
+            }
+        };
+        match &self.storage {
+            EtsStorage::OrderedSet(store) => {
+                let guard = store.read().unwrap();
+                for e in &guard.entries {
+                    record_row(&e.row);
+                }
+            }
+            EtsStorage::Set(shards) => {
+                for s in shards.iter() {
+                    let guard = s.read().unwrap();
+                    for slot in guard.slots.iter() {
+                        if let SetSlot::Occupied(e) = slot {
+                            record_row(&e.row);
+                        }
+                    }
+                }
+            }
+            EtsStorage::Bag { shards, .. } => {
+                for s in shards.iter() {
+                    let guard = s.read().unwrap();
+                    for slot in guard.slots.iter() {
+                        if let BagSlot::Occupied(e) = slot {
+                            for r in &e.rows {
+                                record_row(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     #[inline(always)]
