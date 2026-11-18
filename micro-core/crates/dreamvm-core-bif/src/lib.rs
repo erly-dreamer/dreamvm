@@ -188,6 +188,23 @@ impl<'call> BifRet<'call> {
         (self.raw & 0xFF) == ERR_SENTINEL_TAG
     }
 
+    /// Returns the raw 8-bit error subcode when `self.is_err()`, preserving extended codes
+    /// such as `compat_v1_shim::COLD_ERR_CODE` (`6`) without collapsing them to `BifErr::BadArg`.
+    #[inline(always)]
+    pub const fn err_code(self) -> Option<u8> {
+        if (self.raw & 0xFF) == ERR_SENTINEL_TAG {
+            Some(((self.raw >> 8) & 0xFF) as u8)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when `self` carries the `compat_v1_shim` cold-outcome sentinel (`0x67D`).
+    #[inline(always)]
+    pub const fn is_cold_outcome(self) -> bool {
+        self.raw == ((6_u64 << 8) | ERR_SENTINEL_TAG)
+    }
+
     #[inline(always)]
     pub const fn into_result(self) -> Result<BifVal<'call>, BifErr> {
         if (self.raw & 0xFF) == ERR_SENTINEL_TAG {

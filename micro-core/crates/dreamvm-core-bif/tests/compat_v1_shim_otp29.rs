@@ -20,11 +20,15 @@ use dreamvm_core_bif::compat_v1_shim::{
 use dreamvm_core_bif::nif_rustler_bridge::{ResourceTableRef, is_immediate_word};
 use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifFn};
 use dreamvm_core_bif::{BifCtx, BifErr, BifRet, BifVal, RegionOwnerBifExt};
-use dreamvm_core_heap::cold_resources::{ColdResourceTable, MagicRefPayload};
+use dreamvm_core_heap::bs_match::{bs_get_u16_be_raw, bs_start_match_raw};
+use dreamvm_core_heap::cold_resources::{
+    ColdResourceTable, MagicRefPayload, SharedColdResourceTable,
+};
 use dreamvm_core_heap::ets::EtsRegistry;
 use dreamvm_core_heap::{AllocCategory, Binary, Processes, RegionOwner};
 use dreamvm_core_word::{
-    ATOM_OK, AtomTable, RawWord, SMALL_MAX, TAG_BOXED, TAG_CONS, TAG_OVERFLOW, TAG_TUPLE,
+    ATOM_OK, AtomTable, RawWord, SMALL_MAX, SMALL_MIN, TAG_BOXED, TAG_CONS, TAG_OVERFLOW,
+    TAG_SMALL, TAG_TUPLE,
 };
 
 static ORIGIN_LOCK: Mutex<()> = Mutex::new(());
@@ -632,6 +636,7 @@ fn term_ref_full_surface_and_builders() {
                         assert!(!t.is_binary());
                         assert!(t.is_bitstring());
                         assert_eq!(t.bit_size(), Some(3));
+                        assert_eq!(t.referenced_byte_size(), Some(0));
                         assert!(t.as_aligned_bytes().is_none());
                         assert!(t.copy_aligned_bitstring_bytes().is_none());
                     })
@@ -639,7 +644,7 @@ fn term_ref_full_surface_and_builders() {
                     args.with_term_ref(14, |t| {
                         assert!(t.is_binary());
                         assert_eq!(t.bit_size(), Some(16));
-                        assert_eq!(t.referenced_byte_size(), Some(6));
+                        assert_eq!(t.referenced_byte_size(), Some(2));
                         let copied = t.copy_aligned_bitstring_bytes().unwrap();
                         assert_eq!(copied, vec![0x86, 0x56]);
                     })
@@ -1360,5 +1365,335 @@ fn rehome_and_cross_frame_dag_copy_with_drop_cleanup() {
     assert!(
         dropped_flag.load(AtomicOrd::SeqCst),
         "ColdResourceTable drop must invoke destructor"
+    );
+}
+
+#[test]
+fn otp29_referenced_byte_size_match_ctx_i61_boundaries_cross_frame_and_keepguard() {
+    let _guard = ORIGIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let atoms = AtomTable::with_bootstrap();
+
+    // 1. Differential compiled-BEAM OTP 29 check on `binary:referenced_byte_size/1` for inline
+    //    HeapBin slices (`S16`), partial bitstrings (`<<Five:3>>`), and RefcBin slices (`RS65`)!
+    let erl_ref_sizes = run_erl(
+        "Src = \"-module(t_rbs).\\n-export([run/0, id/1]).\\nid(X) -> X.\\nrun() ->\\n  \
+         H = id(<<\\\"hello!\\\">>), <<_:4, S16:2/binary, _/bits>> = H,\\n  \
+         R = id(list_to_binary(lists:duplicate(180, $a))), <<_:16, RS65:65/binary, _/binary>> = R,\\n  \
+         Five = id(5), B3 = <<Five:3>>,\\n  \
+         {binary:referenced_byte_size(H), binary:referenced_byte_size(S16), \
+          binary:referenced_byte_size(B3), binary:referenced_byte_size(RS65)}.\\n\", \
+         {ok, Tokens, _} = erl_scan:string(Src), \
+         Split = fun F([], Acc, All) -> lists:reverse([lists:reverse(Acc) | All]); \
+                     F([{dot, _}=D | Rest], Acc, All) -> F(Rest, [], [lists:reverse([D | Acc]) | All]); \
+                     F([T | Rest], Acc, All) -> F(Rest, [T | Acc], All) end, \
+         Forms = [begin {ok, Fm} = erl_parse:parse_form(Ts), Fm end || Ts <- Split(Tokens, [], []), Ts =/= []], \
+         {ok, Mod, Bin} = compile:forms(Forms), \
+         {module, Mod} = code:load_binary(Mod, \"t_rbs.erl\", Bin), \
+         io:format(\"~w~n\", [t_rbs:run()])",
+    );
+    assert_eq!(erl_ref_sizes, "{6,2,0,180}");
+
+    let mut owner = RegionOwner::with_capacity(512, 256);
+    owner
+        .with_bif_ctx(|ctx| {
+            // Allocate an inline 6B HeapBin and a 128B RefcBin, then start and advance `HDR_MATCH_CTX` on both!
+            let inline_bin = dreamvm_core_heap::binary::alloc_binary_raw(&mut ctx.heap, b"hello!");
+            let mctx_inline = bs_start_match_raw(&mut ctx.heap, inline_bin).unwrap();
+            let _ = bs_get_u16_be_raw(&mut ctx.heap, mctx_inline).unwrap(); // remaining 4 bytes ("llo!")
+
+            let refc_bin = dreamvm_core_heap::binary::alloc_binary_raw(&mut ctx.heap, &[0xAB; 128]);
+            let mctx_refc = bs_start_match_raw(&mut ctx.heap, refc_bin).unwrap();
+            let _ = bs_get_u16_be_raw(&mut ctx.heap, mctx_refc).unwrap(); // remaining 126 bytes
+
+            with_compat_call(
+                ctx,
+                &atoms,
+                ResourceTableRef::None,
+                None,
+                1000,
+                &[
+                    BifVal::from_raw_unchecked_call(mctx_inline),
+                    BifVal::from_raw_unchecked_call(mctx_refc),
+                    BifVal::from_raw_unchecked_call(refc_bin),
+                ],
+                |call, args| {
+                    let mc_in = args.get(0).unwrap();
+                    assert!(mc_in.is_binary());
+                    assert!(mc_in.is_bitstring());
+                    assert_eq!(mc_in.bit_size(), Some(32));
+                    assert_eq!(mc_in.referenced_byte_size(), Some(4));
+                    assert_eq!(mc_in.as_aligned_bytes().unwrap().as_ref(), b"llo!");
+                    assert_eq!(mc_in.copy_aligned_bitstring_bytes().unwrap(), b"llo!");
+
+                    let (llo_bin, bs_masked, bs_clean, refc_sub) = {
+                        let mut b = call.builder();
+                        let llo_bin = b.bytes(b"llo!").unwrap();
+                        let bs_masked = b.bitstring(&[0b1011_1111], 3).unwrap();
+                        let bs_clean = b.bitstring(&[0b1010_0000], 3).unwrap();
+                        let refc_built = CompatBuilt::from_bif_val(args.raw_arg(2).unwrap());
+                        let refc_sub = b.sub_bitstring(refc_built, 16, 32).unwrap();
+                        (llo_bin, bs_masked, bs_clean, refc_sub)
+                    };
+
+                    // Unmasked trailing bits in `bitstring` are masked before `alloc_binary_raw`.
+                    assert_eq!(
+                        call.term_ref(bs_masked).phash2(),
+                        call.term_ref(bs_clean).phash2()
+                    );
+                    assert!(
+                        call.term_ref(bs_masked)
+                            .erl_eq_exact(call.term_ref(bs_clean))
+                    );
+                    assert_eq!(mc_in.phash2(), call.term_ref(llo_bin).phash2());
+
+                    // SubBin and MatchCtx over 128B RefcBin both report `referenced_byte_size == 128`
+                    // and borrow `&'call [u8]` with zero byte copies!
+                    let refc_sub_ref = call.term_ref(refc_sub);
+                    assert_eq!(refc_sub_ref.referenced_byte_size(), Some(128));
+                    assert!(matches!(
+                        refc_sub_ref.as_aligned_bytes().unwrap(),
+                        std::borrow::Cow::Borrowed(s) if s == [0xAB; 4]
+                    ));
+
+                    let mc_rf = args.get(1).unwrap();
+                    assert!(mc_rf.is_binary());
+                    assert_eq!(mc_rf.bit_size(), Some(126 * 8));
+                    assert_eq!(mc_rf.referenced_byte_size(), Some(128));
+                    assert!(matches!(
+                        mc_rf.as_aligned_bytes().unwrap(),
+                        std::borrow::Cow::Borrowed(s) if s.len() == 126 && s[0] == 0xAB
+                    ));
+
+                    // 2. Asymmetric `i61` Small vs Boxed `HDR_BIG_INT` boundary (`-(1<<60)` vs `+(1<<60)`):
+                    let (min_small, min_minus_1, max_small, plus_2p60, i64_min, i64_max, u64_max) = {
+                        let mut b = call.builder();
+                        let min_small = b.i64(SMALL_MIN).unwrap(); // -(1 << 60) -> TAG_SMALL
+                        let min_minus_1 = b.i64(SMALL_MIN - 1).unwrap(); // -(1 << 60) - 1 -> TAG_BOXED
+                        let max_small = b.i64(SMALL_MAX).unwrap(); // (1 << 60) - 1 -> TAG_SMALL
+                        let plus_2p60 = b.i64(1i64 << 60).unwrap(); // +(1 << 60) -> TAG_BOXED!
+                        let i64_min = b.i64(i64::MIN).unwrap();
+                        let i64_max = b.i64(i64::MAX).unwrap();
+                        let u64_max = b.u64(u64::MAX).unwrap();
+                        (
+                            min_small,
+                            min_minus_1,
+                            max_small,
+                            plus_2p60,
+                            i64_min,
+                            i64_max,
+                            u64_max,
+                        )
+                    };
+
+                    assert_eq!(min_small.raw().tag(), TAG_SMALL);
+                    assert_eq!(max_small.raw().tag(), TAG_SMALL);
+                    assert_eq!(min_minus_1.raw().tag(), TAG_BOXED);
+                    assert_eq!(plus_2p60.raw().tag(), TAG_BOXED);
+                    assert_eq!(call.term_ref(min_small).as_i64(), Some(SMALL_MIN));
+                    assert_eq!(call.term_ref(min_minus_1).as_i64(), Some(SMALL_MIN - 1));
+                    assert_eq!(call.term_ref(plus_2p60).as_i64(), Some(1i64 << 60));
+                    assert_eq!(call.term_ref(plus_2p60).as_u64(), Some(1u64 << 60));
+                    assert_eq!(call.term_ref(i64_min).as_i64(), Some(i64::MIN));
+                    assert_eq!(call.term_ref(i64_max).as_i64(), Some(i64::MAX));
+                    assert_eq!(call.term_ref(u64_max).as_u64(), Some(u64::MAX));
+                    assert_eq!(call.term_ref(u64_max).as_i64(), None);
+
+                    // 3. `visit_flat_map_exact_entries` visits out-of-order interned atoms in exact BEAM order!
+                    let fmap = {
+                        let mut b = call.builder();
+                        let z_atom = b.atom_str("zzz_out_of_order").unwrap();
+                        let a_atom = b.atom_str("aaa_out_of_order").unwrap();
+                        assert!(z_atom.raw().as_atom().unwrap() < a_atom.raw().as_atom().unwrap());
+                        let v1 = b.i64(1).unwrap();
+                        let v2 = b.i64(2).unwrap();
+                        b.map_from_pairs(&[(z_atom, v2), (a_atom, v1)]).unwrap()
+                    };
+                    let mut visited_names = Vec::new();
+                    let count = call
+                        .term_ref(fmap)
+                        .visit_flat_map_exact_entries(|k, v| {
+                            visited_names.push((k.as_atom_str().unwrap(), v.as_i64().unwrap()));
+                            Ok::<_, ()>(true)
+                        })
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(count, 2);
+                    assert_eq!(
+                        visited_names,
+                        vec![
+                            ("aaa_out_of_order".to_owned(), 1),
+                            ("zzz_out_of_order".to_owned(), 2),
+                        ]
+                    );
+                },
+            );
+        })
+        .unwrap();
+
+    // 4. Cross-frame `erl_cmp`, `erl_cmp_exact`, `erl_eq_exact`, `erl_eq_arith`, and `try_map_get`
+    //    across two distinct heaps AND two distinct `AtomTable`s (proving zero wrong-heap aliasing!).
+    let atoms_a = AtomTable::with_bootstrap();
+    let atoms_b = AtomTable::with_bootstrap();
+    // Intern in opposite orders on `atoms_a` vs `atoms_b` so raw atom IDs collide on different names!
+    let _ = atoms_a.intern("alpha_only_first_in_a");
+    let _ = atoms_a.intern("shared_cross_atom");
+    let _ = atoms_b.intern("shared_cross_atom");
+    let _ = atoms_b.intern("alpha_only_first_in_a");
+
+    let mut owner_a = RegionOwner::with_capacity(256, 64);
+    let mut owner_b = RegionOwner::with_capacity(256, 64);
+    owner_a
+        .with_compat_frame(&atoms_a, ResourceTableRef::None, None, |call_a| {
+            let (tup_a, int_one_a, map_a) = {
+                let mut ba = call_a.builder();
+                // At young offset 0 in `owner_a`: `{<<"same_key">>, shared_cross_atom}`
+                let ka_bin = ba.bytes(b"same_key").unwrap();
+                let ka_atom = ba.atom_str("shared_cross_atom").unwrap();
+                let key_a = ba.tuple(&[ka_bin, ka_atom]).unwrap();
+                let val_a = ba.i64(777).unwrap();
+                let map = ba.map_from_pairs(&[(key_a, val_a)]).unwrap();
+                let one = ba.i64(1).unwrap();
+                (key_a, one, map)
+            };
+            let ref_tup_a = call_a.term_ref(tup_a);
+            let ref_one_a = call_a.term_ref(int_one_a);
+            let ref_map_a = call_a.term_ref(map_a);
+
+            owner_b
+                .with_compat_frame(&atoms_b, ResourceTableRef::None, None, |call_b| {
+                    let (dummy_at_zero_b, tup_b_eq, tup_b_gt, flt_one_b) = {
+                        let mut bb = call_b.builder();
+                        // Put a completely different tuple `{999999, 888888}` at offset 0 in `owner_b`
+                        // so any wrong-heap dereference would compare against `{999999, 888888}`!
+                        let n1 = bb.i64(999_999).unwrap();
+                        let n2 = bb.i64(888_888).unwrap();
+                        let dummy = bb.tuple(&[n1, n2]).unwrap();
+
+                        let kb_bin = bb.bytes(b"same_key").unwrap();
+                        let kb_atom = bb.atom_str("shared_cross_atom").unwrap();
+                        let key_b = bb.tuple(&[kb_bin, kb_atom]).unwrap();
+
+                        let gt_bin = bb.bytes(b"zzzz_key").unwrap();
+                        let key_gt = bb.tuple(&[gt_bin, kb_atom]).unwrap();
+                        let flt_one = bb.f64(1.0).unwrap();
+                        (dummy, key_b, key_gt, flt_one)
+                    };
+                    let ref_dummy_b = call_b.term_ref(dummy_at_zero_b);
+                    let ref_tup_b_eq = call_b.term_ref(tup_b_eq);
+                    let ref_tup_b_gt = call_b.term_ref(tup_b_gt);
+                    let ref_flt_one_b = call_b.term_ref(flt_one_b);
+
+                    assert!(!ref_tup_a.same_tagged_word(ref_tup_b_eq));
+                    assert!(!ref_tup_a.erl_eq_exact(ref_dummy_b));
+                    assert!(ref_tup_a.erl_eq_exact(ref_tup_b_eq));
+                    assert_eq!(ref_tup_a.erl_cmp(ref_tup_b_eq), Ordering::Equal);
+                    assert_eq!(ref_tup_a.erl_cmp_exact(ref_tup_b_eq), Ordering::Equal);
+                    assert_eq!(ref_tup_a.erl_cmp(ref_tup_b_gt), Ordering::Less);
+                    assert!(ref_one_a.erl_eq_arith(ref_flt_one_b));
+                    assert!(!ref_one_a.erl_eq_exact(ref_flt_one_b));
+                    assert_eq!(ref_one_a.erl_cmp(ref_flt_one_b), Ordering::Equal);
+                    assert_eq!(ref_one_a.erl_cmp_exact(ref_flt_one_b), Ordering::Less);
+
+                    // Cross-frame boxed key lookup into `ref_map_a`!
+                    let found = ref_map_a
+                        .try_map_get(ref_tup_b_eq)
+                        .unwrap()
+                        .expect("cross-frame key found");
+                    assert_eq!(found.as_i64(), Some(777));
+                    assert!(ref_map_a.try_map_get(ref_tup_b_gt).unwrap().is_none());
+                })
+                .unwrap();
+        })
+        .unwrap();
+
+    // 5. `ColdResourceTable` `KeepGuard` preservation (`existing_resource` + `rehome` deferring `dtor`
+    //    when table slot is retired mid-flight) AND `MagicRef` over `SharedColdResourceTable`!
+    let dtor_ran = Arc::new(AtomicBool::new(false));
+    let shared_tbl = SharedColdResourceTable::new();
+    let mut src_res_owner = RegionOwner::with_capacity(128, 64);
+    let mut dst_res_owner = RegionOwner::with_capacity(128, 64);
+
+    src_res_owner
+        .with_compat_frame(
+            &atoms,
+            ResourceTableRef::Shared(&shared_tbl),
+            None,
+            |src_call| {
+                let dtor_flag = Arc::clone(&dtor_ran);
+                let (h1, h2, handle_id, magic_term) = {
+                    let mut b = src_call.builder();
+                    let (first, res_arc) = b
+                        .resource_arc(
+                            Arc::new(4242u64),
+                            Some(Box::new(move |_| {
+                                dtor_flag.store(true, AtomicOrd::SeqCst);
+                            })),
+                        )
+                        .unwrap();
+                    let id = res_arc.handle().expect("allocated handle id");
+                    // Re-embed via `existing_resource`, then drop local `res_arc` so ONLY the frame's
+                    // `kept_handles` holds the `KeepGuard`!
+                    let second = b.existing_resource(&res_arc).unwrap();
+                    drop(res_arc);
+
+                    let m = b
+                        .magic_ref(MagicRefPayload::Custom {
+                            kind_tag: 77,
+                            data: Arc::new("shared_magic_ok".to_owned()),
+                        })
+                        .unwrap();
+                    (first, second, id, m)
+                };
+
+                let r1 = src_call.term_ref(h1);
+                let r2 = src_call.term_ref(h2);
+                assert!(
+                    r1.erl_eq_exact(r2),
+                    "existing_resource preserves `=:=` handle identity"
+                );
+
+                // `get_magic` succeeds on `ResourceTableRef::Shared`!
+                let m_ref = src_call.term_ref(magic_term);
+                assert!(matches!(
+                    m_ref.get_magic(),
+                    Some(MagicRefPayload::Custom { kind_tag: 77, .. })
+                ));
+
+                // Retire the resource slot in `shared_tbl` AND drain finalizers while `src_call` is live!
+                assert!(shared_tbl.retire_handle(handle_id));
+                shared_tbl.drain_finalizers();
+                assert!(
+                    !dtor_ran.load(AtomicOrd::SeqCst),
+                    "KeepGuard in CompatCallFrame must defer destructor while frame is live!"
+                );
+                assert_eq!(r2.with_resource::<u64, _>(|v| *v), Some(4242));
+
+                // Rehome `[h2, magic_term]` into `dst_res_owner` (`ResourceTableRef::None`) and verify
+                // both `get_resource` and `get_magic` remain live via transferred custody!
+                let pair = src_call.build(|b| b.tuple(&[h2, magic_term])).unwrap();
+                let pair_ref = src_call.term_ref(pair);
+                dst_res_owner
+                    .with_compat_frame(&atoms, ResourceTableRef::None, None, |dst_call| {
+                        let copied = dst_call.build(|b| b.rehome(pair_ref)).unwrap();
+                        let cr = dst_call.term_ref(copied);
+                        assert_eq!(
+                            cr.tuple_element(0).unwrap().with_resource::<u64, _>(|v| *v),
+                            Some(4242)
+                        );
+                        assert!(matches!(
+                            cr.tuple_element(1).unwrap().get_magic(),
+                            Some(MagicRefPayload::Custom { kind_tag: 77, .. })
+                        ));
+                    })
+                    .unwrap();
+            },
+        )
+        .unwrap();
+
+    // Now that both `src_call` and `dst_call` frames have dropped, draining finalizers runs the dtor!
+    shared_tbl.drain_finalizers();
+    assert!(
+        dtor_ran.load(AtomicOrd::SeqCst),
+        "destructor must fire once all CompatCallFrames holding KeepGuard drop"
     );
 }

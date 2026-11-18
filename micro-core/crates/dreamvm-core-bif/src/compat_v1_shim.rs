@@ -17,10 +17,11 @@
 //!   the uniform `CoreBifFn` ABI.
 
 use core::any::Any;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, OnceCell, RefCell};
 use core::cmp::Ordering;
 use core::fmt;
 use core::future::Future;
+use core::hash::{BuildHasherDefault, Hasher};
 use core::hint::cold_path;
 use core::marker::PhantomData;
 use core::pin::Pin;
@@ -28,7 +29,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::DropGuard;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrd};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock};
 
 use dreamvm_core_heap::bigint::{
     bigint_to_f64_in_heap, from_i64, from_sign_and_limbs, from_u64, is_integer_in_heap,
@@ -36,7 +37,7 @@ use dreamvm_core_heap::bigint::{
 };
 use dreamvm_core_heap::binary::alloc_binary_raw;
 use dreamvm_core_heap::cold_resources::{
-    ColdKind, ColdResourceTable, MagicRefPayload, ResourceArc, ResourceDtor,
+    ColdHandleId, ColdKind, ColdResourceTable, MagicRefPayload, ResourceArc, ResourceDtor,
     alloc_cold_handle_in_heap, read_cold_handle_in_heap,
 };
 use dreamvm_core_heap::compare::{
@@ -54,10 +55,10 @@ use dreamvm_core_heap::region::{
 use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, AtomTable, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW,
     ERR_SENTINEL_TAG, HDR_BIG_INT, HDR_CLOSURE, HDR_COLD_HANDLE, HDR_EXTERNAL_ID, HDR_FLATMAP,
-    HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_NATIVE_REC,
-    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, IMM_BYTE_MASK, IMM_PID_TAG,
-    IMM_PORT_TAG, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK,
-    TAG_OVERFLOW, TAG_TUPLE,
+    HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_MATCH_CTX,
+    HDR_NATIVE_REC, HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, IMM_BYTE_MASK,
+    IMM_PID_TAG, IMM_PORT_TAG, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
+    TAG_MASK, TAG_OVERFLOW, TAG_TUPLE,
 };
 use erly_term_hash::{
     BigInteger, BitString as HashBitString, HashError, TermSource, TermView, make_hash2,
@@ -109,6 +110,99 @@ thread_local! {
 #[must_use]
 pub fn take_pending_cold_outcome() -> Option<Box<BifColdOutcome>> {
     PENDING_COLD_OUTCOME.with(|cell| cell.borrow_mut().take())
+}
+
+#[cold]
+#[inline(never)]
+fn stash_pending_cold_outcome(cold: Box<BifColdOutcome>) {
+    cold_path();
+    PENDING_COLD_OUTCOME.with(|cell| {
+        *cell.borrow_mut() = Some(cold);
+    });
+}
+
+/// Deterministic zero-TLS integer hasher avoiding `RandomState` `__tls_get_addr@PLT` calls.
+#[derive(Default)]
+pub struct FastWordHasher(u64);
+
+impl Hasher for FastWordHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self
+                .0
+                .wrapping_mul(0x1000_0000_01B3)
+                .wrapping_add(u64::from(b));
+        }
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = self.0.rotate_left(7) ^ u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = self.0.rotate_left(13) ^ u64::from(i).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = self.0.rotate_left(17) ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// Deterministic zero-TLS `BuildHasher` for integer-keyed compatibility maps.
+pub type FastBuildHasher = BuildHasherDefault<FastWordHasher>;
+/// Integer-keyed `HashMap` avoiding TLS `RandomState` (`0` `__tls_get_addr@PLT` calls).
+pub type FastIntMap<K, V> = HashMap<K, V, FastBuildHasher>;
+type KeptHandleMap = FastIntMap<(u32, u32), Arc<dyn Any + Send + Sync>>;
+type KeptMagicMap = FastIntMap<(u32, u32), MagicRefPayload>;
+
+#[inline(always)]
+fn exceeds_atom_char_limit(name: &str) -> bool {
+    name.len() > MAX_ATOM_CHARS && name.chars().nth(MAX_ATOM_CHARS).is_some()
+}
+
+/// Decodes either a 4-word `HDR_SUB_BIN` or a 4-word `HDR_MATCH_CTX` into
+/// `(orig_bin_word, byte_off, bit_off_rem, byte_len, bit_len_rem)`.
+#[inline(always)]
+fn sub_or_match_window(hdr: u64, tail: &[RawWord]) -> Option<(RawWord, usize, u8, usize, u8)> {
+    match hdr & HDR_SUBTAG_MASK {
+        HDR_SUB_BIN => {
+            let sub = tail.get(..4)?;
+            let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+            Some((
+                sub[1],
+                sub[2].0 as usize,
+                bit_off_rem,
+                sub[3].0 as usize,
+                bit_len_rem,
+            ))
+        }
+        HDR_MATCH_CTX => {
+            let mc = tail.get(..4)?;
+            let bit_off = mc[2].0;
+            let bit_lim = mc[3].0;
+            let bit_rem = bit_lim.checked_sub(bit_off)?;
+            Some((
+                mc[1],
+                (bit_off >> 3) as usize,
+                (bit_off & 7) as u8,
+                (bit_rem >> 3) as usize,
+                (bit_rem & 7) as u8,
+            ))
+        }
+        _ => None,
+    }
 }
 
 #[inline(always)]
@@ -530,23 +624,23 @@ pub enum CompatSettled<'call> {
 }
 
 // ============================================================================
-// Call-Scoped Pin Arena (`OnceLock` Lazy — `0 B` Alloc Unless Needed)
+// Call-Scoped Pin Arena (`OnceCell` Lazy — `0 B` Alloc & `0` Sync Overhead)
 // ============================================================================
 
 struct SmallPinPage {
-    slots: Box<[OnceLock<[u8; ON_HEAP_BIN_LIMIT]>], OriginAlloc<Binary>>,
-    next: OnceLock<Box<SmallPinPage, OriginAlloc<Binary>>>,
+    slots: Box<[OnceCell<[u8; ON_HEAP_BIN_LIMIT]>], OriginAlloc<Binary>>,
+    next: OnceCell<Box<SmallPinPage, OriginAlloc<Binary>>>,
 }
 
 impl SmallPinPage {
     fn new() -> Box<Self, OriginAlloc<Binary>> {
-        let mut vec: Vec<OnceLock<[u8; ON_HEAP_BIN_LIMIT]>, OriginAlloc<Binary>> =
+        let mut vec: Vec<OnceCell<[u8; ON_HEAP_BIN_LIMIT]>, OriginAlloc<Binary>> =
             Vec::with_capacity_in(SMALL_PIN_PAGE_SLOTS, OriginAlloc::new());
-        vec.resize_with(SMALL_PIN_PAGE_SLOTS, OnceLock::new);
+        vec.resize_with(SMALL_PIN_PAGE_SLOTS, OnceCell::new);
         Box::new_in(
             Self {
                 slots: vec.into_boxed_slice(),
-                next: OnceLock::new(),
+                next: OnceCell::new(),
             },
             OriginAlloc::new(),
         )
@@ -563,16 +657,16 @@ impl PinnedRefc {
 }
 
 struct RefcPinPage {
-    slots: [OnceLock<PinnedRefc>; REFC_PIN_PAGE_SLOTS],
-    next: OnceLock<Box<RefcPinPage, OriginAlloc<Binary>>>,
+    slots: [OnceCell<PinnedRefc>; REFC_PIN_PAGE_SLOTS],
+    next: OnceCell<Box<RefcPinPage, OriginAlloc<Binary>>>,
 }
 
 impl RefcPinPage {
     fn new() -> Box<Self, OriginAlloc<Binary>> {
         Box::new_in(
             Self {
-                slots: core::array::from_fn(|_| OnceLock::new()),
-                next: OnceLock::new(),
+                slots: core::array::from_fn(|_| OnceCell::new()),
+                next: OnceCell::new(),
             },
             OriginAlloc::new(),
         )
@@ -580,9 +674,9 @@ impl RefcPinPage {
 }
 
 struct CompatPinArena {
-    small_head: OnceLock<Box<SmallPinPage, OriginAlloc<Binary>>>,
+    small_head: OnceCell<Box<SmallPinPage, OriginAlloc<Binary>>>,
     small_count: Cell<usize>,
-    refc_head: OnceLock<Box<RefcPinPage, OriginAlloc<Binary>>>,
+    refc_head: OnceCell<Box<RefcPinPage, OriginAlloc<Binary>>>,
     refc_count: Cell<usize>,
 }
 
@@ -590,11 +684,15 @@ impl CompatPinArena {
     #[inline(always)]
     const fn new() -> Self {
         Self {
-            small_head: OnceLock::new(),
+            small_head: OnceCell::new(),
             small_count: Cell::new(0),
-            refc_head: OnceLock::new(),
+            refc_head: OnceCell::new(),
             refc_count: Cell::new(0),
         }
+    }
+
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self::new())
     }
 
     fn pin_small(&self, bytes: &[u8]) -> &[u8] {
@@ -646,6 +744,55 @@ impl CompatPinArena {
 // `CompatCallFrame<'call>`
 // ============================================================================
 
+#[cold]
+#[inline(never)]
+fn drop_cold_fields_slow(
+    cold: Option<Box<BifColdOutcome>>,
+    kept_handles: Option<KeptHandleMap>,
+    kept_magic: Option<KeptMagicMap>,
+) {
+    cold_path();
+    drop(cold);
+    drop(kept_handles);
+    drop(kept_magic);
+}
+
+#[cold]
+#[inline(never)]
+fn drop_cold_pins_slow(pins: Box<CompatPinArena>) {
+    cold_path();
+    drop(pins);
+}
+
+struct CompatColdFields {
+    cold_outcome: Option<Box<BifColdOutcome>>,
+    kept_handles: Option<KeptHandleMap>,
+    kept_magic: Option<KeptMagicMap>,
+}
+
+impl Drop for CompatColdFields {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let cold = self.cold_outcome.take();
+        let kept_handles = self.kept_handles.take();
+        let kept_magic = self.kept_magic.take();
+        if cold.is_some() || kept_handles.is_some() || kept_magic.is_some() {
+            drop_cold_fields_slow(cold, kept_handles, kept_magic);
+        }
+    }
+}
+
+struct LazyPinArena(OnceCell<Box<CompatPinArena>>);
+
+impl Drop for LazyPinArena {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(pins) = self.0.take() {
+            drop_cold_pins_slow(pins);
+        }
+    }
+}
+
 struct CompatFrameState<'call> {
     heap: HeapMut<'call>,
     atoms: &'call AtomTable,
@@ -653,18 +800,60 @@ struct CompatFrameState<'call> {
     self_pid: Option<RawWord>,
     extra_reductions: u32,
     reductions_budget: u32,
-    cold_outcome: Option<Box<BifColdOutcome>>,
+    cold: CompatColdFields,
     _brand: PhantomData<fn(&'call ()) -> &'call ()>,
+}
+
+impl CompatFrameState<'_> {
+    fn retain_resource_arc<T: Any + Send + Sync + 'static>(
+        &mut self,
+        id: ColdHandleId,
+        arc: &ResourceArc<T>,
+    ) {
+        self.cold
+            .kept_handles
+            .get_or_insert_with(FastIntMap::default)
+            .entry((id.slot_idx, id.generation))
+            .or_insert_with(|| Arc::new(arc.clone()));
+    }
+
+    fn lookup_kept_resource_arc<T: Any + Send + Sync + 'static>(
+        &self,
+        id: ColdHandleId,
+    ) -> Option<ResourceArc<T>> {
+        self.cold
+            .kept_handles
+            .as_ref()?
+            .get(&(id.slot_idx, id.generation))
+            .and_then(|any_arc| any_arc.downcast_ref::<ResourceArc<T>>())
+            .cloned()
+    }
+
+    fn retain_magic_payload(&mut self, id: ColdHandleId, payload: &MagicRefPayload) {
+        self.cold
+            .kept_magic
+            .get_or_insert_with(FastIntMap::default)
+            .entry((id.slot_idx, id.generation))
+            .or_insert_with(|| payload.clone());
+    }
+
+    fn lookup_kept_magic(&self, id: ColdHandleId) -> Option<MagicRefPayload> {
+        self.cold
+            .kept_magic
+            .as_ref()?
+            .get(&(id.slot_idx, id.generation))
+            .cloned()
+    }
 }
 
 /// Stack-allocated call frame backing [`CompatNativeCall`], [`CompatBifArgs`], and [`CompatTermRef`].
 ///
 /// Holds `cold_outcome: Option<Box<BifColdOutcome>>` (`0 B` heap allocation on the 99.9%
-/// value and fast-error paths) and a lazy `OnceLock<CompatPinArena>` (`0 B` unless `as_aligned_bytes`
-/// pins a binary slice).
+/// value and fast-error paths) and a lazy `OnceCell<Box<CompatPinArena>>` (`8 B` null pointer
+/// unless `as_aligned_bytes` pins a binary slice).
 pub struct CompatCallFrame<'call> {
     state: RefCell<CompatFrameState<'call>>,
-    pins: OnceLock<CompatPinArena>,
+    pins: LazyPinArena,
 }
 
 impl<'call> CompatCallFrame<'call> {
@@ -685,22 +874,26 @@ impl<'call> CompatCallFrame<'call> {
                 self_pid,
                 extra_reductions: 0,
                 reductions_budget,
-                cold_outcome: None,
+                cold: CompatColdFields {
+                    cold_outcome: None,
+                    kept_handles: None,
+                    kept_magic: None,
+                },
                 _brand: PhantomData,
             }),
-            pins: OnceLock::new(),
+            pins: LazyPinArena(OnceCell::new()),
         }
     }
 
     #[inline(always)]
     pub fn take_cold_outcome(&self) -> Option<Box<BifColdOutcome>> {
-        self.state.borrow_mut().cold_outcome.take()
+        self.state.borrow_mut().cold.cold_outcome.take()
     }
 
     #[inline(always)]
     pub fn set_cold_outcome(&self, outcome: BifColdOutcome) -> CompatOutcome<'call> {
         cold_path();
-        self.state.borrow_mut().cold_outcome = Some(Box::new(outcome));
+        self.state.borrow_mut().cold.cold_outcome = Some(Box::new(outcome));
         CompatOutcome::cold()
     }
 
@@ -735,7 +928,7 @@ impl<'call> CompatCallFrame<'call> {
 
     #[inline(always)]
     fn pin_arena(&self) -> &CompatPinArena {
-        self.pins.get_or_init(CompatPinArena::new)
+        self.pins.0.get_or_init(CompatPinArena::new_boxed).as_ref()
     }
 }
 
@@ -905,8 +1098,16 @@ impl<'call> CompatTermRef<'call> {
     }
 
     #[inline(always)]
-    pub fn same_tagged_word(self, other: Self) -> bool {
-        core::ptr::eq(self.frame, other.frame) && self.raw == other.raw
+    pub fn same_tagged_word(self, other: CompatTermRef<'_>) -> bool {
+        self.same_frame(other) && self.raw == other.raw
+    }
+
+    #[inline(always)]
+    fn same_frame(self, other: CompatTermRef<'_>) -> bool {
+        core::ptr::eq(
+            self.frame as *const CompatCallFrame<'_> as *const (),
+            other.frame as *const CompatCallFrame<'_> as *const (),
+        )
     }
 
     #[inline(always)]
@@ -1133,7 +1334,8 @@ impl<'call> CompatTermRef<'call> {
         let hdr = hdr_w.0;
         match hdr & HDR_SUBTAG_MASK {
             HDR_HEAP_BIN | HDR_REFC_BIN => true,
-            HDR_SUB_BIN => RawWord::sub_bin_rem_bits(hdr).0 == 0,
+            HDR_SUB_BIN | HDR_MATCH_CTX => sub_or_match_window(hdr, tail)
+                .is_some_and(|(_, _, _, _, bit_len_rem)| bit_len_rem == 0),
             _ => false,
         }
     }
@@ -1142,7 +1344,7 @@ impl<'call> CompatTermRef<'call> {
     pub fn is_bitstring(self) -> bool {
         matches!(
             self.boxed_subtag(),
-            Some(HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN)
+            Some(HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN | HDR_MATCH_CTX)
         )
     }
 
@@ -1358,17 +1560,18 @@ impl<'call> CompatTermRef<'call> {
 
     // --- Binaries & Bitstrings ---
 
-    /// Returns total bit length of a `HeapBin`, `RefcBin`, or `SubBin`.
+    /// Returns total bit length of a `HeapBin`, `RefcBin`, `SubBin`, or `MatchCtx`.
     pub fn bit_size(self) -> Option<u64> {
         let st = self.frame.state.borrow();
         let tail = st.heap.object_tail(self.raw, TAG_BOXED)?;
         let hdr = tail.first()?.0;
         match hdr & HDR_SUBTAG_MASK {
             HDR_HEAP_BIN | HDR_REFC_BIN => (RawWord::header_payload(hdr) as u64).checked_mul(8),
-            HDR_SUB_BIN => {
-                let bytes = tail.get(3)?.0;
-                let (bit_len_rem, _) = RawWord::sub_bin_rem_bits(hdr);
-                bytes.checked_mul(8)?.checked_add(bit_len_rem as u64)
+            HDR_SUB_BIN | HDR_MATCH_CTX => {
+                let (_, _, _, byte_len, bit_len_rem) = sub_or_match_window(hdr, tail)?;
+                (byte_len as u64)
+                    .checked_mul(8)?
+                    .checked_add(u64::from(bit_len_rem))
             }
             _ => None,
         }
@@ -1379,19 +1582,47 @@ impl<'call> CompatTermRef<'call> {
         self.bit_size().map(|b| b.div_ceil(8))
     }
 
-    /// Returns OTP `binary:referenced_byte_size/1` for a binary or bitstring.
+    /// Returns OTP 29 `binary:referenced_byte_size/1` for a binary or bitstring:
+    /// - Off-heap `RefcBin` (and `SubBin` / `MatchCtx` windows over `RefcBin`): retained off-heap
+    ///   buffer byte size (`orig_size`).
+    /// - On-heap `HeapBin` (and `SubBin` / `MatchCtx` windows over `HeapBin`): complete visible
+    ///   byte count (`byte_len`, e.g. `0` for `<<5:3>>`, `2` for a 16-bit slice of a 6-byte `HeapBin`).
     pub fn referenced_byte_size(self) -> Option<u64> {
         let st = self.frame.state.borrow();
         let tail = st.heap.object_tail(self.raw, TAG_BOXED)?;
         let hdr = tail.first()?.0;
         match hdr & HDR_SUBTAG_MASK {
-            HDR_HEAP_BIN | HDR_REFC_BIN => Some(RawWord::header_payload(hdr) as u64),
-            HDR_SUB_BIN => {
-                let orig = *tail.get(1)?;
+            HDR_HEAP_BIN => Some(RawWord::header_payload(hdr) as u64),
+            HDR_REFC_BIN => {
+                let bin_id = tail.get(1)?.0 as u32;
+                let backing_len = st
+                    .heap
+                    .bins
+                    .slots
+                    .get(bin_id as usize)
+                    .and_then(|slot| slot.backing.as_ref())
+                    .map(|b| b.as_slice().len())
+                    .unwrap_or_else(|| RawWord::header_payload(hdr));
+                Some(backing_len as u64)
+            }
+            HDR_SUB_BIN | HDR_MATCH_CTX => {
+                let (orig, _, _, byte_len, _) = sub_or_match_window(hdr, tail)?;
                 let orig_tail = st.heap.object_tail(orig, TAG_BOXED)?;
                 let orig_hdr = orig_tail.first()?.0;
                 match orig_hdr & HDR_SUBTAG_MASK {
-                    HDR_HEAP_BIN | HDR_REFC_BIN => Some(RawWord::header_payload(orig_hdr) as u64),
+                    HDR_HEAP_BIN => Some(byte_len as u64),
+                    HDR_REFC_BIN => {
+                        let bin_id = orig_tail.get(1)?.0 as u32;
+                        let backing_len = st
+                            .heap
+                            .bins
+                            .slots
+                            .get(bin_id as usize)
+                            .and_then(|slot| slot.backing.as_ref())
+                            .map(|b| b.as_slice().len())
+                            .unwrap_or_else(|| RawWord::header_payload(orig_hdr));
+                        Some(backing_len as u64)
+                    }
                     _ => None,
                 }
             }
@@ -1400,7 +1631,7 @@ impl<'call> CompatTermRef<'call> {
     }
 
     /// Borrows or unpacks byte-aligned binary bytes (`None` for non-byte-multiple bitstrings).
-    /// `RefcBin` and aligned `SubBin` over `RefcBin` borrow `&'call [u8]` with **0 byte copies**.
+    /// `RefcBin` and aligned `SubBin` / `MatchCtx` over `RefcBin` borrow `&'call [u8]` with **0 byte copies**.
     pub fn as_aligned_bytes(self) -> Option<Cow<'call, [u8]>> {
         enum Extracted {
             PinnedSmall([u8; ON_HEAP_BIN_LIMIT], usize),
@@ -1429,15 +1660,12 @@ impl<'call> CompatTermRef<'call> {
                     let arc = freeze_or_clone_refc(st.heap.bins, bin_id, len)?;
                     Extracted::BorrowedArc(arc, 0, len)
                 }
-                HDR_SUB_BIN => {
-                    let sub = tail.get(..4)?;
-                    let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+                HDR_SUB_BIN | HDR_MATCH_CTX => {
+                    let (orig, byte_off, bit_off_rem, byte_len, bit_len_rem) =
+                        sub_or_match_window(hdr, tail)?;
                     if bit_len_rem != 0 {
                         return None;
                     }
-                    let orig = sub[1];
-                    let byte_off = sub[2].0 as usize;
-                    let byte_len = sub[3].0 as usize;
                     if bit_off_rem == 0 {
                         let orig_tail = st.heap.object_tail(orig, TAG_BOXED)?;
                         let orig_hdr = orig_tail.first()?.0;
@@ -1514,15 +1742,12 @@ impl<'call> CompatTermRef<'call> {
                 let bin_id = tail.get(1)?.0 as u32;
                 Some(st.heap.bins.get_slice(bin_id, len)?.to_vec())
             }
-            HDR_SUB_BIN => {
-                let sub = tail.get(..4)?;
-                let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
+            HDR_SUB_BIN | HDR_MATCH_CTX => {
+                let (orig, byte_off, bit_off_rem, byte_len, bit_len_rem) =
+                    sub_or_match_window(hdr, tail)?;
                 if bit_len_rem != 0 {
                     return None;
                 }
-                let orig = sub[1];
-                let byte_off = sub[2].0 as usize;
-                let byte_len = sub[3].0 as usize;
                 if bit_off_rem == 0 {
                     let orig_tail = st.heap.object_tail(orig, TAG_BOXED)?;
                     let orig_hdr = orig_tail.first()?.0;
@@ -1594,17 +1819,139 @@ impl<'call> CompatTermRef<'call> {
         }
     }
 
-    /// Looks up `key` in a `FlatMap` or content-hashed `HAMT` using `beam_eq_exact_in_heap`.
+    /// Looks up `key` in a `FlatMap` or content-hashed `HAMT` using exact BEAM key equality (`=:=`).
     ///
     /// Returns `None` if `self` is NOT a map (`badmap`), `Some(None)` if `key` is absent,
-    /// or `Some(Some(val))` if present.
-    pub fn try_map_get(self, key: CompatTermRef<'call>) -> Option<Option<CompatTermRef<'call>>> {
-        let st = self.frame.state.borrow();
-        let val_opt = map_lookup_in_heap(&st.heap, st.atoms, self.raw, key.raw)?;
-        Some(val_opt.map(|raw| CompatTermRef {
-            frame: self.frame,
-            raw,
-        }))
+    /// or `Some(Some(val))` if present. Safe across distinct `CompatCallFrame`s.
+    pub fn try_map_get(self, key: CompatTermRef<'_>) -> Option<Option<CompatTermRef<'call>>> {
+        if self.same_frame(key) || is_immediate_word(key.raw) {
+            let st = self.frame.state.borrow();
+            let val_opt = map_lookup_in_heap(&st.heap, st.atoms, self.raw, key.raw)?;
+            return Some(val_opt.map(|raw| CompatTermRef {
+                frame: self.frame,
+                raw,
+            }));
+        }
+        self.try_map_get_cross_frame_slow(key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_map_get_cross_frame_slow(
+        self,
+        key: CompatTermRef<'_>,
+    ) -> Option<Option<CompatTermRef<'call>>> {
+        cold_path();
+        let pairs = {
+            let st = self.frame.state.borrow();
+            collect_map_pairs_in_heap(&st.heap, self.raw)?
+        };
+        for (k, v) in pairs {
+            let k_ref = CompatTermRef {
+                frame: self.frame,
+                raw: k,
+            };
+            if k_ref.erl_eq_exact(key) {
+                return Some(Some(CompatTermRef {
+                    frame: self.frame,
+                    raw: v,
+                }));
+            }
+        }
+        Some(None)
+    }
+
+    /// Visits a `FlatMap` (`<= 32` entries) in exact BEAM key order (`beam_cmp` `exact = true`,
+    /// resolving atom names lexicographically) using a stack array (`0 B` heap allocation).
+    ///
+    /// Returns `Ok(None)` if `self` is not a `FlatMap` (e.g. a `HAMT` or non-map).
+    pub fn visit_flat_map_exact_entries<E>(
+        self,
+        mut f: impl FnMut(CompatTermRef<'call>, CompatTermRef<'call>) -> Result<bool, E>,
+    ) -> Result<Option<usize>, E> {
+        let mut stack_pairs = [(RawWord::NIL, RawWord::NIL); MAX_FLATMAP_ARITY];
+        let arity_opt = {
+            let st = self.frame.state.borrow();
+            let Some(tail) = st.heap.object_tail(self.raw, TAG_BOXED) else {
+                return Ok(None);
+            };
+            let Some(&hdr_w) = tail.first() else {
+                return Ok(None);
+            };
+            let hdr = hdr_w.0;
+            if (hdr & HDR_SUBTAG_MASK) != HDR_FLATMAP {
+                return Ok(None);
+            }
+            let arity = RawWord::header_payload(hdr);
+            if arity == 0 {
+                Some(0usize)
+            } else if arity > MAX_FLATMAP_ARITY {
+                None
+            } else {
+                let Some(&kt_word) = tail.get(1) else {
+                    return Ok(None);
+                };
+                let Some(kt_tail) = st.heap.object_tail(kt_word, TAG_BOXED) else {
+                    return Ok(None);
+                };
+                let Some(&kt_hdr) = kt_tail.first() else {
+                    return Ok(None);
+                };
+                if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
+                    return Ok(None);
+                }
+                let (Some(keys), Some(vals), Some(dst)) = (
+                    kt_tail.get(1..1 + arity),
+                    tail.get(2..2 + arity),
+                    stack_pairs.get_mut(..arity),
+                ) else {
+                    return Ok(None);
+                };
+                for ((slot, &k), &v) in dst.iter_mut().zip(keys.iter()).zip(vals.iter()) {
+                    *slot = (k, v);
+                }
+                for i in 1..arity {
+                    let mut j = i;
+                    while j > 0 {
+                        let (Some(&(ka, _)), Some(&(kb, _))) = (dst.get(j - 1), dst.get(j)) else {
+                            break;
+                        };
+                        if beam_cmp_in_heap_with_atom_table(&st.heap, Some(st.atoms), ka, kb, true)
+                            != Ordering::Greater
+                        {
+                            break;
+                        }
+                        dst.swap(j - 1, j);
+                        j -= 1;
+                    }
+                }
+                Some(arity)
+            }
+        };
+        let Some(arity) = arity_opt else {
+            return Ok(None);
+        };
+        let Some(entries) = stack_pairs.get(..arity) else {
+            return Ok(None);
+        };
+        let mut visited = 0usize;
+        for &(k, v) in entries {
+            visited += 1;
+            let cont = f(
+                CompatTermRef {
+                    frame: self.frame,
+                    raw: k,
+                },
+                CompatTermRef {
+                    frame: self.frame,
+                    raw: v,
+                },
+            )?;
+            if !cont {
+                break;
+            }
+        }
+        Ok(Some(visited))
     }
 
     /// Iteratively visits all `(key, val)` pairs of a `FlatMap` or `HAMT`.
@@ -1649,7 +1996,7 @@ impl<'call> CompatTermRef<'call> {
         if id.kind != ColdKind::Resource {
             return None;
         }
-        match &st.resources {
+        let from_tbl = match &st.resources {
             ResourceTableRef::None => None,
             ResourceTableRef::Borrowed(tbl) => {
                 tbl.get_resource_arc::<T>(id.slot_idx, id.generation)
@@ -1658,7 +2005,8 @@ impl<'call> CompatTermRef<'call> {
                 tbl.get_resource_arc::<T>(id.slot_idx, id.generation)
             }
             ResourceTableRef::Shared(tbl) => tbl.get_resource_arc::<T>(id.slot_idx, id.generation),
-        }
+        };
+        from_tbl.or_else(|| st.lookup_kept_resource_arc::<T>(id))
     }
 
     pub fn with_resource<T: Any + Send + Sync + 'static, R>(
@@ -1675,7 +2023,7 @@ impl<'call> CompatTermRef<'call> {
         if id.kind != ColdKind::MagicRef {
             return None;
         }
-        match &st.resources {
+        let from_tbl = match &st.resources {
             ResourceTableRef::Borrowed(tbl) => {
                 tbl.get_magic_ref(id.slot_idx, id.generation).cloned()
             }
@@ -1683,46 +2031,98 @@ impl<'call> CompatTermRef<'call> {
                 tbl.get_magic_ref(id.slot_idx, id.generation).cloned()
             }
             ResourceTableRef::None | ResourceTableRef::Shared(_) => None,
-        }
+        };
+        from_tbl.or_else(|| st.lookup_kept_magic(id))
     }
 
-    // --- Comparison & Hashing (OTP 29 Parity + `TAG_OVERFLOW`) ---
+    // --- Comparison & Hashing (OTP 29 Parity + `TAG_OVERFLOW` + Cross-Frame Safe) ---
 
     #[inline]
-    pub fn erl_cmp(self, other: CompatTermRef<'call>) -> Ordering {
-        let st = self.frame.state.borrow();
-        if core::ptr::eq(self.frame, other.frame) {
-            beam_cmp_in_heap_with_atom_table(&st.heap, Some(st.atoms), self.raw, other.raw, false)
-        } else {
-            // Cross-frame fallback: compare materialized/detached? Fallback to exact same-frame fast path.
-            let other_st = other.frame.state.borrow();
-            let _ = other_st;
-            beam_cmp_in_heap_with_atom_table(&st.heap, Some(st.atoms), self.raw, other.raw, false)
+    pub fn erl_cmp(self, other: CompatTermRef<'_>) -> Ordering {
+        if self.same_frame(other) {
+            let st = self.frame.state.borrow();
+            return beam_cmp_in_heap_with_atom_table(
+                &st.heap,
+                Some(st.atoms),
+                self.raw,
+                other.raw,
+                false,
+            );
         }
+        if is_immediate_word(self.raw) && is_immediate_word(other.raw) {
+            let st_a = self.frame.state.borrow();
+            let st_b = other.frame.state.borrow();
+            if core::ptr::eq(st_a.atoms, st_b.atoms) {
+                return beam_cmp_in_heap_with_atom_table(
+                    &st_a.heap,
+                    Some(st_a.atoms),
+                    self.raw,
+                    other.raw,
+                    false,
+                );
+            }
+        }
+        cross_frame_cmp_slow(self, other, false)
     }
 
     #[inline]
-    pub fn erl_cmp_exact(self, other: CompatTermRef<'call>) -> Ordering {
-        let st = self.frame.state.borrow();
-        beam_cmp_in_heap_with_atom_table(&st.heap, Some(st.atoms), self.raw, other.raw, true)
+    pub fn erl_cmp_exact(self, other: CompatTermRef<'_>) -> Ordering {
+        if self.same_frame(other) {
+            let st = self.frame.state.borrow();
+            return beam_cmp_in_heap_with_atom_table(
+                &st.heap,
+                Some(st.atoms),
+                self.raw,
+                other.raw,
+                true,
+            );
+        }
+        if is_immediate_word(self.raw) && is_immediate_word(other.raw) {
+            let st_a = self.frame.state.borrow();
+            let st_b = other.frame.state.borrow();
+            if core::ptr::eq(st_a.atoms, st_b.atoms) {
+                return beam_cmp_in_heap_with_atom_table(
+                    &st_a.heap,
+                    Some(st_a.atoms),
+                    self.raw,
+                    other.raw,
+                    true,
+                );
+            }
+        }
+        cross_frame_cmp_slow(self, other, true)
     }
 
     #[inline]
-    pub fn erl_eq_exact(self, other: CompatTermRef<'call>) -> bool {
-        if !core::ptr::eq(self.frame, other.frame) {
-            return false;
+    pub fn erl_eq_exact(self, other: CompatTermRef<'_>) -> bool {
+        if self.same_frame(other) {
+            let st = self.frame.state.borrow();
+            return beam_eq_exact_in_heap(&st.heap, self.raw, other.raw);
         }
-        let st = self.frame.state.borrow();
-        beam_eq_exact_in_heap(&st.heap, self.raw, other.raw)
+        if is_immediate_word(self.raw) && is_immediate_word(other.raw) {
+            let st_a = self.frame.state.borrow();
+            let st_b = other.frame.state.borrow();
+            if core::ptr::eq(st_a.atoms, st_b.atoms) {
+                return self.raw == other.raw;
+            }
+        }
+        cross_frame_eq_slow(self, other, true)
     }
 
     #[inline]
-    pub fn erl_eq_arith(self, other: CompatTermRef<'call>) -> bool {
-        if !core::ptr::eq(self.frame, other.frame) {
-            return false;
+    pub fn erl_eq_arith(self, other: CompatTermRef<'_>) -> bool {
+        if self.same_frame(other) {
+            let st = self.frame.state.borrow();
+            return beam_eq_arith_in_heap(&st.heap, self.raw, other.raw);
         }
-        let st = self.frame.state.borrow();
-        beam_eq_arith_in_heap(&st.heap, self.raw, other.raw)
+        if is_immediate_word(self.raw) && is_immediate_word(other.raw) {
+            let st_a = self.frame.state.borrow();
+            let st_b = other.frame.state.borrow();
+            if core::ptr::eq(st_a.atoms, st_b.atoms) {
+                return beam_eq_arith_in_heap(&st_a.heap, self.raw, other.raw);
+            }
+        }
+        cross_frame_eq_slow(self, other, false)
     }
 
     #[inline]
@@ -1802,7 +2202,7 @@ impl<'call> CompatNativeBuild<'_, 'call> {
 
     #[inline]
     pub fn atom_str(&mut self, name: &str) -> Result<CompatBuilt<'call>, CompatBuildErr> {
-        if name.chars().count() > MAX_ATOM_CHARS {
+        if exceeds_atom_char_limit(name) {
             return Err(CompatBuildErr::SystemLimit);
         }
         let id = self.frame.state.borrow().atoms.intern(name);
@@ -1907,7 +2307,29 @@ impl<'call> CompatNativeBuild<'_, 'call> {
             let raw = alloc_binary_raw(&mut st.heap, slice);
             return Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)));
         }
-        let root_raw = alloc_binary_raw(&mut st.heap, slice);
+        let tail_mask = 0xFFu8 << (8 - rem_bits);
+        let root_raw = if slice.last().is_some_and(|&b| (b & !tail_mask) != 0) {
+            if needed_bytes <= ON_HEAP_BIN_LIMIT {
+                let mut stack_buf = [0u8; ON_HEAP_BIN_LIMIT];
+                if let Some(dst) = stack_buf.get_mut(..needed_bytes) {
+                    dst.copy_from_slice(slice);
+                    if let Some(last) = dst.last_mut() {
+                        *last &= tail_mask;
+                    }
+                    alloc_binary_raw(&mut st.heap, dst)
+                } else {
+                    alloc_binary_raw(&mut st.heap, slice)
+                }
+            } else {
+                let mut masked = slice.to_vec();
+                if let Some(last) = masked.last_mut() {
+                    *last &= tail_mask;
+                }
+                alloc_binary_raw(&mut st.heap, &masked)
+            }
+        } else {
+            alloc_binary_raw(&mut st.heap, slice)
+        };
         let sub_raw = dreamvm_core_heap::binary::alloc_sub_bin_raw(
             &mut st.heap,
             rem_bits,
@@ -1986,17 +2408,29 @@ impl<'call> CompatNativeBuild<'_, 'call> {
     }
 
     pub fn string_charlist(&mut self, s: &str) -> Result<CompatBuilt<'call>, CompatBuildErr> {
-        let mut chars: Vec<u32> = Vec::new();
-        for ch in s.chars() {
-            if chars.len() >= MAX_COMPAT_CONTAINER_LEN {
-                return Err(CompatBuildErr::SystemLimit);
-            }
-            chars.push(ch as u32);
+        if s.len() > MAX_COMPAT_CONTAINER_LEN && s.chars().nth(MAX_COMPAT_CONTAINER_LEN).is_some() {
+            return Err(CompatBuildErr::SystemLimit);
         }
         let mut st = self.frame.state.borrow_mut();
+        let saved_young_top = st.heap.young_top;
+        let saved_needs_gc = st.heap.needs_gc;
+        let saved_ov_len = st.heap.overflow.as_ref().map(|ov| ov.words.len());
         let mut acc = RawWord::nil();
-        for code in chars.into_iter().rev() {
-            acc = st.heap.alloc_cons(RawWord::small(code as i64), acc);
+        for (count, ch) in s.chars().rev().enumerate() {
+            if count >= MAX_COMPAT_CONTAINER_LEN {
+                st.heap.young_top = saved_young_top;
+                st.heap.needs_gc = saved_needs_gc;
+                match saved_ov_len {
+                    None => st.heap.overflow = None,
+                    Some(len) => {
+                        if let Some(ov) = &mut st.heap.overflow {
+                            ov.words.truncate(len);
+                        }
+                    }
+                }
+                return Err(CompatBuildErr::SystemLimit);
+            }
+            acc = st.heap.alloc_cons(RawWord::small(ch as i64), acc);
         }
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(acc)))
     }
@@ -2109,13 +2543,14 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         value: T,
     ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
         let mut st = self.frame.state.borrow_mut();
-        let id = match &mut st.resources {
-            ResourceTableRef::BorrowedMut(tbl) => tbl.alloc_resource(value),
-            ResourceTableRef::Shared(tbl) => tbl.alloc_resource(value),
+        let (id, res_arc) = match &mut st.resources {
+            ResourceTableRef::BorrowedMut(tbl) => tbl.alloc_resource_arc(Arc::new(value), None),
+            ResourceTableRef::Shared(tbl) => tbl.alloc_resource_arc(Arc::new(value), None),
             ResourceTableRef::None | ResourceTableRef::Borrowed(_) => {
                 return Err(CompatBuildErr::NoResourceTable);
             }
         };
+        st.retain_resource_arc(id, &res_arc);
         let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
@@ -2126,13 +2561,19 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         dtor: impl FnOnce(&dyn Any) + Send + 'static,
     ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
         let mut st = self.frame.state.borrow_mut();
-        let id = match &mut st.resources {
-            ResourceTableRef::BorrowedMut(tbl) => tbl.alloc_resource_with_dtor(value, dtor),
-            ResourceTableRef::Shared(tbl) => tbl.alloc_resource_with_dtor(value, dtor),
+        let boxed_dtor: ResourceDtor = Box::new(dtor);
+        let (id, res_arc) = match &mut st.resources {
+            ResourceTableRef::BorrowedMut(tbl) => {
+                tbl.alloc_resource_arc(Arc::new(value), Some(boxed_dtor))
+            }
+            ResourceTableRef::Shared(tbl) => {
+                tbl.alloc_resource_arc(Arc::new(value), Some(boxed_dtor))
+            }
             ResourceTableRef::None | ResourceTableRef::Borrowed(_) => {
                 return Err(CompatBuildErr::NoResourceTable);
             }
         };
+        st.retain_resource_arc(id, &res_arc);
         let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
@@ -2150,8 +2591,37 @@ impl<'call> CompatNativeBuild<'_, 'call> {
                 return Err(CompatBuildErr::NoResourceTable);
             }
         };
+        st.retain_resource_arc(id, &res_arc);
         let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
         Ok((CompatBuilt(BifVal::from_raw_unchecked_call(raw)), res_arc))
+    }
+
+    /// Embeds an already-allocated [`ResourceArc`] onto the heap, preserving its `ColdHandleId`
+    /// (`=:=` handle identity) and retaining its `KeepGuard` for this call frame's lifetime.
+    pub fn existing_resource<T: Any + Send + Sync + 'static>(
+        &mut self,
+        res: &ResourceArc<T>,
+    ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
+        let mut st = self.frame.state.borrow_mut();
+        if let Some(id) = res.handle()
+            && id.kind == ColdKind::Resource
+        {
+            st.retain_resource_arc(id, res);
+            let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
+            return Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)));
+        }
+        let (id, new_arc) = match &mut st.resources {
+            ResourceTableRef::BorrowedMut(tbl) => {
+                tbl.alloc_resource_arc(Arc::clone(res.as_arc()), None)
+            }
+            ResourceTableRef::Shared(tbl) => tbl.alloc_resource_arc(Arc::clone(res.as_arc()), None),
+            ResourceTableRef::None | ResourceTableRef::Borrowed(_) => {
+                return Err(CompatBuildErr::NoResourceTable);
+            }
+        };
+        st.retain_resource_arc(id, &new_arc);
+        let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
+        Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
 
     pub fn magic_ref(
@@ -2159,6 +2629,7 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         payload: MagicRefPayload,
     ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
         let mut st = self.frame.state.borrow_mut();
+        let kept_copy = payload.clone();
         let id = match &mut st.resources {
             ResourceTableRef::BorrowedMut(tbl) => tbl.alloc_magic_ref(payload),
             ResourceTableRef::Shared(tbl) => tbl.alloc_magic_ref(payload),
@@ -2166,6 +2637,7 @@ impl<'call> CompatNativeBuild<'_, 'call> {
                 return Err(CompatBuildErr::NoResourceTable);
             }
         };
+        st.retain_magic_payload(id, &kept_copy);
         let raw = alloc_cold_handle_in_heap(&mut st.heap, id);
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(raw)))
     }
@@ -2176,7 +2648,7 @@ impl<'call> CompatNativeBuild<'_, 'call> {
         function: &str,
         arity: u32,
     ) -> Result<CompatBuilt<'call>, CompatBuildErr> {
-        if module.chars().count() > MAX_ATOM_CHARS || function.chars().count() > MAX_ATOM_CHARS {
+        if exceeds_atom_char_limit(module) || exceeds_atom_char_limit(function) {
             return Err(CompatBuildErr::SystemLimit);
         }
         if arity > 255 {
@@ -2195,7 +2667,7 @@ impl<'call> CompatNativeBuild<'_, 'call> {
     }
 
     /// Rehomes a [`CompatTermRef`] into this build's heap (zero-copy when already on the same frame;
-    /// iterative DAG copy when from a different frame).
+    /// iterative DAG copy preserving `KeepGuard` / `MagicRef` custody when from a different frame).
     pub fn rehome(
         &mut self,
         term: CompatTermRef<'_>,
@@ -2204,12 +2676,68 @@ impl<'call> CompatNativeBuild<'_, 'call> {
             self.frame as *const CompatCallFrame<'_> as *const (),
             term.frame as *const CompatCallFrame<'_> as *const (),
         );
-        if same_frame || is_immediate_word(term.raw) {
+        if same_frame {
             return Ok(CompatBuilt(BifVal::from_raw_unchecked_call(term.raw)));
         }
         let src_st = term.frame.state.borrow();
         let mut dst_st = self.frame.state.borrow_mut();
-        let copied = copy_dag_between_heaps(&src_st.heap, term.raw, &mut dst_st.heap)?;
+        if is_immediate_word(term.raw) {
+            if !core::ptr::eq(src_st.atoms, dst_st.atoms)
+                && let Some(atom_id) = term.raw.as_atom()
+                && let Some(name) = src_st.atoms.resolve(atom_id)
+            {
+                let dst_id = dst_st.atoms.intern(&name);
+                return Ok(CompatBuilt(BifVal::atom(dst_id)));
+            }
+            return Ok(CompatBuilt(BifVal::from_raw_unchecked_call(term.raw)));
+        }
+        let mut cold_ids = Vec::new();
+        let src_atoms = src_st.atoms;
+        let dst_atoms = dst_st.atoms;
+        let copied = copy_dag_between_heaps_ext(
+            &src_st.heap,
+            Some(src_atoms),
+            term.raw,
+            &mut dst_st.heap,
+            Some(dst_atoms),
+            Some(&mut cold_ids),
+        )?;
+        for id in cold_ids {
+            let key = (id.slot_idx, id.generation);
+            match id.kind {
+                ColdKind::Resource => {
+                    if let Some(any_arc) = src_st
+                        .cold
+                        .kept_handles
+                        .as_ref()
+                        .and_then(|m| m.get(&key))
+                        .cloned()
+                    {
+                        dst_st
+                            .cold
+                            .kept_handles
+                            .get_or_insert_with(FastIntMap::default)
+                            .entry(key)
+                            .or_insert(any_arc);
+                    }
+                }
+                ColdKind::MagicRef => {
+                    let magic_opt = match &src_st.resources {
+                        ResourceTableRef::Borrowed(tbl) => {
+                            tbl.get_magic_ref(id.slot_idx, id.generation).cloned()
+                        }
+                        ResourceTableRef::BorrowedMut(tbl) => {
+                            tbl.get_magic_ref(id.slot_idx, id.generation).cloned()
+                        }
+                        ResourceTableRef::None | ResourceTableRef::Shared(_) => None,
+                    }
+                    .or_else(|| src_st.lookup_kept_magic(id));
+                    if let Some(payload) = magic_opt {
+                        dst_st.retain_magic_payload(id, &payload);
+                    }
+                }
+            }
+        }
         Ok(CompatBuilt(BifVal::from_raw_unchecked_call(copied)))
     }
 
@@ -2284,7 +2812,7 @@ impl<'call> CompatNativeCall<'call> {
 
     #[inline]
     pub fn intern_atom(&self, name: &str) -> Result<u32, CompatBuildErr> {
-        if name.chars().count() > MAX_ATOM_CHARS {
+        if exceeds_atom_char_limit(name) {
             return Err(CompatBuildErr::SystemLimit);
         }
         Ok(self.frame.state.borrow().atoms.intern(name))
@@ -2292,7 +2820,7 @@ impl<'call> CompatNativeCall<'call> {
 
     #[inline]
     pub fn existing_atom(&self, name: &str) -> Option<u32> {
-        if name.chars().count() > MAX_ATOM_CHARS {
+        if exceeds_atom_char_limit(name) {
             return None;
         }
         self.frame.state.borrow().atoms.with_read_slice(|slice| {
@@ -2457,7 +2985,7 @@ impl<'call> CompatNativeCall<'call> {
 
     #[inline]
     pub fn return_error_atom(&mut self, reason: &str) -> CompatOutcome<'call> {
-        if reason.chars().count() > MAX_ATOM_CHARS {
+        if exceeds_atom_char_limit(reason) {
             return self.system_limit();
         }
         let mut st = self.frame.state.borrow_mut();
@@ -2887,7 +3415,7 @@ impl<'call> CompatYoungCursorWriter<'call> {
 
     #[inline]
     pub fn write_atom_str(&mut self, name: &str) -> Result<(), CompatBuildErr> {
-        if name.chars().count() > MAX_ATOM_CHARS {
+        if exceeds_atom_char_limit(name) {
             return Err(CompatBuildErr::SystemLimit);
         }
         let id = self.frame.state.borrow().atoms.intern(name);
@@ -3282,7 +3810,7 @@ pub struct StandaloneCompatProcessHost {
     pub self_pid: RawWord,
     pub group_leader: Option<RawWord>,
     pub local_node_atom: u32,
-    pub registered: HashMap<u32, RawWord>,
+    pub registered: FastIntMap<u32, RawWord>,
     pub exports: Vec<(u32, u32, u32)>,
     pub loader_file_source: Option<CompatLoaderFileSource>,
     pub live_pids_list: Vec<RawWord>,
@@ -3294,7 +3822,7 @@ impl StandaloneCompatProcessHost {
             self_pid,
             group_leader: Some(self_pid),
             local_node_atom: 0,
-            registered: HashMap::new(),
+            registered: FastIntMap::default(),
             exports: Vec::new(),
             loader_file_source: None,
             live_pids_list: vec![self_pid],
@@ -3373,10 +3901,27 @@ pub enum CompatV1BifKind {
     Process(CompatProcessBifFn),
 }
 
-/// Executes a stateless v1 closure directly over `&mut BifCtx<'call>`, returning `BifRet<'call>`
-/// in `%rax` (`0` `sret` spills, `0 B` heap alloc on fast path).
-#[inline(always)]
-pub fn with_compat_call<'call, R>(
+#[cold]
+#[inline(never)]
+fn build_heap_args_slow<'env>(args: &[BifVal<'_>]) -> Vec<BifVal<'env>> {
+    cold_path();
+    let mut out = Vec::with_capacity(args.len());
+    for src in args {
+        out.push(BifVal::from_raw_unchecked_call(src.raw()));
+    }
+    out
+}
+
+#[cold]
+#[inline(never)]
+fn store_spilled_overflow(dst: &mut Option<OverflowScratch>, spilled: OverflowScratch) {
+    cold_path();
+    *dst = Some(spilled);
+}
+
+#[cold]
+#[inline(never)]
+fn with_compat_call_many_args<'call, R>(
     ctx: &mut BifCtx<'call>,
     atoms: &AtomTable,
     resources: ResourceTableRef<'_>,
@@ -3385,6 +3930,7 @@ pub fn with_compat_call<'call, R>(
     args: &[BifVal<'call>],
     f: impl for<'env> FnOnce(&mut CompatNativeCall<'env>, CompatBifArgs<'env>) -> R,
 ) -> R {
+    cold_path();
     let young_top_slot = &mut ctx.heap.young_top;
     let bin_vheap_slot = &mut ctx.heap.bin_vheap_young;
     let needs_gc_slot = &mut ctx.heap.needs_gc;
@@ -3400,8 +3946,7 @@ pub fn with_compat_call<'call, R>(
         needs_gc: *needs_gc_slot,
         overflow: overflow_slot.take(),
     };
-    let mut stack_args = [BifVal::nil(); 8];
-    let mut heap_args: Vec<BifVal<'_>> = Vec::new();
+    let heap_args = build_heap_args_slow(args);
     let frame = CompatCallFrame::new(reborrowed, atoms, resources, self_pid, reductions_budget);
     let guard = DropGuard::new(
         (
@@ -3416,21 +3961,80 @@ pub fn with_compat_call<'call, R>(
             *yt = st.heap.young_top;
             *bv = st.heap.bin_vheap_young;
             *ng = st.heap.needs_gc;
-            *ov = st.heap.overflow.take();
+            if let Some(spilled) = st.heap.overflow.take() {
+                store_spilled_overflow(ov, spilled);
+            }
         },
     );
-    let arg_slice: &[BifVal<'_>] = if args.len() <= 8 {
-        for (dst, src) in stack_args.iter_mut().zip(args.iter()) {
-            *dst = BifVal::from_raw_unchecked_call(src.raw());
-        }
-        stack_args.get(..args.len()).unwrap_or(&[])
-    } else {
-        heap_args.reserve_exact(args.len());
-        for src in args {
-            heap_args.push(BifVal::from_raw_unchecked_call(src.raw()));
-        }
-        &heap_args
+    let mut call = CompatNativeCall::new(&frame);
+    let bif_args = CompatBifArgs::new(&frame, &heap_args);
+    let out = f(&mut call, bif_args);
+    drop(guard);
+    out
+}
+
+/// Executes a stateless v1 closure directly over `&mut BifCtx<'call>`, returning `BifRet<'call>`
+/// in `%rax` (`0` `sret` spills, `0 B` heap alloc on fast path).
+#[inline(always)]
+pub fn with_compat_call<'call, R>(
+    ctx: &mut BifCtx<'call>,
+    atoms: &AtomTable,
+    resources: ResourceTableRef<'_>,
+    self_pid: Option<RawWord>,
+    reductions_budget: u32,
+    args: &[BifVal<'call>],
+    f: impl for<'env> FnOnce(&mut CompatNativeCall<'env>, CompatBifArgs<'env>) -> R,
+) -> R {
+    if args.len() > 16 {
+        return with_compat_call_many_args(
+            ctx,
+            atoms,
+            resources,
+            self_pid,
+            reductions_budget,
+            args,
+            f,
+        );
+    }
+    let young_top_slot = &mut ctx.heap.young_top;
+    let bin_vheap_slot = &mut ctx.heap.bin_vheap_young;
+    let needs_gc_slot = &mut ctx.heap.needs_gc;
+    let overflow_slot = &mut ctx.heap.overflow;
+    let reborrowed = HeapMut {
+        young: ctx.heap.young,
+        young_top: *young_top_slot,
+        old: ctx.heap.old,
+        lit: ctx.heap.lit,
+        bins: ctx.heap.bins,
+        bin_vheap_young: *bin_vheap_slot,
+        bin_vheap_limit: ctx.heap.bin_vheap_limit,
+        needs_gc: *needs_gc_slot,
+        overflow: overflow_slot.take(),
     };
+    let mut stack_args = [BifVal::nil(); 16];
+    let frame = CompatCallFrame::new(reborrowed, atoms, resources, self_pid, reductions_budget);
+    let guard = DropGuard::new(
+        (
+            young_top_slot,
+            bin_vheap_slot,
+            needs_gc_slot,
+            overflow_slot,
+            &frame,
+        ),
+        |(yt, bv, ng, ov, frame_ref)| {
+            let mut st = frame_ref.state.borrow_mut();
+            *yt = st.heap.young_top;
+            *bv = st.heap.bin_vheap_young;
+            *ng = st.heap.needs_gc;
+            if let Some(spilled) = st.heap.overflow.take() {
+                store_spilled_overflow(ov, spilled);
+            }
+        },
+    );
+    for (dst, src) in stack_args.iter_mut().zip(args.iter()) {
+        *dst = BifVal::from_raw_unchecked_call(src.raw());
+    }
+    let arg_slice = stack_args.get(..args.len()).unwrap_or(&[]);
     let mut call = CompatNativeCall::new(&frame);
     let bif_args = CompatBifArgs::new(&frame, arg_slice);
     let out = f(&mut call, bif_args);
@@ -3473,9 +4077,7 @@ pub fn dispatch_stateless_v1<'call>(
         if let Some(slot) = cold_out {
             *slot = Some(cold);
         } else {
-            PENDING_COLD_OUTCOME.with(|cell| {
-                *cell.borrow_mut() = Some(cold);
-            });
+            stash_pending_cold_outcome(cold);
         }
     }
     ret
@@ -3520,9 +4122,7 @@ pub fn dispatch_process_v1<'call>(
         if let Some(slot) = cold_out {
             *slot = Some(cold);
         } else {
-            PENDING_COLD_OUTCOME.with(|cell| {
-                *cell.borrow_mut() = Some(cold);
-            });
+            stash_pending_cold_outcome(cold);
         }
     }
     ret
@@ -4235,15 +4835,149 @@ fn alloc_refc_header_in_heap(heap: &mut HeapMut<'_>, byte_len: usize, bin_id: u3
     heap.overflow_mut().alloc_refc_bin(byte_len, bin_id)
 }
 
-fn copy_dag_between_heaps(
+#[inline(always)]
+fn translate_immediate_atom_if_needed(
+    w: RawWord,
+    src_atoms: Option<&AtomTable>,
+    dst_atoms: Option<&AtomTable>,
+) -> RawWord {
+    if let (Some(sa), Some(da)) = (src_atoms, dst_atoms)
+        && !core::ptr::eq(sa, da)
+        && let Some(atom_id) = w.as_atom()
+        && let Some(name) = sa.resolve(atom_id)
+    {
+        return RawWord::atom(da.intern(&name));
+    }
+    w
+}
+
+#[cold]
+#[inline(never)]
+fn cross_frame_cmp_slow(a: CompatTermRef<'_>, b: CompatTermRef<'_>, exact: bool) -> Ordering {
+    cold_path();
+    let st_a = a.frame.state.borrow();
+    let st_b = b.frame.state.borrow();
+    let mut scratch = RegionOwner::with_capacity(64, 0);
+    let mut dst_heap = HeapMut {
+        young: scratch.young.as_mut_slice(),
+        young_top: 0,
+        old: &mut [],
+        lit: &scratch.lit,
+        bins: &mut scratch.bins,
+        bin_vheap_young: 0,
+        bin_vheap_limit: scratch.bin_vheap_limit,
+        needs_gc: false,
+        overflow: None,
+    };
+    if core::ptr::eq(st_a.atoms, st_b.atoms) {
+        let Ok(ra) = copy_dag_between_heaps_ext(&st_a.heap, None, a.raw, &mut dst_heap, None, None)
+        else {
+            return a.raw.0.cmp(&b.raw.0);
+        };
+        let Ok(rb) = copy_dag_between_heaps_ext(&st_b.heap, None, b.raw, &mut dst_heap, None, None)
+        else {
+            return a.raw.0.cmp(&b.raw.0);
+        };
+        beam_cmp_in_heap_with_atom_table(&dst_heap, Some(st_a.atoms), ra, rb, exact)
+    } else {
+        let merged_atoms = AtomTable::with_bootstrap();
+        let Ok(ra) = copy_dag_between_heaps_ext(
+            &st_a.heap,
+            Some(st_a.atoms),
+            a.raw,
+            &mut dst_heap,
+            Some(&merged_atoms),
+            None,
+        ) else {
+            return a.raw.0.cmp(&b.raw.0);
+        };
+        let Ok(rb) = copy_dag_between_heaps_ext(
+            &st_b.heap,
+            Some(st_b.atoms),
+            b.raw,
+            &mut dst_heap,
+            Some(&merged_atoms),
+            None,
+        ) else {
+            return a.raw.0.cmp(&b.raw.0);
+        };
+        beam_cmp_in_heap_with_atom_table(&dst_heap, Some(&merged_atoms), ra, rb, exact)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn cross_frame_eq_slow(a: CompatTermRef<'_>, b: CompatTermRef<'_>, exact: bool) -> bool {
+    cold_path();
+    let st_a = a.frame.state.borrow();
+    let st_b = b.frame.state.borrow();
+    let mut scratch = RegionOwner::with_capacity(64, 0);
+    let mut dst_heap = HeapMut {
+        young: scratch.young.as_mut_slice(),
+        young_top: 0,
+        old: &mut [],
+        lit: &scratch.lit,
+        bins: &mut scratch.bins,
+        bin_vheap_young: 0,
+        bin_vheap_limit: scratch.bin_vheap_limit,
+        needs_gc: false,
+        overflow: None,
+    };
+    let (ra, rb) = if core::ptr::eq(st_a.atoms, st_b.atoms) {
+        let Ok(ra) = copy_dag_between_heaps_ext(&st_a.heap, None, a.raw, &mut dst_heap, None, None)
+        else {
+            return false;
+        };
+        let Ok(rb) = copy_dag_between_heaps_ext(&st_b.heap, None, b.raw, &mut dst_heap, None, None)
+        else {
+            return false;
+        };
+        (ra, rb)
+    } else {
+        let merged_atoms = AtomTable::with_bootstrap();
+        let Ok(ra) = copy_dag_between_heaps_ext(
+            &st_a.heap,
+            Some(st_a.atoms),
+            a.raw,
+            &mut dst_heap,
+            Some(&merged_atoms),
+            None,
+        ) else {
+            return false;
+        };
+        let Ok(rb) = copy_dag_between_heaps_ext(
+            &st_b.heap,
+            Some(st_b.atoms),
+            b.raw,
+            &mut dst_heap,
+            Some(&merged_atoms),
+            None,
+        ) else {
+            return false;
+        };
+        (ra, rb)
+    };
+    if exact {
+        beam_eq_exact_in_heap(&dst_heap, ra, rb)
+    } else {
+        beam_eq_arith_in_heap(&dst_heap, ra, rb)
+    }
+}
+
+fn copy_dag_between_heaps_ext(
     src: &HeapMut<'_>,
+    src_atoms: Option<&AtomTable>,
     root: RawWord,
     dst: &mut HeapMut<'_>,
+    dst_atoms: Option<&AtomTable>,
+    mut cold_ids_out: Option<&mut Vec<ColdHandleId>>,
 ) -> Result<RawWord, CompatBuildErr> {
     if is_immediate_word(root) {
-        return Ok(root);
+        return Ok(translate_immediate_atom_if_needed(
+            root, src_atoms, dst_atoms,
+        ));
     }
-    let mut memo: HashMap<(u8, usize), RawWord> = HashMap::new();
+    let mut memo: FastIntMap<(u8, usize), RawWord> = FastIntMap::default();
     let mut work = vec![HeapCopyWork::Visit(root)];
     let mut results: Vec<RawWord> = Vec::new();
 
@@ -4251,7 +4985,7 @@ fn copy_dag_between_heaps(
         match item {
             HeapCopyWork::Visit(w) => {
                 if is_immediate_word(w) {
-                    results.push(w);
+                    results.push(translate_immediate_atom_if_needed(w, src_atoms, dst_atoms));
                     continue;
                 }
                 let key = src_node_key(w);
@@ -4294,16 +5028,68 @@ fn copy_dag_between_heaps(
                     results.push(out);
                     continue;
                 }
+                if (hdr & HDR_SUBTAG_MASK) == HDR_COLD_HANDLE
+                    && let Some(out_ids) = cold_ids_out.as_deref_mut()
+                    && let Some(id) = read_cold_handle_in_heap(src, w)
+                {
+                    out_ids.push(id);
+                }
                 let layout = decode_layout_ext(hdr).ok_or(CompatBuildErr::BadArg)?;
                 let obj_words = tail
                     .get(..layout.total_words)
                     .ok_or(CompatBuildErr::BadArg)?;
                 if layout.traced_start == layout.traced_end {
+                    if (hdr & HDR_SUBTAG_MASK) == HDR_CLOSURE
+                        && (((hdr >> 7) & 0xFF) as u8 & CLOSURE_FLAG_EXT_FUN) != 0
+                        && let (Some(sa), Some(da)) = (src_atoms, dst_atoms)
+                        && !core::ptr::eq(sa, da)
+                        && let Some(&packed_w) = obj_words.get(1)
+                    {
+                        let mut adjusted = obj_words.to_vec();
+                        let mod_id = (packed_w.0 >> 32) as u32;
+                        let fun_id = packed_w.0 as u32;
+                        let dst_mod =
+                            sa.resolve(mod_id).map(|n| da.intern(&n)).unwrap_or(mod_id) as u64;
+                        let dst_fun =
+                            sa.resolve(fun_id).map(|n| da.intern(&n)).unwrap_or(fun_id) as u64;
+                        if let Some(slot) = adjusted.get_mut(1) {
+                            *slot = RawWord((dst_mod << 32) | dst_fun);
+                        }
+                        let out = alloc_words_in_heap(dst, ptr_tag, &adjusted);
+                        memo.insert(key, out);
+                        results.push(out);
+                        continue;
+                    }
                     let out = alloc_words_in_heap(dst, ptr_tag, obj_words);
                     memo.insert(key, out);
                     results.push(out);
                 } else {
-                    let words_vec = obj_words.to_vec();
+                    let mut words_vec = obj_words.to_vec();
+                    if (hdr & HDR_SUBTAG_MASK) == HDR_CLOSURE
+                        && let (Some(sa), Some(da)) = (src_atoms, dst_atoms)
+                        && !core::ptr::eq(sa, da)
+                        && let Some(&packed_w) = obj_words.get(1)
+                    {
+                        let flags = ((hdr >> 7) & 0xFF) as u8;
+                        let dst_packed = if (flags & CLOSURE_FLAG_EXT_FUN) != 0 {
+                            let mod_id = (packed_w.0 >> 32) as u32;
+                            let fun_id = packed_w.0 as u32;
+                            let dst_mod =
+                                sa.resolve(mod_id).map(|n| da.intern(&n)).unwrap_or(mod_id) as u64;
+                            let dst_fun =
+                                sa.resolve(fun_id).map(|n| da.intern(&n)).unwrap_or(fun_id) as u64;
+                            (dst_mod << 32) | dst_fun
+                        } else {
+                            let mod_id = packed_w.0 as u32;
+                            let lam_hi = packed_w.0 & !0xFFFF_FFFF;
+                            let dst_mod =
+                                sa.resolve(mod_id).map(|n| da.intern(&n)).unwrap_or(mod_id) as u64;
+                            lam_hi | dst_mod
+                        };
+                        if let Some(slot) = words_vec.get_mut(1) {
+                            *slot = RawWord(dst_packed);
+                        }
+                    }
                     let child_slice = obj_words
                         .get(layout.traced_start..layout.traced_end)
                         .ok_or(CompatBuildErr::BadArg)?;
@@ -4533,14 +5319,11 @@ impl<'a, 'h> TermSource<'a> for CompatHashSource<'a, 'h> {
                         })?;
                 Ok(TermView::Binary(slice))
             }
-            HDR_SUB_BIN => {
-                let sub = s.get(..4).ok_or(HashError::InvalidSource {
-                    detail: "bad subbin",
-                })?;
-                let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
-                let orig = sub[1];
-                let byte_off = sub[2].0 as usize;
-                let byte_len = sub[3].0 as usize;
+            HDR_SUB_BIN | HDR_MATCH_CTX => {
+                let (orig, byte_off, bit_off_rem, byte_len, bit_len_rem) =
+                    sub_or_match_window(hdr, s).ok_or(HashError::InvalidSource {
+                        detail: "bad subbin",
+                    })?;
                 let total_bits = byte_len * 8 + (bit_len_rem as usize);
                 let base_bit = byte_off * 8 + (bit_off_rem as usize);
                 let out_bytes = total_bits.div_ceil(8);
