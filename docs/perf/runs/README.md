@@ -26,6 +26,7 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-11
 
+- [Integrated structural recovery qualification, 2026-11-18](structural-recovery-qualification-2026-11-18.md)
 - [Collector workspace comparison, 2026-11-14](gc-workspace-comparison-2026-11-14.md)
 - [Compact interpreter comparison, 2026-11-13](compact-interpreter-comparison-2026-11-13.md)
 - [Permanent call-link comparison, 2026-11-13](permanent-call-links-comparison-2026-11-13.md)

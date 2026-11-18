@@ -8,6 +8,48 @@ per-row minima from incompatible products. The
 [historical baseline](runs/pre-c1-c3-baseline-summary.md) preserves its workloads
 and settings. Current pinned OTP separately owns semantic correctness.
 
+## Integrated structural recovery qualification
+
+The [integrated structural recovery qualification](runs/structural-recovery-qualification-2026-11-18.md)
+refreshes the complete serialized benchmark matrix on ordinary release binaries
+against the historical pre-C1/C3 baseline and mise-pinned OTP 29.0.5, with zero
+skipped rows, zero behavioral mismatches, and zero application request errors.
+
+Idle BEAM process density recovers to `6.976`, `5.207`, and `4.331` KiB PSS per
+process at `1,000`, `10,000`, and `100,000` workers (`2.26x`, `1.86x`, and
+`1.67x` OTP), beating the historical `7.7` KiB `1,000`-worker row and matching
+the `5.0` KiB `10,000`-worker class. Small-message Erlang distribution reaches
+`58,948` round trips/s (`1.17x` OTP, `16/20/28 us` p50/p95/p99 RTT, `108.0 ms`
+two-node formation), exceeding pre-C1/C3 (`44,295` msg/s, `21/27/36 us` RTT,
+`110.0 ms` formation). Passive list-mode socket receive drops `93.6%` against
+pre-C1/C3 (`362.725 B -> 23.326 B` instructions, `3.10x` OTP, `1.80x` cycles);
+binary-mode socket receive runs at `0.87x` OTP instructions (`0.73x` cycles).
+Bit-syntax binary parsing drops `27.1%` below pre-C1/C3 (`47.174 B -> 34.368 B`,
+`12.80x` OTP). Atomic `counters:add` reaches `2.99x` OTP instructions and
+`1.98x`/`2.32x` cycles at `+S1`/`+S4` (down from `4.25x`/`4.22x` and
+`3.44x`/`4.44x`). `jiffy` JSON encode (`1.50x` instructions, `1.99x` cycles)
+and decode (`1.98x` instructions, `1.72x` cycles) both clear the `2.0x` NIF
+budget; `zstd` runs at `0.72x` OTP instructions and `crypto:hash` at `1.42x`
+cycles. Recursive and external-call compute rows (`fib`, `mutual`, `tailchain`,
+`callext_bif`) run at or ahead of OTP in CPU time, Rust `send_owned` drops to
+`408-833 ns`, and Phoenix LiveView `+S1 -> +S4` scaling turns positive (`2.25x`
+on `pingpong`, `2.36x` on `saturation`) in place of the historical `0.03x`
+migration reversal.
+
+Full-basket recovery remains open: `ring` (`5.12x` net CPU, `7.37x` wall),
+`gen_server` (`10.07x` net CPU, `18.18x` wall), `etf_roundtrip` (`6.90x`
+instructions), `sieve` (`22.76x` wall), `50,000!` `factorial` (`2.68x` wall),
+`tls_record` (`4.96x` instructions), `zlib_codec` (`1.58x` instructions),
+`timer_churn` (`9.24x` instructions at `100K`), `crypto_aead` (`2.56x`
+instructions), `256 KiB` fragmented distribution (`3.56x` OTP), fresh-VM Mix
+rebuild (`8.727 s` vs `0.532 s` OTP), and full-stack Phoenix channel throughput
+still exceed their pre-C1/C3 or `1.5x` OTP bars. A `56,000`-sample `+S4`
+Phoenix cycle profile attributes steady-state work across interpreted
+Elixir/Phoenix bytecode (`5.17%` packed loop plus `1.51%` boundary dispatch),
+`FragmentStorage` detachment and validation (`4.05%`), scheduler slot service
+(`2.36%`), minor-GC buffer relocation (`2.23%`), and map projections (`1.67%`),
+with no single lock bottleneck.
+
 ## Collector workspace
 
 The [collector workspace comparison](runs/gc-workspace-comparison-2026-11-14.md)
@@ -443,24 +485,24 @@ batch, cancel its regressions, or establish recovery.
 
 ## Remaining coverage
 
-The numerical refresh covers seventeen fixed CPU commands only. Original
-startup-subtracted counters, wall inputs, socket/TLS, compression, timers,
-compiler, distribution, startup, memory-density and scaling workloads still
-need matched current qualification on their original metrics. CPU, latency,
-throughput, startup and footprint remain separate observations.
+The [integrated structural recovery qualification](runs/structural-recovery-qualification-2026-11-18.md)
+refreshes startup-subtracted CPU counters, wall microbenchmarks, socket/TLS,
+compression, timers, NIF surfaces, daemon multi-scheduler counters, opcode
+slopes, process memory density, cold start, native Rust boundary groups
+(including same-pid apply, service apply, and `+S1`/`+S4` mixed load),
+distribution, Phoenix LiveView load, and Mix macro controls on one ordinary
+release candidate.
 
-Compiler artifact-set and no-op controls pass, but compiler recovery remains
-open. Same-pid Rust calls and native-home receive still need complete first/warm,
-nested-call, cancellation, mixed-load, footprint and scaling measurements.
-The Rust/mixed 10K and 100K population observation completes its functional
-lifecycle, while RSS remains elevated after logical reclamation. It establishes
-neither physical shrink nor scheduler throughput.
-
-The [recovery lessons](c1-c3-recovery-lessons.md),
-[performance plan](../plans/otp-performance-gap-closure.md) and
+Remaining recovery work centers on the measured open gaps: safe C1/C3 actor
+message-turn and `FragmentStorage` detach/validation overhead (`ring`,
+`gen_server`, `etf_roundtrip`, `256 KiB` fragmented distribution, and Phoenix
+channel hops), minor-GC allocation churn (`sieve`), multi-thousand-limb
+`BigInt` multiplication (`50,000!` `factorial`), `rustls`/`flate2`/`aes-gcm`
+bulk codec gaps (`tls_record`, `zlib_codec`, `crypto_aead`), high-cardinality
+timer cancellation (`timer_churn`), and interpreted Elixir/OTP compiler and
+framework execution (`Mix` rebuild and Phoenix LiveView). Same-VM warm Mix
+rebuilds and physical post-peak allocator shrink also remain separate
+boundaries. The [recovery lessons](c1-c3-recovery-lessons.md),
+[performance plan](../plans/otp-performance-gap-closure.md), and
 [runtime operation design](../design/runtime-operation-costs.md) own the next
-work. Young-only collection and semantic GC accounting are integrated; their
-current ordinary-release performance qualification remains open. Wider semantic
-copy-debit qualification, broad native execution, density, scaling and final
-green preflights remain unfinished. Focused correctness repairs and a passing
-publication gate do not close that acceptance.
+work.

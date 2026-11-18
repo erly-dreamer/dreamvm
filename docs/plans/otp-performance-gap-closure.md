@@ -23,14 +23,27 @@ calls, and the measured iterator and preparation improvements. Their current
 contracts live in the owning scopes and decisions. Do not reimplement them
 from the historical starting points in the S1 to S5 designs.
 
-The latest complete CPU basket and focused comparisons are recorded in
-[performance status](../perf/status.md) and their dated runs. They qualify
-only their frozen sources. All seventeen CPU commands on the published
-collection and ownership product exceed the coherent historical
-reconstruction. The focused collection and operation-storage comparisons
-improve their earlier-product controls, but do not establish recovery.
-Original wall, startup-subtracted counter, scaling, density and wider workload
-qualification remain open.
+The latest complete quiet-host matrix is recorded in the
+[integrated structural recovery qualification](../perf/runs/structural-recovery-qualification-2026-11-18.md)
+and summarized in [performance status](../perf/status.md). Inline `BigInt`
+storage in `RegionSet` (retiring `ColdRecord::BigInt`), direct limb arithmetic,
+zero-intern `AtomIndex` hashing and resident HAMT equality, per-module
+`ModuleEpoch` native invalidation, lock-free per-function cold JIT observation,
+single-lease scheduler signal/service/alias settlement, `PortableSmallMessage`
+transport, `DirectGraphAppend` leased-binary tails, `dreamvm-fiber` in-slot
+desire batching, `YoungCursor` `gen_tcp:recv`, bounded synchronous `jiffy`,
+`maps`, `lists:reverse/2`, `phash2`, `zstd`, and `crypto` fast paths, and
+cold-boxed custody/terminal holders (`5.207 KiB/proc` at `10K` and `4.331
+KiB/proc` at `100K` idle workers) are all integrated.
+
+Recursion, tail-call, socket binary/list receive, `binary_parse`,
+`counters:add` (`+S1`/`+S4`), `jiffy` encode/decode, `zstd`, idle process
+density, Rust `send_owned`, small-message distribution, and positive `+S1 ->
++S4` Phoenix scaling now meet or surpass pre-C1/C3 standing. Full-basket
+recovery remains open on `ring`, `gen_server`, `etf_roundtrip`, `sieve`,
+`50,000!` `factorial`, `tls_record`, `zlib_codec`, `timer_churn`,
+`crypto_aead`, `256 KiB` fragmented distribution, fresh-VM Mix compilation, and
+full-stack Phoenix channel latency.
 
 The borrowed runtime identity-owner optimization was evaluated and removed.
 Its message-loop instruction savings came with a reproducible external-call
