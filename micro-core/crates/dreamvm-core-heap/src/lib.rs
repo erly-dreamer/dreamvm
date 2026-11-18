@@ -2,23 +2,41 @@
 
 //! # `dreamvm-core-heap` (Layer 5)
 //!
-//! Generational per-actor memory subsystem built on Rust `1.100.0` `std::alloc::Allocator`:
+//! Generational per-actor memory subsystem and data engines built on Rust `1.100.0`:
 //! - `origin_alloc`: sole audited `unsafe impl Allocator` module (`OriginAlloc<Processes>`,
 //!   `OriginAlloc<Ets>`, `OriginAlloc<Code>`, `OriginAlloc<Binary>`).
-//! - `region` (`#[forbid(unsafe_code)]`): `RegionOwner`, `TurnRead<'a, 'turn>`, `OffHeapBinTable`,
-//!   `bin_vheap` GC pressure tracking, `std::mem::DropGuard` transactional young allocation, and
+//! - `region` (`#[forbid(unsafe_code)]`): `RegionOwner`, `TurnRead<'a, 'turn>`, `HeapMut<'a>`,
+//!   `OffHeapBinTable`, `bin_vheap`, `std::mem::DropGuard` transactional young allocation, and
 //!   4-phase Cheney copying Minor GC + `OverflowScratch` DAG relocation.
+//! - `flatmap` (`#[forbid(unsafe_code)]`): `FlatMap` + `KeyTuple`, 100% safe SSE4.1 value-SIMD
+//!   atom scan (`find_atom_key_simd_sse41`), 1-slot `MapKeyIC`, and XMM `update_map_exact_raw`.
+//! - `hamt` (`#[forbid(unsafe_code)]`): 32-way bitmap-compressed `HAMT` (`popcnt`, `lowest_one`,
+//!   `isolate_lowest_one`) + seamless `FlatMap(32) -> HAMT(33)` promotion.
+//! - `binary` (`#[forbid(unsafe_code)]`): `HeapBin`, `RefcBin`, `WritableBin` (`bs_append`), and
+//!   4-word `SubBin` with Rust `1.98` `[u8]::subslice_range` zero-`unsafe` windowing.
+//! - `bs_match` (`#[forbid(unsafe_code)]`): 4-word inline `HDR_MATCH_CTX` (`0` `ColdSlot`s).
+//! - `ets` (`#[forbid(unsafe_code)]`): 16-shard `SPACE_DETACHED` `ShardedEtsSet` (`OriginAlloc<Ets>`).
 
 #[allow(unsafe_code)]
 pub mod origin_alloc;
 
 #[forbid(unsafe_code)]
+pub mod binary;
+#[forbid(unsafe_code)]
+pub mod bs_match;
+#[forbid(unsafe_code)]
+pub mod ets;
+#[forbid(unsafe_code)]
+pub mod flatmap;
+#[forbid(unsafe_code)]
+pub mod hamt;
+#[forbid(unsafe_code)]
 pub mod region;
 
 pub use origin_alloc::{AllocCategory, Binary, Code, Ets, OriginAlloc, OriginStats, Processes};
 pub use region::{
-    BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeaderLayout, MinorGcStats, OffHeapBinTable,
-    OverflowScratch, ProcWordVec, RawBifParts, RegionOwner, TrackedBinBox, TrackedBinVec, TurnRead,
-    compute_key_tuple_flags, decode_header_layout, pack_bytes_le_into_proc_vec,
-    pack_bytes_le_into_slice, pack_bytes_le_into_std_vec,
+    BinBacking, DEFAULT_BIN_VHEAP_LIMIT, HeaderLayout, HeapErr, HeapMut, MinorGcStats,
+    OffHeapBinTable, OverflowScratch, ProcWordVec, RawBifParts, RegionOwner, TrackedBinBox,
+    TrackedBinVec, TurnRead, compute_key_tuple_flags, decode_header_layout,
+    pack_bytes_le_into_proc_vec, pack_bytes_le_into_slice, pack_bytes_le_into_std_vec,
 };

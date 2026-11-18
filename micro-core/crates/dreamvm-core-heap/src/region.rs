@@ -595,6 +595,17 @@ impl<'a, 'turn> TurnRead<'a, 'turn> {
     }
 }
 
+/// Typed runtime error codes shared across heap data engines and BIF wrappers.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum HeapErr {
+    BadArg = 1,
+    BadArity = 2,
+    BadMap = 3,
+    BadKey = 4,
+    SystemLimit = 5,
+}
+
 /// Disjoint borrow bundle returned by `RegionOwner::raw_bif_parts` for `BifCtx<'call>`.
 pub struct RawBifParts<'a> {
     pub young: &'a mut [RawWord],
@@ -605,6 +616,152 @@ pub struct RawBifParts<'a> {
     pub bin_vheap_young: &'a mut usize,
     pub bin_vheap_limit: usize,
     pub needs_gc: &'a mut bool,
+}
+
+/// Mutable allocation and inspection context over an actor's generational heap
+/// (`Young` bump arena + `split_at_mut(young_top)` + cold `OverflowScratch` spill fallback).
+pub struct HeapMut<'a> {
+    pub young: &'a mut [RawWord],
+    pub young_top: usize,
+    pub old: &'a mut [RawWord],
+    pub lit: &'a [RawWord],
+    pub bins: &'a mut OffHeapBinTable,
+    pub bin_vheap_young: usize,
+    pub bin_vheap_limit: usize,
+    pub needs_gc: bool,
+    pub overflow: Option<OverflowScratch>,
+}
+
+impl<'a> HeapMut<'a> {
+    #[inline(always)]
+    pub fn has_overflow(&self) -> bool {
+        self.overflow.is_some()
+    }
+
+    #[inline(never)]
+    #[cold]
+    pub fn overflow_mut(&mut self) -> &mut OverflowScratch {
+        cold_path();
+        self.overflow
+            .get_or_insert_with(|| OverflowScratch::with_capacity(64))
+    }
+
+    #[inline(always)]
+    pub fn note_refc_bin_young(&mut self, byte_len: usize) {
+        self.bin_vheap_young = self.bin_vheap_young.saturating_add(byte_len);
+        if self.bin_vheap_young >= self.bin_vheap_limit {
+            self.needs_gc = true;
+        }
+    }
+
+    /// Splits `Young` into `(initialized_read_prefix, unallocated_write_suffix, &mut young_top)`
+    /// via `slice::split_at_mut(young_top)`, allowing BIFs and opcodes to read an input term
+    /// in `young[..young_top]` while simultaneously writing a transformed output into
+    /// `young[young_top..]` with **zero temporary `Vec` copies** and **zero `unsafe`**.
+    #[inline(always)]
+    pub fn split_young_for_write(&mut self) -> Option<(&[RawWord], &mut [RawWord], &mut usize)> {
+        let top = self.young_top;
+        if top > self.young.len() {
+            return None;
+        }
+        let (init, free) = self.young.split_at_mut(top);
+        Some((init, free, &mut self.young_top))
+    }
+
+    #[inline(always)]
+    pub fn space_slice(&self, word: u64) -> Option<&[RawWord]> {
+        match ((word >> 3) as usize) & 0b11 {
+            SPACE_YOUNG => self.young.get(..self.young_top),
+            SPACE_OLD => Some(&*self.old),
+            SPACE_LITERAL => Some(self.lit),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn object_tail(&self, raw: RawWord, expected_ptr_tag: u64) -> Option<&[RawWord]> {
+        let tag = raw.0 & TAG_MASK;
+        if tag == expected_ptr_tag {
+            let idx = (raw.0 >> 5) as usize;
+            self.space_slice(raw.0)?.get(idx..)
+        } else if let Some((orig_tag, idx)) = raw.as_overflow_ref() {
+            cold_path();
+            if orig_tag != expected_ptr_tag {
+                return None;
+            }
+            self.overflow.as_ref()?.words.get(idx..)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn alloc_cons(&mut self, head: RawWord, tail: RawWord) -> RawWord {
+        if ((head.0 & TAG_MASK) != dreamvm_core_word::TAG_OVERFLOW)
+            && ((tail.0 & TAG_MASK) != dreamvm_core_word::TAG_OVERFLOW)
+        {
+            let top = self.young_top;
+            if let Some(end) = top.checked_add(2)
+                && let Some(dst) = self.young.get_mut(top..end)
+            {
+                dst[0] = head;
+                dst[1] = tail;
+                self.young_top = end;
+                return RawWord::direct(TAG_CONS, SPACE_YOUNG, top);
+            }
+        }
+        self.overflow_mut().alloc_cons(head, tail)
+    }
+
+    #[inline(always)]
+    pub fn alloc_tuple2(&mut self, a: RawWord, b: RawWord) -> RawWord {
+        if ((a.0 & TAG_MASK) != dreamvm_core_word::TAG_OVERFLOW)
+            && ((b.0 & TAG_MASK) != dreamvm_core_word::TAG_OVERFLOW)
+        {
+            let top = self.young_top;
+            if let Some(end) = top.checked_add(3)
+                && let Some(dst) = self.young.get_mut(top..end)
+            {
+                dst[0] = RawWord::tuple_header(2);
+                dst[1] = a;
+                dst[2] = b;
+                self.young_top = end;
+                return RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top);
+            }
+        }
+        self.overflow_mut().alloc_tuple2(a, b)
+    }
+
+    pub fn alloc_tuple(&mut self, elems: &[RawWord]) -> RawWord {
+        let any_overflow = elems
+            .iter()
+            .any(|w| (w.0 & TAG_MASK) == dreamvm_core_word::TAG_OVERFLOW);
+        if !any_overflow {
+            let top = self.young_top;
+            if let Some(end) = top.checked_add(1 + elems.len())
+                && let Some(dst) = self.young.get_mut(top..end)
+            {
+                dst[0] = RawWord::tuple_header(elems.len());
+                dst[1..].copy_from_slice(elems);
+                self.young_top = end;
+                return RawWord::direct(TAG_TUPLE, SPACE_YOUNG, top);
+            }
+        }
+        self.overflow_mut().alloc_tuple(elems)
+    }
+
+    pub fn alloc_float(&mut self, val: f64) -> RawWord {
+        let top = self.young_top;
+        if let Some(end) = top.checked_add(2)
+            && let Some(dst) = self.young.get_mut(top..end)
+        {
+            dst[0] = RawWord::float_header();
+            dst[1] = RawWord(val.to_bits());
+            self.young_top = end;
+            return RawWord::direct(TAG_BOXED, SPACE_YOUNG, top);
+        }
+        self.overflow_mut().alloc_float(val)
+    }
 }
 
 /// Generational per-actor memory owner backed by `Vec<RawWord, OriginAlloc<Processes>>`.
@@ -715,6 +872,31 @@ impl RegionOwner {
             bin_vheap_limit: self.bin_vheap_limit,
             needs_gc: &mut self.needs_gc,
         })
+    }
+
+    #[inline(always)]
+    pub fn with_heap_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut HeapMut<'_>) -> R,
+    ) -> Option<(R, Option<OverflowScratch>)> {
+        let old = self.old.get_mut(..self.old_top)?;
+        let mut ctx = HeapMut {
+            young: &mut self.young,
+            young_top: self.young_top,
+            old,
+            lit: &self.lit,
+            bins: &mut self.bins,
+            bin_vheap_young: self.bin_vheap_young,
+            bin_vheap_limit: self.bin_vheap_limit,
+            needs_gc: self.needs_gc,
+            overflow: None,
+        };
+        let out = f(&mut ctx);
+        let overflow = ctx.overflow;
+        self.young_top = ctx.young_top;
+        self.bin_vheap_young = ctx.bin_vheap_young;
+        self.needs_gc = ctx.needs_gc;
+        Some((out, overflow))
     }
 
     /// Executes a multi-step bump allocation on `Young` guarded by Rust `1.100.0`
