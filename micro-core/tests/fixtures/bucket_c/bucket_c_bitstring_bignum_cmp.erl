@@ -12,20 +12,22 @@ run_all() ->
     }.
 
 test_unaligned_bitstrings() ->
-    %% 17-byte (136-bit) binaries differing only in byte index 16 (3 vs 4)
-    Prefix = <<0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0>>,
-    BLeft = <<Prefix/binary, 3>>,
-    BRight = <<Prefix/binary, 4>>,
+    %% 17-byte (136-bit) binaries differing only in byte index 16 (3 vs 4).
+    %% Route inputs through opaque `id/1` so `beam_ssa_opt` cannot constant-fold
+    %% the >128-bit runtime comparisons.
+    Prefix = id(<<0:128>>),
+    BLeft = id(<<Prefix/binary, 3>>),
+    BRight = id(<<Prefix/binary, 4>>),
 
     %% >128-bit unaligned slices (1-bit, 8-bit, 63-bit offsets, <8-bit trailing)
-    Base = <<16#0123456789ABCDEF:64, 16#FEDCBA9876543210:64, 16#A5:8, 2#101:3>>,
+    Base = id(<<16#0123456789ABCDEF:64, 16#FEDCBA9876543210:64, 16#A5:8, 2#101:3>>),
     <<_:1, Slice1:127/bitstring, _/bitstring>> = Base,
     <<_:8, Slice8:120/bitstring, _/bitstring>> = Base,
     <<_:63, Slice63:64/bitstring, _/bitstring>> = Base,
     <<_:136, Tail3:3/bitstring>> = Base,
 
-    Tail3Lt = <<2#100:3>>,
-    Tail3Gt = <<2#110:3>>,
+    Tail3Lt = id(<<2#100:3>>),
+    Tail3Gt = id(<<2#110:3>>),
 
     {
         BLeft < BRight,
@@ -43,13 +45,14 @@ test_unaligned_bitstrings() ->
 
 test_192bit_bignums() ->
     One = id(1),
-    Pow192 = One bsl 192,
-    BigA = Pow192 + 3,
-    BigB = Pow192 + 4,
-    NegA = -(Pow192 + 3),
-    NegB = -(Pow192 + 4),
-    MaxSmall = (One bsl 60) - 1,
-    JustBig = One bsl 60,
+    Pow192 = id(One bsl 192),
+    BigA = id(Pow192 + 3),
+    BigB = id(Pow192 + 4),
+    NegA = id(-(Pow192 + 3)),
+    NegB = id(-(Pow192 + 4)),
+    MaxSmall = id((One bsl 60) - 1),
+    JustBig = id(One bsl 60),
+    FloatRef = id(1.0e100),
     {
         BigA < BigB,
         BigA =:= BigB,
@@ -58,14 +61,15 @@ test_192bit_bignums() ->
         JustBig < BigA,
         BigA - Pow192,
         NegA + Pow192,
-        BigA < 1.0e100,
-        BigA == (Pow192 + 3)
+        BigA < FloatRef,
+        BigA == (id(Pow192) + 3)
     }.
 
 test_signed_zero() ->
     PosZ = id(0.0),
     NegZ = id(-0.0),
-    M = #{PosZ => pos_zero},
+    ZeroInt = id(0),
+    M = id(#{PosZ => pos_zero}),
     MNeg = maps:put(NegZ, neg_zero, M),
     {
         PosZ == NegZ,
@@ -74,9 +78,9 @@ test_signed_zero() ->
         NegZ < PosZ,
         PosZ =< NegZ,
         NegZ =< PosZ,
-        PosZ == 0,
-        NegZ == 0,
-        PosZ =:= 0,
+        PosZ == ZeroInt,
+        NegZ == ZeroInt,
+        PosZ =:= ZeroInt,
         maps:get(PosZ, M),
         maps:find(NegZ, M),
         maps:size(MNeg)

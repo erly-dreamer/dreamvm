@@ -5,7 +5,7 @@
     {
       "module": "bucket_c_map_collisions",
       "beam_file": "bucket_c_map_collisions.beam",
-      "beam_sha256": "86db14a2ffb8715202106d0a03ed6fa018ab8c557618ffc3e31ef441209715c0",
+      "beam_sha256": "3d5fe42a2175764d050955bd88356caa2c40ae6f49fe1f456750d42b514a18f6",
       "results": {
         "run_all/0": "#{bulk_vs_seq => {true,true,true,33,58,331,error},numeric_exact => {true,2,int_key,float_key,false,true,false,38,37,float_val,error},persistent_overwrite => {24,9999,9999,error,4900,48,48,49},promotion_demotion => {32,33,32,true,66,error}}",
         "test_bulk_vs_sequential/0": "{true,true,true,33,58,331,error}",
@@ -17,7 +17,7 @@
     {
       "module": "bucket_c_bitstring_bignum_cmp",
       "beam_file": "bucket_c_bitstring_bignum_cmp.beam",
-      "beam_sha256": "b8a69e216fc3755400b8399be22ea31b1d514c71176c62a7d76e2b1c343bc28d",
+      "beam_sha256": "1ceffb4723e77f57c189889a9554eafed4d48f2c8af52f51b93242560ec14e36",
       "results": {
         "run_all/0": "#{bignums => {true,false,true,true,true,3,-3,true,true},bitstrings => {true,false,139,127,120,64,3,true,true,true,false},signed_zero => {true,false,false,false,true,true,true,true,false,pos_zero,error,2}}",
         "test_unaligned_bitstrings/0": "{true,false,139,127,120,64,3,true,true,true,false}",
@@ -53,19 +53,19 @@
       "beam_file": "bucket_c_signal_noproc_relink.beam",
       "beam_sha256": "cc91d43497394a5aa5776c65e9ea3178a9e3501c96c39cbbd407bbdffe7bf91c",
       "results": {
-        "run_all/0": "#{dead_link_notrap => noproc_with_stacktrace,dead_link_trap => noproc,dead_monitor => {noproc,true},relink => relink_boom}",
+        "run_all/0": "#{dead_link_notrap => noproc_with_stacktrace,dead_link_trap => noproc,dead_monitor => {noproc,true},relink => relink_boom}=ERROR REPORT==== 18-Nov-2026::11:45:57.727415 ===\nError in process <0.87.0> with exit value:\n{noproc,\n    [{erlang,link,[<0.86.0>],[{error_info,#{module => erl_erts_errors}}]},\n     {bucket_c_signal_noproc_relink,'-test_dead_pid_link_untrapped/0-fun-0-',\n         1,\n         [{file,\"bucket_c_signal_noproc_relink.erl\"},{line,55}]}]}",
         "test_dead_pid_monitor/0": "{noproc,true}",
         "test_dead_pid_link_trapping/0": "noproc",
-        "test_dead_pid_link_untrapped/0": "noproc_with_stacktrace",
+        "test_dead_pid_link_untrapped/0": "noproc_with_stacktrace=ERROR REPORT==== 18-Nov-2026::11:45:58.168998 ===\nError in process <0.84.0> with exit value:\n{noproc,\n    [{erlang,link,[<0.83.0>],[{error_info,#{module => erl_erts_errors}}]},\n     {bucket_c_signal_noproc_relink,'-test_dead_pid_link_untrapped/0-fun-0-',\n         1,\n         [{file,\"bucket_c_signal_noproc_relink.erl\"},{line,55}]}]}",
         "test_relink_cancels_unlink/0": "relink_boom"
       }
     },
     {
       "module": "bucket_c_catch_y_scrub_gc",
       "beam_file": "bucket_c_catch_y_scrub_gc.beam",
-      "beam_sha256": "64f68aad78417024727ea3c451f308cc4152f367aefc8fc03808fbdacd50ba0d",
+      "beam_sha256": "cbaabb082eec2fe4894467d53819f55404d5e3ec8d6dcadb8d6491e97ba504c7",
       "results": {
-        "run_all/0": "{true,caught_inner,legacy_caught}"
+        "run_all/0": "{true,{caught_inner,caught_a,caught_b},legacy_caught,true,true}"
       }
     },
     {
