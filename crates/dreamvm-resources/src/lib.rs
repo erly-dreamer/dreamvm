@@ -109,6 +109,7 @@ pub mod blocking_pool;
 pub mod build_info;
 pub mod cancel;
 pub mod connect_queue;
+pub mod core_resource;
 pub mod cross_sched;
 pub mod dist_inbox;
 pub mod env_store;

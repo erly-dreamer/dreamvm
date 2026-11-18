@@ -11,6 +11,7 @@
 
 extern crate self as dreamvm_nif;
 
+pub mod core_codec;
 pub mod decode;
 pub mod encode;
 mod exception_format;
@@ -22,6 +23,13 @@ pub mod types;
 #[cfg(test)]
 mod tests;
 
+pub use core_codec::{
+    BeamDecode, BeamEncode, BifCtxSink, CachedAtomKey, ColdTableMut, ColdTableRef,
+    CoreDecodeError, CoreEncodeError, EncodedPayload, FlatMapFieldCache, HeapMutSink, InlineWords,
+    InlineWordsSink, TermSink, TurnByteScratch, TurnDecoder, beam_decode_struct_ic_probe,
+    beam_encode_tuple_probe, encode_inline_or_slab, encode_to_bif_ctx, encode_to_detached_slab,
+    encode_to_inline_words,
+};
 pub use decode::*;
 pub use encode::*;
 pub use semantic_document::*;
@@ -35,7 +43,7 @@ pub use dreamvm_term::{CanonicalMapBuildBudget, OwnedTerm, Pid, Port, Ref, Resou
 pub use inventory;
 
 #[cfg(feature = "derive")]
-pub use dreamvm_nif_derive::{Decode, Encode, beam_module, resource};
+pub use dreamvm_nif_derive::{BeamDecode, BeamEncode, Decode, Encode, beam_module, resource};
 pub use dreamvm_resources::{
     NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
     ResourceState, resource_info_all, resource_info_one,

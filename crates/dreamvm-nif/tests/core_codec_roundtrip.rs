@@ -1,0 +1,389 @@
+#![forbid(unsafe_code)]
+
+//! Comprehensive tests for zero-AST `BeamEncode` / `BeamDecode<'turn>` and
+//! `#[derive(BeamEncode, BeamDecode)]` across `BifCtxSink`, `InlineWords`,
+//! `DetachedTermSlab`, `FlatMapFieldCache`, zero-copy `RefcBin`, and
+//! `TurnByteScratch` inline `HeapBin` borrows.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+
+use dreamvm_core_bif::RegionOwnerBifExt;
+use dreamvm_core_heap::binary::{alloc_binary_raw, offheap_buffer_ptr};
+use dreamvm_core_heap::cold_resources::SharedColdResourceTable;
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
+use dreamvm_core_heap::region::RegionOwner;
+use dreamvm_core_word::{AtomTable, RawWord, SMALL_MAX, SMALL_MIN};
+use dreamvm_nif::{
+    BeamDecode, BeamEncode, BigInt, Bytes, CoreDecodeError, FlatMapFieldCache, HeapMutSink,
+    NifResource, Resource, TurnByteScratch, TurnDecoder, beam_decode_struct_ic_probe,
+    beam_encode_tuple_probe, encode_inline_or_slab, encode_to_bif_ctx,
+};
+use dreamvm_resources::core_resource::{CorePid, CoreResource};
+use erly_symbols::Atom;
+
+#[derive(Debug, PartialEq, Eq, BeamEncode, BeamDecode)]
+struct BorrowedPacket<'a> {
+    header: &'a str,
+    subheader: &'a str,
+    payload: &'a [u8],
+    seq: u64,
+    note: Option<&'a str>,
+    #[term(default)]
+    retries: u32,
+    #[term(byte_list)]
+    flags: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq, BeamEncode, BeamDecode)]
+#[term(tag = "point_rec")]
+struct PointRecord {
+    x: i64,
+    y: i64,
+}
+
+#[derive(Debug, PartialEq, Eq, BeamEncode, BeamDecode)]
+struct PairTuple(i32, String);
+
+#[derive(Debug, PartialEq, Eq, BeamEncode, BeamDecode)]
+enum WireCommand<'a> {
+    Ping,
+    #[term(rename = "echo_bin")]
+    Echo(&'a [u8]),
+    Upsert {
+        key: &'a str,
+        value: i64,
+        ttl: Option<u32>,
+    },
+    #[term(tuple)]
+    Positional {
+        left: i64,
+        right: i64,
+    },
+}
+
+struct SessionState(u64);
+
+static SESSION_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+impl NifResource for SessionState {
+    const RESOURCE_NAME: &'static str = "nif_core_codec_session_state";
+
+    fn live_count() -> &'static AtomicUsize {
+        &SESSION_LIVE
+    }
+}
+
+#[test]
+fn zero_copy_refc_bin_and_multi_field_inline_heap_bin_scratch_borrows() {
+    let atoms = AtomTable::with_bootstrap();
+    let mut region = RegionOwner::with_capacity(512, 128);
+
+    // `> 64 B` payload -> RefcBin (must borrow zero-copy with identical buffer address!);
+    // `<= 64 B` header & subheader -> inline HeapBins (pinned simultaneously via `TurnByteScratch`!).
+    let large_payload: Vec<u8> = (0..180_u8).map(|i| i.wrapping_mul(3)).collect();
+    let pkt = BorrowedPacket {
+        header: "inline-alpha-header",
+        subheader: "inline-beta-subheader",
+        payload: &large_payload,
+        seq: (SMALL_MAX as u64) + 99,
+        note: None,
+        retries: 0,
+        flags: vec![1, 2, 3, 255],
+    };
+
+    let ((pkt_raw, raw_refc_bin), _) = region
+        .with_heap_mut(|hm| {
+            let mut sink = HeapMutSink::new(hm, &atoms);
+            let encoded = pkt.encode_beam(&mut sink).expect("encode BorrowedPacket");
+            let standalone_refc = alloc_binary_raw(hm, &large_payload);
+            (encoded, standalone_refc)
+        })
+        .unwrap();
+
+    // Verify standalone RefcBin zero-copy pointer identity!
+    region
+        .with_turn_read(raw_refc_bin, |read, bw| {
+            let scratch = TurnByteScratch::new();
+            let dec = TurnDecoder::new(read, &atoms, &scratch).with_vm_atom_domain(7);
+            let borrowed: &[u8] = dec.decode(bw).expect("decode &[u8]");
+            let expected_ptr = offheap_buffer_ptr(read, bw).expect("offheap RefcBin backing");
+            assert_eq!(
+                borrowed.as_ptr() as usize,
+                expected_ptr,
+                "RefcBin > 64B must borrow zero-copy directly from OffHeapBinTable!"
+            );
+        })
+        .unwrap();
+
+    // Decode full struct twice to exercise both IC miss -> populate and 1-slot IC hit!
+    for round in 0..2 {
+        region
+            .with_turn_read(pkt_raw, |read, bw| {
+                let scratch = TurnByteScratch::new();
+                let dec = TurnDecoder::new(read, &atoms, &scratch).with_vm_atom_domain(7);
+                let decoded: BorrowedPacket<'_> = dec.decode(bw).expect("decode BorrowedPacket");
+                assert_eq!(decoded, pkt, "mismatch on round {round}");
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn inline_words_budget_detached_slab_enums_hamt_fallback_and_resources() {
+    let atoms = Arc::new(AtomTable::with_bootstrap());
+    let shared_res = Arc::new(SharedColdResourceTable::new());
+
+    // 1. Small tuple `{ok, 42}` fits inside `32 B` `InlineWords` with 0 heap allocations!
+    let small_res: Result<i64, &str> = Ok(42);
+    let inline_payload =
+        encode_inline_or_slab(&small_res, Arc::clone(&atoms), None).expect("encode inline");
+    assert!(inline_payload.is_inline());
+    inline_payload.with_turn_read(&[], |read, bw| {
+        let scratch = TurnByteScratch::new();
+        let dec = TurnDecoder::new(read, &atoms, &scratch);
+        let out: Result<i64, String> = dec.decode(bw).expect("decode inline Result");
+        assert_eq!(out, Ok(42));
+    });
+
+    // 2. Named-map struct & > 24 B binary automatically promote to `DetachedTermSlab`!
+    let big_bytes = vec![0xAB_u8; 96];
+    let cmd = WireCommand::Echo(&big_bytes);
+    let slab_payload =
+        encode_inline_or_slab(&cmd, Arc::clone(&atoms), None).expect("encode detached slab");
+    assert!(!slab_payload.is_inline());
+    slab_payload.with_turn_read(&[], |read, bw| {
+        let scratch = TurnByteScratch::new();
+        let dec = TurnDecoder::new(read, &atoms, &scratch);
+        let decoded: WireCommand<'_> = dec.decode(bw).expect("decode WireCommand::Echo");
+        assert_eq!(decoded, WireCommand::Echo(&big_bytes));
+    });
+
+    // 3. Test all WireCommand variants + Tuple structs + BigInt + i128/u128 + CorePid + Resources on BifCtx!
+    let mut region = RegionOwner::with_capacity(2048, 256);
+    let core_res = CoreResource::new(SessionState(8888));
+    let legacy_res = Resource::new(SessionState(9999));
+
+    let ((cmd_words, rec_w, pair_w, nums_w, res_pair_w), _) = region
+        .with_bif_ctx(|ctx| {
+            let c0 = encode_to_bif_ctx(&WireCommand::Ping, ctx, &atoms)
+                .unwrap()
+                .raw();
+            let c1 = encode_to_bif_ctx(
+                &WireCommand::Upsert {
+                    key: "alpha",
+                    value: -77,
+                    ttl: Some(60),
+                },
+                ctx,
+                &atoms,
+            )
+            .unwrap()
+            .raw();
+            let c2 = encode_to_bif_ctx(
+                &WireCommand::Positional {
+                    left: 10,
+                    right: 20,
+                },
+                ctx,
+                &atoms,
+            )
+            .unwrap()
+            .raw();
+            let rec = encode_to_bif_ctx(&PointRecord { x: -5, y: 9 }, ctx, &atoms)
+                .unwrap()
+                .raw();
+            let pair = encode_to_bif_ctx(&PairTuple(7, "seven".to_owned()), ctx, &atoms)
+                .unwrap()
+                .raw();
+            let big = BigInt::from(i128::MAX) * BigInt::from(19_i32);
+            let nums = encode_to_bif_ctx(
+                &(
+                    SMALL_MIN - 1,
+                    (SMALL_MAX as u64) + 55,
+                    i128::MIN,
+                    u128::MAX,
+                    big.clone(),
+                    3.25_f64,
+                    Atom::known("codec_atom"),
+                    CorePid::new(12, 3),
+                    Bytes::from(vec![9_u8, 8, 7]),
+                ),
+                ctx,
+                &atoms,
+            )
+            .unwrap()
+            .raw();
+            let _probe_tuple = beam_encode_tuple_probe(ctx, &atoms, 11, 22);
+
+            let mut res_sink =
+                dreamvm_nif::BifCtxSink::new(ctx, &atoms).with_shared_cold_table(&shared_res);
+            let res_pair = (core_res.clone(), legacy_res.clone())
+                .encode_beam(&mut res_sink)
+                .expect("encode resource pair");
+            ([c0, c1, c2], rec, pair, (nums, big), res_pair)
+        })
+        .unwrap();
+
+    region
+        .with_turn_read(cmd_words[1], |read, bw1| {
+            let scratch = TurnByteScratch::new();
+            let dec = TurnDecoder::new(read, &atoms, &scratch)
+                .with_shared_cold_table(&shared_res)
+                .with_vm_atom_domain(99);
+            assert_eq!(
+                dec.decode::<WireCommand<'_>>(
+                    dreamvm_core_word::BrandWord::from_raw_unchecked_brand(cmd_words[0])
+                )
+                .unwrap(),
+                WireCommand::Ping
+            );
+            assert_eq!(
+                dec.decode::<WireCommand<'_>>(bw1).unwrap(),
+                WireCommand::Upsert {
+                    key: "alpha",
+                    value: -77,
+                    ttl: Some(60),
+                }
+            );
+            assert_eq!(
+                dec.decode::<WireCommand<'_>>(
+                    dreamvm_core_word::BrandWord::from_raw_unchecked_brand(cmd_words[2])
+                )
+                .unwrap(),
+                WireCommand::Positional {
+                    left: 10,
+                    right: 20,
+                }
+            );
+            assert_eq!(
+                dec.decode::<PointRecord>(dreamvm_core_word::BrandWord::from_raw_unchecked_brand(
+                    rec_w
+                ))
+                .unwrap(),
+                PointRecord { x: -5, y: 9 }
+            );
+            assert_eq!(
+                dec.decode::<PairTuple>(dreamvm_core_word::BrandWord::from_raw_unchecked_brand(
+                    pair_w
+                ))
+                .unwrap(),
+                PairTuple(7, "seven".to_owned())
+            );
+            let (i64_v, u64_v, i128_v, u128_v, big_v, f_v, atom_v, pid_v, bytes_v): (
+                i64,
+                u64,
+                i128,
+                u128,
+                BigInt,
+                f64,
+                Atom,
+                CorePid,
+                Bytes,
+            ) = dec
+                .decode(dreamvm_core_word::BrandWord::from_raw_unchecked_brand(
+                    nums_w.0,
+                ))
+                .unwrap();
+            assert_eq!(i64_v, SMALL_MIN - 1);
+            assert_eq!(u64_v, (SMALL_MAX as u64) + 55);
+            assert_eq!(i128_v, i128::MIN);
+            assert_eq!(u128_v, u128::MAX);
+            assert_eq!(big_v, nums_w.1);
+            assert_eq!(f_v, 3.25_f64);
+            assert_eq!(atom_v, Atom::known("codec_atom"));
+            assert_eq!(pid_v, CorePid::new(12, 3));
+            assert_eq!(bytes_v.as_slice(), &[9, 8, 7]);
+
+            let (r1, r2): (CoreResource<SessionState>, Resource<SessionState>) = dec
+                .decode(dreamvm_core_word::BrandWord::from_raw_unchecked_brand(
+                    res_pair_w,
+                ))
+                .unwrap();
+            assert_eq!(r1.with_value(|s| s.0), Ok(8888));
+            assert_eq!(r2.with_value(|s| s.0), Ok(9999));
+        })
+        .unwrap();
+
+    // 4. Verify `FlatMapFieldCache` falls back seamlessly on >= 33-key HAMT maps AND
+    //    never interns unknown atoms when decoding untrusted maps!
+    #[derive(Debug, PartialEq, Eq, BeamDecode)]
+    struct SparseTarget {
+        present_key: i64,
+        never_interned_optional: Option<i64>,
+    }
+
+    let atom_count_before = atoms.with_read_slice(|s| s.len());
+    let present_atom = atoms.intern("present_key");
+    let (hamt_raw, _) = region
+        .with_heap_mut(|hm| {
+            let mut m = alloc_empty_hamt_raw(hm);
+            for idx in 0..40_u32 {
+                let k = RawWord::atom(atoms.intern(&format!("extra_k_{idx}")));
+                m = hamt_insert_raw(hm, m, k, RawWord::small(i64::from(idx))).unwrap();
+            }
+            hamt_insert_raw(hm, m, RawWord::atom(present_atom), RawWord::small(1337)).unwrap()
+        })
+        .unwrap();
+    let atom_count_after_setup = atoms.with_read_slice(|s| s.len());
+    assert!(atom_count_after_setup > atom_count_before);
+
+    region
+        .with_turn_read(hamt_raw, |read, bw| {
+            let scratch = TurnByteScratch::new();
+            let dec = TurnDecoder::new(read, &atoms, &scratch);
+            let ic = FlatMapFieldCache::new();
+            assert_eq!(
+                beam_decode_struct_ic_probe(&dec, bw, present_atom, &ic),
+                Some(1337)
+            );
+            let parsed: SparseTarget = dec.decode(bw).expect("HAMT >= 33 keys decode");
+            assert_eq!(
+                parsed,
+                SparseTarget {
+                    present_key: 1337,
+                    never_interned_optional: None,
+                }
+            );
+        })
+        .unwrap();
+
+    // `never_interned_optional` MUST NOT have been interned into `AtomTable`!
+    assert_eq!(atoms.with_read_slice(|s| s.len()), atom_count_after_setup);
+
+    // 5. Map collections (`HashMap` & `BTreeMap`) + error cases.
+    let mut btree = BTreeMap::new();
+    btree.insert("a".to_owned(), 1_i32);
+    btree.insert("b".to_owned(), 2_i32);
+    let mut hmap = HashMap::new();
+    hmap.insert(10_i64, "ten".to_owned());
+    let ((bt_raw, hm_raw), _) = region
+        .with_heap_mut(|hm| {
+            let mut sink = HeapMutSink::new(hm, &atoms);
+            (
+                btree.encode_beam(&mut sink).unwrap(),
+                hmap.encode_beam(&mut sink).unwrap(),
+            )
+        })
+        .unwrap();
+    region
+        .with_turn_read(bt_raw, |read, bw| {
+            let scratch = TurnByteScratch::new();
+            let dec = TurnDecoder::new(read, &atoms, &scratch);
+            assert_eq!(dec.decode::<BTreeMap<String, i32>>(bw).unwrap(), btree);
+            assert_eq!(
+                dec.decode::<HashMap<i64, String>>(
+                    dreamvm_core_word::BrandWord::from_raw_unchecked_brand(hm_raw)
+                )
+                .unwrap(),
+                hmap
+            );
+            assert_eq!(
+                dec.decode::<u8>(dreamvm_core_word::BrandWord::small(300))
+                    .unwrap_err(),
+                CoreDecodeError::OutOfRange { target: "u8" }
+            );
+        })
+        .unwrap();
+}

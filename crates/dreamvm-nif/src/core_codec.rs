@@ -1,0 +1,2525 @@
+#![forbid(unsafe_code)]
+
+//! Direct zero-AST `BeamEncode` and zero-allocation `BeamDecode<'turn>` over
+//! `dreamvm-core-word`, `dreamvm-core-heap`, and `dreamvm-core-bif`.
+//!
+//! Unlike recipe-based intermediate staging, [`BeamEncode`] writes Rust values
+//! directly into a concrete monomorphic [`TermSink`]:
+//!
+//! - [`BifCtxSink`]: writes directly into a live `BifCtx<'call>` young heap (or
+//!   `OverflowScratch` when young capacity is full).
+//! - [`HeapMutSink`]: writes directly into a `HeapMut` (`RegionOwner`).
+//! - [`InlineWordsSink`] / [`InlineWords`]: packs immediates and small compound
+//!   values (`<= 32` bytes / `4` words) inline on the stack with zero heap
+//!   allocations.
+//! - [`encode_to_detached_slab`] / [`encode_inline_or_slab`]: materializes larger
+//!   values directly into a self-contained `SPACE_DETACHED` [`DetachedTermSlab`].
+//!
+//! On the read side, [`BeamDecode`] decodes directly from [`TurnDecoder`]
+//! (`TurnRead<'a, 'turn>`) with:
+//!
+//! - [`CachedAtomKey`] pre-interned atom resolution (without interning untrusted
+//!   atoms during decode),
+//! - [`FlatMapFieldCache`] 1-slot `HDR_KEY_TUPLE` field-offset inline caching
+//!   with automatic `HAMT` fallback for maps larger than 32 keys, and
+//! - zero-copy `&'turn [u8]` / `&'turn str` borrows from off-heap `RefcBin`
+//!   buffers paired with [`TurnByteScratch`] for inline `<= 64`-byte `HeapBin`s.
+
+use core::cell::Cell;
+use core::fmt;
+use core::hash::BuildHasher;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, OnceLock};
+
+use dreamvm_core_bif::nif_rustler_bridge::{
+    DetachedArena, DetachedTermSlab, ResourceTableRef, with_nif_env,
+};
+use dreamvm_core_bif::{BifCtx, BifVal, RegionOwnerBifExt};
+use dreamvm_core_heap::bigint::{
+    from_i64, from_i128, from_sign_and_limbs, from_u64, from_u128, read_bigint_view,
+};
+use dreamvm_core_heap::binary::{
+    BinView, ON_HEAP_BIN_LIMIT, alloc_binary_raw, read_binary,
+};
+use dreamvm_core_heap::cold_resources::{
+    ColdHandleId, ColdResourceTable, SharedColdResourceTable, alloc_cold_handle_in_heap,
+};
+use dreamvm_core_heap::compare::beam_eq_exact_in_heap;
+use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_pairs_raw, find_atom_key_fast};
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
+use dreamvm_core_heap::origin_alloc::{Binary, OriginAlloc};
+use dreamvm_core_heap::region::{
+    HeapMut, OffHeapBinTable, RegionOwner, TurnRead, pack_bytes_le_into_slice,
+};
+use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_get_general};
+use dreamvm_core_word::erly_bridge::{BridgeError, intern_atom_checked, resolve_erly_atom};
+use dreamvm_core_word::{
+    ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, AtomTable, BrandWord,
+    EMPTY_TUPLE_RAW, HDR_FLATMAP, HDR_HAMT_NODE, HDR_KEY_TUPLE, HDR_SUBTAG_MASK, RawWord,
+    SMALL_MAX, SMALL_MIN, SPACE_DETACHED, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
+};
+use dreamvm_resources::core_resource::{CorePid, CoreResource};
+use dreamvm_resources::{Resource, ResourceError, ResourceState};
+use erly_symbols::Atom;
+use num_bigint::{BigInt, Sign};
+
+use crate::types::Bytes;
+
+const SCRATCH_SMALL_SLOTS: usize = 32;
+const SCRATCH_LARGE_SLOTS: usize = 16;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Errors produced by [`BeamEncode`] implementations.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CoreEncodeError {
+    /// Atom exceeds OTP's 255-character limit.
+    AtomTooLong,
+    /// `f32` or `f64` is `NaN` or infinite.
+    NonFiniteFloat,
+    /// Container or integer exceeds VM representation bounds.
+    SystemLimit,
+    /// [`InlineWordsSink`] (`4` words / `32` bytes) was exceeded; callers such
+    /// as [`encode_inline_or_slab`] fall back to [`DetachedTermSlab`].
+    InlineCapacityExceeded,
+    /// Encoding a resource handle requires a [`ColdResourceTable`] on the sink.
+    MissingResourceTable,
+    /// Map construction encountered duplicate keys under exact BEAM equality.
+    MapDuplicateKey,
+}
+
+impl fmt::Display for CoreEncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AtomTooLong => f.write_str("atom exceeds 255 Unicode scalar values"),
+            Self::NonFiniteFloat => f.write_str("BEAM floats must be finite"),
+            Self::SystemLimit => f.write_str("term exceeds BEAM system_limit"),
+            Self::InlineCapacityExceeded => f.write_str("term exceeds 32-byte InlineWords budget"),
+            Self::MissingResourceTable => {
+                f.write_str("encoding a resource requires a ColdResourceTable")
+            }
+            Self::MapDuplicateKey => f.write_str("duplicate map key"),
+        }
+    }
+}
+
+impl std::error::Error for CoreEncodeError {}
+
+/// Errors produced by [`BeamDecode`] implementations.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CoreDecodeError {
+    /// Runtime BEAM term shape did not match the target Rust type.
+    WrongType {
+        /// Expected BEAM shape description.
+        expected: &'static str,
+        /// Observed BEAM shape description.
+        actual: &'static str,
+    },
+    /// Required map field was absent.
+    MissingField {
+        /// Missing wire key name.
+        field: &'static str,
+    },
+    /// Duplicate map field encountered.
+    DuplicateField {
+        /// Duplicated wire key name.
+        field: &'static str,
+    },
+    /// Integer value did not fit into the target bounded Rust integer type.
+    OutOfRange {
+        /// Target Rust integer type name.
+        target: &'static str,
+    },
+    /// Binary bytes were not valid UTF-8 for `&str` / `String`.
+    InvalidUtf8,
+    /// Resource handle was closed, retired, or had a mismatched Rust type.
+    Resource(ResourceError),
+}
+
+impl fmt::Display for CoreDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WrongType { expected, actual } => {
+                write!(f, "expected {expected}, got {actual}")
+            }
+            Self::MissingField { field } => write!(f, "missing map field `{field}`"),
+            Self::DuplicateField { field } => write!(f, "duplicate map field `{field}`"),
+            Self::OutOfRange { target } => write!(f, "integer out of range for `{target}`"),
+            Self::InvalidUtf8 => f.write_str("binary is not valid UTF-8"),
+            Self::Resource(err) => fmt::Display::fmt(err, f),
+        }
+    }
+}
+
+impl std::error::Error for CoreDecodeError {}
+
+impl From<ResourceError> for CoreDecodeError {
+    fn from(err: ResourceError) -> Self {
+        Self::Resource(err)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CachedAtomKey & FlatMapFieldCache
+// ---------------------------------------------------------------------------
+
+/// Lock-free static atom-index cache for compile-time field and variant names.
+///
+/// Encoding interns the name once per VM atom table; decoding resolves existing
+/// atoms **without** interning untrusted input.
+pub struct CachedAtomKey {
+    name: &'static str,
+    packed: AtomicU64,
+}
+
+impl fmt::Debug for CachedAtomKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedAtomKey")
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
+#[inline(always)]
+const fn bootstrap_atom_id(name: &str) -> Option<u32> {
+    let b = name.as_bytes();
+    match b {
+        b"ok" => Some(ATOM_OK),
+        b"error" => Some(ATOM_ERROR),
+        b"true" => Some(ATOM_TRUE),
+        b"false" => Some(ATOM_FALSE),
+        b"undefined" => Some(ATOM_UNDEFINED),
+        _ => None,
+    }
+}
+
+impl CachedAtomKey {
+    /// Construct an uninitialized cache for static atom literal `name`.
+    #[must_use]
+    pub const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            packed: AtomicU64::new(0),
+        }
+    }
+
+    /// Return the static atom string.
+    #[inline(always)]
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Intern `self.name` into `atoms`, using a single relaxed atomic load when
+    /// `vm_atom_domain != 0` matches the cached domain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError::AtomTooLong`] if the atom exceeds 255 Unicode
+    /// scalar values or [`CoreEncodeError::SystemLimit`] if the atom table overflows.
+    pub fn intern(&self, atoms: &AtomTable, vm_atom_domain: u32) -> Result<u32, CoreEncodeError> {
+        if let Some(id) = bootstrap_atom_id(self.name) {
+            return Ok(id);
+        }
+        let cached = self.packed.load(Ordering::Relaxed);
+        let cached_id = cached as u32;
+        if vm_atom_domain != 0 && (cached >> 32) as u32 == vm_atom_domain && cached_id != 0 {
+            return Ok(cached_id);
+        }
+        if cached_id != 0
+            && atoms.with_read_slice(|s| s.get(cached_id as usize).is_some_and(|v| v == self.name))
+        {
+            if vm_atom_domain != 0 {
+                self.packed.store(
+                    (u64::from(vm_atom_domain) << 32) | u64::from(cached_id),
+                    Ordering::Relaxed,
+                );
+            }
+            return Ok(cached_id);
+        }
+        let raw = intern_atom_checked(atoms, self.name).map_err(|e| match e {
+            BridgeError::AtomTooLong => CoreEncodeError::AtomTooLong,
+            _ => CoreEncodeError::SystemLimit,
+        })?;
+        let id = raw.as_atom().unwrap_or(0);
+        self.packed.store(
+            (u64::from(vm_atom_domain) << 32) | u64::from(id),
+            Ordering::Relaxed,
+        );
+        Ok(id)
+    }
+
+    /// Look up `self.name` in `atoms` **without interning** new atoms.
+    #[inline]
+    #[must_use]
+    pub fn lookup_existing(&self, atoms: &AtomTable, vm_atom_domain: u32) -> Option<u32> {
+        if let Some(id) = bootstrap_atom_id(self.name) {
+            return Some(id);
+        }
+        let cached = self.packed.load(Ordering::Relaxed);
+        let cached_id = cached as u32;
+        if vm_atom_domain != 0 && (cached >> 32) as u32 == vm_atom_domain && cached_id != 0 {
+            return Some(cached_id);
+        }
+        self.lookup_existing_slow(atoms, vm_atom_domain, cached_id)
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn lookup_existing_slow(
+        &self,
+        atoms: &AtomTable,
+        vm_atom_domain: u32,
+        cached_id: u32,
+    ) -> Option<u32> {
+        let found = atoms.with_read_slice(|slice| {
+            if cached_id != 0
+                && slice
+                    .get(cached_id as usize)
+                    .is_some_and(|s| s == self.name)
+            {
+                return Some(cached_id);
+            }
+            slice
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(idx, s)| (s == self.name).then_some(idx as u32))
+        })?;
+        self.packed.store(
+            (u64::from(vm_atom_domain) << 32) | u64::from(found),
+            Ordering::Relaxed,
+        );
+        Some(found)
+    }
+}
+
+/// Lock-free 1-slot `KeyTuple` field-offset inline cache for decoding Rust
+/// structs from BEAM `FlatMap`s / Elixir `%Struct{}` maps without hashing,
+/// falling back to 32-way `HAMT` lookup when map arity exceeds 32 keys.
+pub struct FlatMapFieldCache {
+    packed: AtomicU64,
+}
+
+impl Default for FlatMapFieldCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for FlatMapFieldCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FlatMapFieldCache").finish()
+    }
+}
+
+impl FlatMapFieldCache {
+    /// Construct an empty 1-slot field cache.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            packed: AtomicU64::new(0),
+        }
+    }
+
+    /// Look up `field_atom` in `map_word`, returning `Err(WrongType)` if
+    /// `map_word` is not a BEAM map, `Ok(Some(val))` when present, or `Ok(None)`
+    /// when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError::WrongType`] when `map_word` is not a valid map.
+    #[inline]
+    pub fn get_atom_field<'a, 'turn>(
+        &self,
+        read: &'a TurnRead<'a, 'turn>,
+        map_word: BrandWord<'turn>,
+        field_atom: u32,
+    ) -> Result<Option<BrandWord<'turn>>, CoreDecodeError> {
+        let raw = map_word.raw();
+        if (raw.0 & TAG_MASK) != TAG_BOXED {
+            return Err(CoreDecodeError::WrongType {
+                expected: "map",
+                actual: describe_word_kind(read, map_word),
+            });
+        }
+        let s = read.space_slice(raw.0);
+        let idx = raw.ptr_index();
+        let Some(&hdr_word) = s.get(idx) else {
+            return Err(CoreDecodeError::WrongType {
+                expected: "map",
+                actual: "invalid boxed pointer",
+            });
+        };
+        let subtag = hdr_word.0 & HDR_SUBTAG_MASK;
+        if subtag == HDR_FLATMAP {
+            let arity = RawWord::header_payload(hdr_word.0);
+            if arity == 0 {
+                return Ok(None);
+            }
+            let Some(&kt) = s.get(idx + 1) else {
+                return Err(CoreDecodeError::WrongType {
+                    expected: "map",
+                    actual: "truncated flatmap",
+                });
+            };
+            let ks = read.space_slice(kt.0);
+            let kt_idx = kt.ptr_index();
+            let Some(&kt_hdr) = ks.get(kt_idx) else {
+                return Err(CoreDecodeError::WrongType {
+                    expected: "map",
+                    actual: "invalid key tuple",
+                });
+            };
+            if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
+                return Err(CoreDecodeError::WrongType {
+                    expected: "map",
+                    actual: "non-key-tuple flatmap",
+                });
+            }
+            let target_key = RawWord::atom(field_atom);
+            let cached = self.packed.load(Ordering::Relaxed);
+            if cached != 0 && (cached >> 16) == (kt.0 & 0xFFFF_FFFF_FFFF) {
+                let slot = (cached & 0xFFFF) as usize;
+                if slot < arity
+                    && ks.get(kt_idx + 1 + slot) == Some(&target_key)
+                    && let Some(&val) = s.get(idx + 2 + slot)
+                {
+                    return Ok(Some(BrandWord::from_raw_unchecked_brand(val)));
+                }
+            }
+            return Ok(self.get_flatmap_slow(read, raw, arity, kt, target_key));
+        }
+        if subtag == HDR_HAMT_NODE {
+            let target_key = RawWord::atom(field_atom);
+            return map_get_general(read, raw, target_key, None)
+                .map(|opt| opt.map(BrandWord::from_raw_unchecked_brand))
+                .map_err(|_| CoreDecodeError::WrongType {
+                    expected: "map",
+                    actual: "corrupt hamt",
+                });
+        }
+        Err(CoreDecodeError::WrongType {
+            expected: "map",
+            actual: describe_word_kind(read, map_word),
+        })
+    }
+
+    #[inline(never)]
+    #[cold]
+    fn get_flatmap_slow<'a, 'turn>(
+        &self,
+        read: &'a TurnRead<'a, 'turn>,
+        raw: RawWord,
+        arity: usize,
+        kt: RawWord,
+        target_key: RawWord,
+    ) -> Option<BrandWord<'turn>> {
+        let s = read.space_slice(raw.0);
+        let idx = raw.ptr_index();
+        let ks = read.space_slice(kt.0);
+        let kt_idx = kt.ptr_index();
+        let keys = ks.get(kt_idx + 1..kt_idx + 1 + arity)?;
+        let slot = find_atom_key_fast(keys, target_key)?;
+        let val = *s.get(idx + 2 + slot)?;
+        let new_packed = ((kt.0 & 0xFFFF_FFFF_FFFF) << 16) | ((slot as u64) & 0xFFFF);
+        self.packed.store(new_packed, Ordering::Relaxed);
+        Some(BrandWord::from_raw_unchecked_brand(val))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TurnByteScratch & TurnDecoder<'turn>
+// ---------------------------------------------------------------------------
+
+struct ScratchSmallPage {
+    slots: [OnceLock<[u8; ON_HEAP_BIN_LIMIT]>; SCRATCH_SMALL_SLOTS],
+    next: OnceLock<Box<ScratchSmallPage, OriginAlloc<Binary>>>,
+}
+
+impl ScratchSmallPage {
+    fn new_boxed() -> Box<Self, OriginAlloc<Binary>> {
+        Box::new_in(
+            Self {
+                slots: core::array::from_fn(|_| OnceLock::new()),
+                next: OnceLock::new(),
+            },
+            OriginAlloc::new(),
+        )
+    }
+}
+
+struct ScratchLargePage {
+    slots: [OnceLock<Box<[u8], OriginAlloc<Binary>>>; SCRATCH_LARGE_SLOTS],
+    next: OnceLock<Box<ScratchLargePage, OriginAlloc<Binary>>>,
+}
+
+impl ScratchLargePage {
+    fn new_boxed() -> Box<Self, OriginAlloc<Binary>> {
+        Box::new_in(
+            Self {
+                slots: core::array::from_fn(|_| OnceLock::new()),
+                next: OnceLock::new(),
+            },
+            OriginAlloc::new(),
+        )
+    }
+}
+
+/// Append-only `'turn`-scoped byte scratch arena (`OriginAlloc<Binary>`) used
+/// when decoding inline `<= 64`-byte `HDR_HEAP_BIN` values into borrowed
+/// `&'turn [u8]` or `&'turn str` slices.
+///
+/// Off-heap `RefcBin` values (`> 64` bytes) bypass this arena completely and
+/// borrow directly from [`TurnRead::bins`] with zero copies and zero allocations.
+pub struct TurnByteScratch {
+    small_head: OnceLock<Box<ScratchSmallPage, OriginAlloc<Binary>>>,
+    small_count: Cell<usize>,
+    large_head: OnceLock<Box<ScratchLargePage, OriginAlloc<Binary>>>,
+    large_count: Cell<usize>,
+}
+
+impl Default for TurnByteScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for TurnByteScratch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TurnByteScratch")
+            .field("small_pinned", &self.small_count.get())
+            .field("large_pinned", &self.large_count.get())
+            .finish()
+    }
+}
+
+impl TurnByteScratch {
+    /// Create an empty, zero-allocation scratch arena. Pages allocate lazily
+    /// only if an inline `HeapBin` is decoded as a borrowed slice.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            small_head: OnceLock::new(),
+            small_count: Cell::new(0),
+            large_head: OnceLock::new(),
+            large_count: Cell::new(0),
+        }
+    }
+
+    /// Pin an inline `<= 64`-byte buffer for the lifetime of `&self`.
+    pub fn pin_inline(&self, bytes: &[u8]) -> &[u8] {
+        if bytes.is_empty() {
+            return &[];
+        }
+        if bytes.len() > ON_HEAP_BIN_LIMIT {
+            return self.pin_large(bytes);
+        }
+        let len = bytes.len();
+        let idx = self.small_count.get();
+        self.small_count.set(idx + 1);
+        let page_idx = idx / SCRATCH_SMALL_SLOTS;
+        let slot_idx = idx % SCRATCH_SMALL_SLOTS;
+
+        let mut page = self
+            .small_head
+            .get_or_init(ScratchSmallPage::new_boxed)
+            .as_ref();
+        for _ in 0..page_idx {
+            page = page.next.get_or_init(ScratchSmallPage::new_boxed).as_ref();
+        }
+        let mut buf = [0u8; ON_HEAP_BIN_LIMIT];
+        if let Some(dst) = buf.get_mut(..len) {
+            dst.copy_from_slice(bytes);
+        }
+        let Some(slot) = page.slots.get(slot_idx) else {
+            return &[];
+        };
+        let stored = slot.get_or_init(|| buf);
+        stored.get(..len).unwrap_or(&[])
+    }
+
+    fn pin_large(&self, bytes: &[u8]) -> &[u8] {
+        let idx = self.large_count.get();
+        self.large_count.set(idx + 1);
+        let page_idx = idx / SCRATCH_LARGE_SLOTS;
+        let slot_idx = idx % SCRATCH_LARGE_SLOTS;
+
+        let mut page = self
+            .large_head
+            .get_or_init(ScratchLargePage::new_boxed)
+            .as_ref();
+        for _ in 0..page_idx {
+            page = page.next.get_or_init(ScratchLargePage::new_boxed).as_ref();
+        }
+        let mut vec: Vec<u8, OriginAlloc<Binary>> =
+            Vec::with_capacity_in(bytes.len(), OriginAlloc::new());
+        vec.extend_from_slice(bytes);
+        let boxed = vec.into_boxed_slice();
+        let Some(slot) = page.slots.get(slot_idx) else {
+            return &[];
+        };
+        slot.get_or_init(|| boxed).as_ref()
+    }
+}
+
+/// Read-only cold resource table reference attached to a [`TurnDecoder`].
+#[derive(Clone, Copy, Default)]
+pub enum ColdTableRef<'a> {
+    /// No resource table attached.
+    #[default]
+    None,
+    /// Exclusive or turn-borrowed [`ColdResourceTable`].
+    Borrowed(&'a ColdResourceTable),
+    /// Concurrent [`SharedColdResourceTable`].
+    Shared(&'a SharedColdResourceTable),
+}
+
+/// Copyable zero-AST turn decoder combining [`TurnRead`], [`AtomTable`],
+/// [`TurnByteScratch`], and optional [`ColdTableRef`].
+#[derive(Clone, Copy)]
+pub struct TurnDecoder<'a, 'turn> {
+    read: &'a TurnRead<'a, 'turn>,
+    atoms: &'a AtomTable,
+    scratch: &'a TurnByteScratch,
+    resources: ColdTableRef<'a>,
+    vm_atom_domain: u32,
+}
+
+impl<'a, 'turn> TurnDecoder<'a, 'turn> {
+    /// Construct a [`TurnDecoder`] over `read`, `atoms`, and `scratch`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(
+        read: &'a TurnRead<'a, 'turn>,
+        atoms: &'a AtomTable,
+        scratch: &'a TurnByteScratch,
+    ) -> Self {
+        Self {
+            read,
+            atoms,
+            scratch,
+            resources: ColdTableRef::None,
+            vm_atom_domain: 0,
+        }
+    }
+
+    /// Attach a [`ColdResourceTable`] for decoding [`CoreResource<T>`] and [`Resource<T>`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn with_cold_table(mut self, table: &'a ColdResourceTable) -> Self {
+        self.resources = ColdTableRef::Borrowed(table);
+        self
+    }
+
+    /// Attach a [`SharedColdResourceTable`] for decoding [`CoreResource<T>`] and [`Resource<T>`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn with_shared_cold_table(mut self, table: &'a SharedColdResourceTable) -> Self {
+        self.resources = ColdTableRef::Shared(table);
+        self
+    }
+
+    /// Set a non-zero VM atom-table domain ID enabling single-load [`CachedAtomKey`] hits.
+    #[inline(always)]
+    #[must_use]
+    pub const fn with_vm_atom_domain(mut self, domain: u32) -> Self {
+        self.vm_atom_domain = domain;
+        self
+    }
+
+    /// Return the underlying [`TurnRead`] handle.
+    #[inline(always)]
+    #[must_use]
+    pub const fn read(&self) -> &'a TurnRead<'a, 'turn> {
+        self.read
+    }
+
+    /// Return the VM [`AtomTable`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn atoms(&self) -> &'a AtomTable {
+        self.atoms
+    }
+
+    /// Return the `'a` byte scratch arena.
+    #[inline(always)]
+    #[must_use]
+    pub const fn scratch(&self) -> &'a TurnByteScratch {
+        self.scratch
+    }
+
+    /// Return the configured cold resource table view.
+    #[inline(always)]
+    #[must_use]
+    pub const fn resources(&self) -> ColdTableRef<'a> {
+        self.resources
+    }
+
+    /// Return the configured VM atom-table domain ID (`0` when unset).
+    #[inline(always)]
+    #[must_use]
+    pub const fn vm_atom_domain(&self) -> u32 {
+        self.vm_atom_domain
+    }
+
+    /// Decode any [`BeamDecode<'a>`] value from `word`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError`] when `word` cannot be decoded into `T`.
+    #[inline(always)]
+    pub fn decode<T: BeamDecode<'a>>(
+        &self,
+        word: BrandWord<'turn>,
+    ) -> Result<T, CoreDecodeError> {
+        T::decode_beam(self, word)
+    }
+
+    /// Borrow a BEAM binary as `&'a [u8]`: zero-copy when backed by an
+    /// off-heap `RefcBin`, or pinned into [`TurnByteScratch`] when backed by an
+    /// inline `<= 64`-byte `HDR_HEAP_BIN`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError::WrongType`] if `word` is not a byte-aligned binary.
+    #[inline]
+    pub fn decode_bytes(&self, word: BrandWord<'turn>) -> Result<&'a [u8], CoreDecodeError> {
+        match read_binary(self.read, word) {
+            Some(BinView::Borrowed(slice)) => Ok(slice),
+            Some(BinView::Inline { buf, len }) => Ok(self.scratch.pin_inline(&buf[..len as usize])),
+            Some(BinView::Owned(vec)) => Ok(self.scratch.pin_inline(&vec)),
+            None => Err(CoreDecodeError::WrongType {
+                expected: "binary",
+                actual: describe_word_kind(self.read, word),
+            }),
+        }
+    }
+
+    /// Look up an atom-keyed map field using `atom_key` and `ic`, returning
+    /// `Ok(None)` if the atom has never been interned or the key is absent, and
+    /// `Err(WrongType)` if `map_word` is not a map.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError::WrongType`] if `map_word` is not a BEAM map.
+    #[inline]
+    pub fn get_cached_map_field(
+        &self,
+        map_word: BrandWord<'turn>,
+        atom_key: &CachedAtomKey,
+        ic: &FlatMapFieldCache,
+    ) -> Result<Option<BrandWord<'turn>>, CoreDecodeError> {
+        ensure_is_map(self.read, map_word)?;
+        let Some(atom_id) = atom_key.lookup_existing(self.atoms, self.vm_atom_domain) else {
+            return Ok(None);
+        };
+        ic.get_atom_field(self.read, map_word, atom_id)
+    }
+}
+
+#[inline]
+pub(crate) fn ensure_is_map<'a, 'turn>(
+    read: &'a TurnRead<'a, 'turn>,
+    word: BrandWord<'turn>,
+) -> Result<(), CoreDecodeError> {
+    let raw = word.raw();
+    if (raw.0 & TAG_MASK) == TAG_BOXED {
+        let s = read.space_slice(raw.0);
+        if let Some(&hdr) = s.get(raw.ptr_index()) {
+            let sub = hdr.0 & HDR_SUBTAG_MASK;
+            if sub == HDR_FLATMAP || sub == HDR_HAMT_NODE {
+                return Ok(());
+            }
+        }
+    }
+    Err(CoreDecodeError::WrongType {
+        expected: "map",
+        actual: describe_word_kind(read, word),
+    })
+}
+
+fn describe_word_kind<'a, 'turn>(
+    read: &'a TurnRead<'a, 'turn>,
+    word: BrandWord<'turn>,
+) -> &'static str {
+    let raw = word.raw();
+    if raw.as_small().is_some() {
+        return "integer";
+    }
+    if raw.as_atom().is_some() {
+        return "atom";
+    }
+    if raw.is_nil() {
+        return "empty list";
+    }
+    if raw.0 == EMPTY_TUPLE_RAW || (raw.0 & TAG_MASK) == TAG_TUPLE {
+        return "tuple";
+    }
+    if (raw.0 & TAG_MASK) == TAG_CONS {
+        return "list";
+    }
+    if raw.as_pid().is_some() {
+        return "pid";
+    }
+    if raw.as_port().is_some() {
+        return "port";
+    }
+    if read.as_float(word).is_some() {
+        return "float";
+    }
+    if read_bigint_view(read, word).is_some() {
+        return "integer";
+    }
+    if read_binary(read, word).is_some() {
+        return "binary";
+    }
+    "other term"
+}
+
+// ---------------------------------------------------------------------------
+// TermSink & Concrete Monomorphic Sinks (`BifCtxSink`, `HeapMutSink`, `InlineWords`, `DetachedTermSlab`)
+// ---------------------------------------------------------------------------
+
+/// Mutable cold resource table target attached to a [`TermSink`].
+pub enum ColdTableMut<'a> {
+    /// No resource table configured.
+    None,
+    /// Exclusive `&mut ColdResourceTable`.
+    Exclusive(&'a mut ColdResourceTable),
+    /// Concurrent `&SharedColdResourceTable`.
+    Shared(&'a SharedColdResourceTable),
+}
+
+/// Zero-`dyn` destination sink for [`BeamEncode`] writers.
+pub trait TermSink {
+    /// Borrow the target VM [`AtomTable`].
+    fn atoms(&self) -> &AtomTable;
+
+    /// Optional VM atom-table domain ID (`0` when unset).
+    #[inline(always)]
+    fn vm_atom_domain(&self) -> u32 {
+        0
+    }
+
+    /// Intern a compile-time [`CachedAtomKey`] into an immediate atom [`RawWord`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if atom interning fails.
+    #[inline]
+    fn intern_cached_atom(&mut self, key: &CachedAtomKey) -> Result<RawWord, CoreEncodeError> {
+        let id = key.intern(self.atoms(), self.vm_atom_domain())?;
+        Ok(RawWord::atom(id))
+    }
+
+    /// Intern a dynamic atom string after validating OTP's 255-character limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError::AtomTooLong`] if `name` exceeds 255 characters.
+    #[inline]
+    fn intern_atom_str(&mut self, name: &str) -> Result<RawWord, CoreEncodeError> {
+        intern_atom_checked(self.atoms(), name).map_err(|e| match e {
+            BridgeError::AtomTooLong => CoreEncodeError::AtomTooLong,
+            _ => CoreEncodeError::SystemLimit,
+        })
+    }
+
+    /// Pass through an already-constructed immediate [`RawWord`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if the sink rejects immediate values.
+    #[inline(always)]
+    fn write_immediate(&mut self, raw: RawWord) -> Result<RawWord, CoreEncodeError> {
+        Ok(raw)
+    }
+
+    /// Encode a signed 64-bit integer (`Small` when in `i61`, else `HDR_BIG_INT`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if sink capacity is exceeded.
+    fn write_i64(&mut self, val: i64) -> Result<RawWord, CoreEncodeError>;
+
+    /// Encode an unsigned 64-bit integer (`Small` when `<= SMALL_MAX`, else `HDR_BIG_INT`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if sink capacity is exceeded.
+    fn write_u64(&mut self, val: u64) -> Result<RawWord, CoreEncodeError>;
+
+    /// Encode a signed 128-bit integer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if sink capacity is exceeded.
+    fn write_i128(&mut self, val: i128) -> Result<RawWord, CoreEncodeError>;
+
+    /// Encode an unsigned 128-bit integer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if sink capacity is exceeded.
+    fn write_u128(&mut self, val: u128) -> Result<RawWord, CoreEncodeError>;
+
+    /// Encode an arbitrary-precision [`BigInt`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if sink capacity or limb limits are exceeded.
+    fn write_bigint(&mut self, val: &BigInt) -> Result<RawWord, CoreEncodeError>;
+
+    /// Encode a finite IEEE-754 `f64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError::NonFiniteFloat`] if `val` is `NaN` or infinite,
+    /// or [`CoreEncodeError::InlineCapacityExceeded`] if an inline sink overflows.
+    fn write_f64(&mut self, val: f64) -> Result<RawWord, CoreEncodeError>;
+
+    /// Encode a byte-aligned BEAM binary (`HeapBin` `<= 64 B` or `RefcBin` `> 64 B`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if sink capacity is exceeded.
+    fn write_binary(&mut self, bytes: &[u8]) -> Result<RawWord, CoreEncodeError>;
+
+    /// Allocate a 2-word cons cell `[head | tail]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if sink capacity is exceeded.
+    fn write_cons(&mut self, head: RawWord, tail: RawWord) -> Result<RawWord, CoreEncodeError>;
+
+    /// Allocate an `N`-element tuple (`EmptyTuple` immediate when `elems.is_empty()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if sink capacity is exceeded.
+    fn write_tuple(&mut self, elems: &[RawWord]) -> Result<RawWord, CoreEncodeError>;
+
+    /// Allocate a BEAM map (`FlatMap` up to 32 keys, `HAMT` for `>= 33` keys),
+    /// rejecting duplicate keys under exact equality (`=:=`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError::MapDuplicateKey`] on duplicate keys or
+    /// [`CoreEncodeError`] if sink capacity is exceeded.
+    fn write_map_pairs(
+        &mut self,
+        pairs: &[(RawWord, RawWord)],
+    ) -> Result<RawWord, CoreEncodeError>;
+
+    /// Register a cold resource handle and write its 2-word `HDR_COLD_HANDLE` box.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError::MissingResourceTable`] if no cold table is attached.
+    fn write_cold_resource(
+        &mut self,
+        alloc_excl: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
+        alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdHandleId,
+    ) -> Result<RawWord, CoreEncodeError>;
+}
+
+fn write_map_pairs_in_heap(
+    heap: &mut HeapMut<'_>,
+    pairs: &[(RawWord, RawWord)],
+) -> Result<RawWord, CoreEncodeError> {
+    for (i, (ki, _)) in pairs.iter().enumerate() {
+        for (kj, _) in pairs.iter().skip(i + 1) {
+            if beam_eq_exact_in_heap(heap, *ki, *kj) {
+                return Err(CoreEncodeError::MapDuplicateKey);
+            }
+        }
+    }
+    if pairs.len() <= MAX_FLATMAP_ARITY {
+        return alloc_flatmap_pairs_raw(heap, pairs).map_err(|_| CoreEncodeError::SystemLimit);
+    }
+    let mut map = alloc_empty_hamt_raw(heap);
+    for &(k, v) in pairs {
+        map = hamt_insert_raw(heap, map, k, v).map_err(|_| CoreEncodeError::SystemLimit)?;
+    }
+    Ok(map)
+}
+
+fn write_bigint_in_heap(heap: &mut HeapMut<'_>, val: &BigInt) -> RawWord {
+    let (sign, limbs) = val.to_u64_digits();
+    match sign {
+        Sign::NoSign => RawWord::small(0),
+        Sign::Plus => from_sign_and_limbs(heap, false, &limbs),
+        Sign::Minus => from_sign_and_limbs(heap, true, &limbs),
+    }
+}
+
+/// Direct [`TermSink`] writing into a `HeapMut` (`RegionOwner`).
+pub struct HeapMutSink<'a, 'h> {
+    heap: &'a mut HeapMut<'h>,
+    atoms: &'a AtomTable,
+    resources: ColdTableMut<'a>,
+    vm_atom_domain: u32,
+}
+
+impl<'a, 'h> HeapMutSink<'a, 'h> {
+    /// Create a sink targeting `heap` and `atoms`.
+    #[inline(always)]
+    #[must_use]
+    pub fn new(heap: &'a mut HeapMut<'h>, atoms: &'a AtomTable) -> Self {
+        Self {
+            heap,
+            atoms,
+            resources: ColdTableMut::None,
+            vm_atom_domain: 0,
+        }
+    }
+
+    /// Attach an exclusive [`ColdResourceTable`].
+    #[inline(always)]
+    #[must_use]
+    pub fn with_cold_table(mut self, table: &'a mut ColdResourceTable) -> Self {
+        self.resources = ColdTableMut::Exclusive(table);
+        self
+    }
+
+    /// Attach a [`SharedColdResourceTable`].
+    #[inline(always)]
+    #[must_use]
+    pub fn with_shared_cold_table(mut self, table: &'a SharedColdResourceTable) -> Self {
+        self.resources = ColdTableMut::Shared(table);
+        self
+    }
+
+    /// Set the VM atom-table domain ID (`0` when unset).
+    #[inline(always)]
+    #[must_use]
+    pub fn with_vm_atom_domain(mut self, domain: u32) -> Self {
+        self.vm_atom_domain = domain;
+        self
+    }
+}
+
+impl TermSink for HeapMutSink<'_, '_> {
+    #[inline(always)]
+    fn atoms(&self) -> &AtomTable {
+        self.atoms
+    }
+
+    #[inline(always)]
+    fn vm_atom_domain(&self) -> u32 {
+        self.vm_atom_domain
+    }
+
+    #[inline(always)]
+    fn write_i64(&mut self, val: i64) -> Result<RawWord, CoreEncodeError> {
+        if (SMALL_MIN..=SMALL_MAX).contains(&val) {
+            Ok(RawWord::small(val))
+        } else {
+            Ok(from_i64(self.heap, val))
+        }
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, val: u64) -> Result<RawWord, CoreEncodeError> {
+        if val <= SMALL_MAX as u64 {
+            Ok(RawWord::small(val as i64))
+        } else {
+            Ok(from_u64(self.heap, val))
+        }
+    }
+
+    #[inline]
+    fn write_i128(&mut self, val: i128) -> Result<RawWord, CoreEncodeError> {
+        Ok(from_i128(self.heap, val))
+    }
+
+    #[inline]
+    fn write_u128(&mut self, val: u128) -> Result<RawWord, CoreEncodeError> {
+        Ok(from_u128(self.heap, val))
+    }
+
+    #[inline]
+    fn write_bigint(&mut self, val: &BigInt) -> Result<RawWord, CoreEncodeError> {
+        Ok(write_bigint_in_heap(self.heap, val))
+    }
+
+    #[inline]
+    fn write_f64(&mut self, val: f64) -> Result<RawWord, CoreEncodeError> {
+        if !val.is_finite() {
+            return Err(CoreEncodeError::NonFiniteFloat);
+        }
+        Ok(self.heap.alloc_float(val))
+    }
+
+    #[inline]
+    fn write_binary(&mut self, bytes: &[u8]) -> Result<RawWord, CoreEncodeError> {
+        Ok(alloc_binary_raw(self.heap, bytes))
+    }
+
+    #[inline(always)]
+    fn write_cons(&mut self, head: RawWord, tail: RawWord) -> Result<RawWord, CoreEncodeError> {
+        Ok(self.heap.alloc_cons(head, tail))
+    }
+
+    #[inline]
+    fn write_tuple(&mut self, elems: &[RawWord]) -> Result<RawWord, CoreEncodeError> {
+        if elems.is_empty() {
+            return Ok(RawWord::EMPTY_TUPLE);
+        }
+        Ok(self.heap.alloc_tuple(elems))
+    }
+
+    #[inline]
+    fn write_map_pairs(
+        &mut self,
+        pairs: &[(RawWord, RawWord)],
+    ) -> Result<RawWord, CoreEncodeError> {
+        write_map_pairs_in_heap(self.heap, pairs)
+    }
+
+    fn write_cold_resource(
+        &mut self,
+        alloc_excl: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
+        alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdHandleId,
+    ) -> Result<RawWord, CoreEncodeError> {
+        let id = match &mut self.resources {
+            ColdTableMut::Exclusive(tbl) => alloc_excl(tbl),
+            ColdTableMut::Shared(tbl) => alloc_shared(tbl),
+            ColdTableMut::None => return Err(CoreEncodeError::MissingResourceTable),
+        };
+        Ok(alloc_cold_handle_in_heap(self.heap, id))
+    }
+}
+
+/// Direct [`TermSink`] writing into a live `BifCtx<'call>` young heap.
+pub struct BifCtxSink<'a, 'call> {
+    ctx: &'a mut BifCtx<'call>,
+    atoms: &'a AtomTable,
+    resources: ColdTableMut<'a>,
+    vm_atom_domain: u32,
+}
+
+impl<'a, 'call> BifCtxSink<'a, 'call> {
+    /// Create a sink writing directly into `ctx` (`SPACE_YOUNG` / `OverflowScratch`).
+    #[inline(always)]
+    #[must_use]
+    pub fn new(ctx: &'a mut BifCtx<'call>, atoms: &'a AtomTable) -> Self {
+        Self {
+            ctx,
+            atoms,
+            resources: ColdTableMut::None,
+            vm_atom_domain: 0,
+        }
+    }
+
+    /// Attach an exclusive [`ColdResourceTable`].
+    #[inline(always)]
+    #[must_use]
+    pub fn with_cold_table(mut self, table: &'a mut ColdResourceTable) -> Self {
+        self.resources = ColdTableMut::Exclusive(table);
+        self
+    }
+
+    /// Attach a [`SharedColdResourceTable`].
+    #[inline(always)]
+    #[must_use]
+    pub fn with_shared_cold_table(mut self, table: &'a SharedColdResourceTable) -> Self {
+        self.resources = ColdTableMut::Shared(table);
+        self
+    }
+
+    /// Encode `value` directly into `self.ctx` and return a branded [`BifVal<'call>`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if encoding `value` fails.
+    #[inline]
+    pub fn encode_val<T: BeamEncode>(&mut self, value: &T) -> Result<BifVal<'call>, CoreEncodeError> {
+        let raw = value.encode_beam(self)?;
+        Ok(BifVal::from_raw_unchecked_call(raw))
+    }
+}
+
+impl TermSink for BifCtxSink<'_, '_> {
+    #[inline(always)]
+    fn atoms(&self) -> &AtomTable {
+        self.atoms
+    }
+
+    #[inline(always)]
+    fn vm_atom_domain(&self) -> u32 {
+        self.vm_atom_domain
+    }
+
+    #[inline(always)]
+    fn write_i64(&mut self, val: i64) -> Result<RawWord, CoreEncodeError> {
+        if (SMALL_MIN..=SMALL_MAX).contains(&val) {
+            Ok(RawWord::small(val))
+        } else {
+            Ok(from_i64(&mut self.ctx.heap, val))
+        }
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, val: u64) -> Result<RawWord, CoreEncodeError> {
+        if val <= SMALL_MAX as u64 {
+            Ok(RawWord::small(val as i64))
+        } else {
+            Ok(from_u64(&mut self.ctx.heap, val))
+        }
+    }
+
+    #[inline]
+    fn write_i128(&mut self, val: i128) -> Result<RawWord, CoreEncodeError> {
+        Ok(from_i128(&mut self.ctx.heap, val))
+    }
+
+    #[inline]
+    fn write_u128(&mut self, val: u128) -> Result<RawWord, CoreEncodeError> {
+        Ok(from_u128(&mut self.ctx.heap, val))
+    }
+
+    #[inline]
+    fn write_bigint(&mut self, val: &BigInt) -> Result<RawWord, CoreEncodeError> {
+        Ok(write_bigint_in_heap(&mut self.ctx.heap, val))
+    }
+
+    #[inline]
+    fn write_f64(&mut self, val: f64) -> Result<RawWord, CoreEncodeError> {
+        if !val.is_finite() {
+            return Err(CoreEncodeError::NonFiniteFloat);
+        }
+        Ok(self.ctx.heap.alloc_float(val))
+    }
+
+    #[inline]
+    fn write_binary(&mut self, bytes: &[u8]) -> Result<RawWord, CoreEncodeError> {
+        Ok(alloc_binary_raw(&mut self.ctx.heap, bytes))
+    }
+
+    #[inline(always)]
+    fn write_cons(&mut self, head: RawWord, tail: RawWord) -> Result<RawWord, CoreEncodeError> {
+        Ok(self.ctx.heap.alloc_cons(head, tail))
+    }
+
+    #[inline]
+    fn write_tuple(&mut self, elems: &[RawWord]) -> Result<RawWord, CoreEncodeError> {
+        if elems.is_empty() {
+            return Ok(RawWord::EMPTY_TUPLE);
+        }
+        Ok(self.ctx.heap.alloc_tuple(elems))
+    }
+
+    #[inline]
+    fn write_map_pairs(
+        &mut self,
+        pairs: &[(RawWord, RawWord)],
+    ) -> Result<RawWord, CoreEncodeError> {
+        write_map_pairs_in_heap(&mut self.ctx.heap, pairs)
+    }
+
+    fn write_cold_resource(
+        &mut self,
+        alloc_excl: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
+        alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdHandleId,
+    ) -> Result<RawWord, CoreEncodeError> {
+        let id = match &mut self.resources {
+            ColdTableMut::Exclusive(tbl) => alloc_excl(tbl),
+            ColdTableMut::Shared(tbl) => alloc_shared(tbl),
+            ColdTableMut::None => return Err(CoreEncodeError::MissingResourceTable),
+        };
+        Ok(alloc_cold_handle_in_heap(&mut self.ctx.heap, id))
+    }
+}
+
+/// Zero-allocation stack-inline encoded payload (`[RawWord; 4]` = `32` bytes)
+/// for immediates, floats, cons pairs, 1–3 element tuples, and `<= 24`-byte
+/// inline binaries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct InlineWords {
+    /// Backing `SPACE_DETACHED` word buffer (`<= 4` words).
+    pub words: [RawWord; 4],
+    /// Number of initialized words in `words` (`0..=4`).
+    pub used: u8,
+    /// Root `RawWord` (either immediate or `SPACE_DETACHED` pointer into `words`).
+    pub root: RawWord,
+}
+
+impl InlineWords {
+    /// Open a zero-allocation [`TurnRead`] view over this inline payload.
+    pub fn with_turn_read<R>(
+        &self,
+        f: impl for<'turn> FnOnce(&TurnRead<'_, 'turn>, BrandWord<'turn>) -> R,
+    ) -> R {
+        let bins = OffHeapBinTable::new();
+        let slice = &self.words[..usize::from(self.used)];
+        let read = TurnRead::new([&[], &[], &[], slice], &bins);
+        let root = BrandWord::from_raw_unchecked_brand(self.root);
+        f(&read, root)
+    }
+
+    /// Copy this inline payload into `dst` (`SPACE_YOUNG` / `OverflowScratch`),
+    /// relocating any internal `SPACE_DETACHED` pointers (`0..4`) in one linear pass.
+    pub fn copy_into_heap(&self, dst: &mut HeapMut<'_>) -> RawWord {
+        let used = usize::from(self.used);
+        if used == 0 {
+            return self.root;
+        }
+        let top = dst.young_top;
+        if let Some(end) = top.checked_add(used)
+            && let Some(out) = dst.young.get_mut(top..end)
+        {
+            for (i, &w) in self.words[..used].iter().enumerate() {
+                out[i] = relocate_inline_word(w, SPACE_YOUNG, top);
+            }
+            dst.young_top = end;
+            return relocate_inline_word(self.root, SPACE_YOUNG, top);
+        }
+        // Young full: materialize into DetachedTermSlab / OverflowScratch via HeapMut helpers.
+        let bins = OffHeapBinTable::new();
+        let slice = &self.words[..used];
+        let read = TurnRead::new([&[], &[], &[], slice], &bins);
+        copy_inline_slow(&read, self.root, dst)
+    }
+}
+
+#[inline(always)]
+fn relocate_inline_word(w: RawWord, target_space: usize, base: usize) -> RawWord {
+    if w.is_direct_ptr() && w.ptr_space() == SPACE_DETACHED {
+        RawWord::direct(w.tag(), target_space, base + w.ptr_index())
+    } else {
+        w
+    }
+}
+
+#[inline(never)]
+#[cold]
+fn copy_inline_slow(read: &TurnRead<'_, '_>, raw: RawWord, dst: &mut HeapMut<'_>) -> RawWord {
+    let bw = BrandWord::from_raw_unchecked_brand(raw);
+    if !raw.is_direct_ptr() || raw.ptr_space() != SPACE_DETACHED {
+        return raw;
+    }
+    if (raw.0 & TAG_MASK) == TAG_CONS {
+        if let Some((h, t)) = read.as_cons(bw) {
+            let h2 = copy_inline_slow(read, h.raw(), dst);
+            let t2 = copy_inline_slow(read, t.raw(), dst);
+            return dst.alloc_cons(h2, t2);
+        }
+    } else if (raw.0 & TAG_MASK) == TAG_TUPLE {
+        if let Some(arity) = read.tuple_arity(bw) {
+            let mut elems = Vec::with_capacity(arity);
+            for idx1 in 1..=arity {
+                if let Some(el) = read.tuple_element_1based(bw, idx1) {
+                    elems.push(copy_inline_slow(read, el.raw(), dst));
+                }
+            }
+            return dst.alloc_tuple(&elems);
+        }
+    } else if let Some(f) = read.as_float(bw) {
+        return dst.alloc_float(f);
+    } else if let Some(bv) = read_binary(read, bw) {
+        return alloc_binary_raw(dst, bv.as_slice());
+    } else if let Some(bi) = read_bigint_view(read, bw) {
+        let limbs = bi.to_limbs_vec();
+        return from_sign_and_limbs(dst, bi.is_negative, &limbs);
+    }
+    RawWord::nil()
+}
+
+/// Zero-allocation stack [`TermSink`] targeting `[RawWord; 4]` (`32` bytes).
+pub struct InlineWordsSink<'a> {
+    atoms: &'a AtomTable,
+    vm_atom_domain: u32,
+    words: [RawWord; 4],
+    used: usize,
+}
+
+impl<'a> InlineWordsSink<'a> {
+    /// Construct an empty `32`-byte stack sink.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(atoms: &'a AtomTable) -> Self {
+        Self {
+            atoms,
+            vm_atom_domain: 0,
+            words: [RawWord(0); 4],
+            used: 0,
+        }
+    }
+
+    /// Set the VM atom-table domain ID (`0` when unset).
+    #[inline(always)]
+    #[must_use]
+    pub const fn with_vm_atom_domain(mut self, domain: u32) -> Self {
+        self.vm_atom_domain = domain;
+        self
+    }
+
+    #[inline(always)]
+    fn alloc_slice(&mut self, count: usize) -> Result<(usize, &mut [RawWord]), CoreEncodeError> {
+        let base = self.used;
+        let end = base
+            .checked_add(count)
+            .ok_or(CoreEncodeError::InlineCapacityExceeded)?;
+        let dst = self
+            .words
+            .get_mut(base..end)
+            .ok_or(CoreEncodeError::InlineCapacityExceeded)?;
+        self.used = end;
+        Ok((base, dst))
+    }
+
+    /// Finalize into [`InlineWords`] given `root`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn finish(self, root: RawWord) -> InlineWords {
+        InlineWords {
+            words: self.words,
+            used: self.used as u8,
+            root,
+        }
+    }
+}
+
+impl TermSink for InlineWordsSink<'_> {
+    #[inline(always)]
+    fn atoms(&self) -> &AtomTable {
+        self.atoms
+    }
+
+    #[inline(always)]
+    fn vm_atom_domain(&self) -> u32 {
+        self.vm_atom_domain
+    }
+
+    #[inline(always)]
+    fn write_i64(&mut self, val: i64) -> Result<RawWord, CoreEncodeError> {
+        if (SMALL_MIN..=SMALL_MAX).contains(&val) {
+            return Ok(RawWord::small(val));
+        }
+        let neg = val < 0;
+        let mag = val.unsigned_abs();
+        let (base, dst) = self.alloc_slice(2)?;
+        if let [h, l] = dst {
+            *h = RawWord::big_int_header(neg, 1);
+            *l = RawWord(mag);
+        }
+        Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, val: u64) -> Result<RawWord, CoreEncodeError> {
+        if val <= SMALL_MAX as u64 {
+            return Ok(RawWord::small(val as i64));
+        }
+        let (base, dst) = self.alloc_slice(2)?;
+        if let [h, l] = dst {
+            *h = RawWord::big_int_header(false, 1);
+            *l = RawWord(val);
+        }
+        Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
+    }
+
+    fn write_i128(&mut self, val: i128) -> Result<RawWord, CoreEncodeError> {
+        if let Ok(i) = i64::try_from(val)
+            && (SMALL_MIN..=SMALL_MAX).contains(&i)
+        {
+            return Ok(RawWord::small(i));
+        }
+        let neg = val < 0;
+        let mag = val.unsigned_abs();
+        let lo = mag as u64;
+        let hi = (mag >> 64) as u64;
+        if hi == 0 {
+            let (base, dst) = self.alloc_slice(2)?;
+            if let [h, l0] = dst {
+                *h = RawWord::big_int_header(neg, 1);
+                *l0 = RawWord(lo);
+            }
+            Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
+        } else {
+            let (base, dst) = self.alloc_slice(3)?;
+            if let [h, l0, l1] = dst {
+                *h = RawWord::big_int_header(neg, 2);
+                *l0 = RawWord(lo);
+                *l1 = RawWord(hi);
+            }
+            Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
+        }
+    }
+
+    fn write_u128(&mut self, val: u128) -> Result<RawWord, CoreEncodeError> {
+        if val <= SMALL_MAX as u128 {
+            return Ok(RawWord::small(val as i64));
+        }
+        let lo = val as u64;
+        let hi = (val >> 64) as u64;
+        if hi == 0 {
+            let (base, dst) = self.alloc_slice(2)?;
+            if let [h, l0] = dst {
+                *h = RawWord::big_int_header(false, 1);
+                *l0 = RawWord(lo);
+            }
+            Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
+        } else {
+            let (base, dst) = self.alloc_slice(3)?;
+            if let [h, l0, l1] = dst {
+                *h = RawWord::big_int_header(false, 2);
+                *l0 = RawWord(lo);
+                *l1 = RawWord(hi);
+            }
+            Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
+        }
+    }
+
+    fn write_bigint(&mut self, val: &BigInt) -> Result<RawWord, CoreEncodeError> {
+        if let Ok(i) = i64::try_from(val)
+            && (SMALL_MIN..=SMALL_MAX).contains(&i)
+        {
+            return Ok(RawWord::small(i));
+        }
+        let (sign, limbs) = val.to_u64_digits();
+        if sign == Sign::NoSign || limbs.is_empty() {
+            return Ok(RawWord::small(0));
+        }
+        let (base, dst) = self.alloc_slice(1 + limbs.len())?;
+        if let Some((hdr, body)) = dst.split_first_mut() {
+            *hdr = RawWord::big_int_header(sign == Sign::Minus, limbs.len());
+            for (slot, &limb) in body.iter_mut().zip(limbs.iter()) {
+                *slot = RawWord(limb);
+            }
+        }
+        Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
+    }
+
+    #[inline]
+    fn write_f64(&mut self, val: f64) -> Result<RawWord, CoreEncodeError> {
+        if !val.is_finite() {
+            return Err(CoreEncodeError::NonFiniteFloat);
+        }
+        let (base, dst) = self.alloc_slice(2)?;
+        if let [h, b] = dst {
+            *h = RawWord::float_header();
+            *b = RawWord(val.to_bits());
+        }
+        Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
+    }
+
+    #[inline]
+    fn write_binary(&mut self, bytes: &[u8]) -> Result<RawWord, CoreEncodeError> {
+        // Up to 24 bytes (`1` header + `3` data words = `4` words) fits inline!
+        if bytes.len() > 24 {
+            return Err(CoreEncodeError::InlineCapacityExceeded);
+        }
+        let data_words = bytes.len().div_ceil(8);
+        let (base, dst) = self.alloc_slice(1 + data_words)?;
+        if let Some((hdr, body)) = dst.split_first_mut() {
+            *hdr = RawWord::heap_bin_header(bytes.len());
+            pack_bytes_le_into_slice(body, bytes);
+        }
+        Ok(RawWord::direct(TAG_BOXED, SPACE_DETACHED, base))
+    }
+
+    #[inline(always)]
+    fn write_cons(&mut self, head: RawWord, tail: RawWord) -> Result<RawWord, CoreEncodeError> {
+        let (base, dst) = self.alloc_slice(2)?;
+        if let [h, t] = dst {
+            *h = head;
+            *t = tail;
+        }
+        Ok(RawWord::direct(TAG_CONS, SPACE_DETACHED, base))
+    }
+
+    #[inline]
+    fn write_tuple(&mut self, elems: &[RawWord]) -> Result<RawWord, CoreEncodeError> {
+        if elems.is_empty() {
+            return Ok(RawWord::EMPTY_TUPLE);
+        }
+        let (base, dst) = self.alloc_slice(1 + elems.len())?;
+        if let Some((hdr, body)) = dst.split_first_mut() {
+            *hdr = RawWord::tuple_header(elems.len());
+            for (slot, &el) in body.iter_mut().zip(elems.iter()) {
+                *slot = el;
+            }
+        }
+        Ok(RawWord::direct(TAG_TUPLE, SPACE_DETACHED, base))
+    }
+
+    fn write_map_pairs(
+        &mut self,
+        _pairs: &[(RawWord, RawWord)],
+    ) -> Result<RawWord, CoreEncodeError> {
+        // Maps require a KeyTuple + FlatMap header (`>= 3` words plus key descriptor),
+        // so promote directly to `DetachedTermSlab`.
+        Err(CoreEncodeError::InlineCapacityExceeded)
+    }
+
+    fn write_cold_resource(
+        &mut self,
+        _alloc_excl: impl FnOnce(&mut ColdResourceTable) -> ColdHandleId,
+        _alloc_shared: impl FnOnce(&SharedColdResourceTable) -> ColdHandleId,
+    ) -> Result<RawWord, CoreEncodeError> {
+        Err(CoreEncodeError::InlineCapacityExceeded)
+    }
+}
+
+/// Off-scheduler payload produced by [`encode_inline_or_slab`]: zero-allocation
+/// [`InlineWords`] when `<= 32` bytes, or a `SPACE_DETACHED` [`DetachedTermSlab`].
+pub enum EncodedPayload {
+    /// Stack-inline `<= 32`-byte representation (`0` heap allocations).
+    Inline(InlineWords),
+    /// Heap-backed `SPACE_DETACHED` slab (`OriginAlloc<Processes>` / `OriginAlloc<Binary>`).
+    Slab(DetachedTermSlab),
+}
+
+impl EncodedPayload {
+    /// Returns `true` when represented inline on the stack with zero heap allocations.
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline(_))
+    }
+
+    /// Inspect this payload through a `'turn`-branded [`TurnRead`].
+    pub fn with_turn_read<R>(
+        &self,
+        lit: &[RawWord],
+        f: impl for<'turn> FnOnce(&TurnRead<'_, 'turn>, BrandWord<'turn>) -> R,
+    ) -> R {
+        match self {
+            Self::Inline(inline) => inline.with_turn_read(f),
+            Self::Slab(slab) => slab.with_turn_read(lit, f),
+        }
+    }
+
+    /// Materialize this payload into a target `HeapMut`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError::SystemLimit`] if detached DAG relocation fails.
+    pub fn copy_into_heap(&self, dst: &mut HeapMut<'_>) -> Result<RawWord, CoreEncodeError> {
+        match self {
+            Self::Inline(inline) => Ok(inline.copy_into_heap(dst)),
+            Self::Slab(slab) => slab
+                .copy_into_heap(dst)
+                .map_err(|_| CoreEncodeError::SystemLimit),
+        }
+    }
+}
+
+/// Encode `value` directly into a live [`BifCtx<'call>`] young heap.
+///
+/// # Errors
+///
+/// Returns [`CoreEncodeError`] if encoding `value` fails.
+#[inline]
+pub fn encode_to_bif_ctx<'call, T: BeamEncode>(
+    value: &T,
+    ctx: &mut BifCtx<'call>,
+    atoms: &AtomTable,
+) -> Result<BifVal<'call>, CoreEncodeError> {
+    let mut sink = BifCtxSink::new(ctx, atoms);
+    sink.encode_val(value)
+}
+
+/// Encode `value` into `InlineWords` (`<= 32` bytes, `0` heap allocations), returning
+/// `Err(CoreEncodeError::InlineCapacityExceeded)` if larger.
+///
+/// # Errors
+///
+/// Returns [`CoreEncodeError::InlineCapacityExceeded`] when `value` exceeds `4`
+/// heap words, or another [`CoreEncodeError`] variant if encoding fails.
+#[inline]
+pub fn encode_to_inline_words<T: BeamEncode>(
+    value: &T,
+    atoms: &AtomTable,
+) -> Result<InlineWords, CoreEncodeError> {
+    let mut sink = InlineWordsSink::new(atoms);
+    let root = value.encode_beam(&mut sink)?;
+    Ok(sink.finish(root))
+}
+
+/// Encode `value` directly into a self-contained `SPACE_DETACHED` [`DetachedTermSlab`]
+/// with zero `PreparedTermBuildPlan` or `OwnedTerm` staging.
+///
+/// # Errors
+///
+/// Returns [`CoreEncodeError`] if encoding or detached extraction fails.
+pub fn encode_to_detached_slab<T: BeamEncode>(
+    value: &T,
+    atoms: Arc<AtomTable>,
+    resources: Option<Arc<SharedColdResourceTable>>,
+) -> Result<DetachedTermSlab, CoreEncodeError> {
+    let mut region = RegionOwner::with_capacity(128, 0);
+    let mut arena = match resources.clone() {
+        Some(res) => DetachedArena::with_atoms_and_resources(Arc::clone(&atoms), res),
+        None => DetachedArena::with_atoms(Arc::clone(&atoms)),
+    };
+    let (saved_res, _) = region
+        .with_bif_ctx(|ctx| -> Result<_, CoreEncodeError> {
+            let raw = {
+                let mut sink = BifCtxSink::new(ctx, &atoms);
+                if let Some(ref shared) = resources {
+                    sink = sink.with_shared_cold_table(shared.as_ref());
+                }
+                value.encode_beam(&mut sink)?
+            };
+            let res_ref = match &resources {
+                Some(shared) => ResourceTableRef::Shared(shared.as_ref()),
+                None => ResourceTableRef::None,
+            };
+            with_nif_env(ctx, &atoms, res_ref, None, |env| {
+                arena
+                    .save(env.brand_raw(raw))
+                    .map_err(|_| CoreEncodeError::SystemLimit)
+            })
+        })
+        .ok_or(CoreEncodeError::SystemLimit)?;
+    let saved = saved_res?;
+    arena
+        .extract_detached(&saved)
+        .map_err(|_| CoreEncodeError::SystemLimit)
+}
+
+/// Encode `value` into zero-allocation [`InlineWords`] (`<= 32` bytes) when
+/// possible, automatically promoting to a `SPACE_DETACHED` [`DetachedTermSlab`]
+/// when larger.
+///
+/// # Errors
+///
+/// Returns [`CoreEncodeError`] if encoding fails.
+pub fn encode_inline_or_slab<T: BeamEncode>(
+    value: &T,
+    atoms: Arc<AtomTable>,
+    resources: Option<Arc<SharedColdResourceTable>>,
+) -> Result<EncodedPayload, CoreEncodeError> {
+    match encode_to_inline_words(value, &atoms) {
+        Ok(inline) => Ok(EncodedPayload::Inline(inline)),
+        Err(CoreEncodeError::InlineCapacityExceeded) => {
+            encode_to_detached_slab(value, atoms, resources).map(EncodedPayload::Slab)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BeamEncode & BeamDecode<'turn> Traits + Standard Implementations
+// ---------------------------------------------------------------------------
+
+/// Direct zero-AST encoder writing a Rust value into any [`TermSink`].
+pub trait BeamEncode {
+    /// Write `self` directly into `sink`, returning its root [`RawWord`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreEncodeError`] if encoding or sink allocation fails.
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError>;
+}
+
+/// Direct zero-allocation decoder reading a Rust value from a `'a`-borrowed,
+/// `'turn`-branded [`TurnDecoder`].
+pub trait BeamDecode<'a>: Sized {
+    /// Decode `Self` from `word` inside `dec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreDecodeError`] if `word` does not match `Self`.
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError>;
+}
+
+impl<T: BeamEncode + ?Sized> BeamEncode for &T {
+    #[inline(always)]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        (**self).encode_beam(sink)
+    }
+}
+
+impl<T: BeamEncode> BeamEncode for Box<T> {
+    #[inline(always)]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        (**self).encode_beam(sink)
+    }
+}
+
+impl<'a, T: BeamDecode<'a>> BeamDecode<'a> for Box<T> {
+    #[inline]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        T::decode_beam(dec, word).map(Box::new)
+    }
+}
+
+impl BeamEncode for RawWord {
+    #[inline(always)]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_immediate(*self)
+    }
+}
+
+impl<'a> BeamDecode<'a> for RawWord {
+    #[inline(always)]
+    fn decode_beam<'turn>(
+        _dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        Ok(word.raw())
+    }
+}
+
+impl BeamEncode for bool {
+    #[inline(always)]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_immediate(RawWord::atom(if *self { ATOM_TRUE } else { ATOM_FALSE }))
+    }
+}
+
+impl<'a> BeamDecode<'a> for bool {
+    #[inline(always)]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        match word.as_atom() {
+            Some(ATOM_TRUE) => Ok(true),
+            Some(ATOM_FALSE) => Ok(false),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "boolean atom",
+                actual: describe_word_kind(dec.read, word),
+            }),
+        }
+    }
+}
+
+static ATOM_OK_CACHE: CachedAtomKey = CachedAtomKey::new("ok");
+static ATOM_ERROR_CACHE: CachedAtomKey = CachedAtomKey::new("error");
+static ATOM_NIL_CACHE: CachedAtomKey = CachedAtomKey::new("nil");
+
+impl BeamEncode for () {
+    #[inline(always)]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.intern_cached_atom(&ATOM_OK_CACHE)
+    }
+}
+
+impl<'a> BeamDecode<'a> for () {
+    #[inline(always)]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        if word.as_atom() == Some(ATOM_OK) || word.raw().0 == EMPTY_TUPLE_RAW {
+            Ok(())
+        } else {
+            Err(CoreDecodeError::WrongType {
+                expected: "ok or {}",
+                actual: describe_word_kind(dec.read, word),
+            })
+        }
+    }
+}
+
+fn decode_i128_any<'a, 'turn>(
+    dec: &TurnDecoder<'a, 'turn>,
+    word: BrandWord<'turn>,
+) -> Result<i128, CoreDecodeError> {
+    if let Some(s) = word.as_small() {
+        return Ok(i128::from(s));
+    }
+    let Some(view) = read_bigint_view(dec.read, word) else {
+        return Err(CoreDecodeError::WrongType {
+            expected: "integer",
+            actual: describe_word_kind(dec.read, word),
+        });
+    };
+    let n = view.limb_count();
+    if n > 2 {
+        return Err(CoreDecodeError::OutOfRange { target: "i128" });
+    }
+    let lo = u128::from(view.limb(0));
+    let hi = if n == 2 { u128::from(view.limb(1)) } else { 0 };
+    let mag = (hi << 64) | lo;
+    if view.is_negative {
+        let min_mag = 1_u128 << 127;
+        if mag == min_mag {
+            Ok(i128::MIN)
+        } else if mag < min_mag {
+            Ok(-(mag as i128))
+        } else {
+            Err(CoreDecodeError::OutOfRange { target: "i128" })
+        }
+    } else if mag <= i128::MAX as u128 {
+        Ok(mag as i128)
+    } else {
+        Err(CoreDecodeError::OutOfRange { target: "i128" })
+    }
+}
+
+fn decode_u128_any<'a, 'turn>(
+    dec: &TurnDecoder<'a, 'turn>,
+    word: BrandWord<'turn>,
+) -> Result<u128, CoreDecodeError> {
+    if let Some(s) = word.as_small() {
+        return u128::try_from(s).map_err(|_| CoreDecodeError::OutOfRange { target: "u128" });
+    }
+    let Some(view) = read_bigint_view(dec.read, word) else {
+        return Err(CoreDecodeError::WrongType {
+            expected: "integer",
+            actual: describe_word_kind(dec.read, word),
+        });
+    };
+    if view.is_negative || view.limb_count() > 2 {
+        return Err(CoreDecodeError::OutOfRange { target: "u128" });
+    }
+    let lo = u128::from(view.limb(0));
+    let hi = if view.limb_count() == 2 {
+        u128::from(view.limb(1))
+    } else {
+        0
+    };
+    Ok((hi << 64) | lo)
+}
+
+macro_rules! impl_signed_ints {
+    ($($ty:ty => $name:literal),* $(,)?) => {
+        $(
+            impl BeamEncode for $ty {
+                #[inline(always)]
+                fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+                    sink.write_i64(*self as i64)
+                }
+            }
+
+            impl<'a> BeamDecode<'a> for $ty {
+                #[inline]
+                fn decode_beam<'turn>(
+                    dec: &TurnDecoder<'a, 'turn>,
+                    word: BrandWord<'turn>,
+                ) -> Result<Self, CoreDecodeError> {
+                    if let Some(s) = word.as_small() {
+                        return <$ty>::try_from(s)
+                            .map_err(|_| CoreDecodeError::OutOfRange { target: $name });
+                    }
+                    let full = decode_i128_any(dec, word)
+                        .map_err(|e| match e {
+                            CoreDecodeError::OutOfRange { .. } => {
+                                CoreDecodeError::OutOfRange { target: $name }
+                            }
+                            other => other,
+                        })?;
+                    <$ty>::try_from(full).map_err(|_| CoreDecodeError::OutOfRange { target: $name })
+                }
+            }
+        )*
+    };
+}
+
+impl_signed_ints!(
+    i8 => "i8",
+    i16 => "i16",
+    i32 => "i32",
+    i64 => "i64",
+    isize => "isize",
+);
+
+macro_rules! impl_unsigned_ints {
+    ($($ty:ty => $name:literal),* $(,)?) => {
+        $(
+            impl BeamEncode for $ty {
+                #[inline(always)]
+                fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+                    sink.write_u64(*self as u64)
+                }
+            }
+
+            impl<'a> BeamDecode<'a> for $ty {
+                #[inline]
+                fn decode_beam<'turn>(
+                    dec: &TurnDecoder<'a, 'turn>,
+                    word: BrandWord<'turn>,
+                ) -> Result<Self, CoreDecodeError> {
+                    if let Some(s) = word.as_small() {
+                        return <$ty>::try_from(s)
+                            .map_err(|_| CoreDecodeError::OutOfRange { target: $name });
+                    }
+                    let full = decode_u128_any(dec, word)
+                        .map_err(|e| match e {
+                            CoreDecodeError::OutOfRange { .. } => {
+                                CoreDecodeError::OutOfRange { target: $name }
+                            }
+                            other => other,
+                        })?;
+                    <$ty>::try_from(full).map_err(|_| CoreDecodeError::OutOfRange { target: $name })
+                }
+            }
+        )*
+    };
+}
+
+impl_unsigned_ints!(
+    u8 => "u8",
+    u16 => "u16",
+    u32 => "u32",
+    u64 => "u64",
+    usize => "usize",
+);
+
+impl BeamEncode for i128 {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_i128(*self)
+    }
+}
+
+impl<'a> BeamDecode<'a> for i128 {
+    #[inline]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        decode_i128_any(dec, word)
+    }
+}
+
+impl BeamEncode for u128 {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_u128(*self)
+    }
+}
+
+impl<'a> BeamDecode<'a> for u128 {
+    #[inline]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        decode_u128_any(dec, word)
+    }
+}
+
+impl BeamEncode for BigInt {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_bigint(self)
+    }
+}
+
+impl<'a> BeamDecode<'a> for BigInt {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        if let Some(s) = word.as_small() {
+            return Ok(BigInt::from(s));
+        }
+        let Some(view) = read_bigint_view(dec.read, word) else {
+            return Err(CoreDecodeError::WrongType {
+                expected: "integer",
+                actual: describe_word_kind(dec.read, word),
+            });
+        };
+        let mut bytes_le = Vec::with_capacity(view.limb_count() * 8);
+        for limb in view.limbs() {
+            bytes_le.extend_from_slice(&limb.to_le_bytes());
+        }
+        let sign = if view.is_negative {
+            Sign::Minus
+        } else {
+            Sign::Plus
+        };
+        Ok(BigInt::from_bytes_le(sign, &bytes_le))
+    }
+}
+
+impl BeamEncode for f64 {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_f64(*self)
+    }
+}
+
+impl<'a> BeamDecode<'a> for f64 {
+    #[inline]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        dec.read
+            .as_float(word)
+            .ok_or_else(|| CoreDecodeError::WrongType {
+                expected: "float",
+                actual: describe_word_kind(dec.read, word),
+            })
+    }
+}
+
+impl BeamEncode for f32 {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_f64(f64::from(*self))
+    }
+}
+
+impl<'a> BeamDecode<'a> for f32 {
+    #[inline]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        let f = f64::decode_beam(dec, word)?;
+        let out = f as f32;
+        if !out.is_finite() {
+            return Err(CoreDecodeError::OutOfRange { target: "f32" });
+        }
+        Ok(out)
+    }
+}
+
+impl BeamEncode for str {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_binary(self.as_bytes())
+    }
+}
+
+impl<'a> BeamDecode<'a> for &'a str {
+    #[inline]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        let bytes = dec.decode_bytes(word)?;
+        core::str::from_utf8(bytes).map_err(|_| CoreDecodeError::InvalidUtf8)
+    }
+}
+
+impl BeamEncode for String {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_binary(self.as_bytes())
+    }
+}
+
+impl<'a> BeamDecode<'a> for String {
+    #[inline]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        let view = read_binary(dec.read, word).ok_or_else(|| CoreDecodeError::WrongType {
+            expected: "UTF-8 binary",
+            actual: describe_word_kind(dec.read, word),
+        })?;
+        let s = core::str::from_utf8(view.as_slice()).map_err(|_| CoreDecodeError::InvalidUtf8)?;
+        Ok(s.to_owned())
+    }
+}
+
+impl BeamEncode for [u8] {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_binary(self)
+    }
+}
+
+impl<'a> BeamDecode<'a> for &'a [u8] {
+    #[inline]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        dec.decode_bytes(word)
+    }
+}
+
+impl BeamEncode for Bytes {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_binary(self.as_slice())
+    }
+}
+
+impl<'a> BeamDecode<'a> for Bytes {
+    #[inline]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        let view = read_binary(dec.read, word).ok_or_else(|| CoreDecodeError::WrongType {
+            expected: "binary",
+            actual: describe_word_kind(dec.read, word),
+        })?;
+        Ok(Bytes::from(view.as_slice().to_vec()))
+    }
+}
+
+impl BeamEncode for Atom {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.intern_atom_str(self.as_str())
+    }
+}
+
+impl<'a> BeamDecode<'a> for Atom {
+    #[inline]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        resolve_erly_atom(dec.atoms, word.raw()).map_err(|_| CoreDecodeError::WrongType {
+            expected: "atom",
+            actual: describe_word_kind(dec.read, word),
+        })
+    }
+}
+
+impl BeamEncode for CorePid {
+    #[inline(always)]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_immediate(self.raw())
+    }
+}
+
+impl<'a> BeamDecode<'a> for CorePid {
+    #[inline(always)]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        CorePid::from_raw(word.raw()).ok_or_else(|| CoreDecodeError::WrongType {
+            expected: "local pid",
+            actual: describe_word_kind(dec.read, word),
+        })
+    }
+}
+
+impl<T: ResourceState> BeamEncode for CoreResource<T> {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_cold_resource(
+            |tbl| self.alloc_in_cold_table(tbl),
+            |shared| self.alloc_in_shared_cold_table(shared),
+        )
+    }
+}
+
+impl<'a, T: ResourceState> BeamDecode<'a> for CoreResource<T> {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        let id = dreamvm_core_heap::cold_resources::read_cold_handle(dec.read, word)
+            .ok_or_else(|| CoreDecodeError::WrongType {
+                expected: "resource",
+                actual: describe_word_kind(dec.read, word),
+            })?;
+        match dec.resources {
+            ColdTableRef::Borrowed(tbl) => Ok(CoreResource::<T>::from_cold_table(tbl, id)?),
+            ColdTableRef::Shared(tbl) => Ok(CoreResource::<T>::from_shared_cold_table(tbl, id)?),
+            ColdTableRef::None => Err(CoreDecodeError::Resource(ResourceError::AlreadyClosed)),
+        }
+    }
+}
+
+impl<T: ResourceState> BeamEncode for Resource<T> {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        sink.write_cold_resource(
+            |tbl| self.alloc_in_cold_table(tbl),
+            |shared| self.alloc_in_shared_cold_table(shared),
+        )
+    }
+}
+
+impl<'a, T: ResourceState> BeamDecode<'a> for Resource<T> {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        let id = dreamvm_core_heap::cold_resources::read_cold_handle(dec.read, word)
+            .ok_or_else(|| CoreDecodeError::WrongType {
+                expected: "resource",
+                actual: describe_word_kind(dec.read, word),
+            })?;
+        match dec.resources {
+            ColdTableRef::Borrowed(tbl) => Ok(Resource::<T>::from_cold_table(tbl, id)?),
+            ColdTableRef::Shared(tbl) => Ok(Resource::<T>::from_shared_cold_table(tbl, id)?),
+            ColdTableRef::None => Err(CoreDecodeError::Resource(ResourceError::AlreadyClosed)),
+        }
+    }
+}
+
+impl<T: BeamEncode> BeamEncode for Option<T> {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        match self {
+            Some(v) => v.encode_beam(sink),
+            None => sink.intern_cached_atom(&ATOM_NIL_CACHE),
+        }
+    }
+}
+
+impl<'a, T: BeamDecode<'a>> BeamDecode<'a> for Option<T> {
+    #[inline]
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        if let Some(atom_id) = word.as_atom()
+            && ATOM_NIL_CACHE.lookup_existing(dec.atoms, dec.vm_atom_domain) == Some(atom_id)
+        {
+            return Ok(None);
+        }
+        T::decode_beam(dec, word).map(Some)
+    }
+}
+
+impl<T: BeamEncode, E: BeamEncode> BeamEncode for Result<T, E> {
+    #[inline]
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        match self {
+            Ok(v) => {
+                let tag = sink.intern_cached_atom(&ATOM_OK_CACHE)?;
+                let val = v.encode_beam(sink)?;
+                sink.write_tuple(&[tag, val])
+            }
+            Err(e) => {
+                let tag = sink.intern_cached_atom(&ATOM_ERROR_CACHE)?;
+                let err = e.encode_beam(sink)?;
+                sink.write_tuple(&[tag, err])
+            }
+        }
+    }
+}
+
+impl<'a, T: BeamDecode<'a>, E: BeamDecode<'a>> BeamDecode<'a> for Result<T, E> {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        if dec.read.tuple_arity(word) != Some(2) {
+            return Err(CoreDecodeError::WrongType {
+                expected: "{ok, V} or {error, E}",
+                actual: describe_word_kind(dec.read, word),
+            });
+        }
+        let tag = dec.read.tuple_element_1based(word, 1).unwrap();
+        let payload = dec.read.tuple_element_1based(word, 2).unwrap();
+        match tag.as_atom() {
+            Some(ATOM_OK) => Ok(Ok(T::decode_beam(dec, payload)?)),
+            Some(ATOM_ERROR) => Ok(Err(E::decode_beam(dec, payload)?)),
+            _ => Err(CoreDecodeError::WrongType {
+                expected: "{ok, V} or {error, E}",
+                actual: "2-tuple with unknown tag",
+            }),
+        }
+    }
+}
+
+impl<T: BeamEncode> BeamEncode for Vec<T> {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        let mut encoded = Vec::with_capacity(self.len());
+        for item in self {
+            encoded.push(item.encode_beam(sink)?);
+        }
+        let mut acc = RawWord::nil();
+        for w in encoded.into_iter().rev() {
+            acc = sink.write_cons(w, acc)?;
+        }
+        Ok(acc)
+    }
+}
+
+impl<'a, T: BeamDecode<'a>> BeamDecode<'a> for Vec<T> {
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        let mut out = Vec::new();
+        let mut cur = word;
+        while let Some((head, tail)) = dec.read.as_cons(cur) {
+            out.push(T::decode_beam(dec, head)?);
+            cur = tail;
+        }
+        if !cur.raw().is_nil() {
+            return Err(CoreDecodeError::WrongType {
+                expected: "proper list",
+                actual: describe_word_kind(dec.read, cur),
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl<T: BeamEncode, const N: usize> BeamEncode for [T; N] {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        let mut encoded = [RawWord(0); N];
+        for (slot, item) in encoded.iter_mut().zip(self.iter()) {
+            *slot = item.encode_beam(sink)?;
+        }
+        let mut acc = RawWord::nil();
+        for &w in encoded.iter().rev() {
+            acc = sink.write_cons(w, acc)?;
+        }
+        Ok(acc)
+    }
+}
+
+impl<K: BeamEncode, V: BeamEncode, H: BuildHasher> BeamEncode for HashMap<K, V, H> {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        let mut pairs = Vec::with_capacity(self.len());
+        for (k, v) in self {
+            pairs.push((k.encode_beam(sink)?, v.encode_beam(sink)?));
+        }
+        sink.write_map_pairs(&pairs)
+    }
+}
+
+impl<'a, K, V, H> BeamDecode<'a> for HashMap<K, V, H>
+where
+    K: BeamDecode<'a> + Eq + core::hash::Hash,
+    V: BeamDecode<'a>,
+    H: BuildHasher + Default,
+{
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        ensure_is_map(dec.read, word)?;
+        let raw_pairs = collect_map_pairs(dec.read, word.raw());
+        let mut out = HashMap::with_capacity_and_hasher(raw_pairs.len(), H::default());
+        for (kr, vr) in raw_pairs {
+            let k = K::decode_beam(dec, BrandWord::from_raw_unchecked_brand(kr))?;
+            let v = V::decode_beam(dec, BrandWord::from_raw_unchecked_brand(vr))?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+}
+
+impl<K: BeamEncode, V: BeamEncode> BeamEncode for BTreeMap<K, V> {
+    fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+        let mut pairs = Vec::with_capacity(self.len());
+        for (k, v) in self {
+            pairs.push((k.encode_beam(sink)?, v.encode_beam(sink)?));
+        }
+        sink.write_map_pairs(&pairs)
+    }
+}
+
+impl<'a, K, V> BeamDecode<'a> for BTreeMap<K, V>
+where
+    K: BeamDecode<'a> + Ord,
+    V: BeamDecode<'a>,
+{
+    fn decode_beam<'turn>(
+        dec: &TurnDecoder<'a, 'turn>,
+        word: BrandWord<'turn>,
+    ) -> Result<Self, CoreDecodeError> {
+        ensure_is_map(dec.read, word)?;
+        let raw_pairs = collect_map_pairs(dec.read, word.raw());
+        let mut out = BTreeMap::new();
+        for (kr, vr) in raw_pairs {
+            let k = K::decode_beam(dec, BrandWord::from_raw_unchecked_brand(kr))?;
+            let v = V::decode_beam(dec, BrandWord::from_raw_unchecked_brand(vr))?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+}
+
+macro_rules! impl_tuples {
+    ($(($arity:literal : $($idx:tt => $name:ident),+)),+ $(,)?) => {
+        $(
+            impl<$($name: BeamEncode),+> BeamEncode for ($($name,)+) {
+                #[inline]
+                fn encode_beam<S: TermSink>(&self, sink: &mut S) -> Result<RawWord, CoreEncodeError> {
+                    let elems = [$(self.$idx.encode_beam(sink)?),+];
+                    sink.write_tuple(&elems)
+                }
+            }
+
+            impl<'a, $($name: BeamDecode<'a>),+> BeamDecode<'a> for ($($name,)+) {
+                #[inline]
+                fn decode_beam<'turn>(
+                    dec: &TurnDecoder<'a, 'turn>,
+                    word: BrandWord<'turn>,
+                ) -> Result<Self, CoreDecodeError> {
+                    if dec.read.tuple_arity(word) != Some($arity) {
+                        return Err(CoreDecodeError::WrongType {
+                            expected: "tuple of matching arity",
+                            actual: describe_word_kind(dec.read, word),
+                        });
+                    }
+                    Ok((
+                        $(
+                            $name::decode_beam(
+                                dec,
+                                dec.read.tuple_element_1based(word, $idx + 1).unwrap(),
+                            )?,
+                        )+
+                    ))
+                }
+            }
+        )+
+    };
+}
+
+impl_tuples!(
+    (1 : 0 => T0),
+    (2 : 0 => T0, 1 => T1),
+    (3 : 0 => T0, 1 => T1, 2 => T2),
+    (4 : 0 => T0, 1 => T1, 2 => T2, 3 => T3),
+    (5 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4),
+    (6 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5),
+    (7 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6),
+    (8 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7),
+    (9 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8),
+    (10 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8, 9 => T9),
+    (11 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8, 9 => T9, 10 => T10),
+    (12 : 0 => T0, 1 => T1, 2 => T2, 3 => T3, 4 => T4, 5 => T5, 6 => T6, 7 => T7, 8 => T8, 9 => T9, 10 => T10, 11 => T11),
+);
+
+// ---------------------------------------------------------------------------
+// Non-Generic `--emit=asm` Verification Probes (`0` `sret`, `0` `panic_bounds_check`)
+// ---------------------------------------------------------------------------
+
+/// Non-generic release codegen verification probe for [`FlatMapFieldCache`] +
+/// integer field extraction (`Option<i64>` returns in `(rax, rdx)` with zero
+/// `sret` spills and zero `panic_bounds_check` calls).
+#[inline(never)]
+#[must_use]
+pub fn beam_decode_struct_ic_probe<'a, 'turn>(
+    dec: &TurnDecoder<'a, 'turn>,
+    map_word: BrandWord<'turn>,
+    field_atom: u32,
+    ic: &FlatMapFieldCache,
+) -> Option<i64> {
+    let field = ic.get_atom_field(dec.read, map_word, field_atom).ok()??;
+    field.as_small()
+}
+
+/// Non-generic release codegen verification probe for direct 2-tuple encoding
+/// into [`BifCtx`] (`8 B` `RawWord` in `rax`, zero `sret`, zero `panic_bounds_check`).
+#[inline(never)]
+#[must_use]
+pub fn beam_encode_tuple_probe<'call>(
+    ctx: &mut BifCtx<'call>,
+    atoms: &AtomTable,
+    a: i64,
+    b: i64,
+) -> u64 {
+    let mut sink = BifCtxSink::new(ctx, atoms);
+    match (a, b).encode_beam(&mut sink) {
+        Ok(raw) => raw.0,
+        Err(_) => 0,
+    }
+}

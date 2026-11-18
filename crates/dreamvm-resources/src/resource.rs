@@ -163,13 +163,16 @@ impl<T: ResourceState> Drop for ResourceInner<T> {
     }
 }
 
-/// Drop `taken` (if any) inside `catch_unwind`, swallowing a panicking
-/// destructor. Isolated so both the explicit-close and the natural-drop
+/// Drop `taken` (if any) inside `catch_unwind` and [`crate::CaughtDispatch`], swallowing a
+/// panicking destructor. Isolated so both the explicit-close and the natural-drop
 /// paths share one containment point. `AssertUnwindSafe` is sound here: we are
 /// deliberately isolating a panic and the value is being discarded regardless.
 fn drop_caught<T: Send + 'static>(taken: Option<T>) {
     if let Some(v) = taken {
-        let _ = catch_unwind(AssertUnwindSafe(move || drop(v)));
+        let _ = catch_unwind(AssertUnwindSafe(move || {
+            let _caught = crate::CaughtDispatch::new();
+            drop(v);
+        }));
     }
 }
 
@@ -433,6 +436,108 @@ impl<T: ResourceState> Resource<T> {
                 expected: std::any::type_name::<T>(),
                 actual: rref.type_name(),
             })
+    }
+
+    /// Insert a strong handle into a [`dreamvm_core_heap::cold_resources::ColdResourceTable`],
+    /// returning its generational [`dreamvm_core_heap::cold_resources::ColdHandleId`].
+    pub fn alloc_in_cold_table(
+        &self,
+        table: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
+    ) -> dreamvm_core_heap::cold_resources::ColdHandleId {
+        let cloned = Arc::clone(&self.inner);
+        let (id, keep) = table.alloc_resource_arc(cloned, None);
+        drop(keep);
+        id
+    }
+
+    /// Insert a strong handle into a [`dreamvm_core_heap::cold_resources::SharedColdResourceTable`].
+    pub fn alloc_in_shared_cold_table(
+        &self,
+        table: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+    ) -> dreamvm_core_heap::cold_resources::ColdHandleId {
+        let cloned = Arc::clone(&self.inner);
+        let (id, keep) = table.alloc_resource_arc(cloned, None);
+        drop(keep);
+        id
+    }
+
+    /// Allocate a slot in `table` and write its 2-word `HDR_COLD_HANDLE` boxed
+    /// handle into `heap`.
+    pub fn alloc_boxed_in_heap(
+        &self,
+        heap: &mut dreamvm_core_heap::region::HeapMut<'_>,
+        table: &mut dreamvm_core_heap::cold_resources::ColdResourceTable,
+    ) -> (
+        dreamvm_core_heap::cold_resources::ColdHandleId,
+        dreamvm_core_word::RawWord,
+    ) {
+        let id = self.alloc_in_cold_table(table);
+        let raw = dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap(heap, id);
+        (id, raw)
+    }
+
+    /// Recover a [`Resource<T>`] from `table` by [`dreamvm_core_heap::cold_resources::ColdHandleId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResourceError::AlreadyClosed`] if retired or [`ResourceError::TypeMismatch`]
+    /// if the slot stores a different resource type.
+    pub fn from_cold_table(
+        table: &dreamvm_core_heap::cold_resources::ColdResourceTable,
+        id: dreamvm_core_heap::cold_resources::ColdHandleId,
+    ) -> Result<Self, ResourceError> {
+        if id.kind != dreamvm_core_heap::cold_resources::ColdKind::Resource {
+            return Err(ResourceError::AlreadyClosed);
+        }
+        if let Some(keep_arc) = table.get_resource_arc::<ResourceInner<T>>(id.slot_idx, id.generation) {
+            return Ok(Self {
+                inner: Arc::clone(keep_arc.as_arc()),
+            });
+        }
+        if table.get_any(id.slot_idx, id.generation).is_some() {
+            return Err(ResourceError::TypeMismatch {
+                expected: std::any::type_name::<T>(),
+                actual: "<mismatched cold resource>",
+            });
+        }
+        Err(ResourceError::AlreadyClosed)
+    }
+
+    /// Recover a [`Resource<T>`] from a [`dreamvm_core_heap::cold_resources::SharedColdResourceTable`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResourceError::AlreadyClosed`] if retired or mismatched.
+    pub fn from_shared_cold_table(
+        table: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+        id: dreamvm_core_heap::cold_resources::ColdHandleId,
+    ) -> Result<Self, ResourceError> {
+        if id.kind != dreamvm_core_heap::cold_resources::ColdKind::Resource {
+            return Err(ResourceError::AlreadyClosed);
+        }
+        if let Some(keep_arc) =
+            table.get_resource_arc::<ResourceInner<T>>(id.slot_idx, id.generation)
+        {
+            return Ok(Self {
+                inner: Arc::clone(keep_arc.as_arc()),
+            });
+        }
+        Err(ResourceError::AlreadyClosed)
+    }
+
+    /// Decode a 2-word `HDR_COLD_HANDLE` word from `read` and resolve it in `table`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResourceError::AlreadyClosed`] or [`ResourceError::TypeMismatch`].
+    pub fn from_turn_read<'turn>(
+        read: &dreamvm_core_heap::region::TurnRead<'_, 'turn>,
+        table: &dreamvm_core_heap::cold_resources::ColdResourceTable,
+        word: dreamvm_core_word::BrandWord<'turn>,
+    ) -> Result<Self, ResourceError> {
+        let id = dreamvm_core_heap::cold_resources::read_cold_handle(read, word)
+            .ok_or(ResourceError::AlreadyClosed)?;
+        Self::from_cold_table(table, id)
     }
 }
 

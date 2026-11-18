@@ -52,6 +52,12 @@ pub mod __private {
     pub use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
     pub use erly_symbols::Atom;
 
+    pub use crate::core_codec::{
+        BeamDecode, BeamEncode, CachedAtomKey, CoreDecodeError, CoreEncodeError,
+        FlatMapFieldCache, TermSink, TurnDecoder,
+    };
+    pub use dreamvm_core_word::{BrandWord, RawWord};
+
     /// Construct one compile-time-bounded protocol atom.
     #[must_use]
     pub fn known_atom(name: &'static str) -> Atom {

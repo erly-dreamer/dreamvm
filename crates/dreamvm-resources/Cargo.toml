@@ -23,6 +23,8 @@ test-observability = []
 
 [dependencies]
 dreamvm-alloc = { path = "../dreamvm-alloc" }
+dreamvm-core-word = { workspace = true }
+dreamvm-core-heap = { workspace = true }
 # Same-layer DAG: trace owns source-neutral timestamps and does not depend on resources.
 dreamvm-trace = { path = "../dreamvm-trace" }
 dreamvm-term = { path = "../dreamvm-term" }

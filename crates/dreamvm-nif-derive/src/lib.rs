@@ -84,6 +84,8 @@
 //! inventory registrations that resolve against the consumer's chosen crate
 //! set, and contributes no runtime code of its own.
 
+mod beam_codec;
+
 use heck::ToSnakeCase;
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
@@ -680,6 +682,47 @@ fn is_recursive_type_path(path: &syn::TypePath, deriving: &Ident) -> bool {
 /// or any tuple struct.
 fn is_tuple_shaped(container: &TermAttrs, fields: &Fields) -> bool {
     !matches!(fields, Fields::Named(_)) || container.tuple || container.tag.is_some()
+}
+
+/// Derive `BeamEncode`: write this type directly into any zero-AST `TermSink`.
+/// Supports the same `#[term(...)]` container, field, and variant attributes as [`Encode`].
+#[proc_macro_derive(BeamEncode, attributes(term))]
+pub fn derive_beam_encode(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    beam_codec::expand_beam_encode(input, ExpansionTarget::Component)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+#[doc(hidden)]
+#[allow(non_snake_case)]
+#[proc_macro_derive(NativeBeamEncode, attributes(term))]
+pub fn derive_native_beam_encode(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    beam_codec::expand_beam_encode(input, ExpansionTarget::NativeFacade)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Derive `BeamDecode`: decode this type directly from a `'turn`-branded
+/// `TurnDecoder` with `FlatMapFieldCache` 1-slot IC and zero-copy borrowed
+/// `&'a str` / `&'a [u8]` support.
+#[proc_macro_derive(BeamDecode, attributes(term))]
+pub fn derive_beam_decode(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    beam_codec::expand_beam_decode(input, ExpansionTarget::Component)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+#[doc(hidden)]
+#[allow(non_snake_case)]
+#[proc_macro_derive(NativeBeamDecode, attributes(term))]
+pub fn derive_native_beam_decode(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as DeriveInput);
+    beam_codec::expand_beam_decode(input, ExpansionTarget::NativeFacade)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 // ===========================================================================
