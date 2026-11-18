@@ -27,9 +27,13 @@ pub mod binary;
 #[forbid(unsafe_code)]
 pub mod bs_match;
 #[forbid(unsafe_code)]
+pub mod cold_resources;
+#[forbid(unsafe_code)]
 pub mod compare;
 #[forbid(unsafe_code)]
 pub mod ets;
+#[forbid(unsafe_code)]
+pub mod ets_full;
 #[forbid(unsafe_code)]
 pub mod flatmap;
 #[forbid(unsafe_code)]
