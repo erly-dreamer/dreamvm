@@ -310,7 +310,12 @@ failed authentication discards the private plaintext buffer. Each thread
 retains at most one stateless expanded ring key. Replacement and thread exit
 zeroize its stored key bytes through `zeroize`; ring owns the opaque expanded
 schedule and exposes no schedule-zeroization operation. The cache retains no
-nonce, authentication result or process-owned value.
+nonce, authentication result or process-owned value. Stateful
+`aead_cipher_init_nif/4` resources pre-expand their complete-tag AES-128/256-GCM
+or ChaCha20-Poly1305 `ring` key schedule on the resource itself, sealing in
+place with an appended tag in one exact allocation without touching the
+thread-local one-shot cache, and zeroize the retained raw key bytes on close or
+drop.
 
 Aliases such as `aes_cbc`, `aes_ctr`, and `aes_gcm` resolve from key length.
 Authenticated decryption returns the same failure value or exception shape as

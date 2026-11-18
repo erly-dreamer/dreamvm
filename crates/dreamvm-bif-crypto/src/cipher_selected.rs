@@ -3195,6 +3195,7 @@ fn aes_gcm_ring_fast(
     })
 }
 
+#[cfg(test)]
 fn aead_run(
     name: &str,
     key: &[u8],
@@ -3203,15 +3204,19 @@ fn aead_run(
     aad: &[u8],
     tag: &AeadTag<'_>,
 ) -> Result<AeadOutput, CipherFailure> {
+    let algo = aead_cipher_valid(name, key.len(), false)?;
+    aead_run_resolved(algo, key, iv, data, aad, tag)
+}
+
+fn aead_run_resolved(
+    algo: AeadAlgorithm,
+    key: &[u8],
+    iv: &[u8],
+    data: &[u8],
+    aad: &[u8],
+    tag: &AeadTag<'_>,
+) -> Result<AeadOutput, CipherFailure> {
     let invalid = || aead_badarg(218, 0, "Unknown cipher or invalid key size");
-    let desc = lookup_cipher_descriptor(name).ok_or_else(invalid)?;
-    if !desc.key_rule.is_valid(key.len()) {
-        return Err(invalid());
-    }
-    let algo = match desc.family {
-        CipherFamily::Aead(algo) => algo,
-        _ => return Err(invalid()),
-    };
     if matches!(algo, AeadAlgorithm::AesGcm)
         && let Some(output) = aes_gcm_ring_fast(key, iv, data, aad, tag)?
     {
@@ -3236,7 +3241,11 @@ fn aead_run(
     }
 }
 
-fn aead_cipher_valid(name: &str, key_len: usize, init: bool) -> Result<(), CipherFailure> {
+fn aead_cipher_valid(
+    name: &str,
+    key_len: usize,
+    init: bool,
+) -> Result<AeadAlgorithm, CipherFailure> {
     let unknown_line = if init { 116 } else { 218 };
     let non_aead_line = if init { 120 } else { 222 };
     let desc = lookup_cipher_descriptor(name)
@@ -3249,7 +3258,7 @@ fn aead_cipher_valid(name: &str, key_len: usize, init: bool) -> Result<(), Ciphe
         ));
     }
     match desc.family {
-        CipherFamily::Aead(_) => Ok(()),
+        CipherFamily::Aead(algo) => Ok(algo),
         _ => Err(aead_badarg(non_aead_line, 0, "Not aead cipher")),
     }
 }
@@ -3296,11 +3305,138 @@ fn return_aead<'call>(
     }
 }
 
+enum AeadAppendedOutput {
+    Bytes(Vec<u8>),
+    AuthenticationFailed,
+}
+
 struct AeadState {
-    name: String,
+    algo: AeadAlgorithm,
     key: Vec<u8>,
+    ring_key: Option<ring::aead::LessSafeKey>,
     tag_len: usize,
     encrypt: bool,
+}
+
+impl AeadState {
+    fn new(algo: AeadAlgorithm, key: Vec<u8>, tag_len: usize, encrypt: bool) -> Self {
+        let ring_key = if tag_len == 16 {
+            let ring_algo = match (algo, key.len()) {
+                (AeadAlgorithm::AesGcm, 16) => Some(&ring::aead::AES_128_GCM),
+                (AeadAlgorithm::AesGcm, 32) => Some(&ring::aead::AES_256_GCM),
+                (AeadAlgorithm::ChaCha20Poly1305, 32) => Some(&ring::aead::CHACHA20_POLY1305),
+                _ => None,
+            };
+            ring_algo
+                .and_then(|algorithm| ring::aead::UnboundKey::new(algorithm, &key).ok())
+                .map(ring::aead::LessSafeKey::new)
+        } else {
+            None
+        };
+        Self {
+            algo,
+            key,
+            ring_key,
+            tag_len,
+            encrypt,
+        }
+    }
+
+    #[inline]
+    fn ring_domain_ok(&self, payload_len: usize) -> bool {
+        match self.algo {
+            AeadAlgorithm::AesGcm => (payload_len as u64) <= (1u64 << 36) - 64,
+            AeadAlgorithm::ChaCha20Poly1305 => {
+                const {
+                    assert!(usize::BITS <= u64::BITS);
+                }
+                payload_len.div_ceil(64) < u32::MAX as usize
+            }
+            _ => false,
+        }
+    }
+
+    fn run_appended(
+        &self,
+        iv: &[u8],
+        data_bytes: &[u8],
+        aad: &[u8],
+        split: Option<usize>,
+    ) -> Result<AeadAppendedOutput, CipherFailure> {
+        if let Some(ring_key) = self.ring_key.as_ref()
+            && let Ok(nonce) = ring::aead::Nonce::try_assume_unique_for_key(iv)
+            && (aad.len() as u64) <= u64::MAX / 8
+        {
+            match split {
+                None if self.ring_domain_ok(data_bytes.len()) => {
+                    let total = data_bytes
+                        .len()
+                        .checked_add(16)
+                        .ok_or(CipherFailure::Allocation)?;
+                    let mut out = Vec::new();
+                    out.try_reserve_exact(total)
+                        .map_err(|_| CipherFailure::Allocation)?;
+                    out.extend_from_slice(data_bytes);
+                    if ring_key
+                        .seal_in_place_append_tag(nonce, ring::aead::Aad::from(aad), &mut out)
+                        .is_ok()
+                    {
+                        return Ok(AeadAppendedOutput::Bytes(out));
+                    }
+                }
+                Some(split) if self.ring_domain_ok(split) => {
+                    let (ciphertext, tag_bytes) = data_bytes.split_at(split);
+                    let mut plain = Vec::new();
+                    plain
+                        .try_reserve_exact(ciphertext.len())
+                        .map_err(|_| CipherFailure::Allocation)?;
+                    plain.extend_from_slice(ciphertext);
+                    let expected = ring::aead::Tag::try_from(tag_bytes)
+                        .expect("stateful ring fast path admits only 16-byte tags");
+                    return if ring_key
+                        .open_in_place_separate_tag(
+                            nonce,
+                            ring::aead::Aad::from(aad),
+                            expected,
+                            &mut plain,
+                            0..,
+                        )
+                        .is_ok()
+                    {
+                        Ok(AeadAppendedOutput::Bytes(plain))
+                    } else {
+                        Ok(AeadAppendedOutput::AuthenticationFailed)
+                    };
+                }
+                _ => {}
+            }
+        }
+        let (payload, tag) = match split {
+            None => (data_bytes, AeadTag::Length(self.tag_len)),
+            Some(split) => (&data_bytes[..split], AeadTag::Bytes(&data_bytes[split..])),
+        };
+        match aead_run_resolved(self.algo, &self.key, iv, payload, aad, &tag)? {
+            AeadOutput::Encrypted {
+                mut ciphertext,
+                tag,
+            } => {
+                ciphertext
+                    .try_reserve(tag.len())
+                    .map_err(|_| CipherFailure::Allocation)?;
+                ciphertext.extend(tag);
+                Ok(AeadAppendedOutput::Bytes(ciphertext))
+            }
+            AeadOutput::Plain(bytes) => Ok(AeadAppendedOutput::Bytes(bytes)),
+            AeadOutput::AuthenticationFailed => Ok(AeadAppendedOutput::AuthenticationFailed),
+        }
+    }
+}
+
+impl Drop for AeadState {
+    fn drop(&mut self) {
+        use p256::elliptic_curve::zeroize::Zeroize;
+        self.key.zeroize();
+    }
 }
 
 struct AeadStateResource {
@@ -3431,16 +3567,17 @@ pub fn bif_aead_cipher_nif_7_selected<'call>(
     {
         return raise(call, aead_badarg(215, 5, "binary too long"));
     }
-    if let Err(failure) = aead_cipher_valid(cipher.as_str(), key.len(), false) {
-        return raise(call, failure);
-    }
+    let algo = match aead_cipher_valid(cipher.as_str(), key.len(), false) {
+        Ok(algo) => algo,
+        Err(failure) => return raise(call, failure),
+    };
     match with_cipher_data_result(
         args,
         3,
         &data,
         |data_bytes| {
-            aead_run(
-                cipher.as_str(),
+            aead_run_resolved(
+                algo,
                 key.as_slice(),
                 iv.as_slice(),
                 data_bytes,
@@ -3492,16 +3629,12 @@ pub fn bif_aead_cipher_init_nif_4_selected<'call>(
     if tag_len > i32::MAX as usize || key.len() > i32::MAX as usize {
         return raise(call, aead_badarg(113, 1, "key or tag too long"));
     }
-    if let Err(failure) = aead_cipher_valid(cipher.as_str(), key.len(), true) {
-        return raise(call, failure);
-    }
-    let resource = AeadStateResource::new(AeadState {
-        name: cipher.as_str().to_owned(),
-        key,
-        tag_len,
-        encrypt,
-    })
-    .into_resource_ref();
+    let algo = match aead_cipher_valid(cipher.as_str(), key.len(), true) {
+        Ok(algo) => algo,
+        Err(failure) => return raise(call, failure),
+    };
+    let resource =
+        AeadStateResource::new(AeadState::new(algo, key, tag_len, encrypt)).into_resource_ref();
     match call.return_built(args, &[], move |builder| {
         let result = builder.resource_magic_reference(resource)?;
         builder.select(result)
@@ -3562,27 +3695,22 @@ pub fn bif_aead_cipher_nif_4_selected<'call>(
         };
         Some(split)
     };
-    match with_cipher_data_result(
+    let result = with_cipher_data_result(
         args,
         2,
         &data,
-        |data_bytes| {
-            let (payload, tag) = match split {
-                None => (data_bytes, AeadTag::Length(state.tag_len)),
-                Some(split) => (&data_bytes[..split], AeadTag::Bytes(&data_bytes[split..])),
-            };
-            aead_run(
-                &state.name,
-                &state.key,
-                iv.as_slice(),
-                payload,
-                aad.as_slice(),
-                &tag,
-            )
-        },
+        |data_bytes| state.run_appended(iv.as_slice(), data_bytes, aad.as_slice(), split),
         || aead_badarg(251, 2, "non-binary text"),
-    ) {
-        Ok(output) => return_aead(call, args, output, true),
+    );
+    drop(guard);
+    match result {
+        Ok(AeadAppendedOutput::Bytes(bytes)) => return_binary(call, args, bytes),
+        Ok(AeadAppendedOutput::AuthenticationFailed) => {
+            match call.return_atom(args, Atom::known("error")) {
+                Ok(outcome) => outcome,
+                Err(rejection) => raise_install(call, rejection),
+            }
+        }
         Err(failure) => raise(call, failure),
     }
 }
@@ -4230,8 +4358,85 @@ mod gcm_pipeline_tests {
 
     #[test]
     fn gctr_wraps_only_low_big_endian_word_for_every_aes_key_size() {
-        counter_wrap::<aes::Aes128>(&[0; 16]);
         counter_wrap::<aes::Aes192>(&[0; 24]);
+        counter_wrap::<aes::Aes128>(&[0; 16]);
         counter_wrap::<aes::Aes256>(&[0; 32]);
+    }
+
+    #[test]
+    fn preexpanded_aead_state_matches_one_shot_across_alternating_keys_and_ciphers() {
+        let aad = b"\x17\x03\x03\x00\x50";
+        let iv = [0x11_u8; 12];
+        let plain = b"tls-1.3-record-payload-without-cache-thrash-or-tag-realloc";
+
+        let aes128_enc = AeadState::new(AeadAlgorithm::AesGcm, vec![0x21; 16], 16, true);
+        let aes128_dec = AeadState::new(AeadAlgorithm::AesGcm, vec![0x21; 16], 16, false);
+        let aes256_enc = AeadState::new(AeadAlgorithm::AesGcm, vec![0x42; 32], 16, true);
+        let aes256_dec = AeadState::new(AeadAlgorithm::AesGcm, vec![0x42; 32], 16, false);
+        let chacha_enc = AeadState::new(AeadAlgorithm::ChaCha20Poly1305, vec![0x73; 32], 16, true);
+        let chacha_dec = AeadState::new(AeadAlgorithm::ChaCha20Poly1305, vec![0x73; 32], 16, false);
+        assert!(aes128_enc.ring_key.is_some());
+        assert!(aes256_enc.ring_key.is_some());
+        assert!(chacha_enc.ring_key.is_some());
+
+        for (name, key, enc, dec) in [
+            ("aes_128_gcm", &[0x21_u8; 16][..], &aes128_enc, &aes128_dec),
+            ("aes_256_gcm", &[0x42_u8; 32][..], &aes256_enc, &aes256_dec),
+            (
+                "chacha20_poly1305",
+                &[0x73_u8; 32][..],
+                &chacha_enc,
+                &chacha_dec,
+            ),
+        ] {
+            let AeadAppendedOutput::Bytes(sealed) =
+                enc.run_appended(&iv, plain, aad, None).unwrap()
+            else {
+                panic!("encrypt failed for {name}");
+            };
+            assert_eq!(sealed.len(), plain.len() + 16);
+            assert_eq!(sealed.capacity(), plain.len() + 16);
+
+            let AeadOutput::Encrypted {
+                mut ciphertext,
+                tag,
+            } = aead_run(name, key, &iv, plain, aad, &AeadTag::Length(16)).unwrap()
+            else {
+                panic!("one-shot encrypt failed for {name}");
+            };
+            ciphertext.extend_from_slice(&tag);
+            assert_eq!(sealed, ciphertext);
+
+            let split = sealed.len() - 16;
+            let AeadAppendedOutput::Bytes(opened) =
+                dec.run_appended(&iv, &sealed, aad, Some(split)).unwrap()
+            else {
+                panic!("decrypt failed for {name}");
+            };
+            assert_eq!(opened, plain);
+
+            let mut tampered = sealed;
+            *tampered.last_mut().unwrap() ^= 0x80;
+            assert!(matches!(
+                dec.run_appended(&iv, &tampered, aad, Some(split)).unwrap(),
+                AeadAppendedOutput::AuthenticationFailed
+            ));
+        }
+
+        // Non-12-byte GCM IV falls back cleanly to generic GHASH construction.
+        let long_iv = [0x55_u8; 16];
+        let AeadAppendedOutput::Bytes(long_sealed) =
+            aes256_enc.run_appended(&long_iv, plain, aad, None).unwrap()
+        else {
+            panic!("16-byte IV encrypt failed");
+        };
+        let split = long_sealed.len() - 16;
+        let AeadAppendedOutput::Bytes(long_opened) = aes256_dec
+            .run_appended(&long_iv, &long_sealed, aad, Some(split))
+            .unwrap()
+        else {
+            panic!("16-byte IV decrypt failed");
+        };
+        assert_eq!(long_opened, plain);
     }
 }
