@@ -1,25 +1,92 @@
 //! OTP 29 total term ordering (`<`, `=<`, `>`, `>=`) and exact/arithmetic equality
-//! (`=:=`, `==`) over `TurnRead<'_, '_>`:
+//! (`=:=`, `==`) over `TurnRead<'_, '_>` and `HeapMut<'_>` (including `TAG_OVERFLOW`):
 //! - Global type rank: `Number < Atom < Reference < Fun < Port < Pid < Tuple < Map < Nil < Cons < Bitstring`
 //! - Exact OTP 27+/29 `+0.0 =/= -0.0` (`=:=` & map-key order) vs `+0.0 == -0.0` (`==` & arithmetic order)
 //! - Lossless `Small` (`i61`) / `BigInt` (`HDR_BIG_INT`) <-> `f64` comparison without `2^53` rounding loss
+//! - Value-based `HDR_LOCAL_REF`, `HDR_CLOSURE` (`LocalFun < ExternalFun`, `M:F/A` & env), and `HDR_EXTERNAL_ID`
 //! - Bit-level MSB-first `HeapBin` / `RefcBin` / `SubBin` comparison (`<<1:3>> > <<1:4>>`)
-//! - Iterative explicit work-stack for arbitrarily deep lists, tuples, and maps (zero stack overflow)
+//! - Iterative explicit work-stack for arbitrarily deep lists, tuples, closures, and map keys/values (`0` recursion on singleton map chains)
 
 use core::cmp::Ordering;
+use core::hint::cold_path;
 
 use dreamvm_core_word::{
-    AtomTable, BrandWord, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_FLATMAP, HDR_FLOAT,
-    HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF, HDR_REFC_BIN, HDR_SUB_BIN,
-    HDR_SUBTAG_MASK, HDR_TUPLE, IMM_ATOM_TAG, IMM_BYTE_MASK, IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW,
-    RawWord, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_TUPLE,
+    AtomTable, CLOSURE_FLAG_EXT_FUN, EMPTY_TUPLE_RAW, HDR_BIG_INT, HDR_CLOSURE, HDR_EXTERNAL_ID,
+    HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_HEAP_BIN, HDR_KEY_TUPLE, HDR_LOCAL_REF,
+    HDR_REFC_BIN, HDR_SUB_BIN, HDR_SUBTAG_MASK, HDR_TUPLE, IMM_ATOM_TAG, IMM_BYTE_MASK,
+    IMM_PID_TAG, IMM_PORT_TAG, NIL_RAW, RawWord, TAG_BOXED, TAG_CONS, TAG_MASK, TAG_OVERFLOW,
+    TAG_TUPLE,
 };
 
 use crate::bigint::{cmp_bigint_f64, cmp_i64_f64_lossless, cmp_int_slices};
-use crate::region::TurnRead;
+use crate::region::{HeapMut, OffHeapBinTable, TurnRead};
 
 // ============================================================================
-// Public Entry Points & `--emit=asm` Codegen Probe
+// Internal Read-Source Trait (`TurnRead` Zero-Overhead + `HeapMut` `TAG_OVERFLOW`)
+// ============================================================================
+
+trait CompareSource<'a>: Copy {
+    fn ptr_tag(self, w: RawWord) -> Option<u64>;
+    fn object_tail(self, raw: RawWord, expected_ptr_tag: u64) -> Option<&'a [RawWord]>;
+    fn bins(self) -> &'a OffHeapBinTable;
+}
+
+impl<'a, 'turn> CompareSource<'a> for &'a TurnRead<'a, 'turn> {
+    #[inline(always)]
+    fn ptr_tag(self, w: RawWord) -> Option<u64> {
+        let t = w.0 & TAG_MASK;
+        if matches!(t, TAG_CONS | TAG_TUPLE | TAG_BOXED) {
+            Some(t)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn object_tail(self, raw: RawWord, expected_ptr_tag: u64) -> Option<&'a [RawWord]> {
+        if (raw.0 & TAG_MASK) != expected_ptr_tag {
+            return None;
+        }
+        self.space_slice(raw.0).get((raw.0 >> 5) as usize..)
+    }
+
+    #[inline(always)]
+    fn bins(self) -> &'a OffHeapBinTable {
+        TurnRead::bins(self)
+    }
+}
+
+impl<'a> CompareSource<'a> for &'a HeapMut<'_> {
+    #[inline(always)]
+    fn ptr_tag(self, w: RawWord) -> Option<u64> {
+        let t = w.0 & TAG_MASK;
+        if matches!(t, TAG_CONS | TAG_TUPLE | TAG_BOXED) {
+            Some(t)
+        } else if t == TAG_OVERFLOW {
+            let orig = (w.0 >> 3) & TAG_MASK;
+            if matches!(orig, TAG_CONS | TAG_TUPLE | TAG_BOXED) {
+                Some(orig)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn object_tail(self, raw: RawWord, expected_ptr_tag: u64) -> Option<&'a [RawWord]> {
+        HeapMut::object_tail(self, raw, expected_ptr_tag)
+    }
+
+    #[inline(always)]
+    fn bins(self) -> &'a OffHeapBinTable {
+        self.bins
+    }
+}
+
+// ============================================================================
+// Public Entry Points & `--emit=asm` Codegen Probes
 // ============================================================================
 
 /// Exact structural equality (`=:=`), preserving `1 =/= 1.0` and `+0.0 =/= -0.0` (OTP 27+/29).
@@ -31,7 +98,7 @@ pub fn beam_eq_exact(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
     if (a.0 & TAG_MASK) != (b.0 & TAG_MASK) || !a.is_direct_ptr() {
         return false;
     }
-    beam_eq_exact_slow(read, a, b)
+    beam_eq_exact_turn_slow(read, a, b)
 }
 
 /// Exported `--emit=asm` verification seam for `beam_eq_exact` fast-path codegen.
@@ -41,18 +108,40 @@ pub fn beam_eq_exact_probe(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bo
 }
 
 /// Arithmetic-coercing structural equality (`==`), where `1 == 1.0` and `+0.0 == -0.0`.
-#[inline]
+#[inline(always)]
 pub fn beam_eq_arith(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
-    beam_cmp(read, a, b, false) == Ordering::Equal
+    if a.0 == b.0 {
+        return true;
+    }
+    let ta = a.0 & TAG_MASK;
+    let tb = b.0 & TAG_MASK;
+    if (ta != TAG_BOXED && tb != TAG_BOXED) && (ta != tb || !a.is_direct_ptr()) {
+        return false;
+    }
+    beam_cmp_turn_slow(read, a, b, false, None) == Ordering::Equal
 }
 
 /// Total OTP 29 term comparison (`exact == true` for `=:=` / map-key order where
 /// `Integer < Float` and `-0.0 < +0.0`; `exact == false` for `<`, `=<`, `>`, `>=`, `==`).
+#[inline(always)]
 pub fn beam_cmp(read: TurnRead<'_, '_>, a: RawWord, b: RawWord, exact: bool) -> Ordering {
-    beam_cmp_core(&read, a, b, exact, None)
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        return (a.0 as i64).cmp(&(b.0 as i64));
+    }
+    if a.0 == b.0 {
+        return Ordering::Equal;
+    }
+    beam_cmp_turn_slow(read, a, b, exact, None)
+}
+
+/// Exported `--emit=asm` verification seam for `beam_cmp` immediate fast-path codegen.
+#[inline(never)]
+pub fn beam_cmp_probe(read: TurnRead<'_, '_>, a: RawWord, b: RawWord, exact: bool) -> Ordering {
+    beam_cmp(read, a, b, exact)
 }
 
 /// Total OTP 29 term comparison resolving atom indices via `resolve_atom` to UTF-8 order.
+#[inline]
 pub fn beam_cmp_with_atoms<'s>(
     read: TurnRead<'_, '_>,
     a: RawWord,
@@ -60,10 +149,17 @@ pub fn beam_cmp_with_atoms<'s>(
     exact: bool,
     resolve_atom: &dyn Fn(u32) -> &'s str,
 ) -> Ordering {
-    beam_cmp_core(&read, a, b, exact, Some(resolve_atom))
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        return (a.0 as i64).cmp(&(b.0 as i64));
+    }
+    if a.0 == b.0 {
+        return Ordering::Equal;
+    }
+    beam_cmp_turn_slow(read, a, b, exact, Some(resolve_atom))
 }
 
 /// Total OTP 29 term comparison resolving atoms via an optional `AtomTable`.
+#[inline]
 pub fn beam_cmp_with_atom_table(
     read: TurnRead<'_, '_>,
     atoms: Option<&AtomTable>,
@@ -71,22 +167,127 @@ pub fn beam_cmp_with_atom_table(
     b: RawWord,
     exact: bool,
 ) -> Ordering {
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        return (a.0 as i64).cmp(&(b.0 as i64));
+    }
+    if a.0 == b.0 {
+        return Ordering::Equal;
+    }
     match atoms {
         Some(tbl) => tbl.with_read_slice(|slice| {
             let resolver = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
-            beam_cmp_core(&read, a, b, exact, Some(&resolver))
+            beam_cmp_turn_slow(read, a, b, exact, Some(&resolver))
         }),
-        None => beam_cmp_core(&read, a, b, exact, None),
+        None => beam_cmp_turn_slow(read, a, b, exact, None),
     }
 }
 
+/// Exact structural equality (`=:=`) inside a BIF (`HeapMut`), seamlessly traversing
+/// `SPACE_YOUNG`, `SPACE_OLD`, `SPACE_LITERAL`, and spilled `TAG_OVERFLOW` objects.
+#[inline]
+pub fn beam_eq_exact_in_heap(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool {
+    if a.0 == b.0 {
+        return true;
+    }
+    if heap.ptr_tag(a).is_none() || heap.ptr_tag(a) != heap.ptr_tag(b) {
+        return false;
+    }
+    beam_eq_exact_heap_slow(heap, a, b)
+}
+
+/// Arithmetic-coercing structural equality (`==`) inside a BIF (`HeapMut`), including `TAG_OVERFLOW`.
+#[inline]
+pub fn beam_eq_arith_in_heap(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool {
+    beam_cmp_in_heap(heap, a, b, false) == Ordering::Equal
+}
+
+/// Total OTP 29 term comparison inside a BIF (`HeapMut`), including `TAG_OVERFLOW` objects.
+#[inline]
+pub fn beam_cmp_in_heap(heap: &HeapMut<'_>, a: RawWord, b: RawWord, exact: bool) -> Ordering {
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        return (a.0 as i64).cmp(&(b.0 as i64));
+    }
+    if a.0 == b.0 {
+        return Ordering::Equal;
+    }
+    beam_cmp_heap_slow(heap, a, b, exact, None)
+}
+
+/// Total OTP 29 term comparison inside a BIF (`HeapMut`) with optional `AtomTable` UTF-8 resolution.
+#[inline]
+pub fn beam_cmp_in_heap_with_atom_table(
+    heap: &HeapMut<'_>,
+    atoms: Option<&AtomTable>,
+    a: RawWord,
+    b: RawWord,
+    exact: bool,
+) -> Ordering {
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        return (a.0 as i64).cmp(&(b.0 as i64));
+    }
+    if a.0 == b.0 {
+        return Ordering::Equal;
+    }
+    match atoms {
+        Some(tbl) => tbl.with_read_slice(|slice| {
+            let resolver = |id: u32| slice.get(id as usize).map(String::as_str).unwrap_or("");
+            beam_cmp_heap_slow(heap, a, b, exact, Some(&resolver))
+        }),
+        None => beam_cmp_heap_slow(heap, a, b, exact, None),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn beam_eq_exact_turn_slow(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
+    cold_path();
+    beam_eq_exact_generic(&read, a, b)
+}
+
+#[cold]
+#[inline(never)]
+fn beam_eq_exact_heap_slow(heap: &HeapMut<'_>, a: RawWord, b: RawWord) -> bool {
+    cold_path();
+    beam_eq_exact_generic(heap, a, b)
+}
+
+#[cold]
+#[inline(never)]
+fn beam_cmp_turn_slow<'s>(
+    read: TurnRead<'_, '_>,
+    a: RawWord,
+    b: RawWord,
+    exact: bool,
+    resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
+) -> Ordering {
+    cold_path();
+    beam_cmp_generic(&read, a, b, exact, resolve_atom)
+}
+
+#[cold]
+#[inline(never)]
+fn beam_cmp_heap_slow<'s>(
+    heap: &HeapMut<'_>,
+    a: RawWord,
+    b: RawWord,
+    exact: bool,
+    resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
+) -> Ordering {
+    cold_path();
+    beam_cmp_generic(heap, a, b, exact, resolve_atom)
+}
+
 // ============================================================================
-// Iterative `beam_eq_exact_slow` (Zero Recursion Stack Overflow)
+// Iterative `beam_eq_exact_generic` (Zero Recursion Stack Overflow)
 // ============================================================================
 
-#[inline(never)]
-#[cold]
-fn beam_eq_exact_slow(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
+#[inline(always)]
+fn read_cons<'a, S: CompareSource<'a>>(src: S, w: RawWord) -> Option<(RawWord, RawWord)> {
+    let pair = src.object_tail(w, TAG_CONS)?.get(..2)?;
+    Some((pair[0], pair[1]))
+}
+
+fn beam_eq_exact_generic<'a, S: CompareSource<'a>>(src: S, a: RawWord, b: RawWord) -> bool {
     let mut stack: Vec<(RawWord, RawWord)> = Vec::new();
     let mut cur_a = a;
     let mut cur_b = b;
@@ -102,26 +303,29 @@ fn beam_eq_exact_slow(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
                 None => return true,
             }
         }
-        if (cur_a.0 & TAG_MASK) != (cur_b.0 & TAG_MASK) || !cur_a.is_direct_ptr() {
+        let (Some(pta), Some(ptb)) = (src.ptr_tag(cur_a), src.ptr_tag(cur_b)) else {
+            return false;
+        };
+        if pta != ptb {
             return false;
         }
 
-        match cur_a.tag() {
+        match pta {
             TAG_CONS => {
                 // Fast linear walk down list tails without growing `stack` for flat lists.
                 loop {
-                    let (Some((ha, ta)), Some((hb, tb))) = (
-                        read.as_cons(BrandWord::from_raw_unchecked_brand(cur_a)),
-                        read.as_cons(BrandWord::from_raw_unchecked_brand(cur_b)),
-                    ) else {
+                    let (Some((ha, ta)), Some((hb, tb))) =
+                        (read_cons(src, cur_a), read_cons(src, cur_b))
+                    else {
                         return false;
                     };
-                    let (ha, ta, hb, tb) = (ha.raw(), ta.raw(), hb.raw(), tb.raw());
                     if ha.0 == hb.0 {
                         if ta.0 == tb.0 {
+                            cur_a = ta;
+                            cur_b = tb;
                             break;
                         }
-                        if ta.tag() == TAG_CONS && tb.tag() == TAG_CONS {
+                        if src.ptr_tag(ta) == Some(TAG_CONS) && src.ptr_tag(tb) == Some(TAG_CONS) {
                             cur_a = ta;
                             cur_b = tb;
                             continue;
@@ -137,36 +341,32 @@ fn beam_eq_exact_slow(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
                     cur_b = hb;
                     break;
                 }
-                if cur_a.0 == cur_b.0 {
-                    continue;
-                }
-                // Fall into next iteration with `(cur_a, cur_b)` set.
                 continue;
             }
             TAG_TUPLE => {
-                let sa = read.space_slice(cur_a.0);
-                let sb = read.space_slice(cur_b.0);
-                let (ia, ib) = (cur_a.ptr_index(), cur_b.ptr_index());
-                let (Some(&ha), Some(&hb)) = (sa.get(ia), sb.get(ib)) else {
+                let (Some(ta), Some(tb)) = (
+                    src.object_tail(cur_a, TAG_TUPLE),
+                    src.object_tail(cur_b, TAG_TUPLE),
+                ) else {
+                    return false;
+                };
+                let (Some(&ha), Some(&hb)) = (ta.first(), tb.first()) else {
                     return false;
                 };
                 if (ha.0 & HDR_SUBTAG_MASK) != HDR_TUPLE || ha != hb {
                     return false;
                 }
                 let arity = RawWord::header_payload(ha.0);
-                let (Some(ea), Some(eb)) = (
-                    sa.get(ia + 1..ia + 1 + arity),
-                    sb.get(ib + 1..ib + 1 + arity),
-                ) else {
+                let (Some(ea), Some(eb)) = (ta.get(1..1 + arity), tb.get(1..1 + arity)) else {
                     return false;
                 };
                 let mut first_diff: Option<(RawWord, RawWord)> = None;
-                for i in (0..arity).rev() {
-                    if ea[i].0 != eb[i].0 {
+                for (&xa, &xb) in ea.iter().zip(eb.iter()).rev() {
+                    if xa.0 != xb.0 {
                         if let Some(prev) = first_diff {
                             stack.push(prev);
                         }
-                        first_diff = Some((ea[i], eb[i]));
+                        first_diff = Some((xa, xb));
                     }
                 }
                 match first_diff {
@@ -186,11 +386,14 @@ fn beam_eq_exact_slow(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
                 }
             }
             _ => {
-                // Both are `TAG_BOXED`.
-                let sa = read.space_slice(cur_a.0);
-                let sb = read.space_slice(cur_b.0);
-                let (ia, ib) = (cur_a.ptr_index(), cur_b.ptr_index());
-                let (Some(&ha), Some(&hb)) = (sa.get(ia), sb.get(ib)) else {
+                // Both have effective pointer tag `TAG_BOXED`.
+                let (Some(ta), Some(tb)) = (
+                    src.object_tail(cur_a, TAG_BOXED),
+                    src.object_tail(cur_b, TAG_BOXED),
+                ) else {
+                    return false;
+                };
+                let (Some(&ha), Some(&hb)) = (ta.first(), tb.first()) else {
                     return false;
                 };
                 let sub_a = ha.0 & HDR_SUBTAG_MASK;
@@ -198,7 +401,7 @@ fn beam_eq_exact_slow(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
 
                 match (sub_a, sub_b) {
                     (HDR_FLOAT, HDR_FLOAT) => {
-                        let (Some(&ba), Some(&bb)) = (sa.get(ia + 1), sb.get(ib + 1)) else {
+                        let (Some(&ba), Some(&bb)) = (ta.get(1), tb.get(1)) else {
                             return false;
                         };
                         if ba.0 != bb.0 {
@@ -210,9 +413,7 @@ fn beam_eq_exact_slow(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
                             return false;
                         }
                         let len = RawWord::header_payload(ha.0);
-                        let (Some(la), Some(lb)) =
-                            (sa.get(ia + 1..ia + 1 + len), sb.get(ib + 1..ib + 1 + len))
-                        else {
+                        let (Some(la), Some(lb)) = (ta.get(1..1 + len), tb.get(1..1 + len)) else {
                             return false;
                         };
                         if la != lb {
@@ -223,10 +424,9 @@ fn beam_eq_exact_slow(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
                         HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN,
                         HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN,
                     ) => {
-                        let (Some(ba), Some(bb)) = (
-                            extract_bitstring(&read, cur_a),
-                            extract_bitstring(&read, cur_b),
-                        ) else {
+                        let (Some(ba), Some(bb)) =
+                            (extract_bitstring(src, cur_a), extract_bitstring(src, cur_b))
+                        else {
                             return false;
                         };
                         if !ba.eq_exact(&bb) {
@@ -234,22 +434,26 @@ fn beam_eq_exact_slow(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
                         }
                     }
                     (HDR_FLATMAP | HDR_HAMT_NODE, HDR_FLATMAP | HDR_HAMT_NODE) => {
-                        let mut pa = collect_map_pairs(&read, cur_a);
-                        let mut pb = collect_map_pairs(&read, cur_b);
+                        let mut pa = collect_map_pairs(src, cur_a);
+                        let mut pb = collect_map_pairs(src, cur_b);
                         if pa.len() != pb.len() {
                             return false;
                         }
                         if !pa.is_empty() {
-                            pa.sort_by(|(ka, _), (kb, _)| {
-                                beam_cmp_core(&read, *ka, *kb, true, None)
-                            });
-                            pb.sort_by(|(ka, _), (kb, _)| {
-                                beam_cmp_core(&read, *ka, *kb, true, None)
-                            });
-                            for ((ka, va), (kb, vb)) in pa.into_iter().zip(pb).rev() {
+                            if pa.len() > 1 {
+                                pa.sort_by(|(ka, _), (kb, _)| {
+                                    beam_cmp_generic(src, *ka, *kb, true, None)
+                                });
+                                pb.sort_by(|(ka, _), (kb, _)| {
+                                    beam_cmp_generic(src, *ka, *kb, true, None)
+                                });
+                            }
+                            for (&(_, va), &(_, vb)) in pa.iter().zip(pb.iter()).rev() {
                                 if va.0 != vb.0 {
                                     stack.push((va, vb));
                                 }
+                            }
+                            for (&(ka, _), &(kb, _)) in pa.iter().zip(pb.iter()).rev() {
                                 if ka.0 != kb.0 {
                                     stack.push((ka, kb));
                                 }
@@ -257,22 +461,26 @@ fn beam_eq_exact_slow(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
                         }
                     }
                     (HDR_CLOSURE, HDR_CLOSURE) => {
-                        if ha.0 != hb.0 || sa.get(ia + 1) != sb.get(ib + 1) {
+                        if ha.0 != hb.0 || ta.get(1) != tb.get(1) {
                             return false;
                         }
                         let len = RawWord::header_payload(ha.0);
-                        for k in (0..len).rev() {
-                            let (Some(&ea), Some(&eb)) = (sa.get(ia + 2 + k), sb.get(ib + 2 + k))
-                            else {
-                                return false;
-                            };
-                            if ea.0 != eb.0 {
-                                stack.push((ea, eb));
+                        let (Some(ea), Some(eb)) = (ta.get(2..2 + len), tb.get(2..2 + len)) else {
+                            return false;
+                        };
+                        for (&xa, &xb) in ea.iter().zip(eb.iter()).rev() {
+                            if xa.0 != xb.0 {
+                                stack.push((xa, xb));
                             }
                         }
                     }
                     (HDR_LOCAL_REF, HDR_LOCAL_REF) => {
-                        if sa.get(ia + 1) != sb.get(ib + 1) {
+                        if ta.get(1) != tb.get(1) {
+                            return false;
+                        }
+                    }
+                    (HDR_EXTERNAL_ID, HDR_EXTERNAL_ID) => {
+                        if ha.0 != hb.0 || ta.get(1) != tb.get(1) {
                             return false;
                         }
                     }
@@ -292,11 +500,22 @@ fn beam_eq_exact_slow(read: TurnRead<'_, '_>, a: RawWord, b: RawWord) -> bool {
 }
 
 // ============================================================================
-// Iterative `beam_cmp_core` (Exact OTP 29 Total & Arithmetic Term Ordering)
+// Iterative `beam_cmp_generic` (Exact OTP 29 Total & Arithmetic Term Ordering)
 // ============================================================================
 
-fn beam_cmp_core<'s>(
-    read: &TurnRead<'_, '_>,
+#[inline]
+fn cmp_atom_ids<'s>(ia: u32, ib: u32, resolve_atom: Option<&dyn Fn(u32) -> &'s str>) -> Ordering {
+    if ia == ib {
+        return Ordering::Equal;
+    }
+    match resolve_atom {
+        Some(res) => res(ia).cmp(res(ib)).then_with(|| ia.cmp(&ib)),
+        None => ia.cmp(&ib),
+    }
+}
+
+fn beam_cmp_generic<'a, 's, S: CompareSource<'a>>(
+    src: S,
     a: RawWord,
     b: RawWord,
     exact: bool,
@@ -320,27 +539,37 @@ fn beam_cmp_core<'s>(
             }
         }
 
-        let ra = term_order_rank(read, cur_a);
-        let rb = term_order_rank(read, cur_b);
+        let ra = term_order_rank(src, cur_a);
+        let rb = term_order_rank(src, cur_b);
         if ra != rb {
             return ra.cmp(&rb);
         }
 
         let step_ord = match ra {
             // 0: Number (`Small` | `BigInt` | `Float`)
-            0 => cmp_numbers(read, cur_a, cur_b, cur_exact),
+            0 => cmp_numbers(src, cur_a, cur_b, cur_exact),
             // 1: Atom (UTF-8 codepoint order when resolver is supplied)
             1 => {
                 let ia = cur_a.as_atom().unwrap_or(0);
                 let ib = cur_b.as_atom().unwrap_or(0);
-                if let Some(res) = resolve_atom {
-                    res(ia).cmp(res(ib))
-                } else {
-                    ia.cmp(&ib)
-                }
+                cmp_atom_ids(ia, ib, resolve_atom)
             }
-            // 2..=5: Reference, Fun, Port, Pid
-            2..=5 => cur_a.0.cmp(&cur_b.0),
+            // 2: Reference (`HDR_LOCAL_REF` < `HDR_EXTERNAL_ID(ExtRef)`)
+            2 => cmp_references(src, cur_a, cur_b),
+            // 3: Fun (`HDR_CLOSURE`: `LocalFun < ExternalFun`, `M:F/A` or `(mod, lam_idx, env)`)
+            3 => match cmp_closures_head(src, cur_a, cur_b, resolve_atom) {
+                ClosureCmp::Done(ord) => ord,
+                ClosureCmp::PushEnv(ea, eb) => {
+                    for (&xa, &xb) in ea.iter().zip(eb.iter()).rev() {
+                        if xa.0 != xb.0 {
+                            stack.push((xa, xb, cur_exact));
+                        }
+                    }
+                    Ordering::Equal
+                }
+            },
+            // 4..=5: Port (`IMM_PORT_TAG` / `ExtPort`), Pid (`IMM_PID_TAG` / `ExtPid`)
+            4 | 5 => cmp_port_or_pid(src, cur_a, cur_b),
             // 6: Tuple (arity first, then elements 0..arity)
             6 => {
                 if cur_a.0 == EMPTY_TUPLE_RAW {
@@ -348,71 +577,68 @@ fn beam_cmp_core<'s>(
                 } else if cur_b.0 == EMPTY_TUPLE_RAW {
                     Ordering::Greater
                 } else {
-                    let sa = read.space_slice(cur_a.0);
-                    let sb = read.space_slice(cur_b.0);
-                    let (ia, ib) = (cur_a.ptr_index(), cur_b.ptr_index());
-                    let aa = sa.get(ia).map_or(0, |h| RawWord::header_payload(h.0));
-                    let ab = sb.get(ib).map_or(0, |h| RawWord::header_payload(h.0));
+                    let (Some(ta), Some(tb)) = (
+                        src.object_tail(cur_a, TAG_TUPLE),
+                        src.object_tail(cur_b, TAG_TUPLE),
+                    ) else {
+                        return cur_a.0.cmp(&cur_b.0);
+                    };
+                    let aa = ta.first().map_or(0, |h| RawWord::header_payload(h.0));
+                    let ab = tb.first().map_or(0, |h| RawWord::header_payload(h.0));
                     if aa != ab {
                         aa.cmp(&ab)
                     } else if aa == 0 {
                         Ordering::Equal
                     } else {
-                        let (Some(ea), Some(eb)) =
-                            (sa.get(ia + 1..ia + 1 + aa), sb.get(ib + 1..ib + 1 + ab))
-                        else {
+                        let (Some(ea), Some(eb)) = (ta.get(1..1 + aa), tb.get(1..1 + ab)) else {
                             return cur_a.0.cmp(&cur_b.0);
                         };
-                        for k in (1..aa).rev() {
-                            if ea[k].0 != eb[k].0 {
-                                stack.push((ea[k], eb[k], cur_exact));
+                        if let (Some((&ea0, ea_rest)), Some((&eb0, eb_rest))) =
+                            (ea.split_first(), eb.split_first())
+                        {
+                            for (&xa, &xb) in ea_rest.iter().zip(eb_rest.iter()).rev() {
+                                if xa.0 != xb.0 {
+                                    stack.push((xa, xb, cur_exact));
+                                }
                             }
+                            cur_a = ea0;
+                            cur_b = eb0;
+                            continue;
                         }
-                        cur_a = ea[0];
-                        cur_b = eb[0];
-                        continue;
+                        Ordering::Equal
                     }
                 }
             }
             // 7: Map (size first, then keys in `exact == true` map-key order, then values in `cur_exact`)
             7 => {
-                let mut pa = collect_map_pairs(read, cur_a);
-                let mut pb = collect_map_pairs(read, cur_b);
+                let mut pa = collect_map_pairs(src, cur_a);
+                let mut pb = collect_map_pairs(src, cur_b);
                 if pa.len() != pb.len() {
                     pa.len().cmp(&pb.len())
                 } else if pa.is_empty() {
                     Ordering::Equal
                 } else {
-                    pa.sort_by(|(ka, _), (kb, _)| {
-                        beam_cmp_core(read, *ka, *kb, true, resolve_atom)
-                    });
-                    pb.sort_by(|(ka, _), (kb, _)| {
-                        beam_cmp_core(read, *ka, *kb, true, resolve_atom)
-                    });
-                    let mut key_ord = Ordering::Equal;
-                    for ((ka, _), (kb, _)) in pa.iter().zip(pb.iter()) {
+                    if pa.len() > 1 {
+                        pa.sort_by(|(ka, _), (kb, _)| {
+                            beam_cmp_generic(src, *ka, *kb, true, resolve_atom)
+                        });
+                        pb.sort_by(|(ka, _), (kb, _)| {
+                            beam_cmp_generic(src, *ka, *kb, true, resolve_atom)
+                        });
+                    }
+                    // Push values (bottom) then keys with `exact = true` (top) onto the explicit
+                    // work-stack so singleton/nested map-key chains execute in `O(1)` stack space!
+                    for (&(_, va), &(_, vb)) in pa.iter().zip(pb.iter()).rev() {
+                        if va.0 != vb.0 {
+                            stack.push((va, vb, cur_exact));
+                        }
+                    }
+                    for (&(ka, _), &(kb, _)) in pa.iter().zip(pb.iter()).rev() {
                         if ka.0 != kb.0 {
-                            let c = beam_cmp_core(read, *ka, *kb, true, resolve_atom);
-                            if c != Ordering::Equal {
-                                key_ord = c;
-                                break;
-                            }
+                            stack.push((ka, kb, true));
                         }
                     }
-                    if key_ord != Ordering::Equal {
-                        key_ord
-                    } else {
-                        for i in (1..pa.len()).rev() {
-                            let va = pa[i].1;
-                            let vb = pb[i].1;
-                            if va.0 != vb.0 {
-                                stack.push((va, vb, cur_exact));
-                            }
-                        }
-                        cur_a = pa[0].1;
-                        cur_b = pb[0].1;
-                        continue;
-                    }
+                    Ordering::Equal
                 }
             }
             // 8: Nil
@@ -422,17 +648,14 @@ fn beam_cmp_core<'s>(
                 let mut ca = cur_a;
                 let mut cb = cur_b;
                 let mut stepped_pair = false;
-                while ca.tag() == TAG_CONS && cb.tag() == TAG_CONS {
+                while src.ptr_tag(ca) == Some(TAG_CONS) && src.ptr_tag(cb) == Some(TAG_CONS) {
                     if ca.0 == cb.0 {
                         break;
                     }
-                    let (Some((ha, ta)), Some((hb, tb))) = (
-                        read.as_cons(BrandWord::from_raw_unchecked_brand(ca)),
-                        read.as_cons(BrandWord::from_raw_unchecked_brand(cb)),
-                    ) else {
+                    let (Some((ha, ta)), Some((hb, tb))) = (read_cons(src, ca), read_cons(src, cb))
+                    else {
                         break;
                     };
-                    let (ha, ta, hb, tb) = (ha.raw(), ta.raw(), hb.raw(), tb.raw());
                     if ha.0 == hb.0 {
                         ca = ta;
                         cb = tb;
@@ -458,10 +681,9 @@ fn beam_cmp_core<'s>(
             }
             // 10: Bitstring / Binary (`HeapBin` / `RefcBin` / `SubBin`)
             10 => {
-                if let (Some(ba), Some(bb)) = (
-                    extract_bitstring(read, cur_a),
-                    extract_bitstring(read, cur_b),
-                ) {
+                if let (Some(ba), Some(bb)) =
+                    (extract_bitstring(src, cur_a), extract_bitstring(src, cur_b))
+                {
                     ba.cmp(&bb)
                 } else {
                     cur_a.0.cmp(&cur_b.0)
@@ -484,21 +706,128 @@ fn beam_cmp_core<'s>(
     }
 }
 
+enum ClosureCmp<'a> {
+    Done(Ordering),
+    PushEnv(&'a [RawWord], &'a [RawWord]),
+}
+
+#[inline]
+fn cmp_references<'a, S: CompareSource<'a>>(src: S, a: RawWord, b: RawWord) -> Ordering {
+    let (Some(ta), Some(tb)) = (src.object_tail(a, TAG_BOXED), src.object_tail(b, TAG_BOXED))
+    else {
+        return a.0.cmp(&b.0);
+    };
+    let (Some(&ha), Some(&hb)) = (ta.first(), tb.first()) else {
+        return a.0.cmp(&b.0);
+    };
+    let sub_a = ha.0 & HDR_SUBTAG_MASK;
+    let sub_b = hb.0 & HDR_SUBTAG_MASK;
+    match (sub_a, sub_b) {
+        (HDR_LOCAL_REF, HDR_LOCAL_REF) => {
+            let id_a = ta.get(1).map_or(0, |w| w.0);
+            let id_b = tb.get(1).map_or(0, |w| w.0);
+            id_a.cmp(&id_b)
+        }
+        (HDR_LOCAL_REF, _) => Ordering::Less,
+        (_, HDR_LOCAL_REF) => Ordering::Greater,
+        _ => ha.0.cmp(&hb.0).then_with(|| {
+            ta.get(1)
+                .map_or(0, |w| w.0)
+                .cmp(&tb.get(1).map_or(0, |w| w.0))
+        }),
+    }
+}
+
+#[inline]
+fn cmp_port_or_pid<'a, S: CompareSource<'a>>(src: S, a: RawWord, b: RawWord) -> Ordering {
+    match (src.ptr_tag(a), src.ptr_tag(b)) {
+        (None, None) => a.0.cmp(&b.0),
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(_), Some(_)) => {
+            let (Some(ta), Some(tb)) =
+                (src.object_tail(a, TAG_BOXED), src.object_tail(b, TAG_BOXED))
+            else {
+                return a.0.cmp(&b.0);
+            };
+            let ha = ta.first().map_or(0, |w| w.0);
+            let hb = tb.first().map_or(0, |w| w.0);
+            ha.cmp(&hb).then_with(|| {
+                ta.get(1)
+                    .map_or(0, |w| w.0)
+                    .cmp(&tb.get(1).map_or(0, |w| w.0))
+            })
+        }
+    }
+}
+
+#[inline]
+fn cmp_closures_head<'a, 's, S: CompareSource<'a>>(
+    src: S,
+    a: RawWord,
+    b: RawWord,
+    resolve_atom: Option<&dyn Fn(u32) -> &'s str>,
+) -> ClosureCmp<'a> {
+    let (Some(ta), Some(tb)) = (src.object_tail(a, TAG_BOXED), src.object_tail(b, TAG_BOXED))
+    else {
+        return ClosureCmp::Done(a.0.cmp(&b.0));
+    };
+    let (Some(&ha), Some(&hb)) = (ta.first(), tb.first()) else {
+        return ClosureCmp::Done(a.0.cmp(&b.0));
+    };
+    let ext_a = (((ha.0 >> 7) as u8) & CLOSURE_FLAG_EXT_FUN) != 0;
+    let ext_b = (((hb.0 >> 7) as u8) & CLOSURE_FLAG_EXT_FUN) != 0;
+    if ext_a != ext_b {
+        // OTP 29: `LocalFun < ExternalFun`.
+        return ClosureCmp::Done(ext_a.cmp(&ext_b));
+    }
+    let packed_a = ta.get(1).map_or(0, |w| w.0);
+    let packed_b = tb.get(1).map_or(0, |w| w.0);
+    if ext_a {
+        // ExternalFun (`fun Mod:Fun/Arity`): `(mod_atom << 32) | fun_atom`, `tail[2] = Small(arity)`.
+        let mod_a = (packed_a >> 32) as u32;
+        let fun_a = packed_a as u32;
+        let arity_a = ta.get(2).and_then(|w| w.as_small()).unwrap_or(0);
+        let mod_b = (packed_b >> 32) as u32;
+        let fun_b = packed_b as u32;
+        let arity_b = tb.get(2).and_then(|w| w.as_small()).unwrap_or(0);
+        let ord = cmp_atom_ids(mod_a, mod_b, resolve_atom)
+            .then_with(|| cmp_atom_ids(fun_a, fun_b, resolve_atom))
+            .then_with(|| arity_a.cmp(&arity_b));
+        return ClosureCmp::Done(ord);
+    }
+
+    // LocalFun: `(lam_idx << 32) | def_mod_atom`, `payload = env_len`, `tail[2..2+env_len]`.
+    let mod_a = packed_a as u32;
+    let lam_a = (packed_a >> 32) as u32;
+    let len_a = RawWord::header_payload(ha.0);
+    let mod_b = packed_b as u32;
+    let lam_b = (packed_b >> 32) as u32;
+    let len_b = RawWord::header_payload(hb.0);
+    let ord = cmp_atom_ids(mod_a, mod_b, resolve_atom)
+        .then_with(|| lam_a.cmp(&lam_b))
+        .then_with(|| len_a.cmp(&len_b));
+    if ord != Ordering::Equal || len_a == 0 {
+        return ClosureCmp::Done(ord);
+    }
+    let (Some(ea), Some(eb)) = (ta.get(2..2 + len_a), tb.get(2..2 + len_b)) else {
+        return ClosureCmp::Done(a.0.cmp(&b.0));
+    };
+    ClosureCmp::PushEnv(ea, eb)
+}
+
 /// Global Erlang type rank:
 /// `Number(0) < Atom(1) < Reference(2) < Fun(3) < Port(4) < Pid(5) < Tuple(6) < Map(7) < Nil(8) < Cons(9) < Bitstring(10)`.
 #[inline]
-fn term_order_rank(read: &TurnRead<'_, '_>, w: RawWord) -> u8 {
+fn term_order_rank<'a, S: CompareSource<'a>>(src: S, w: RawWord) -> u8 {
     if w.as_small().is_some() {
         return 0;
     }
     if w.0 == NIL_RAW {
         return 8;
     }
-    if w.0 == EMPTY_TUPLE_RAW || w.tag() == TAG_TUPLE {
+    if w.0 == EMPTY_TUPLE_RAW {
         return 6;
-    }
-    if w.tag() == TAG_CONS {
-        return 9;
     }
     match w.0 & IMM_BYTE_MASK {
         IMM_ATOM_TAG => return 1,
@@ -506,19 +835,31 @@ fn term_order_rank(read: &TurnRead<'_, '_>, w: RawWord) -> u8 {
         IMM_PID_TAG => return 5,
         _ => {}
     }
-    if w.tag() == TAG_BOXED
-        && let Some(hdr) = read.space_slice(w.0).get(w.ptr_index())
-    {
-        return match hdr.0 & HDR_SUBTAG_MASK {
-            HDR_BIG_INT | HDR_FLOAT => 0,
-            HDR_LOCAL_REF => 2,
-            HDR_CLOSURE => 3,
-            HDR_FLATMAP | HDR_HAMT_NODE => 7,
-            HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => 10,
-            _ => 11,
-        };
+    match src.ptr_tag(w) {
+        Some(TAG_TUPLE) => 6,
+        Some(TAG_CONS) => 9,
+        Some(TAG_BOXED) => {
+            if let Some(hdr) = src.object_tail(w, TAG_BOXED).and_then(|s| s.first()) {
+                match hdr.0 & HDR_SUBTAG_MASK {
+                    HDR_BIG_INT | HDR_FLOAT => 0,
+                    HDR_LOCAL_REF => 2,
+                    HDR_CLOSURE => 3,
+                    HDR_FLATMAP | HDR_HAMT_NODE => 7,
+                    HDR_HEAP_BIN | HDR_REFC_BIN | HDR_SUB_BIN => 10,
+                    HDR_EXTERNAL_ID => match (hdr.0 >> 7) & 0b11 {
+                        0 => 5, // ExtPid
+                        1 => 4, // ExtPort
+                        2 => 2, // ExtRef
+                        _ => 11,
+                    },
+                    _ => 11,
+                }
+            } else {
+                11
+            }
+        }
+        _ => 11,
     }
-    11
 }
 
 // ============================================================================
@@ -533,14 +874,11 @@ enum NumRef<'a> {
 }
 
 #[inline]
-fn as_num<'a>(read: &'a TurnRead<'a, '_>, w: RawWord) -> Option<NumRef<'a>> {
+fn as_num<'a, S: CompareSource<'a>>(src: S, w: RawWord) -> Option<NumRef<'a>> {
     if let Some(i) = w.as_small() {
         return Some(NumRef::Small(i));
     }
-    if w.tag() != TAG_BOXED {
-        return None;
-    }
-    let tail = read.space_slice(w.0).get(w.ptr_index()..)?;
+    let tail = src.object_tail(w, TAG_BOXED)?;
     let hdr = tail.first()?.0;
     match hdr & HDR_SUBTAG_MASK {
         HDR_FLOAT => Some(NumRef::Float(f64::from_bits(tail.get(1)?.0))),
@@ -557,8 +895,8 @@ fn as_num<'a>(read: &'a TurnRead<'a, '_>, w: RawWord) -> Option<NumRef<'a>> {
 }
 
 #[inline]
-fn cmp_numbers(read: &TurnRead<'_, '_>, a: RawWord, b: RawWord, exact: bool) -> Ordering {
-    let (Some(na), Some(nb)) = (as_num(read, a), as_num(read, b)) else {
+fn cmp_numbers<'a, S: CompareSource<'a>>(src: S, a: RawWord, b: RawWord, exact: bool) -> Ordering {
+    let (Some(na), Some(nb)) = (as_num(src, a), as_num(src, b)) else {
         return a.0.cmp(&b.0);
     };
     match (na, nb) {
@@ -660,10 +998,14 @@ impl<'a> BitSlice<'a> {
             let common_bytes = common_bits >> 3;
             match (self.backing, other.backing) {
                 (BitBacking::RefcBin(sa), BitBacking::RefcBin(sb)) => {
-                    let ord =
-                        sa[base_a..base_a + common_bytes].cmp(&sb[base_b..base_b + common_bytes]);
-                    if ord != Ordering::Equal {
-                        return ord;
+                    if let (Some(wa), Some(wb)) = (
+                        sa.get(base_a..base_a + common_bytes),
+                        sb.get(base_b..base_b + common_bytes),
+                    ) {
+                        let ord = wa.cmp(wb);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
                     }
                 }
                 _ => {
@@ -705,41 +1047,43 @@ impl<'a> BitSlice<'a> {
     }
 }
 
-fn extract_bitstring<'a>(read: &'a TurnRead<'a, '_>, w: RawWord) -> Option<BitSlice<'a>> {
-    if w.tag() != TAG_BOXED {
-        return None;
-    }
-    let tail = read.space_slice(w.0).get(w.ptr_index()..)?;
+fn extract_bitstring<'a, S: CompareSource<'a>>(src: S, w: RawWord) -> Option<BitSlice<'a>> {
+    let tail = src.object_tail(w, TAG_BOXED)?;
     let hdr = tail.first()?.0;
     let (orig_tail, bit_offset, bit_len) = match hdr & HDR_SUBTAG_MASK {
-        HDR_HEAP_BIN | HDR_REFC_BIN => (tail, 0usize, RawWord::header_payload(hdr) * 8),
+        HDR_HEAP_BIN | HDR_REFC_BIN => (tail, 0usize, RawWord::header_payload(hdr).checked_mul(8)?),
         HDR_SUB_BIN => {
             let sub = tail.get(..4)?;
             let (bit_len_rem, bit_off_rem) = RawWord::sub_bin_rem_bits(hdr);
             let orig = sub[1];
-            if orig.tag() != TAG_BOXED {
-                return None;
-            }
-            let orig_tail = read.space_slice(orig.0).get(orig.ptr_index()..)?;
-            let bit_off = (sub[2].0 as usize) * 8 + (bit_off_rem as usize);
-            let bit_len = (sub[3].0 as usize) * 8 + (bit_len_rem as usize);
+            let orig_tail = src.object_tail(orig, TAG_BOXED)?;
+            let bit_off = (sub[2].0 as usize)
+                .checked_mul(8)?
+                .checked_add(bit_off_rem as usize)?;
+            let bit_len = (sub[3].0 as usize)
+                .checked_mul(8)?
+                .checked_add(bit_len_rem as usize)?;
             (orig_tail, bit_off, bit_len)
         }
         _ => return None,
     };
 
     let orig_hdr = orig_tail.first()?.0;
+    let total_bytes = RawWord::header_payload(orig_hdr);
+    let total_bits = total_bytes.checked_mul(8)?;
+    if bit_offset.checked_add(bit_len)? > total_bits {
+        return None;
+    }
+
     let backing = match orig_hdr & HDR_SUBTAG_MASK {
         HDR_HEAP_BIN => {
-            let total_bytes = RawWord::header_payload(orig_hdr);
             let data_words = total_bytes.div_ceil(8);
             let words = orig_tail.get(1..1 + data_words)?;
             BitBacking::HeapBin { words, total_bytes }
         }
         HDR_REFC_BIN => {
-            let total_bytes = RawWord::header_payload(orig_hdr);
             let bin_id = orig_tail.get(1)?.0 as u32;
-            BitBacking::RefcBin(read.bins().get_slice(bin_id, total_bytes)?)
+            BitBacking::RefcBin(src.bins().get_slice(bin_id, total_bytes)?)
         }
         _ => return None,
     };
@@ -755,14 +1099,12 @@ fn extract_bitstring<'a>(read: &'a TurnRead<'a, '_>, w: RawWord) -> Option<BitSl
 // Iterative Map Pair Collection (`FlatMap` & 32-Way `HAMT`)
 // ============================================================================
 
-fn collect_map_pairs(read: &TurnRead<'_, '_>, map: RawWord) -> Vec<(RawWord, RawWord)> {
+fn collect_map_pairs<'a, S: CompareSource<'a>>(src: S, map: RawWord) -> Vec<(RawWord, RawWord)> {
     let mut out = Vec::new();
-    if map.tag() != TAG_BOXED {
+    let Some(s) = src.object_tail(map, TAG_BOXED) else {
         return out;
-    }
-    let s = read.space_slice(map.0);
-    let idx = map.ptr_index();
-    let Some(&hdr) = s.get(idx) else {
+    };
+    let Some(&hdr) = s.first() else {
         return out;
     };
     match hdr.0 & HDR_SUBTAG_MASK {
@@ -771,21 +1113,19 @@ fn collect_map_pairs(read: &TurnRead<'_, '_>, map: RawWord) -> Vec<(RawWord, Raw
             if arity == 0 {
                 return out;
             }
-            let Some(&kt_word) = s.get(idx + 1) else {
+            let Some(&kt_word) = s.get(1) else {
                 return out;
             };
-            let ks_slice = read.space_slice(kt_word.0);
-            let kt_idx = kt_word.ptr_index();
-            let Some(&kt_hdr) = ks_slice.get(kt_idx) else {
+            let Some(ks_tail) = src.object_tail(kt_word, TAG_BOXED) else {
+                return out;
+            };
+            let Some(&kt_hdr) = ks_tail.first() else {
                 return out;
             };
             if (kt_hdr.0 & HDR_SUBTAG_MASK) != HDR_KEY_TUPLE {
                 return out;
             }
-            if let (Some(keys), Some(vals)) = (
-                ks_slice.get(kt_idx + 1..kt_idx + 1 + arity),
-                s.get(idx + 2..idx + 2 + arity),
-            ) {
+            if let (Some(keys), Some(vals)) = (ks_tail.get(1..1 + arity), s.get(2..2 + arity)) {
                 out.reserve(arity);
                 for (&k, &v) in keys.iter().zip(vals.iter()) {
                     out.push((k, v));
@@ -795,25 +1135,23 @@ fn collect_map_pairs(read: &TurnRead<'_, '_>, map: RawWord) -> Vec<(RawWord, Raw
         HDR_HAMT_NODE => {
             let mut nodes = vec![map];
             while let Some(node) = nodes.pop() {
-                if node.tag() != TAG_BOXED {
+                let Some(ns) = src.object_tail(node, TAG_BOXED) else {
                     continue;
-                }
-                let ns = read.space_slice(node.0);
-                let nidx = node.ptr_index();
-                let Some(&nhdr) = ns.get(nidx) else {
+                };
+                let Some(&nhdr) = ns.first() else {
                     continue;
                 };
                 if (nhdr.0 & HDR_SUBTAG_MASK) != HDR_HAMT_NODE {
                     continue;
                 }
                 let len = RawWord::hamt_child_len(nhdr.0);
-                let Some(children) = ns.get(nidx + 1..nidx + 1 + len) else {
+                let Some(children) = ns.get(1..1 + len) else {
                     continue;
                 };
                 for &c in children {
-                    if c.tag() == TAG_CONS {
-                        if let Some((k, v)) = read.as_cons(BrandWord::from_raw_unchecked_brand(c)) {
-                            out.push((k.raw(), v.raw()));
+                    if src.ptr_tag(c) == Some(TAG_CONS) {
+                        if let Some((k, v)) = read_cons(src, c) {
+                            out.push((k, v));
                         }
                     } else {
                         nodes.push(c);

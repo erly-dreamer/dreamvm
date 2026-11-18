@@ -3,21 +3,27 @@ use std::path::Path;
 use std::process::Command;
 
 use dreamvm_core_heap::bigint::{
-    bigint_abs, bigint_add, bigint_band, bigint_bnot, bigint_bor, bigint_bsl, bigint_bsl_i64,
-    bigint_bsr, bigint_bsr_i64, bigint_bxor, bigint_div_rem, bigint_mul, bigint_neg, bigint_sub,
-    bigint_to_f64, bigint_to_f64_in_heap, from_i64, from_i128, from_sign_and_limbs, from_u64,
-    from_u128, read_bigint_limbs, read_bigint_view, to_i64_in_heap, to_i128_in_heap,
+    bigint_abs, bigint_add, bigint_add_probe, bigint_band, bigint_bnot, bigint_bor, bigint_bsl,
+    bigint_bsl_i64, bigint_bsr, bigint_bsr_i64, bigint_bxor, bigint_div, bigint_div_rem,
+    bigint_mul, bigint_neg, bigint_rem, bigint_sub, bigint_to_f64, bigint_to_f64_in_heap, from_i64,
+    from_i128, from_sign_and_limbs, from_u64, from_u128, read_bigint_limbs, read_bigint_view,
+    to_i64_in_heap, to_i128_in_heap,
 };
-use dreamvm_core_heap::binary::{alloc_binary_raw, sub_bitstring_slice_raw};
+use dreamvm_core_heap::binary::{
+    alloc_binary_raw, alloc_sub_bin_raw, sub_binary_slice_raw, sub_bitstring_slice_raw,
+};
 use dreamvm_core_heap::compare::{
-    beam_cmp, beam_cmp_with_atom_table, beam_eq_arith, beam_eq_exact, beam_eq_exact_probe,
+    beam_cmp, beam_cmp_in_heap, beam_cmp_in_heap_with_atom_table, beam_cmp_probe,
+    beam_cmp_with_atom_table, beam_eq_arith, beam_eq_arith_in_heap, beam_eq_exact,
+    beam_eq_exact_in_heap, beam_eq_exact_probe,
 };
 use dreamvm_core_heap::flatmap::alloc_flatmap_pairs_raw;
 use dreamvm_core_heap::hamt::map_put_raw;
 use dreamvm_core_heap::{HeapErr, HeapMut, RegionOwner};
 use dreamvm_core_word::{
-    AtomTable, HDR_BIG_INT, HDR_SUBTAG_MASK, RawWord, SMALL_MAX, SMALL_MIN, SPACE_OLD, SPACE_YOUNG,
-    TAG_BOXED, TAG_OVERFLOW, TAG_SMALL,
+    AtomTable, CLOSURE_FLAG_EXT_FUN, ERR_SENTINEL_TAG, HDR_BIG_INT, HDR_SUBTAG_MASK, HeaderSubtag,
+    HeaderWord, RawWord, SMALL_MAX, SMALL_MIN, SPACE_OLD, SPACE_YOUNG, TAG_BOXED, TAG_CONS,
+    TAG_FORWARD, TAG_OVERFLOW, TAG_SMALL,
 };
 
 struct XorShift64(u64);
@@ -855,6 +861,547 @@ fn compare_otp29_total_ordering_maps_bitstrings_atoms_and_live_erl_differential(
             );
 
             assert_eq!(dream_fields.join(","), erl_out);
+        })
+        .unwrap();
+}
+
+#[test]
+fn regression_closures_refs_and_external_ids_compare_by_value_not_heap_pointer() {
+    let atoms = AtomTable::with_bootstrap();
+    // Intern `zzz_mod` BEFORE `aaa_mod` so `zzz_mod` has a smaller `atom_idx` than `aaa_mod`,
+    // while `"aaa_mod" < "zzz_mod"` in OTP 29 UTF-8 order!
+    let mod_zzz = atoms.intern("zzz_mod");
+    let mod_aaa = atoms.intern("aaa_mod");
+    let fun_f = atoms.intern("f");
+    let fun_g = atoms.intern("g");
+    assert!(mod_zzz < mod_aaa);
+
+    let mut owner = RegionOwner::with_capacity(512, 512);
+    let (
+        (
+            ref1_first,
+            ref2_young,
+            ref1_dup,
+            map_refs_ab,
+            map_refs_ba,
+            local_fun_1,
+            local_fun_1_dup,
+            local_fun_1_flt,
+            local_fun_2,
+            ext_fun_zzz,
+            ext_fun_aaa_f1,
+            ext_fun_aaa_f1_dup,
+            ext_fun_aaa_f2,
+            ext_fun_aaa_g1,
+        ),
+        ov,
+    ) = owner
+        .with_heap_mut(|heap| {
+            let r1_a = heap.alloc_local_ref(1);
+            let r2 = heap.alloc_local_ref(2);
+            let r1_b = heap.alloc_local_ref(1);
+
+            // Maps with two LocalRef keys at reversed heap addresses (`r1_a < r2` vs `r2 < r1_b`).
+            let m_ab = alloc_flatmap_pairs_raw(
+                heap,
+                &[(r1_a, RawWord::small(10)), (r2, RawWord::small(20))],
+            )
+            .unwrap();
+            let m_ba = alloc_flatmap_pairs_raw(
+                heap,
+                &[(r1_b, RawWord::small(10)), (r2, RawWord::small(20))],
+            )
+            .unwrap();
+
+            let packed_local = (3u64 << 32) | (mod_aaa as u64);
+            let f_one_a = heap.alloc_closure(0, packed_local, &[RawWord::small(1)]);
+            let f_one_b = heap.alloc_closure(0, packed_local, &[RawWord::small(1)]);
+            let one_flt = heap.alloc_float(1.0);
+            let f_one_flt = heap.alloc_closure(0, packed_local, &[one_flt]);
+            let f_two = heap.alloc_closure(0, packed_local, &[RawWord::small(2)]);
+
+            let ef_zzz = heap.alloc_closure(
+                CLOSURE_FLAG_EXT_FUN,
+                ((mod_zzz as u64) << 32) | (fun_f as u64),
+                &[RawWord::small(1)],
+            );
+            let ef_aaa_f1 = heap.alloc_closure(
+                CLOSURE_FLAG_EXT_FUN,
+                ((mod_aaa as u64) << 32) | (fun_f as u64),
+                &[RawWord::small(1)],
+            );
+            let ef_aaa_f1_dup = heap.alloc_closure(
+                CLOSURE_FLAG_EXT_FUN,
+                ((mod_aaa as u64) << 32) | (fun_f as u64),
+                &[RawWord::small(1)],
+            );
+            let ef_aaa_f2 = heap.alloc_closure(
+                CLOSURE_FLAG_EXT_FUN,
+                ((mod_aaa as u64) << 32) | (fun_f as u64),
+                &[RawWord::small(2)],
+            );
+            let ef_aaa_g1 = heap.alloc_closure(
+                CLOSURE_FLAG_EXT_FUN,
+                ((mod_aaa as u64) << 32) | (fun_g as u64),
+                &[RawWord::small(1)],
+            );
+
+            (
+                r1_a,
+                r2,
+                r1_b,
+                m_ab,
+                m_ba,
+                f_one_a,
+                f_one_b,
+                f_one_flt,
+                f_two,
+                ef_zzz,
+                ef_aaa_f1,
+                ef_aaa_f1_dup,
+                ef_aaa_f2,
+                ef_aaa_g1,
+            )
+        })
+        .unwrap();
+    assert!(ov.is_none());
+
+    // Promote `ref1_first` across TWO Minor GCs into `SPACE_OLD`, then allocate a fresh `ref(2)`
+    // in `SPACE_YOUNG` at index 0 so `ref1_old.0 > ref2_fresh.0` numerically as raw pointers!
+    let mut gc_roots = [
+        ref1_first,
+        ref2_young,
+        ref1_dup,
+        map_refs_ab,
+        map_refs_ba,
+        local_fun_1,
+        local_fun_1_dup,
+        local_fun_1_flt,
+        local_fun_2,
+        ext_fun_zzz,
+        ext_fun_aaa_f1,
+        ext_fun_aaa_f1_dup,
+        ext_fun_aaa_f2,
+        ext_fun_aaa_g1,
+    ];
+    owner.collect_minor(&mut gc_roots, None);
+    owner.collect_minor(&mut gc_roots, None);
+    assert_eq!(gc_roots[0].ptr_space(), SPACE_OLD);
+
+    let (ref2_fresh_young, _) = owner.with_heap_mut(|h| h.alloc_local_ref(2)).unwrap();
+    assert_eq!(ref2_fresh_young.ptr_space(), SPACE_YOUNG);
+    assert!(
+        gc_roots[0].0 > ref2_fresh_young.0,
+        "raw pointer of Old ref(1) is larger than Young ref(2)"
+    );
+
+    let [
+        ref1_old,
+        _ref2_old,
+        ref1_dup,
+        map_refs_ab,
+        map_refs_ba,
+        local_fun_1,
+        local_fun_1_dup,
+        local_fun_1_flt,
+        local_fun_2,
+        ext_fun_zzz,
+        ext_fun_aaa_f1,
+        ext_fun_aaa_f1_dup,
+        ext_fun_aaa_f2,
+        ext_fun_aaa_g1,
+    ] = gc_roots;
+
+    let ((map_fun_int, map_fun_flt), _) = owner
+        .with_heap_mut(|h| {
+            let mi = alloc_flatmap_pairs_raw(h, &[(local_fun_1, RawWord::small(1))]).unwrap();
+            let mf = alloc_flatmap_pairs_raw(h, &[(local_fun_1_flt, RawWord::small(1))]).unwrap();
+            (mi, mf)
+        })
+        .unwrap();
+
+    owner
+        .with_turn_read(RawWord::nil(), |read, _| {
+            // `LocalRef` equality & ordering must be independent of heap address and generation!
+            assert_ne!(ref1_old.0, ref1_dup.0);
+            assert!(beam_eq_exact(*read, ref1_old, ref1_dup));
+            assert!(beam_eq_arith(*read, ref1_old, ref1_dup));
+            assert_eq!(beam_cmp(*read, ref1_old, ref1_dup, false), Ordering::Equal);
+            assert_eq!(beam_cmp(*read, ref1_old, ref1_dup, true), Ordering::Equal);
+            assert_eq!(
+                beam_cmp(*read, ref1_old, ref2_fresh_young, false),
+                Ordering::Less
+            );
+
+            // Maps with equal `LocalRef` keys at different heap addresses must compare equal!
+            assert!(beam_eq_exact(*read, map_refs_ab, map_refs_ba));
+            assert!(beam_eq_arith(*read, map_refs_ab, map_refs_ba));
+
+            // `LocalFun` heap-copy independence & environment `==` vs `=:=`
+            assert_ne!(local_fun_1.0, local_fun_1_dup.0);
+            assert!(beam_eq_exact(*read, local_fun_1, local_fun_1_dup));
+            assert!(beam_eq_arith(*read, local_fun_1, local_fun_1_dup));
+            assert_eq!(
+                beam_cmp_with_atom_table(*read, Some(&atoms), local_fun_1, local_fun_1_dup, false),
+                Ordering::Equal
+            );
+
+            assert!(beam_eq_arith(*read, local_fun_1, local_fun_1_flt));
+            assert!(!beam_eq_exact(*read, local_fun_1, local_fun_1_flt));
+            assert_eq!(
+                beam_cmp_with_atom_table(*read, Some(&atoms), local_fun_1, local_fun_1_flt, false),
+                Ordering::Equal
+            );
+            assert_eq!(
+                beam_cmp_with_atom_table(*read, Some(&atoms), local_fun_1, local_fun_1_flt, true),
+                Ordering::Less
+            );
+            assert_eq!(
+                beam_cmp_with_atom_table(*read, Some(&atoms), local_fun_1, local_fun_2, false),
+                Ordering::Less
+            );
+            assert_eq!(
+                beam_cmp_with_atom_table(*read, Some(&atoms), map_fun_int, map_fun_flt, false),
+                Ordering::Less
+            );
+
+            // `LocalFun < ExternalFun`, and `ExternalFun` sorts by `(Mod_UTF8, Fun_UTF8, Arity)`!
+            assert!(beam_eq_exact(*read, ext_fun_aaa_f1, ext_fun_aaa_f1_dup));
+            assert!(beam_eq_arith(*read, ext_fun_aaa_f1, ext_fun_aaa_f1_dup));
+            assert_eq!(
+                beam_cmp_with_atom_table(*read, Some(&atoms), local_fun_2, ext_fun_aaa_f1, false),
+                Ordering::Less
+            );
+            assert_eq!(
+                beam_cmp_with_atom_table(*read, Some(&atoms), ext_fun_aaa_f1, ext_fun_zzz, false),
+                Ordering::Less
+            );
+            assert_eq!(
+                beam_cmp_with_atom_table(
+                    *read,
+                    Some(&atoms),
+                    ext_fun_aaa_f1,
+                    ext_fun_aaa_f2,
+                    false
+                ),
+                Ordering::Less
+            );
+            assert_eq!(
+                beam_cmp_with_atom_table(
+                    *read,
+                    Some(&atoms),
+                    ext_fun_aaa_f2,
+                    ext_fun_aaa_g1,
+                    false
+                ),
+                Ordering::Less
+            );
+
+            // Verify live against OTP 29 `erl`!
+            let erl_out = run_erl(
+                "ZMod = list_to_atom(\"zzz_mod\"), \
+                 AMod = list_to_atom(\"aaa_mod\"), \
+                 Mk = fun(Y) -> fun(X) -> X + Y end end, \
+                 C1 = Mk(1), C1Dup = Mk(1), CFlt = Mk(1.0), C2 = Mk(2), \
+                 EF_Z = erlang:make_fun(ZMod, f, 1), \
+                 EF_A1 = erlang:make_fun(AMod, f, 1), \
+                 EF_A2 = erlang:make_fun(AMod, f, 2), \
+                 EF_Ag1 = erlang:make_fun(AMod, g, 1), \
+                 io:format(\"~p,~p,~p,~p,~p,~p,~p,~p,~p\", [\
+                     C1 == C1Dup, C1 =:= C1Dup, C1 == CFlt, C1 =:= CFlt, \
+                     #{C1 => 1} < #{CFlt => 1}, C2 < EF_A1, \
+                     EF_A1 < EF_Z, EF_A1 < EF_A2, EF_A2 < EF_Ag1\
+                 ]), halt().",
+            );
+            assert_eq!(erl_out, "true,true,true,false,true,true,true,true,true");
+        })
+        .unwrap();
+
+    // Verify `HDR_EXTERNAL_ID` (`ExtRef`, `ExtPort`, `ExtPid`) places in its OTP type rank!
+    let mut ext_owner = RegionOwner::with_capacity(64, 64);
+    ext_owner.young[0] = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, 2, 1).0); // ExtRef
+    ext_owner.young[1] = RawWord(99);
+    ext_owner.young[2] = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, 1, 1).0); // ExtPort
+    ext_owner.young[3] = RawWord(99);
+    ext_owner.young[4] = RawWord(HeaderWord::new(HeaderSubtag::ExternalId, 0, 1).0); // ExtPid
+    ext_owner.young[5] = RawWord(99);
+    ext_owner.young_top = 6;
+    let ext_ref = RawWord::direct(TAG_BOXED, SPACE_YOUNG, 0);
+    let ext_port = RawWord::direct(TAG_BOXED, SPACE_YOUNG, 2);
+    let ext_pid = RawWord::direct(TAG_BOXED, SPACE_YOUNG, 4);
+    let (local_ref, _) = ext_owner.with_heap_mut(|h| h.alloc_local_ref(1)).unwrap();
+    let (local_fun, _) = ext_owner
+        .with_heap_mut(|h| h.alloc_closure(0, 1, &[]))
+        .unwrap();
+    let local_port = RawWord::port(1, 0);
+    let local_pid = RawWord::pid(1, 0);
+
+    ext_owner
+        .with_turn_read(RawWord::nil(), |read, _| {
+            let chain = [
+                RawWord::small(0),
+                RawWord::atom(1),
+                local_ref,
+                ext_ref,
+                local_fun,
+                local_port,
+                ext_port,
+                local_pid,
+                ext_pid,
+                RawWord::EMPTY_TUPLE,
+            ];
+            for w in chain.windows(2) {
+                assert_eq!(beam_cmp(*read, w[0], w[1], false), Ordering::Less);
+                assert_eq!(beam_cmp(*read, w[1], w[0], false), Ordering::Greater);
+            }
+        })
+        .unwrap();
+}
+
+#[test]
+fn regression_deep_10000_singleton_map_keys_and_tag_overflow_in_heap_comparison() {
+    const DEPTH: usize = 10_000;
+    // Each 1-pair `FlatMap` + `KeyTuple` consumes `3 + 2 = 5` words (`2 * 5 * 10_000 = 100_000`).
+    let mut owner = RegionOwner::with_capacity(DEPTH * 11, 64);
+
+    let ((map_a, map_b, map_a_dup), ov) = owner
+        .with_heap_mut(|heap| {
+            let mut ka = RawWord::small(1);
+            let mut kb = RawWord::small(2);
+            let mut ka_dup = RawWord::small(1);
+            for _ in 0..400 {
+                ka_dup = alloc_flatmap_pairs_raw(heap, &[(ka_dup, RawWord::small(0))]).unwrap();
+            }
+            let mut ka_400 = RawWord::small(1);
+            for _ in 0..400 {
+                ka_400 = alloc_flatmap_pairs_raw(heap, &[(ka_400, RawWord::small(0))]).unwrap();
+            }
+            assert!(beam_eq_exact_in_heap(heap, ka_400, ka_dup));
+
+            for _ in 0..DEPTH {
+                ka = alloc_flatmap_pairs_raw(heap, &[(ka, RawWord::small(7))]).unwrap();
+                kb = alloc_flatmap_pairs_raw(heap, &[(kb, RawWord::small(7))]).unwrap();
+            }
+            (ka, kb, ka_dup)
+        })
+        .unwrap();
+    assert!(ov.is_none());
+    let _ = map_a_dup;
+
+    owner
+        .with_turn_read(RawWord::nil(), |read, _| {
+            assert_eq!(
+                beam_cmp_probe(*read, RawWord::small(-5), RawWord::small(3), false),
+                Ordering::Less
+            );
+            assert!(beam_eq_exact(*read, map_a, map_a));
+            assert!(!beam_eq_exact(*read, map_a, map_b));
+            assert_eq!(beam_cmp(*read, map_a, map_b, false), Ordering::Less);
+            assert_eq!(beam_cmp(*read, map_b, map_a, true), Ordering::Greater);
+        })
+        .unwrap();
+
+    // Verify `TAG_OVERFLOW` comparison inside `HeapMut` when `Young` fills mid-BIF!
+    let atoms = AtomTable::with_bootstrap();
+    let atom_z = atoms.intern("zzz_ov");
+    let atom_a = atoms.intern("aaa_ov");
+    let mut tiny_owner = RegionOwner::with_capacity(8, 32);
+    let ((), ov_some) = tiny_owner
+        .with_heap_mut(|heap| {
+            // Allocate `b_young` (`1 + 2 = 3` words -> `young[0..3]`) and `t_young` (`3` words -> `young[3..6]`).
+            let b_young = from_sign_and_limbs(heap, false, &[0x1234_5678, 0x9ABC_DEF0]);
+            let t_young = heap.alloc_tuple2(b_young, RawWord::atom(atom_a));
+            assert_eq!(b_young.ptr_space(), SPACE_YOUNG);
+            assert_eq!(t_young.ptr_space(), SPACE_YOUNG);
+
+            // Next `BigInt` (`3` words) overflows `Young` (`6 + 3 > 8`) into `OverflowScratch`!
+            let b_ov_eq = from_sign_and_limbs(heap, false, &[0x1234_5678, 0x9ABC_DEF0]);
+            let b_ov_gt = from_sign_and_limbs(heap, false, &[0x1234_5679, 0x9ABC_DEF0]);
+            assert_eq!(b_ov_eq.tag(), TAG_OVERFLOW);
+            assert_eq!(b_ov_gt.tag(), TAG_OVERFLOW);
+
+            let t_ov_eq = heap.alloc_tuple2(b_ov_eq, RawWord::atom(atom_a));
+            let t_ov_z = heap.alloc_tuple2(b_ov_eq, RawWord::atom(atom_z));
+            assert_eq!(t_ov_eq.tag(), TAG_OVERFLOW);
+
+            assert!(beam_eq_exact_in_heap(heap, b_young, b_ov_eq));
+            assert!(beam_eq_arith_in_heap(heap, b_young, b_ov_eq));
+            assert!(!beam_eq_exact_in_heap(heap, b_young, b_ov_gt));
+            assert_eq!(
+                beam_cmp_in_heap(heap, b_young, b_ov_gt, false),
+                Ordering::Less
+            );
+            assert!(beam_eq_exact_in_heap(heap, t_young, t_ov_eq));
+            assert_eq!(
+                beam_cmp_in_heap_with_atom_table(heap, Some(&atoms), t_young, t_ov_z, false),
+                Ordering::Less
+            );
+        })
+        .unwrap();
+    assert!(ov_some.is_some());
+}
+
+#[test]
+fn regression_adversarial_gc_limbs_bnot_zero_garbage_cross_bin_and_otp29_edges() {
+    let mut owner = RegionOwner::with_capacity(512, 512);
+
+    // 1. Verify `bigint_bnot` on `BigInt` allocates exact `1 + limb_count` words (`0` dead garbage!),
+    //    and verify `bigint_div` / `bigint_rem` + `bigint_add_probe`.
+    owner
+        .with_heap_mut(|heap| {
+            assert_eq!(
+                bigint_add_probe(heap, RawWord::small(10), RawWord::small(32)),
+                RawWord::small(42).0
+            );
+            assert_eq!(
+                bigint_add_probe(heap, RawWord::small(10), RawWord::atom(1)) & 0xFF,
+                ERR_SENTINEL_TAG
+            );
+            assert_eq!(
+                bigint_bnot(heap, RawWord::small(SMALL_MIN)).unwrap(),
+                RawWord::small(SMALL_MAX)
+            );
+            assert_eq!(
+                bigint_bnot(heap, RawWord::small(SMALL_MAX)).unwrap(),
+                RawWord::small(SMALL_MIN)
+            );
+
+            let big_in = from_sign_and_limbs(heap, false, &[0xCAFE_BABE, 0xDEAD_BEEF]);
+            let used_before = heap.young_top;
+            let not_big = bigint_bnot(heap, big_in).unwrap();
+            let used_after = heap.young_top;
+            // Exact 3 words (`header + 2 limbs`), NOT 6 words!
+            assert_eq!(used_after - used_before, 3);
+            let roundtrip_big = bigint_bnot(heap, not_big).unwrap();
+            assert!(beam_eq_exact_in_heap(heap, roundtrip_big, big_in));
+
+            // `SMALL_MIN div -1` promotes to 1-limb `BigInt`; `SMALL_MIN rem -1 == 0` stays `Small`.
+            let q_min = bigint_div(heap, RawWord::small(SMALL_MIN), RawWord::small(-1)).unwrap();
+            let r_min = bigint_rem(heap, RawWord::small(SMALL_MIN), RawWord::small(-1)).unwrap();
+            assert_eq!(q_min.tag(), TAG_BOXED);
+            assert_eq!(to_i128_in_heap(heap, q_min), Some(-(SMALL_MIN as i128)));
+            assert_eq!(r_min, RawWord::small(0));
+            assert_eq!(
+                bigint_div(heap, RawWord::small(1), RawWord::small(0)),
+                Err(HeapErr::BadArg)
+            );
+            assert_eq!(
+                bigint_rem(heap, RawWord::small(1), RawWord::small(0)),
+                Err(HeapErr::BadArg)
+            );
+        })
+        .unwrap();
+
+    // 2. Adversarial raw `u64` limbs mimicking `TAG_CONS`, `TAG_BOXED`, `TAG_FORWARD`,
+    //    `TAG_OVERFLOW`, and `ERR_SENTINEL_TAG` (`0x7D`) MUST NEVER be traced as pointers by GC!
+    let adversarial_limbs = vec![
+        (999_999usize << 5) as u64 | TAG_CONS,
+        (888_888usize << 5) as u64 | TAG_BOXED,
+        (777_777usize << 5) as u64 | TAG_FORWARD,
+        (666_666usize << 6) as u64 | (TAG_CONS << 3) | TAG_OVERFLOW,
+        (0xABu64 << 8) | ERR_SENTINEL_TAG,
+    ];
+    let mut gc_owner = RegionOwner::with_capacity(4, 32);
+    let (adv_root, adv_ov) = gc_owner
+        .with_heap_mut(|h| from_sign_and_limbs(h, true, &adversarial_limbs))
+        .unwrap();
+    assert_eq!(adv_root.tag(), TAG_OVERFLOW);
+    let mut adv_roots = [adv_root];
+    gc_owner.collect_minor(&mut adv_roots, adv_ov.as_ref());
+    gc_owner.collect_minor(&mut adv_roots, None);
+    assert_eq!(adv_roots[0].ptr_space(), SPACE_OLD);
+    gc_owner
+        .with_turn_read(adv_roots[0], |read, bw| {
+            assert_eq!(read_bigint_limbs(read, bw), Some((true, adversarial_limbs)));
+        })
+        .unwrap();
+
+    // 3. Cross-representation `HeapBin` vs `RefcBin` vs `SubBin` + malformed `SubBin` resilience
+    //    + OTP 29 `0 / -0.0 / +0.0` map ordering, `1 << 1024 > f64::MAX`, `1 << 53`, `[1 | 2] < [1, 0]`!
+    let mut cmp_owner = RegionOwner::with_capacity(1024, 512);
+    let payload_100: Vec<u8> = (0u8..100).collect();
+    let (
+        (
+            heap_bin_16,
+            sub_of_refc_16,
+            malformed_sub,
+            m_0,
+            m_neg0,
+            m_pos0,
+            p1024,
+            neg_p1024,
+            f_max,
+            neg_f_max,
+            p53,
+            p53_plus_1,
+            f_p53,
+            imp_1_2,
+            list_1_0,
+        ),
+        _,
+    ) = cmp_owner
+        .with_heap_mut(|h| {
+            let hb = alloc_binary_raw(h, &payload_100[20..36]);
+            let rb = alloc_binary_raw(h, &payload_100);
+            let sb = sub_binary_slice_raw(h, rb, 20, 16).unwrap();
+            // Craft an out-of-bounds `SubBin` (`byte_offset = 90, byte_len = 32 > 100`) to verify
+            // graceful non-panicking comparison!
+            let bad_sb = alloc_sub_bin_raw(h, 0, 0, rb, 90, 32).unwrap();
+
+            let z_int = RawWord::small(0);
+            let z_neg = h.alloc_float(-0.0);
+            let z_pos = h.alloc_float(0.0);
+            let m_0 = alloc_flatmap_pairs_raw(h, &[(z_int, RawWord::small(1))]).unwrap();
+            let m_neg0 = alloc_flatmap_pairs_raw(h, &[(z_neg, RawWord::small(1))]).unwrap();
+            let m_pos0 = alloc_flatmap_pairs_raw(h, &[(z_pos, RawWord::small(1))]).unwrap();
+
+            let p1024 = bigint_bsl_i64(h, RawWord::small(1), 1024).unwrap();
+            let neg_p1024 = bigint_neg(h, p1024).unwrap();
+            let f_max = h.alloc_float(f64::MAX);
+            let neg_f_max = h.alloc_float(-f64::MAX);
+
+            let p53 = RawWord::small(1i64 << 53);
+            let p53_plus_1 = RawWord::small((1i64 << 53) + 1);
+            let f_p53 = h.alloc_float(9_007_199_254_740_992.0);
+
+            let imp_1_2 = h.alloc_cons(RawWord::small(1), RawWord::small(2));
+            let tail_0 = h.alloc_cons(RawWord::small(0), RawWord::nil());
+            let list_1_0 = h.alloc_cons(RawWord::small(1), tail_0);
+
+            (
+                hb, sb, bad_sb, m_0, m_neg0, m_pos0, p1024, neg_p1024, f_max, neg_f_max, p53,
+                p53_plus_1, f_p53, imp_1_2, list_1_0,
+            )
+        })
+        .unwrap();
+
+    cmp_owner
+        .with_turn_read(RawWord::nil(), |read, _| {
+            assert!(beam_eq_exact(*read, heap_bin_16, sub_of_refc_16));
+            assert!(beam_eq_arith(*read, heap_bin_16, sub_of_refc_16));
+            assert_eq!(
+                beam_cmp(*read, heap_bin_16, sub_of_refc_16, false),
+                Ordering::Equal
+            );
+            assert!(!beam_eq_exact(*read, sub_of_refc_16, malformed_sub));
+            let _ = beam_cmp(*read, sub_of_refc_16, malformed_sub, false);
+
+            // OTP 29: `#{0 => 1} < #{-0.0 => 1} < #{0.0 => 1}`
+            assert_eq!(beam_cmp(*read, m_0, m_neg0, false), Ordering::Less);
+            assert_eq!(beam_cmp(*read, m_neg0, m_pos0, false), Ordering::Less);
+            assert_eq!(beam_cmp(*read, m_0, m_pos0, false), Ordering::Less);
+
+            // `1 << 1024 > f64::MAX` & `-(1 << 1024) < -f64::MAX`
+            assert_eq!(beam_cmp(*read, p1024, f_max, false), Ordering::Greater);
+            assert_eq!(beam_cmp(*read, neg_p1024, neg_f_max, false), Ordering::Less);
+            assert!(!beam_eq_arith(*read, p1024, f_max));
+
+            // Exact 53-bit mantissa boundary
+            assert!(beam_eq_arith(*read, p53, f_p53));
+            assert_eq!(beam_cmp(*read, p53_plus_1, f_p53, false), Ordering::Greater);
+
+            // Improper list `[1 | 2] < [1, 0]` (`Small(2) < Cons([0])`)
+            assert_eq!(beam_cmp(*read, imp_1_2, list_1_0, false), Ordering::Less);
         })
         .unwrap();
 }

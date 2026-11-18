@@ -4,10 +4,11 @@
 //! `f64` conversion.
 
 use core::cmp::Ordering;
+use core::hint::cold_path;
 
 use dreamvm_core_word::{
-    BrandWord, HDR_BIG_INT, HDR_SUBTAG_MASK, RawWord, SMALL_MAX, SMALL_MIN, SPACE_YOUNG, TAG_BOXED,
-    TAG_MASK,
+    BrandWord, ERR_SENTINEL_TAG, HDR_BIG_INT, HDR_SUBTAG_MASK, RawWord, SMALL_MAX, SMALL_MIN,
+    SPACE_YOUNG, TAG_BOXED, TAG_MASK,
 };
 
 use crate::region::{HeapErr, HeapMut, TurnRead};
@@ -452,90 +453,256 @@ fn add_signed_sources(
     }
 }
 
-/// Exact integer addition (`a + b`) with automatic `Small <-> BigInt` normalization.
-#[inline]
-pub fn bigint_add(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
-    if let (Some(va), Some(vb)) = (a.as_small(), b.as_small()) {
-        // `SMALL_MIN..=SMALL_MAX` sum fits comfortably in `i64` (`±2^61`).
-        return Ok(from_i64(heap, va + vb));
+/// Packs `Result<RawWord, HeapErr>` into a single `u64` register (`rax`) via `ERR_SENTINEL_TAG`
+/// (`0x7D`), matching `BifRet<'call>` so cold slow-path calls never spill a `Result` `sret` slot.
+#[inline(always)]
+const fn pack_sentinel_res(res: Result<RawWord, HeapErr>) -> u64 {
+    match res {
+        Ok(w) => w.0,
+        Err(e) => ((e as u64) << 8) | ERR_SENTINEL_TAG,
     }
-    let (neg, limbs) = {
-        let sa = read_int_in_heap(heap, a)?;
-        let sb = read_int_in_heap(heap, b)?;
-        add_signed_sources(sa.is_negative(), sa, sb.is_negative(), sb)
-    };
-    Ok(from_sign_and_limbs(heap, neg, &limbs))
+}
+
+#[inline(always)]
+const fn unpack_sentinel_res(raw: u64) -> Result<RawWord, HeapErr> {
+    if (raw & 0xFF) == ERR_SENTINEL_TAG {
+        let err = match ((raw >> 8) & 0xFF) as u8 {
+            2 => HeapErr::BadArity,
+            3 => HeapErr::BadMap,
+            4 => HeapErr::BadKey,
+            5 => HeapErr::SystemLimit,
+            _ => HeapErr::BadArg,
+        };
+        Err(err)
+    } else {
+        Ok(RawWord(raw))
+    }
+}
+
+/// Exact integer addition (`a + b`) with automatic `Small <-> BigInt` normalization.
+#[inline(always)]
+pub fn bigint_add(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        // `SMALL_MIN..=SMALL_MAX` sum fits comfortably in `i64` (`±2^61`).
+        let sum = ((a.0 as i64) >> 3) + ((b.0 as i64) >> 3);
+        if (SMALL_MIN..=SMALL_MAX).contains(&sum) {
+            return Ok(RawWord::small(sum));
+        }
+    }
+    unpack_sentinel_res(bigint_add_slow(heap, a, b))
+}
+
+/// Exported `--emit=asm` verification seam returning `BifRet`-compatible `u64` in `rax` (`0` `sret`).
+#[inline(never)]
+pub fn bigint_add_probe(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        let sum = ((a.0 as i64) >> 3) + ((b.0 as i64) >> 3);
+        if (SMALL_MIN..=SMALL_MAX).contains(&sum) {
+            return RawWord::small(sum).0;
+        }
+    }
+    bigint_add_slow(heap, a, b)
+}
+
+#[cold]
+#[inline(never)]
+fn bigint_add_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
+    cold_path();
+    pack_sentinel_res((|| {
+        if let (Some(va), Some(vb)) = (a.as_small(), b.as_small()) {
+            return Ok(from_i64(heap, va + vb));
+        }
+        let (neg, limbs) = {
+            let sa = read_int_in_heap(heap, a)?;
+            let sb = read_int_in_heap(heap, b)?;
+            add_signed_sources(sa.is_negative(), sa, sb.is_negative(), sb)
+        };
+        if limbs.len() > MAX_BIGINT_LIMBS {
+            return Err(HeapErr::SystemLimit);
+        }
+        Ok(from_sign_and_limbs(heap, neg, &limbs))
+    })())
 }
 
 /// Exact integer subtraction (`a - b`) with automatic `Small <-> BigInt` normalization.
-#[inline]
+#[inline(always)]
 pub fn bigint_sub(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
-    if let (Some(va), Some(vb)) = (a.as_small(), b.as_small()) {
-        return Ok(from_i64(heap, va - vb));
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        let diff = ((a.0 as i64) >> 3) - ((b.0 as i64) >> 3);
+        if (SMALL_MIN..=SMALL_MAX).contains(&diff) {
+            return Ok(RawWord::small(diff));
+        }
     }
-    let (neg, limbs) = {
-        let sa = read_int_in_heap(heap, a)?;
-        let sb = read_int_in_heap(heap, b)?;
-        add_signed_sources(sa.is_negative(), sa, !sb.is_negative(), sb)
-    };
-    Ok(from_sign_and_limbs(heap, neg, &limbs))
+    unpack_sentinel_res(bigint_sub_slow(heap, a, b))
+}
+
+#[cold]
+#[inline(never)]
+fn bigint_sub_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
+    cold_path();
+    pack_sentinel_res((|| {
+        if let (Some(va), Some(vb)) = (a.as_small(), b.as_small()) {
+            return Ok(from_i64(heap, va - vb));
+        }
+        let (neg, limbs) = {
+            let sa = read_int_in_heap(heap, a)?;
+            let sb = read_int_in_heap(heap, b)?;
+            add_signed_sources(sa.is_negative(), sa, !sb.is_negative(), sb)
+        };
+        if limbs.len() > MAX_BIGINT_LIMBS {
+            return Err(HeapErr::SystemLimit);
+        }
+        Ok(from_sign_and_limbs(heap, neg, &limbs))
+    })())
 }
 
 /// Exact integer negation (`-a`) with automatic `Small <-> BigInt` normalization.
-#[inline]
+#[inline(always)]
 pub fn bigint_neg(heap: &mut HeapMut<'_>, a: RawWord) -> Result<RawWord, HeapErr> {
-    if let Some(va) = a.as_small() {
-        return Ok(from_i64(heap, -va));
+    if (a.0 & TAG_MASK) == 0 {
+        let va = (a.0 as i64) >> 3;
+        if va != SMALL_MIN {
+            return Ok(RawWord::small(-va));
+        }
     }
-    let sa = read_int_in_heap(heap, a)?;
-    let limbs = sa.to_vec();
-    Ok(from_sign_and_limbs(heap, !sa.is_negative(), &limbs))
+    unpack_sentinel_res(bigint_neg_slow(heap, a))
+}
+
+#[cold]
+#[inline(never)]
+fn bigint_neg_slow(heap: &mut HeapMut<'_>, a: RawWord) -> u64 {
+    cold_path();
+    pack_sentinel_res((|| {
+        if let Some(va) = a.as_small() {
+            return Ok(from_i64(heap, -va));
+        }
+        let sa = read_int_in_heap(heap, a)?;
+        let limbs = sa.to_vec();
+        Ok(from_sign_and_limbs(heap, !sa.is_negative(), &limbs))
+    })())
 }
 
 /// Exact integer absolute value (`abs(a)`) with automatic `Small <-> BigInt` normalization.
-#[inline]
+#[inline(always)]
 pub fn bigint_abs(heap: &mut HeapMut<'_>, a: RawWord) -> Result<RawWord, HeapErr> {
-    if let Some(va) = a.as_small() {
-        return Ok(from_i64(heap, va.abs()));
+    if (a.0 & TAG_MASK) == 0 {
+        let va = (a.0 as i64) >> 3;
+        if va != SMALL_MIN {
+            return Ok(RawWord::small(va.abs()));
+        }
     }
-    let sa = read_int_in_heap(heap, a)?;
-    if !sa.is_negative() {
-        return Ok(a);
-    }
-    let limbs = sa.to_vec();
-    Ok(from_sign_and_limbs(heap, false, &limbs))
+    unpack_sentinel_res(bigint_abs_slow(heap, a))
+}
+
+#[cold]
+#[inline(never)]
+fn bigint_abs_slow(heap: &mut HeapMut<'_>, a: RawWord) -> u64 {
+    cold_path();
+    pack_sentinel_res((|| {
+        if let Some(va) = a.as_small() {
+            return Ok(from_i64(heap, va.abs()));
+        }
+        let sa = read_int_in_heap(heap, a)?;
+        if !sa.is_negative() {
+            return Ok(a);
+        }
+        let limbs = sa.to_vec();
+        Ok(from_sign_and_limbs(heap, false, &limbs))
+    })())
 }
 
 /// Exact integer multiplication (`a * b`) with automatic `Small <-> BigInt` normalization.
-#[inline]
+#[inline(always)]
 pub fn bigint_mul(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
-    if let (Some(va), Some(vb)) = (a.as_small(), b.as_small()) {
-        // `(±2^60) * (±2^60) = ±2^120`, strictly inside `i128`.
-        return Ok(from_i128(heap, (va as i128) * (vb as i128)));
-    }
-    let sa = read_int_in_heap(heap, a)?;
-    let sb = read_int_in_heap(heap, b)?;
-    if sa.is_zero() || sb.is_zero() {
-        return Ok(RawWord::small(0));
-    }
-    let alen = sa.len();
-    let blen = sb.len();
-    if alen.saturating_add(blen) > MAX_BIGINT_LIMBS {
-        return Err(HeapErr::SystemLimit);
-    }
-    let mut prod = vec![0u64; alen + blen];
-    for i in 0..alen {
-        let ai = sa.limb(i) as u128;
-        let mut carry = 0u128;
-        for j in 0..blen {
-            let acc = ai * (sb.limb(j) as u128) + (prod[i + j] as u128) + carry;
-            prod[i + j] = acc as u64;
-            carry = acc >> 64;
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        let va = (a.0 as i64) >> 3;
+        let vb = (b.0 as i64) >> 3;
+        if let Some(prod) = va.checked_mul(vb)
+            && (SMALL_MIN..=SMALL_MAX).contains(&prod)
+        {
+            return Ok(RawWord::small(prod));
         }
-        prod[i + blen] = carry as u64;
     }
-    let neg = sa.is_negative() ^ sb.is_negative();
-    Ok(from_sign_and_limbs(heap, neg, &prod))
+    unpack_sentinel_res(bigint_mul_slow(heap, a, b))
+}
+
+#[cold]
+#[inline(never)]
+fn bigint_mul_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
+    cold_path();
+    pack_sentinel_res((|| {
+        if let (Some(va), Some(vb)) = (a.as_small(), b.as_small()) {
+            // `(±2^60) * (±2^60) = ±2^120`, strictly inside `i128`.
+            return Ok(from_i128(heap, (va as i128) * (vb as i128)));
+        }
+        let sa = read_int_in_heap(heap, a)?;
+        let sb = read_int_in_heap(heap, b)?;
+        if sa.is_zero() || sb.is_zero() {
+            return Ok(RawWord::small(0));
+        }
+        let alen = sa.len();
+        let blen = sb.len();
+        if alen.saturating_add(blen) > MAX_BIGINT_LIMBS {
+            return Err(HeapErr::SystemLimit);
+        }
+        let mut prod = vec![0u64; alen + blen];
+        for i in 0..alen {
+            let ai = sa.limb(i) as u128;
+            let mut carry = 0u128;
+            for j in 0..blen {
+                let acc = ai * (sb.limb(j) as u128) + (prod[i + j] as u128) + carry;
+                prod[i + j] = acc as u64;
+                carry = acc >> 64;
+            }
+            prod[i + blen] = carry as u64;
+        }
+        let neg = sa.is_negative() ^ sb.is_negative();
+        Ok(from_sign_and_limbs(heap, neg, &prod))
+    })())
+}
+
+/// Erlang truncated quotient (`a div b`) with `rax`-packed cold fallback (`0` `sret`).
+#[inline(always)]
+pub fn bigint_div(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        let vb = (b.0 as i64) >> 3;
+        if vb == 0 {
+            return Err(HeapErr::BadArg);
+        }
+        let va = (a.0 as i64) >> 3;
+        if !(va == SMALL_MIN && vb == -1) {
+            return Ok(RawWord::small(va / vb));
+        }
+    }
+    unpack_sentinel_res(bigint_div_slow(heap, a, b))
+}
+
+#[cold]
+#[inline(never)]
+fn bigint_div_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
+    cold_path();
+    pack_sentinel_res(bigint_div_rem(heap, a, b).map(|(q, _)| q))
+}
+
+/// Erlang truncated remainder (`a rem b`) with `rax`-packed cold fallback (`0` `sret`).
+#[inline(always)]
+pub fn bigint_rem(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        let vb = (b.0 as i64) >> 3;
+        if vb == 0 {
+            return Err(HeapErr::BadArg);
+        }
+        let va = (a.0 as i64) >> 3;
+        return Ok(RawWord::small(va % vb));
+    }
+    unpack_sentinel_res(bigint_rem_slow(heap, a, b))
+}
+
+#[cold]
+#[inline(never)]
+fn bigint_rem_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> u64 {
+    cold_path();
+    pack_sentinel_res(bigint_div_rem(heap, a, b).map(|(_, r)| r))
 }
 
 /// Erlang truncated division (`a div b`, `a rem b`), matching C BEAM semantics.
@@ -554,6 +721,17 @@ pub fn bigint_div_rem(
         let r = va % vb;
         return Ok((from_i64(heap, q), RawWord::small(r)));
     }
+    bigint_div_rem_slow(heap, a, b)
+}
+
+#[cold]
+#[inline(never)]
+fn bigint_div_rem_slow(
+    heap: &mut HeapMut<'_>,
+    a: RawWord,
+    b: RawWord,
+) -> Result<(RawWord, RawWord), HeapErr> {
+    cold_path();
     let sa = read_int_in_heap(heap, a)?;
     let sb = read_int_in_heap(heap, b)?;
     if sb.is_zero() {
@@ -593,9 +771,9 @@ fn div_rem_u64(u: &[u64], d: u64) -> (Vec<u64>, Vec<u64>) {
     let mut q = vec![0u64; u.len()];
     let mut rem = 0u128;
     let d128 = d as u128;
-    for i in (0..u.len()).rev() {
-        let cur = (rem << 64) | (u[i] as u128);
-        q[i] = (cur / d128) as u64;
+    for (q_slot, &u_limb) in q.iter_mut().zip(u.iter()).rev() {
+        let cur = (rem << 64) | (u_limb as u128);
+        *q_slot = (cur / d128) as u64;
         rem = cur % d128;
     }
     let r = if rem == 0 {
@@ -746,70 +924,98 @@ fn tc_limb(src: IntSource<'_>, first_nz: usize, idx: usize) -> u64 {
     }
 }
 
-fn bitwise_binary_op(
-    heap: &mut HeapMut<'_>,
-    a: RawWord,
-    b: RawWord,
-    op: BitOp,
-) -> Result<RawWord, HeapErr> {
-    if let (Some(va), Some(vb)) = (a.as_small(), b.as_small()) {
-        return Ok(from_i64(heap, op.apply(va as u64, vb as u64) as i64));
-    }
-    let sa = read_int_in_heap(heap, a)?;
-    let sb = read_int_in_heap(heap, b)?;
-    let fz_a = first_nonzero_limb(sa);
-    let fz_b = first_nonzero_limb(sb);
-    let sign_a = if sa.is_negative() { u64::MAX } else { 0 };
-    let sign_b = if sb.is_negative() { u64::MAX } else { 0 };
+#[cold]
+#[inline(never)]
+fn bitwise_binary_op_slow(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord, op: BitOp) -> u64 {
+    cold_path();
+    pack_sentinel_res((|| {
+        let sa = read_int_in_heap(heap, a)?;
+        let sb = read_int_in_heap(heap, b)?;
+        let fz_a = first_nonzero_limb(sa);
+        let fz_b = first_nonzero_limb(sb);
+        let sign_a = if sa.is_negative() { u64::MAX } else { 0 };
+        let sign_b = if sb.is_negative() { u64::MAX } else { 0 };
 
-    let len = sa.len().max(sb.len());
-    let mut out = Vec::with_capacity(len + 1);
-    for i in 0..len {
-        out.push(op.apply(tc_limb(sa, fz_a, i), tc_limb(sb, fz_b, i)));
-    }
-    let out_sign = op.apply(sign_a, sign_b);
-    if out_sign == 0 {
-        Ok(from_sign_and_limbs(heap, false, &out))
-    } else {
-        let mut carry = 1u64;
-        for slot in &mut out {
-            let (v, c) = (!*slot).overflowing_add(carry);
-            *slot = v;
-            carry = u64::from(c);
+        let len = sa.len().max(sb.len());
+        let mut out = Vec::with_capacity(len + 1);
+        for i in 0..len {
+            out.push(op.apply(tc_limb(sa, fz_a, i), tc_limb(sb, fz_b, i)));
         }
-        if carry != 0 {
-            out.push(carry);
+        let out_sign = op.apply(sign_a, sign_b);
+        if out_sign == 0 {
+            Ok(from_sign_and_limbs(heap, false, &out))
+        } else {
+            let mut carry = 1u64;
+            for slot in &mut out {
+                let (v, c) = (!*slot).overflowing_add(carry);
+                *slot = v;
+                carry = u64::from(c);
+            }
+            if carry != 0 {
+                out.push(carry);
+            }
+            Ok(from_sign_and_limbs(heap, true, &out))
         }
-        Ok(from_sign_and_limbs(heap, true, &out))
-    }
+    })())
 }
 
 /// Erlang bitwise AND (`a band b`) with infinite sign extension for negatives.
-#[inline]
+#[inline(always)]
 pub fn bigint_band(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
-    bitwise_binary_op(heap, a, b, BitOp::And)
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        return Ok(RawWord(a.0 & b.0));
+    }
+    unpack_sentinel_res(bitwise_binary_op_slow(heap, a, b, BitOp::And))
 }
 
 /// Erlang bitwise OR (`a bor b`) with infinite sign extension for negatives.
-#[inline]
+#[inline(always)]
 pub fn bigint_bor(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
-    bitwise_binary_op(heap, a, b, BitOp::Or)
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        return Ok(RawWord(a.0 | b.0));
+    }
+    unpack_sentinel_res(bitwise_binary_op_slow(heap, a, b, BitOp::Or))
 }
 
 /// Erlang bitwise XOR (`a bxor b`) with infinite sign extension for negatives.
-#[inline]
+#[inline(always)]
 pub fn bigint_bxor(heap: &mut HeapMut<'_>, a: RawWord, b: RawWord) -> Result<RawWord, HeapErr> {
-    bitwise_binary_op(heap, a, b, BitOp::Xor)
+    if ((a.0 | b.0) & TAG_MASK) == 0 {
+        return Ok(RawWord(a.0 ^ b.0));
+    }
+    unpack_sentinel_res(bitwise_binary_op_slow(heap, a, b, BitOp::Xor))
 }
 
 /// Erlang bitwise NOT (`bnot a == -(a + 1)`).
-#[inline]
+/// Because `Small` (`[-(1<<60), (1<<60)-1]`) is symmetric around `-1/2`, `bnot` on `Small`
+/// never overflows and computes in 1 instruction `a.0 ^ !TAG_MASK`.
+#[inline(always)]
 pub fn bigint_bnot(heap: &mut HeapMut<'_>, a: RawWord) -> Result<RawWord, HeapErr> {
-    if let Some(va) = a.as_small() {
-        return Ok(from_i64(heap, !va));
+    if (a.0 & TAG_MASK) == 0 {
+        return Ok(RawWord(a.0 ^ !TAG_MASK));
     }
-    let plus_one = bigint_add(heap, a, RawWord::small(1))?;
-    bigint_neg(heap, plus_one)
+    unpack_sentinel_res(bigint_bnot_slow(heap, a))
+}
+
+#[cold]
+#[inline(never)]
+fn bigint_bnot_slow(heap: &mut HeapMut<'_>, a: RawWord) -> u64 {
+    cold_path();
+    pack_sentinel_res((|| {
+        let (neg, limbs) = {
+            let sa = read_int_in_heap(heap, a)?;
+            add_signed_sources(
+                sa.is_negative(),
+                sa,
+                false,
+                IntSource::Small { neg: false, mag: 1 },
+            )
+        };
+        if limbs.len() > MAX_BIGINT_LIMBS {
+            return Err(HeapErr::SystemLimit);
+        }
+        Ok(from_sign_and_limbs(heap, !neg, &limbs))
+    })())
 }
 
 /// Erlang bitwise left shift (`a bsl shift`), supporting negative shifts as right shifts.
@@ -1071,16 +1277,17 @@ fn get_bit(limb_at: impl Fn(usize) -> u64, bit_idx: usize) -> bool {
 
 fn limbs_to_f64(is_neg: bool, limbs: &[RawWord]) -> Option<f64> {
     let len = limbs.len();
-    if len == 0 {
+    let Some(&top_w) = limbs.last() else {
         return Some(0.0);
-    }
-    let top = limbs[len - 1].0;
+    };
+    let top = top_w.0;
     if top == 0 {
         return Some(0.0);
     }
     let bit_len = (len - 1) * 64 + (64 - top.leading_zeros() as usize);
+    let limb_at = |i: usize| limbs.get(i).map_or(0, |w| w.0);
     if bit_len <= 53 {
-        let mag = limbs[0].0 as f64;
+        let mag = limb_at(0) as f64;
         return Some(if is_neg { -mag } else { mag });
     }
     if bit_len > 1024 {
@@ -1088,7 +1295,6 @@ fn limbs_to_f64(is_neg: bool, limbs: &[RawWord]) -> Option<f64> {
     }
     let mut exp = bit_len - 1;
     let shift = exp - 52;
-    let limb_at = |i: usize| limbs[i].0;
     let mut mant = extract_53_bits(limb_at, len, shift);
     let half = get_bit(limb_at, shift - 1);
     let sticky = any_low_bit_set(limb_at, shift - 1);
@@ -1220,16 +1426,28 @@ pub(crate) fn cmp_i64_f64_lossless(i: i64, f: f64) -> Ordering {
     } else {
         64 - mag.leading_zeros() as usize
     };
-    cmp_int_parts_with_f64(i < 0, bit_len, |_| mag, usize::from(mag != 0), f)
+    cmp_int_parts_with_f64(
+        i < 0,
+        bit_len,
+        |idx| if idx == 0 { mag } else { 0 },
+        usize::from(mag != 0),
+        f,
+    )
 }
 
 /// Lossless `BigInt <-> f64` comparison without `2^53` or `> 2^1024` rounding loss.
 #[inline]
 pub(crate) fn cmp_bigint_f64(is_neg: bool, limbs: &[RawWord], f: f64) -> Ordering {
     let len = limbs.len();
-    if len == 0 {
+    let Some(&top_w) = limbs.last() else {
         return cmp_i64_f64_lossless(0, f);
-    }
-    let bit_len = (len - 1) * 64 + (64 - limbs[len - 1].0.leading_zeros() as usize);
-    cmp_int_parts_with_f64(is_neg, bit_len, |idx| limbs[idx].0, len, f)
+    };
+    let bit_len = (len - 1) * 64 + (64 - top_w.0.leading_zeros() as usize);
+    cmp_int_parts_with_f64(
+        is_neg,
+        bit_len,
+        |idx| limbs.get(idx).map_or(0, |w| w.0),
+        len,
+        f,
+    )
 }
