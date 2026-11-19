@@ -40,12 +40,13 @@
 
 use std::sync::Arc;
 
-use dreamvm_atom_table::{AtomTable, AtomTableError};
+use dreamvm_core_word::AtomTable;
+use dreamvm_core_word::erly_bridge::{BridgeError, intern_atom_checked, resolve_erly_atom};
 use erly_etf::{BigInt as EtfBigInt, Sign as EtfSign, Term};
 use num_bigint::{BigInt, Sign};
 use num_traits::ToPrimitive;
 
-use crate::machine::UpdateId;
+use crate::core_cluster_reload::CoreUpdateId as UpdateId;
 
 /// The well-known registered name the cluster code-server listens on.
 ///
@@ -178,7 +179,7 @@ pub struct MsgEncodeError {
     /// The name that could not be interned.
     pub name: String,
     /// Why the atom table refused it.
-    pub source: AtomTableError,
+    pub source: BridgeError,
 }
 
 impl std::fmt::Display for MsgEncodeError {
@@ -202,23 +203,23 @@ impl std::error::Error for MsgEncodeError {
 /// Interns the tag and any name atoms via `atom_table`. Returns the term to
 /// encode for transport (coordinator legs or the participant reply)
 /// as REG_SEND to the coordinator's registered cluster-server name.
-/// The returned [`erly_etf::Term`] can be encoded directly as ETF. An inbound
-/// immutable VM owner can be projected with `dreamvm_etf::owned_to_etf` before
-/// calling [`decode_message`]; this codec never retains a resident word.
+/// The returned [`erly_etf::Term`] can be encoded directly as ETF.
 ///
 /// # Errors
 ///
-/// Returns [`MsgEncodeError`] when a tag, module, node, or reason name cannot
-/// be interned: the atom table is at its cap, the process-wide registry is
-/// full, or the name exceeds the 255-character atom limit.
+/// Returns [`MsgEncodeError`] when a tag, module, node, or reason name exceeds
+/// the 255-character atom limit.
 pub fn encode_message(
     msg: &ClusterReloadMsg,
     atom_table: &Arc<AtomTable>,
 ) -> Result<Term, MsgEncodeError> {
     let atom = |s: &str| -> Result<Term, MsgEncodeError> {
-        atom_table
-            .intern(s)
-            .map(|index| Term::Atom(index.atom().clone()))
+        let word = intern_atom_checked(atom_table, s).map_err(|source| MsgEncodeError {
+            name: s.to_string(),
+            source,
+        })?;
+        resolve_erly_atom(atom_table, word)
+            .map(Term::Atom)
             .map_err(|source| MsgEncodeError {
                 name: s.to_string(),
                 source,
@@ -538,19 +539,12 @@ mod tests {
         )
         .expect_err("a 256-character node name exceeds the atom cap");
         assert_eq!(error.name.len(), 256);
-        assert!(matches!(
-            error.source,
-            dreamvm_atom_table::AtomTableError::NameTooLong { .. }
-        ));
+        assert!(matches!(error.source, BridgeError::AtomTooLong));
+    }
 
-        // A table with no room left refuses even a short name.
-        let full = Arc::new(AtomTable::new(0));
-        assert!(matches!(
-            encode_message(&ClusterReloadMsg::Commit { update_id: 1 }, &full)
-                .expect_err("a zero-capacity table admits nothing")
-                .source,
-            dreamvm_atom_table::AtomTableError::CapExceeded { .. }
-        ));
+    fn atom_term(table: &AtomTable, name: &str) -> Term {
+        let w = intern_atom_checked(table, name).unwrap();
+        Term::Atom(resolve_erly_atom(table, w).unwrap())
     }
 
     fn roundtrip(msg: ClusterReloadMsg) {
@@ -645,10 +639,7 @@ mod tests {
             integer_term(BigInt::from(-1)),
             integer_term(BigInt::from(u64::MAX) + BigInt::from(1_u8)),
         ] {
-            let term = Term::Tuple(vec![
-                Term::Atom(table.intern(TAG_COMMIT).unwrap().atom().clone()),
-                update_id,
-            ]);
+            let term = Term::Tuple(vec![atom_term(&table, TAG_COMMIT), update_id]);
             assert!(matches!(
                 decode_message(&term),
                 Err(MsgDecodeError::Malformed {
@@ -662,10 +653,7 @@ mod tests {
     #[test]
     fn unrelated_tuple_is_not_a_cluster_message() {
         let table = at();
-        let term = Term::Tuple(vec![
-            Term::Atom(table.intern("some_other_msg").unwrap().atom().clone()),
-            Term::Integer(1),
-        ]);
+        let term = Term::Tuple(vec![atom_term(&table, "some_other_msg"), Term::Integer(1)]);
         assert_eq!(
             decode_message(&term),
             Err(MsgDecodeError::NotAClusterReloadMessage)
@@ -683,10 +671,7 @@ mod tests {
     #[test]
     fn prepare_wrong_arity_is_malformed() {
         let table = at();
-        let term = Term::Tuple(vec![
-            Term::Atom(table.intern(TAG_PREPARE).unwrap().atom().clone()),
-            Term::Integer(1),
-        ]);
+        let term = Term::Tuple(vec![atom_term(&table, TAG_PREPARE), Term::Integer(1)]);
         assert!(matches!(
             decode_message(&term),
             Err(MsgDecodeError::Malformed { .. })
@@ -700,11 +685,11 @@ mod tests {
         // retain the arbitrary payload, but it must retain the negative vote.
         let table = at();
         let term = Term::Tuple(vec![
-            Term::Atom(table.intern(TAG_PREPARED).unwrap().atom().clone()),
+            atom_term(&table, TAG_PREPARED),
             Term::Integer(1),
-            Term::Atom(table.intern("dream@host").unwrap().atom().clone()),
+            atom_term(&table, "dream@host"),
             Term::Tuple(vec![
-                Term::Atom(table.intern(ATOM_ERROR).unwrap().atom().clone()),
+                atom_term(&table, ATOM_ERROR),
                 // A non-atom Reason (an integer): the wrong shape.
                 Term::Integer(42),
             ]),

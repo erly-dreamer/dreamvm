@@ -16,6 +16,10 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use dreamvm_core_code::beam_loader::load_beam_module;
+use dreamvm_core_code::{
+    APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, ApplicationBundleError,
+     validate_application_archive, validate_application_identity,
+};
 use dreamvm_core_word::AtomTable;
 use erly_app_resource::{Vsn, from_source_bytes as parse_app_resource};
 use sha2::{Digest, Sha256};
@@ -446,6 +450,163 @@ pub fn pack_core_archive_with_compression(
     }
 
     validate_core_archive(name, version, &output)?;
+    Ok(output)
+}
+
+/// Failure while packaging an OTP application directory with [`pack_application`].
+#[derive(Debug, thiserror::Error)]
+pub enum PackApplicationError {
+    /// A source path could not be inspected or read.
+    #[error("cannot read application input {path}: {source}")]
+    Read {
+        /// Path being read.
+        path: PathBuf,
+        /// Filesystem failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The input contains a symlink or another unsupported filesystem object.
+    #[error("application input must be a regular file or directory: {0}")]
+    UnsupportedFileType(PathBuf),
+    /// The input contains target-specific content that an archive cannot run.
+    #[error("cannot package {kind} {path}; embedded files cannot be executed by the target host")]
+    UnsupportedAsset {
+        /// Path to the unsupported input.
+        path: PathBuf,
+        /// Kind of target-specific asset found.
+        kind: &'static str,
+    },
+    /// A payload limit or path invariant was violated.
+    #[error("invalid application input: {0}")]
+    InvalidInput(String),
+    /// ZIP encoding failed.
+    #[error("cannot encode application archive: {0}")]
+    Encode(#[from] zip::result::ZipError),
+    /// Writing an archive entry failed.
+    #[error("cannot write application archive: {0}")]
+    Write(#[source] std::io::Error),
+    /// The identity or completed archive failed canonical validation.
+    #[error("application archive is not valid: {0}")]
+    Validate(#[source] ApplicationBundleError),
+}
+
+impl From<CorePackError> for PackApplicationError {
+    fn from(error: CorePackError) -> Self {
+        match error {
+            CorePackError::Read { path, source } => Self::Read { path, source },
+            CorePackError::UnsupportedFileType(path) => Self::UnsupportedFileType(path),
+            CorePackError::UnsupportedAsset { path, kind } => Self::UnsupportedAsset { path, kind },
+            CorePackError::UnexpectedAppResource { path, expected } => Self::InvalidInput(format!(
+                "unexpected application resource {path:?}; this archive must contain only {expected:?}"
+            )),
+            CorePackError::DuplicatePath(path) => {
+                Self::InvalidInput(format!("duplicate application path {path:?}"))
+            }
+            CorePackError::Encode(err) => Self::Encode(err),
+            CorePackError::Write(err) => Self::Write(err),
+            other => Self::InvalidInput(other.to_string()),
+        }
+    }
+}
+
+/// Package one built OTP application into DREAM's deterministic `Deflated` archive format.
+///
+/// `root` is one application directory containing `ebin/<name>.app` and optional `priv/`.
+/// Files under `ebin` and `priv` are included recursively; sibling directories such as
+/// `src` and `include` are omitted. The `.app` resource, generated `.dreamvm/index`,
+/// paths, sizes, and declared identity are checked with [`validate_application_archive`].
+///
+/// # Errors
+///
+/// Returns [`PackApplicationError`] when an input cannot be read, contains a symlink,
+/// target-specific native or executable asset, or unsupported file type; exceeds payload
+/// limits; cannot be encoded; or does not match `name` and `version` in its `.app` resource.
+pub fn pack_application(
+    name: impl AsRef<str>,
+    version: impl AsRef<str>,
+    root: impl AsRef<Path>,
+) -> Result<Vec<u8>, PackApplicationError> {
+    let name = name.as_ref();
+    let version = version.as_ref();
+    let root = root.as_ref();
+    validate_application_identity(name, version).map_err(PackApplicationError::Validate)?;
+
+    let mut files = HashMap::<String, Vec<u8>>::new();
+    let mut total_bytes = 0_u64;
+    let app_resource_path = format!("ebin/{name}.app");
+
+    require_directory(root, "application root")?;
+    let ebin = root.join("ebin");
+    require_directory(&ebin, "application ebin")?;
+    collect_application_tree(
+        root,
+        &ebin,
+        &app_resource_path,
+        false,
+        &mut files,
+        &mut total_bytes,
+    )?;
+    let priv_dir = root.join("priv");
+    if optional_directory(&priv_dir)? {
+        collect_application_tree(
+            root,
+            &priv_dir,
+            &app_resource_path,
+            true,
+            &mut files,
+            &mut total_bytes,
+        )?;
+    }
+    if !files.contains_key(&app_resource_path) {
+        return Err(PackApplicationError::InvalidInput(format!(
+            "required application resource {app_resource_path:?} was not found below {}",
+            root.display()
+        )));
+    }
+
+    let mut sorted_files: Vec<(String, Vec<u8>)> = files.into_iter().collect();
+    shell_sort_by(&mut sorted_files, |a, b| a.0.cmp(&b.0));
+
+    let mut index = format!("{APPLICATION_INDEX_HEADER}\nname={name}\nversion={version}\n");
+    for (path, bytes) in &sorted_files {
+        writeln!(
+            index,
+            "file={path}\t{}\t{APPLICATION_FILE_MODE:o}\t{}",
+            bytes.len(),
+            sha256_hex(bytes)
+        )
+        .expect("writing to a String is infallible");
+    }
+    let index = index.into_bytes();
+    enforce_file_size(".dreamvm/index", index.len() as u64)?;
+    total_bytes = total_bytes.checked_add(index.len() as u64).ok_or_else(|| {
+        PackApplicationError::InvalidInput("application payload aggregate size overflow".to_owned())
+    })?;
+    if total_bytes > MAX_CORE_APPLICATION_TOTAL_BYTES {
+        return Err(PackApplicationError::InvalidInput(format!(
+            "application payload is {total_bytes} uncompressed bytes; limit is {MAX_CORE_APPLICATION_TOTAL_BYTES} bytes"
+        )));
+    }
+    sorted_files.push((".dreamvm/index".to_owned(), index));
+    shell_sort_by(&mut sorted_files, |a, b| a.0.cmp(&b.0));
+
+    let mut output = Vec::new();
+    {
+        let mut archive = zip::ZipWriter::new(Cursor::new(&mut output));
+        let options = zip::write::FileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::default())
+            .unix_permissions(APPLICATION_FILE_MODE);
+        for (path, bytes) in sorted_files {
+            archive.start_file(path, options)?;
+            archive
+                .write_all(&bytes)
+                .map_err(PackApplicationError::Write)?;
+        }
+        archive.finish()?;
+    }
+
+    validate_application_archive(name, version, &output).map_err(PackApplicationError::Validate)?;
     Ok(output)
 }
 

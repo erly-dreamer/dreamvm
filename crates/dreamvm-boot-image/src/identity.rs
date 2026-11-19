@@ -1,3 +1,5 @@
+//! Source archive and entry-path identity types.
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -10,23 +12,6 @@ pub enum SourceRole {
     OtpRuntime,
     /// The pinned Elixir runtime archive.
     ElixirRuntime,
-}
-
-impl SourceRole {
-    pub(crate) const fn wire_tag(self) -> u32 {
-        match self {
-            Self::OtpRuntime => 1,
-            Self::ElixirRuntime => 2,
-        }
-    }
-
-    pub(crate) fn from_wire_tag(tag: u32) -> Option<Self> {
-        match tag {
-            1 => Some(Self::OtpRuntime),
-            2 => Some(Self::ElixirRuntime),
-            _ => None,
-        }
-    }
 }
 
 /// A canonical absolute virtual root used by an embedded source archive.

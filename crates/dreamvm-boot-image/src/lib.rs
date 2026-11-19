@@ -1,121 +1,61 @@
 //! Build, encode, and validate the deterministic boot-image envelope for DREAM.
 //!
-//! This crate owns the synchronous, sans-I/O artifact boundary shared by the
-//! build-time producer and the runtime admission path. A boot image is a
-//! versioned envelope of pre-lowered relocatable IR modules paired with their
-//! exact embedded runtime source archive, so a matching consumer can verify
-//! provenance and reuse the pre-lowered payload instead of re-parsing and
-//! re-lowering at cold start.
+//! This crate owns the synchronous, sans-I/O artifact boundary shared by
+//! build-time producers and runtime admission over `dreamvm-core-code`. A
+//! [`CoreBootImage`] is a versioned, checksummed envelope of validated BEAM
+//! modules paired with their exact embedded runtime source archives.
 //!
 //! # Quick start
 //!
-//! [`BootImage::build`] canonicalizes value-owned inputs into bytes, and
-//! [`BootImage::decode`] reads them back without decoding the opaque payloads:
+//! [`CoreBootImage::build`] canonicalizes value-owned inputs into bytes, and
+//! [`CoreBootImage::decode`] reads them back without eagerly materializing all
+//! module payloads:
 //!
-//! ```
+//! ```no_run
 //! use dreamvm_boot_image::{
-//!     ArchiveSha256, BootImage, BootImageHeader, DecodeLimits, EntryPath, ModuleInput,
-//!     SchemaVersions, SourceIdentity, SourceLocator, SourceRole, VirtualRoot,
+//!     ArchiveSha256, CoreBootHeader, CoreBootImage, CoreBootLimits, CoreBootModuleInput,
+//!     EntryPath, SourceIdentity, SourceLocator, SourceRole, VirtualRoot,
 //! };
-//! use dreamvm_ir::AtomAdmissionPlan;
-//! use dreamvm_loader::{LoadedModuleInfo, RawBeamSha256};
-//! use erly_symbols::Atom;
 //!
+//! # fn run(beam_bytes: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
 //! let source = SourceIdentity::new(
-//!     SourceLocator::new(
-//!         SourceRole::OtpRuntime,
-//!         VirtualRoot::new("/otp")?,
-//!     ),
+//!     SourceLocator::new(SourceRole::OtpRuntime, VirtualRoot::new("/otp")?),
 //!     ArchiveSha256::new([0x11; 32]),
 //! );
-//! let module = ModuleInput {
-//!     source: source.clone(),
-//!     entry: EntryPath::new("lib/a/ebin/a.beam")?,
-//!     raw_beam_sha256: RawBeamSha256::new([0; 32]),
-//!     loaded: LoadedModuleInfo {
-//!         name: Atom::from_utf8(b"a")?,
-//!         md5: [0; 16],
-//!         on_load: None,
-//!     },
-//!     type_chunk_version: None,
-//!     atom_plan: AtomAdmissionPlan::new(vec![Atom::from_utf8(b"a")?])?,
-//!     payload: b"opaque-relocatable-bytes".to_vec(),
-//! };
-//! let header = BootImageHeader {
-//!     schemas: SchemaVersions::CURRENT,
-//!     otp_release: "29.0.5".to_owned(),
-//! };
-//! let image = BootImage::build(header, vec![source], vec![module], DecodeLimits::default())?;
-//! let decoded = BootImage::decode(image.canonical_bytes(), DecodeLimits::default())?;
-//! assert_eq!(decoded.modules().count(), 1);
-//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! let module = CoreBootModuleInput::from_beam_bytes(
+//!     source.clone(),
+//!     EntryPath::new("lib/stdlib/ebin/lists.beam")?,
+//!     beam_bytes,
+//! )?;
+//! let header = CoreBootHeader::current("29.0.5");
+//! let image = CoreBootImage::build(header, vec![source], vec![module], CoreBootLimits::default())?;
+//! let decoded = CoreBootImage::decode(image.canonical_bytes().to_vec(), CoreBootLimits::default())?;
+//! assert_eq!(decoded.modules().len(), 1);
+//! # Ok(())
+//! # }
 //! ```
-//!
-//! # Background: what a boot image is
-//!
-//! At cold start an Erlang/OTP runtime parses every `.beam` file on its boot
-//! path and lowers each module to its own representation before execution
-//! begins. A boot image captures that lowered output once at build time
-//! alongside the exact compressed runtime archive it was produced from. The
-//! envelope records per-module raw BEAM identity, loader metadata, the
-//! identity-free projection of the complete portable atom image, and the
-//! opaque relocatable payload. All are checksum-covered, so a consumer can
-//! prove the pre-lowered bytes match a specific source before trusting them.
-//!
-//! The artifact is optional, and in the current production default its
-//! activation path is dormant. Production runtime bundles do not exercise boot
-//! image activation; boot proceeds from the paired raw BEAM, and the bounded
-//! Stored archive is the production default for boot acceleration. This crate's
-//! envelope, encoder, decoder, and admission checks remain available for
-//! deterministic comparison and a future reactivation grounded in new
-//! measurement; they are not on the production boot path today.
 //!
 //! # Main entry points
 //!
-//! - [`BootImage::build`] canonically encodes value-owned inputs and validates
-//!   the result.
-//! - [`BootImage::decode`] validates bounded structural metadata and whole-body
-//!   integrity without decoding the opaque module payloads.
-//! - [`BootImage::lookup`] selects one module by locator and verifies only its
-//!   payload checksum.
-//! - [`BootImage::select_source_module`] runs the non-mutating applicability
-//!   and exact-source admission checks.
-//!
-//! # Related crates
-//!
-//! - `dreamvm-loader` owns BEAM parsing, the raw BEAM digest, and
-//!   `LoadedModuleInfo`.
-//! - `dreamvm-ir` owns the relocatable IR codec and portable atom image.
-//! - `dreamvm-code-server` is the runtime admission consumer of these
-//!   envelopes.
-//! - `dreamvm-cli` is the deterministic producer.
+//! - [`CoreBootImage::build`] and [`encode_core_boot_image`] canonically encode
+//!   validated module inputs and verify whole-body integrity.
+//! - [`CoreBootImage::decode`] and [`decode_core_boot_image`] validate bounded
+//!   structural metadata and body SHA-256 without eagerly materializing every
+//!   module.
+//! - [`CoreBootImage::lookup`] selects one module by [`ModuleLocator`] and
+//!   verifies its individual payload checksum.
+//! - [`CoreBootImage::select_source_module`] runs applicability and exact
+//!   source-digest admission checks before materializing a `CodeModule`.
 //!
 //! # Runtime stance
 //!
-//! Synchronous, deterministic, bounded, and sans-I/O. The crate parses and
-//! constructs value-owned artifact metadata only. It performs no filesystem or
-//! archive reads, atom admission, BIF/NIF binding, code publication, process
-//! work, native invocation, or async scheduling. Source selection, raw
-//! fallback, and code-load generations belong to the code server and scheduler.
+//! Synchronous, deterministic, bounded, and sans-I/O. Performs no filesystem
+//! reads, global state mutation, process work, or async scheduling.
 
 #![forbid(unsafe_code)]
 
-mod applicability;
 pub mod core_boot_image;
-mod format;
-mod identity;
+pub mod identity;
 
-pub use applicability::{
-    ApplicabilityRejection, ImageApplicability, ImageRequirements, ModuleApplicability,
-    ModuleRejection, SchemaDimension, SourceModuleExpectation,
-};
-pub use format::{
-    ATOM_PLAN_SCHEMA_VERSION, BIF_BINDING_SCHEMA_VERSION, BOOT_IMAGE_SCHEMA_VERSION, BootImage,
-    BootImageHeader, DecodeLimits, FormatError, LITERAL_ETF_SCHEMA_VERSION,
-    LOWERING_SEMANTICS_SCHEMA_VERSION, ModuleInput, ModuleMetadata, SchemaVersions, SelectedModule,
-    TYPE_FACT_SCHEMA_VERSION,
-};
-pub use identity::{
-    ArchiveSha256, EntryPath, LocatorError, ModuleLocator, SourceIdentity, SourceLocator,
-    SourceRole, VirtualRoot,
-};
+pub use core_boot_image::*;
+pub use identity::*;

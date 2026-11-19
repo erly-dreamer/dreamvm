@@ -8,7 +8,6 @@ license.workspace = true
 description = "Build-time helpers for packaging BEAM applications for DREAM"
 
 [dependencies]
-dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-core-code = { workspace = true }
 dreamvm-core-word = { workspace = true }
 erly-app-resource = { workspace = true }

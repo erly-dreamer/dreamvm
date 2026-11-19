@@ -464,6 +464,16 @@ impl CoreBootImage {
         decode_core_boot_image(bytes, limits)
     }
 
+    /// Decodes and validates a [`CoreBootImage`] from canonical bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreBootError`] if header, body SHA-256, structural bounds, or
+    /// canonical ordering checks fail.
+    pub fn decode(bytes: Vec<u8>, limits: CoreBootLimits) -> Result<Self, CoreBootError> {
+        decode_core_boot_image(bytes, limits)
+    }
+
     /// Envelope header.
     #[must_use]
     pub const fn header(&self) -> &CoreBootHeader {
@@ -1972,6 +1982,55 @@ mod tests {
                 CoreBootLimits::default(),
             ),
             Err(CoreBootError::ContradictoryModule(ref name)) if name == "factorial"
+        ));
+    }
+
+    #[test]
+    fn canonical_permutations_match_golden_and_lookup_is_bounded() {
+        let forward = sample_image_bytes(false);
+        let reverse = sample_image_bytes(true);
+        assert_eq!(forward, reverse, "canonical permutations must produce identical bytes");
+
+        let decoded = CoreBootImage::decode(forward.clone(), CoreBootLimits::default()).unwrap();
+        assert_eq!(
+            decoded.sources()[0].locator().role(),
+            SourceRole::OtpRuntime
+        );
+        assert_eq!(decoded.modules().len(), 2);
+
+        // Corrupt only arith's payload while re-computing the outer body SHA-256:
+        // looking up factorial must remain bounded to factorial's payload and succeed,
+        // whereas looking up arith must detect PayloadChecksum.
+        let otp = sample_source(SourceRole::OtpRuntime, "/otp", 0x11);
+        let elixir = sample_source(SourceRole::ElixirRuntime, "/eli", 0x22);
+        let fac_loc = ModuleLocator::new(
+            otp.locator().clone(),
+            EntryPath::new("lib/stdlib/ebin/factorial.beam").unwrap(),
+        );
+        let arith_loc = ModuleLocator::new(
+            elixir.locator().clone(),
+            EntryPath::new("lib/app/ebin/arith.beam").unwrap(),
+        );
+        assert_eq!(
+            decoded.lookup(&fac_loc).unwrap().unwrap().metadata().module_name(),
+            "factorial"
+        );
+
+        let mut corrupted_bytes = forward;
+        let last_idx = corrupted_bytes.len() - 1;
+        corrupted_bytes[last_idx] ^= 0x80;
+        let body_digest: [u8; 32] = Sha256::digest(&corrupted_bytes[CORE_BOOT_HEADER_BYTES..]).into();
+        corrupted_bytes[24..56].copy_from_slice(&body_digest);
+
+        let corrupted = CoreBootImage::decode(corrupted_bytes, CoreBootLimits::default()).unwrap();
+        assert_eq!(
+            corrupted.lookup(&fac_loc).unwrap().unwrap().metadata().module_name(),
+            "factorial",
+            "lookup of factorial must not fail when sibling arith payload is corrupted"
+        );
+        assert!(matches!(
+            corrupted.lookup(&arith_loc),
+            Err(CoreBootError::PayloadChecksum { .. })
         ));
     }
 }
