@@ -1,15 +1,13 @@
 //! Direct zero-alloc Micro-Core `CoreBifRegistration` entries for `maps:update/3`,
 //! `maps:take/2`, and `maps:from_keys/2`.
 
-use dreamvm_bif_traits::core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_bif_traits::core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_bif_traits::core_heap::flatmap::{
-    MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw,
-};
-use dreamvm_bif_traits::core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
-use dreamvm_bif_traits::core_heap::region::{HeapErr, compute_key_tuple_flags};
-use dreamvm_bif_traits::core_heap::term_cmp::{collect_map_pairs, map_key_cmp, term_eq_exact};
-use dreamvm_bif_traits::core_word::{
+use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
+use dreamvm_core_heap::region::{HeapErr, compute_key_tuple_flags};
+use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_key_cmp, term_eq_exact};
+use dreamvm_core_word::{
     ATOM_ERROR, HDR_FLATMAP, HDR_HAMT_NODE, HDR_SUBTAG_MASK, RawWord, SPACE_YOUNG, TAG_BOXED,
     TAG_CONS, TAG_TUPLE,
 };

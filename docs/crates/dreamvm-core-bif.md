@@ -24,11 +24,12 @@ the caller's `Young` heap without intermediate `OwnedTerm` staging.
   primitives (`bif_hd`, `bif_tl`, `bif_ok_tuple`, `bif_update_map_exact`,
   `bif_sub_binary_slice`, `bif_bs_get_u32_be`, `bif_ws_mask_xor4`).
 - **Static BIF dispatch registries and `BifIC` targets (`registry`, `stdlib_ext`).**
-  `CORE_BIF_TABLE`, `EXT_STDLIB_BIF_TABLE`, `CoreBifRegistry`,
-  `ExtStdlibBifRegistry`, and `Bif1Id`/`Bif2Id`/`Bif3Id` provide zero-`dyn`
-  typed dispatch for `erlang`, `lists`, `maps`, `binary`, `ets`, and
-  `erts_internal` (`map_next/3`) BIFs invoked by interpreter and JIT `BifIC`
-  sites.
+  `CoreBifRegistry`, `ExtStdlibBifRegistry`, `BifDeclaration`, and
+  `Bif1Id`/`Bif2Id`/`Bif3Id` provide zero-`dyn` typed dispatch for `erlang`,
+  `lists`, `maps`, `binary`, `ets`, `persistent_term` (`persistent_term_bifs`),
+  and `erts_internal` (`map_next/3`) BIFs invoked by interpreter and JIT
+  `BifIC` sites, alongside the Rustler scheduler-context TLS marker
+  (`scheduler_thread`).
 - **Zero-cost Rustler `0.37.4` bridge (`nif_rustler_bridge`).** Implements
   Rustler-compatible `Env<'a>`, `Term<'a>` (16-byte `Copy`), `OwnedEnv`
   (backed by a `SPACE_DETACHED` `DetachedArena`), `NewBinary`,

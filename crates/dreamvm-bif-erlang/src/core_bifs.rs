@@ -14,17 +14,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use adler::{Adler32, adler32_slice};
 use chrono::{Datelike as _, Local, TimeZone as _, Timelike as _, Utc};
-use dreamvm_bif_traits::compat_v1::{
+use dreamvm_core_bif::compat_v1_shim::{
     CompatBifArgs, CompatBuilt, CompatExceptionSpec, CompatNativeCall, CompatOutcome,
     CompatTermRef, CompatV1BifKind, dispatch_v1_as_core_bif,
 };
-use dreamvm_bif_traits::core_bif::nif_rustler_bridge::DetachedTermSlab;
-use dreamvm_bif_traits::core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_bif_traits::core_bif::{BifRet, BifVal};
-use dreamvm_bif_traits::core_heap::origin_alloc::{
-    AllocCategory as _, Binary, Code, Ets, Processes,
-};
-use dreamvm_bif_traits::core_word::RawWord;
+use dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab;
+use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::{BifRet, BifVal};
+use dreamvm_core_heap::origin_alloc::{AllocCategory as _, Binary, Code, Ets, Processes};
+use dreamvm_core_word::RawWord;
 
 use crate::checksum::{Md5Context, adler32_combine, adler32_update, crc32_bytes, crc32_combine};
 use crate::re::selected::{
@@ -196,7 +194,7 @@ fn scale_ns_to_unit(ns: i128, unit_hz: i128) -> i64 {
 }
 
 fn monotonic_ns() -> i128 {
-    dreamvm_bif_traits::core_heap::clock::core_monotonic_epoch()
+    dreamvm_core_heap::clock::core_monotonic_epoch()
         .elapsed()
         .as_nanos() as i128
 }
@@ -1652,7 +1650,7 @@ fn counters_arg_i64(env: &CoreBifEnv<'_, '_, '_>, v: BifVal<'_>) -> Option<i64> 
     if let Some(s) = raw.as_small() {
         Some(s)
     } else {
-        dreamvm_bif_traits::core_heap::bigint::to_i64_in_heap(&env.ctx.heap, raw)
+        dreamvm_core_heap::bigint::to_i64_in_heap(&env.ctx.heap, raw)
     }
 }
 
@@ -1662,7 +1660,7 @@ fn with_counters_fast<R>(
     ref_v: BifVal<'_>,
     f: impl FnOnce(&CoreCountersRes, usize) -> Option<R>,
 ) -> Option<R> {
-    use dreamvm_bif_traits::core_heap::cold_resources::{ColdKind, read_cold_handle};
+    use dreamvm_core_heap::cold_resources::{ColdKind, read_cold_handle};
 
     let (tag_atom, id) = {
         let read = env.turn_read();
@@ -1808,8 +1806,8 @@ fn cbif_counters_get_2<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    use dreamvm_bif_traits::core_bif::BifErr;
-    use dreamvm_bif_traits::core_heap::bigint::from_i64;
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_heap::bigint::from_i64;
 
     let [ref_v, ix_v] = args else {
         return BifRet::err(BifErr::BadArity);
@@ -1834,8 +1832,8 @@ fn cbif_counters_add_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    use dreamvm_bif_traits::core_bif::BifErr;
-    use dreamvm_bif_traits::core_word::ATOM_OK;
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_word::ATOM_OK;
 
     let [ref_v, ix_v, incr_v] = args else {
         return BifRet::err(BifErr::BadArity);
@@ -1861,8 +1859,8 @@ fn cbif_counters_sub_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    use dreamvm_bif_traits::core_bif::BifErr;
-    use dreamvm_bif_traits::core_word::ATOM_OK;
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_word::ATOM_OK;
 
     let [ref_v, ix_v, decr_v] = args else {
         return BifRet::err(BifErr::BadArity);
@@ -1889,8 +1887,8 @@ fn cbif_counters_put_3<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
-    use dreamvm_bif_traits::core_bif::BifErr;
-    use dreamvm_bif_traits::core_word::ATOM_OK;
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_word::ATOM_OK;
 
     let [ref_v, ix_v, val_v] = args else {
         return BifRet::err(BifErr::BadArity);
@@ -2556,7 +2554,7 @@ fn build_capture_val<'call>(
     subject: &[u8],
     unicode: bool,
     cap: &crate::re::selected::Capture,
-) -> Result<CompatBuilt<'call>, dreamvm_bif_traits::compat_v1::CompatBuildErr> {
+) -> Result<CompatBuilt<'call>, dreamvm_core_bif::compat_v1_shim::CompatBuildErr> {
     let mut builder = b.builder();
     match (cap.span, cap.ty) {
         (None, CaptureType::Index) => {
@@ -3082,19 +3080,18 @@ fn impl_zlib_set_stash_nif_2<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     let [z_v, term_v] = args else {
-        return BifRet::err(dreamvm_bif_traits::core_bif::BifErr::BadArity);
+        return BifRet::err(dreamvm_core_bif::BifErr::BadArity);
     };
     let Ok(slab) = DetachedTermSlab::from_heap(&env.ctx.heap, term_v.raw()) else {
-        return BifRet::err(dreamvm_bif_traits::core_bif::BifErr::SystemLimit);
+        return BifRet::err(dreamvm_core_bif::BifErr::SystemLimit);
     };
     let slab = Arc::new(slab);
     let mut out_spec = None;
     let ok = {
-        let Some(id) = dreamvm_bif_traits::core_heap::cold_resources::read_cold_handle_in_heap(
-            &env.ctx.heap,
-            z_v.raw(),
-        ) else {
-            return BifRet::err(dreamvm_bif_traits::core_bif::BifErr::BadArg);
+        let Some(id) =
+            dreamvm_core_heap::cold_resources::read_cold_handle_in_heap(&env.ctx.heap, z_v.raw())
+        else {
+            return BifRet::err(dreamvm_core_bif::BifErr::BadArg);
         };
         let caller = (!env.self_pid.is_nil()).then_some(env.self_pid);
         env.resources
@@ -3114,17 +3111,17 @@ fn impl_zlib_set_stash_nif_2<'call>(
     };
     if let Some(_spec) = out_spec {
         let reason = RawWord::atom(env.atoms.intern("not_on_controlling_process"));
-        return dreamvm_bif_traits::compat_v1::raise_cold_raw(
-            dreamvm_bif_traits::compat_v1::ExcClass::Error,
+        return dreamvm_core_bif::compat_v1_shim::raise_cold_raw(
+            dreamvm_core_bif::compat_v1_shim::ExcClass::Error,
             reason,
         );
     }
     if ok {
         BifRet::ok(BifVal::from_raw_unchecked_call(RawWord::atom(
-            dreamvm_bif_traits::core_word::ATOM_OK,
+            dreamvm_core_word::ATOM_OK,
         )))
     } else {
-        BifRet::err(dreamvm_bif_traits::core_bif::BifErr::BadArg)
+        BifRet::err(dreamvm_core_bif::BifErr::BadArg)
     }
 }
 
@@ -3891,7 +3888,7 @@ fn impl_erts_beamfile_module_md5_1<'call>(
     let Some(bytes) = args.get(0).and_then(|t| t.as_aligned_bytes()) else {
         return call.raise(CompatExceptionSpec::Badarg);
     };
-    match dreamvm_loader::beamfile_module_md5(&bytes) {
+    match dreamvm_core_code::beam_loader::beamfile_module_md5(&bytes) {
         Ok(md5) => call.return_bytes(&md5),
         Err(_) => call.return_atom_str("undefined"),
     }
@@ -3953,11 +3950,11 @@ fn build_core_packet_value<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,
     val: crate::decode_packet::PacketValue,
     bin_raw: RawWord,
-) -> Result<RawWord, dreamvm_bif_traits::core_bif::BifErr> {
+) -> Result<RawWord, dreamvm_core_bif::BifErr> {
     use crate::decode_packet::PacketValue;
-    use dreamvm_bif_traits::core_bif::BifErr;
-    use dreamvm_bif_traits::core_heap::bigint::from_i64;
-    use dreamvm_bif_traits::core_heap::binary::{alloc_binary_raw, binary_part_signed_raw};
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_heap::bigint::from_i64;
+    use dreamvm_core_heap::binary::{alloc_binary_raw, binary_part_signed_raw};
 
     match val {
         PacketValue::Atom(atom) => Ok(RawWord::atom(env.atoms.intern(atom.as_str()))),
@@ -3993,9 +3990,9 @@ fn impl_erlang_decode_packet_3<'call>(
     args: &[BifVal<'call>],
 ) -> BifRet<'call> {
     use crate::decode_packet::{Options, PacketType, parse_packet};
-    use dreamvm_bif_traits::core_bif::BifErr;
-    use dreamvm_bif_traits::core_heap::bigint::to_i64_in_heap;
-    use dreamvm_bif_traits::core_heap::binary::read_binary;
+    use dreamvm_core_bif::BifErr;
+    use dreamvm_core_heap::bigint::to_i64_in_heap;
+    use dreamvm_core_heap::binary::read_binary;
 
     let [type_v, bin_v, opts_v] = args else {
         return BifRet::err(BifErr::BadArity);

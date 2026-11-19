@@ -130,7 +130,7 @@ fn dream_version() -> String {
     format!(
         "DREAM emulator version {} (OTP-{} compatible)",
         env!("CARGO_PKG_VERSION"),
-        dreamvm_interp::pinned_otp_version()
+        dreamvm_config::pinned_otp_version()
     )
 }
 

@@ -11,10 +11,9 @@
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use dreamvm_code_server::{CodePath, EmbeddedFileType};
 use dreamvm_core_actor::DetachedTerm;
 use dreamvm_core_code::beam_loader::load_beam_module;
-use dreamvm_core_code::{CodeServer, HostWriteFn};
+use dreamvm_core_code::{CodePath, CodeServer, EmbeddedFileType, HostWriteFn};
 use dreamvm_core_exec::{MultiSchedulerPool, SimCluster};
 use dreamvm_core_heap::TurnRead;
 use dreamvm_core_heap::binary::{
@@ -45,7 +44,7 @@ const DREAMVM_NET_KERNEL_BEAM: &[u8] =
 
 /// Retains all linked `CoreBifRegistration` slices across peripheral BIF crates.
 pub fn retain_core_bif_registrations() -> usize {
-    dreamvm_persistent_term::core_bif_link_anchor()
+    dreamvm_core_bif::persistent_term_bifs::core_bif_link_anchor()
         + dreamvm_logging::core_bif_link_anchor()
         + dreamvm_bif_os_mon::core_bif_link_anchor()
         + dreamvm_bif_lists::core_bif_link_anchor()
@@ -271,8 +270,7 @@ pub struct CoreVm {
     file_registry: Arc<dreamvm_bif_file::core_file::CoreFileRegistry>,
     socket_registry: Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry>,
     port_host: Arc<dreamvm_port::core_port_host::CorePortHost>,
-    rustler_host: Arc<dreamvm_code_server::nif_interception::CoreRustlerVmHost>,
-    _rustler_guard: dreamvm_code_server::nif_interception::CoreRustlerHostGuard,
+    rustler_lease: Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>>,
     subsystems: Arc<CoreVmSubsystems>,
     jit_backend: Option<Box<dyn CoreJitBackend>>,
     config: CoreVmConfig,
@@ -304,17 +302,11 @@ impl CoreVm {
         install_code_path_hooks(&mut cs, &code_path);
         seed_core_boot_persistent_terms(&cs, &atoms);
 
-        let rustler_host = dreamvm_code_server::nif_interception::CoreRustlerVmHost::new_arc();
         let shared_resources = cs.resources.clone();
         let res_key = shared_resources.table_id();
-        let rustler_guard = dreamvm_code_server::nif_interception::bind_core_rustler_vm_host(
-            res_key,
-            &rustler_host,
-        );
 
         let cs = Arc::new(cs);
         let shared_cs = Arc::clone(&cs);
-        install_rustler_on_load_hook(&cs, &atoms, &rustler_host);
         let shared_lits = Arc::clone(cs.global_literals());
         let ets_registry = Arc::new(dreamvm_ets::core_rehost::CoreEtsRegistry::with_atoms(
             Arc::clone(&atoms),
@@ -352,7 +344,14 @@ impl CoreVm {
             64 * 1024 * 1024,
         ));
 
-        install_rustler_vm_callbacks(&rustler_host, &dir, &atoms, &shared_resources, &shared_lits);
+        let rustler_lease = attach_rustler_lease_to_core_vm(
+            res_key,
+            &shared_cs,
+            &dir,
+            &atoms,
+            &shared_resources,
+            &shared_lits,
+        );
 
         let subsystems = Arc::new(CoreVmSubsystems {
             dir: Arc::downgrade(&dir),
@@ -360,7 +359,7 @@ impl CoreVm {
             file_registry: Arc::clone(&file_registry),
             socket_registry: Arc::clone(&socket_registry),
             port_host: Arc::clone(&port_host),
-            rustler_host: Arc::clone(&rustler_host),
+            rustler_lease: rustler_lease.clone(),
             atoms: Arc::clone(&atoms),
             resources: shared_resources,
             ext_hooks: RwLock::new(None),
@@ -380,8 +379,7 @@ impl CoreVm {
             file_registry,
             socket_registry,
             port_host,
-            rustler_host,
-            _rustler_guard: rustler_guard,
+            rustler_lease,
             subsystems,
             jit_backend: None,
             config,
@@ -697,7 +695,7 @@ impl CoreVm {
         }
     }
 
-    /// Executes a parsed OTP [`dreamvm_code_server::BootScript`] on `dreamvm_boot_driver:run/1`,
+    /// Executes a parsed OTP [`dreamvm_core_code::BootScript`] on `dreamvm_boot_driver:run/1`,
     /// applying `{path, [Dir]}` directives (`$ROOT` and `-boot_var` expansion) beforehand.
     ///
     /// `publish_init_status`:
@@ -710,7 +708,7 @@ impl CoreVm {
     /// Returns [`CoreVmError`] if `dreamvm_boot_driver` cannot load or execution exceeds `max_turns`.
     pub fn run_boot_script(
         &mut self,
-        script: &dreamvm_code_server::BootScript,
+        script: &dreamvm_core_code::BootScript,
         root_dir: Option<&Path>,
         boot_vars: &std::collections::HashMap<String, std::path::PathBuf>,
         embedded_mode: bool,
@@ -1001,7 +999,7 @@ impl CoreVm {
     ) -> Result<CoreExecOutcome, CoreVmError> {
         let mut init_flags = vec![(
             "root".to_owned(),
-            vec![vec![dreamvm_code_server::EMBEDDED_OTP_ROOT.to_owned()]],
+            vec![vec![dreamvm_core_code::EMBEDDED_OTP_ROOT.to_owned()]],
         )];
         if let Some(home) = std::env::var_os("HOME") {
             init_flags.push((
@@ -1073,13 +1071,8 @@ impl CoreVm {
         let _ = dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(
             &self.shared_cs.resources,
         );
-        if self.rustler_host.native_domain.has_pending_finalizers() {
-            let mut cb_env = CoreVmRustlerEnv::new(
-                Arc::clone(&self.atoms),
-                Arc::clone(&self.rustler_host),
-                RawWord::nil(),
-            );
-            let _ = self.rustler_host.drain_finalizers(&mut cb_env, 1_024);
+        if let Some(lease) = &self.rustler_lease {
+            lease.drain_finalizers(1_024);
         }
     }
 
@@ -1901,271 +1894,22 @@ fn install_socket_notification_sink(
     })));
 }
 
-struct CoreVmRustlerEnv {
-    atoms: Arc<AtomTable>,
-    host: Arc<dreamvm_code_server::nif_interception::CoreRustlerVmHost>,
-    pid_domain: dreamvm_bif_traits::LocalPidDomain,
-    caller_pid: Option<dreamvm_term::Pid>,
-    ref_seq: u32,
-}
-
-impl CoreVmRustlerEnv {
-    fn new(
-        atoms: Arc<AtomTable>,
-        host: Arc<dreamvm_code_server::nif_interception::CoreRustlerVmHost>,
-        self_pid: RawWord,
-    ) -> Self {
-        let pid_domain =
-            dreamvm_bif_traits::LocalPidDomain::from_vm_domain(host.identity_domain.clone());
-        let caller_pid = self_pid.as_pid().and_then(|(_, generation, local_id)| {
-            host.identity_domain
-                .mint_pid(local_id, u32::from(generation))
-                .ok()
-        });
-        Self {
-            atoms,
-            host,
-            pid_domain,
-            caller_pid,
-            ref_seq: 1,
-        }
-    }
-}
-
-impl dreamvm_resources::NativeLoadTimeslice for CoreVmRustlerEnv {
-    fn consume_timeslice(&mut self, _percent: i32) -> bool {
-        false
-    }
-}
-
-impl dreamvm_bif_traits::NifCallProcessEnv for CoreVmRustlerEnv {
-    fn make_ref(&mut self) -> dreamvm_term::Ref {
-        let id = self.ref_seq;
-        self.ref_seq = self.ref_seq.wrapping_add(1);
-        self.host
-            .identity_domain
-            .mint_ref([id, 0, 0])
-            .expect("mint local callback ref")
-    }
-
-    fn decode_nif_external_term_selected(
-        &mut self,
-        data: &[u8],
-        safe: bool,
-    ) -> Option<(Arc<dreamvm_bif_traits::NifCallTermDocument>, usize)> {
-        if data.len() >= 2 && data[0] == 131 && data[1] == 80 {
-            return None;
-        }
-        let nodes = dreamvm_core_word::NodeIdentityTable::new();
-        let vm_id = dreamvm_core_heap::etf_wire::VmIdentity::new(&self.atoms, "nonode@nohost", 0);
-        let opts = dreamvm_core_heap::etf_wire::EtfDecodeOpts {
-            safe,
-            used: true,
-            ..Default::default()
-        };
-        let mut owner = RegionOwner::with_capacity(256, 64);
-        let (decoded_res, ov) = owner.with_heap_mut(|heap| {
-            dreamvm_core_heap::etf_wire::decode_etf_v131_to_heap(
-                data,
-                heap,
-                &self.atoms,
-                &nodes,
-                &vm_id,
-                opts,
-            )
-        })?;
-        let decoded = decoded_res.ok()?;
-        let mut w = decoded.root;
-        if ov.is_some() {
-            owner.collect_minor(core::slice::from_mut(&mut w), ov.as_ref());
-        }
-        let etf_term = owner.with_turn_read(w, |read, _| {
-            raw_word_to_etf_with_code(read, &self.atoms, None, w)
-        })?;
-        let doc = etf_term_to_call_doc(&etf_term, &self.host.identity_domain)?;
-        Some((doc, decoded.bytes_consumed))
-    }
-
-    fn self_pid(&self) -> Option<dreamvm_term::Pid> {
-        self.caller_pid.clone()
-    }
-
-    fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
-        self.pid_domain.clone()
-    }
-
-    fn intern_atom_utf8(
-        &mut self,
-        name: &str,
-    ) -> Result<Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
-        if name.chars().count() > 255 {
-            return Err(dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit);
-        }
-        let _ = self.atoms.intern(name);
-        Atom::from_utf8(name.as_bytes())
-            .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
-    }
-
-    fn intern_atom_latin1(
-        &mut self,
-        bytes: &[u8],
-    ) -> Result<Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
-        if bytes.len() > 255 {
-            return Err(dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit);
-        }
-        let mut s = String::with_capacity(bytes.len());
-        for &b in bytes {
-            s.push(b as char);
-        }
-        self.intern_atom_utf8(&s)
-    }
-
-    fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<Atom> {
-        if bytes.len() > 255 {
-            return None;
-        }
-        let mut s = String::with_capacity(bytes.len());
-        for &b in bytes {
-            s.push(b as char);
-        }
-        let found = self
-            .atoms
-            .with_read_slice(|slice| slice.iter().skip(1).any(|entry| entry == &s));
-        if !found {
-            return None;
-        }
-        Atom::from_utf8(s.as_bytes()).ok()
-    }
-
-    fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
-        self.pid_domain.contains(pid).then(|| pid.clone())
-    }
-
-    fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
-        self.pid_domain.contains(pid) && self.host.is_pid_alive(pid)
-    }
-
-    fn whereis(&mut self, name: &Atom) -> Option<dreamvm_term::Pid> {
-        self.host.whereis_pid(name)
-    }
-
-    fn nif_send_selected(
-        &mut self,
-        target: &dreamvm_term::Pid,
-        msg: Arc<dreamvm_bif_traits::NifCallTermDocument>,
-    ) -> bool {
-        self.pid_domain.contains(target) && self.host.send_selected(target, msg)
-    }
-}
-
-impl dreamvm_bif_traits::NifResourceCallbackEnv for CoreVmRustlerEnv {
-    fn make_ref(&mut self) -> dreamvm_term::Ref {
-        dreamvm_bif_traits::NifCallProcessEnv::make_ref(self)
-    }
-
-    fn decode_nif_external_term_selected(
-        &mut self,
-        data: &[u8],
-        safe: bool,
-    ) -> Option<(Arc<dreamvm_bif_traits::NifCallTermDocument>, usize)> {
-        dreamvm_bif_traits::NifCallProcessEnv::decode_nif_external_term_selected(self, data, safe)
-    }
-
-    fn local_node(&self) -> Atom {
-        self.host.local_node()
-    }
-
-    fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
-        dreamvm_bif_traits::NifCallProcessEnv::local_pid_domain(self)
-    }
-
-    fn resource_identity_domain(&mut self) -> dreamvm_term::VmIdentityDomain {
-        self.host.identity_domain.clone()
-    }
-
-    fn intern_atom_utf8(
-        &mut self,
-        name: &str,
-    ) -> Result<Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
-        dreamvm_bif_traits::NifCallProcessEnv::intern_atom_utf8(self, name)
-    }
-
-    fn intern_atom_latin1(
-        &mut self,
-        bytes: &[u8],
-    ) -> Result<Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
-        dreamvm_bif_traits::NifCallProcessEnv::intern_atom_latin1(self, bytes)
-    }
-
-    fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<Atom> {
-        dreamvm_bif_traits::NifCallProcessEnv::existing_atom_latin1(self, bytes)
-    }
-
-    fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
-        dreamvm_bif_traits::NifCallProcessEnv::canonical_local_pid(self, pid)
-    }
-
-    fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
-        dreamvm_bif_traits::NifCallProcessEnv::is_process_alive(self, pid)
-    }
-
-    fn whereis(&mut self, name: &Atom) -> Option<dreamvm_term::Pid> {
-        dreamvm_bif_traits::NifCallProcessEnv::whereis(self, name)
-    }
-
-    fn nif_send_selected(
-        &mut self,
-        target: &dreamvm_term::Pid,
-        msg: Arc<dreamvm_bif_traits::NifCallTermDocument>,
-    ) -> bool {
-        dreamvm_bif_traits::NifCallProcessEnv::nif_send_selected(self, target, msg)
-    }
-}
-
-fn install_rustler_on_load_hook(
-    cs: &CodeServer,
-    atoms: &Arc<AtomTable>,
-    rustler_host: &Arc<dreamvm_code_server::nif_interception::CoreRustlerVmHost>,
-) {
-    let atoms_ref = Arc::clone(atoms);
-    let host_ref = Arc::clone(rustler_host);
-    cs.set_nif_on_load(Arc::new(
-        move |module_name: &str,
-              caller_pid: RawWord,
-              owner: &mut RegionOwner,
-              load_info_raw: RawWord|
-              -> Option<Result<(), RawWord>> {
-            let mut ts =
-                CoreVmRustlerEnv::new(Arc::clone(&atoms_ref), Arc::clone(&host_ref), caller_pid);
-            let mut proc_env =
-                CoreVmRustlerEnv::new(Arc::clone(&atoms_ref), Arc::clone(&host_ref), caller_pid);
-            let outcome =
-                host_ref.activate_module_on_load(module_name, &mut ts, &mut proc_env, || {
-                    let etf_term = owner.with_turn_read(load_info_raw, |read, _| {
-                        raw_word_to_etf_with_code(read, &atoms_ref, None, load_info_raw)
-                    })?;
-                    etf_term_to_term_document(&etf_term, &host_ref.identity_domain)
-                })?;
-            if outcome {
-                Some(Ok(()))
-            } else {
-                Some(Err(RawWord::atom(atoms_ref.intern("load_failed"))))
-            }
-        },
-    ));
-}
-
-fn install_rustler_vm_callbacks(
-    rustler_host: &Arc<dreamvm_code_server::nif_interception::CoreRustlerVmHost>,
+fn attach_rustler_lease_to_core_vm(
+    res_key: usize,
+    cs: &Arc<CodeServer>,
     dir: &Arc<dreamvm_core_actor::PidSlotDirectory>,
     atoms: &Arc<AtomTable>,
     shared_resources: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
     shared_lits: &Arc<[RawWord]>,
-) {
+) -> Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>> {
+    use dreamvm_core_bif::nif_rustler_bridge::{
+        CoreVmRustlerCallbacks, CoreVmRustlerLease, DetachedTermSlab, ResourceTableRef,
+        attach_core_rustler_vm, with_nif_env,
+    };
+
     let dir_alive = Arc::clone(dir);
     let dir_whereis = Arc::clone(dir);
     let atoms_whereis = Arc::clone(atoms);
-    let dom_whereis = rustler_host.identity_domain.clone();
     let dir_send = Arc::clone(dir);
     let atoms_send = Arc::clone(atoms);
     let res_send = shared_resources.clone();
@@ -2173,524 +1917,85 @@ fn install_rustler_vm_callbacks(
     let dir_node = Arc::clone(dir);
     let atoms_node = Arc::clone(atoms);
 
-    rustler_host.set_callbacks(
-        dreamvm_code_server::nif_interception::CoreRustlerVmCallbacks {
-            is_alive: Arc::new(move |pid| {
-                let ep = pid.to_erly();
-                let raw = RawWord::local_pid(0, (ep.serial() & 0x3FFF) as u16, ep.id());
-                // Check across all shards when `sched_id` is encoded in `local_id` or `0`:
-                if dir_alive.is_alive(raw) {
+    let callbacks = CoreVmRustlerCallbacks {
+        atoms: Arc::clone(atoms),
+        resources: shared_resources.clone(),
+        is_alive: Arc::new(move |pid| {
+            let Some((_, generation, local_id)) = pid.as_pid() else {
+                return false;
+            };
+            for sched_idx in 0..dir_alive.num_schedulers() {
+                let candidate = RawWord::local_pid(sched_idx as u16, generation, local_id);
+                if dir_alive.is_alive(candidate) {
                     return true;
                 }
-                for sched_idx in 1..dir_alive.num_schedulers() {
-                    let alt = RawWord::local_pid(
-                        sched_idx as u16,
-                        (ep.serial() & 0x3FFF) as u16,
-                        ep.id(),
-                    );
-                    if dir_alive.is_alive(alt) {
-                        return true;
-                    }
-                }
-                false
-            }),
-            whereis: Arc::new(move |name| {
-                let atom_id = atoms_whereis.intern(name.as_str());
-                let raw = dir_whereis.whereis_name(atom_id)?;
-                let (_, generation, local_id) = raw.as_pid()?;
-                dom_whereis.mint_pid(local_id, u32::from(generation)).ok()
-            }),
-            send_selected: Arc::new(move |target, doc| {
-                let ep = target.to_erly();
-                let mut resolved_pid = None;
-                for sched_idx in 0..dir_send.num_schedulers() {
-                    let candidate = RawWord::local_pid(
-                        sched_idx as u16,
-                        (ep.serial() & 0x3FFF) as u16,
-                        ep.id(),
-                    );
-                    if dir_send.is_alive(candidate) {
-                        resolved_pid = Some(candidate);
-                        break;
-                    }
-                }
-                let Some(target_pid) = resolved_pid else {
-                    return true;
-                };
-                let mut owner = RegionOwner::with_literals(256, 64, Arc::clone(&lits_send));
-                let Some(msg_w) = alloc_nif_doc_on_owner(&mut owner, &atoms_send, &res_send, &doc)
-                else {
-                    return false;
-                };
-                let payload = DetachedTerm::from_owner(&mut owner, msg_w);
-                let _ = dir_send.send_signal(
-                    target_pid,
-                    dreamvm_core_actor::SignalEnvelope::Message {
-                        from: RawWord::nil(),
-                        payload,
-                    },
-                );
-                true
-            }),
-            local_node: Arc::new(move || {
-                let node_str = atoms_node
-                    .resolve(dir_node.local_node_atom())
-                    .unwrap_or_else(|| "nonode@nohost".to_owned());
-                Atom::from_utf8(node_str.as_bytes())
-                    .unwrap_or_else(|_| Atom::known("nonode@nohost"))
-            }),
-        },
-    );
-}
-
-fn alloc_nif_doc_on_owner(
-    owner: &mut RegionOwner,
-    atoms: &AtomTable,
-    resources: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
-    doc: &Arc<dreamvm_bif_traits::NifCallTermDocument>,
-) -> Option<RawWord> {
-    let (opt_root, ov) =
-        owner.with_heap_mut(|heap| alloc_nif_doc_in_heap(heap, atoms, resources, doc))?;
-    let mut root = opt_root?;
-    if ov.is_some() {
-        owner.collect_minor(core::slice::from_mut(&mut root), ov.as_ref());
-    }
-    Some(root)
-}
-
-fn alloc_nif_doc_in_heap(
-    heap: &mut HeapMut<'_>,
-    atoms: &AtomTable,
-    resources: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
-    doc: &dreamvm_bif_traits::NifCallTermDocument,
-) -> Option<RawWord> {
-    use dreamvm_bif_traits::NifCallTermDocument as Doc;
-    use dreamvm_code_server::nif_interception::RetainedMagicRefCold;
-    use dreamvm_core_heap::cold_resources::alloc_cold_handle_in_heap;
-
-    match doc {
-        Doc::Nil => Some(RawWord::nil()),
-        Doc::Atom(a) => Some(RawWord::atom(atoms.intern(a.as_str()))),
-        Doc::Integer(bi) => {
-            if let Ok(small) = i64::try_from(bi)
-                && (-SMALL_MAX - 1..=SMALL_MAX).contains(&small)
-            {
-                return Some(RawWord::small(small));
             }
-            let is_neg = bi
-                .to_signed_bytes_le()
-                .last()
-                .is_some_and(|b| (*b & 0x80) != 0);
-            let (_, bytes_le) = bi.to_bytes_le();
-            Some(alloc_bigint_in_heap(heap, is_neg, &bytes_le))
-        }
-        Doc::Float(bits) => Some(alloc_float_in_heap(heap, f64::from_bits(*bits))),
-        Doc::Binary(bytes) => Some(alloc_binary_raw(heap, bytes)),
-        Doc::NativeResourceBinary(lease) => Some(alloc_binary_raw(heap, lease.as_slice())),
-        Doc::RetainedBinary(range) => Some(alloc_binary_raw(heap, range.bytes())),
-        Doc::Pid(p) => {
-            let ep = p.to_erly();
-            Some(RawWord::local_pid(
-                0,
-                (ep.serial() & 0x3FFF) as u16,
-                ep.id(),
-            ))
-        }
-        Doc::Port(p) => {
-            let ep = p.to_erly();
-            Some(RawWord::port(
-                ep.id() as u32,
-                (ep.creation() & 0x3FFF) as u16,
-            ))
-        }
-        Doc::Reference(r) => {
-            let er = r.to_erly();
-            let id0 = u64::from(er.ids().first().copied().unwrap_or(1));
-            Some(heap.overflow_mut().alloc_local_ref(id0))
-        }
-        Doc::MagicReference { identity, payload } => {
-            let _ = payload.save_reference(identity);
-            let (id, _arc) = resources.alloc_resource_arc(
-                Arc::new(RetainedMagicRefCold {
-                    identity: identity.clone(),
-                    payload: payload.clone(),
-                }),
-                None,
+            false
+        }),
+        whereis: Arc::new(move |name| {
+            let atom_id = atoms_whereis.intern(name);
+            dir_whereis.whereis_name(atom_id)
+        }),
+        send_slab: Arc::new(move |target_raw, slab: DetachedTermSlab| {
+            let Some((_, generation, local_id)) = target_raw.as_pid() else {
+                return false;
+            };
+            let mut resolved_pid = None;
+            for sched_idx in 0..dir_send.num_schedulers() {
+                let candidate = RawWord::local_pid(sched_idx as u16, generation, local_id);
+                if dir_send.is_alive(candidate) {
+                    resolved_pid = Some(candidate);
+                    break;
+                }
+            }
+            let Some(target_pid) = resolved_pid else {
+                return true;
+            };
+            use dreamvm_core_bif::RegionOwnerBifExt as _;
+            let mut owner = RegionOwner::with_literals(256, 64, Arc::clone(&lits_send));
+            let Some((copied_opt, overflow_opt)) = owner.with_bif_ctx(|cctx| {
+                with_nif_env(
+                    cctx,
+                    &atoms_send,
+                    ResourceTableRef::Shared(&res_send),
+                    None,
+                    |bridge_env| slab.copy_into_env(bridge_env).ok().map(|t| t.raw()),
+                )
+            }) else {
+                return false;
+            };
+            let Some(mut msg_w) = copied_opt else {
+                return false;
+            };
+            if let Some(scratch) = overflow_opt {
+                let _ = owner.collect_minor(core::slice::from_mut(&mut msg_w), Some(&scratch));
+            }
+            let payload = DetachedTerm::from_owner(&mut owner, msg_w);
+            let _ = dir_send.send_signal(
+                target_pid,
+                dreamvm_core_actor::SignalEnvelope::Message {
+                    from: RawWord::nil(),
+                    payload,
+                },
             );
-            Some(alloc_cold_handle_in_heap(heap, id))
-        }
-        Doc::Tuple(fields) => {
-            if fields.is_empty() {
-                return Some(RawWord::EMPTY_TUPLE);
-            }
-            let mut words = Vec::with_capacity(fields.len());
-            for f in fields {
-                words.push(alloc_nif_doc_in_heap(heap, atoms, resources, f)?);
-            }
-            Some(heap.overflow_mut().alloc_tuple(&words))
-        }
-        Doc::Cons(h, t) => {
-            let hw = alloc_nif_doc_in_heap(heap, atoms, resources, h)?;
-            let tw = alloc_nif_doc_in_heap(heap, atoms, resources, t)?;
-            Some(heap.overflow_mut().alloc_cons(hw, tw))
-        }
-        Doc::FlatList(list) => {
-            let mut cur = alloc_nif_doc_in_heap(heap, atoms, resources, list.final_tail())?;
-            for h in list.remaining_heads().iter().rev() {
-                let hw = alloc_nif_doc_in_heap(heap, atoms, resources, h)?;
-                cur = heap.overflow_mut().alloc_cons(hw, cur);
-            }
-            Some(cur)
-        }
-        Doc::Map(pairs) => {
-            let mut acc = alloc_flatmap_pairs_raw(heap, &[]).unwrap_or(RawWord::nil());
-            for (k, v) in pairs {
-                let kw = alloc_nif_doc_in_heap(heap, atoms, resources, k)?;
-                let vw = alloc_nif_doc_in_heap(heap, atoms, resources, v)?;
-                if let Ok(next) = map_put_raw(heap, acc, kw, vw) {
-                    acc = next;
-                }
-            }
-            Some(acc)
-        }
-        Doc::Bounded { document, node } => term_doc_node_to_heap(heap, atoms, document, *node),
-    }
-}
-
-fn etf_term_to_call_doc(
-    term: &EtfTerm,
-    domain: &dreamvm_term::VmIdentityDomain,
-) -> Option<Arc<dreamvm_bif_traits::NifCallTermDocument>> {
-    use dreamvm_bif_traits::NifCallTermDocument as Doc;
-    match term {
-        EtfTerm::Nil => Some(Arc::new(Doc::Nil)),
-        EtfTerm::Atom(a) => Some(Arc::new(Doc::Atom(a.clone()))),
-        EtfTerm::SmallInteger(u) => Some(Arc::new(Doc::Integer(i64::from(*u).into()))),
-        EtfTerm::Integer(i) => Some(Arc::new(Doc::Integer(i64::from(*i).into()))),
-        EtfTerm::BigInt(b) => {
-            let mut acc: i128 = 0;
-            if b.digits.len() <= 15 {
-                for (idx, &byte) in b.digits.iter().enumerate() {
-                    acc |= i128::from(byte) << (idx * 8);
-                }
-                if b.sign == Sign::Negative {
-                    acc = -acc;
-                }
-                Some(Arc::new(Doc::Integer(acc.into())))
-            } else {
-                None
-            }
-        }
-        EtfTerm::Float(f) => Some(Arc::new(Doc::Float(f.value().to_bits()))),
-        EtfTerm::Binary(bytes) => Some(Arc::new(Doc::Binary(Arc::from(bytes.as_slice())))),
-        EtfTerm::BitBinary(bb) => Some(Arc::new(Doc::Binary(Arc::from(bb.bytes())))),
-        EtfTerm::Tuple(elems) => {
-            let mut out = Vec::with_capacity(elems.len());
-            for e in elems {
-                out.push(etf_term_to_call_doc(e, domain)?);
-            }
-            Some(Arc::new(Doc::Tuple(out)))
-        }
-        EtfTerm::List { elements, tail } => {
-            let mut cur = etf_term_to_call_doc(tail, domain)?;
-            for e in elements.iter().rev() {
-                let h = etf_term_to_call_doc(e, domain)?;
-                cur = Arc::new(Doc::Cons(h, cur));
-            }
-            Some(cur)
-        }
-        EtfTerm::Map(pairs) => {
-            let mut out = Vec::with_capacity(pairs.len());
-            for (k, v) in pairs {
-                out.push((
-                    etf_term_to_call_doc(k, domain)?,
-                    etf_term_to_call_doc(v, domain)?,
-                ));
-            }
-            Some(Arc::new(Doc::map(out)))
-        }
-        EtfTerm::Pid(p) => {
-            let pid = domain.mint_pid(p.id(), p.serial()).ok()?;
-            Some(Arc::new(Doc::Pid(pid)))
-        }
-        EtfTerm::Port(p) => {
-            let port = domain.mint_port(p.id()).ok()?;
-            Some(Arc::new(Doc::Port(port)))
-        }
-        EtfTerm::Reference(r) => {
-            let id0 = r.ids().first().copied().unwrap_or(1);
-            let rf = domain.mint_ref([id0, 0, 0]).ok()?;
-            Some(Arc::new(Doc::Reference(rf)))
-        }
-        _ => None,
-    }
-}
-
-fn etf_term_to_term_document(
-    term: &EtfTerm,
-    domain: &dreamvm_term::VmIdentityDomain,
-) -> Option<dreamvm_bif_traits::TermDocument> {
-    use dreamvm_bif_traits::{
-        FragmentBigIntSign, TermDocument, TermDocumentParts, TermNode, TermNodeId, TermNodeKind,
-        TermRange,
+            true
+        }),
+        local_node: Arc::new(move || {
+            atoms_node
+                .resolve(dir_node.local_node_atom())
+                .unwrap_or_else(|| "nonode@nohost".to_owned())
+        }),
     };
 
-    struct Builder<'a> {
-        nodes: Vec<TermNode>,
-        limbs: Vec<u64>,
-        bytes: Vec<u8>,
-        domain: &'a dreamvm_term::VmIdentityDomain,
-    }
-
-    impl Builder<'_> {
-        fn push(&mut self, parent: Option<TermNodeId>, kind: TermNodeKind) -> TermNodeId {
-            let id = TermNodeId(self.nodes.len());
-            self.nodes.push(TermNode {
-                kind,
-                parent,
-                first_child: None,
-                last_child: None,
-                next_sibling: None,
-            });
-            if let Some(p) = parent {
-                if let Some(prev) = self.nodes[p.0].last_child {
-                    self.nodes[prev.0].next_sibling = Some(id);
-                } else {
-                    self.nodes[p.0].first_child = Some(id);
-                }
-                self.nodes[p.0].last_child = Some(id);
-            }
-            id
-        }
-
-        fn emit(&mut self, parent: Option<TermNodeId>, t: &EtfTerm) -> Option<TermNodeId> {
-            match t {
-                EtfTerm::Nil => Some(self.push(parent, TermNodeKind::Nil)),
-                EtfTerm::Atom(a) => Some(self.push(parent, TermNodeKind::Atom(a.clone()))),
-                EtfTerm::SmallInteger(u) => {
-                    Some(self.push(parent, TermNodeKind::Small(i64::from(*u))))
-                }
-                EtfTerm::Integer(i) => Some(self.push(parent, TermNodeKind::Small(i64::from(*i)))),
-                EtfTerm::BigInt(b) => {
-                    let start = self.limbs.len();
-                    for chunk in b.digits.chunks(8) {
-                        let mut buf = [0u8; 8];
-                        buf[..chunk.len()].copy_from_slice(chunk);
-                        self.limbs.push(u64::from_le_bytes(buf));
-                    }
-                    let end = self.limbs.len();
-                    let sign = if b.sign == Sign::Negative {
-                        FragmentBigIntSign::Negative
-                    } else {
-                        FragmentBigIntSign::Positive
-                    };
-                    Some(self.push(
-                        parent,
-                        TermNodeKind::BigInt {
-                            sign,
-                            limbs: TermRange::new(start, end),
-                        },
-                    ))
-                }
-                EtfTerm::Float(f) => {
-                    Some(self.push(parent, TermNodeKind::Float(f.value().to_bits())))
-                }
-                EtfTerm::Binary(bs) => {
-                    let start = self.bytes.len();
-                    self.bytes.extend_from_slice(bs);
-                    let end = self.bytes.len();
-                    let bit_len = (bs.len() as u64).checked_mul(8)?;
-                    Some(self.push(
-                        parent,
-                        TermNodeKind::Binary {
-                            bytes: TermRange::new(start, end),
-                            bit_len,
-                        },
-                    ))
-                }
-                EtfTerm::BitBinary(bb) => {
-                    let bs = bb.bytes();
-                    let start = self.bytes.len();
-                    self.bytes.extend_from_slice(bs);
-                    let end = self.bytes.len();
-                    let bit_len = if bs.is_empty() {
-                        0
-                    } else {
-                        ((bs.len() - 1) as u64) * 8 + u64::from(bb.bits_in_last_byte())
-                    };
-                    Some(self.push(
-                        parent,
-                        TermNodeKind::Binary {
-                            bytes: TermRange::new(start, end),
-                            bit_len,
-                        },
-                    ))
-                }
-                EtfTerm::Tuple(elems) => {
-                    let me = self.push(parent, TermNodeKind::Tuple { arity: elems.len() });
-                    for e in elems {
-                        self.emit(Some(me), e)?;
-                    }
-                    Some(me)
-                }
-                EtfTerm::List { elements, tail } => {
-                    if elements.is_empty() {
-                        return self.emit(parent, tail);
-                    }
-                    let mut cur_parent = parent;
-                    for (idx, e) in elements.iter().enumerate() {
-                        let cons = self.push(cur_parent, TermNodeKind::Cons);
-                        self.emit(Some(cons), e)?;
-                        if idx + 1 == elements.len() {
-                            self.emit(Some(cons), tail)?;
-                        } else {
-                            cur_parent = Some(cons);
-                        }
-                    }
-                    self.nodes
-                        .iter()
-                        .enumerate()
-                        .find(|(_, n)| n.parent == parent)
-                        .map(|(i, _)| TermNodeId(i))
-                }
-                EtfTerm::Map(pairs) => {
-                    let me = self.push(
-                        parent,
-                        TermNodeKind::Map {
-                            pair_count: pairs.len(),
-                        },
-                    );
-                    for (k, v) in pairs {
-                        self.emit(Some(me), k)?;
-                        self.emit(Some(me), v)?;
-                    }
-                    Some(me)
-                }
-                EtfTerm::Pid(p) => {
-                    let pid = self.domain.mint_pid(p.id(), p.serial()).ok()?;
-                    Some(self.push(parent, TermNodeKind::Pid(pid)))
-                }
-                EtfTerm::Port(p) => {
-                    let port = self.domain.mint_port(p.id()).ok()?;
-                    Some(self.push(parent, TermNodeKind::Port(port)))
-                }
-                EtfTerm::Reference(r) => {
-                    let id0 = r.ids().first().copied().unwrap_or(1);
-                    let rf = self.domain.mint_ref([id0, 0, 0]).ok()?;
-                    Some(self.push(parent, TermNodeKind::Reference(rf)))
-                }
-                _ => None,
-            }
-        }
-    }
-
-    let mut b = Builder {
-        nodes: Vec::new(),
-        limbs: Vec::new(),
-        bytes: Vec::new(),
-        domain,
-    };
-    let root = b.emit(None, term)?;
-    Some(TermDocument::from_bounded_visit(TermDocumentParts {
-        nodes: b.nodes,
-        root,
-        limbs: b.limbs,
-        bytes: b.bytes,
-        native_field_names: Vec::new(),
-    }))
-}
-
-fn term_doc_node_to_heap(
-    heap: &mut HeapMut<'_>,
-    atoms: &AtomTable,
-    doc: &dreamvm_bif_traits::TermDocument,
-    node: dreamvm_bif_traits::TermNodeId,
-) -> Option<RawWord> {
-    use dreamvm_bif_traits::{FragmentBigIntSign, TermNodeKind};
-    match doc.kind(node)? {
-        TermNodeKind::Small(v) => Some(RawWord::small(*v)),
-        TermNodeKind::Atom(a) => Some(RawWord::atom(atoms.intern(a.as_str()))),
-        TermNodeKind::Nil => Some(RawWord::nil()),
-        TermNodeKind::Float(bits) => Some(alloc_float_in_heap(heap, f64::from_bits(*bits))),
-        TermNodeKind::BigInt { sign, limbs } => {
-            let ls = doc.limbs(*limbs)?;
-            let mut bytes = Vec::with_capacity(ls.len() * 8);
-            for &l in ls {
-                bytes.extend_from_slice(&l.to_le_bytes());
-            }
-            Some(alloc_bigint_in_heap(
-                heap,
-                matches!(sign, FragmentBigIntSign::Negative),
-                &bytes,
-            ))
-        }
-        TermNodeKind::Binary { .. } | TermNodeKind::RetainedBinary(_) => {
-            let (bs, _) = doc.binary_parts(node)?;
-            Some(alloc_binary_raw(heap, bs))
-        }
-        TermNodeKind::Pid(p) => {
-            let ep = p.to_erly();
-            Some(RawWord::local_pid(
-                0,
-                (ep.serial() & 0x3FFF) as u16,
-                ep.id(),
-            ))
-        }
-        TermNodeKind::Port(p) => {
-            let ep = p.to_erly();
-            Some(RawWord::port(
-                ep.id() as u32,
-                (ep.creation() & 0x3FFF) as u16,
-            ))
-        }
-        TermNodeKind::Reference(r) => {
-            let er = r.to_erly();
-            let id0 = u64::from(er.ids().first().copied().unwrap_or(1));
-            Some(heap.overflow_mut().alloc_local_ref(id0))
-        }
-        TermNodeKind::Tuple { arity } => {
-            if *arity == 0 {
-                return Some(RawWord::EMPTY_TUPLE);
-            }
-            let mut children = Vec::with_capacity(*arity);
-            let mut ok = true;
-            doc.for_each_child(node, |child| {
-                if let Some(w) = term_doc_node_to_heap(heap, atoms, doc, child) {
-                    children.push(w);
-                } else {
-                    ok = false;
-                }
-            });
-            if !ok {
-                return None;
-            }
-            Some(heap.overflow_mut().alloc_tuple(&children))
-        }
-        TermNodeKind::Cons => {
-            let mut children = Vec::with_capacity(2);
-            doc.for_each_child(node, |child| children.push(child));
-            if children.len() != 2 {
-                return None;
-            }
-            let hw = term_doc_node_to_heap(heap, atoms, doc, children[0])?;
-            let tw = term_doc_node_to_heap(heap, atoms, doc, children[1])?;
-            Some(heap.overflow_mut().alloc_cons(hw, tw))
-        }
-        TermNodeKind::Map { pair_count } => {
-            let mut children = Vec::with_capacity(*pair_count * 2);
-            doc.for_each_child(node, |child| children.push(child));
-            let mut acc = alloc_flatmap_pairs_raw(heap, &[]).unwrap_or(RawWord::nil());
-            for [k_node, v_node] in children.as_chunks::<2>().0 {
-                let kw = term_doc_node_to_heap(heap, atoms, doc, *k_node)?;
-                let vw = term_doc_node_to_heap(heap, atoms, doc, *v_node)?;
-                if let Ok(next) = map_put_raw(heap, acc, kw, vw) {
-                    acc = next;
-                }
-            }
-            Some(acc)
-        }
-        _ => None,
-    }
+    let lease_box = attach_core_rustler_vm(res_key, callbacks)?;
+    let lease: Arc<dyn CoreVmRustlerLease> = Arc::from(lease_box);
+    let lease_on_load = Arc::clone(&lease);
+    cs.set_nif_on_load(Arc::new(
+        move |module_name, caller_pid, owner, load_info_raw| {
+            lease_on_load.on_module_load(module_name, caller_pid, owner, load_info_raw)
+        },
+    ));
+    Some(lease)
 }
 
 struct CoreVmSubsystems {
@@ -2699,7 +2004,7 @@ struct CoreVmSubsystems {
     file_registry: Arc<dreamvm_bif_file::core_file::CoreFileRegistry>,
     socket_registry: Arc<dreamvm_bif_inet::core_inet::CoreSocketRegistry>,
     port_host: Arc<dreamvm_port::core_port_host::CorePortHost>,
-    rustler_host: Arc<dreamvm_code_server::nif_interception::CoreRustlerVmHost>,
+    rustler_lease: Option<Arc<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease>>,
     atoms: Arc<AtomTable>,
     resources: dreamvm_core_heap::cold_resources::SharedColdResourceTable,
     ext_hooks: RwLock<Option<Arc<dyn dreamvm_core_actor::CoreSubsystemHooks>>>,
@@ -2766,17 +2071,8 @@ impl dreamvm_core_actor::CoreSubsystemHooks for CoreVmSubsystems {
         let _ = self.file_registry.on_process_exit(dead_pid);
         let _ = self.socket_registry.on_process_exit(dead_pid);
         let _ = self.port_host.on_linked_process_exit(dead_pid, reason_atom);
-        if let Some((_, generation, local_id)) = dead_pid.as_pid() {
-            self.rustler_host
-                .notify_process_exited(local_id, generation);
-            if self.rustler_host.native_domain.has_pending_finalizers() {
-                let mut cb_env = CoreVmRustlerEnv::new(
-                    Arc::clone(&self.atoms),
-                    Arc::clone(&self.rustler_host),
-                    RawWord::nil(),
-                );
-                let _ = self.rustler_host.drain_finalizers(&mut cb_env, 256);
-            }
+        if let Some(lease) = &self.rustler_lease {
+            lease.on_actor_exit(dead_pid);
         }
         let _ =
             dreamvm_resources::core_resource::drain_shared_cold_finalizers_caught(&self.resources);
@@ -3950,11 +3246,11 @@ fn core_spawn_native_bif_link_anchor() -> usize {
 }
 
 fn build_core_boot_script_etf(
-    script: &dreamvm_code_server::BootScript,
+    script: &dreamvm_core_code::BootScript,
     embedded_mode: bool,
     publish_init_status: Option<bool>,
 ) -> EtfTerm {
-    use dreamvm_code_server::BootInstruction;
+    use dreamvm_core_code::BootInstruction;
     let atom = |name: &str| {
         EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).unwrap_or_else(|_| Atom::known("undefined")))
     };
@@ -4285,7 +3581,7 @@ mod tests {
         let otp_root = otp.root().to_path_buf();
         let boot_path = otp_root.join("bin").join("start_clean.boot");
         let boot_bytes = std::fs::read(&boot_path).expect("read start_clean.boot");
-        let script = dreamvm_code_server::parse_boot_script(&boot_bytes).expect("parse .boot");
+        let script = dreamvm_core_code::parse_boot_script(&boot_bytes).expect("parse .boot");
 
         let mut vm = CoreVm::with_config(CoreVmConfig {
             schedulers: 1,

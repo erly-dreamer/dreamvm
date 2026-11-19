@@ -10,7 +10,11 @@ owns two related inputs:
 - `dream.toml`, environment variables, CLI overrides, and `vm.args` configure
   the VM itself;
 - `sys.config` and `.app` resources provide the initial environment for OTP
-  applications running on that VM.
+  applications running on that VM;
+- `PINNED_OTP_VERSION`, `PINNED_ERTS_VERSION`, `pinned_otp_version()`,
+  `pinned_erts_version()`, and `compiled_emulator_type()` publish the canonical
+  pinned OTP/ERTS release strings and build-type classification shared by CLI
+  banners, launcher emulation checks, and break-menu output.
 
 The crate is synchronous and mostly sans-I/O. Callers read `dream.toml` and
 pass its text to `DreamToml::parse`. The CLI owns `vm.args` and `sys.config`

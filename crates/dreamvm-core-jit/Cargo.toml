@@ -40,7 +40,6 @@ dreamvm-bif-password = { path = "../dreamvm-bif-password" }
 dreamvm-bif-zstd = { path = "../dreamvm-bif-zstd" }
 dreamvm-core-bif = { workspace = true }
 dreamvm-logging = { path = "../dreamvm-logging" }
-dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }

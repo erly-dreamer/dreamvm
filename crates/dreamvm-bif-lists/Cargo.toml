@@ -14,6 +14,9 @@ dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 # Removing it causes E0433 compile failures even though src/ does not
 # directly import from it.
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-core-bif = { workspace = true }
+dreamvm-core-heap = { workspace = true }
+dreamvm-core-word = { workspace = true }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }

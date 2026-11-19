@@ -1882,7 +1882,7 @@ fn static_artifact_runtime_identity(
         .map(str::to_owned)
         .collect();
     Ok(dreamvm_native_code::RuntimeIdentity {
-        otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
+        otp_release: dreamvm_config::pinned_otp_version().to_owned(),
         runtime_profile: profile.runtime_profile().as_str().to_owned(),
         runtime_archives,
         features,
@@ -2660,9 +2660,9 @@ mod tests {
     #[test]
     fn interpreter_otp_pin_matches_the_mise_pin() {
         assert_eq!(
-            dreamvm_interp::pinned_otp_version(),
+            dreamvm_config::pinned_otp_version(),
             env!("DREAM_SUPPORTED_OTP_RELEASE"),
-            "bump dreamvm-interp's PINNED_OTP_VERSION together with mise.toml"
+            "bump dreamvm-config's PINNED_OTP_VERSION together with mise.toml"
         );
     }
 

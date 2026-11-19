@@ -1,0 +1,156 @@
+# Inside-out optimization map (`Pass 0` through `Pass 3`, `Ring 0` through `Ring 5`)
+
+This map coordinates post-cutover performance engineering across the unified
+`dreamvm-core-*` runtime. Once the single runtime authority replaces the
+retiring interpreter, scheduler, heap, and BIF stacks, optimization proceeds
+strictly inside-out from `Ring 0` (`dreamvm-core-word` and `dreamvm-core-heap`)
+to `Ring 5` (`#[rustler::nif]` and full-stack Elixir/Phoenix applications),
+advancing each ring up a four-pass maturity ladder (`Pass 0` through `Pass 3`).
+
+Baseline numbers in this map come from the serialized quiet-host
+[Wave 5 `dreamvm-core` runtime qualification](runs/wave5-core-qualification-2026-11-19.md)
+against the [historical pre-C1/C3 baseline](runs/pre-c1-c3-baseline-summary.md)
+and `mise.toml`-pinned OTP 29.0.5. Overall status lives in
+[performance status](status.md), and tournament rules live in
+[performance stewardship](../stewardship/performance.md).
+
+## Why optimize inside-out
+
+Inner-ring representations and instruction counts multiply across every outer
+subsystem:
+
+- Shrinking initial `RegionOwner` young/stack reservations or inlining `Young`
+  cons allocation in `Ring 0` directly lowers `Ring 3` process-spawn memory,
+  `Ring 4` list-mode socket construction, and `Ring 5` Phoenix channel `VmHWM`.
+- Eliminating `TurnRead` and `CompatNativeCall` re-entry on `HAMT` lookups in
+  `Ring 1` directly accelerates Elixir struct/map dispatch across `Ring 2`
+  compiled modules and `Ring 5` LiveView socket assigns.
+- Specializing immediate fixnum guards and list intrinsics in `Ring 2`
+  (`dreamvm-core-jit`) reduces per-turn instruction counts before `Ring 3`
+  tunes cross-shard MPSC wakeups and spin budgets.
+
+Optimizing outer rings before inner rings settle either masks inner-ring waste
+behind ad-hoc caches or invalidates outer-ring tuning the moment inner costs
+drop.
+
+## Maturity ladder (`Pass 0` through `Pass 3`)
+
+Every workload and subsystem advances monotonically through four passes:
+
+| Pass | Name | Entry requirement | Exit criterion |
+| --- | --- | --- | --- |
+| `Pass 0` | Functional and behavioral parity | Runs solely on the `dreamvm-core-*` authority with zero legacy runtime dependencies | `0` behavioral mismatches against pinned OTP 29.0.5, `0` silent skips, and `0` application errors under load |
+| `Pass 1` | Algorithmic and allocation elimination | `Pass 0` green with paired `N_hi - N_lo` instruction and `gdb` heap-allocation census | Zero `O(N^2)` scans, zero unintended per-turn/per-hop heap allocations, and bounded container growth |
+| `Pass 2` | Cache-line, register-ABI, and intrinsic specialization | `Pass 1` green with `perf` cycle/instruction attribution and ELF `.text`/stack-frame inspection | Hot structs cache-line aligned, scalar register ABI (`(rax, rdx)`, zero `sret` spills), and hot BIF/JIT fast paths inlined without compatibility-shim indirection |
+| `Pass 3` | Quiet-host sub-`1.5x` OTP qualification | `Pass 2` green on ordinary `--release` builds with no diagnostic flags or profile overrides | Meets or beats both the historical pre-C1/C3 metric and the `<= 1.5x` pinned-OTP compute/throughput bar (`<= 2.0x` for stateful/codec NIFs) on a serialized quiet host |
+
+## Ring summary and current standing
+
+| Ring | Owning crates | Scope | Wave 5 standing | Rows already at `Pass 3` | Highest-priority open rows |
+| --- | --- | --- | --- | --- | --- |
+| `Ring 0` | `dreamvm-core-word`, `dreamvm-core-heap` | `RawWord`, `RegionOwner` young/old GC, `BigInt`, `Float`, idle process residency | `Pass 1` -> `Pass 2` | `tailchain` (`0.99x` wall, `0.55x` net CPU), cold `dreamvm run` (`12.81 ms`, `0.069 B` ins) | `sieve` (`13.86x` wall), `factorial(50K)` (`5.93x` wall), `gc_churn` (`8.95x` ins, `4.33x` wall), `100K` idle PSS (`7.053 KiB` vs `2.595 KiB` OTP) |
+| `Ring 1` | `dreamvm-core-heap`, `dreamvm-ets`, `dreamvm-bif-{erlang,lists,maps}` | `FlatMap`, `HAMT`, `ETS`, bit-syntax matching, byte-list builders, `phash2` | `Pass 1` | FlatMap/tuple/cons/literal op-cost probes (`33` to `269` ins/op, `5x` to `108x` below C1/C3) | `binary_parse` (`26.49x` ins), `socket_recv_list` (`14.13x` ins), `> 32`-key `HAMT` probes (`41K` to `48K` ins/op), `ets_rw` (`6.64x` ins, `7.55x` wall), `ehash` (`3.51x` ins) |
+| `Ring 2` | `dreamvm-core-code`, `dreamvm-core-jit`, `dreamvm-core-bif` | `.beam` loader, Cranelift JIT lowering, direct `CoreBifRegistration` dispatch | `Pass 1` -> `Pass 2` | Embedded `erl` cold start (`92.96 ms`, `1.13x` OTP), `elixir -e` cold start (`105.80 ms`, `0.67x` OTP) | `fib(35)` (`1.59x` wall, `2.95x` ins), `callext` (`1.63x` wall, `4.11x` ins), `callext_bif` (`2.26x` wall, `3.04x` ins), `mutual(32)` (`3.96x` wall), `lists_reverse` (`8.07x` ins, `1.66x` wall) |
+| `Ring 3` | `dreamvm-core-actor`, `dreamvm-core-exec` | Actor table, mailbox MPSC, timers, `SharedColdResourceTable`, `counters`, multi-scheduler wakeups | `Pass 2` (`+S1`), `Pass 1` (`+S4`) | `ring` (`1.16x` wall, `0.99x` total CPU, `0.010` allocs/hop), `counters_add` `+S1` (`1.73x` cyc) | `gen_server` `300K` (`5.55x` ins, `3.30x` net CPU), `timer_churn` `200K` (`2.52x` ins), daemon `+S4` `pingpong` (`19.48x` ins vs `5.41x` at `+S1`) and `mixed` (`11.44x` ins vs `4.61x` at `+S1`) |
+| `Ring 4` | `dreamvm-bif-{inet,file,crypto,zstd,jiffy}`, `dreamvm-etf`, `dreamvm-distribution` | `prim_socket`, TLS records, codecs, ETF wire, Erlang distribution, burst socket delivery | `Pass 2` -> `Pass 3` (`0` -> `1` on `fanout`) | `socket_recv_binary` (`0.65x` ins, `0.45x` cyc), `zlib_codec` (`1.44x` ins), `crypto_hash` (`1.07x` ins), `jiffy_encode` (`1.45x` ins), `jiffy_decode` (`1.58x` ins), `zstd_rt` (`0.63x` ins), small-RPC dist (`1.46x` OTP, `107.6 ms` formation) | LiveView `fanout` (`7` burst errors at `+S4`, `2` at `+S32`), `256 KiB` fragmented dist (`3.51x` OTP), `tls_record` (`2.30x` ins), `crypto_aead` (`2.29x` ins), `etf_roundtrip` (`1.84x` ins), `json_rt` OTP `json` (`12.84x` wall) |
+| `Ring 5` | `dreamvm-rustler-shim`, `dreamvm-host-runtime`, `dreamvm-liveview`, `dreamvm-native` | Unchanged-source `#[rustler::nif]`, native `ServiceHomeObj` supervision, full-stack Phoenix LiveView | `Pass 1` -> `Pass 2` | `nif_binary` (`1.65x` wall, `1.67x` cyc), `+S1`/`+S4`/`+S32` LiveView `pingpong` and `saturation` parity (`0` errors, positive `+S1 -> +S32` scaling) | `nif_noop` (`257.2 ns/op` vs `12.2 ns` OTP), `nif_arith` (`7.96x` wall), `nif_ResourceArc` (`8.71x` wall), `nif_serde` (`19.73x` wall), `nif_dirty_cpu` (`3.00x` wall), Phoenix `+S4` `pingpong` (`8,164.5 rt/s`, `15.07x` OTP) and `+S32` `saturation` (`10,572.4 rt/s`, `6.17x` OTP) |
+
+## Detailed per-ring baselines and optimization levers
+
+### `Ring 0`: Word, `RegionOwner` heap, `BigInt`, and process density
+
+| Metric / workload | Pre-C1/C3 | Wave 5 `dreamvm-core` | OTP 29.0.5 | Ratio | Pass | Next lever |
+| --- | ---: | ---: | ---: | ---: | :---: | --- |
+| `1,000` idle workers PSS/proc | `7.700 KiB` | `34.260 KiB` (`31.380 KiB` anon) | `3.152 KiB` | `10.87x` | `Pass 1` | Lazily size `ActorTable` and `PidSlotDirectory` shards so low-process runtimes do not pre-pay high-shard table capacity |
+| `10,000` idle workers PSS/proc | `5.000 KiB` | `9.500 KiB` (`9.206 KiB` anon) | `2.808 KiB` | `3.38x` | `Pass 1` | Shrink initial `RegionOwner` young-heap and stack-frame word reservations for freshly spawned actors (matching OTP's `233`-word `min_heap_size` tier) |
+| `100,000` idle workers PSS/proc | n/a (`4.331 KiB` C1/C3) | `7.053 KiB` (`7.024 KiB` anon) | `2.595 KiB` | `2.72x` | `Pass 1` | Compact `ActorColdExec` (`<= 512 B`) + lazy overflow slab allocation until first GC survival |
+| `factorial(50,000)` compute wall | `1,211.85 ms` (`1.97x`) | `2,923.09 ms` | `493.18 ms` | `5.93x` | `Pass 1` | Add stack-scratch schoolbook fast path + Karatsuba crossover on `u64` `BigInt` limb slices in `dreamvm-core-heap::bigint`, avoiding intermediate `Vec` limb allocations |
+| `sieve(16,000)` compute wall | `163.14 ms` (`14.92x`) | `149.48 ms` | `10.78 ms` | `13.86x` | `Pass 1` | Inline `Young` bump-pointer cons/test_heap in JIT-emitted list loops and specialize single-generation minor-GC Cheney root sweeps |
+| `gc_churn` (`64`-tuple list + `512` live) | n/a | `3.420 B` ins (`3,019.7 ns/op`) | `0.382 B` ins (`697.2 ns/op`) | `8.95x` ins / `4.33x` wall | `Pass 1` | Specialize contiguous tuple/cons span copying in `RegionOwner` minor GC and skip mature-region promotion checks when `old` is empty |
+
+### `Ring 1`: `HAMT`, `ETS`, bit-syntax, and byte-list builders
+
+| Metric / workload | Pre-C1/C3 | Wave 5 `dreamvm-core` | OTP 29.0.5 | Ratio | Pass | Next lever |
+| --- | ---: | ---: | ---: | ---: | :---: | --- |
+| `get_hamt_res` / `absent_hamt_res` probes | n/a (`6,038` / `3,478` C1/C3) | `41,689` / `48,282` ins/op | n/a | `6.9x` to `13.9x` vs C1/C3 | `Pass 1` | Lower `maps:get/2,3`, `maps:is_key/2`, and `get_map_elements` on `HDR_HAMT_NODE` directly over `RegionOwner` slices (`phash2` bit-stride + `popcnt`), bypassing `CompatNativeCall` |
+| `maps_rw` (`64`-key `get` + `:=`) | n/a | `2.210 B` ins (`206.6 ns/op`) | `0.847 B` ins (`66.4 ns/op`) | `2.61x` ins / `3.11x` wall | `Pass 1` | Path-copy `HDR_HAMT_NODE` spines directly into `Young` bump space without rebuilding sorted pair vectors |
+| `ets_rw` (`lookup` + `insert`, `500K`) | n/a | `3.464 B` ins (`404.0 ns/op`) | `0.522 B` ins (`53.5 ns/op`) | `6.64x` ins / `7.55x` wall | `Pass 1` | Add direct `CoreBifRegistration` fast paths for `ets:lookup/2` and `ets:insert/2` on uncontended `set` shards, copying tuples straight between `RegionOwner` and `EtsTable` slab |
+| `binary_parse` (`+S1`) | `47.174 B` (`17.27x`) | `71.105 B` ins | `2.684 B` ins | `26.49x` ins | `Pass 1` | Emit inline Cranelift byte/integer loads for byte-aligned `BsStartMatch` / `BsGetInteger2` / `BsGetBinary2` instead of calling generic match-context helpers per segment |
+| `socket_recv_list` (`+S1`) | `362.725 B` (`48.25x`) | `106.235 B` ins | `7.516 B` ins | `14.13x` ins | `Pass 1` | Pre-reserve `2 * len` words in `RegionOwner::young` and write `[TAG_SMALL(byte), next_cons]` pairs in one reverse pass during list-mode socket delivery |
+| `ehash` (`erlang:phash2/2`, `1M`) | n/a | `5.823 B` ins (`258.1 ns/op`) | `1.660 B` ins (`53.3 ns/op`) | `3.51x` ins / `4.85x` wall | `Pass 1` | Register `erlang:phash2/1,2` as a direct `v2` `BifCtx` BIF (zero `CompatNativeCall` wrapper) with immediate-word fast path |
+
+### `Ring 2`: `dreamvm-core-code` and `dreamvm-core-jit` codegen and BIF lowering
+
+| Metric / workload | Pre-C1/C3 | Wave 5 `dreamvm-core` | OTP 29.0.5 | Ratio | Pass | Next lever |
+| --- | ---: | ---: | ---: | ---: | :---: | --- |
+| `fib(37)` / `fib(35)` | `3.531 B` (`1.24x`) / `0.97x` wall | `8.391 B` ins / `104.85 ms` | `2.841 B` ins / `65.82 ms` | `2.95x` ins / `1.59x` wall | `Pass 2` | Propagate known-`TAG_SMALL` types across `IsLt`/`GcBif2(+/-)` basic blocks in `dreamvm-core-jit` and keep `X[0..3]` in Cranelift SSA values across local calls |
+| `mutual(40)` / `mutual(32)` | `15.693 B` (`1.31x`) / `1.18x` wall | `39.799 B` ins / `47.47 ms` | `12.010 B` ins / `11.99 ms` | `3.31x` ins / `3.96x` wall | `Pass 1` | Emit direct intra-module near-call / tail-jump targets inside `JitModule` instead of dispatching local calls through `StepOutcome` trampolines |
+| `callext` (`100M` / `5M`) | `16.980 B` (`2.60x`) / `1.36x` wall | `26.824 B` ins / `47.19 ms` | `6.523 B` ins / `28.91 ms` | `4.11x` ins / `1.63x` wall | `Pass 2` | Cache resolved `(code_epoch, target_fn_ptr)` inline in export entries so cross-module calls avoid `JitModView` hash lookups when `code_epoch` is unchanged |
+| `callext_bif` (`200M` / `5M`) | `19.419 B` (`0.68x`) / `0.40x` wall | `84.884 B` ins / `76.46 ms` | `27.950 B` ins / `33.81 ms` | `3.04x` ins / `2.26x` wall | `Pass 1` | Lower pure guard/scalar `erlang:*` BIFs (`byte_size/1`, `tuple_size/1`, `element/2`, `hd/1`, `tl/1`, `abs/1`) inline in `BCallExt` too, not only `BGcBif*` |
+| `lists_reverse` (`256`-elem, `200K`) | n/a | `7.222 B` ins (`1,352.9 ns/op`) | `0.895 B` ins (`812.7 ns/op`) | `8.07x` ins / `1.66x` wall | `Pass 1` | Implement `lists:reverse/2` as a direct `v2` `CoreBifRegistration` copying `2 * N` words straight into `RegionOwner::young` |
+
+### `Ring 3`: `dreamvm-core-actor` and `dreamvm-core-exec` scheduler, MPSC, and atomics
+
+| Metric / workload | Pre-C1/C3 | Wave 5 `dreamvm-core` | OTP 29.0.5 | Ratio | Pass | Next lever |
+| --- | ---: | ---: | ---: | ---: | :---: | --- |
+| `ring` (`1,000 x 50K` / `750K`) | `63.13 ms` (`4.31x`) / `10.729 B` ins | `30.21 ms` / `5.388 B` ins (`0.010` alloc/hop) | `26.09 ms` / `2.086 B` ins | `1.16x` wall / `2.58x` ins | `Pass 3` | Pre-size `flush_self_turn_signals` small buffer to eliminate the last `0.010` `Vec` growth allocs/hop |
+| `gen_server` (`300K` / `10K`) | `41.192 B` (`12.67x`) / `15.06x` wall | `17.903 B` ins / `152.34 ms` | `3.227 B` ins / `13.32 ms` | `5.55x` ins / `11.44x` wall | `Pass 1` | Implement OTP's `recv_mark` / `recv_set` selective-receive save cursor around `erlang:monitor/2` so `gen:do_call/4` skips already-queued messages in `O(1)` and inline `monitor`/`demonitor` fast paths |
+| `timer_churn` (`200,000`) | `4.518 B` (`3.20x`) | `3.456 B` ins | `1.374 B` ins | `2.52x` ins / `2.18x` cyc | `Pass 2` | Replace binary-heap timer cancellation lookups with hierarchical hashed-wheel slot indices per scheduler shard |
+| `counters_add` (`+S1` / `+S4`) | `4.25x` / `4.22x` ins | `8.334 B` / `8.535 B` ins | `2.883 B` / `2.885 B` ins | `1.73x` / `2.14x` cyc | `Pass 2` | Inline `counters:add/3` lookup via `CoreBifRegistration` without re-checking atom string equality on TLS hits |
+| Daemon `pingpong` (`400K`, `+S1` -> `+S4`) | `61.065 B` -> `61.592 B` | `23.817 B` (`5.41x`) -> `86.018 B` (`19.48x`) | `4.405 B` -> `4.416 B` | `5.41x` -> `19.48x` ins | `Pass 1` | Add bounded adaptive spin (`32` to `64` `pause` iterations) and atomic `parked_mask` check before `Condvar::notify_one` / `futex` syscalls on cross-shard MPSC wakeups; colocate newly spawned linked actors on caller shard until steal |
+| Daemon `mixed` (`+S1` -> `+S4`) | `64.965 B` -> `65.466 B` | `28.881 B` (`4.61x`) -> `71.222 B` (`11.44x`) | `6.262 B` -> `6.228 B` | `4.61x` -> `11.44x` ins | `Pass 1` | Share the same adaptive park/unpark gate and batch cross-shard MPSC signal drains per turn |
+
+### `Ring 4`: Socket/TLS, fragmented distribution, and codecs
+
+| Metric / workload | Pre-C1/C3 | Wave 5 `dreamvm-core` | OTP 29.0.5 | Ratio | Pass | Next lever |
+| --- | ---: | ---: | ---: | ---: | :---: | --- |
+| LiveView `fanout` (`+S4` / `+S32`, `50` bumps) | n/a | `7,132.5` / `42.6 deliv/s` (`7` / `2` errors) | `10,418.0` / `10,224.5 deliv/s` (`0` errors) | `1.46x` (`+S4`), errors > `0` | `Pass 0` (blocked on `7`/`2` burst errors) | Fix `prim_socket` multi-subscriber write-readiness queuing and `EAGAIN` `{select, SelectInfo}` re-arming so simultaneous `16`-subscriber broadcast bursts complete with `0` dropped/timed-out frames at `+S1`, `+S4`, and `+S32` |
+| Large fragmented RPC (`256 KiB`, `1,000` rts) | `12,766.35 msg/s` (`2.01x`) | `7,756.54 msg/s` (`2.03 GB/s`) | `27,204.22 msg/s` | `3.51x` | `Pass 1` | Reuse pooled `64 KiB` fragment buffers and assemble fragmented `DDEP` payloads directly into a single refc binary without intermediate `Vec<u8>` concatenation |
+| `tls_record` (`+S1`) | `1.661 B` (`0.55x`) | `6.998 B` ins | `3.041 B` ins | `2.30x` ins / `2.08x` cyc | `Pass 1` | Port stateful `AeadState` (`LessSafeKey` in-place `seal_in_place_append_tag` / `open_in_place`) to a direct `v2` `CoreBifRegistration` without `CompatNativeCall` byte staging |
+| `crypto_aead` (`1 MiB`, `+S1`) | `1.12x` | `5.054 B` ins | `2.208 B` ins | `2.29x` ins / `2.85x` cyc | `Pass 1` | Borrow `HeapBin`/`RefcBin` input slices directly via `TurnRead` and allocate output `RefcBin` buffer in place before sealing |
+| `etf_roundtrip` (`+S1`) | `12.790 B` (`4.69x`) | `5.020 B` ins | `2.729 B` ins | `1.84x` ins / `2.50x` cyc | `Pass 2` | Stream `term_to_binary` / `binary_to_term` directly between `RegionOwner` and byte cursor without intermediate `erly_etf::Term` AST allocation |
+| `json_rt` (OTP `stdlib` `json`, `50K`) | n/a | `17.346 B` ins (`14,677.7 ns/op`) | `1.274 B` ins (`1,142.8 ns/op`) | `13.62x` ins / `12.84x` wall | `Pass 1` | Driven automatically by `Ring 1` (`binary_parse` inline `bs_get_*` + `maps_rw` `HAMT`) and `Ring 2` (`callext` / `lists_reverse`) |
+
+### `Ring 5`: `#[rustler::nif]` zero-staging shim and full-stack Phoenix LiveView
+
+| Metric / workload | C1/C3 | Wave 5 `dreamvm-core` | OTP 29.0.5 | Ratio | Pass | Next lever |
+| --- | ---: | ---: | ---: | ---: | :---: | --- |
+| `nif_noop` (`0`-arg, `1M`) | timeout before Wave 5 fix | `2.974 B` ins (`257.2 ns/op`) | `0.294 B` ins (`12.2 ns/op`) | `10.11x` ins / `21.02x` wall | `Pass 1` | Dispatch `#[rustler::nif]` directly from `CoreBifEnv` via a stack-allocated `Env` cursor over `&mut RegionOwner`, bypassing `CoreRustlerRuntimeAdapter` per-call `Vec` argument staging |
+| `nif_arith` (`(i64, i64) -> i64`, `1M`) | n/a | `5.444 B` ins (`396.9 ns/op`) | `0.463 B` ins (`49.8 ns/op`) | `11.76x` ins / `7.96x` wall | `Pass 1` | Decode/encode `TAG_SMALL` / `i64` / `Atom` / `Tuple` directly from `RawWord` in `rustler::Term` without materializing `NifCallTermDocument` nodes |
+| `nif_ResourceArc` (`fetch_add`, `500K`) | n/a | `3.721 B` ins (`591.9 ns/op`) | `0.313 B` ins (`68.0 ns/op`) | `11.90x` ins / `8.71x` wall | `Pass 1` | Read `HDR_COLD_HANDLE` directly from `RegionOwner` into `SharedColdResourceTable::with_resource` |
+| `nif_serde` (`SerdeTerm` echo, `100K`) | n/a | `36.298 B` ins (`17,205.7 ns/op`) | `1.557 B` ins (`872.2 ns/op`) | `23.31x` ins / `19.73x` wall | `Pass 1` | Stream `rustler::serde::Deserializer` / `Serializer` straight over `TurnRead` and `RegionOwner` builders without allocating intermediate `NifCallTermDocument` `Arc` trees |
+| `nif_dirty_cpu` (`4 KiB`, `50K`) | n/a | `4.268 B` ins (`40,897.2 ns/op`) | `1.196 B` ins (`13,646.9 ns/op`) | `3.57x` ins / `3.00x` wall | `Pass 1` | Replace per-call OS thread spawn in dirty NIF execution with a bounded persistent dirty-CPU / dirty-IO worker pool |
+| Phoenix LiveView `pingpong` (`+S4`) | `765.9 rt/s` | `8,164.5 rt/s` (`p50 = 1.40 ms`) | `123,033.6 rt/s` (`p50 = 0.12 ms`) | `15.07x` | `Pass 1` | Compounds `Ring 0` (`RegionOwner` density: `1,244 MiB` -> `< 250 MiB` `VmHWM`), `Ring 1` (`HAMT` + `binary_parse`), `Ring 2` (full Cranelift lowering for `Jason`/`Plug`/`Phoenix.Channel`/`LiveView` modules), `Ring 3` (`gen_server` `recv_mark` + cross-shard wakeup), and `Ring 4` (`tls_record`) |
+| Phoenix LiveView `saturation` (`+S32`, `p8`) | `934.9 rt/s` | `10,572.4 rt/s` (`p50 = 5.99 ms`) | `65,237.6 rt/s` (`p50 = 1.74 ms`) | `6.17x` | `Pass 1` | Same inner-ring cascade plus `Ring 3` `+S32` work-stealing/doorbell contention reduction |
+
+## Measurement and tournament discipline
+
+Every optimization batch on this map follows [performance stewardship](../stewardship/performance.md):
+
+1. **One ring, one named lever per batch:** change one concrete data structure,
+   codegen rule, or fast path with a stated hypothesis and stop condition.
+2. **Deletion-first binary hygiene:** once Wave 6 deletes the 20 retiring
+   legacy crates, re-run `elf_xray.py` to confirm `.text` drops by the retired
+   `dreamvm_{term,sched,interp,jit_cranelift,process}` footprint (`> 15 MiB` of
+   legacy `.text`) before starting `Ring 0` Pass 2 layout work.
+3. **Quiet-host serialized replay:** verify zero competing compiler, test, or
+   BEAM processes (`pgrep -ax 'cargo|rustc|cargo-nextest|nextest|beam.smp'`),
+   build ordinary `--release` artifacts into `TARGET_DIR`, and run only the
+   affected ring's benchmark script during iteration, reserving the full
+   10-suite campaign for ring milestones:
+
+```bash
+cargo build --release -p dreamvm-cli --bins --example dist_storm
+cargo build --release -p dreamvm-acceptance --bin ws-load-client
+
+DREAM_BIN="$TARGET_DIR/release/dreamvm" bash scripts/perf-throughput.sh
+DREAM_CLI_BIN="$TARGET_DIR/release/dreamvm" bash scripts/perf-counters.sh
+python3 scripts/perf-process-density.py \
+  --dream-bin "$TARGET_DIR/release/dreamvm" --counts 1000,10000,100000
+DREAM_CLI_BIN="$TARGET_DIR/release/dreamvm" bash scripts/perf-subsystems.sh
+DREAM_CLI_BIN="$TARGET_DIR/release/dreamvm" bash scripts/perf-nif.sh
+DREAM_CLI_BIN="$TARGET_DIR/release/dreamvm" bash scripts/perf-daemon.sh
+DREAM_BIN="$TARGET_DIR/release/dreamvm" \
+  STORM_BIN="$TARGET_DIR/release/examples/dist_storm" \
+  bash scripts/perf-dist-throughput.sh
+```

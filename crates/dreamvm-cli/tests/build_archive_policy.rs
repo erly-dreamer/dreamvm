@@ -632,7 +632,7 @@ fn produced_image_is_admitted_only_when_explicitly_attached() {
         std::fs::read(Path::new(env!("OUT_DIR")).join("embedded_boot_image.bin")).unwrap();
     let comparison = dreamvm_cli::compiled_runtime_bundle(profile, ApplicationBundle::empty())
         .unwrap()
-        .with_otp_boot_image(image_bytes, dreamvm_interp::pinned_otp_version())
+        .with_otp_boot_image(image_bytes, dreamvm_config::pinned_otp_version())
         .unwrap();
     let mut comparison_path = CodePath::new();
     comparison.install(&mut comparison_path);

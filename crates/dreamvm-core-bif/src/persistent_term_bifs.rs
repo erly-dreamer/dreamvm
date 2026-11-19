@@ -1,10 +1,11 @@
-//! Direct zero-alloc Micro-Core `CoreBifRegistration` entries for `persistent_term:*`
+//! Direct zero-alloc `CoreBifRegistration` entries for `persistent_term:*`
 //! backed by `CoreBifEnv::persistent_terms` (`CorePersistentTermTable`).
 
-use dreamvm_bif_traits::core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_bif_traits::core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_bif_traits::core_heap::persistent_term::PersistentPutNewResult;
-use dreamvm_bif_traits::core_word::{ATOM_FALSE, ATOM_OK, ATOM_TRUE, RawWord};
+use dreamvm_core_heap::persistent_term::PersistentPutNewResult;
+use dreamvm_core_word::{ATOM_FALSE, ATOM_OK, ATOM_TRUE, RawWord};
+
+use crate::registry::{CoreBifEnv, CoreBifRegistration};
+use crate::{BifErr, BifRet, BifVal};
 
 fn cbif_pt_get_0<'call>(
     env: &mut CoreBifEnv<'_, 'call, '_>,

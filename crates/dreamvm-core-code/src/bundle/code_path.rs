@@ -45,11 +45,6 @@ use dreamvm_resources::process_exit::{ProcessExitCleanup, register};
 use erly_symbols::Atom;
 use sha2::{Digest, Sha256};
 
-use dreamvm_boot_image::{
-    ArchiveSha256, BootImage, DecodeLimits, EntryPath, FormatError, ImageRequirements,
-    SchemaVersions, SourceIdentity, SourceLocator, SourceRole, VirtualRoot,
-};
-
 use crate::archive_entry::{ArchiveEntryReadError, read_archive_entry};
 use crate::ez_archive;
 
@@ -207,7 +202,7 @@ pub struct ResolvedModule {
     pub filename: PathBuf,
     /// Raw `.beam` bytes read from `filename`.
     pub bytes: Vec<u8>,
-    boot_image_origin: Option<ResolvedBootImageOrigin>,
+    boot_image_origin: Option<ResolvedRawBootImageOrigin>,
 }
 
 impl ResolvedModule {
@@ -220,7 +215,10 @@ impl ResolvedModule {
         }
     }
 
-    pub(crate) fn boot_image_origin(&self) -> Option<&ResolvedBootImageOrigin> {
+    /// Return the optional raw boot-image origin attached to an embedded archive resolution.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn raw_boot_image_origin(&self) -> Option<&ResolvedRawBootImageOrigin> {
         self.boot_image_origin.as_ref()
     }
 }
@@ -233,59 +231,40 @@ impl PartialEq for ResolvedModule {
 
 impl Eq for ResolvedModule {}
 
+/// Layer-agnostic raw boot-image attachment carried on [`CodePath`].
+#[doc(hidden)]
 #[derive(Clone)]
-struct AttachedBootImage {
-    candidate: AttachedBootImageCandidate,
-    requirements: ImageRequirements,
+pub struct RawBootImageAttachment {
+    /// Raw encoded boot-image bytes.
+    pub bytes: Arc<[u8]>,
+    /// Required OTP release string.
+    pub otp_release: String,
+    /// Optional pre-parsed cache populated by higher-layer boot-image consumers.
+    pub parsed_cache: Arc<OnceLock<Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
-#[derive(Clone)]
-enum AttachedBootImageCandidate {
-    Valid(Arc<BootImage>),
-    Invalid(FormatError),
-}
-
-impl fmt::Debug for AttachedBootImage {
+impl fmt::Debug for RawBootImageAttachment {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut debug = formatter.debug_struct("AttachedBootImage");
-        match &self.candidate {
-            AttachedBootImageCandidate::Valid(image) => {
-                debug.field("header", image.header());
-            }
-            AttachedBootImageCandidate::Invalid(error) => {
-                debug.field("format_error", error);
-            }
-        }
-        debug.field("requirements", &self.requirements).finish()
+        formatter
+            .debug_struct("RawBootImageAttachment")
+            .field("byte_len", &self.bytes.len())
+            .field("otp_release", &self.otp_release)
+            .finish()
     }
 }
 
+/// Layer-agnostic embedded-archive provenance paired with a [`RawBootImageAttachment`].
+#[doc(hidden)]
 #[derive(Clone, Debug)]
-pub(crate) struct ResolvedBootImageOrigin {
-    attachment: AttachedBootImage,
-    source: SourceIdentity,
-    entry: EntryPath,
-}
-
-impl ResolvedBootImageOrigin {
-    pub(crate) fn image(&self) -> Result<&BootImage, &FormatError> {
-        match &self.attachment.candidate {
-            AttachedBootImageCandidate::Valid(image) => Ok(image),
-            AttachedBootImageCandidate::Invalid(error) => Err(error),
-        }
-    }
-
-    pub(crate) fn requirements(&self) -> &ImageRequirements {
-        &self.attachment.requirements
-    }
-
-    pub(crate) fn source(&self) -> &SourceIdentity {
-        &self.source
-    }
-
-    pub(crate) fn entry(&self) -> &EntryPath {
-        &self.entry
-    }
+pub struct ResolvedRawBootImageOrigin {
+    /// Attached raw boot-image payload and lazy parse cache.
+    pub attachment: RawBootImageAttachment,
+    /// Virtual archive root (`EMBEDDED_OTP_ROOT` or `EMBEDDED_ELIXIR_ROOT`).
+    pub archive_root: &'static str,
+    /// SHA-256 digest of the backing embedded archive ZIP.
+    pub archive_sha256: [u8; 32],
+    /// Relative ZIP entry path of the resolved `.beam` module.
+    pub entry_name: String,
 }
 
 /// Files materialized for one code path's embedded archives.
@@ -545,7 +524,7 @@ pub struct CodePath {
     embedded_archives: Vec<crate::EmbeddedArchive>,
     /// Optional pre-lowered accelerator. It is not a path entry and therefore
     /// cannot participate in source selection or shadowing.
-    boot_image: Option<AttachedBootImage>,
+    boot_image: Option<RawBootImageAttachment>,
     /// Lazy backing files used only when an embedded resource is opened through
     /// OTP's device-based file protocol. Clones share the store; independently
     /// constructed code paths do not.
@@ -723,48 +702,23 @@ impl CodePath {
     ///
     /// # Errors
     ///
-    /// Returns [`FormatError`] when `bytes` are not a decodable boot image:
-    /// a bad magic or version, a section that violates the decode limits, or a
-    /// checksum that does not cover the payload. The prior attachment, if any,
-    /// is left in place.
-    pub fn attach_boot_image(
-        &mut self,
-        bytes: impl Into<Arc<[u8]>>,
-        otp_release: impl Into<String>,
-    ) -> Result<(), FormatError> {
-        let image = BootImage::decode(bytes, DecodeLimits::default())?;
-        self.boot_image = Some(AttachedBootImage {
-            candidate: AttachedBootImageCandidate::Valid(Arc::new(image)),
-            requirements: ImageRequirements {
-                schemas: SchemaVersions::CURRENT,
-                otp_release: otp_release.into(),
-            },
-        });
-        Ok(())
+    /// Attach raw pre-lowered boot-image bytes and an optional pre-validated cache.
+    #[doc(hidden)]
+    pub fn set_raw_boot_image_attachment(&mut self, attachment: RawBootImageAttachment) {
+        self.boot_image = Some(attachment);
     }
 
     /// Attach a bundled accelerator without making malformed optional bytes a
     /// runtime-construction failure.
-    ///
-    /// Unlike the public transactional seam, a compiled runtime must retain a
-    /// decode failure long enough for an exact embedded source winner to report
-    /// typed raw fallback. Runtime bundles call this only after registering the
-    /// paired archive; the attachment is never a code-path entry.
     pub(crate) fn attach_runtime_boot_image(
         &mut self,
         bytes: impl Into<Arc<[u8]>>,
         otp_release: impl Into<String>,
     ) {
-        let candidate = match BootImage::decode(bytes, DecodeLimits::default()) {
-            Ok(image) => AttachedBootImageCandidate::Valid(Arc::new(image)),
-            Err(error) => AttachedBootImageCandidate::Invalid(error),
-        };
-        self.boot_image = Some(AttachedBootImage {
-            candidate,
-            requirements: ImageRequirements {
-                schemas: SchemaVersions::CURRENT,
-                otp_release: otp_release.into(),
-            },
+        self.boot_image = Some(RawBootImageAttachment {
+            bytes: bytes.into(),
+            otp_release: otp_release.into(),
+            parsed_cache: Arc::new(OnceLock::new()),
         });
     }
 
@@ -773,23 +727,19 @@ impl CodePath {
         archive: &crate::EmbeddedArchive,
         dir: &Path,
         module: &str,
-    ) -> Option<ResolvedBootImageOrigin> {
+    ) -> Option<ResolvedRawBootImageOrigin> {
         let attachment = self.boot_image.clone()?;
-        let role = match archive.root() {
-            crate::EMBEDDED_OTP_ROOT => SourceRole::OtpRuntime,
-            crate::EMBEDDED_ELIXIR_ROOT => SourceRole::ElixirRuntime,
+        let archive_root = match archive.root() {
+            crate::EMBEDDED_OTP_ROOT => crate::EMBEDDED_OTP_ROOT,
+            crate::EMBEDDED_ELIXIR_ROOT => crate::EMBEDDED_ELIXIR_ROOT,
             _ => return None,
         };
-        let root = VirtualRoot::new(archive.root()).ok()?;
-        let entry = EntryPath::new(archive.module_entry_name(dir, module)?).ok()?;
-        let source = SourceIdentity::new(
-            SourceLocator::new(role, root),
-            ArchiveSha256::new(archive.sha256_bytes()),
-        );
-        Some(ResolvedBootImageOrigin {
+        let entry_name = archive.module_entry_name(dir, module)?;
+        Some(ResolvedRawBootImageOrigin {
             attachment,
-            source,
-            entry,
+            archive_root,
+            archive_sha256: archive.sha256_bytes(),
+            entry_name,
         })
     }
 

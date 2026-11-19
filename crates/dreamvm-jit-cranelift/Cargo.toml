@@ -52,6 +52,7 @@ proptest = { workspace = true }
 # The real transaction consumer links an application-style process callback.
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-core-bif = { workspace = true }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-trace = { path = "../dreamvm-trace" }
 inventory = { workspace = true }

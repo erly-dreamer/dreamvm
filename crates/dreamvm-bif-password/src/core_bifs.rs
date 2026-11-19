@@ -3,11 +3,11 @@
 
 use argon2::{Argon2, Block, Params, Version};
 use base64::Engine as _;
-use dreamvm_bif_traits::core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_bif_traits::core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_bif_traits::core_heap::bigint::to_i64_in_heap;
-use dreamvm_bif_traits::core_heap::binary::{alloc_binary_raw, read_binary};
-use dreamvm_bif_traits::core_word::{RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE};
+use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_heap::bigint::to_i64_in_heap;
+use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_word::{RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE};
 
 use crate::nif::{
     argon2_algo, argon2_compute_error, argon2_encodedlen, argon2_error_message, constant_time_eq,

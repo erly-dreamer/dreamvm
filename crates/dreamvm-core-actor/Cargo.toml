@@ -16,9 +16,14 @@ beam = ["native-processes", "dep:dreamvm-core-code"]
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-code = { workspace = true, optional = true }
+erly-etf = { workspace = true }
+erly-node-substrate = { workspace = true }
+erly-symbols = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
+erly-node-substrate-conformance = { workspace = true }
 
 [lints]
 workspace = true

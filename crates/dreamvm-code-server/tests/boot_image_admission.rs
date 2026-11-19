@@ -10,9 +10,9 @@ use dreamvm_boot_image::{
     SchemaVersions, SourceIdentity, SourceLocator, SourceRole, VirtualRoot,
 };
 use dreamvm_code_server::{
-    ApplicationBundle, BootImageAdmission, BootImageFallback, CodePath, CodeServer, DeleteResult,
-    EMBEDDED_OTP_ROOT, EmbeddedArchive, LoadResult, LoadedFilename, PrepareCallablePurge,
-    RuntimeBundle, prepare_resolved_module,
+    ApplicationBundle, BootImageAdmission, BootImageFallback, CodePath, CodePathBootImageExt,
+    CodeServer, DeleteResult, EMBEDDED_OTP_ROOT, EmbeddedArchive, LoadResult, LoadedFilename,
+    PrepareCallablePurge, RuntimeBundle, prepare_resolved_module,
 };
 use dreamvm_ir::{AtomAdmissionPlan, encode_relocatable_module, lower};
 use dreamvm_loader::{BeamSourceIdentity, RawBeamSha256, parse_beam};

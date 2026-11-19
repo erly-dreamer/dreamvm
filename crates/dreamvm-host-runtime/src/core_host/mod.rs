@@ -1,7 +1,7 @@
 //! Next-generation polyglot Rust SDK runtime, process homes, and OTP host
 //! drivers built directly on `dreamvm-core-{word,heap,bif,actor}`,
 //! `dreamvm-core-{code,exec}` (`feature = "beam"`), `dreamvm_nif::core_codec`,
-//! and `dreamvm_node_substrate::core_substrate`.
+//! and `dreamvm_core_actor::substrate`.
 
 pub mod gen_server;
 pub mod homes;

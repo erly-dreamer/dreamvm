@@ -27,7 +27,8 @@ use dreamvm_boot_image::{
     SchemaVersions, SourceIdentity, SourceLocator, SourceRole, VirtualRoot,
 };
 use dreamvm_code_server::{
-    BootImageAdmission, CodePath, EMBEDDED_OTP_ROOT, EmbeddedArchive, prepare_resolved_module,
+    BootImageAdmission, CodePath, CodePathBootImageExt, EMBEDDED_OTP_ROOT, EmbeddedArchive,
+    prepare_resolved_module,
 };
 use dreamvm_etf::owned_to_etf;
 use dreamvm_ir::{AtomAdmissionPlan, DreamModule, encode_relocatable_module, lower};

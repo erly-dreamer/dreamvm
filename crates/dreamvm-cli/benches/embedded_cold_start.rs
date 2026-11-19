@@ -52,7 +52,7 @@ fn embedded_otp_bundle() -> dreamvm_cli::RuntimeBundle {
     embedded_otp_bundle_without_image()
         .with_otp_boot_image(
             EMBEDDED_OTP_BOOT_IMAGE,
-            dreamvm_interp::pinned_otp_version(),
+            dreamvm_config::pinned_otp_version(),
         )
         .expect("the historical enabled row requires the compiled OTP image")
 }

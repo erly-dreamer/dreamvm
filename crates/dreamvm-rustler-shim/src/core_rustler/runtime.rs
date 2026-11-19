@@ -500,7 +500,7 @@ impl CoreResourceDomain {
             };
 
             let res = with_core_resource_domain(self, || {
-                dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+                dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
                     with_core_resource_callback(|| {
                         let mut arena = DetachedArena::with_atoms_and_resources(
                             Arc::clone(&self.atoms),
@@ -786,7 +786,7 @@ impl CoreModuleNifLoader {
         let mut committed_tx: Option<CoreResourceStagingTx> = None;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             crate::init_resource_allocation::with_scope(|| {
-                dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+                dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
                     arena.run(|bridge_env| {
                         let holder = BridgeHolder { bridge: bridge_env };
                         let frame = CoreEnvFrame {
@@ -889,7 +889,7 @@ pub fn run_core_nif_with_exception<'call>(
         .map(|adapter| adapter as &dyn CoreHostOps);
 
     with_core_resource_domain(domain, || {
-        dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+        dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
             with_nif_env(
                 ctx,
                 &domain.atoms,
@@ -1097,7 +1097,7 @@ where
                 return DirtyCoreNifOutcome::BadArg;
             };
             with_core_resource_domain(&domain, || {
-                dreamvm_bif_traits::scheduler_thread::with_scheduler_thread(|| {
+                dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
                     let mut worker_arena = DetachedArena::with_atoms_and_resources(
                         Arc::clone(&domain.atoms),
                         Arc::clone(&domain.table),

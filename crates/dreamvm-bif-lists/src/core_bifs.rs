@@ -1,14 +1,12 @@
 //! Direct zero-alloc Micro-Core `CoreBifRegistration` entries for `lists:keymember/3`,
 //! `lists:keysearch/3`, and `lists:subtract/2`.
 
-use dreamvm_bif_traits::core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_bif_traits::core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_bif_traits::core_heap::bigint::{is_integer_in_heap, read_bigint_limbs};
-use dreamvm_bif_traits::core_heap::ets_full::hash_term_exact;
-use dreamvm_bif_traits::core_heap::term_cmp::{term_eq_arith, term_eq_exact};
-use dreamvm_bif_traits::core_word::{
-    ATOM_FALSE, ATOM_TRUE, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE,
-};
+use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_heap::bigint::{is_integer_in_heap, read_bigint_limbs};
+use dreamvm_core_heap::ets_full::hash_term_exact;
+use dreamvm_core_heap::term_cmp::{term_eq_arith, term_eq_exact};
+use dreamvm_core_word::{ATOM_FALSE, ATOM_TRUE, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE};
 use std::collections::HashMap;
 
 enum PosKind {

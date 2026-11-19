@@ -4,20 +4,18 @@
 
 use std::io::Write as _;
 
-use dreamvm_bif_traits::compat_v1::{ExcClass, raise_cold_raw};
-use dreamvm_bif_traits::core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_bif_traits::core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_bif_traits::core_heap::bigint::{from_i64, from_sign_and_limbs, read_bigint_limbs};
-use dreamvm_bif_traits::core_heap::binary::{alloc_binary_raw, read_binary};
-use dreamvm_bif_traits::core_heap::flatmap::{
-    MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw,
-};
-use dreamvm_bif_traits::core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
-use dreamvm_bif_traits::core_heap::region::{TurnRead, compute_key_tuple_flags};
-use dreamvm_bif_traits::core_heap::term_cmp::{collect_map_pairs, map_key_cmp, term_eq_exact};
-use dreamvm_bif_traits::core_word::{
+use dreamvm_core_bif::compat_v1_shim::{ExcClass, raise_cold_raw};
+use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_heap::bigint::{from_i64, from_sign_and_limbs, read_bigint_limbs};
+use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_heap::flatmap::{MAX_FLATMAP_ARITY, alloc_flatmap_with_descriptor_raw};
+use dreamvm_core_heap::hamt::{alloc_empty_hamt_raw, hamt_insert_raw};
+use dreamvm_core_heap::region::{TurnRead, compute_key_tuple_flags};
+use dreamvm_core_heap::term_cmp::{collect_map_pairs, map_key_cmp, term_eq_exact};
+use dreamvm_core_word::{
     ATOM_FALSE, ATOM_TRUE, HDR_BIG_INT, HDR_FLATMAP, HDR_FLOAT, HDR_HAMT_NODE, HDR_SUBTAG_MASK,
-    RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE,
+    RawWord, SPACE_YOUNG, TAG_BOXED, TAG_CONS, TAG_TUPLE, format_float,
 };
 use num_bigint::{BigInt as NumBigInt, Sign};
 
@@ -422,7 +420,7 @@ fn encode_key_bytes(
                     }
                     let v = if f == 0.0 { 0.0 } else { f };
                     out.push(b'"');
-                    out.extend_from_slice(dreamvm_term::format_float(v).as_bytes());
+                    out.extend_from_slice(format_float(v).as_bytes());
                     out.push(b'"');
                     return Ok(());
                 }
@@ -607,7 +605,7 @@ fn run_encode_ejson(
                                 return Err(BadJson::Ejson(word));
                             }
                             let v = if f == 0.0 { 0.0 } else { f };
-                            out.extend_from_slice(dreamvm_term::format_float(v).as_bytes());
+                            out.extend_from_slice(format_float(v).as_bytes());
                         }
                         HDR_BIG_INT => {
                             let (neg, limbs) = read_bigint_limbs(&read, read.brand(word))

@@ -193,7 +193,7 @@ the service may bind it.
 ### N02: code-path and boot-image preparation
 
 - Frontier: `TRIGGER`.
-- Evidence: [`CodePath` and `ResolvedModule`](../../../crates/dreamvm-code-server/src/code_path.rs),
+- Evidence: [`CodePath` and `ResolvedModule`](../../../crates/dreamvm-core-code/src/bundle/code_path.rs),
   and [`PreparedResolvedModule`, `prepare_resolved_module`, `prepare_fallback`,
   and `prepare_raw`](../../../crates/dreamvm-code-server/src/boot_image_admission.rs).
 - Current authority: `dreamvm-code-server` resolves bytes or a pre-lowered boot

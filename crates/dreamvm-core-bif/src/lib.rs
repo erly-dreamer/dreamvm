@@ -12,9 +12,14 @@
 use core::hint::cold_path;
 use core::marker::PhantomData;
 
+pub mod declaration;
 pub mod oracle_bifs;
+pub mod persistent_term_bifs;
 pub mod registry;
+#[doc(hidden)]
+pub mod scheduler_thread;
 pub mod stdlib_ext;
+pub use declaration::BifDeclaration;
 pub use registry::{
     CORE_BIF_TABLE, CoreBifEntry, CoreBifEnv, CoreBifFn, CoreBifRegistration, CoreBifRegistry,
     term_to_binary_with_fun_resolver,

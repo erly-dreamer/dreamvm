@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use std::time::Duration;
 
+use dreamvm_core_actor::substrate::{ActorKernel, DirectNodeSubstrate};
 use dreamvm_core_actor::{GenCallFrom, MigrationError};
 use dreamvm_core_word::RawWord;
 use dreamvm_host_runtime::core_host::{
@@ -32,7 +33,6 @@ use dreamvm_host_runtime::core_host::{
     CoreSupervisedChild, CoreSupervisorHost, CoreTypedService, CoreVm, CoreVmConfig,
 };
 use dreamvm_nif::{BeamDecode, BeamEncode};
-use dreamvm_node_substrate::{ActorKernel, DirectNodeSubstrate};
 use dreamvm_resources::NifResource;
 use dreamvm_resources::core_resource::{CoreOnOwnerDown, CorePid, CoreResource};
 use erly_etf::Term as EtfTerm;
@@ -46,12 +46,12 @@ use erly_supervisor_host_core::{
 use erly_symbols::{Atom, Pid as ErlPid};
 
 #[cfg(feature = "beam")]
+use dreamvm_core_actor::substrate::CoreOutboundEffect;
+#[cfg(feature = "beam")]
 use dreamvm_host_runtime::core_host::{
     CoreApplyError, CoreBoundaryOutcome, CoreCapturingIoSink, CoreCodeHost, CoreErpcHost,
     CoreFileHost, CoreGlobalHost, CoreIoHost, CorePgHost, decode_from_detached, encode_to_detached,
 };
-#[cfg(feature = "beam")]
-use dreamvm_node_substrate::CoreOutboundEffect;
 
 fn boot_native_and_default_vms(cfg_fn: impl Fn() -> CoreVmConfig) -> Vec<CoreVm> {
     #[cfg(feature = "beam")]

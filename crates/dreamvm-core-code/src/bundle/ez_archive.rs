@@ -216,7 +216,7 @@ pub(crate) const ARCHIVE_EXTENSION: &str = ".ez";
 /// * `entry_path` does not exist in the archive.
 ///
 /// The returned bytes are fully decompressed (ready to pass to
-/// `dreamvm_loader::parse_beam`).
+/// `dreamvm_core_code::beam_loader::load_beam_module`).
 pub(crate) fn read_entry(
     cache: &ArchiveCache,
     archive_path: &Path,

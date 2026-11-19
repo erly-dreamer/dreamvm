@@ -22,7 +22,7 @@ fn namespaced_erl_version_identifies_dream_and_the_compatible_otp_release() {
 
 #[test]
 fn namespaced_erl_accepts_its_canonical_emulator_selection() {
-    let emu_type = dreamvm_interp::compiled_emulator_type();
+    let emu_type = dreamvm_config::compiled_emulator_type();
     // The ordinary CLI installs the paired runtime factory and finalized plan.
     let emu_flavor = if dreamvm_jit_cranelift::execution_word_jit_is_compiled()
         && cfg!(all(
@@ -83,7 +83,7 @@ fn namespaced_erl_accepts_its_canonical_emulator_selection() {
 
 #[test]
 fn namespaced_erl_rejects_an_unavailable_emulator_variant_clearly() {
-    let available_type = dreamvm_interp::compiled_emulator_type();
+    let available_type = dreamvm_config::compiled_emulator_type();
     let unavailable_type = if available_type == "debug" {
         "opt"
     } else {

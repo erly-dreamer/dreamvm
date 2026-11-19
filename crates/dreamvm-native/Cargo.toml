@@ -15,7 +15,7 @@ native-processes = [
 beam = [
     "native-processes",
     "dep:dreamvm-bif-macro",
-    "dep:dreamvm-code-server",
+    "dep:dreamvm-core-code",
     "dep:dreamvm-node",
     "dreamvm-host-runtime/beam",
 ]
@@ -51,7 +51,7 @@ dreamvm-node = { path = "../dreamvm-node", optional = true }
 dreamvm-fiber = { path = "../dreamvm-fiber" }
 # Link-time metadata for unchanged NIF wrapper packages. The public facade
 # exposes only the declaration macro; lookup and load policy stay in the VM.
-dreamvm-code-server = { path = "../dreamvm-code-server", optional = true }
+dreamvm-core-code = { workspace = true, optional = true }
 # The raw ETF GenServer authoring vocabulary.
 # GenCallEnvelope is part of the raw callback signature.
 # The term used by raw ETF callbacks.

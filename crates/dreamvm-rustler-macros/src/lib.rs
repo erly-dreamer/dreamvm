@@ -968,6 +968,8 @@ pub fn init(input: TokenStream) -> TokenStream {
         #[doc(hidden)]
         pub const #module_const: &str = #module;
 
+        const _: fn() = ::rustler::__private::retain_rustler_runtime_adapter;
+
         #load_thunk
         #selected_load_registration
 

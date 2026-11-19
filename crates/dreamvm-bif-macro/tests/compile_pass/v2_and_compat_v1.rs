@@ -1,9 +1,10 @@
-//! Compile direct v2 and compat-v1 `CoreBifRegistration` callbacks via `dreamvm-bif-traits`.
+//! Compile direct v2 and compat-v1 `CoreBifRegistration` callbacks via `dreamvm-core-bif`.
 use dreamvm_bif_macro::bif;
-use dreamvm_bif_traits::compat_v1::{
-    CompatBifArgs, CompatNativeCall, CompatOutcome, CompatProcessCtx, RawWord,
+use dreamvm_core_bif::compat_v1_shim::{
+    CompatBifArgs, CompatNativeCall, CompatOutcome, CompatProcessCtx,
 };
-use dreamvm_bif_traits::core_bif::{BifCtx, BifRet, BifVal, CoreBifEnv, CoreBifFn};
+use dreamvm_core_bif::{BifCtx, BifRet, BifVal, CoreBifEnv, CoreBifFn};
+use dreamvm_core_word::RawWord;
 
 #[bif(module = "erlang", name = "v2_id", arity = 1, cost = 1)]
 fn v2_id<'call>(_ctx: &mut BifCtx<'call>, args: &[BifVal<'call>]) -> BifRet<'call> {

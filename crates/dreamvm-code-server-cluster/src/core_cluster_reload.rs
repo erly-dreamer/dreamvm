@@ -2042,8 +2042,8 @@ impl CoreClusterNode {
     /// running `on_load_runner` during `Commit` staging.
     ///
     /// On `RollbackCommit`, re-promotes `old -> curr` and discards the
-    /// rolled-back `curr` generation so `old` becomes `None` (matching
-    /// `dreamvm_code_server::CodeServer::rollback_to_old`).
+    /// rolled-back `curr` generation so `old` becomes `None` (matching OTP
+    /// `code_server` rollback semantics).
     ///
     /// # Errors
     ///

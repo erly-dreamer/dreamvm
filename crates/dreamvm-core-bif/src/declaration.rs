@@ -1,10 +1,10 @@
-//! Link-time identity of a canonical BIF declaration.
+//! Link-time identity of a canonical `#[bif]` declaration.
 
-/// The identity and declaring package of one `#[bif]` function.
+/// Identity and declaring Cargo package of one `#[bif]` function.
 ///
-/// The macro emits a public `*_BIF` constant and submits the same value to
-/// this inventory. Native NIF interception checks the constant against its
-/// declared target without acquiring a second callback authority.
+/// `#[bif]` emits a public `*_BIF` constant and submits the same value to
+/// `inventory` so NIF interception declarations can verify exact function
+/// coverage at startup without acquiring a second callback table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BifDeclaration {
     /// BEAM module name.

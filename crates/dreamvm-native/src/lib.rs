@@ -403,7 +403,7 @@ pub mod bif {
         NativeCall, NativeOutcome, RegionSetIntegerSignMagnitude, RegionSetListVisit, TermRef,
         TermRefListItem,
     };
-    pub use dreamvm_code_server::register_nif_interception;
+    pub use dreamvm_core_code::register_nif_interception;
     pub use dreamvm_error::{ResumeRecipe, resume};
     pub use dreamvm_messaging::ProcessApplyResult;
     pub use dreamvm_process::ProcessBifContext;

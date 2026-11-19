@@ -10,40 +10,24 @@
 use erly_symbols::Atom;
 
 mod cost;
-mod declaration;
 mod introspection;
 mod kernel;
 mod nif_call_process;
 mod nif_resource_callback;
-#[doc(hidden)]
-pub mod scheduler_thread;
 mod selected;
 mod term_document;
 #[doc(hidden)]
 pub mod v2_bridge;
 
-/// Hidden Micro-Core v2 BIF ABI re-export for `#[bif]` expansions in crates that
-/// depend on `dreamvm-bif-traits` without naming `dreamvm-core-bif` directly.
 #[doc(hidden)]
-pub use dreamvm_core_bif as core_bif;
-#[doc(hidden)]
-pub use dreamvm_core_heap as core_heap;
-#[doc(hidden)]
-pub use dreamvm_core_word as core_word;
-
-/// Hidden lexical v1-over-`BifCtx` compatibility shim re-exports for BIF re-hosting.
-#[doc(hidden)]
-pub mod compat_v1 {
-    pub use dreamvm_core_bif::compat_v1_shim::*;
-    pub use dreamvm_core_word::RawWord;
-}
+pub use dreamvm_core_bif::scheduler_thread;
 
 pub use cost::{
     BIF_COST_LIST_CELL_LIMIT, BifCostMetadata, BifCostPole, BifSchedule, BifVisibility,
     DeclaredBifCostKind, DeclaredBifCostProvenance, EmbeddedBifCost, EmbeddedBifCostOverlay,
     NativeAuthoringSurface, ReductionChargeOwner, ResolvedBifCostProvenance,
 };
-pub use declaration::BifDeclaration;
+pub use dreamvm_core_bif::BifDeclaration;
 pub use introspection::{MemoryStats, ProcessSummary};
 pub use kernel::{KernelMask, Sig};
 pub use nif_call_process::{NifCallOutcome, NifCallProcessEnv, ProcessIndependentNifEnv};

@@ -523,7 +523,7 @@ pub(super) fn parse_start_epmd(tokens: &[String]) -> Result<Option<&'static str>
 /// value that executable reports through `system_info(emu_type)`. Other values
 /// must stay loud because they request a different executable.
 pub(super) fn validate_emulator_selection(tokens: &[String]) -> Result<(), String> {
-    let mut emu_type = dreamvm_interp::compiled_emulator_type();
+    let mut emu_type = dreamvm_config::compiled_emulator_type();
     let mut emu_flavor = "smp";
     let mut i = 0;
 
@@ -545,7 +545,7 @@ pub(super) fn validate_emulator_selection(tokens: &[String]) -> Result<(), Strin
         i += 1 + erlexec_value_skip(tokens, i);
     }
 
-    let current_type = dreamvm_interp::compiled_emulator_type();
+    let current_type = dreamvm_config::compiled_emulator_type();
     if emu_type == current_type && emu_flavor == "smp" {
         Ok(())
     } else {

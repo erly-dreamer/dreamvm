@@ -48,6 +48,7 @@ dreamvm-logging = { path = "../dreamvm-logging" }
 # is about to be caught + isolated by a synchronous native dispatch catch_unwind.
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-core-actor = { path = "../dreamvm-core-actor", features = ["beam"] }
+dreamvm-core-code = { path = "../dreamvm-core-code" }
 dreamvm-core-exec = { path = "../dreamvm-core-exec" }
 dreamvm-core-heap = { path = "../dreamvm-core-heap" }
 dreamvm-core-jit = { path = "../dreamvm-core-jit" }

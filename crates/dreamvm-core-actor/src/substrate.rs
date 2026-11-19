@@ -16,12 +16,6 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dreamvm_core_actor::{
-    ALIAS_REF_FLAG, Actor, AsyncActorBody, AsyncPoll, AsyncTurnCtx, DetachedTerm, LocalTimerWheel,
-    MonitorEntry, PidSlotDirectory, SignalEnvelope, SignalFoldResult, TimerToken,
-    alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
-    fold_signal_into_actor,
-};
 use dreamvm_core_heap::etf_wire::{
     EtfDecodeOpts, EtfEncodeOpts, VmIdentity, decode_etf_v131_to_heap, encode_etf_v131,
 };
@@ -44,7 +38,25 @@ use erly_node_substrate::{
 };
 use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Port, Ref};
 
-use crate::HostExitControl;
+use crate::{
+    ALIAS_REF_FLAG, Actor, ActorStatus, AsyncActorBody, AsyncPoll, AsyncTurnCtx, DetachedTerm,
+    LocalTimerWheel, MonitorEntry, PidSlotDirectory, SignalEnvelope, SignalFoldResult, TimerToken,
+    alloc_kernel_ref_id, alloc_local_ref_on_owner, enqueue_down_object_tuple,
+    fold_signal_into_actor,
+};
+
+/// Sentinel atom tag for internal `NodeUp` forwarding envelopes (`{'$nodeup', Node}`).
+pub const NODEUP_FORWARD_SENTINEL: &str = "$nodeup";
+
+/// Sentinel atom tag for internal `NodeDown` forwarding envelopes (`{'$nodedown', Node, Reason}`).
+pub const NODEDOWN_FORWARD_SENTINEL: &str = "$nodedown";
+
+/// Exit control for a composite native process that must release owned children
+/// before publishing its own final exit.
+pub trait HostExitControl: Send + Sync {
+    /// Deliver an exit request; returns `false` if the control owner already stopped.
+    fn request_exit(&self, reason: EtfTerm) -> bool;
+}
 
 const SUBSTRATE_TIMER_ID2_TAG: u32 = 1 << 31;
 const SUBSTRATE_TIMER_RAW_MARKER: u64 = 0x7FFF_0000_0000_0000;
@@ -826,7 +838,7 @@ impl ActorKernel {
                 && let Some(Some(actor)) = self.slots.get_mut(slot_idx as usize)
             {
                 actor.hot.active_timer = TimerToken::NONE;
-                actor.hot.status = dreamvm_core_actor::ActorStatus::Runnable;
+                actor.hot.status = ActorStatus::Runnable;
             }
         }
         let mut reuse = expired;

@@ -7050,6 +7050,7 @@ impl MultiSchedulerPool {
             let results_c = Arc::clone(&results);
             let handle = thread::Builder::new()
                 .name(format!("dream-sched-{i}"))
+                .stack_size(crate::BEAM_INTERP_STACK_SIZE)
                 .spawn(move || {
                     let mut shard = SchedulerShard::with_observability(
                         i as u16,
@@ -7112,6 +7113,13 @@ impl MultiSchedulerPool {
                             }
                         }
 
+                        if shard.code_server.resources.pending_count() > 0 {
+                            let _ =
+                                dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
+                                    shard.code_server.resources.drain_finalizers()
+                                });
+                        }
+
                         let now_ms = dir_c.current_clock_ms();
                         let _ = dir_c.advance_bif_timers_to(now_ms);
                         shard.advance_timers_to(now_ms);
@@ -7172,6 +7180,13 @@ impl MultiSchedulerPool {
 
                         if stepped || shard.has_work() {
                             continue;
+                        }
+
+                        if shard.code_server.resources.pending_count() > 0 {
+                            let _ =
+                                dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
+                                    shard.code_server.resources.drain_finalizers()
+                                });
                         }
 
                         let now_ms = dir_c.current_clock_ms();

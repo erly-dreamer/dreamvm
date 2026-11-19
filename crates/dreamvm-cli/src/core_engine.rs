@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use dreamvm::{CoreExecOutcome, CoreJitBackend, CoreVm, CoreVmConfig, CoreVmError};
 use dreamvm_bif_pg::core_pg::{CorePgService, set_current_core_pg_service};
-use dreamvm_code_server::{CodePath, CodePathSources, RuntimeBundle};
 use dreamvm_core_actor::{
     CoreSubsystemHooks, DetachedTerm, PidSlotDirectory, SignalEnvelope, alloc_kernel_ref_id,
 };
+use dreamvm_core_code::{CodePath, CodePathSources, EMBEDDED_ELIXIR_ROOT, RuntimeBundle};
 use dreamvm_core_heap::etf_wire::{EXT_KIND_PID, EXT_KIND_REF};
 use dreamvm_core_heap::region::RegionOwner;
 use dreamvm_core_word::{
@@ -1133,7 +1133,7 @@ pub(crate) fn run_cmd_on_core_vm(
     std::thread::scope(|s| {
         match std::thread::Builder::new()
             .name("dreamvm-core-run".into())
-            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
             .spawn_scoped(s, || {
                 dreamvm_alloc::use_thread_caches();
                 run_cmd_on_core_vm_inner(
@@ -1352,7 +1352,7 @@ pub(crate) fn try_run_elixir_on_core_vm(
             }
             (lib, ebins, None)
         } else if let Some(arch) = bundle.elixir_archive().cloned() {
-            let lib = Path::new(dreamvm_code_server::EMBEDDED_ELIXIR_ROOT).join("lib");
+            let lib = Path::new(EMBEDDED_ELIXIR_ROOT).join("lib");
             let ebins = arch.lib_ebin_dirs();
             (lib, ebins, Some(arch))
         } else {

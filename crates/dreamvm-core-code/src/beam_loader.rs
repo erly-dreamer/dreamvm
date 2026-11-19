@@ -60,6 +60,7 @@ pub enum BeamLoadError {
     UnsupportedBigIntLiteral,
     RecordChunk(&'static str),
     MissingLocalRecordDefinition(String),
+    DebugInfoChunk(crate::debug_info::DebugInfoChunkError),
 }
 
 impl From<BeamError> for BeamLoadError {
@@ -72,6 +73,28 @@ impl From<DisasmError> for BeamLoadError {
     fn from(e: DisasmError) -> Self {
         Self::Disasm(e)
     }
+}
+
+/// Return an executable `.beam` module's 16-byte MD5 digest after structural admission
+/// (`erts_internal:beamfile_module_md5/1`), validating executable framing, atom table
+/// encoding, literals, line table, instruction structure, and optional `Recs` / `DbgB`
+/// chunks without constructing a [`CodeModule`].
+pub fn beamfile_module_md5(bytes: &[u8]) -> Result<[u8; 16], BeamLoadError> {
+    let parsed = ParsedBeam::parse_executable(bytes)?;
+    if parsed.atom_encoding() == AtomEncoding::Latin1Obsolete {
+        return Err(BeamLoadError::ObsoleteAtomTable);
+    }
+    let literals = parsed.literals().transpose()?.unwrap_or_default();
+    parsed.lines().transpose()?;
+    erly_beam_disasm::validate_executable_structure(&parsed, &literals)?;
+    if let Some(recs_chunk) = parsed.chunk(b"Recs") {
+        validate_recs_chunk_structure(recs_chunk.data, parsed.atoms(), &literals)?;
+    }
+    if let Some(dbgb_chunk) = parsed.chunk(b"DbgB") {
+        crate::debug_info::decode_dbgb_chunk(dbgb_chunk.data, parsed.atoms(), &literals)
+            .map_err(BeamLoadError::DebugInfoChunk)?;
+    }
+    Ok(parsed.module_md5())
 }
 
 /// Decompresses a compiler-produced gzip `.beam` stream (`0x1f 0x8b`), retaining the declared
@@ -3088,6 +3111,71 @@ impl<'a> LowerCtx<'a> {
         }
         Ok(())
     }
+}
+
+fn validate_recs_chunk_structure(
+    data: &[u8],
+    beam_atoms: &[erly_symbols::Atom],
+    literals: &[Term],
+) -> Result<(), BeamLoadError> {
+    if data.len() < 12 {
+        return Err(BeamLoadError::RecordChunk("truncated Recs header"));
+    }
+    let version = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    if version != 0 {
+        return Err(BeamLoadError::RecordChunk("unsupported Recs version"));
+    }
+    let record_count = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let declared_fields = u32::from_be_bytes([data[8], data[9], data[10], data[11]]) as usize;
+
+    let mut cur = RecsCursor {
+        bytes: data,
+        pos: 12,
+        beam_atoms,
+        literals,
+    };
+    let mut seen_records = std::collections::HashSet::new();
+    let mut total_fields = 0usize;
+    for _ in 0..record_count {
+        if cur.next_byte()? != 5 {
+            return Err(BeamLoadError::RecordChunk("expected opcode 5 in Recs"));
+        }
+        let Some(rec_name_str) = cur.read_atom_str()? else {
+            return Err(BeamLoadError::RecordChunk("record name cannot be nil"));
+        };
+        if !seen_records.insert(rec_name_str) {
+            return Err(BeamLoadError::RecordChunk("duplicate record in Recs"));
+        }
+        match cur.read_atom_str()? {
+            Some("true" | "false") => {}
+            _ => return Err(BeamLoadError::RecordChunk("expected boolean export atom")),
+        }
+        if cur.next_byte()? != 0x17 {
+            return Err(BeamLoadError::RecordChunk("expected z=1 list in Recs"));
+        }
+        let list_len = cur.decode_nested_u()? as usize;
+        if !list_len.is_multiple_of(2) || list_len > cur.remaining() {
+            return Err(BeamLoadError::RecordChunk("invalid field list in Recs"));
+        }
+        let field_count = list_len / 2;
+        total_fields = total_fields.saturating_add(field_count);
+        let mut seen_fields = std::collections::HashSet::with_capacity(field_count);
+        for _ in 0..field_count {
+            let Some(f_str) = cur.read_atom_str()? else {
+                return Err(BeamLoadError::RecordChunk("field name cannot be nil"));
+            };
+            if !seen_fields.insert(f_str) {
+                return Err(BeamLoadError::RecordChunk("duplicate field in Recs"));
+            }
+            let _ = cur.decode_default_val()?;
+        }
+    }
+    if total_fields != declared_fields || cur.pos != data.len() {
+        return Err(BeamLoadError::RecordChunk(
+            "Recs field count or trailing bytes mismatch",
+        ));
+    }
+    Ok(())
 }
 
 fn try_extract_freg(arg: Option<&Operand>) -> Option<usize> {

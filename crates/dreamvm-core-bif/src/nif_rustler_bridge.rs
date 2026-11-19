@@ -4247,3 +4247,59 @@ impl<'a, 'h> TermSource<'a> for NifHashSource<'a, 'h> {
         tail.get(2 + index).copied()
     }
 }
+
+// ============================================================================
+// Link-Time Rustler VM Lifecycle Seam (`CoreVm` <-> `rustler` Without Upward Deps)
+// ============================================================================
+
+/// Process-liveness, name-resolution, and detached-slab delivery callbacks supplied
+/// by `CoreVm` to a linked `rustler` compatibility runtime.
+#[doc(hidden)]
+pub struct CoreVmRustlerCallbacks {
+    pub atoms: Arc<AtomTable>,
+    pub resources: SharedColdResourceTable,
+    pub is_alive: Arc<dyn Fn(RawWord) -> bool + Send + Sync>,
+    pub whereis: Arc<dyn Fn(&str) -> Option<RawWord> + Send + Sync>,
+    pub send_slab: Arc<dyn Fn(RawWord, DetachedTermSlab) -> bool + Send + Sync>,
+    pub local_node: Arc<dyn Fn() -> String + Send + Sync>,
+}
+
+/// Active per-VM Rustler host lease returned by [`attach_core_rustler_vm`].
+#[doc(hidden)]
+pub trait CoreVmRustlerLease: Send + Sync {
+    /// Run `rustler::init!(module, load = ...)` if registered for `module_name`.
+    fn on_module_load(
+        &self,
+        module_name: &str,
+        caller_pid: RawWord,
+        owner: &mut dreamvm_core_heap::RegionOwner,
+        load_info_raw: RawWord,
+    ) -> Option<Result<(), RawWord>>;
+
+    /// Notify active resource monitors that `dead_pid` exited.
+    fn on_actor_exit(&self, dead_pid: RawWord);
+
+    /// Drain up to `limit` pending resource destructors and `down` callbacks.
+    fn drain_finalizers(&self, limit: usize);
+}
+
+/// Link-time registration submitted by `dreamvm-rustler-shim` when linked.
+#[doc(hidden)]
+pub struct CoreRustlerRuntimeAdapter {
+    pub attach_vm: fn(usize, CoreVmRustlerCallbacks) -> Box<dyn CoreVmRustlerLease>,
+}
+
+inventory::collect!(CoreRustlerRuntimeAdapter);
+
+/// Bind `callbacks` to `resources_key` if a `rustler` runtime adapter is linked.
+#[doc(hidden)]
+#[must_use]
+pub fn attach_core_rustler_vm(
+    resources_key: usize,
+    callbacks: CoreVmRustlerCallbacks,
+) -> Option<Box<dyn CoreVmRustlerLease>> {
+    inventory::iter::<CoreRustlerRuntimeAdapter>
+        .into_iter()
+        .next()
+        .map(|adapter| (adapter.attach_vm)(resources_key, callbacks))
+}

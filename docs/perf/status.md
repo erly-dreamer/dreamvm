@@ -40,7 +40,8 @@ OTP, `0` errors). Open Ring 0 through Ring 5 optimization targets (`BigInt`
 `factorial`, `sieve`, `HAMT` probes, `binary_parse`, `socket_recv_list`,
 `256 KiB` fragmented distribution, `7.053 KiB` `100K` idle PSS, `fanout` burst
 socket pressure, and `#[rustler::nif]` `SerdeTerm` document allocation) remain
-tracked in the dated report.
+tracked in the dated report and sequenced across `Pass 0` through `Pass 3` in
+the [inside-out optimization map](inside-out-optimization-map.md).
 
 ## Peripheral socket, TLS, and dispatch comparison
 

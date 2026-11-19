@@ -11,6 +11,47 @@
 //! transactional `CodeServer` `on_load` staging powered by Rust `1.100.0` `std::mem::DropGuard`.
 
 pub mod beam_loader;
+pub mod bundle;
+pub mod debug_info;
+pub mod nif_interception;
+#[doc(hidden)]
+pub use inventory;
+
+pub use app_descriptor::{
+    AppCallback, AppKeys, AppKeysLoadError, MaxLimit as AppMaxLimit,
+    kernel_app_keys_from_code_path, load_app_keys_from_bytes, pack_app_descriptor_etf,
+};
+pub use application_bundle::{
+    APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER, ApplicationBundle, ApplicationBundleError,
+    EmbeddedApplication, MAX_APP_RESOURCE_BYTES, MAX_APPLICATION_FILE_BYTES, MAX_APPLICATION_FILES,
+    MAX_APPLICATION_TOTAL_BYTES, validate_application_archive, validate_application_identity,
+};
+pub use archive_entry::MAX_ARCHIVE_ENTRY_BYTES;
+pub use artifacts::{
+    App, AppResourceError, SysConfig, SysConfigError, VmArgs, VmArgsError, parse_app_resource,
+    parse_sys_config, parse_vm_args, vm_args_code_dirs,
+};
+pub use boot::{
+    ApplyEntry, BootInstruction, BootScript, BootScriptError, KernelProcessEntry, ResolveError,
+    parse_boot_script,
+};
+pub(crate) use bundle::archive_entry;
+pub use bundle::{
+    app_descriptor, application_bundle, artifacts, boot, code_path, embedded, ez_archive,
+    runtime_bundle,
+};
+pub use code_path::{
+    CodePath, CodePathSources, ModuleReadError, ModuleReadErrorKind, ModuleSourceKind,
+    OBJFILE_EXTENSION, RawBootImageAttachment, ResolvedModule, ResolvedRawBootImageOrigin,
+};
+pub use embedded::{
+    EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive, EmbeddedFileMetadata,
+    EmbeddedFileType,
+};
+pub use runtime_bundle::{
+    RuntimeArchiveError, RuntimeBundle, RuntimeBundleError, RuntimeBundleProvenance,
+    RuntimeProfile, RuntimeProfileParseError,
+};
 
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::collections::HashMap;

@@ -221,7 +221,7 @@ pub mod thread {
     /// shim calls report `false`.
     #[inline]
     pub fn is_scheduler_thread() -> bool {
-        dreamvm_bif_traits::scheduler_thread::is_scheduler_thread()
+        dreamvm_core_bif::scheduler_thread::is_scheduler_thread()
     }
 }
 /// NIF error compatibility path.

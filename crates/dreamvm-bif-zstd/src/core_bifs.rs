@@ -3,20 +3,16 @@
 
 use std::sync::Mutex;
 
-use dreamvm_bif_traits::compat_v1::{ExcClass, raise_cold_raw};
-use dreamvm_bif_traits::core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_bif_traits::core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_bif_traits::core_heap::bigint::{
-    from_i64, from_u64, read_bigint_limbs, to_i64_in_heap,
-};
-use dreamvm_bif_traits::core_heap::binary::{alloc_binary_raw, read_binary};
-use dreamvm_bif_traits::core_heap::cold_resources::{
-    alloc_cold_handle_in_heap, read_cold_handle_in_heap,
-};
-use dreamvm_bif_traits::core_heap::flatmap::alloc_flatmap_with_descriptor_raw;
-use dreamvm_bif_traits::core_heap::region::{TurnRead, compute_key_tuple_flags};
-use dreamvm_bif_traits::core_heap::term_cmp::map_key_cmp;
-use dreamvm_bif_traits::core_word::{
+use dreamvm_core_bif::compat_v1_shim::{ExcClass, raise_cold_raw};
+use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_heap::bigint::{from_i64, from_u64, read_bigint_limbs, to_i64_in_heap};
+use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_heap::cold_resources::{alloc_cold_handle_in_heap, read_cold_handle_in_heap};
+use dreamvm_core_heap::flatmap::alloc_flatmap_with_descriptor_raw;
+use dreamvm_core_heap::region::{TurnRead, compute_key_tuple_flags};
+use dreamvm_core_heap::term_cmp::map_key_cmp;
+use dreamvm_core_word::{
     ATOM_ERROR, ATOM_FALSE, ATOM_OK, ATOM_TRUE, ATOM_UNDEFINED, RawWord, SPACE_YOUNG, TAG_BOXED,
     TAG_CONS, TAG_TUPLE,
 };

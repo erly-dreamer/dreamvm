@@ -18,14 +18,13 @@ dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 # Prepare-side validation decodes the candidate bytecode (D1's loader); commit
 # hands the parsed `ModuleRepr` back to the driver for IR lowering + install.
 dreamvm-loader = { path = "../dreamvm-loader" }
-# The two-version registry the driver commits the staged module into.
-dreamvm-code-server = { path = "../dreamvm-code-server" }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+dreamvm-code-server = { path = "../dreamvm-code-server" }
 dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 # Real code publication fixtures retain the exact VM literal activation lease.
 dreamvm-term = { path = "../dreamvm-term" }

@@ -111,15 +111,14 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-mod core_substrate;
 mod eval;
 mod host_op;
 mod native_callback;
 mod process_apply;
 mod process_request;
-pub use core_substrate::{
+pub use dreamvm_core_actor::substrate::{
     ActorKernel, ActorKernelHandle, CoreIdentityBridge, CoreMailbox, CoreOutboundEffect,
-    CoreSubstrateError, DirectNodeSubstrate, QueuedNodeSubstrate,
+    CoreSubstrateError, DirectNodeSubstrate, HostExitControl, QueuedNodeSubstrate,
 };
 pub use process_apply::ProcessApplyError;
 #[doc(hidden)]
@@ -264,20 +263,6 @@ pub enum SelectedSubstrateReplyFailure<T> {
         /// Exact unconsumed Send semantic reply source.
         source: dreamvm_messaging::SelectedNodeSource,
     },
-}
-
-/// Exit control for a composite native process.
-///
-/// A composite host may need to release owned processes before its own pid
-/// becomes dead. Registering one of these routes lets the host consume an exit
-/// request, including untrappable `kill`, and publish its final process exit
-/// only after that cleanup has completed. Ordinary BEAM and native processes
-/// continue through the scheduler's ordinary exit signal path.
-pub trait HostExitControl: Send + Sync {
-    /// Deliver an exit request. Returns `false` when the control owner has
-    /// already stopped, in which case the substrate falls back to the ordinary
-    /// exit signal path.
-    fn request_exit(&self, reason: EtfTerm) -> bool;
 }
 
 /// A Tokio host task's handle onto DREAM's process substrate.

@@ -1,12 +1,13 @@
 //! Next-generation typed (`CoreTypedService`) and raw (`CoreRawGenServerDriver`)
 //! OTP `gen_server` drivers over `dreamvm-core-actor` (`ServiceHomeObj`),
 //! `dreamvm_nif::core_codec::{BeamEncode, BeamDecode}`, and
-//! `dreamvm_node_substrate::core_substrate::{DirectNodeSubstrate, QueuedNodeSubstrate}`.
+//! `dreamvm_core_actor::substrate::{DirectNodeSubstrate, QueuedNodeSubstrate}`.
 
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use dreamvm_core_actor::substrate::{CoreMailbox, CoreSubstrateError};
 use dreamvm_core_actor::{
     ALIAS_REF_FLAG, BoundaryOutcome, DetachedTerm, GenCallFrom, ServiceHomeObj, ServiceTurnStep,
     alloc_local_ref_on_owner,
@@ -21,7 +22,6 @@ use dreamvm_nif::core_codec::{
     BeamDecode as NifBeamDecode, BeamEncode as NifBeamEncode, CoreDecodeError, CoreEncodeError,
     HeapMutSink, TurnByteScratch, TurnDecoder,
 };
-use dreamvm_node_substrate::{CoreMailbox, CoreSubstrateError};
 use dreamvm_resources::core_resource::{CorePid, CoreResourceOwner, CoreResourceOwnerRegistry};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{
@@ -698,8 +698,8 @@ pub fn classify_mailbox_etf_event(etf: EtfTerm, trap_exit: bool) -> SubstrateEve
 }
 
 /// Stateful driver running any [`erly_genserver_core::GenServer`] directly over
-/// [`DirectNodeSubstrate`](dreamvm_node_substrate::DirectNodeSubstrate)
-/// or [`QueuedNodeSubstrate`](dreamvm_node_substrate::QueuedNodeSubstrate).
+/// [`DirectNodeSubstrate`](dreamvm_core_actor::substrate::DirectNodeSubstrate)
+/// or [`QueuedNodeSubstrate`](dreamvm_core_actor::substrate::QueuedNodeSubstrate).
 pub struct CoreRawGenServerDriver<G: GenServer> {
     pid: ErlPid,
     mailbox: CoreMailbox,

@@ -13,6 +13,9 @@ use core::marker::PhantomData;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
+pub mod float_fmt;
+pub use float_fmt::{format_float, format_float_scientific};
+
 // ============================================================================
 // Primary 3-Bit Tag & 2-Bit SpaceId
 // ============================================================================

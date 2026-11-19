@@ -1,6 +1,6 @@
 # `dreamvm-core-code`
 
-Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif`, and `erly-{symbols,etf,beam-format,beam-disasm}`).
+Layer: 6 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, `dreamvm-core-bif`, `dreamvm-resources`, and `erly-{symbols,etf,beam-format,beam-disasm,app-resource,boot-script,config}`).
 
 ## Purpose
 
@@ -18,6 +18,16 @@ and `pending` `on_load` module lifecycles inside `CodeServer`.
   `HeapBin`/`RefcBin`/bitstrings, `BigInt`, `Float`, `FlatMap` + canonical
   `KeyTuple`, `HAMT` for `> 32` keys, native records, and external fun
   descriptors) directly into `SPACE_LITERAL` with zero per-turn deserialization.
+  `beamfile_module_md5` validates executable framing and `Recs`/`DbgB` chunks
+  for `erts_internal:beamfile_module_md5/1`.
+- **Runtime bundles, code search paths, and OTP boot scripts (`bundle`).**
+  Owns `CodePath`, `CodePathSources`, `RuntimeBundle`, `RuntimeProfile`,
+  `ApplicationBundle`, `EmbeddedApplication`, `EmbeddedArchive`, `.ez` archive
+  caching (`ez_archive`), OTP `.boot` script parsing (`BootScript`,
+  `parse_boot_script`), `.app`/`sys.config`/`vm.args` parsing (`artifacts`),
+  and `application_controller:start/1` descriptor packing (`app_descriptor`),
+  plus link-time NIF package interception metadata (`nif_interception`,
+  `register_nif_interception!`).
 - **Compact instruction and inline-cache descriptors (`lib.rs`).** Defines
   `Insn(u64)`, `Opcode`, `Reg16` (`X`/`Y` register tags), `Op16` (`XReg`,
   `YReg`, `SmallImm14`, `LiteralIdx14`), `JumpTableDesc` (`DenseInt` O(1)

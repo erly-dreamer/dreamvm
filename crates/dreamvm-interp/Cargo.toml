@@ -152,6 +152,7 @@ dreamvm-sched = { path = "../dreamvm-sched" }
 # The `wants_env` pole's end-to-end proof registers a test-only `#[bif]` into the
 # TEST binary's inventory and drives it through the real dispatch loop.
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+dreamvm-core-bif = { workspace = true }
 # Rustler Env/consume_timeslice end-to-end proof: test-only `#[nif]`
 # registrations are driven through the real Env process-BIF pole.
 rustler = { path = "../dreamvm-rustler-shim" }

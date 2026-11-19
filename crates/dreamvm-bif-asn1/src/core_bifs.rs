@@ -1,12 +1,12 @@
 //! Direct zero-alloc Micro-Core `CoreBifRegistration` entries for `asn1rt_nif`:
 //! `decode_ber_tlv/1`, `encode_ber_tlv/1`, and `encode_per_complete/1`.
 
-use dreamvm_bif_traits::compat_v1::{ExcClass, raise_cold_raw};
-use dreamvm_bif_traits::core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_bif_traits::core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_bif_traits::core_heap::binary::{alloc_binary_raw, read_binary};
-use dreamvm_bif_traits::core_heap::region::TurnRead;
-use dreamvm_bif_traits::core_word::{ATOM_ERROR, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE};
+use dreamvm_core_bif::compat_v1_shim::{ExcClass, raise_cold_raw};
+use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_heap::binary::{alloc_binary_raw, read_binary};
+use dreamvm_core_heap::region::TurnRead;
+use dreamvm_core_word::{ATOM_ERROR, RawWord, SPACE_YOUNG, TAG_CONS, TAG_TUPLE};
 
 use crate::ber::{encode_length, encode_tag, encoded_tlv_len};
 use crate::ber_document::{BerDocument, BerForm};

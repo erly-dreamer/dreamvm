@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dreamvm::{CoreBootAction, CoreExecOutcome, CoreVm};
-use dreamvm_code_server::{
-    ApplyEntry, BootInstruction, BootScript, CodePath, CodePathSources, KernelProcessEntry,
+use dreamvm_config::{BootMode, DistTlsVerify, VmConfig};
+use dreamvm_core_code::{
+    ApplyEntry, BootInstruction, BootScript, CodePath, CodePathSources, EMBEDDED_OTP_ROOT,
+    KernelProcessEntry, RuntimeBundle, kernel_app_keys_from_code_path, pack_app_descriptor_etf,
     parse_boot_script, vm_args_code_dirs,
 };
-use dreamvm_config::{BootMode, DistTlsVerify, VmConfig};
 use dreamvm_node::EpmdOwnership;
 use dreamvm_node::core_node::{CoreDistributionRuntime, CoreDreamNode, CoreTlsConfig};
 use erly_etf::Term as EtfTerm;
@@ -28,12 +29,12 @@ pub(super) fn run_node_on_core_vm(
     launch_state: DaemonLaunchState,
     config: VmConfig,
     release_layout: Option<crate::release_layout::ReleaseLayout>,
-    bundle: dreamvm_code_server::RuntimeBundle,
+    bundle: RuntimeBundle,
     mode: CoreEngineMode,
 ) -> Result<u8, DaemonError> {
     let run_thread = std::thread::Builder::new()
         .name("dreamvm-core-main".into())
-        .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+        .stack_size(dreamvm_core_exec::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
             dreamvm_alloc::use_thread_caches();
             let result = run_core_node_inner(
@@ -66,7 +67,7 @@ fn run_core_node_inner(
     mut launch_state: DaemonLaunchState,
     config: VmConfig,
     release_layout: Option<crate::release_layout::ReleaseLayout>,
-    bundle: dreamvm_code_server::RuntimeBundle,
+    bundle: RuntimeBundle,
     mode: CoreEngineMode,
 ) -> Result<u8, DaemonError> {
     let effective_vm_args: Option<&Path> = args
@@ -627,7 +628,7 @@ fn build_core_daemon_code_path(
     config: &VmConfig,
     effective_vm_args: Option<&Path>,
     has_release_layout: bool,
-    bundle: &dreamvm_code_server::RuntimeBundle,
+    bundle: &RuntimeBundle,
     env_tuples: &[EnvTuple],
 ) -> Result<(CodePath, String), DaemonError> {
     let mut pa: Vec<PathBuf> = Vec::new();
@@ -696,7 +697,7 @@ fn build_core_daemon_code_path(
     };
 
     let mut embedded_otp = None;
-    let mut otp_root_str = dreamvm_code_server::EMBEDDED_OTP_ROOT.to_owned();
+    let mut otp_root_str = EMBEDDED_OTP_ROOT.to_owned();
     if let Some(source) = otp_source {
         let ebins = match source {
             OtpSource::OnDisk(root) => {
@@ -936,7 +937,7 @@ fn run_core_boot_script(
     args: &DaemonArgs,
     config: &VmConfig,
     env_tuples: &[EnvTuple],
-    bundle: &dreamvm_code_server::RuntimeBundle,
+    bundle: &RuntimeBundle,
     startup_flags_follow: bool,
 ) -> Result<Option<u8>, DaemonError> {
     let Some(raw) = &args.boot else {
@@ -1023,8 +1024,6 @@ fn run_core_start_apps(
     env_tuples: &[EnvTuple],
     startup_flags_follow: bool,
 ) -> Result<(Vec<String>, Option<u8>), DaemonError> {
-    use dreamvm_sched::{kernel_app_keys_from_code_path, pack_app_descriptor_etf};
-
     let mut apps: Vec<String> = Vec::new();
     for a in &config.boot.start_apps {
         if !apps.contains(a) {
@@ -1059,13 +1058,12 @@ fn run_core_start_apps(
     let mut started_synthetic_ac = false;
 
     if !boot_script_ran {
-        let tmp_atoms = Arc::new(dreamvm_atom_table::AtomTable::new(4096));
-        if let Ok(keys) = kernel_app_keys_from_code_path(code_path, &tmp_atoms) {
+        if let Ok(keys) = kernel_app_keys_from_code_path(code_path) {
             started_synthetic_ac = true;
             if !apps.iter().any(|a| a == "kernel") {
                 apps.insert(0, "kernel".to_owned());
             }
-            let packed = pack_app_descriptor_etf("kernel", &keys, &tmp_atoms)
+            let packed = pack_app_descriptor_etf("kernel", &keys)
                 .map_err(|e| DaemonError::load(e.to_string()))?;
             instructions.push(BootInstruction::KernelProcess(KernelProcessEntry {
                 name: Atom::from_utf8(b"application_controller").expect("static atom"),

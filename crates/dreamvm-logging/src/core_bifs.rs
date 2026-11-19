@@ -1,9 +1,9 @@
 //! Micro-Core `CoreBifRegistration` entries for OTP logger forwarding and `error_logger:warning_map/0`.
 
-use dreamvm_bif_traits::core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_bif_traits::core_bif::{BifErr, BifRet, BifVal};
-use dreamvm_bif_traits::core_heap::binary::read_binary;
-use dreamvm_bif_traits::core_word::{ATOM_OK, RawWord};
+use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::{BifErr, BifRet, BifVal};
+use dreamvm_core_heap::binary::read_binary;
+use dreamvm_core_word::{ATOM_OK, RawWord};
 
 use crate::{WarningMapMode, backend, event};
 

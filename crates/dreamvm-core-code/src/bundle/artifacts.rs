@@ -19,7 +19,7 @@
 use std::path::PathBuf;
 
 // Re-export the typed parsers + values so DREAM consumers import from one
-// place (`dreamvm_code_server::*`) without naming the erly crates directly.
+// place (`dreamvm_core_code::*`) without naming the erly crates directly.
 pub use erly_app_resource::{App, AppResourceError, from_source_bytes as parse_app_resource};
 pub use erly_config::{
     SysConfig, SysConfigError, VmArgs, VmArgsError, parse_sys_config, parse_vm_args,

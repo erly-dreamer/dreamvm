@@ -52,6 +52,11 @@ buffers, scheduler, I/O, or bytecode decoder.
     matching `RegionOwner` Cheney GC and `etf_wire`), preserving full 96-bit
     `[id0, id1, id2]` and up to 5-word `REF_MAX_IDS` `DFLAG_V4_NC` references,
     `creation: u32`, and `NodeName` losslessly.
+- **OTP-exact float formatting (`float_fmt`).** `format_float` and
+  `format_float_scientific` render `f64` values byte-for-byte identically to
+  OTP's `io_lib:format("~w", [F])` (`float_to_list(F, [short])`) and
+  `sys_double_to_chars_ext`, including exact rational round-half-to-even
+  midpoint tie breaking without heap-allocated `BigInt` intermediates.
 
 ## Out of scope
 

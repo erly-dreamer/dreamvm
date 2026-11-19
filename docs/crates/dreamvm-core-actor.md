@@ -1,6 +1,6 @@
 # `dreamvm-core-actor`
 
-Layer: 7 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, and `dreamvm-core-code`).
+Layer: 7 (depends on `dreamvm-core-word`, `dreamvm-core-heap`, optional `dreamvm-core-code`, and `erly-{symbols,etf,node-substrate}`).
 
 ## Purpose
 
@@ -56,6 +56,12 @@ heap, and one causal message/monitor/link/alias contract.
 - **Same-scheduler fast paths and flight recording (`ActorTable`, `observability`).**
   Uses `[Option<Actor>]::get_disjoint_mut` for zero-slab same-scheduler sends
   and exposes lock-free `FlightRing` (`FlightKind`) event capture.
+- **Synchronous and queued `NodeSubstrate` adapters (`substrate`).**
+  Implements `DirectNodeSubstrate`, `QueuedNodeSubstrate`, `ActorKernel`,
+  `ActorKernelHandle`, `CoreMailbox`, `CoreOutboundEffect`, and
+  `HostExitControl` over `erly-node-substrate` so OTP host services
+  (`supervisor`, `pg`, `global`, `code`, `io`, `file`, `erpc`) drive `Actor`
+  slots directly.
 
 ## Out of scope
 

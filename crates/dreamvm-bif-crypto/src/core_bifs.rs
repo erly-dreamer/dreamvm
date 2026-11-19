@@ -4,13 +4,12 @@
 
 use std::sync::Mutex;
 
-use dreamvm_bif_traits::compat_v1::{
+use dreamvm_core_bif::compat_v1_shim::{
     CompatBifArgs, CompatExceptionSpec, CompatListItem, CompatNativeCall, CompatOutcome,
     CompatTermRef, CompatV1BifKind, dispatch_v1_as_core_bif,
 };
-use dreamvm_bif_traits::core_bif::registry::{CoreBifEnv, CoreBifRegistration};
-use dreamvm_bif_traits::core_bif::{BifRet, BifVal};
-use dreamvm_error::CryptoHashNifErrorKind;
+use dreamvm_core_bif::registry::{CoreBifEnv, CoreBifRegistration};
+use dreamvm_core_bif::{BifRet, BifVal};
 use dreamvm_resources::CancelToken;
 use erly_symbols::Atom;
 use num_bigint::BigUint;
@@ -41,6 +40,69 @@ use crate::rsa_crypt_selected::{
     nif_badarg as rsa_nif_badarg, supported_digest,
 };
 use crate::streaming::{HashOrXofInner, new_hash_state};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CryptoHashNifErrorKind {
+    OneShotBadDigestType,
+    OneShotNotIolist,
+    InitBadDigestType,
+    UpdateBadState,
+    FinalBadState,
+    XofBadState,
+    XofBadLength,
+    XofLowLevel,
+}
+
+impl CryptoHashNifErrorKind {
+    const fn reason_id(self) -> &'static str {
+        match self {
+            Self::XofLowLevel => "error",
+            Self::OneShotBadDigestType
+            | Self::OneShotNotIolist
+            | Self::InitBadDigestType
+            | Self::UpdateBadState
+            | Self::FinalBadState
+            | Self::XofBadState
+            | Self::XofBadLength => "badarg",
+        }
+    }
+
+    const fn c_argument(self) -> i64 {
+        match self {
+            Self::OneShotBadDigestType => 0,
+            Self::OneShotNotIolist => 1,
+            Self::InitBadDigestType
+            | Self::UpdateBadState
+            | Self::FinalBadState
+            | Self::XofBadState => 0,
+            Self::XofBadLength => 1,
+            Self::XofLowLevel => -1,
+        }
+    }
+
+    const fn c_line(self) -> i64 {
+        match self {
+            Self::OneShotBadDigestType => 111,
+            Self::OneShotNotIolist => 118,
+            Self::InitBadDigestType => 175,
+            Self::UpdateBadState => 219,
+            Self::FinalBadState => 253,
+            Self::XofBadState => 571,
+            Self::XofBadLength => 573,
+            Self::XofLowLevel => 583,
+        }
+    }
+
+    const fn message(self) -> &'static str {
+        match self {
+            Self::OneShotBadDigestType | Self::InitBadDigestType => "Bad digest type",
+            Self::OneShotNotIolist => "Not iolist",
+            Self::UpdateBadState | Self::FinalBadState | Self::XofBadState => "Bad state",
+            Self::XofBadLength => "Bad len",
+            Self::XofLowLevel => "Low-level call EVP_DigestFinalXOF failed",
+        }
+    }
+}
 
 struct CoreHashRes {
     inner: HashOrXofInner,

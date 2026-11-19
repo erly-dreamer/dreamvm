@@ -420,7 +420,7 @@ pub(super) fn handle_break_signal() {
                 write_all(
                     format!(
                         "Erlang (BEAM) emulator version {}\n",
-                        dreamvm_interp::pinned_erts_version()
+                        dreamvm_config::pinned_erts_version()
                     )
                     .as_bytes(),
                 );

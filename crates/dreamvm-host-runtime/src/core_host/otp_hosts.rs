@@ -1,5 +1,5 @@
 //! All 7 `erly-*-host-core` OTP runtime hosts wired directly onto
-//! `dreamvm_node_substrate::core_substrate::{ActorKernelHandle, DirectNodeSubstrate, QueuedNodeSubstrate}`:
+//! `dreamvm_core_actor::substrate::{ActorKernelHandle, DirectNodeSubstrate, QueuedNodeSubstrate}`:
 //!
 //! 1. [`CoreSupervisorHost`] (`erly-supervisor-host-core`, available in both
 //!    `native-processes` and `beam`): `one_for_one`, `one_for_all`, `rest_for_one`,
@@ -24,11 +24,11 @@ use std::path::PathBuf;
 #[cfg(feature = "beam")]
 use std::sync::{Arc, Mutex};
 
-use dreamvm_node_substrate::{
+use dreamvm_core_actor::substrate::{
     ActorKernelHandle, CoreMailbox, CoreSubstrateError, DirectNodeSubstrate,
 };
 #[cfg(feature = "beam")]
-use dreamvm_node_substrate::{CoreOutboundEffect, QueuedNodeSubstrate};
+use dreamvm_core_actor::substrate::{CoreOutboundEffect, QueuedNodeSubstrate};
 #[cfg(feature = "beam")]
 use erly_code_host_core::{CodeHost, CodeHostError, ModuleEntry};
 #[cfg(feature = "beam")]

@@ -36,14 +36,14 @@ pub mod bif_traits {
     /// Scheduler marker installed around Rustler-authored calls.
     #[doc(hidden)]
     pub mod scheduler_thread {
-        pub use dreamvm_bif_traits::scheduler_thread::with_scheduler_thread;
+        pub use dreamvm_core_bif::scheduler_thread::with_scheduler_thread;
     }
 }
 
 /// Exact Micro-Core v2 BIF ABI types emitted by `#[bif]`.
 #[doc(hidden)]
 pub mod core_bif {
-    pub use dreamvm_core_bif::{BifRet, BifVal, CoreBifEnv, CoreBifRegistration};
+    pub use dreamvm_core_bif::{BifDeclaration, BifRet, BifVal, CoreBifEnv, CoreBifRegistration};
 
     /// Compatibility v1-over-`BifCtx` dispatch helpers emitted by `#[bif]`.
     #[doc(hidden)]
@@ -1307,4 +1307,351 @@ fn install_selected_doc_on_core_env(
             Some(decoded.root)
         }
     }
+}
+
+struct AttachedCoreRustlerVm {
+    host: std::sync::Arc<CoreRustlerVmHost>,
+    _guard: CoreRustlerHostGuard,
+    atoms: std::sync::Arc<dreamvm_core_word::AtomTable>,
+}
+
+impl dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease for AttachedCoreRustlerVm {
+    fn on_module_load(
+        &self,
+        module_name: &str,
+        caller_pid: dreamvm_core_word::RawWord,
+        owner: &mut dreamvm_core_heap::RegionOwner,
+        load_info_raw: dreamvm_core_word::RawWord,
+    ) -> Option<Result<(), dreamvm_core_word::RawWord>> {
+        let mut ts = CoreSelectedProcessEnv::with_host(
+            &self.atoms,
+            caller_pid,
+            Some(std::sync::Arc::clone(&self.host)),
+        );
+        let mut proc_env = CoreSelectedProcessEnv::with_host(
+            &self.atoms,
+            caller_pid,
+            Some(std::sync::Arc::clone(&self.host)),
+        );
+        let atoms_ref = &self.atoms;
+        let dom_ref = &self.host.identity_domain;
+        let outcome = dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
+            self.host
+                .activate_module_on_load(module_name, &mut ts, &mut proc_env, || {
+                    let nodes = dreamvm_core_word::NodeIdentityTable::new();
+                    let vm_id =
+                        dreamvm_core_heap::etf_wire::VmIdentity::new(atoms_ref, "nonode@nohost", 0);
+                    let wire = owner.with_turn_read(load_info_raw, |read, root| {
+                        dreamvm_core_heap::etf_wire::encode_etf_v131(
+                            read,
+                            root.raw(),
+                            atoms_ref,
+                            &nodes,
+                            &vm_id,
+                            dreamvm_core_heap::etf_wire::EtfEncodeOpts::default(),
+                        )
+                        .ok()
+                    })??;
+                    let etf_term = erly_etf::decode_with_prefix(&wire).ok()?;
+                    etf_term_to_term_document(&etf_term, dom_ref)
+                })
+        })?;
+        if outcome {
+            Some(Ok(()))
+        } else {
+            Some(Err(dreamvm_core_word::RawWord::atom(
+                self.atoms.intern("load_failed"),
+            )))
+        }
+    }
+
+    fn on_actor_exit(&self, dead_pid: dreamvm_core_word::RawWord) {
+        if let Some((_, generation, local_id)) = dead_pid.as_pid() {
+            self.host.notify_process_exited(local_id, generation);
+            self.drain_finalizers(256);
+        }
+    }
+
+    fn drain_finalizers(&self, limit: usize) {
+        if !self.host.native_domain.has_pending_finalizers() {
+            return;
+        }
+        let mut cb_env = CoreSelectedProcessEnv::with_host(
+            &self.atoms,
+            dreamvm_core_word::RawWord::nil(),
+            Some(std::sync::Arc::clone(&self.host)),
+        );
+        dreamvm_core_bif::scheduler_thread::with_scheduler_thread(|| {
+            let _ = self.host.drain_finalizers(&mut cb_env, limit);
+        });
+    }
+}
+
+fn attach_core_rustler_vm_impl(
+    resources_key: usize,
+    callbacks: dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerCallbacks,
+) -> Box<dyn dreamvm_core_bif::nif_rustler_bridge::CoreVmRustlerLease> {
+    let host = CoreRustlerVmHost::new_arc();
+    let guard = bind_core_rustler_vm_host(resources_key, &host);
+
+    let is_alive_cb = callbacks.is_alive;
+    let whereis_cb = callbacks.whereis;
+    let dom_whereis = host.identity_domain.clone();
+    let send_slab_cb = callbacks.send_slab;
+    let atoms_send = std::sync::Arc::clone(&callbacks.atoms);
+    let res_send = callbacks.resources;
+    let local_node_cb = callbacks.local_node;
+
+    host.set_callbacks(CoreRustlerVmCallbacks {
+        is_alive: std::sync::Arc::new(move |pid| {
+            let ep = pid.to_erly();
+            let raw =
+                dreamvm_core_word::RawWord::local_pid(0, (ep.serial() & 0x3FFF) as u16, ep.id());
+            is_alive_cb(raw)
+        }),
+        whereis: std::sync::Arc::new(move |name| {
+            let raw = whereis_cb(name.as_str())?;
+            let (_, generation, local_id) = raw.as_pid()?;
+            dom_whereis.mint_pid(local_id, u32::from(generation)).ok()
+        }),
+        send_selected: std::sync::Arc::new(move |target, doc| {
+            let ep = target.to_erly();
+            let target_raw =
+                dreamvm_core_word::RawWord::local_pid(0, (ep.serial() & 0x3FFF) as u16, ep.id());
+            let Some(slab) = selected_doc_to_detached_slab(&atoms_send, &res_send, &doc) else {
+                return false;
+            };
+            send_slab_cb(target_raw, slab)
+        }),
+        local_node: std::sync::Arc::new(move || {
+            let node_str = local_node_cb();
+            erly_symbols::Atom::from_utf8(node_str.as_bytes())
+                .unwrap_or_else(|_| erly_symbols::Atom::known("nonode@nohost"))
+        }),
+    });
+
+    Box::new(AttachedCoreRustlerVm {
+        host,
+        _guard: guard,
+        atoms: callbacks.atoms,
+    })
+}
+
+fn selected_doc_to_detached_slab(
+    atoms: &std::sync::Arc<dreamvm_core_word::AtomTable>,
+    resources: &dreamvm_core_heap::cold_resources::SharedColdResourceTable,
+    doc: &std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>,
+) -> Option<dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab> {
+    use dreamvm_core_bif::RegionOwnerBifExt as _;
+    let mut owner = dreamvm_core_heap::RegionOwner::with_capacity(256, 64);
+    let ets = dreamvm_core_bif::registry::fallback_ets_registry();
+    let pt = dreamvm_core_bif::registry::fallback_persistent_term_table();
+    let (root_opt, overflow_opt) = owner.with_bif_ctx(|cctx| {
+        let mut cenv = dreamvm_core_bif::CoreBifEnv {
+            ctx: cctx,
+            self_pid: dreamvm_core_word::RawWord::nil(),
+            atoms,
+            ets,
+            resources,
+            persistent_terms: pt,
+            bad_culprit: dreamvm_core_word::RawWord::nil(),
+        };
+        install_selected_doc_on_core_env(&mut cenv, doc)
+    })?;
+    let mut root = root_opt?;
+    if let Some(scratch) = overflow_opt {
+        let _ = owner.collect_minor(core::slice::from_mut(&mut root), Some(&scratch));
+    }
+    let (slab_res, _) = owner.with_bif_ctx(|cctx| {
+        dreamvm_core_bif::nif_rustler_bridge::DetachedTermSlab::from_heap(&cctx.heap, root)
+    })?;
+    slab_res.ok()
+}
+
+fn etf_term_to_term_document(
+    term: &erly_etf::Term,
+    domain: &dreamvm_term::VmIdentityDomain,
+) -> Option<dreamvm_bif_traits::TermDocument> {
+    use dreamvm_bif_traits::{
+        FragmentBigIntSign, TermDocument, TermDocumentParts, TermNode, TermNodeId, TermNodeKind,
+        TermRange,
+    };
+    use erly_etf::{Sign, Term as EtfTerm};
+
+    struct Builder<'a> {
+        nodes: Vec<TermNode>,
+        limbs: Vec<u64>,
+        bytes: Vec<u8>,
+        domain: &'a dreamvm_term::VmIdentityDomain,
+    }
+
+    impl Builder<'_> {
+        fn push(&mut self, parent: Option<TermNodeId>, kind: TermNodeKind) -> TermNodeId {
+            let id = TermNodeId(self.nodes.len());
+            self.nodes.push(TermNode {
+                kind,
+                parent,
+                first_child: None,
+                last_child: None,
+                next_sibling: None,
+            });
+            if let Some(p) = parent {
+                if let Some(prev) = self.nodes[p.0].last_child {
+                    self.nodes[prev.0].next_sibling = Some(id);
+                } else {
+                    self.nodes[p.0].first_child = Some(id);
+                }
+                self.nodes[p.0].last_child = Some(id);
+            }
+            id
+        }
+
+        fn emit(&mut self, parent: Option<TermNodeId>, t: &EtfTerm) -> Option<TermNodeId> {
+            match t {
+                EtfTerm::Nil => Some(self.push(parent, TermNodeKind::Nil)),
+                EtfTerm::Atom(a) => Some(self.push(parent, TermNodeKind::Atom(a.clone()))),
+                EtfTerm::SmallInteger(u) => {
+                    Some(self.push(parent, TermNodeKind::Small(i64::from(*u))))
+                }
+                EtfTerm::Integer(i) => Some(self.push(parent, TermNodeKind::Small(i64::from(*i)))),
+                EtfTerm::BigInt(b) => {
+                    let start = self.limbs.len();
+                    for chunk in b.digits.chunks(8) {
+                        let mut buf = [0u8; 8];
+                        buf[..chunk.len()].copy_from_slice(chunk);
+                        self.limbs.push(u64::from_le_bytes(buf));
+                    }
+                    let end = self.limbs.len();
+                    let sign = if b.sign == Sign::Negative {
+                        FragmentBigIntSign::Negative
+                    } else {
+                        FragmentBigIntSign::Positive
+                    };
+                    Some(self.push(
+                        parent,
+                        TermNodeKind::BigInt {
+                            sign,
+                            limbs: TermRange::new(start, end),
+                        },
+                    ))
+                }
+                EtfTerm::Float(f) => {
+                    Some(self.push(parent, TermNodeKind::Float(f.value().to_bits())))
+                }
+                EtfTerm::Binary(bs) => {
+                    let start = self.bytes.len();
+                    self.bytes.extend_from_slice(bs);
+                    let end = self.bytes.len();
+                    let bit_len = (bs.len() as u64).checked_mul(8)?;
+                    Some(self.push(
+                        parent,
+                        TermNodeKind::Binary {
+                            bytes: TermRange::new(start, end),
+                            bit_len,
+                        },
+                    ))
+                }
+                EtfTerm::BitBinary(bb) => {
+                    let bs = bb.bytes();
+                    let start = self.bytes.len();
+                    self.bytes.extend_from_slice(bs);
+                    let end = self.bytes.len();
+                    let bit_len = if bs.is_empty() {
+                        0
+                    } else {
+                        ((bs.len() - 1) as u64) * 8 + u64::from(bb.bits_in_last_byte())
+                    };
+                    Some(self.push(
+                        parent,
+                        TermNodeKind::Binary {
+                            bytes: TermRange::new(start, end),
+                            bit_len,
+                        },
+                    ))
+                }
+                EtfTerm::Tuple(elems) => {
+                    let me = self.push(parent, TermNodeKind::Tuple { arity: elems.len() });
+                    for e in elems {
+                        self.emit(Some(me), e)?;
+                    }
+                    Some(me)
+                }
+                EtfTerm::List { elements, tail } => {
+                    if elements.is_empty() {
+                        return self.emit(parent, tail);
+                    }
+                    let mut cur_parent = parent;
+                    for (idx, e) in elements.iter().enumerate() {
+                        let cons = self.push(cur_parent, TermNodeKind::Cons);
+                        self.emit(Some(cons), e)?;
+                        if idx + 1 == elements.len() {
+                            self.emit(Some(cons), tail)?;
+                        } else {
+                            cur_parent = Some(cons);
+                        }
+                    }
+                    self.nodes
+                        .iter()
+                        .enumerate()
+                        .find(|(_, n)| n.parent == parent)
+                        .map(|(i, _)| TermNodeId(i))
+                }
+                EtfTerm::Map(pairs) => {
+                    let me = self.push(
+                        parent,
+                        TermNodeKind::Map {
+                            pair_count: pairs.len(),
+                        },
+                    );
+                    for (k, v) in pairs {
+                        self.emit(Some(me), k)?;
+                        self.emit(Some(me), v)?;
+                    }
+                    Some(me)
+                }
+                EtfTerm::Pid(p) => {
+                    let pid = self.domain.mint_pid(p.id(), p.serial()).ok()?;
+                    Some(self.push(parent, TermNodeKind::Pid(pid)))
+                }
+                EtfTerm::Port(p) => {
+                    let port = self.domain.mint_port(p.id()).ok()?;
+                    Some(self.push(parent, TermNodeKind::Port(port)))
+                }
+                EtfTerm::Reference(r) => {
+                    let id0 = r.ids().first().copied().unwrap_or(1);
+                    let rf = self.domain.mint_ref([id0, 0, 0]).ok()?;
+                    Some(self.push(parent, TermNodeKind::Reference(rf)))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let mut b = Builder {
+        nodes: Vec::new(),
+        limbs: Vec::new(),
+        bytes: Vec::new(),
+        domain,
+    };
+    let root = b.emit(None, term)?;
+    Some(TermDocument::from_bounded_visit(TermDocumentParts {
+        nodes: b.nodes,
+        root,
+        limbs: b.limbs,
+        bytes: b.bytes,
+        native_field_names: Vec::new(),
+    }))
+}
+
+::inventory::submit! {
+    dreamvm_core_bif::nif_rustler_bridge::CoreRustlerRuntimeAdapter {
+        attach_vm: attach_core_rustler_vm_impl,
+    }
+}
+
+/// Link anchor referenced by `rustler::init!` so static `.rlib` linking retains
+/// [`CoreRustlerRuntimeAdapter`] whenever a crate registers a Rustler module.
+#[doc(hidden)]
+pub fn retain_rustler_runtime_adapter() {
+    let _ = core::hint::black_box(attach_core_rustler_vm_impl as *const ());
 }

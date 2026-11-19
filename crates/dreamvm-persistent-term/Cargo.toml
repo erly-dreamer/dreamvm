@@ -9,6 +9,7 @@ description = "Per-VM implementation of Erlang persistent_term storage for DREAM
 
 [dependencies]
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-core-bif = { workspace = true }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-term = { path = "../dreamvm-term" }

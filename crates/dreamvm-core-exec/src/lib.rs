@@ -24,6 +24,11 @@ pub use cluster::{
     CodeOnLoadFailure, CompletedActorRecord, KernelTurnCtx, KernelTurnEvent, MultiSchedulerPool,
     SchedulerShard, SimCluster,
 };
+#[doc(hidden)]
+pub use dreamvm_core_bif::scheduler_thread;
+
+/// Default OS thread stack size (`16 MiB`) for scheduler and main execution threads.
+pub const BEAM_INTERP_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 use dreamvm_core_actor::{Actor, ActorHot, LocalTimerWheel, MailboxQueue, TimerToken, TurnOutcome};
 use dreamvm_core_bif::{

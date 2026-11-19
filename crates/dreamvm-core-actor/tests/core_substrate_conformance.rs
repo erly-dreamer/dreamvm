@@ -4,8 +4,8 @@
 
 use std::thread;
 
-use dreamvm_node_substrate::{
-    ActorKernelHandle, CoreMailbox, DirectNodeSubstrate, QueuedNodeSubstrate,
+use dreamvm_core_actor::substrate::{
+    ActorKernelHandle, CoreMailbox, CoreSubstrateError, DirectNodeSubstrate, QueuedNodeSubstrate,
 };
 use erly_etf::Term as EtfTerm;
 use erly_node_substrate::{NodeSubstrate, SendTarget, SpawnOptions};
@@ -260,7 +260,7 @@ impl QueuedSubject {
 
 impl NodeSubstrate for QueuedSubject {
     type Mailbox = CoreMailbox;
-    type Error = dreamvm_node_substrate::CoreSubstrateError;
+    type Error = CoreSubstrateError;
 
     fn local_pid(&mut self) -> ErlPid {
         self.queued.local_pid()

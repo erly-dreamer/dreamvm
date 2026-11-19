@@ -11,11 +11,21 @@ description = "64-bit bytecode instruction stream, inline-cache descriptors, BEA
 dreamvm-core-word = { workspace = true }
 dreamvm-core-heap = { workspace = true }
 dreamvm-core-bif = { workspace = true }
+dreamvm-resources = { path = "../dreamvm-resources" }
+erly-app-resource = { workspace = true }
+erly-boot-script = { workspace = true }
+erly-config = { workspace = true }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }
 erly-beam-format = { workspace = true }
 erly-beam-disasm = { workspace = true }
 flate2 = { workspace = true }
+inventory = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zip = { workspace = true }
 
 [dev-dependencies]
 toml = { workspace = true }
